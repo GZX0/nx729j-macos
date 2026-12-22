@@ -78,6 +78,15 @@ jobs:
           ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created"
       - name: fetch ath12k / mac80211 / cfg80211 sources
         run: |
+          python3 device/drivers/Ath12kWifi/tools/fetch-sources.py && exit 0
+          echo "fetch-sources failed; deepening freebsd history and checking out the pinned commit"
+          FB=device/drivers/Ath12kWifi/deps/freebsd
+          PIN=95719d8a895bf8170851e9844d9b4092b1d2b6fe
+          if [ -d "$FB/.git" ]; then
+            git -C "$FB" fetch --deepen 200 origin releng/15.1 || true
+            git -C "$FB" checkout --detach "$PIN" || true
+            git -C "$FB" remote -v | head -2
+          fi
           python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
       - name: build images
         working-directory: device
