@@ -61,8 +61,8 @@ jobs:
       - name: restore build cache
         uses: actions/cache/restore@v4
         with:
-          key: nx729j-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: nx729j-macos27-build-v1-${{ runner.os }}-
+          key: nx729j-macos27-build-v2-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: nx729j-macos27-build-v2-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
@@ -70,6 +70,7 @@ jobs:
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
@@ -135,7 +136,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: nx729j-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          key: nx729j-macos27-build-v2-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
@@ -143,6 +144,7 @@ jobs:
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
