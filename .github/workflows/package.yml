@@ -76,6 +76,9 @@ jobs:
             sudo python3 "$OUT/tree/scripts/make-macos-data-seed.py" "$OSIMG" "$OUT/runtime/data.dbr" --gib 210 --skip-setup || true
           fi
           ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created"
+      - name: fetch ath12k / mac80211 / cfg80211 sources
+        run: |
+          python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
       - name: build images
         working-directory: device
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
