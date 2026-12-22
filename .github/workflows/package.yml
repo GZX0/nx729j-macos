@@ -68,9 +68,14 @@ jobs:
         run: |
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
           mkdir -p "$OUT/runtime"
-          OSIMG=$(ls out/ipsw/26C5035r/141-22233-021.dmg | head -1)
-          sudo python3 scripts/make-macos-data-seed.py "$OSIMG" "$OUT/runtime/data.dbr" --gib 210 --skip-setup || true
-          ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created (inspect the message above)"
+          # First run extracts and decrypts the macOS OS image (it stops on the missing seed).
+          ./unixnu build payload --os macos-27 -D ../device || true
+          OSIMG=$(ls out/ipsw/26C5035r/*.dmg 2>/dev/null | head -1)
+          echo "OSIMG=$OSIMG"
+          if [ -n "$OSIMG" ]; then
+            sudo python3 "$OUT/tree/scripts/make-macos-data-seed.py" "$OSIMG" "$OUT/runtime/data.dbr" --gib 210 --skip-setup || true
+          fi
+          ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created"
       - name: build images
         working-directory: device
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
