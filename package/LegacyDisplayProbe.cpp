@@ -18,10 +18,13 @@
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
+extern "C" void sheng_external_display_static_init(void) __asm__("__GLOBAL__sub_I_ShengExternalDisplay.cpp") __attribute__((weak_import));
+extern "C" IOService *sheng_external_display_allocate(void) __attribute__((weak_import));
 extern "C" void native_gop_presenter_static_init(void) __asm__("__GLOBAL__sub_I_NativeGOPPresenter.cpp");
 extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
+static IOService *activeExternalDisplay,*activeExternalNub;
 // GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
@@ -144,12 +147,18 @@ void native_legacy_surface_rejected(uint64_t width,uint64_t height,uint32_t form
     native_legacy_rej_surface[4]=stride;native_legacy_rej_surface[5]=allocation;native_legacy_rej_surface[6]=bytes;
 }
 // The display's request layout (rectangles, masks, options, dimensions, surfaces); the iPadOS 17 one when the display has none.
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_import));
+#endif
 static void recordRejectedSwap(unsigned reason,const void *request,const void *surface) {
     const unsigned char *bytes=reinterpret_cast<const unsigned char *>(request);
     if(!bytes)return;
     static const unsigned ios17[6]={17,81,792,804,816,2624};
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     const unsigned *layout=&native_legacy_request_layout?native_legacy_request_layout:ios17;
+#else
+    const unsigned *layout=ios17;
+#endif
     native_legacy_rej_reason=reason;
     uint64_t surfaces[4]={};memcpy(surfaces,bytes+layout[5],sizeof(surfaces));
     for(unsigned i=0;i<4;++i)native_legacy_rej_surfaces[i]=surfaces[i];
@@ -502,7 +511,9 @@ void native_legacy_display_probe(void) {
     if(native_legacy_stage)return;
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
-    native_legacy_display_static_init();native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
+    native_legacy_display_static_init();
+    {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+    native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
     if(PE_current_console(&video) || !video.v_baseAddr || !video.v_width || !video.v_height || video.v_depth!=32
@@ -533,20 +544,77 @@ extern void sheng_board_clock_probe(void) __attribute__((weak_import));   // Boa
 extern void sheng_gpu_pool_probe(void) __attribute__((weak_import));      // GpuMemoryPool.cpp, before the GPU driver allocates
 extern void sheng_gpu_power_probe(void);
 extern "C" void sheng_video_probe(void) __attribute__((weak_import));
+extern "C" void sheng_camera_probe(void) __attribute__((weak_import));
 extern void sheng_wifi_probe(void);
 extern void sheng_bluetooth_probe(void) __attribute__((weak_import));
 extern void sheng_usb_probe(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // macOS builds only (ShengEthernet.cpp)
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   // macOS builds only (SoftwareAesProbe.cpp)
+#endif
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
 extern void sheng_audio_probe(void);
 extern void sheng_buttons_probe(void);
 extern void sheng_backlight_probe(void);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" void sheng_devauth_probe(void) __attribute__((weak_import));   // macOS builds only (ShengDevauthProbe.cpp), keyboard=1
+#endif
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
+extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));
+extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
 extern "C" void sheng_display_standby_probe(void) __attribute__((weak_import));
+extern "C" void sheng_dp_probe(void) __attribute__((weak_import));
+extern "C" int sheng_ext_display_attach(void) {
+    if (activeExternalDisplay) return 0;
+    if (!&sheng_external_display_allocate) return -1;
+    IOService *parent = IOService::getResourceService();
+    IORegistryEntry *dtParent = IORegistryEntry::fromPath("/arm-io", gIODTPlane);
+    if (!parent || !dtParent) { OSSafeReleaseNULL(dtParent); return -2; }
+    IOService *extDisp = sheng_external_display_allocate();
+    IOService *extNub = new IOService;
+    int rc = -3;
+    if (extDisp && extNub && extDisp->init() && extNub->init()) {
+        extNub->setName("ShengExternalFramebuffer");
+        const char extType[] = "ext-display-subsystem";
+        OSData *extTypeData = OSData::withBytes(extType, sizeof(extType));
+        if (extNub->attach(parent) && extNub->start(parent)) {
+            bool extDt = false;
+            if (extTypeData && extNub->setProperty("device_type", extTypeData)) {
+                extNub->setProperty("external", kOSBooleanTrue);
+                extNub->setName("dispext0", gIODTPlane);
+                extDt = extNub->attachToParent(dtParent, gIODTPlane);
+            }
+            SInt32 extScore = 0;
+            bool extAttached = false, extStarted = false;
+            if (extDt && extDisp->probe(extNub, &extScore) == extDisp) {
+                extAttached = extDisp->attach(extNub);
+                if (extAttached) extStarted = extDisp->start(extNub);
+            }
+            if (extStarted) {
+                activeExternalDisplay = extDisp;
+                activeExternalNub = extNub;
+                extDisp = nullptr;
+                extNub = nullptr;
+                rc = 0;
+            } else {
+                IOLog("sheng ext: attach failed dt=%u att=%u\n", extDt ? 1u : 0u, extAttached ? 1u : 0u);
+                if (extAttached) extDisp->detach(extNub);
+                if (extDt) extNub->detachFromParent(dtParent, gIODTPlane);
+                extNub->stop(parent);
+                extNub->detach(parent);
+                rc = extDt ? (extAttached ? -6 : -5) : -4;
+            }
+        }
+        OSSafeReleaseNULL(extTypeData);
+    }
+    OSSafeReleaseNULL(extDisp);
+    OSSafeReleaseNULL(extNub);
+    OSSafeReleaseNULL(dtParent);
+    return rc;
+}
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while
@@ -622,8 +690,10 @@ void busyReport(void *, wait_result_t) {
 
 void native_legacy_display_late_probe(void) {
     {thread_t thread = nullptr; if (kernel_thread_start(busyReport, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).
     if (sheng_software_aes_probe) sheng_software_aes_probe();
+#endif
     native_keystore_probe();
     sheng_cpufreq_probe();
     if (sheng_thermal_probe) sheng_thermal_probe();
@@ -632,18 +702,27 @@ void native_legacy_display_late_probe(void) {
     if (sheng_gpu_pool_probe) sheng_gpu_pool_probe();
     sheng_gpu_power_probe();
     if (sheng_video_probe) sheng_video_probe();
+    if (sheng_camera_probe) sheng_camera_probe();
     native_touch_probe();
     sheng_wifi_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
     if (sheng_usb_probe) sheng_usb_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (sheng_ethernet_probe) sheng_ethernet_probe();
+#endif
     sheng_adsp_probe();
+    if (sheng_dp_probe) sheng_dp_probe();
     sheng_battery_probe();
     sheng_audio_probe();
     sheng_buttons_probe();
     sheng_backlight_probe();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (sheng_devauth_probe) sheng_devauth_probe();
+#endif
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
+    if (sheng_fingerprint_probe) sheng_fingerprint_probe();
+    if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();
     sheng_dpu_probe();
     if (sheng_display_standby_probe) sheng_display_standby_probe();
     native_hid_input_probe();
@@ -729,6 +808,10 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+                        {
+                            unsigned dpLvl=0;
+                            if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u)(void)sheng_ext_display_attach();
+                        }
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }
@@ -744,5 +827,17 @@ void native_legacy_display_late_probe(void) {
     }
     native_legacy_stage=7;display->release();native_legacy_released=1;native_legacy_stage=8;
     native_legacy_display_checkpoint();
+}
+// Pre-launchd display publication barrier: ensures IOMobileFramebufferLegacy finishes publishing
+// before launchd starts WindowServer / backboardd (bounded wait, never blocks indefinitely).
+extern "C" void sheng_wait_display_ready(uint32_t timeout_ms) {
+    unsigned enabled = 0;
+    if (!PE_parse_boot_argn("offline-legacy-register", &enabled, sizeof(enabled)) || enabled != 1) return;
+    if (!timeout_ms) timeout_ms = 3000u;
+    for (uint32_t elapsed = 0; elapsed < timeout_ms; elapsed += 10u) {
+        const uint32_t st = __atomic_load_n(&native_legacy_stage, __ATOMIC_ACQUIRE);
+        if (st >= 8u) return;
+        IOSleep(10);
+    }
 }
 }

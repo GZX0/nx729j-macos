@@ -49,6 +49,7 @@ extern kmod_info_t g_kernel_kmod_info;
 extern "C" void sheng_ethernet_static_init(void) __asm__("__GLOBAL__sub_I_ShengEthernet.cpp");
 // Result of the probe: 0 not run, 1 started, negative: the step that failed.
 extern "C" volatile int sheng_ethernet_state = 0;
+extern "C" void sheng_wifi_awdl_radio_power(int on) __attribute__((weak_import));
 // The WiFi module's transmit function (consumes the frame; WifiNet.cpp), its Apple80211 request handler (an errno) and its link
 // state, once it attached.
 static int (*volatile gWifiOutput)(mbuf_t);
@@ -348,11 +349,13 @@ public:
             uint32_t code, sent, length;
             memcpy(&code, input, 4); memcpy(&sent, input + 4, 4); memcpy(&length, input + kRequestAt + 24, 4);
             const bool set = code == SHENG_SIOCSA80211;
-            // The request's own length field is not filled. A set's payload has the length sent in front of it; a get that brings
-            // an output buffer has that buffer's size (4 bytes: the value alone).
+            // The request's own length field is not filled. A set's payload has the length sent in front of it; a get with a
+            // caller buffer passes sent = req_len (1..kDataMax, including <= 4 B buffers like 3 B COUNTRY_CODE and 4 B
+            // CONNECTION_ID) and room = req_len, while a scalar req_val get leaves sent = 0 and room = 4.
             const uint32_t room = args->structureOutputDescriptor ? args->structureOutputDescriptorSize : args->structureOutputSize;
             if (!length) {
                 if (set) length = sent;
+                else if (sent) length = sent < room ? sent : room;
                 else if (room > 4) length = room < kDataMax ? room : static_cast<uint32_t>(kDataMax);
                 memcpy(input + kRequestAt + 24, &length, 4);
             }
@@ -566,12 +569,14 @@ public:
     }
     IOReturn enable(IONetworkInterface *) override {
         enabled = true;
+        if (isAwdl && &sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(1);
         link(isAwdl ? (gAwdlOutput && gAwdlLink) : (!gWifiOutput || gWifiLink));
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
         enabled = false;
         setLinkStatus(kIONetworkLinkValid, nullptr);
+        if (isAwdl && &sheng_wifi_awdl_radio_power) sheng_wifi_awdl_radio_power(0);
         return kIOReturnSuccess;
     }
 #endif

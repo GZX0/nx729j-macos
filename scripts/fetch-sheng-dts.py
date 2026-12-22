@@ -13,7 +13,7 @@ import urllib.request
 
 COMMIT = '42f3b40c702abbc37c3a04c95af008cd283aeaf3'
 REPOSITORY = 'https://github.com/ianchb/sm8550-mainline'
-BASE = f'https://gh-proxy.com/https://raw.githubusercontent.com/ianchb/sm8550-mainline/{COMMIT}/'
+BASE = f'https://raw.githubusercontent.com/ianchb/sm8550-mainline/{COMMIT}/'
 ROOT = Path('.cache/linux-dts')
 BOARD = 'arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts'
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"\n]+)[>"]', re.M)

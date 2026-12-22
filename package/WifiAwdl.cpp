@@ -158,7 +158,7 @@ void opsCountryGet(void *, char cc[3]) {
   }
   if (best == -200) {
     char fw[3] = { 'X', 'X', '\0' };
-    /* nw_wifi_country_get(fw); -- Ath12kWifi API absent in this tree */
+    nw_wifi_country_get(fw);
     if (fw[0] >= 'A' && fw[0] <= 'Z' && fw[1] >= 'A' && fw[1] <= 'Z') {
       cc[0] = fw[0];
       cc[1] = fw[1];
@@ -527,6 +527,10 @@ extern "C" void sheng_wifi_awdl_radio_power(int on) {
   }
 }
 
+extern "C" void sheng_wifi_awdl_panel_power(int on) {
+  sheng_wifi_awdl_radio_power(on);
+}
+
 extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
   unsigned enabled = 0;
   if (!PE_parse_boot_argn("awdl", &enabled, sizeof enabled) || enabled != 1) return;
@@ -590,5 +594,6 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t primary_mac[6]) {
 extern "C" void sheng_wifi_awdl_start(const uint8_t *) {}
 extern "C" void sheng_wifi_awdl_sleep_quiesce(void) {}
 extern "C" void sheng_wifi_awdl_radio_power(int) {}
+extern "C" void sheng_wifi_awdl_panel_power(int) {}
 
 #endif
