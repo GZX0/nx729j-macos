@@ -359,7 +359,7 @@ ramdisk_max_bytes = 199229440
 # Pass --gpu-backend m2v (or UNIXNU_GPU_BACKEND=m2v) for the deprecated metal2vulkan fallback.
 "gpu_addon" = true
 "gpu_backend" = "native"
-"fingerprint" = true
+"fingerprint" = false
 # The macOS seed keeps the Data template's owners, so it is made as root (runtime.py prints the command).
 "data_seed_tool" = "scripts/make-macos-data-seed.py"
 "skip_setup" = true
