@@ -1,0 +1,94 @@
+name: nx729j package (macOS runner)
+
+on:
+  workflow_dispatch:
+    inputs:
+      os:
+        description: "OS profile"
+        type: choice
+        options: ["macos-27"]
+        default: "macos-27"
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: UniXNU
+          submodules: recursive
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          path: uefi-sheng
+          submodules: recursive
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: tools
+        run: |
+          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          xcodebuild -version
+      - name: platform seed check
+        env:
+          seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
+        run: |
+          if ! [[ "$seed" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
+            exit 1
+          fi
+      - name: fetch inputs
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27 || true
+          ./unixnu fetch --os macos-27
+      - name: prepare macOS data seed
+        working-directory: UniXNU
+        run: |
+          OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
+          mkdir -p "$OUT/runtime"
+          OSIMG=$(ls out/ipsw/26C5035r/141-22233-021.dmg | head -1)
+          sudo python3 scripts/make-macos-data-seed.py "$OSIMG" "$OUT/runtime/data.dbr" --gib 210 --skip-setup || true
+          ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created (inspect the message above)"
+      - name: build images
+        working-directory: device
+        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: nx729j-macos-27-images
+          retention-days: 1
+          path: |
+            UniXNU/out/nx729j/macos-27.3-26C5035r/*/boot/boot.img
+            UniXNU/out/nx729j/macos-27.3-26C5035r/*/payload/payload.img
+            UniXNU/out/nx729j/macos-27.3-26C5035r/*/kernel/kernel.macho
+            UniXNU/out/nx729j/macos-27.3-26C5035r/*/package.manifest.json
+            UniXNU/out/nx729j/macos-27.3-26C5035r/*/runtime/data.dbr
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-logs
+          retention-days: 1
+          path: |
+            UniXNU/out/nx729j/*/*/logs/*.log
