@@ -58,6 +58,25 @@ jobs:
             echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
+      - name: restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          key: nx729j-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: nx729j-macos27-build-v1-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
       - name: fetch inputs
         working-directory: UniXNU
         run: |
@@ -112,3 +131,22 @@ jobs:
           retention-days: 1
           path: |
             UniXNU/out/nx729j/*/*/logs/*.log
+      - name: save build cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          key: nx729j-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
