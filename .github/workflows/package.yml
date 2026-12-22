@@ -88,6 +88,9 @@ jobs:
             git -C "$FB" remote -v | head -2
           fi
           python3 device/drivers/Ath12kWifi/tools/fetch-sources.py
+      - name: fetch proprietary firmware files
+        run: |
+          ls device/scripts/extract-files.py 2>/dev/null && python3 device/scripts/extract-files.py || echo "no extract-files.py"
       - name: build images
         working-directory: device
         run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
