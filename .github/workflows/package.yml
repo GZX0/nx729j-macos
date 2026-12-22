@@ -68,8 +68,8 @@ jobs:
         run: |
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
           mkdir -p "$OUT/runtime"
-          # First run extracts and decrypts the macOS OS image (it stops on the missing seed).
-          ./unixnu build payload --os macos-27 -D ../device || true
+          # Run packaging once: it fetches and decrypts the macOS OS image, then stops on the missing seed.
+          ../device/scripts/package.sh --os macos-27 --uefi ../uefi-sheng || true
           OSIMG=$(ls out/ipsw/26C5035r/*.dmg 2>/dev/null | head -1)
           echo "OSIMG=$OSIMG"
           if [ -n "$OSIMG" ]; then
