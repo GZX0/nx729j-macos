@@ -32,6 +32,18 @@ def prepare(uefi):
     fdf = replace_once(fdf, "  !include Include/DXE.inc",
                        "  !include Include/DXE.inc\n" +
                        "\n".join("  INF " + module for module in MODULES))
+    # The embedded boot payload needs no firmware access to UFS. For the
+    # isolated handoff test, leave the controller to XNU. Preserve stock files.
+    if os.environ.get("NX729J_SKIP_UFSDXE") == "1":
+        for name in ("APRIORI", "DXE"):
+            source = pkg / "Include" / (name + ".inc")
+            dest = source.with_name("UniXNU-" + source.name)
+            text = replace_once(source.read_text(),
+                                "  INF Binaries/nx729j/QcomPkg/Drivers/UFSDxe/UFSDxe.inf", "")
+            dest.write_text(text)
+            fdf = replace_once(fdf, "!include Include/" + source.name,
+                               "!include Include/" + dest.name)
+        print("NX729J: UFS controller left to XNU")
     for name, data in (("UniXNU.fdf", fdf), ("UniXNU.dsc", dsc)):
         target = pkg / name
         if not target.exists() or target.read_text() != data:

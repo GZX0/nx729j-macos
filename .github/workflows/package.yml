@@ -6,7 +6,7 @@ on:
       target:
         description: "Menu test uses Linux and needs no Apple inputs"
         type: choice
-        options: ["menu", "macos", "root", "install"]
+        options: ["menu", "menu-no-ufs", "macos", "root", "install"]
         default: "menu"
       boot_runner:
         description: "macOS boot builder (15 uses Xcode 26.3)"
@@ -28,7 +28,9 @@ permissions:
 
 jobs:
   menu:
-    if: inputs.target == 'menu'
+    if: inputs.target == 'menu' || inputs.target == 'menu-no-ufs'
+    env:
+      NX729J_SKIP_UFSDXE: ${{ inputs.target == 'menu-no-ufs' && '1' || '0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
