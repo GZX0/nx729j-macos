@@ -1,0 +1,18 @@
+version = 1
+[boot]
+default = "shutdown"
+timeout = 60
+[ui]
+title = "UniXNU - NX729J"
+[kits]
+autoload = false
+[[entry]]
+id = "shutdown"
+title = "NX729J RAM disk OK - Power off"
+type = "action"
+action = "shutdown"
+[[entry]]
+id = "reset"
+title = "Restart"
+type = "action"
+action = "reset"

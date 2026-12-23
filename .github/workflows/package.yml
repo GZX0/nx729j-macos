@@ -3,6 +3,11 @@ name: nx729j package (macOS runner)
 on:
   workflow_dispatch:
     inputs:
+      target:
+        description: "Menu test uses Linux and needs no Apple inputs"
+        type: choice
+        options: ["menu", "macos"]
+        default: "menu"
       os:
         description: "OS profile"
         type: choice
@@ -13,7 +18,54 @@ permissions:
   contents: read
 
 jobs:
+  menu:
+    if: inputs.target == 'menu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0531d414fd04dcf60a3019e6e247547c8b33a326
+          path: UniXNU
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU-sm8550-common
+          ref: 507be685956d29a7e0f256f44547b732618c5375
+          path: soc
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
+          path: uefi-sheng
+      - name: Fetch firmware inputs
+        run: |
+          git -C UniXNU submodule update --init --depth 1 drivers/DarwinBoot
+          git -C uefi-sheng submodule update --init --depth 1 Binaries Mu_Basecore Common/Mu Common/Mu_OEM_Sample Silicium-ACPI Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl
+          git -C uefi-sheng/Mu_Basecore submodule update --init --depth 1 --recursive
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 llvm-18 lld-18 nasm uuid-dev device-tree-compiler mtools
+      - name: Build firmware and a menu-only Android boot image
+        run: |
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          python3 device/scripts/build-nx729j-menu.py --core UniXNU --soc soc --uefi uefi-sheng --out out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx729j-menu
+          if-no-files-found: error
+          path: |
+            out/nx729j-menu.img
+            out/boot.json
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: firmware-logs
+          path: out/logs/
   package:
+    if: inputs.target == 'macos'
     runs-on: macos-26
     timeout-minutes: 360
     env:
@@ -28,12 +80,13 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/UniXNU
-          ref: main
+          ref: 0531d414fd04dcf60a3019e6e247547c8b33a326
           path: UniXNU
           submodules: recursive
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/uefi-sheng
+          ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
           submodules: recursive
       - uses: actions/setup-python@v5

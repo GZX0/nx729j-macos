@@ -3,7 +3,7 @@
 ["board"]
 "name" = "nx729j"
 "soc" = "SM8550"
-"description" = "Xiaomi Pad 6S Pro"
+"description" = "RedMagic 8 Pro (NX729J)"
 "kit" = "sheng"
 "soc_source" = "sm8550"
 "os_profile" = "ipados-27.0.1-24A446"
@@ -52,9 +52,9 @@
 
 ["firmware"]
 "config" = "nx729j"
-"dsc" = "Platforms/ZTE/nx729jPkg/nx729j.dsc"
+"dsc" = "Platforms/ZTE/nx729jPkg/UniXNU.dsc"
 "fd" = "Build/nx729jPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
-"preflight" = ["scripts/fetch-sheng-dts.py", "scripts/download-sheng-firmware.py", "scripts/extract-sheng-firmware.py --delete-archive", "scripts/import-sheng-uefi.py", "scripts/check-sheng.py"]
+"preflight" = ["scripts/prepare-nx729j-uefi.py"]
 "submodules" = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
 "patches" = ["Resources/MuPatches/Gic-Spurious.patch"]
 "packages" = ["{uefi}", "{uefi}/Platforms/ZTE", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}", "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample", "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium", "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/ZTE", "{uefi}/Silicium-ACPI/Silicon/Qualcomm"]
@@ -69,11 +69,10 @@
 
 ["firmware"."defines"]
 "ENABLE_SECUREBOOT" = "1"
-"DEVICE_MODEL" = "sheng"
+"DEVICE_MODEL" = "nx729j"
 "MEMORY_PROTECTION" = "TRUE"
 "SHIP_MODE" = "FALSE"
-"BUILDID_STRING" = "sheng-research"
-"SHENG_BOOT_GUARD" = "1"
+"BUILDID_STRING" = "nx729j-research"
 
 
 
@@ -129,6 +128,8 @@ CI_ENABLE_METAL_GPU = "0"
 
 
 ["bootimg"]
+# fastboot getvar partition-size:boot_a = 0x6000000
+"max_image_bytes" = 100663296
 "dtb" = "../device-tree/hardware.dtb"
 
 ["bootimg"."image"]
@@ -295,7 +296,7 @@ ramdisk_max_bytes = 199229440
 "SoftwareAES" = "build-gop-legacy-display-27.py"
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"]
-"timeout" = 1
+"timeout" = 30
 # The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
 # iPadOS 17 and 26 images boot on this device with 208 MiB.
 "size_mib" = 256
@@ -414,4 +415,4 @@ ramdisk_max_bytes = 199229440
 
 ["os_overrides"."macos-27.3-26C5035r"."bootimg"]
 "template" = false
-"max_image_bytes" = 202375168
+"max_image_bytes" = 100663296
