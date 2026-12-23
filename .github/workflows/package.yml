@@ -6,8 +6,12 @@ on:
       target:
         description: "Menu test uses Linux and needs no Apple inputs"
         type: choice
-        options: ["menu", "macos"]
+        options: ["menu", "macos", "root", "install"]
         default: "menu"
+      recipient:
+        description: "age public recipient for encrypted macOS or root artifacts"
+        type: string
+        required: false
       os:
         description: "OS profile"
         type: choice
@@ -68,11 +72,52 @@ jobs:
         with:
           name: firmware-logs
           path: out/logs/
+  root:
+    if: inputs.target == 'root' || inputs.target == 'install'
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      AGE_RECIPIENT: ${{ inputs.recipient }}
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      UNIXNU_IPSW_JOBS: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+      - uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: 0531d414fd04dcf60a3019e6e247547c8b33a326
+          path: UniXNU
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14'
+      - name: Prepare encrypted delivery
+        run: |
+          brew install age zstd blacktop/tap/ipsw
+          age -r "$AGE_RECIPIENT" </dev/null >/dev/null
+          df -h .
+      - name: Assemble and verify SHNGROOT v2 from the pinned Apple restore
+        working-directory: UniXNU
+        run: |
+          python3 ../device/scripts/nx729j-root.py --build
+          cd out/nx729j/macos-27.3-26C5035r/sheng_macos/userdata
+          set -o pipefail
+          zstd -T0 -3 -c userdata-root.img | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/root.img.zst.age"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx729j-root
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+          path: root.img.zst.age
   package:
-    if: inputs.target == 'macos'
+    if: inputs.target == 'macos' || inputs.target == 'install'
     runs-on: macos-26
     timeout-minutes: 360
     env:
+      AGE_RECIPIENT: ${{ inputs.recipient }}
+      UNIXNU_IPSW_JOBS: 12
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -98,7 +143,7 @@ jobs:
           python-version: '3.14'
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          brew install age dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           {
             echo "$HOME/.cargo/bin"
             echo "/opt/homebrew/opt/llvm/bin"
@@ -107,6 +152,7 @@ jobs:
           } >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           xcodebuild -version
+          age -r "$AGE_RECIPIENT" </dev/null >/dev/null
       - name: platform seed check
         env:
           seed: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
@@ -115,30 +161,10 @@ jobs:
             echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
-      - name: restore build cache
-        uses: actions/cache/restore@v4
-        with:
-          key: nx729j-macos27-build-v3-192g-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: nx729j-macos27-build-v3-192g-${{ runner.os }}-
-          path: |
-            UniXNU/out/feeds
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
       - name: fetch inputs
         working-directory: UniXNU
         run: |
-          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27 || true
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
       - name: prepare macOS data seed
         working-directory: UniXNU
@@ -147,22 +173,21 @@ jobs:
           mkdir -p "$OUT/runtime"
           CHECK=../device/scripts/check-nx729j-storage.py
           GIB=$(python3 "$CHECK" --print-gib)
-          if [ ! -f "$OUT/runtime/data.dbr" ]; then
-            # Only the OS member supplies the Data template. Do not select a cryptex by glob.
-            python3 - <<'PY'
-          import sys
+          python3 - "$OUT" "$GIB" <<'PY'
+          import json, os, pathlib, secrets, subprocess, sys
           sys.path.insert(0, 'scripts')
           from unixnu.cli import parser
           from unixnu.config import Context
           from unixnu.ipsw import Ipsw
           ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
           image = Ipsw(ctx).disk_image('OS')
-          with open('os-image-path.txt', 'w') as result:
-              result.write(str(image))
+          seed = pathlib.Path(sys.argv[1]) / 'runtime/data.dbr'
+          account = json.dumps(dict(name='unixnu', password=secrets.token_hex(16))).encode()
+          subprocess.run(['age', '-r', os.environ['AGE_RECIPIENT'], '-o', 'account.json.age'], input=account, check=True)
+          subprocess.run(['sudo', sys.executable, 'scripts/make-macos-data-seed.py', image, seed,
+                          '--gib', sys.argv[2], '--skip-setup', '--user-stdin'], input=account, check=True)
+          subprocess.run(['sudo', 'chown', str(os.getuid()), seed], check=True)
           PY
-            sudo python3 scripts/make-macos-data-seed.py "$(cat os-image-path.txt)" "$OUT/runtime/data.dbr" --gib "$GIB" --skip-setup
-            sudo chown "$(id -u)" "$OUT/runtime/data.dbr"
-          fi
           python3 "$CHECK" --seed "$OUT/runtime/data.dbr"
       - name: fetch ath12k / mac80211 / cfg80211 sources
         run: |
@@ -182,43 +207,23 @@ jobs:
       - name: build images
         working-directory: device
         run: scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
-      - name: Check the final NX729J boot image
-        run: python3 device/scripts/check-nx729j-boot.py UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/boot/boot.img
+      - name: Verify UFS menu, boot transport and root policy inputs
+        run: |
+          cd UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos
+          python3 "$GITHUB_WORKSPACE/device/scripts/check-nx729j-boot.py" boot/boot.img
+          mkdir check
+          mcopy -i payload/payload.img ::/EFI/UniXNU/unixnu.toml check/
+          mcopy -i payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.vroot check/
+          python3 "$GITHUB_WORKSPACE/device/scripts/nx729j-root.py" --stage check
+          set -o pipefail
+          tar -cf - boot/boot.img runtime/data.dbr package.manifest.json kernel/kernel.macho |
+            zstd -T0 -3 | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/boot.tar.zst.age"
       - uses: actions/upload-artifact@v4
         with:
-          if-no-files-found: error
           name: nx729j-macos-27-images
           retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
           path: |
-            UniXNU/out/nx729j/macos-27.3-26C5035r/*/boot/boot.img
-            UniXNU/out/nx729j/macos-27.3-26C5035r/*/payload/payload.img
-            UniXNU/out/nx729j/macos-27.3-26C5035r/*/kernel/kernel.macho
-            UniXNU/out/nx729j/macos-27.3-26C5035r/*/package.manifest.json
-            UniXNU/out/nx729j/macos-27.3-26C5035r/*/runtime/data.dbr
-      - uses: actions/upload-artifact@v4
-        if: failure()
-        with:
-          name: build-logs
-          retention-days: 1
-          path: |
-            UniXNU/out/nx729j/*/*/logs/*.log
-      - name: save build cache
-        if: always()
-        uses: actions/cache/save@v4
-        with:
-          key: nx729j-macos27-build-v3-192g-${{ runner.os }}-${{ github.run_id }}
-          path: |
-            UniXNU/out/feeds
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27.cross
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
-            UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
-            device/drivers/Ath12kWifi/deps
-            device/.cache/firmware
+            boot.tar.zst.age
+            UniXNU/account.json.age
