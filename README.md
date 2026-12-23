@@ -1,3 +1,15 @@
+# 红魔 8 Pro · NX729J · UniXNU
+
+本分支用于调试 SM8550 的 UniXNU 引导链。macOS 桌面、系统卷和外设仍在移植中。
+
+- [构建与启动诊断](reports/nx729j-build.md)
+- [GitHub Actions](.github/workflows/package.yml) 默认运行 Linux 菜单测试。仅含关机和重启两个选项，无需 Apple 系统文件。
+- 选择 `macos` 会运行启动镜像构建。请勿将测试镜像写入 boot，或将 payload.img 写入 userdata。
+
+## 上游参考资料
+
+以下为原始 sheng 设备说明。设备名称、成功记录和安装步骤只适用于小米平板。
+
 # UniXNU sheng
 
 Device support for Xiaomi Pad 6S Pro 12.4, codename `sheng`, with Qualcomm

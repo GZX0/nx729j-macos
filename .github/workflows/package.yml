@@ -41,6 +41,8 @@ jobs:
           repository: UniXNU/uefi-sheng
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
+      - name: Check NX729J storage layout
+        run: python3 device/scripts/check-nx729j-storage.py
       - name: Fetch firmware inputs
         run: |
           git -C UniXNU submodule update --init --depth 1 drivers/DarwinBoot
@@ -116,8 +118,8 @@ jobs:
       - name: restore build cache
         uses: actions/cache/restore@v4
         with:
-          key: nx729j-macos27-build-v2-${{ runner.os }}-${{ github.run_id }}
-          restore-keys: nx729j-macos27-build-v2-${{ runner.os }}-
+          key: nx729j-macos27-build-v3-192g-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: nx729j-macos27-build-v3-192g-${{ runner.os }}-
           path: |
             UniXNU/out/feeds
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
@@ -143,14 +145,25 @@ jobs:
         run: |
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
           mkdir -p "$OUT/runtime"
-          # Run packaging once: it fetches and decrypts the macOS OS image, then stops on the missing seed.
-          ../device/scripts/package.sh --os macos-27 --ram 12gb --uefi ../uefi-sheng || true
-          OSIMG=$(ls out/ipsw/26C5035r/*.dmg 2>/dev/null | head -1)
-          echo "OSIMG=$OSIMG"
-          if [ -n "$OSIMG" ]; then
-            sudo python3 "$OUT/tree/scripts/make-macos-data-seed.py" "$OSIMG" "$OUT/runtime/data.dbr" --gib 210 --skip-setup || true
+          CHECK=../device/scripts/check-nx729j-storage.py
+          GIB=$(python3 "$CHECK" --print-gib)
+          if [ ! -f "$OUT/runtime/data.dbr" ]; then
+            # Only the OS member supplies the Data template. Do not select a cryptex by glob.
+            python3 - <<'PY'
+          import sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          from unixnu.ipsw import Ipsw
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          image = Ipsw(ctx).disk_image('OS')
+          with open('os-image-path.txt', 'w') as result:
+              result.write(str(image))
+          PY
+            sudo python3 scripts/make-macos-data-seed.py "$(cat os-image-path.txt)" "$OUT/runtime/data.dbr" --gib "$GIB" --skip-setup
+            sudo chown "$(id -u)" "$OUT/runtime/data.dbr"
           fi
-          ls -la "$OUT/runtime/data.dbr" 2>/dev/null || echo "seed not created"
+          python3 "$CHECK" --seed "$OUT/runtime/data.dbr"
       - name: fetch ath12k / mac80211 / cfg80211 sources
         run: |
           python3 device/drivers/Ath12kWifi/tools/fetch-sources.py && exit 0
@@ -193,7 +206,7 @@ jobs:
         if: always()
         uses: actions/cache/save@v4
         with:
-          key: nx729j-macos27-build-v2-${{ runner.os }}-${{ github.run_id }}
+          key: nx729j-macos27-build-v3-192g-${{ runner.os }}-${{ github.run_id }}
           path: |
             UniXNU/out/feeds
             UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
