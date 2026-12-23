@@ -317,8 +317,25 @@ PY
   fi
 }
 
-run_unixnu "${RELEASE_ARGS[@]}"
+# Keep the board-specific handoff out of the shared ShengUfs submodule.
+if [ "$OS_ARG" = macos-27 ]; then
+  UFS="$DEVICE/drivers/ShengUfs"
+  FIX="$DEVICE/patches/nx729j-ufs.patch"
+  if git -C "$UFS" apply --check "$FIX" 2>/dev/null; then
+    git -C "$UFS" apply "$FIX"
+    trap 'git -C "$UFS" apply -R "$FIX"' EXIT
+  elif ! git -C "$UFS" apply --reverse --check "$FIX"; then
+    echo "Incompatible ShengUfs SMMU planner" >&2
+    exit 1
+  fi
+  TEST_DIR=$(mktemp -d)
+  for source in "$UFS/tests/SmmuTakeover.cpp" "$DEVICE/tests/nx729j-ufs.cpp"; do
+    "${CXX:-clang++}" -std=c++17 -I"$UFS" "$source" -o "$TEST_DIR/check-ufs"
+    "$TEST_DIR/check-ufs"
+  done
+fi
 
+run_unixnu "${RELEASE_ARGS[@]}"
 # Resolve active work directory and emit explicit boot-<ram>gb.img target(s).
 CONFIG_DIR_NAME="${DEFCONFIG_OVERRIDE%_defconfig}"
 if [ -z "$CONFIG_DIR_NAME" ]; then
@@ -330,6 +347,10 @@ if [ -z "$CONFIG_DIR_NAME" ]; then
   esac
 fi
 WORK_DIR="$ROOT/out/nx729j/$OS_PROFILE/$CONFIG_DIR_NAME"
+if [ "$OS_ARG" = macos-27 ] && ! LC_ALL=C grep -aFq 'NX729J UFS route changed before handoff' "$WORK_DIR/kernel/kernel.macho"; then
+  echo 'Kernel is missing the NX729J UFS handoff' >&2
+  exit 1
+fi
 if [ -f "$WORK_DIR/boot/boot.img" ]; then
   cp -f "$WORK_DIR/boot/boot.img" "$WORK_DIR/boot/boot-${PRIMARY_RAM_GB}gb.img"
   for RAM_GB in "${RAM_TARGETS[@]:1}"; do
