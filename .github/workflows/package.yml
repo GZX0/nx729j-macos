@@ -1,4 +1,4 @@
-name: nx729j package (macOS runner)
+name: NX729J menu and macOS builds
 
 on:
   workflow_dispatch:
@@ -52,6 +52,8 @@ jobs:
         run: |
           export PATH="/usr/lib/llvm-18/bin:$PATH"
           python3 device/scripts/build-nx729j-menu.py --core UniXNU --soc soc --uefi uefi-sheng --out out
+          python3 device/scripts/check-nx729j-boot.py out/nx729j-menu.img
+          mtype -i out/menu.fat ::/EFI/UniXNU/unixnu.toml | cmp - device/firmware/nx729j/menu.toml
       - uses: actions/upload-artifact@v4
         with:
           name: nx729j-menu
@@ -167,9 +169,11 @@ jobs:
       - name: build images
         working-directory: device
         run: scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
+      - name: Check the final NX729J boot image
+        run: python3 device/scripts/check-nx729j-boot.py UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos/boot/boot.img
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
+          if-no-files-found: error
           name: nx729j-macos-27-images
           retention-days: 1
           path: |

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# UniXNU-sheng packaging entrypoint.
+# UniXNU NX729J packaging entrypoint.
 # Builds and packages boot.img, payload.img, kernel.macho and package.manifest.json
 # via UniXNU's "unixnu release" pipeline.
 set -euo pipefail
@@ -329,7 +329,7 @@ if [ -z "$CONFIG_DIR_NAME" ]; then
     17) CONFIG_DIR_NAME="sheng" ;;
   esac
 fi
-WORK_DIR="$ROOT/out/sheng/$OS_PROFILE/$CONFIG_DIR_NAME"
+WORK_DIR="$ROOT/out/nx729j/$OS_PROFILE/$CONFIG_DIR_NAME"
 if [ -f "$WORK_DIR/boot/boot.img" ]; then
   cp -f "$WORK_DIR/boot/boot.img" "$WORK_DIR/boot/boot-${PRIMARY_RAM_GB}gb.img"
   for RAM_GB in "${RAM_TARGETS[@]:1}"; do
