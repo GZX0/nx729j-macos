@@ -4,7 +4,7 @@
 
 - [构建与启动诊断](reports/nx729j-build.md)
 - [GitHub Actions](.github/workflows/package.yml) 默认运行 Linux 菜单测试。仅含关机和重启两个选项，无需 Apple 系统文件。
-- 选择 `macos` 会运行启动镜像构建。请勿将测试镜像写入 boot，或将 payload.img 写入 userdata。
+- 选择 `install` 构建加密的 UFS 启动包和系统卷。可用 `macos` 或 `root` 单独构建其中一项。详见上方构建说明。请勿将 payload.img 写入 userdata。
 
 ## 上游参考资料
 
