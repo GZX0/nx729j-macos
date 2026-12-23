@@ -57,6 +57,7 @@ def check_fv(fd):
         pos += (size + 7) & ~7
     missing = [name for name, (guid, kind) in REQUIRED.items() if files.get(guid) != kind]
     require(not missing, "missing or mistyped FFS: " + ", ".join(missing))
+    return files
 
 
 def check_chunks(payload):
