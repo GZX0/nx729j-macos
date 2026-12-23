@@ -89,7 +89,7 @@ jobs:
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
           mkdir -p "$OUT/runtime"
           # Run packaging once: it fetches and decrypts the macOS OS image, then stops on the missing seed.
-          ../device/scripts/package.sh --os macos-27 --uefi ../uefi-sheng || true
+          ../device/scripts/package.sh --os macos-27 --ram 12gb --uefi ../uefi-sheng || true
           OSIMG=$(ls out/ipsw/26C5035r/*.dmg 2>/dev/null | head -1)
           echo "OSIMG=$OSIMG"
           if [ -n "$OSIMG" ]; then
@@ -113,7 +113,7 @@ jobs:
           ls device/scripts/extract-files.py 2>/dev/null && python3 device/scripts/extract-files.py || echo "no extract-files.py"
       - name: build images
         working-directory: device
-        run: scripts/package.sh --os "${{ inputs.os }}" --uefi ../uefi-sheng
+        run: scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
       - uses: actions/upload-artifact@v4
         if: always()
         with:
