@@ -8,6 +8,11 @@ on:
         type: choice
         options: ["menu", "macos", "root", "install"]
         default: "menu"
+      boot_runner:
+        description: "macOS boot builder (15 uses Xcode 26.3)"
+        type: choice
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
       recipient:
         description: "age public recipient for encrypted macOS or root artifacts"
         type: string
@@ -113,7 +118,7 @@ jobs:
           path: root.img.zst.age
   package:
     if: inputs.target == 'macos' || inputs.target == 'install'
-    runs-on: macos-26
+    runs-on: ${{ inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 360
     env:
       AGE_RECIPIENT: ${{ inputs.recipient }}
@@ -141,6 +146,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
+      - name: Select Xcode 26 on the alternate runner
+        if: inputs.boot_runner == 'macos-15'
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
       - name: tools
         run: |
           brew install age dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
