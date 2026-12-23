@@ -10,18 +10,13 @@ python3 device/scripts/build-nx729j-menu.py --core UniXNU --soc soc --uefi uefi-
 python3 device/scripts/check-nx729j-boot.py out/nx729j-menu.img
 ```
 
-[上游 ZTE 平台](https://github.com/UniXNU/uefi-sheng/tree/f8cd5789f33614fabee0901fbb512b050efbaa58/Platforms/ZTE/nx729jPkg) 原始 DSC/FDF 保持不变。另生成 UniXNU.dsc 和 UniXNU.fdf，沿用 ZTE 的显示、按键和内存驱动，加入 UniXNU、UniXNUDxe、UniXNURamDiskDxe 和 DarwinBoot。检查器解压实际 boot.img，核对四个 FFS 文件的 GUID 和类型、设备树、分块头和 96 MiB 上限。运行时菜单中应出现来自 FAT 配置的 `NX729J RAM disk OK`，内置回退菜单不包含此项。
+[上游 ZTE 平台](https://github.com/UniXNU/uefi-sheng/tree/f8cd5789f33614fabee0901fbb512b050efbaa58/Platforms/ZTE/nx729jPkg) 原始 DSC/FDF 保持不变。另生成 UniXNU.dsc 和 UniXNU.fdf，沿用 ZTE 的显示、按键和内存驱动，加入 UniXNU、UniXNUDxe、UniXNURamDiskDxe 和 DarwinBoot。检查器解压实际 boot.img，核对 UniXNU 的四个组件及厂商 UFSDxe 这五个 FFS 文件的 GUID 和类型、设备树、分块头和 96 MiB 上限。运行时菜单中应出现来自 FAT 配置的 `NX729J RAM disk OK`，内置回退菜单不包含此项。
 
 ## 定位 UFS 交接冲突
 
 如果内核显示 `NATIVE_UFS smmu: conflicting UFS stream mapping`，记录 slot、SMR 和 S2CR。主构建针对唯一的 slot 2、SMR 0x80000060、S2CR 2 处理队列停止后的固件交接。在保留原上下文的同时，沿用上游空闲上下文选择和写回检查。其他条件仍由上游规则处理。
 
-可单独运行 `menu-no-ufs` 作对照。此目标在临时 FDF 引用的 APRIORI 和 DXE 列表中省去厂商 UFSDxe，依靠 RAM 中的菜单、内核和启动文件。下面的工具将该固件与已经验证的正式启动包组合，检查 BootShim、DTB、FFS 文件清单和原始载荷。工具不会访问手机。镜像仍需要独立的匹配系统卷。
-
-```sh
-python3 scripts/swap-nx729j-uefi.py boot.img nx729j-menu.img boot-no-ufsdxe.img
-python3 scripts/check-nx729j-boot.py boot-no-ufsdxe.img
-```
+保留红魔的厂商 UFSDxe。即使启动载荷全部驻留 RAM，厂商 PIL 在显示菜单前仍需要从分区读取固件。缺少该驱动时可能出现 `pil-abl Failed to read from partition`，随后在进入 UniXNU 之前停止。启动镜像检查器会拒绝缺少该组件的镜像。
 
 ## 复现特定版本的内核诊断
 

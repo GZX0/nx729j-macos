@@ -13,6 +13,8 @@ FD_SIZE = 0x300000
 LZMA_SECTION = uuid.UUID("ee4e5898-3914-4259-9d6e-dc7bd79403cf").bytes_le
 # FILE_GUID and EFI_FV_FILETYPE from the pinned UniXNUPkg and DarwinBoot INFs.
 REQUIRED = {
+    # The vendor PIL chain reads firmware partitions before displaying UniXNU.
+    "UFSDxe": ("0d35cd8e-97ea-4f9a-96af-0f0d89f76567", 0x07),
     "UniXNU": ("9b665204-a133-47a2-9396-9e2b370a4e25", 0x09),
     "UniXNUDxe": ("29b950cf-586d-49ea-9d71-f88645ccdaf6", 0x07),
     "UniXNURamDiskDxe": ("75ca63ad-fbae-4a06-92a0-f937c671251d", 0x07),
@@ -57,7 +59,6 @@ def check_fv(fd):
         pos += (size + 7) & ~7
     missing = [name for name, (guid, kind) in REQUIRED.items() if files.get(guid) != kind]
     require(not missing, "missing or mistyped FFS: " + ", ".join(missing))
-    return files
 
 
 def check_chunks(payload):
