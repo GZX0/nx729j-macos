@@ -57,4 +57,15 @@ python3 ../device/scripts/nx729j-root.py --image userdata-root.img
 
 检查器按 [UniXNU 布局](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/scripts/unixnu/userdata.py) 计算各卷、哈希表和对齐开销，按 [ShengUfs](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/NativeUfs.cpp) 预留日志区和 1024 个保护块。board.toml 中的 256 GB 布局使用 192 GiB Data。旧 210 GiB 种子不适用。更换大小会移动 Data 起点，不要用新尺寸覆盖已有安装。存储容量检查只覆盖配置和种子头，手机 GPT 由内核在启动时读取。
 
+## 32 位 Windows fastboot 大镜像传输
+
+部分 Windows platform-tools 在准备十几 GiB 的裸镜像时会报 `std::bad_alloc`。当主机无法自行分片时，可在本地把已验证的根镜像拆成标准 Android sparse 文件。以下命令只读写电脑文件，目标目录必须为新目录，额外需要约 17 GiB 空间。
+
+```sh
+python3 scripts/nx729j-root.py --image userdata-root.img
+python3 scripts/split-nx729j-root.py userdata-root.img sparse
+```
+
+每片最多含 256 MiB 原始数据。前后 DONT_CARE 区间描述其他分片占用的位置。脚本按文件顺序独立解析分片，检查覆盖范围及原始数据，全部匹配后生成 `verified.json`。校验结果只说明传输文件可还原原始镜像。设备须支持 Android sparse 的跳过语义。实际传输必须保持同一目标、同一分区和分片顺序，中途不能擦除分区，不能把分片当作独立系统启动。
+
 参考 [NX729J 的 iPadOS 移植记录](https://github.com/2713385115/UniXNU-nx729j/tree/main/docs/progress) 和[一加平板安装环境](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.md)。一加方案的 SM8750 设备固件、独立 ESP 和 APFS 分区与本项目不同。
