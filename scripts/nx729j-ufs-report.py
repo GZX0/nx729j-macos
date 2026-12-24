@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Repack the pinned SMMU handoff image for storage reports or a manual UFS boot."""
 import argparse
+from functools import partial
 import gzip
 import hashlib
 from pathlib import Path
 import runpy
 import struct
 import tomllib
+import zlib
 
 repack = runpy.run_path(str(Path(__file__).with_name("repack-nx729j-probe.py")))
 require = repack["require"]
@@ -56,6 +58,10 @@ action = "shutdown"
     return data.ljust(len(raw), b" ")
 
 
+LIMITS = ("vc-text=1 board-clock=0 platform-sleep=0 cpufreq-boost=0 "
+          "thermal=0 thermal-level=0 boot-payload-release=0")
+
+
 def boot_args(raw):
     entry = tomllib.loads(raw.decode())["entry"][0]
     require(entry["id"] == "xnu" and entry["path"] == "Payloads/kernel.macho"
@@ -66,7 +72,7 @@ def boot_args(raw):
             "offline-hid-home", "keyboard", "ca-triple-buffer"}
     switches = {"smp": "0", "usb": "0", "ethernet": "0", "log": "0",
                 "native-ufs-coherent": "0", "native-ufs-wb": "0", "native-ufs-diagnostics": "1"}
-    removed = omit | switches.keys()
+    removed = omit | switches.keys() | {s.partition("=")[0] for s in LIMITS.split()}
     args = [a for a in entry["args"].split() if a.partition("=")[0] not in removed]
     args.extend(f"{k}={v}" for k, v in switches.items())
     keys = [a.partition("=")[0] for a in args]
@@ -77,12 +83,61 @@ def boot_args(raw):
     return " ".join(args)
 
 
-def console_menu(raw, title, direct, manual):
+def shim_prefix(payload):
+    """Shrink only the pinned FAT32 kernel.macho.gpuaddon to its existing APFS helper."""
+    repack["check"]["check_chunks"](payload)
+    fat = bytearray()
+    for i in range(15):
+        offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
+        fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
+    require(struct.unpack_from("<HBHB", fat, 11) == (512, 4, 32, 2)
+            and struct.unpack_from("<I", fat, 36)[0] == 1020, "unexpected FAT32 geometry")
+    entry = 1067136
+    first, size = struct.unpack_from("<HI", fat, entry + 26)
+    require(fat[entry:entry+11] == b"KERNEL~1GPU" and first == 6, "unexpected addon entry")
+    base = (32 + 2*1020)*512 + (first-2)*2048
+    addon = fat[base:base+size]
+    require(hashlib.sha256(addon).hexdigest() ==
+            "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90",
+            "wrong addon extent")
+    magic, count, flags, total = struct.unpack_from("<8sIIQ", addon)
+    require(magic == b"NGPUADD2" and total == size and count == 373, "unexpected addon header")
+    pos, records = 24, []
+    for _ in range(count):
+        length, mode, unpacked, packed = struct.unpack_from("<IIQQ", addon, pos)
+        data = pos + 24 + ((length + 7) & ~7)
+        end = data + ((packed + 7) & ~7)
+        require(end <= size, "truncated addon")
+        if addon[pos+24:pos+24+length] == b"bootshim/apfs_boot_util\0":
+            require(mode & 0o111 and len(zlib.decompress(addon[data:data+packed])) == unpacked,
+                    "invalid APFS helper")
+            records.append(addon[pos:end])
+        pos = end
+    require(pos == size and len(records) == 1, "expected exactly one boot helper")
+    new_size = 24 + len(records[0])
+    require(new_size <= 2048, "helper exceeds one FAT cluster")
+    clusters = (size + 2047) // 2048
+    for table in (32, 32+1020):
+        start = table*512 + first*4
+        chain = struct.unpack_from(f"<{clusters}I", fat, start)
+        require(chain[:-1] == tuple(range(first+1, first+clusters)) and chain[-1] >= 0xffffff8,
+                "unexpected FAT chain")
+        fat[start:start+clusters*4] = struct.pack("<I", chain[-1]) + bytes(4*(clusters-1))
+    require(fat[512:516] == b"RRaA" and fat[996:1000] == b"rrAa", "bad FSInfo")
+    free, = struct.unpack_from("<I", fat, 1000)
+    struct.pack_into("<I", fat, 1000, free + clusters - 1)
+    struct.pack_into("<I", fat, entry+28, new_size)
+    fat[base:base+clusters*2048] = (struct.pack("<8sIIQ", magic, 1, flags, new_size)
+                                    + records[0]).ljust(clusters*2048, b"\0")
+    return bytes(fat)
+
+
+def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False, snapshot=False):
+    require(not snapshot or shim, "snapshot needs the APFS helper")
+    require(not (install and (trace or shim)), "trace cannot initialize Data")
     normal = boot_args(raw)
     # Override the sheng defaults in BootWatchdogPolicy.c and mirror the
     # kernel console onto the firmware framebuffer until display takeover.
-    limits = ("vc-text=1 board-clock=0 platform-sleep=0 cpufreq-boost=0 "
-              "thermal=0 thermal-level=0 boot-payload-release=0")
     config = '''version = 1
 [boot]
 timeout = -1
@@ -91,14 +146,32 @@ default = "shutdown"
 [kits]
 autoload=false
 '''
-    for delay in (0, 3, 12):
-        if delay:
-            label = f"UFS stop {delay}s"
-            cmd = f"{BASE} {limits} native-ufs-probe=13 native-ufs-stats-delay={delay}"
-        else:
-            label = "macOS 27.3 - text console"
-            cmd = f"{normal} {limits}"
-        ident = f"stats{delay}" if delay else "xnu"
+    boot = f"{normal} {LIMITS}"
+    entries = [("xnu", "macOS 27.3 - text console", boot)]
+    if install:
+        entries.append(("install", "Initialize macOS Data and boot", boot))
+        require(len((boot + " data-reset=1").encode()) <= 1000, "install arguments too long")
+    elif trace or shim:
+        # ShengAls defaults to off. Recover six bytes for the write-through switch.
+        traced = " ".join(a for a in boot.split() if a != "als=0") + " exec-log=1"
+        if shim:
+            # The APFS shim installer independently imports the addon when GPU loading is off.
+            traced = traced.replace("gpu-addon=1", "gpu-addon=0")
+        label = "macOS APFS" if shim else "macOS"
+        entries = [("xnu", label + " - direct writes", traced + " data-fua=1"),
+                   ("cached", label + " - cached writes", traced + " data-fua=0")]
+        if snapshot:
+            # Preserve the real read/write Data mount and APFS boot helper in both paths.
+            common = " ".join(a for a in entries[0][2].split()
+                              if a not in {"offline-mobile-graphics-client=1", "native-ufs-diagnostics=1"})
+            entries = [("stats6", "APFS - stop at 6s", common + " native-ufs-probe=13 native-ufs-stats-delay=6"),
+                       ("xnu", "macOS APFS - SMP", common.replace("smp=0", "smp=1") +
+                        " armcpu-spi-ipi=1 armcpu-self-ipi=1")]
+    else:
+        for delay in (3, 12):
+            entries.append((f"stats{delay}", f"UFS stop {delay}s",
+                            f"{BASE} {LIMITS} native-ufs-probe=13 native-ufs-stats-delay={delay}"))
+    for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
         require(len(cmd.encode()) <= 1000 and len(keys) == len(set(keys)), "bad kernel arguments")
         config += f'''[[entry]]
@@ -109,6 +182,11 @@ path="Payloads/kernel.macho"
 initrd="Payloads/scratch-data.img"
 args="{cmd}"
 '''
+        if ident == "install":
+            config += '''confirm="Erase macOS Data and initialize from this seed?"
+confirm_titles=["Erase Data and boot"]
+confirm_args=["data-reset=1"]
+'''
     config += '''[[entry]]
 id = "shutdown"
 title = "Power off"
@@ -116,8 +194,15 @@ type = "action"
 action = "shutdown"
 '''
     parsed = tomllib.loads(config)
-    require("data-reset" not in config and "native-ufs-probe" not in parsed["entry"][0]["args"],
+    first, second = parsed["entry"][:2]
+    normal = second if snapshot else first
+    require(parsed["boot"]["default"] == "shutdown" and "confirm" not in normal
+            and normal["id"] == "xnu" and "native-ufs-probe" not in normal["args"]
+            and config.count("data-reset") == int(install),
             "unexpected reset or probe")
+    if install:
+        require(second["args"] == first["args"] and second["confirm"] and
+                second["confirm_args"] == ["data-reset=1"], "unsafe install entry")
     data = config.encode()
     require(len(data) <= len(raw), f"menu needs {len(data)} B, have {len(raw)}")
     return data.ljust(len(raw), b" ")
@@ -127,14 +212,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--console", action="store_true",
-                        help="text console boot and two timed read-only checkpoints, no erase option")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--console", action="store_true",
+                       help="text console boot and two timed read-only checkpoints, no erase option")
+    modes.add_argument("--install", action="store_true",
+                       help="text console boot and a separately confirmed macOS Data erase option")
+    modes.add_argument("--trace", action="store_true",
+                       help="log process starts and exits with write-through and cached Data options")
+    modes.add_argument("--shim-only", action="store_true",
+                       help="trace boot with only the existing APFS helper in the addon")
+    modes.add_argument("--snapshot", action="store_true",
+                       help="APFS helper with a timed diagnostic stop and separate SMP boot")
     args = parser.parse_args()
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
     prefix = repack["PREFIX"]
     result = bytearray(arm[:prefix])
-    builder = console_menu if args.console else menu
-    result.extend(repack["patch_payload"](arm[prefix:], menu_builder=builder))
+    builder = menu
+    if args.console or args.install or args.trace or args.shim_only or args.snapshot:
+        builder = partial(console_menu, install=args.install, trace=args.trace,
+                          shim=args.shim_only or args.snapshot, snapshot=args.snapshot)
+    payload = arm[prefix:]
+    replacement = shim_prefix(payload) if args.shim_only or args.snapshot else None
+    result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
     struct.pack_into("<Q", result, 16, len(result))
     transport = gzip.compress(result, mtime=0) + dtb
     image = bytearray(header)

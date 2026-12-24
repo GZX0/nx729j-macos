@@ -30,13 +30,13 @@ class Menus(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tools = runpy.run_path(str(ROOT / "scripts/nx729j-ufs-report.py"))
-        payload = board()["os_overrides"][storage["PROFILE"]]["payload"]
+        cls.payload = board()["os_overrides"][storage["PROFILE"]]["payload"]
         cls.raw = ('''[[entry]]
 id = "xnu"
 title = "macOS 27.3 - UFS"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "''' + " ".join(payload["kernel_args"]) + '"').encode().ljust(2552)
+args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
 
     def entries(self, builder):
         result = self.tools[builder](self.raw, None, False, False)
@@ -66,6 +66,45 @@ args = "''' + " ".join(payload["kernel_args"]) + '"').encode().ljust(2552)
     def test_short_fat_extent(self):
         with self.assertRaisesRegex(ValueError, "menu needs"):
             self.tools["console_menu"](self.raw.rstrip(), None, False, False)
+
+    def test_install_confirms_only_second_entry(self):
+        result = self.tools["console_menu"](self.raw, None, False, False, install=True)
+        normal, install, power = tomllib.loads(result.decode())["entry"]
+        self.assertEqual(normal["args"].split(), self.payload["kernel_args"])
+        self.assertEqual(normal["args"], install["args"])
+        self.assertNotIn("confirm_args", normal)
+        self.assertEqual(result.count(b"data-reset"), 1)
+        self.assertTrue(install["confirm"])
+        self.assertEqual(install["confirm_args"], ["data-reset=1"])
+        self.assertEqual(power["action"], "shutdown")
+
+    def test_write_modes(self):
+        result = self.tools["console_menu"](self.raw, None, False, False, trace=True)
+        direct, cached, power = tomllib.loads(result.decode())["entry"]
+        self.assertNotIn(b"data-reset", result)
+        self.assertNotIn(b"native-ufs-probe", result)
+        self.assertIn("exec-log=1", direct["args"].split())
+        self.assertIn("data-fua=1", direct["args"].split())
+        self.assertEqual(direct["args"].replace("data-fua=1", "data-fua=0"), cached["args"])
+        self.assertEqual(power["action"], "shutdown")
+
+    def test_minimal_addon_menu(self):
+        result = self.tools["console_menu"](self.raw, None, False, False, shim=True)
+        self.assertNotIn(b"data-reset", result)
+        for entry in tomllib.loads(result.decode())["entry"][:2]:
+            args = entry["args"].split()
+            self.assertTrue({"gpu-addon=0", "apfs-boot-shim=1", "exec-log=1", "data-persist=2"} <= set(args))
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+
+    def test_snapshot_has_separate_smp_boot(self):
+        result = self.tools["console_menu"](self.raw, None, False, False, shim=True, snapshot=True)
+        probe, normal, power = tomllib.loads(result.decode())["entry"]
+        self.assertNotIn(b"data-reset", result)
+        self.assertTrue({"native-ufs-probe=13", "native-ufs-stats-delay=6",
+                         "data-persist=2", "smp=0"} <= set(probe["args"].split()))
+        self.assertNotIn("native-ufs-probe", normal["args"])
+        self.assertIn("smp=1", normal["args"].split())
+        self.assertEqual(power["action"], "shutdown")
 
 
 if __name__ == "__main__":

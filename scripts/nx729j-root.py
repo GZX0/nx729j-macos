@@ -49,10 +49,19 @@ def check_stage(folder, headers):
     require(config["boot"]["timeout"] == -1 and entry["id"] == "xnu" and
             entry["initrd"] == "Payloads/scratch-data.img", "wrong UFS menu")
     for arg in ("native-source-storage=1", "native-ufs-root=1", "data-persist=2",
-                "log=1", "dpu-scanout=0", "backlight=0", "touch=0"):
+                "log=0", "dpu-scanout=0", "backlight=0", "touch=0", "smp=0", "usb=0",
+                "vc-text=1", "native-ufs-coherent=0", "native-ufs-wb=0", "board-clock=0"):
         require([a for a in args if a.partition("=")[0] == arg.partition("=")[0]] == [arg],
                 "missing or ambiguous " + arg)
-    require(not any(a.startswith(("autoreset=", "data-reset=")) for a in args), "unsafe normal entry")
+    require(not any(a.startswith(("autoreset=", "data-reset=", "native-ufs-probe=")) for a in args)
+            and "confirm_args" not in entry, "unsafe normal entry")
+    install = config["entry"][1]
+    require(install["id"] == "install" and install["type"] == entry["type"] == "xnu"
+            and all(install[k] == entry[k] for k in ("path", "initrd", "args"))
+            and install.get("confirm") and len(install["confirm_titles"]) == 1
+            and install["confirm_args"] == ["data-reset=1"]
+            and len((entry["args"] + " data-reset=1").encode()) <= 1000,
+            "expected a separate, confirmed Data initialization entry")
     blob = (folder / "kernel.macho.vroot").read_bytes()
     require(all(blob.count(h) == 1 for h in headers), "wrong boot policies")
     print("UFS boot entry and three pinned policy headers OK")

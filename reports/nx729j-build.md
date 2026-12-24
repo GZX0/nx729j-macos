@@ -38,6 +38,25 @@ python scripts/check-nx729j-boot.py ../ufs-console.img
 
 [RamBlock](https://github.com/UniXNU/RamBlock/blob/847e7207056bd9d2b93543b43cc272fdf6ebf57d/NativeRamBlock.cpp) 对大于 2 GiB 的种子要求有效的读写存储才能写入。种子不匹配或存储为空时，普通启动不会自行初始化。[持久化窗口](https://github.com/UniXNU/RamBlock/blob/847e7207056bd9d2b93543b43cc272fdf6ebf57d/PersistOverlay.h) 包含一个头块和每页一位的位图。192 GiB Data 另占 1537 个 4 KiB 块，扣除所有保留区后剩余约 6.436 GiB。
 
+## macOS 27.3 根卷挂载实测
+
+文字控制台的普通启动项在上述 12 GB / 256 GB 真机上显示 `mount-complete volume Macintosh HD`，随后依次完成 SystemCryptex、Data、AppCryptex 挂载。设备号会随启动顺序变化，以卷 UUID 和挂载日志为准。`init (pid 1)` 发起挂载时仍可能在内核里准备用户空间，这一行不能单独证明 launchd 已执行。board.toml 的 macOS 配置已改用本次的 981 字节参数。
+
+首次普通启动出现 `NativeRamBlock: the persistent store holds no Data of this seed (header 1)`。此值表示没有 SHNGDATA 魔数，随后 Data 写请求返回 `device is not ready`。在已备份的全新安装上单次确认初始化后，下一次普通启动未再出现上述错误。不要在日常启动时重复初始化。
+
+本地脚本的其他模式仍然要求 51297977621 的原始 boot.img，各次独立打包，不能串接使用。
+
+| 参数 | 菜单与适用范围 |
+| --- | --- |
+| `--install` | 第 1 项普通启动。第 2 项再次确认后才加 `data-reset=1`，会清除现有 macOS Data。仅用于已备份的全新安装。 |
+| `--trace` | 开启进程启动和退出日志，分别使用 `data-fua=1` 和 `data-fua=0` 测试写入。两项均保留已有 Data。 |
+| `--shim-only` | 保留进程日志和两种写入模式。将 FAT 中的 373 项附加包缩为原有的单个 APFS 启动工具，关闭 GPU 附加包挂载。此模式不清除已经写入 Data 的文件。 |
+| `--snapshot` | 使用精简包，第 1 项在 UFS 启动后约 6 秒主动停机并显示内存、进程数及读取计数，第 2 项尝试多核启动。两项均使用可写 Data，主动停机存在中断写入的风险。 |
+
+实机完整附加包在直接写入配置下最后可见 `App cryptex ... stage 5, status 0`，随后黑屏。日志中还有 `NativeLegacyDisplay: display object not attached (kext 0)`。这条消息来自 [IODisplay 对象附加流程](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp)，不能据此判定黑屏原因。按上游 [App Cryptex 挂载顺序](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-app-cryptex.patch)，接下来会处理 GPU 附加包和 [APFS 启动工具](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-apfs-boot-shim.patch)。关闭 GPU 附加包挂载后，APFS 启动路径仍会导入附加包文件，因此单独测试精简包。
+
+精简包实测最后新增 `owner Data: apfs_boot_util shim stage 5, status 0`，之后黑屏。没有观察到 `exec: pid 1 launchd`。保留原有信任缓存、内核、Data 种子和三个系统卷策略。仅在该构建的 FAT32 目录和两份分配表匹配时，才缩短附加包文件、回收尾部簇并同步 FSInfo。
+
 ## 复现特定版本的内核诊断
 
 以下命令在设备仓库目录中执行。`repack-nx729j-probe.py` 仅接受 Actions 构建 51215984371 的原始 boot.img 和 51238816005 的 nx729j-menu.img，检查输入摘要、BootShim、DTB 和修改过的分块，保留 FAT 文件长度。新构建的时间戳可能改变摘要。测试配置禁用持久存储参数并移除安装项。生成的镜像留在本地，勿提交到源码库。

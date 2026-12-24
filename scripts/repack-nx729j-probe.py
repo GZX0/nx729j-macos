@@ -99,7 +99,8 @@ action = "shutdown"
     return new.ljust(len(raw), b" ")
 
 
-def patch_payload(payload, kernel=None, direct=False, manual=False, menu_builder=probe_config):
+def patch_payload(payload, kernel=None, direct=False, manual=False, menu_builder=probe_config,
+                  replace_prefix=None):
     check["check_chunks"](payload)
     count, = struct.unpack_from("<I", payload, 20)
     result = bytearray(payload[:24 + 8 * count])
@@ -116,6 +117,11 @@ def patch_payload(payload, kernel=None, direct=False, manual=False, menu_builder
         chunk = payload[off:off+length]
         block = efi.EfiDecompress(chunk, length)
         original = block
+        if replace_prefix is not None:
+            offset = index << 20
+            part = replace_prefix[offset:offset + len(block)]
+            if part:
+                block = part + block[len(part):]
         if kernel is not None:
             base = index << 20
             lo = max(base, KERNEL_OFFSET)

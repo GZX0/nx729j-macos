@@ -296,13 +296,14 @@ ramdisk_max_bytes = 199229440
 "SoftwareAES" = "build-gop-legacy-display-27.py"
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"]
-"title" = "macOS 27.3 - UFS"
+"title" = "macOS 27.3 - text console"
 "timeout" = -1
 # The macOS kernel collection, Data seed, and GPU addon (NativeMetal direct Adreno 740 Metal plugin, zlib-compressed).
 # iPadOS 17 and 26 images boot on this device with 208 MiB.
 "size_mib" = 256
-# First NX729J UFS boot uses GOP. Keep sheng panel power, radio, sensor,
-# touch and accelerated scanout paths off until validated on this board.
+# NX729J 12/256: the text console profile reached APFS mount-complete for
+# Macintosh HD, SystemCryptex, Data and AppCryptex. Keep the tablet-specific
+# clock, thermal sampling, sleep and accelerated scanout paths off for now.
 # Keep the addon for the macOS APFS mount helpers.
 # The macOS-only kernel switches (timebase-user, cs-lazy, keyboard-lone, armcpu-edge, boot-payload-release, thermal,
 # thermal-level, board-clock, acm_fastsim, vmm-hide) are built-in arguments of package/BootWatchdogPolicy.c so this
@@ -315,16 +316,18 @@ ramdisk_max_bytes = 199229440
   "-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic",
   "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1",
   "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1",
-  "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3",
-  "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=0",
-  "touch-hid=0", "touch-split=0", "buttons=0", "keyboard=1", "log=1",
-  "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=0",
+  "offline-legacy-transfer=1", "offline-legacy-phase=4", "aks=1", "aks-sls=3",
+  "aks-data-identity=2", "aks-keybag=1", "touch=0", "touch-hid=0", "touch-split=0",
+  "buttons=0", "data-persist=2", "backlight=0",
   "cpufreq=0", "dpu-scanout=0", "dpu-ubwc=0", "dpu-vblank=0", "no-lc=1",
-  "vsync=120", "vsync-fixed=1", "usb=1", "adsp=0", "audio=0",
-  "wifi=0", "apfs-boot-shim=1", "ethernet=1", "bluetooth=0", "awdl=0",
+  "vsync=120", "vsync-fixed=1", "adsp=0", "audio=0",
+  "wifi=0", "apfs-boot-shim=1", "bluetooth=0", "awdl=0",
   "als=0", "fb-half=0", "gpu-power=0", "gpu-metal=0", "fb-gpu=0",
-  "fb-bgra=1", "gpu-dcvs=0", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1",
+  "fb-bgra=1", "gpu-dcvs=0", "gpu-addon=1", "timebase-hz=24000000",
   "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=0",
+  "smp=0", "usb=0", "ethernet=0", "log=0", "native-ufs-coherent=0", "native-ufs-wb=0",
+  "native-ufs-diagnostics=1", "vc-text=1", "board-clock=0", "platform-sleep=0",
+  "cpufreq-boost=0", "thermal=0", "thermal-level=0", "boot-payload-release=0",
 ]
 
 # Signed-text fixups applied when each page passes code-signing validation:
@@ -346,7 +349,7 @@ ramdisk_max_bytes = 199229440
 ["os_overrides"."macos-27.3-26C5035r"."payload"."install"]
 "title" = "Initialize macOS Data and boot"
 "confirm" = "Erase macOS Data and initialize it from this installation seed?"
-"confirm_titles" = ["Initialize Data and boot"]
+"confirm_titles" = ["Erase Data and boot"]
 "confirm_args" = ["data-reset=1"]
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."adt"]
