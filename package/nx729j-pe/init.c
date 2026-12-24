@@ -15,6 +15,7 @@
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/sysinfo.h>
 #include <sys/utsname.h>
 #include <termios.h>
 #include <unistd.h>
@@ -51,6 +52,8 @@ static int gadget(void) {
     mkdir(G "/configs/c.1", 0700);
     mkdir(G "/functions/acm.usb0", 0700);
     if (put(G "/idVendor", "0x1d6b") || put(G "/idProduct", "0x0104") ||
+        put(G "/bDeviceClass", "0xef") || put(G "/bDeviceSubClass", "2") ||
+        put(G "/bDeviceProtocol", "1") ||
         put(G "/strings/0x409/product", "NX729J Linux PE") ||
         put(G "/strings/0x409/serialnumber", "NX729JPE")) return -1;
     if (symlink(G "/functions/acm.usb0", G "/configs/c.1/acm.usb0") && errno != EEXIST) return -1;
@@ -105,14 +108,31 @@ static void request(int tty, const char *line) {
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, "bootloader");
         return;
     }
-    if (strcmp(line, "status") && strcmp(line, "messages")) return;
+    if (strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window")) return;
     int fd = userdata();
     if (!strcmp(line, "status")) {
         struct utsname u;
         uname(&u);
-        dprintf(tty, "NXPE 1 Linux %s userdata=%s\n", u.release, fd < 0 ? "unavailable" : "matched");
+        struct sysinfo info = {0};
+        sysinfo(&info);
+        dprintf(tty, "NXPE 1 Linux %s userdata=%s uptime=%ld cpus=%ld\n",
+                u.release, fd < 0 ? "unavailable" : "matched", info.uptime, sysconf(_SC_NPROCESSORS_ONLN));
+    } else if (!strcmp(line, "window")) {
+        // Check the entire reserved window without exposing unrecognized contents.
+        const char *state = "zero";
+        for (off_t off = SIZE_BYTES - WINDOW; off < (off_t)SIZE_BYTES; off += 131072) {
+            if (fd < 0 || pread(fd, logbuf, 131072, off) != 131072) {
+                state = "unreadable";
+                break;
+            }
+            if (off == SIZE_BYTES - WINDOW && !memcmp(logbuf, "SHLOG001", 8)) state = "shlog";
+            if (!logbuf[0] && !memcmp(logbuf, logbuf + 1, 131072 - sizeof *logbuf)) continue;
+            if (!strcmp(state, "zero")) state = "nonzero";
+        }
+        dprintf(tty, "NXPE window %s\n", state);
     } else if (fd < 0 || pread(fd, logbuf, PREFIX, SIZE_BYTES - WINDOW) != PREFIX ||
                memcmp(logbuf, "SHLOG001", 8) || logbuf[2] != 5 ||
+               logbuf[3] != 168 || logbuf[6] != 0x3889ffb || logbuf[7] ||
                logbuf[8] != 8192 || logbuf[9] != 1 || logbuf[10] != 32 || logbuf[11] > 131072) {
         dprintf(tty, "NXPE no-log\n");
     } else {
