@@ -167,6 +167,17 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         for forbidden in (b"data-reset", b"autoreset", b"native-ufs-probe"):
             self.assertNotIn(forbidden, result)
 
+    def test_irq_menu_keeps_watchdog_and_only_one_experiment_per_entry(self):
+        make = self.tools["console_menu"]
+        baseline = make(self.raw, None, False, False, shim=True, window=True, watchdog=True)
+        args = set(tomllib.loads(baseline.decode())["entry"][0]["args"].split())
+        result = make(self.raw, None, False, False, shim=True, window=True, watchdog=True, irq=True)
+        first, second, power = tomllib.loads(result.decode())["entry"]
+        for e, change in ((first, "armcpu-spi-cpu=0"), (second, "native-ufs-wait=0")):
+            self.assertEqual(set(e["args"].split()), (args - {"touch-split=0", "touch-hid=0"}) | {change})
+        self.assertEqual(power["action"], "shutdown")
+        self.assertNotIn(b"data-reset", result)
+
     def test_packed_seed_identity(self):
         identify = self.tools["seed_identity"]
         header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 192 << 30, 1, 0, 8192)

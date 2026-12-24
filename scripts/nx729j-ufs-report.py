@@ -208,7 +208,8 @@ def update_prefix(payload, kernel, digest):
 
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
-                 snapshot=False, timing=False, window=False, watchdog=False):
+                 snapshot=False, timing=False, window=False, watchdog=False, irq=False):
+    require(not irq or watchdog, "interrupt comparison needs the diagnostic kernel")
     require(not watchdog or window, "watchdog needs the SMP memory window")
     require(not (snapshot or timing or window) or shim, "SMP tests need the APFS helper")
     require(not (install and (trace or shim)), "trace cannot initialize Data")
@@ -249,6 +250,13 @@ autoload=false
                 if watchdog:
                     entries = [("xnu", "SMP - watchdog log", inside + " nx-wdt=1"),
                                ("normal", "SMP - main memory", inside)]
+                    if irq:
+                        # HidInputProbe requires explicit touch-hid=1 before split
+                        # matters. Omit both unused options to stay below 1000 B.
+                        common = " ".join(a for a in inside.split()
+                                          if a not in {"touch-split=0", "touch-hid=0"}) + " nx-wdt=1"
+                        entries = [("xnu", "SMP - IRQ on CPU0", common + " armcpu-spi-cpu=0"),
+                                   ("paced", "SMP - UFS paced", common + " native-ufs-wait=0")]
             elif timing:
                 # No autoreset: uefi-watchdog=0 skips XNU takeover and leaves the
                 # firmware's watchdog unchanged. An armed timer may expire.
@@ -320,9 +328,12 @@ def main():
     modes.add_argument("--watchdog", type=Path, metavar="KERNEL",
                        help="stage an installation-matched kernel with manual watchdog diagnostics")
     parser.add_argument("--kernel-sha256", help="staged digest from the kernel build log")
+    parser.add_argument("--irq", action="store_true", help="compare boot-core SPI routing and paced UFS waits")
     args = parser.parse_args()
     if bool(args.watchdog) != bool(args.kernel_sha256):
         parser.error("--watchdog and --kernel-sha256 must be specified together")
+    if args.irq and not args.watchdog:
+        parser.error("--irq requires --watchdog")
     if args.watchdog:
         args.window = True
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
@@ -333,7 +344,7 @@ def main():
     if args.console or args.install or args.trace or shim:
         builder = partial(console_menu, install=args.install, trace=args.trace,
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
-                          watchdog=bool(args.watchdog))
+                          watchdog=bool(args.watchdog), irq=args.irq)
     payload = arm[prefix:]
     if args.watchdog:
         replacement = update_prefix(payload, args.watchdog.read_bytes(), args.kernel_sha256)

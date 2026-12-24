@@ -105,6 +105,17 @@ python tests/test_nx729j_ufs.py -v
 
 参考[同机型启动记录](https://github.com/2713385115/UniXNU-nx729j/blob/46add97d/docs/progress/BOOT-LEDGER.md)和[一加平板的菜单计时器服务](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/f28ed30f/firmware/boot-manager/UniXNULaunchDxe.c)。其他引导链的超时时间不能直接套用到当前手机。
 
+## 多核中断和存储等待对照
+
+[内核构建 51500608502](https://github.com/GZX0/nx729j-macos/actions/runs/51500608502) 的首项录像可见服务线程启动，前三次 PING 的返回值为 0，计时约为 0、2 和 4 秒。最后可见 `prng_seedctl`（PID 29）报告文件缺失并退出。约 6 秒后画面消失，未能辨认后续 PING。现有记录只能证明线程在启动初期工作，无法判定复位原因。
+
+在上面的重打包命令末尾附加 `--irq`，可从同一个原始 boot.img 和诊断内核构造两个独立的对照项。两项均保留 SMP、`nx-wdt=1` 和 Data 直接写入，触摸仍关闭。为满足命令行长度限制，移除没有启用的可选触摸参数。
+
+| 菜单项 | 相对看门狗测试的变化 |
+| --- | --- |
+| SMP - IRQ on CPU0 | [ArmCpu](https://github.com/UniXNU/ArmCpu/blob/13a27d44b1693cfe9073af6ab6264f8a307eccf7/ArmCpu.cpp) 的 `armcpu-spi-cpu=0` 将设备中断留在启动核心，保留核间中断。 |
+| SMP - UFS paced | 恢复默认中断分配，使用 [ShengUfs](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/CompletionWait.h) 的 `native-ufs-wait=0` 在短轮询之间暂停。 |
+
 ## 复现特定版本的内核诊断
 
 以下命令在设备仓库目录中执行。`repack-nx729j-probe.py` 仅接受 Actions 构建 51215984371 的原始 boot.img 和 51238816005 的 nx729j-menu.img，检查输入摘要、BootShim、DTB 和修改过的分块，保留 FAT 文件长度。新构建的时间戳可能改变摘要。测试配置禁用持久存储参数并移除安装项。生成的镜像留在本地，勿提交到源码库。
