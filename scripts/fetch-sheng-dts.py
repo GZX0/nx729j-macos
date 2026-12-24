@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Fetch only the pinned sheng DTS include closure, then compile it."""
 import concurrent.futures
+from email.utils import parsedate_to_datetime
 import hashlib
 import json
+import math
 import os
 from pathlib import Path, PurePosixPath
 import posixpath
@@ -30,11 +32,17 @@ def download(name):
         except urllib.error.HTTPError as exc:
             if attempt == 5 or exc.code not in (429, 500, 502, 503, 504):
                 raise
-            retry = exc.headers.get('Retry-After', '') if exc.headers else ''
-            if retry.isdigit():
-                if int(retry) > 300:
+            retry = exc.headers.get('Retry-After', '').strip() if exc.headers else ''
+            exc.close()
+            if retry:
+                try:
+                    delay = int(retry) if retry.isdigit() else math.ceil(
+                        parsedate_to_datetime(retry).timestamp() - time.time())
+                except (ValueError, OverflowError, OSError):
+                    delay = 0
+                if delay > 300:
                     raise
-                wait = max(wait, int(retry))
+                wait = max(wait, delay)
         except (urllib.error.URLError, TimeoutError):
             if attempt == 5:
                 raise
