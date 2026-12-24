@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Read-only NX729J PE client. Requires pyserial. Never flashes a partition."""
 import argparse
+import os
 import re
 import struct
 import time
@@ -18,7 +19,7 @@ def decode(data):
     magic, version, size, boot_id, lba, blocks, offset, count, valid = struct.unpack_from("<8sIIQQ4I", data)
     if (magic, version, size, lba, blocks, offset, count) != (b"SHLOG001", 5, 168, 0x3889ffb, 8192, 1, 32):
         raise ValueError("unexpected log geometry")
-    uptime, rounds, errors = struct.unpack_from("<3I", data, 64)
+    uptime, rounds, errors, gpt_open, gpt_last, state = struct.unpack_from("<6I", data, 64)
     mode, _, head = struct.unpack_from("<IIQ", data, 148)
     area = data[BLOCK:]
     if mode not in (0, 1) or valid > len(area) or (mode and valid != min(len(area), head)):
@@ -26,7 +27,8 @@ def decode(data):
     if mode and head > len(area):
         pivot = head % len(area)
         area = area[pivot:] + area[:pivot]
-    return f"boot={boot_id:x} uptime={uptime} rounds={rounds} errors={errors}", area[:valid]
+    return (f"boot={boot_id:x} uptime={uptime} rounds={rounds} errors={errors} "
+            f"state={state} gpt={gpt_open:x}/{gpt_last:x}"), area[:valid]
 
 
 def ask(link, command):
@@ -72,7 +74,10 @@ def main():
     parser.add_argument("--observe", type=int, default=0, help="seconds to poll Linux uptime")
     parser.add_argument("--out", type=Path, help="new private msgbuf file, outside the repository")
     parser.add_argument("--fastboot", action="store_true", help="request bootloader reboot after checks")
+    parser.add_argument("--fastboot-only", action="store_true", help="check identity and reboot without reading the log")
     args = parser.parse_args()
+    if args.fastboot_only and (args.out or args.observe or args.fastboot):
+        parser.error("--fastboot-only cannot be combined with capture or observation")
     until = time.monotonic() + args.wait
     while True:
         ports = [p for p in comports() if (p.vid, p.pid) == (0x1d6b, 0x0104)
@@ -85,6 +90,9 @@ def main():
             raise SystemExit("NX729J Linux PE serial port not found")
         time.sleep(1)
     with serial.Serial(ports[0].device, 115200, timeout=8, write_timeout=3) as link:
+        if os.name == "nt":
+            # USB CDC can deliver the whole message area before Python resumes.
+            link.set_buffer_size(rx_size=256 * 1024)
         time.sleep(0.4)
         link.reset_input_buffer()
         last, matched = status(link)
@@ -95,9 +103,9 @@ def main():
             if now < last:
                 raise SystemExit("Linux uptime decreased")
             last = now
-        if matched:
+        if matched and not args.fastboot_only:
             collect(link, args.out)
-        if args.fastboot:
+        if args.fastboot or args.fastboot_only:
             if ask(link, b"fastboot") != b"NXPE reboot\n":
                 raise SystemExit("no reboot acknowledgement")
             print("PE acknowledged reboot, verify fastboot separately")

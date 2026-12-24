@@ -4,13 +4,15 @@ Linux PE 在手机内存中运行。主机可通过 USB 查询 Linux 运行时�
 
 ## 构建与验证
 
+[实机验证的构建 51531660233](https://github.com/GZX0/nx729j-macos/actions/runs/51531660233) 使用提交 `0c851e5`。该次 PE 镜像为 42,754,048 字节，SHA-256 为 `4a75358ab7f54616468d4e5c39e91f451eb93dfb27ec333620d5f148358552f8`。新构建的时间戳可能改变摘要。
+
 在此分支的 `package.yml` 中选择 `linux-pe`。该任务不需要 Apple 文件或账户信息。下载 `nx729j-linux-pe`，核对 Actions 记录中的摘要与本地文件。解压后在仓库根目录执行：
 
 ```sh
 python scripts/check-nx729j-pe.py ../nx729j-linux-pe
 ```
 
-脚本检查下载包中的摘要、Android v4 头、ARM64 引导代码、设备树和内核配置。摘要文件与镜像来自同一构建，需独立核对构建来源。内核、设备树与静态 PID 1 均包含在 `nx729j-pe.img`。保留手机原来的 vendor_boot 和 dtbo。准备好能回到 fastboot 的按键组合和已知可用的原版 boot 镜像，再切换当前槽的 boot。不要将 PE 写到 userdata、vendor_boot 或 dtbo。
+脚本检查下载包中的摘要、Android v4 头、ARM64 引导代码、设备树、内核配置和内嵌 initramfs。摘要文件与镜像来自同一构建，需独立核对构建来源。内核、设备树与静态 PID 1 均包含在 `nx729j-pe.img`。保留手机原来的 vendor_boot 和 dtbo。准备好能回到 fastboot 的按键组合和已知可用的原版 boot 镜像，再切换当前槽的 boot。不要将 PE 写到 userdata、vendor_boot 或 dtbo。
 
 ## 从主机检查
 
@@ -42,6 +44,16 @@ python scripts/nx729j-pe.py --out ../private-msgbuf.txt --fastboot
 ```
 
 PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽位和缓存。工具支持线性和环形消息。核对 boot ID、运行时长、轮次及错误计数，避免将残留日志误当作最新启动。若未找到日志，工具不会创建空文件。没有 USB 连接或复位未生效时，手动回到 fastboot。
+
+若串口读取不完整，保留 PE，重新读取到新文件并核对摘要。已经保存日志时可用 `python scripts/nx729j-pe.py --fastboot-only` 单独请求重启，无需再次传输消息区。收到确认后仍须通过 `fastboot devices` 检查实际模式。
+
+## 实机结果
+
+最初的内核将 `PHY_QCOM_QMP_COMBO` 编成模块，内嵌的 initramfs 没有模块。只保留 USB 2.0 PHY 的对照镜像卡在 DWC3 控制器软复位，返回 -110。恢复两路 PHY 引用并内建组合 PHY 后，Windows 识别 CDC ACM，Linux 6.18.66+ 报告 8 核在线，运行到 282 秒仍能响应，并通过 USB 命令成功回到 fastboot。测试仅切换 boot_a。
+
+第 2 项 macOS 测试在黑屏后读回 77,235 字节消息，三次完整回读的摘要一致。写入器记录了 3 轮，最后一轮距写入器启动 4 秒，写入错误为 0。该时间与系统总运行时间不同。最后可见第 4 次看门狗 PING 在 6005 ms 返回 0，NXRUN 在 4015 ms 报告 72 个进程、8806 次根卷读取、51 页持久化写入及零累计读写错误。两个计时器起点不同。
+
+`prng_seedctl` 非零退出后，launchd 仍然报告 `Early boot complete. Continuing system boot.`，随后执行了 `watchdogd`、`launchservicesd` 和 `logd_helper` 等。日志中存在显示对象未挂接的提示，没有确认 WindowServer、登录界面或崩溃原因。下一轮应缩短记录间隔，覆盖最后一次成功写入到黑屏之间的时间。
 
 ## 参考
 

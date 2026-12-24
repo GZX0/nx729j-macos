@@ -4,11 +4,49 @@ import argparse
 import hashlib
 from pathlib import Path
 import struct
+import zlib
 
 
 def require(ok, reason):
     if not ok:
         raise ValueError(reason)
+
+
+def check_init(img):
+    # Check the embedded archive itself. A valid kernel config alone doesn't
+    # guarantee the intended PID 1 was actually linked into this Image.
+    at = 4096 + 0x200000
+    while (at := img.find(b"\x1f\x8b\x08", at)) >= 0:
+        stream = zlib.decompressobj(31)
+        try:
+            data = stream.decompress(img[at:at + (2 << 20)], 2 << 20)
+        except zlib.error:
+            data = b""
+        at += 3
+        if not stream.eof or not data.startswith(b"070701"):
+            continue
+        pos = 0
+        entries = {}
+        while data[pos:pos+6] == b"070701":
+            fields = [int(data[i:i+8], 16) for i in range(pos+6, pos+110, 8)]
+            end = pos + 110 + fields[11]
+            require(fields[11] > 0 and end <= len(data) and data[end-1] == 0, "bad cpio name")
+            name = data[pos+110:end-1]
+            require(name not in entries, "duplicate cpio entry")
+            start = (end + 3) & ~3
+            pos = (start + fields[6] + 3) & ~3
+            require(pos <= len(data), "truncated cpio")
+            entries[name] = fields, data[start:start + fields[6]]
+        expected = {b"dev", b"proc", b"sys", b"dev/console", b"init", b"TRAILER!!!"}
+        require(set(entries) == expected and not any(data[pos:]), "unexpected cpio layout")
+        require(entries[b"dev/console"][0][9:11] == [5, 1], "wrong console")
+        meta, init = entries[b"init"]
+        require(meta[1] == 0o100755 and init[:6] == b"\x7fELF\x02\x01" and
+                init[18:20] == b"\xb7\x00", "missing ARM64 init")
+        for marker in (b"NXPE messages", b"NXPE USB retry", b"/dev/ttyGS0", b"SHLOG001"):
+            require(marker in init, f"missing PE marker {marker!r}")
+        return
+    raise ValueError("no embedded PE initramfs")
 
 
 def check(folder):
@@ -41,6 +79,7 @@ def check(folder):
     tree = bytes(arm[0x40000:0x40000 + length])
     for marker in (b"nubia,nx729j\0", b"qcom,sm8550\0", b"peripheral\0", b"ufshc@1d84000\0"):
         require(marker in tree, f"missing DTB marker {marker!r}")
+    check_init(img)
     print(f"NX729J PE v4, {len(img)} bytes, DTB {length} bytes, SHA256 {hashlib.sha256(img).hexdigest()}")
 
 

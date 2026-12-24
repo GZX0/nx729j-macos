@@ -1,6 +1,6 @@
 # 红魔 8 Pro · NX729J · UniXNU
 
-本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机在精简附加包和 SMP 配置下已执行 macOS 27.3 的 `launchd`，完成第二阶段挂载，最后可见 `prng_seedctl`（PID 29）。启动仍会黑屏，尚未验证登录界面和桌面。
+本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机通过 Linux PE 读回了 macOS 27.3 的启动日志。第二阶段挂载完成后，`launchd` 已报告 `Early boot complete`，后续记录到 `logd_helper`（PID 105）。启动仍会黑屏，尚未验证登录界面和桌面。
 
 - [构建与启动诊断](reports/nx729j-build.md)
 - [Linux PE 与 USB 日志读取](reports/nx729j-pe.md) 用于在下一次启动时读取 XNU 已保存的内核消息。
