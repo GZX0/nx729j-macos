@@ -7,13 +7,13 @@ cd port
 export WORK=$PWD ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu-
 out=$PWD/out
 mkdir -p "$out" stock_dtb
-aarch64-linux-gnu-gcc -Os -static -Wall -Wextra -Werror "$here/init.c" -o "$out/init"
+aarch64-linux-gnu-gcc -Os -static -Wall -Wextra -Werror "$here/init.c" -o "$out/pe-init"
 cat > "$out/init.list" <<EOF
 dir /dev 0755 0 0
 dir /proc 0555 0 0
 dir /sys 0555 0 0
 nod /dev/console 0600 0 0 c 5 1
-file /init $out/init 0755 0 0
+file /init $out/pe-init 0755 0 0
 EOF
 cp kernel/config/nx729j_server_defconfig "$out/.config"
 cfg=(linux/scripts/config --file "$out/.config")
