@@ -1,6 +1,20 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -2604,7 +2604,8 @@
+@@ -2601,10 +2601,22 @@
+         NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
+         const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
+         OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
++        // IODisplay can be abstract. Keep the existing EDID-only attach
++        // contract, with no start(), registration, or panel hardware access.
++        unsigned nxPanel=0;
++        if(!object && loaded==kOSReturnSuccess &&
++           PE_parse_boot_argn("nx-panel",&nxPanel,sizeof(nxPanel)) && nxPanel==1) {
++            object=OSMetaClass::allocClassWithName("AppleDisplay");
++            const bool compatible=object && object->metaCast("IODisplay");
++            IOLog("NXPANEL AppleDisplay alloc=%u compatible=%u\n",
++                  unsigned(object!=nullptr),unsigned(compatible));
++            if(!compatible) { OSSafeReleaseNULL(object); }
++        }
          IOService *display=OSDynamicCast(IOService,object);
          OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
          bool attached=false;
@@ -10,7 +24,7 @@
              const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
              display->setProperty("IODisplayEDID",edid);
              display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
-@@ -2612,6 +2613,11 @@
+@@ -2612,6 +2624,11 @@
              display->setName("NativeDisplay");
              attached=display->attach(self);
          }
