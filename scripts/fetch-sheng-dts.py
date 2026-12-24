@@ -9,6 +9,8 @@ import posixpath
 import re
 import subprocess
 import shutil
+import time
+import urllib.error
 import urllib.request
 
 COMMIT = '42f3b40c702abbc37c3a04c95af008cd283aeaf3'
@@ -19,10 +21,31 @@ BOARD = 'arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts'
 INCLUDE = re.compile(r'^\s*#\s*include\s*([<"])([^>"\n]+)[>"]', re.M)
 
 
+def download(name):
+    for attempt in range(6):
+        wait = 5 * 2**attempt
+        try:
+            with urllib.request.urlopen(BASE + name, timeout=30) as response:
+                return response.read()
+        except urllib.error.HTTPError as exc:
+            if attempt == 5 or exc.code not in (429, 500, 502, 503, 504):
+                raise
+            retry = exc.headers.get('Retry-After', '') if exc.headers else ''
+            if retry.isdigit():
+                if int(retry) > 300:
+                    raise
+                wait = max(wait, int(retry))
+        except (urllib.error.URLError, TimeoutError):
+            if attempt == 5:
+                raise
+        print(f'Retrying DTS {name} in {wait}s', flush=True)
+        time.sleep(wait)
+
+
 def fetch(name):
     destination = ROOT / name
     if not destination.exists() and not destination.is_symlink():
-        data = urllib.request.urlopen(BASE + name, timeout=30).read()
+        data = download(name)
         destination.parent.mkdir(parents=True, exist_ok=True)
         destination.write_bytes(data)
     data = (os.readlink(destination).encode() if destination.is_symlink()
@@ -48,7 +71,7 @@ def fetch(name):
 if __name__ == '__main__':
     pending = {BOARD}
     hashes = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
         while pending:
             results = list(executor.map(fetch, sorted(pending)))
             pending = set()
