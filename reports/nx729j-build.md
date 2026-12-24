@@ -116,6 +116,16 @@ python tests/test_nx729j_ufs.py -v
 | SMP - IRQ on CPU0 | [ArmCpu](https://github.com/UniXNU/ArmCpu/blob/13a27d44b1693cfe9073af6ab6264f8a307eccf7/ArmCpu.cpp) 的 `armcpu-spi-cpu=0` 将设备中断留在启动核心，保留核间中断。 |
 | SMP - UFS paced | 恢复默认中断分配，使用 [ShengUfs](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/CompletionWait.h) 的 `native-ufs-wait=0` 在短轮询之间暂停。 |
 
+两项均在进入用户空间后黑屏。第 1 项最后可见 `tzinit`，第 2 项最后可见 `systemstats_boot` 退出状态 0，且有 `NXWDT t=6004ms ping=4 rc=0 hz=19200000`。从绿色交接标记到黑屏分别约 13.7 秒和 15 秒。两项都没能确认黑屏的触发条件。
+
+## 观察系统是否还在调度
+
+使用带 `NXRUN` 的内核时，在本地重打包命令中用 `--progress` 代替 `--irq`。该选项会检查采样器标记并恢复默认设备中断分配和 UFS 等待方式。它从存储启动时开始采样，独立于看门狗服务线程，不启用 UFS 日志写入。
+
+- `NXRUN` 约每 250 毫秒记录一次，最多 120 次。`ms` 从采样线程运行开始，`p` 为进程数，`free` 为空闲页数，`irq` 为 UFS 中断计数，`r` 为根卷读取计数，`w` 为持久化写入页计数，`err` 依次为根卷读取失败和持久化错误累计数。
+- `NXWDT` 的计时起点是服务线程开始执行。记录每次 PING 前的 STATUS 结果和原始 x2 返回值，两条日志的绝对时间起点不同。屏幕不更新也可能源自控制台停止刷新。
+- 第 2 项额外设置 `timebase-user=0`，通过内核读取时间。两项都保留 24 MHz 的系统时间基准。参见[上游用户态计时实现](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/timebase-user-scaled-read.patch)。
+
 ## 复现特定版本的内核诊断
 
 以下命令在设备仓库目录中执行。`repack-nx729j-probe.py` 仅接受 Actions 构建 51215984371 的原始 boot.img 和 51238816005 的 nx729j-menu.img，检查输入摘要、BootShim、DTB 和修改过的分块，保留 FAT 文件长度。新构建的时间戳可能改变摘要。测试配置禁用持久存储参数并移除安装项。生成的镜像留在本地，勿提交到源码库。

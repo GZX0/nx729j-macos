@@ -178,6 +178,20 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(power["action"], "shutdown")
         self.assertNotIn(b"data-reset", result)
 
+    def test_progress_control_only_switches_user_time_reads(self):
+        make = self.tools["console_menu"]
+        result = make(self.raw, None, False, False, shim=True, window=True, watchdog=True, progress=True)
+        first, second, power = tomllib.loads(result.decode())["entry"]
+        self.assertEqual(second["args"], first["args"] + " timebase-user=0")
+        self.assertLessEqual(len(second["args"]), 1000)
+        self.assertTrue({"nx-run=1", "nx-wdt=1", "timebase-hz=24000000", "data-fua=1",
+                         "data-persist=2", "log=0", "smp=1"} <= set(first["args"].split()))
+        self.assertEqual(power["action"], "shutdown")
+        for arg in (b"data-reset", b"autoreset", b"native-ufs-probe", b"armcpu-spi-cpu", b"native-ufs-wait"):
+            self.assertNotIn(arg, result)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, shim=True, window=True, watchdog=True, irq=True, progress=True)
+
     def test_packed_seed_identity(self):
         identify = self.tools["seed_identity"]
         header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 192 << 30, 1, 0, 8192)
