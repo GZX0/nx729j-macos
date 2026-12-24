@@ -38,6 +38,13 @@ def seed_size(path):
     return size
 
 
+def store_bytes(gib):
+    # RamBlock/PersistOverlay.h windowBlocks: header, bitmap, then Data.
+    pages = gib * GIB // 4096
+    bitmap = (pages + 32767) // 32768
+    return (1 + bitmap + pages) * 4096
+
+
 def layout(board, gib, seed=None):
     spec = board["userdata"]
     if spec["lba_bytes"] != 4096 or not 3 <= gib <= 1024:
@@ -50,9 +57,9 @@ def layout(board, gib, seed=None):
         raise ValueError("invalid UFS log/export reserve")
     # ShengUfs/NativeUfs.cpp refuses the store if fewer than 1024 blocks remain.
     root = root_size()
-    spare = capacity - root - 1024 * 4096 - reserve * MIB - gib * GIB
+    spare = capacity - root - 1024 * 4096 - reserve * MIB - store_bytes(gib)
     if spare < 0:
-        raise ValueError(f"Data {gib} GiB overlaps root or reserve by {-spare / GIB:.3f} GiB")
+        raise ValueError(f"Data {gib} GiB overlaps root or reserve by {-spare} bytes")
     if seed is not None:
         actual = seed_size(seed)
         if actual != gib * GIB:

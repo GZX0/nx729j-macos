@@ -18,6 +18,26 @@ python3 device/scripts/check-nx729j-boot.py out/nx729j-menu.img
 
 保留红魔的厂商 UFSDxe。即使启动载荷全部驻留 RAM，厂商 PIL 在显示菜单前仍需要从分区读取固件。缺少该驱动时可能出现 `pil-abl Failed to read from partition`，随后在进入 UniXNU 之前停止。启动镜像检查器会拒绝缺少该组件的镜像。
 
+## 12 GB / 256 GB 实机的 UFS 读取结果
+
+在 [51297977621](https://github.com/GZX0/nx729j-macos/actions/runs/51297977621) 的内核上，保留 UFSDxe 并应用 SMMU 交接修复后，探针 11 显示 `manifest status=0 windows=3`。前两个窗口都返回 `read=1`。本次的 OS、SystemOS 和 App 是裸 APFS 容器，容器超级块在偏移 32 处有 `NXSB`，无需在偏移 512 处出现 GPT 签名。
+
+探针 12 显示 `published=3 reads=397 failures=0 media=6`。屏幕上的三个系统卷 UUID 与 26C5035r 策略一致。Data 也有独立的卷 UUID。[ShengUfs](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/NativeUfs.cpp) 在报告末尾主动调用 panic。此次读取结果仅证明已发现卷，尚不能确认根卷挂载、Data 写入或 launchd 启动。
+
+去掉探针后，原始启动配置和单核配置都在 DarwinBoot 交接画面之后黑屏。主机随后枚举到 `19D2:0112`。仅凭 USB 标识无法判断复位原因。单核配置已关闭 USB、UFS WriteBooster 和 UFS 一致性路径，仍复现问题。
+
+以下工具仅接受上述构建的原始本地 boot.img，依赖 `uefi_firmware==1.17`。输出含有与本次安装配套的私有数据，请放在仓库外。它只修改 FAT 内的菜单，拒绝覆盖已有输出。
+
+```sh
+python scripts/nx729j-ufs-report.py ../boot.img ../ufs-report.img
+python scripts/nx729j-ufs-report.py ../boot.img ../ufs-console.img --console
+python scripts/check-nx729j-boot.py ../ufs-console.img
+```
+
+默认生成的报告菜单关闭 Data 持久化和日志写入。`--console` 的首项使用 [vc-text=1](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-verbose-text-console.patch) 显示内核日志，保留 GOP 和可写 Data，关闭平板的时钟、调频增强、温度探测、睡眠和启动载荷回收。另两项使用探针 13，在启动 UFS 后约 3 或 12 秒显示内存、进程数和读取计数并主动停止。这两项关闭 Data 持久化和日志，不能用于验证 Data 写入。菜单没有清除 Data 的选项。
+
+[RamBlock](https://github.com/UniXNU/RamBlock/blob/847e7207056bd9d2b93543b43cc272fdf6ebf57d/NativeRamBlock.cpp) 对大于 2 GiB 的种子要求有效的读写存储才能写入。种子不匹配或存储为空时，普通启动不会自行初始化。[持久化窗口](https://github.com/UniXNU/RamBlock/blob/847e7207056bd9d2b93543b43cc272fdf6ebf57d/PersistOverlay.h) 包含一个头块和每页一位的位图。192 GiB Data 另占 1537 个 4 KiB 块，扣除所有保留区后剩余约 6.436 GiB。
+
 ## 复现特定版本的内核诊断
 
 以下命令在设备仓库目录中执行。`repack-nx729j-probe.py` 仅接受 Actions 构建 51215984371 的原始 boot.img 和 51238816005 的 nx729j-menu.img，检查输入摘要、BootShim、DTB 和修改过的分块，保留 FAT 文件长度。新构建的时间戳可能改变摘要。测试配置禁用持久存储参数并移除安装项。生成的镜像留在本地，勿提交到源码库。

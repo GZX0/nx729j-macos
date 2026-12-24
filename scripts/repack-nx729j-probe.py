@@ -99,7 +99,7 @@ action = "shutdown"
     return new.ljust(len(raw), b" ")
 
 
-def patch_payload(payload, kernel=None, direct=False, manual=False):
+def patch_payload(payload, kernel=None, direct=False, manual=False, menu_builder=probe_config):
     check["check_chunks"](payload)
     count, = struct.unpack_from("<I", payload, 20)
     result = bytearray(payload[:24 + 8 * count])
@@ -128,7 +128,7 @@ def patch_payload(payload, kernel=None, direct=False, manual=False):
         if start >= 0:
             # The source SHA pins the layout. Keep the FAT chain and file size unchanged.
             end = block.index(b"\0", start)
-            block = block[:start] + probe_config(block[start:end], title, direct, manual) + block[end:]
+            block = block[:start] + menu_builder(block[start:end], title, direct, manual) + block[end:]
             changed += 1
         if block != original:
             chunk = efi.EfiCompress(block, len(block))
