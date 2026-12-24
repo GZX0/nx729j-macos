@@ -1,0 +1,65 @@
+#!/usr/bin/env python3
+"""Build-side helpers for a kernel-only update. Run from the pinned UniXNU tree."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import uuid
+
+
+def bind(config, identity):
+    if not identity or str(uuid.UUID(identity)).upper() != identity or not uuid.UUID(identity).int:
+        raise ValueError("NX729J_DATA_UUID must be the uppercase APFS Data volume UUID")
+    text, count = re.subn(r'^CONFIG_XNU_OWNER_DATA_VOLUME_UUID=.*$',
+                          f'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="{identity}"',
+                          config.read_text(), flags=re.M)
+    if count != 1:
+        raise ValueError("expected one Data UUID setting")
+    config.write_text(text)
+
+
+def stage(ctx, kernel, payload):
+    spec = ctx.board['payload']
+    if not spec.get('panic_screen') or spec.get('entry_probe_reset_delay'):
+        raise ValueError("expected panic screen without timed reset")
+    src = ctx.work / 'kernel/kernel.macho'
+    data = src.read_bytes()
+    identity = ctx.need_config()['XNU_OWNER_DATA_VOLUME_UUID'].encode()
+    if data.count(identity) != 1 or any(marker not in data for marker in (
+            b'_source_corecrypto14_bootstrap\0', b'NX729J UFS route changed before handoff',
+            b'NXWDT t=', b'NXMON t=')):
+        raise ValueError("kernel does not match this installation or diagnostic build")
+    dest = Path('nx729j.macho').resolve()
+    shutil.copyfile(src, dest)
+    # Match scripts/unixnu/payload.py at the pinned revision, without building a Data disk.
+    line = payload.check_args(spec['kernel_args'])
+    args = ' '.join([line, *spec.get('install', {}).get('confirm_args', [])])
+    subprocess.run([sys.executable, 'scripts/patch-xnu-entry-probe.py', dest,
+                    '--panic-screen', '--no-reset'], cwd=ctx.tree, check=True,
+                   env=dict(os.environ, UNIXNU_UEFI=str(Path('../uefi-sheng').resolve())))
+    subprocess.run([sys.executable, 'scripts/seal-source-crypto-kernel.py', dest,
+                    '--kernel-args', args], cwd=ctx.tree, check=True,
+                   env=dict(os.environ, **kernel.version_env({}, ctx)))
+    print("Staged kernel SHA256", hashlib.sha256(dest.read_bytes()).hexdigest())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=['bind', 'stage'])
+    action = parser.parse_args().action
+    sys.path.insert(0, str(Path('scripts').resolve()))
+    from unixnu import cli, kernel, payload
+    from unixnu.config import Context
+    ctx = Context(cli.parser().parse_args(['build', 'kernel', '-D', '../device', '--os', 'macos-27']))
+    if action == 'bind':
+        bind(ctx.config_path, os.environ.get('NX729J_DATA_UUID'))
+    else:
+        stage(ctx, kernel, payload)
+
+
+if __name__ == '__main__':
+    main()

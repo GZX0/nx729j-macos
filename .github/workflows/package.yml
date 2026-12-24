@@ -6,7 +6,7 @@ on:
       target:
         description: "Menu test uses Linux and needs no Apple inputs"
         type: choice
-        options: ["menu", "macos", "root", "install"]
+        options: ["menu", "macos", "root", "install", "kernel"]
         default: "menu"
       boot_runner:
         description: "macOS boot builder (15 uses Xcode 26.3)"
@@ -117,7 +117,7 @@ jobs:
           if-no-files-found: error
           path: root.img.zst.age
   package:
-    if: inputs.target == 'macos' || inputs.target == 'install'
+    if: inputs.target == 'macos' || inputs.target == 'install' || inputs.target == 'kernel'
     runs-on: ${{ inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 360
     env:
@@ -181,6 +181,7 @@ jobs:
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
       - name: prepare macOS data seed
+        if: inputs.target != 'kernel'
         working-directory: UniXNU
         run: |
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
@@ -203,6 +204,12 @@ jobs:
           subprocess.run(['sudo', 'chown', str(os.getuid()), seed], check=True)
           PY
           python3 "$CHECK" --seed "$OUT/runtime/data.dbr"
+      - name: Bind kernel to the existing installation
+        if: inputs.target == 'kernel'
+        working-directory: UniXNU
+        env:
+          NX729J_DATA_UUID: ${{ secrets.NX729J_DATA_UUID }}
+        run: python3 ../device/scripts/nx729j-kernel.py bind
       - name: fetch ath12k / mac80211 / cfg80211 sources
         run: |
           python3 device/drivers/Ath12kWifi/tools/fetch-sources.py && exit 0
@@ -220,8 +227,26 @@ jobs:
           ls device/scripts/extract-files.py 2>/dev/null && python3 device/scripts/extract-files.py || echo "no extract-files.py"
       - name: build images
         working-directory: device
+        env:
+          NX729J_KERNEL_ONLY: ${{ inputs.target == 'kernel' && '1' || '0' }}
         run: scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
+      - name: Stage kernel with the upstream panic screen and integrity seal
+        if: inputs.target == 'kernel'
+        working-directory: UniXNU
+        run: |
+          python3 ../device/scripts/nx729j-kernel.py stage
+          set -o pipefail
+          zstd -T0 -3 -c nx729j.macho | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/kernel.zst.age"
+      - uses: actions/upload-artifact@v4
+        if: inputs.target == 'kernel'
+        with:
+          name: nx729j-kernel
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: kernel.zst.age
       - name: Verify UFS menu, boot transport and root policy inputs
+        if: inputs.target != 'kernel'
         run: |
           cd UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos
           python3 "$GITHUB_WORKSPACE/device/scripts/check-nx729j-boot.py" boot/boot.img
@@ -233,6 +258,7 @@ jobs:
           tar -cf - boot/boot.img runtime/data.dbr package.manifest.json kernel/kernel.macho |
             zstd -T0 -3 | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/boot.tar.zst.age"
       - uses: actions/upload-artifact@v4
+        if: inputs.target != 'kernel'
         with:
           name: nx729j-macos-27-images
           retention-days: 1

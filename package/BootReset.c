@@ -2,6 +2,7 @@
 // Board power transitions and opt-in reset diagnostics. Normal macOS shutdown
 // uses the platform callback; BootLog arguments control diagnostic reset paths.
 #include <kern/thread.h>
+#include <kern/misc_protos.h>
 #include <machine/machine_routines.h>
 #include <string.h>
 #include <IOKit/IOLib.h>
@@ -149,6 +150,7 @@ volatile int32_t boot_reset_wdt_stats[4];   // [0] status call result, [1] set-t
 static uint32_t wdt_deadline;
 static unsigned wdt_stopped;
 static unsigned wdt_pinging;   // 1 while wdt_thread pings
+static unsigned wdt_trace;
 void boot_reset_watchdog_stop(void) {
   __atomic_store_n(&wdt_stopped, 1, __ATOMIC_RELEASE);
 }
@@ -162,12 +164,18 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   thread_set_thread_name(current_thread(), "boot_watchdog");
   uint64_t f = 0; __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f)); if (!f) f = 19200000;
   const uint64_t start = watchdog_ticks();
+  unsigned samples = 0;
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
-    smc2(BR_WDT_PING, 0, 0, NULL);
+    const int32_t rc = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
     boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
-    IOSleep(10000);
+    if (wdt_trace && samples < 24) {
+      const uint64_t elapsed = (watchdog_ticks() - start) * 1000 / f;
+      printf("NXWDT t=%llums ping=%u rc=%d hz=%llu\n", (unsigned long long)elapsed,
+             ++samples, rc, (unsigned long long)f);
+    }
+    IOSleep(wdt_trace ? 2000 : 10000);
   }
   __atomic_store_n(&wdt_pinging, 0, __ATOMIC_RELEASE);
 }
@@ -204,9 +212,12 @@ int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   uint64_t since = 0;
   const int64_t status = (int64_t)smc2(BR_WDT_STATUS, 0, 0, &since);
   boot_reset_wdt_stats[0] = (int32_t)status;
-  if (status != 0) {snprintf(text, cap, "watchdog: status %lld, not armed", (long long)status); return 1;}
-  uint32_t inherited = 0;
+  uint32_t inherited = 0, trace = 0;
   PE_parse_boot_argn("uefi-watchdog", &inherited, sizeof inherited);
+  PE_parse_boot_argn("nx-wdt", &trace, sizeof trace);
+  wdt_trace = trace == 1 && inherited == 1 && !deadline;
+  if (wdt_trace) printf("NXWDT status=%lld x2=%llu\n", (long long)status, (unsigned long long)since);
+  if (status != 0) {snprintf(text, cap, "watchdog: status %lld", (long long)status); return 1;}
   if (inherited) {
     boot_reset_wdt_stats[1] = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
   } else {
@@ -220,8 +231,8 @@ int boot_reset_watchdog(uint32_t deadline, char *text, unsigned cap) {
   thread_t thread;
   if (kernel_thread_start_priority(wdt_thread, NULL, MAXPRI_KERNEL, &thread) != KERN_SUCCESS) {snprintf(text, cap, "watchdog: no thread"); return 3;}
   thread_deallocate(thread);
-  snprintf(text, cap, "watchdog: armed=1 inherited=%u timeout=%u ms deadline=%us last-ping=%llu ms", inherited,
-           BR_WDT_TIMEOUT_MS, deadline, (unsigned long long)since);
+  snprintf(text, cap, "watchdog: thread started inherited=%u deadline=%us status-x2=%llu", inherited,
+           deadline, (unsigned long long)since);
   return 0;
 }
 

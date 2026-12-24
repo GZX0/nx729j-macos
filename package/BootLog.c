@@ -3446,24 +3446,39 @@ void boot_log_panic_record(const char *format, va_list *args, unsigned long call
 
 // EARLY_BOOT takes over the firmware watchdog before memory adoption and IOKit startup.
 // autoreset sets a ping deadline; the firmware's bootloader reboot reason persists across the handoff.
+static int nx_trace_active, nx_probe_rc, nx_service_rc;
 static void boot_reset_arm(void) {
   static int armed;
-  uint32_t autoreset = 0, inherited = 0;
+  uint32_t autoreset = 0, inherited = 0, trace = 0;
   if (armed) return;
   armed = 1;
   PE_parse_boot_argn("autoreset", &autoreset, sizeof autoreset);
   PE_parse_boot_argn("uefi-watchdog", &inherited, sizeof inherited);
-  if ((autoreset || inherited) && &boot_reset_probe &&
-      boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) == 0) {
+  PE_parse_boot_argn("nx-wdt", &trace, sizeof trace);
+  if (!autoreset && !inherited) return;
+  int probe = &boot_reset_probe ? boot_reset_probe(boot_log_reset_probe_text, sizeof boot_log_reset_probe_text) : -1;
+  // Only the unattended bootloader marker needs a writable PMIC cell.
+  // On a manual NX729J run the inherited path only queries and pings Gunyah.
+  const int manual_trace = trace == 1 && inherited == 1 && !autoreset;
+  if (manual_trace) printf("NXWDT probe=%d %s\n", probe, boot_log_reset_probe_text);
+  if (probe == 0 || manual_trace) {
     if (autoreset && &boot_reset_mark_bootloader) boot_reset_mark_bootloader(boot_log_reset_mark, sizeof boot_log_reset_mark);
-    if (&boot_reset_watchdog) boot_reset_watchdog(autoreset ? autoreset + 30 : 0, boot_log_reset_watchdog, sizeof boot_log_reset_watchdog);
+    int rc = &boot_reset_watchdog ? boot_reset_watchdog(autoreset ? autoreset + 30 : 0,
+        boot_log_reset_watchdog, sizeof boot_log_reset_watchdog) : -1;
+    if (manual_trace) {
+      nx_probe_rc = probe;
+      nx_service_rc = rc;
+      __atomic_store_n(&nx_trace_active, 1, __ATOMIC_RELEASE);
+      printf("NXWDT service=%d %s\n", rc, boot_log_reset_watchdog);
+    }
   }
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, boot_reset_arm);
 
 // Called by the board page's monitor once a second; starts the writer the first time when log=1.
 void boot_log_tick(unsigned now) {
-  (void)now;
+  if (now < 45 && __atomic_load_n(&nx_trace_active, __ATOMIC_ACQUIRE))
+    printf("NXMON t=%u probe=%d service=%d\n", now, nx_probe_rc, nx_service_rc);
   if (boot_log_started) return;
   boot_log_started = 1;
   // The first tick also attempts watchdog setup when the startup hook has not run.

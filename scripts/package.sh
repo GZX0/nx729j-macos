@@ -252,6 +252,11 @@ RELEASE_ARGS=(release -D "$DEVICE" --os "$OS_ARG" --gpu-backend "$GPU_BACKEND")
 [ -n "$UEFI_ARG" ] && RELEASE_ARGS+=(--uefi "$UEFI_ARG")
 [ "$INIT_DATA" = 1 ] && RELEASE_ARGS+=(--init-data)
 [ ${#EXTRA_ARGS[@]} -gt 0 ] && RELEASE_ARGS+=("${EXTRA_ARGS[@]}")
+if [ "${NX729J_KERNEL_ONLY:-0}" = 1 ]; then
+  [ "$OS_ARG" = macos-27 ] && [ "$PAGE_SIZE_LABEL" = 16k ] && [ "$INIT_DATA" = 0 ] || exit 2
+  RELEASE_ARGS=(build kernel -D "$DEVICE" --os "$OS_ARG")
+  [ -n "$UEFI_ARG" ] && RELEASE_ARGS+=(--uefi "$UEFI_ARG")
+fi
 
 if [ "$DRY_RUN" = 1 ]; then
   echo "device:        $DEVICE"
