@@ -8,6 +8,7 @@ from pathlib import Path
 import runpy
 import struct
 import tomllib
+import uuid
 import zlib
 
 repack = runpy.run_path(str(Path(__file__).with_name("repack-nx729j-probe.py")))
@@ -132,8 +133,83 @@ def shim_prefix(payload):
     return bytes(fat)
 
 
+def seed_identity(seed):
+    """Read the single APFS volume identity using the upstream packed ramdisk layout."""
+    magic, version, block, size, count = struct.unpack_from("<8sIIQQ", seed)
+    pos = 32 + count * 16
+    require((magic, version, block, size) == (b"DBRDISK1", 1, 4096, 192 << 30)
+            and pos <= len(seed), "wrong Data seed header")
+    ids = set()
+    for i in range(count):
+        offset, length = struct.unpack_from("<QQ", seed, 32 + 16*i)
+        require(not (offset % block or length % block) and offset + length <= size
+                and pos + length <= len(seed), "bad Data extent")
+        for start in range(pos, pos + length, block):
+            if seed[start+32:start+36] == b"APSB":
+                ids.add(uuid.UUID(bytes=bytes(seed[start+240:start+256])))
+        pos += length
+    require(pos == len(seed) and len(ids) == 1 and all(u.int for u in ids), "bad Data UUID")
+    return str(ids.pop()).upper()
+
+
+def replace_kernel(fat, kernel, digest):
+    """Replace the pinned kernel, keeping every other file in its original clusters."""
+    require(hashlib.sha256(kernel).hexdigest() == digest, "staged kernel SHA256 mismatch")
+    require(kernel[:16] == bytes.fromhex("cffaedfe0c000001020000c00c000000")
+            and all(s in kernel for s in (b"NXWDT t=", b"NXMON t=", b"_source_corecrypto14_bootstrap\0",
+                                          b"NX729J UFS route changed before handoff")),
+            "not the staged NX729J diagnostic kernel")
+    identity = seed_identity(fat[15802368:15802368+21774496]).encode()
+    require(kernel.count(identity) == 1, "kernel and Data seed do not match")
+    write_kernel_extent(fat, kernel)
+
+
+def write_kernel_extent(fat, kernel):
+    entry, first, old_end, extra, cluster = 1067616, 17844, 90636, 90639, 2048
+    base = 1060864
+    old = (old_end - first) * cluster
+    start = base + (first-2) * cluster
+    require(fat[entry:entry+11] == b"KERNEL~1MAC"
+            and struct.unpack_from("<HI", fat, entry+26) == (first, old)
+            and hashlib.sha256(fat[start:start+old]).hexdigest() ==
+            "2ca4e7ce5cede76c4b86748c1026fb795fecae5957431a2dacb4c5c134c4910a",
+            "unexpected original kernel")
+    require(abs(len(kernel) - old) <= 4 << 20, "unexpected kernel size change")
+    needed = (len(kernel) + cluster - 1) // cluster
+    delta = needed - old // cluster
+    # The root policies and menu occupy the three clusters after the kernel.
+    chain = list(range(first, min(old_end, first + needed))) + list(range(extra, extra + delta))
+    require(fat[16384:538624] == fat[538624:1060864], "FAT copies differ")
+    for table in (16384, 538624):
+        links = list(struct.unpack_from("<130556I", fat, table))
+        require(links[first:old_end] == list(range(first+1, old_end)) + [0xfffffff]
+                and not any(links[extra:extra+max(0, delta)]), "kernel chain not available")
+        links[first:old_end] = [0] * (old_end - first)
+        for a, b in zip(chain, chain[1:] + [0xfffffff], strict=True):
+            links[a] = b
+        struct.pack_into("<130556I", fat, table, *links)
+    free, = struct.unpack_from("<I", fat, 1000)
+    require(free - delta == links[2:].count(0), "incorrect FSInfo free count")
+    struct.pack_into("<II", fat, 1000, free - delta, links.index(0, 2))
+    struct.pack_into("<I", fat, entry+28, len(kernel))
+    fat[start:start+old] = kernel[:old].ljust(old, b"\0")
+    if delta > 0:
+        tail = base + (extra-2)*cluster
+        fat[tail:tail+delta*cluster] = kernel[old:].ljust(delta*cluster, b"\0")
+
+
+def update_prefix(payload, kernel, digest):
+    fat = bytearray(shim_prefix(payload))
+    for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
+        offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
+        fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
+    replace_kernel(fat, kernel, digest)
+    return bytes(fat)
+
+
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
-                 snapshot=False, timing=False, window=False):
+                 snapshot=False, timing=False, window=False, watchdog=False):
+    require(not watchdog or window, "watchdog needs the SMP memory window")
     require(not (snapshot or timing or window) or shim, "SMP tests need the APFS helper")
     require(not (install and (trace or shim)), "trace cannot initialize Data")
     normal = boot_args(raw)
@@ -170,6 +246,9 @@ autoload=false
                 inside = smp + " memory-outside=0"
                 entries = [("xnu", "SMP - main memory", inside),
                            ("quiet", "SMP - graphics", inside.replace("vc-text=1", "vc-text=0").replace("exec-log=1", "exec-log=0"))]
+                if watchdog:
+                    entries = [("xnu", "SMP - watchdog log", inside + " nx-wdt=1"),
+                               ("normal", "SMP - main memory", inside)]
             elif timing:
                 # No autoreset: uefi-watchdog=0 skips XNU takeover and leaves the
                 # firmware's watchdog unchanged. An armed timer may expire.
@@ -238,7 +317,14 @@ def main():
                        help="compare untouched firmware timer and inherited watchdog servicing on SMP")
     modes.add_argument("--window", action="store_true",
                        help="SMP with memory outside DarwinBoot's main window excluded")
+    modes.add_argument("--watchdog", type=Path, metavar="KERNEL",
+                       help="stage an installation-matched kernel with manual watchdog diagnostics")
+    parser.add_argument("--kernel-sha256", help="staged digest from the kernel build log")
     args = parser.parse_args()
+    if bool(args.watchdog) != bool(args.kernel_sha256):
+        parser.error("--watchdog and --kernel-sha256 must be specified together")
+    if args.watchdog:
+        args.window = True
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
     prefix = repack["PREFIX"]
     result = bytearray(arm[:prefix])
@@ -246,9 +332,13 @@ def main():
     shim = args.shim_only or args.snapshot or args.timing or args.window
     if args.console or args.install or args.trace or shim:
         builder = partial(console_menu, install=args.install, trace=args.trace,
-                          shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window)
+                          shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
+                          watchdog=bool(args.watchdog))
     payload = arm[prefix:]
-    replacement = shim_prefix(payload) if shim else None
+    if args.watchdog:
+        replacement = update_prefix(payload, args.watchdog.read_bytes(), args.kernel_sha256)
+    else:
+        replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
     struct.pack_into("<Q", result, 16, len(result))
     transport = gzip.compress(result, mtime=0) + dtb

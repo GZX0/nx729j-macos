@@ -75,6 +75,36 @@ python scripts/check-nx729j-boot.py ../ufs-timing.img
 python tests/test_nx729j_ufs.py -v
 ```
 
+`--window` 第 1 项最后可见 `exec: pid 29 prng_seedctl`，还观察到 `endpointsecurityd`、`tzinit`、`rootless-init` 和 `systemstats_boot`。从绿色交接标记到黑屏约 13.6 秒。第 2 项关闭文本和进程日志，约 12.1 秒后黑屏，未看到登录窗口。两项均保留同一 Data，不足以判断最后显示的进程或计时器是否导致黑屏。
+
+## 已有安装的内核更新
+
+本流程仅适用于原始构建 51297977621 的 192 GiB Data 安装。保留原始 boot.img、data.dbr、账户文件和本地解密身份。内核编译只需要该种子的 APFS Data 卷 UUID。不要把种子、账户文件或私钥放进仓库。
+
+1. 用配套种子读取卷 UUID。下例从设备仓库目录执行，要求 Python 3.11+、uefi_firmware 1.17 和 GitHub CLI。请确保仓库内没有同名 Secret，以免覆盖。
+
+   ```sh
+   set -eo pipefail
+   python3 -c 'import runpy,pathlib,sys; m=runpy.run_path("scripts/nx729j-ufs-report.py"); sys.stdout.write(m["seed_identity"](pathlib.Path("../data.dbr").read_bytes()))' | gh secret set NX729J_DATA_UUID
+   ```
+
+2. 在目标分支运行 package.yml 的 `kernel` 目标，recipient 填自己的 age 公钥。该目标跳过安装种子和系统卷生成，绑定现有卷标识，编译、预链接，并沿用上游的 panic screen 和完整性封装流程。确认绑定成功后可删除本次新建的临时 Secret。
+3. 下载加密的 nx729j-kernel 产物。从构建日志的 `Staged kernel SHA256` 复制解密后内核的摘要到 `KERNEL_SHA256`。在本地操作，输出使用新文件名。
+
+   ```sh
+   set -eo pipefail
+   age -d -i ../install.agekey kernel.zst.age | zstd -dc > ../nx729j.macho
+   python3 scripts/nx729j-ufs-report.py ../boot.img ../ufs-watchdog.img \
+     --watchdog ../nx729j.macho --kernel-sha256 "$KERNEL_SHA256"
+   python3 scripts/check-nx729j-boot.py ../ufs-watchdog.img
+   ```
+
+重打包会校验原镜像和新内核摘要、Data 卷标识、内核格式和 UFS 交接标记，保留配套 Data、信任缓存、设备树和根卷策略。两个启动项都保留可写 Data，没有初始化或自动重启选项。第 2 项使用相同新内核和上次 SMP 主内存参数。第 1 项只增加 `nx-wdt=1`。
+
+在第 1 项，SPMI 重启标记探测结果单独报告。即使该单元不可写，仍会查询继承的 Gunyah 计时器。STATUS 成功才发送 PING，准备成功后尝试每两秒服务一次。此路径不写 PMIC 重启标记，也不重新配置超时。前 24 次线程调用打印 `NXWDT t=... ping=... rc=...`。启动存储时 `NXMON` 会重报 probe 和 service 结果。service 为 0 表示服务线程创建成功，1、2、3 分别表示状态查询、初次 PING、线程创建失败。记录实际时间和返回值后再判断是否发生超时。
+
+参考[同机型启动记录](https://github.com/2713385115/UniXNU-nx729j/blob/46add97d/docs/progress/BOOT-LEDGER.md)和[一加平板的菜单计时器服务](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/f28ed30f/firmware/boot-manager/UniXNULaunchDxe.c)。其他引导链的超时时间不能直接套用到当前手机。
+
 ## 复现特定版本的内核诊断
 
 以下命令在设备仓库目录中执行。`repack-nx729j-probe.py` 仅接受 Actions 构建 51215984371 的原始 boot.img 和 51238816005 的 nx729j-menu.img，检查输入摘要、BootShim、DTB 和修改过的分块，保留 FAT 文件长度。新构建的时间戳可能改变摘要。测试配置禁用持久存储参数并移除安装项。生成的镜像留在本地，勿提交到源码库。

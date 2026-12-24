@@ -1,6 +1,8 @@
 """Host checks for the NX729J menu and persistent Data boundary. No device I/O."""
 from pathlib import Path
 import runpy
+import struct
+import tempfile
 import tomllib
 import unittest
 
@@ -13,6 +15,24 @@ def board():
 
 
 class Geometry(unittest.TestCase):
+    def test_bind_existing_uuid(self):
+        bind = runpy.run_path(str(ROOT / "scripts/nx729j-kernel.py"))["bind"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".config"
+            field = 'CONFIG_XNU_OWNER_DATA_VOLUME_UUID="old"\n'
+            identity = "AB123456-1111-2222-3333-444455556666"
+            for text in ("", field * 2):
+                path.write_text(text)
+                with self.assertRaises(ValueError):
+                    bind(path, identity)
+                self.assertEqual(path.read_text(), text)
+            path.write_text(field)
+            for invalid in (None, "", identity.lower(), "0" * 32, "bad"):
+                with self.assertRaises(ValueError):
+                    bind(path, invalid)
+            bind(path, identity)
+            self.assertEqual(path.read_text(), field.replace("old", identity))
+
     def test_header_bitmap_and_guard(self):
         spec = board()
         size = 192 * 2**30 + (1 + 1536) * 4096
@@ -129,6 +149,36 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertNotIn(b"data-reset", result)
         self.assertNotIn(b"native-ufs-probe", result)
         self.assertEqual(power["action"], "shutdown")
+
+    def test_watchdog_preserves_smp_control(self):
+        make = self.tools["console_menu"]
+        original = make(self.raw, None, False, False, shim=True, window=True)
+        baseline = tomllib.loads(original.decode())["entry"][0]["args"]
+        result = make(self.raw, None, False, False, shim=True, window=True, watchdog=True)
+        cfg = tomllib.loads(result.decode())
+        trace, control, power = cfg["entry"]
+        self.assertEqual(cfg["boot"]["default"], "shutdown")
+        self.assertEqual(cfg["boot"]["timeout"], -1)
+        self.assertEqual(trace["args"], baseline + " nx-wdt=1")
+        self.assertEqual(control["args"], baseline)
+        self.assertLessEqual(len(trace["args"].encode()), 1000)
+        self.assertTrue({"uefi-watchdog=1", "vc-text=1", "data-persist=2", "log=0"} <= set(baseline.split()))
+        self.assertEqual(power["action"], "shutdown")
+        for forbidden in (b"data-reset", b"autoreset", b"native-ufs-probe"):
+            self.assertNotIn(forbidden, result)
+
+    def test_packed_seed_identity(self):
+        identify = self.tools["seed_identity"]
+        header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 192 << 30, 1, 0, 8192)
+        block = bytearray(4096)
+        block[32:36] = b"APSB"
+        block[240:256] = bytes(range(16))
+        self.assertEqual(identify(header + block * 2), "00010203-0405-0607-0809-0A0B0C0D0E0F")
+        other = block.copy()
+        other[240] = 255
+        for invalid in (header + block, header + bytes(8192), header + block + other):
+            with self.assertRaises(ValueError):
+                identify(invalid)
 
 
 if __name__ == "__main__":
