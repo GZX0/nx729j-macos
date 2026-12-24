@@ -209,6 +209,19 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         for forbidden in (b"log-reserve", b"autoreset", b"data-reset", b"diag=1"):
             self.assertNotIn(forbidden, result)
 
+    def test_single_core_changes_only_the_recorded_smp_switch_and_title(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, single=True, **opts)
+        control = tomllib.loads(make(self.raw, None, False, False, burst=True, **opts).decode())
+        record = control["entry"][1]
+        self.assertIn("smp=1", record["args"].split())
+        record["args"] = record["args"].replace("smp=1", "smp=0")
+        record["title"] = "macOS - 250ms single CPU"
+        result = make(self.raw, None, False, False, burst=True, single=True, **opts)
+        self.assertEqual(control, tomllib.loads(result.decode()))
+
     def test_pe_burst_preserves_normal_entry_and_reservation(self):
         make = self.tools["console_menu"]
         opts = dict(shim=True, window=True, watchdog=True, progress=True)

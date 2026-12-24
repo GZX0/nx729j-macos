@@ -209,7 +209,8 @@ def update_prefix(payload, kernel, digest):
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
-                 pe_log=False, burst=False):
+                 pe_log=False, burst=False, single=False):
+    require(not single or burst, "single-core comparison needs the burst log")
     require(not burst or pe_log, "burst needs the PE log menu")
     require(not pe_log or progress, "PE logging needs the progress sampler")
     require(not (irq or progress) or watchdog, "comparison needs the diagnostic kernel")
@@ -271,8 +272,13 @@ autoload=false
                                 logged = " ".join("log=1" if a == "log=0" else a for a in common.split())
                                 entries[1] = ("record", "macOS - save log for PE", logged)
                                 if burst:
-                                    entries[1] = ("record", "macOS - 250ms display log",
-                                                  logged.replace("nx-run=1", "nx-run=2"))
+                                    logged = logged.replace("nx-run=1", "nx-run=2")
+                                    title = "macOS - 250ms display log"
+                                    if single:
+                                        require("smp=1" in logged.split(), "missing SMP control")
+                                        logged = " ".join("smp=0" if a == "smp=1" else a for a in logged.split())
+                                        title = "macOS - 250ms single CPU"
+                                    entries[1] = ("record", title, logged)
                         else:
                             entries = [("xnu", "SMP - IRQ on CPU0", common + " armcpu-spi-cpu=0"),
                                        ("paced", "SMP - UFS paced", common + " native-ufs-wait=0")]
@@ -352,7 +358,10 @@ def main():
     comparison.add_argument("--progress", action="store_true", help="sample independent kernel progress and compare time reads")
     comparison.add_argument("--pe-log", action="store_true", help="manual second entry writes the UFS log for PE retrieval")
     comparison.add_argument("--pe-burst", action="store_true", help="manual second entry samples display state and logs every 250 ms during early boot")
+    comparison.add_argument("--pe-single", action="store_true", help="like --pe-burst with secondary CPU startup off in the second entry")
     args = parser.parse_args()
+    if args.pe_single:
+        args.pe_burst = True
     if args.pe_burst:
         args.pe_log = True
     if args.pe_log:
@@ -360,7 +369,7 @@ def main():
     if bool(args.watchdog) != bool(args.kernel_sha256):
         parser.error("--watchdog and --kernel-sha256 must be specified together")
     if (args.irq or args.progress) and not args.watchdog:
-        parser.error("--irq, --progress, --pe-log and --pe-burst require --watchdog")
+        parser.error("comparison modes require --watchdog")
     if args.watchdog:
         args.window = True
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
@@ -372,7 +381,7 @@ def main():
         builder = partial(console_menu, install=args.install, trace=args.trace,
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
                           watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
-                          burst=args.pe_burst)
+                          burst=args.pe_burst, single=args.pe_single)
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
