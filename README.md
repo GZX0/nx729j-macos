@@ -3,6 +3,7 @@
 本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机在精简附加包和 SMP 配置下已执行 macOS 27.3 的 `launchd`，完成第二阶段挂载，最后可见 `prng_seedctl`（PID 29）。启动仍会黑屏，尚未验证登录界面和桌面。
 
 - [构建与启动诊断](reports/nx729j-build.md)
+- [Linux PE 与 USB 日志读取](reports/nx729j-pe.md) 用于在下一次启动时读取 XNU 已保存的内核消息。
 - [GitHub Actions](.github/workflows/package.yml) 默认运行 Linux 菜单测试。仅含关机和重启两个选项，无需 Apple 系统文件。
 - 选择 `install` 构建加密的 UFS 启动包和系统卷。可用 `macos` 或 `root` 单独构建其中一项。详见上方构建说明。请勿将 payload.img 写入 userdata。
 - 已有安装可用 [kernel 目标](reports/nx729j-build.md#已有安装的内核更新) 只编译内核，保留原有 Data 种子。当前本地重打包脚本限定原始构建 51297977621。

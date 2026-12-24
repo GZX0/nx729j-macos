@@ -192,6 +192,23 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         with self.assertRaises(ValueError):
             make(self.raw, None, False, False, shim=True, window=True, watchdog=True, irq=True, progress=True)
 
+    def test_pe_log_only_changes_log_switch_in_second_entry(self):
+        make = self.tools["console_menu"]
+        options = dict(shim=True, window=True, watchdog=True, progress=True)
+        original = make(self.raw, None, False, False, **options)
+        result = make(self.raw, None, False, False, pe_log=True, **options)
+        cfg = tomllib.loads(result.decode())
+        base, recorded, power = cfg["entry"]
+        self.assertEqual(base, tomllib.loads(original.decode())["entry"][0])
+        self.assertEqual(cfg["boot"]["timeout"], -1)
+        self.assertEqual(cfg["boot"]["default"], power["id"])
+        self.assertEqual(power["action"], "shutdown")
+        self.assertEqual(recorded["args"].split(), [
+            "log=1" if a == "log=0" else a for a in base["args"].split()])
+        self.assertIn("log=1", recorded["args"].split())
+        for forbidden in (b"log-reserve", b"autoreset", b"data-reset", b"diag=1"):
+            self.assertNotIn(forbidden, result)
+
     def test_packed_seed_identity(self):
         identify = self.tools["seed_identity"]
         header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 192 << 30, 1, 0, 8192)

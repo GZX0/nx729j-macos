@@ -1,0 +1,61 @@
+"""USB reader protocol and the 256 GB device geometry. No device I/O."""
+from pathlib import Path
+import runpy
+import struct
+import tomllib
+import unittest
+from unittest.mock import Mock
+
+ROOT = Path(__file__).resolve().parents[1]
+reader = runpy.run_path(str(ROOT / "scripts/nx729j-pe.py"))
+layout = tomllib.loads((ROOT / "board.toml").read_text())["userdata"]
+
+
+def prefix(data, head=None):
+    header = bytearray(4096)
+    struct.pack_into("<8sIIQQ4I", header, 0, b"SHLOG001", 5, 168, 0x1234,
+                     layout["last_lba"] + 1 - 8192, 8192, 1, 32, len(data))
+    if head is not None:
+        struct.pack_into("<IIQ", header, 148, 1, 0, head)
+    return header + data.ljust(131072, b"\0")
+
+
+class Reader(unittest.TestCase):
+    def test_geometry(self):
+        size = (layout["last_lba"] + 1 - layout["first_lba"]) * layout["lba_bytes"]
+        source = (ROOT / "package/nx729j-pe/init.c").read_text()
+        self.assertIn(f"#define SIZE_BYTES {size:#x}ULL", source)
+        self.assertIn(f'logbuf[6] != {layout["last_lba"] + 1 - 8192:#x}', source)
+
+    def test_message_formats(self):
+        decode = reader["decode"]
+        self.assertEqual(decode(prefix(b"panic"))[1], b"panic")
+        self.assertEqual(decode(prefix(b"short", 5))[1], b"short")
+        ring = b"new" + b"." * 131069
+        self.assertEqual(decode(prefix(ring, (1 << 32) + 3))[1], ring[3:] + b"new")
+
+    def test_reject_untrusted_header_and_short_read(self):
+        decode = reader["decode"]
+        for offset in (0, 8, 12, 24, 32, 36, 40, 44, 148, 156):
+            data = prefix(b"a", 1)
+            struct.pack_into("<I", data, offset, 0xffffffff)
+            with self.assertRaises(ValueError):
+                decode(data)
+        with self.assertRaises(ValueError):
+            decode(prefix(b"short")[:-1])
+
+    def test_no_unknown_bytes_requested(self):
+        for state in (b"zero", b"nonzero", b"unreadable"):
+            link = Mock()
+            link.read_until.return_value = b"NXPE window " + state + b"\n"
+            reader["collect"](link, None)
+            link.write.assert_called_once_with(b"window\n")
+            link.read.assert_not_called()
+
+    def test_read_only_after_matching_response(self):
+        link = Mock()
+        link.read_until.side_effect = [b"NXPE window shlog\n", b"NXPE messages 135168\n"]
+        link.read.return_value = prefix(b"OK")
+        reader["collect"](link, None)
+        link.read.assert_called_once_with(135168)
+        self.assertEqual([c.args[0] for c in link.write.call_args_list], [b"window\n", b"messages\n"])
