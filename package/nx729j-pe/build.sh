@@ -17,15 +17,18 @@ file /init $out/pe-init 0755 0 0
 EOF
 cp kernel/config/nx729j_server_defconfig "$out/.config"
 cfg=(linux/scripts/config --file "$out/.config")
-cmd="rdinit=/init console=tty0 loglevel=5 panic=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused"
+cmd="rdinit=/init console=tty0 loglevel=7 panic=0 clk_ignore_unused pd_ignore_unused regulator_ignore_unused"
+# DRM=m limits the SM8550 combo PHY to a module. PE uses FB_SIMPLE and
+# contains no modules. The controller needs the PIPE clock even at USB2 speed.
 "${cfg[@]}" -e BLK_DEV_INITRD --set-str INITRAMFS_SOURCE "$out/init.list" -e INITRAMFS_FORCE \
     --set-str CMDLINE "$cmd" -e CMDLINE_FORCE \
     -e DEVTMPFS -e USB_CONFIGFS -e USB_CONFIGFS_ACM -e USB_DWC3 -e USB_DWC3_QCOM \
     -e SCSI_UFS_QCOM -e BLK_DEV_SD -e EFI_PARTITION -e NVMEM_REBOOT_MODE \
-    -e PHY_QCOM_SNPS_EUSB2 -e PHY_QCOM_EUSB2_REPEATER -e PHY_QCOM_QMP_USB -e PHY_QCOM_QMP_UFS \
+    -d DRM -e TYPEC -e PHY_SNPS_EUSB2 -e PHY_QCOM_EUSB2_REPEATER -e PHY_QCOM_QMP_COMBO -e PHY_QCOM_QMP_UFS \
     -d DEBUG_INFO_BTF -e DEBUG_INFO_NONE -d LOCALVERSION_AUTO
 make -C linux O="$out" olddefconfig
-for name in INITRAMFS_FORCE DEVTMPFS USB_CONFIGFS_ACM USB_DWC3 SCSI_UFS_QCOM BLK_DEV_SD EFI_PARTITION; do
+for name in INITRAMFS_FORCE DEVTMPFS USB_CONFIGFS_ACM USB_DWC3 USB_DWC3_QCOM PHY_SNPS_EUSB2 \
+  PHY_QCOM_EUSB2_REPEATER PHY_QCOM_QMP_COMBO PHY_QCOM_QMP_UFS FB_SIMPLE SCSI_UFS_QCOM BLK_DEV_SD EFI_PARTITION; do
   grep -Fx "CONFIG_$name=y" "$out/.config"
 done
 cp "$out/.config" "$out/pe.config"

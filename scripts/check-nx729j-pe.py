@@ -19,7 +19,9 @@ def check(folder):
         require(f"{hashlib.sha256(blob).hexdigest()}  {filename}" in sums, f"digest mismatch for {filename}")
     lines = cfg.decode().splitlines()
     for option in ("INITRAMFS_FORCE", "DEVTMPFS", "USB_CONFIGFS_ACM", "USB_DWC3", "SCSI_UFS_QCOM",
-                   "BLK_DEV_SD", "EFI_PARTITION", "CMDLINE_FORCE", "NVMEM_REBOOT_MODE", "NVMEM_SPMI_SDAM"):
+                   "BLK_DEV_SD", "EFI_PARTITION", "CMDLINE_FORCE", "NVMEM_REBOOT_MODE", "NVMEM_SPMI_SDAM",
+                   "USB_DWC3_QCOM", "PHY_SNPS_EUSB2", "PHY_QCOM_EUSB2_REPEATER", "PHY_QCOM_QMP_COMBO",
+                   "PHY_QCOM_QMP_UFS", "FB_SIMPLE"):
         require(f"CONFIG_{option}=y" in lines, f"missing built-in CONFIG_{option}")
     require(any(s.startswith('CONFIG_CMDLINE="rdinit=/init ') for s in lines), "unexpected init path")
     require(any(s.startswith('CONFIG_INITRAMFS_SOURCE="') and s.endswith('/out/init.list"') for s in lines),

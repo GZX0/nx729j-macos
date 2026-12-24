@@ -60,6 +60,7 @@ static int gadget(void) {
     DIR *d = opendir("/sys/class/udc");
     if (!d) return -1;
     int r = -1;
+    errno = ENODEV;
     struct dirent *e;
     while ((e = readdir(d))) {
         if (e->d_name[0] != '.') {
@@ -67,7 +68,9 @@ static int gadget(void) {
             break;
         }
     }
+    int error = errno;
     closedir(d);
+    errno = error;
     return r;
 }
 
@@ -149,9 +152,19 @@ int main(void) {
     mount("proc", "/proc", "proc", 0, NULL);
     mount("sysfs", "/sys", "sysfs", 0, NULL);
     mount("configfs", "/sys/kernel/config", "configfs", 0, NULL);
-    dprintf(1, "NX729J Linux PE: waiting for USB\n");
-    while (gadget()) sleep(1);
-    dprintf(1, "NX729J Linux PE: USB ready\n");
+    int console = open("/dev/console", O_WRONLY | O_NOCTTY);
+    if (console < 0) console = 1;
+    dprintf(console, "NX729J Linux PE: waiting for USB\n");
+    for (unsigned tries = 0; gadget(); ++tries) {
+        if (tries % 10 == 0) {
+            int error = errno, fd = userdata();
+            dprintf(console, "NXPE USB retry=%u errno=%d userdata=%s\n", tries, error,
+                    fd < 0 ? "unavailable" : "matched");
+            if (fd >= 0) close(fd);
+        }
+        sleep(1);
+    }
+    dprintf(console, "NX729J Linux PE: USB ready\n");
     for (;;) {
         int tty = open("/dev/ttyGS0", O_RDWR | O_NOCTTY);
         if (tty < 0) { sleep(1); continue; }
