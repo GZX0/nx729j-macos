@@ -55,6 +55,20 @@ PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽�
 
 `prng_seedctl` 非零退出后，launchd 仍然报告 `Early boot complete. Continuing system boot.`，随后执行了 `watchdogd`、`launchservicesd` 和 `logd_helper` 等。日志中存在显示对象未挂接的提示，没有确认 WindowServer、登录界面或崩溃原因。下一轮应缩短记录间隔，覆盖最后一次成功写入到黑屏之间的时间。
 
+## 复测与显示诊断
+
+随后两次启动均完成四个卷的挂载。一次记录到 `WindowServer` 和 `loginwindow` 执行，约 142 毫秒后日志截止，未确认首帧。另一次最后记录到 `systemstats_boot`，黑屏后 Windows 检测到 `19D2:0112`。三次的最后一个进程不同，三轮落盘时的读写错误计数都为零。仅凭这些记录无法确定复位来源。
+
+在上述重打包流程中，用 `--pe-burst` 替换 `--pe-log` 可生成带 **macOS - 250ms display log** 的第 2 项。需要带有以下三种标记的配套内核。第 1 项沿用原来的 `nx-run=1 log=0`。第 2 项使用 `nx-run=2 log=1`，前 12 秒内最多 48 轮，轮间休眠 250 毫秒，之后恢复 2 秒。实际间隔还包括写入和同步耗时。短时额外写入可能影响启动时序，旧版 PE 菜单镜像应保留作对照。
+
+| 消息 | 判读方法 |
+| --- | --- |
+| `NXLOG` | `ms` 从记录线程准备好时开始。用相邻轮次的时间差和上一轮处理耗时 `prev_us` 判断额外开销。消息出现不保证整轮写入完成，核对 PE 读回的头部。 |
+| `NXDISP` | `kext=0` 表示加载调用成功。依次查看对象分配 `alloc`、服务类型 `service`、显示参数 `edid`、初始化 `init` 和挂接 `attach`。前提不满足时后续操作会跳过。 |
+| `NXFRAME` | `valid` 为通过校验的交换请求，`kick` 为驱动尝试处理，`copy` 为复制路径，`blank` 为请求空白帧，`flip` 为翻转，`retire` 为完成处理，`reject` 和 `why` 为拒绝计数和原因。通过校验时会交出文字控制台。单个计数不能证明面板实际显示了有效内容。 |
+
+串口工具整包接收消息帧。短读时丢弃残包，检查状态后重新请求，最多三次。若三次都失败则不写输出文件。对关键记录请读取两份，核对启动编号、长度和文件摘要。
+
 ## 参考
 
 - [红魔 8 Pro 主线 Linux 的板级设备树和引导代码](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)

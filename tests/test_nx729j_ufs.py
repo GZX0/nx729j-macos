@@ -209,6 +209,24 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         for forbidden in (b"log-reserve", b"autoreset", b"data-reset", b"diag=1"):
             self.assertNotIn(forbidden, result)
 
+    def test_pe_burst_preserves_normal_entry_and_reservation(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, burst=True, **opts)
+        old = tomllib.loads(make(self.raw, None, False, False, pe_log=True, **opts).decode())
+        result = make(self.raw, None, False, False, pe_log=True, burst=True, **opts)
+        cfg = tomllib.loads(result.decode())
+        first, record, power = cfg["entry"]
+        self.assertEqual(cfg["boot"], old["boot"])
+        self.assertEqual(first, old["entry"][0])
+        self.assertEqual(power, old["entry"][2])
+        self.assertEqual(record["args"], old["entry"][1]["args"].replace("nx-run=1", "nx-run=2"))
+        self.assertTrue({"nx-run=2", "log=1", "data-persist=2"} <= set(record["args"].split()))
+        self.assertLessEqual(len(record["args"].encode()), 1000)
+        for key in (b"log-reserve", b"autoreset", b"data-reset", b"native-ufs-probe"):
+            self.assertNotIn(key, result)
+
     def test_packed_seed_identity(self):
         identify = self.tools["seed_identity"]
         header = struct.pack("<8sIIQQQQ", b"DBRDISK1", 1, 4096, 192 << 30, 1, 0, 8192)

@@ -209,7 +209,8 @@ def update_prefix(payload, kernel, digest):
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
-                 pe_log=False):
+                 pe_log=False, burst=False):
+    require(not burst or pe_log, "burst needs the PE log menu")
     require(not pe_log or progress, "PE logging needs the progress sampler")
     require(not (irq or progress) or watchdog, "comparison needs the diagnostic kernel")
     require(not (irq and progress), "choose only one comparison")
@@ -269,6 +270,9 @@ autoload=false
                                         "unexpected log reservation")
                                 logged = " ".join("log=1" if a == "log=0" else a for a in common.split())
                                 entries[1] = ("record", "macOS - save log for PE", logged)
+                                if burst:
+                                    entries[1] = ("record", "macOS - 250ms display log",
+                                                  logged.replace("nx-run=1", "nx-run=2"))
                         else:
                             entries = [("xnu", "SMP - IRQ on CPU0", common + " armcpu-spi-cpu=0"),
                                        ("paced", "SMP - UFS paced", common + " native-ufs-wait=0")]
@@ -347,13 +351,16 @@ def main():
     comparison.add_argument("--irq", action="store_true", help="compare boot-core SPI routing and paced UFS waits")
     comparison.add_argument("--progress", action="store_true", help="sample independent kernel progress and compare time reads")
     comparison.add_argument("--pe-log", action="store_true", help="manual second entry writes the UFS log for PE retrieval")
+    comparison.add_argument("--pe-burst", action="store_true", help="manual second entry samples display state and logs every 250 ms during early boot")
     args = parser.parse_args()
+    if args.pe_burst:
+        args.pe_log = True
     if args.pe_log:
         args.progress = True
     if bool(args.watchdog) != bool(args.kernel_sha256):
         parser.error("--watchdog and --kernel-sha256 must be specified together")
     if (args.irq or args.progress) and not args.watchdog:
-        parser.error("--irq, --progress and --pe-log require --watchdog")
+        parser.error("--irq, --progress, --pe-log and --pe-burst require --watchdog")
     if args.watchdog:
         args.window = True
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
@@ -364,7 +371,8 @@ def main():
     if args.console or args.install or args.trace or shim:
         builder = partial(console_menu, install=args.install, trace=args.trace,
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
-                          watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log)
+                          watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
+                          burst=args.pe_burst)
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -372,6 +380,9 @@ def main():
             require(b"NXRUN ms=" in kernel and b"nx-run\0" in kernel, "missing progress sampler")
         if args.pe_log:
             require(b"SHLOG001" in kernel and b"log-reserve\0" in kernel, "missing log writer or reservation")
+        if args.pe_burst:
+            require(all(key in kernel for key in (b"NXLOG ms=", b"NXFRAME valid=", b"NXDISP kext=")),
+                    "missing early display diagnostics")
         replacement = update_prefix(payload, kernel, args.kernel_sha256)
     else:
         replacement = shim_prefix(payload) if shim else None

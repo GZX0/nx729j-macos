@@ -56,9 +56,24 @@ def collect(link, out):
     print(result.decode().strip(), flush=True)
     if result != b"NXPE window shlog\n":
         return
-    if ask(link, b"messages") != f"NXPE messages {PREFIX}\n".encode():
-        raise ValueError("PE refused the log header")
-    summary, msg = decode(link.read(PREFIX))
+    # The gadget sends the body immediately after the line. One pending read
+    # avoids a byte-at-a-time header loop while the Windows queue fills.
+    header = f"NXPE messages {PREFIX}\n".encode()
+    total = len(header) + PREFIX
+    for attempt in range(3):
+        link.write(b"messages\n")
+        frame = link.read(total)
+        if not frame.startswith(header):
+            raise ValueError("PE refused the log header or framing was lost")
+        if len(frame) == total:
+            break
+        if attempt == 2:
+            raise ValueError("short log transfer after three attempts")
+        # Never splice partial frames. Resynchronize on a valid status line.
+        link.reset_input_buffer()
+        if not status(link)[1]:
+            raise ValueError("userdata unavailable during retry")
+    summary, msg = decode(frame[len(header):])
     print(summary, "message bytes", len(msg))
     if out:
         with out.open("xb") as f:

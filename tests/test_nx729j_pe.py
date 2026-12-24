@@ -1,5 +1,6 @@
 """USB reader protocol and the 256 GB device geometry. No device I/O."""
 from pathlib import Path
+import tempfile
 import runpy
 import struct
 import tomllib
@@ -54,8 +55,32 @@ class Reader(unittest.TestCase):
 
     def test_read_only_after_matching_response(self):
         link = Mock()
-        link.read_until.side_effect = [b"NXPE window shlog\n", b"NXPE messages 135168\n"]
-        link.read.return_value = prefix(b"OK")
+        link.read_until.return_value = b"NXPE window shlog\n"
+        header = b"NXPE messages 135168\n"
+        link.read.return_value = header + prefix(b"OK")
         reader["collect"](link, None)
-        link.read.assert_called_once_with(135168)
+        link.read.assert_called_once_with(135168 + len(header))
         self.assertEqual([c.args[0] for c in link.write.call_args_list], [b"window\n", b"messages\n"])
+
+    def test_short_transfer_restarts_entire_frame(self):
+        link = Mock()
+        header = b"NXPE messages 135168\n"
+        link.read_until.side_effect = [b"NXPE window shlog\n", b"NXPE 1 Linux 6.18+ userdata=matched uptime=5 cpus=8\n"]
+        link.read.side_effect = [header + prefix(b"stale")[:-1], header + prefix(b"complete")]
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "log.txt"
+            reader["collect"](link, output)
+            self.assertEqual(output.read_bytes(), b"complete")
+        self.assertEqual([c.args[0] for c in link.write.call_args_list],
+                         [b"window\n", b"messages\n", b"status\n", b"messages\n"])
+
+    def test_refusal_never_retried_or_saved(self):
+        link = Mock()
+        link.read_until.return_value = b"NXPE window shlog\n"
+        link.read.return_value = b"NXPE no-log\n"
+        with tempfile.TemporaryDirectory() as folder:
+            output = Path(folder) / "log.txt"
+            with self.assertRaises(ValueError):
+                reader["collect"](link, output)
+            self.assertFalse(output.exists())
+        self.assertEqual(link.read.call_count, 1)
