@@ -6,7 +6,7 @@ on:
       target:
         description: "Menu test uses Linux and needs no Apple inputs"
         type: choice
-        options: ["menu", "macos", "root", "install", "kernel"]
+        options: ["menu", "macos", "root", "install", "kernel", "linux-pe"]
         default: "menu"
       boot_runner:
         description: "macOS boot builder (15 uses Xcode 26.3)"
@@ -27,6 +27,41 @@ permissions:
   contents: read
 
 jobs:
+  linux-pe:
+    if: inputs.target == 'linux-pe'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: device
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: KFCheems/nx729j-mainline-linux
+          ref: fcd37871e01c5fca37d1fb2859a54469647ed132
+          path: port
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: gregkh/linux
+          ref: 2c7bb1d0212c23234a9f85123eb7a36eecc76776
+          path: port/linux
+          persist-credentials: false
+      - name: Build NX729J USB log reader in RAM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross flex bison libssl-dev libelf-dev bc device-tree-compiler
+          bash device/package/nx729j-pe/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nx729j-linux-pe
+          retention-days: 2
+          if-no-files-found: error
+          path: |
+            port/out/nx729j-pe.img
+            port/out/pe.config
+            port/out/build.sha256
   menu:
     if: inputs.target == 'menu'
     runs-on: ubuntu-24.04
