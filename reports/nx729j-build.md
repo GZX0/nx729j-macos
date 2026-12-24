@@ -52,10 +52,28 @@ python scripts/check-nx729j-boot.py ../ufs-console.img
 | `--trace` | 开启进程启动和退出日志，分别使用 `data-fua=1` 和 `data-fua=0` 测试写入。两项均保留已有 Data。 |
 | `--shim-only` | 保留进程日志和两种写入模式。将 FAT 中的 373 项附加包缩为原有的单个 APFS 启动工具，关闭 GPU 附加包挂载。此模式不清除已经写入 Data 的文件。 |
 | `--snapshot` | 使用精简包，第 1 项在 UFS 启动后约 6 秒主动停机并显示内存、进程数及读取计数，第 2 项尝试多核启动。两项均使用可写 Data，主动停机存在中断写入的风险。 |
+| `--timing` | 精简包与 SMP 模式。第 1 项让固件计时器保持原状，可能定时复位。第 2 项沿用已执行 launchd 的 `uefi-watchdog=1` 配置。没有自动重启或初始化参数。 |
+| `--window` | 在已执行 launchd 的 SMP 参数后加 `memory-outside=0`，不接管 DarwinBoot 主内存窗口外的可用页。第 2 项额外关闭文字镜像和进程日志。 |
 
 实机完整附加包在直接写入配置下最后可见 `App cryptex ... stage 5, status 0`，随后黑屏。日志中还有 `NativeLegacyDisplay: display object not attached (kext 0)`。这条消息来自 [IODisplay 对象附加流程](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp)，不能据此判定黑屏原因。按上游 [App Cryptex 挂载顺序](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-app-cryptex.patch)，接下来会处理 GPU 附加包和 [APFS 启动工具](https://github.com/UniXNU/UniXNU/blob/0531d414fd04dcf60a3019e6e247547c8b33a326/profiles/os/macos-27.3-26C5035r/patches/xnu-12377/macos-apfs-boot-shim.patch)。关闭 GPU 附加包挂载后，APFS 启动路径仍会导入附加包文件，因此单独测试精简包。
 
 精简包实测最后新增 `owner Data: apfs_boot_util shim stage 5, status 0`，之后黑屏。没有观察到 `exec: pid 1 launchd`。保留原有信任缓存、内核、Data 种子和三个系统卷策略。仅在该构建的 FAT32 目录和两份分配表匹配时，才缩短附加包文件、回收尾部簇并同步 FSInfo。
+
+## 从挂载到 launchd
+
+第 1 项的单核定时测试在黑屏前未显示计数。第 2 项 `macOS APFS - SMP` 的实机录像明确显示 `exec: pid 1 launchd`、`Darwin Bootstrapper`、`FILESYSTEM CLEAN`、第一阶段 `apfs_boot_util` 退出状态 0，随后进入 `mount-phase-2` 并执行 `pid 7 mount`。这确认 macOS 进入用户空间。最后一行不能判断哪个调用导致黑屏。尚未验证 WindowServer、登录界面或桌面。
+
+该结果使用精简附加包、直接写入、`smp=1 armcpu-spi-ipi=1 armcpu-self-ipi=1` 和进程日志。单核与 SMP 对照均保留可写 Data 和同一个 APFS 助手。不要将单核挂载配置或未经精简的完整构建当作已验证进入用户空间的版本。
+
+后续 `--timing` 的第 1 项保留固件计时器原状。录像显示第二阶段 `apfs_boot_util` 退出状态 0，随后运行了 `usermanagerd` 和 `dirs_cleaner`（PID 14），两者退出状态均为 0。较早的 `applekeystored` 和 `BootCacheControl` 有非零退出状态，launchd 仍继续派发任务。尚未确认黑屏原因。两次 SMP 录像中，从绿色交接标记首次可见到黑屏分别约为 13.55 和 13.57 秒。交接标记早于实际跳入 XNU，录像时长不能代替内核时间。
+
+复现同一构建的用户空间对照菜单时，使用配套种子并确保 Data 已初始化。第 2 项是已执行 launchd 的参照配置。保留第 1 项用于测试固件计时器，可能触发重启。只在本地打包并检查，不自动操作设备。
+
+```sh
+python scripts/nx729j-ufs-report.py ../boot.img ../ufs-timing.img --timing
+python scripts/check-nx729j-boot.py ../ufs-timing.img
+python tests/test_nx729j_ufs.py -v
+```
 
 ## 复现特定版本的内核诊断
 

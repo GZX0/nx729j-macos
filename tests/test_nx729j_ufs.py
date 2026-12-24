@@ -106,6 +106,30 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertIn("smp=1", normal["args"].split())
         self.assertEqual(power["action"], "shutdown")
 
+    def test_timer_comparison_preserves_launchd_boot(self):
+        make = self.tools["console_menu"]
+        old = tomllib.loads(make(self.raw, None, False, False, shim=True, snapshot=True).decode())
+        result = make(self.raw, None, False, False, shim=True, timing=True)
+        firmware, inherited, power = tomllib.loads(result.decode())["entry"]
+        self.assertEqual(old["entry"][1]["args"], inherited["args"])
+        self.assertIn("uefi-watchdog=0", firmware["args"].split())
+        self.assertEqual(firmware["args"].replace("uefi-watchdog=0", "uefi-watchdog=1"), inherited["args"])
+        for arg in (b"autoreset", b"data-reset", b"native-ufs-probe"):
+            self.assertNotIn(arg, result)
+        self.assertEqual(power["action"], "shutdown")
+
+    def test_memory_window(self):
+        make = self.tools["console_menu"]
+        reference = tomllib.loads(make(self.raw, None, False, False, shim=True, snapshot=True).decode())
+        result = make(self.raw, None, False, False, shim=True, window=True)
+        main, quiet, power = tomllib.loads(result.decode())["entry"]
+        self.assertEqual(main["args"], reference["entry"][1]["args"] + " memory-outside=0")
+        self.assertEqual(quiet["args"], main["args"].replace("vc-text=1", "vc-text=0")
+                         .replace("exec-log=1", "exec-log=0"))
+        self.assertNotIn(b"data-reset", result)
+        self.assertNotIn(b"native-ufs-probe", result)
+        self.assertEqual(power["action"], "shutdown")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -132,8 +132,9 @@ def shim_prefix(payload):
     return bytes(fat)
 
 
-def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False, snapshot=False):
-    require(not snapshot or shim, "snapshot needs the APFS helper")
+def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
+                 snapshot=False, timing=False, window=False):
+    require(not (snapshot or timing or window) or shim, "SMP tests need the APFS helper")
     require(not (install and (trace or shim)), "trace cannot initialize Data")
     normal = boot_args(raw)
     # Override the sheng defaults in BootWatchdogPolicy.c and mirror the
@@ -160,13 +161,23 @@ autoload=false
         label = "macOS APFS" if shim else "macOS"
         entries = [("xnu", label + " - direct writes", traced + " data-fua=1"),
                    ("cached", label + " - cached writes", traced + " data-fua=0")]
-        if snapshot:
+        if snapshot or timing or window:
             # Preserve the real read/write Data mount and APFS boot helper in both paths.
             common = " ".join(a for a in entries[0][2].split()
                               if a not in {"offline-mobile-graphics-client=1", "native-ufs-diagnostics=1"})
-            entries = [("stats6", "APFS - stop at 6s", common + " native-ufs-probe=13 native-ufs-stats-delay=6"),
-                       ("xnu", "macOS APFS - SMP", common.replace("smp=0", "smp=1") +
-                        " armcpu-spi-ipi=1 armcpu-self-ipi=1")]
+            smp = common.replace("smp=0", "smp=1") + " armcpu-spi-ipi=1 armcpu-self-ipi=1"
+            if window:
+                inside = smp + " memory-outside=0"
+                entries = [("xnu", "SMP - main memory", inside),
+                           ("quiet", "SMP - graphics", inside.replace("vc-text=1", "vc-text=0").replace("exec-log=1", "exec-log=0"))]
+            elif timing:
+                # No autoreset: uefi-watchdog=0 skips XNU takeover and leaves the
+                # firmware's watchdog unchanged. An armed timer may expire.
+                entries = [("xnu", "SMP - firmware timer", smp.replace("uefi-watchdog=1", "uefi-watchdog=0")),
+                           ("ping", "SMP - XNU keepalive", smp)]
+            else:
+                entries = [("stats6", "APFS - stop at 6s", common + " native-ufs-probe=13 native-ufs-stats-delay=6"),
+                           ("xnu", "macOS APFS - SMP", smp)]
     else:
         for delay in (3, 12):
             entries.append((f"stats{delay}", f"UFS stop {delay}s",
@@ -223,16 +234,21 @@ def main():
                        help="trace boot with only the existing APFS helper in the addon")
     modes.add_argument("--snapshot", action="store_true",
                        help="APFS helper with a timed diagnostic stop and separate SMP boot")
+    modes.add_argument("--timing", action="store_true",
+                       help="compare untouched firmware timer and inherited watchdog servicing on SMP")
+    modes.add_argument("--window", action="store_true",
+                       help="SMP with memory outside DarwinBoot's main window excluded")
     args = parser.parse_args()
     header, arm, dtb = repack["read_image"](args.source, SOURCE)
     prefix = repack["PREFIX"]
     result = bytearray(arm[:prefix])
     builder = menu
-    if args.console or args.install or args.trace or args.shim_only or args.snapshot:
+    shim = args.shim_only or args.snapshot or args.timing or args.window
+    if args.console or args.install or args.trace or shim:
         builder = partial(console_menu, install=args.install, trace=args.trace,
-                          shim=args.shim_only or args.snapshot, snapshot=args.snapshot)
+                          shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window)
     payload = arm[prefix:]
-    replacement = shim_prefix(payload) if args.shim_only or args.snapshot else None
+    replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
     struct.pack_into("<Q", result, 16, len(result))
     transport = gzip.compress(result, mtime=0) + dtb

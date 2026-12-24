@@ -1,6 +1,6 @@
 # 红魔 8 Pro · NX729J · UniXNU
 
-本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机的 macOS 27.3 内核日志已显示 Macintosh HD、SystemCryptex、Data 和 AppCryptex 挂载完成。后续启动仍在调试，尚未验证桌面。
+本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机在精简附加包和 SMP 配置下已执行 macOS 27.3 的 `launchd`，完成第二阶段挂载并运行到 `dirs_cleaner`。启动仍会黑屏，尚未验证登录界面和桌面。
 
 - [构建与启动诊断](reports/nx729j-build.md)
 - [GitHub Actions](.github/workflows/package.yml) 默认运行 Linux 菜单测试。仅含关机和重启两个选项，无需 Apple 系统文件。
