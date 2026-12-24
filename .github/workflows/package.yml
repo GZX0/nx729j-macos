@@ -229,7 +229,18 @@ jobs:
         working-directory: device
         env:
           NX729J_KERNEL_ONLY: ${{ inputs.target == 'kernel' && '1' || '0' }}
-        run: scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
+        run: |
+          if [[ "${{ inputs.boot_runner }}" == macos-15 ]]; then
+            # Xcode 26.3 does not recognize this newer upstream diagnostic.
+            # Drop only that exact suppression, leaving -Werror enabled.
+            check=(xcrun --sdk iphoneos clang++ -arch arm64e -Werror -Wno-unnecessary-virtual-specifier -x c++ -fsyntax-only /dev/null)
+            if ! "${check[@]}" 2>"$RUNNER_TEMP/nx729j-warning.log"; then
+              grep -F "unknown warning option '-Wno-unnecessary-virtual-specifier'" "$RUNNER_TEMP/nx729j-warning.log"
+              export CCC_OVERRIDE_OPTIONS='#x-Wno-unnecessary-virtual-specifier'
+              "${check[@]}"
+            fi
+          fi
+          scripts/package.sh --os "${{ inputs.os }}" --ram 12gb --uefi ../uefi-sheng
       - name: Stage kernel with the upstream panic screen and integrity seal
         if: inputs.target == 'kernel'
         working-directory: UniXNU
