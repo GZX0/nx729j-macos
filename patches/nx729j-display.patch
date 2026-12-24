@@ -1,0 +1,24 @@
+--- a/NativeLegacyDisplay.cpp
++++ b/NativeLegacyDisplay.cpp
+@@ -2604,7 +2604,8 @@
+         IOService *display=OSDynamicCast(IOService,object);
+         OSData *edid=OSDynamicCast(OSData,self->getProperty("NativeDisplayEDID"));
+         bool attached=false;
+-        if(display && edid && display->init()) {
++        const bool initialized=display && edid && display->init();
++        if(initialized) {
+             const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
+             display->setProperty("IODisplayEDID",edid);
+             display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
+@@ -2612,6 +2613,11 @@
+             display->setName("NativeDisplay");
+             attached=display->attach(self);
+         }
++        unsigned nxMode=0;
++        if(PE_parse_boot_argn("nx-run",&nxMode,sizeof(nxMode)) && nxMode==2)
++            IOLog("NXDISP kext=%d alloc=%u service=%u edid=%u init=%u attach=%u\n",
++                  (int)loaded,unsigned(object!=nullptr),unsigned(display!=nullptr),
++                  unsigned(edid!=nullptr),unsigned(initialized),unsigned(attached));
+         IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
+         OSSafeReleaseNULL(object);
+         self->release();

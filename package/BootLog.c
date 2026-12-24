@@ -3175,9 +3175,19 @@ static void writer(void *arg, wait_result_t result) {
   PE_parse_boot_argn("log-bluetooth", &bluetooth_log, sizeof bluetooth_log);
   const size_t hci_reserve = bluetooth_log >= 3 && &sheng_bluetooth_hci_dump ? 16384 : 0;
   boot_log_hci_on = hci_reserve != 0;
+  uint32_t nx_mode = 0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  PE_parse_boot_argn("nx-run", &nx_mode, sizeof nx_mode);
+#endif
   for (;;) {
     const uint64_t began = log_ticks();
     const unsigned now = (unsigned)((began - start) / f);
+    // Short burst only. Keep the normal writer, GPT checks and error limits.
+    const int nx_burst = nx_mode == 2 && now < 12 && h.rounds < 48;
+    if (nx_burst && !boot_log_panicked)
+      printf("NXLOG ms=%llu round=%u prev_us=%llu errors=%u\n",
+             (unsigned long long)((began - start) * 1000 / f), h.rounds + 1,
+             (unsigned long long)(round_last * 1000000 / f), h.write_errors);
     log_step_max = 0; log_step_max_where = "";
     log_where_began = began; log_where = "cache loader capture";
     log_round_number = h.rounds + 1; log_round_began = began;
@@ -3326,7 +3336,7 @@ static void writer(void *arg, wait_result_t result) {
     // After steady-state boot uptime (> 180 s with no panic, write errors, or active diag/autoreset window) the writer may
     // sleep LogSteadyPeriodMs instead (now equal to LogPeriodMs, see its definition); boot_log_panic_flush() still flushes
     // synchronously on panic, but a hard reset leaves only what the last periodic write saved.
-    uint32_t sleep_ms = LogPeriodMs;
+    uint32_t sleep_ms = nx_burst ? 250 : LogPeriodMs;
     if (now > LogSteadyUptimeS && !boot_log_panicked && ok && !errors && diag != 1 &&
         (!autoreset || now + 35 < autoreset)) {
       sleep_ms = LogSteadyPeriodMs;
@@ -3483,6 +3493,8 @@ extern volatile uint64_t native_ufs_block_failures, native_ufs_irqs;
 static void nx_run_sample(void *arg, wait_result_t wr) {
   (void)arg; (void)wr;
   thread_set_thread_name(current_thread(), "nx_run_sample");
+  uint32_t mode = 0;
+  PE_parse_boot_argn("nx-run", &mode, sizeof mode);
   const uint64_t start = mach_absolute_time();
   for (unsigned i = 0; i < 120; ++i) {
     uint64_t ns = 0;
@@ -3492,6 +3504,12 @@ static void nx_run_sample(void *arg, wait_result_t wr) {
            (unsigned long long)native_ufs_irqs, (unsigned long long)native_ufs_block_reads,
            (unsigned long long)native_data_persist_writes, (unsigned long long)native_ufs_block_failures,
            (unsigned long long)native_data_persist_errors);
+    if (mode == 2 && &native_legacy_swapstat && &native_legacy_swap_rejected_count && &native_legacy_rej_reason) {
+      printf("NXFRAME valid=%u kick=%u copy=%u blank=%u flip=%u retire=%u reject=%u why=%u\n",
+             native_legacy_swapstat[0], native_legacy_swapstat[1], native_legacy_swapstat[7],
+             native_legacy_swapstat[8], native_legacy_swapstat[9], native_legacy_swapstat[11],
+             native_legacy_swap_rejected_count, native_legacy_rej_reason);
+    }
     IOSleep(250);
   }
   thread_terminate(current_thread());
@@ -3500,7 +3518,7 @@ static void nx_run_sample(void *arg, wait_result_t wr) {
 static void nx_run_start(void) {
   static unsigned started;
   uint32_t mode = 0;
-  if (!PE_parse_boot_argn("nx-run", &mode, sizeof mode) || mode != 1 ||
+  if (!PE_parse_boot_argn("nx-run", &mode, sizeof mode) || (mode != 1 && mode != 2) ||
       __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
   thread_t worker;
   kern_return_t rc = kernel_thread_start(nx_run_sample, NULL, &worker);

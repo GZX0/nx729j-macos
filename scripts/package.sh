@@ -326,11 +326,27 @@ PY
 if [ "$OS_ARG" = macos-27 ]; then
   UFS="$DEVICE/drivers/ShengUfs"
   FIX="$DEVICE/patches/nx729j-ufs.patch"
+  GOP="$ROOT/drivers/GopFramebuffer"
+  DISPLAY_FIX="$DEVICE/patches/nx729j-display.patch"
+  undo_ufs=0
+  undo_display=0
+  restore_nx729j_drivers() {
+    if [ "$undo_display" = 1 ]; then git -C "$GOP" apply -R "$DISPLAY_FIX"; fi
+    if [ "$undo_ufs" = 1 ]; then git -C "$UFS" apply -R "$FIX"; fi
+  }
+  trap restore_nx729j_drivers EXIT
   if git -C "$UFS" apply --check "$FIX" 2>/dev/null; then
     git -C "$UFS" apply "$FIX"
-    trap 'git -C "$UFS" apply -R "$FIX"' EXIT
+    undo_ufs=1
   elif ! git -C "$UFS" apply --reverse --check "$FIX"; then
     echo "Incompatible ShengUfs SMMU planner" >&2
+    exit 1
+  fi
+  if git -C "$GOP" apply --check "$DISPLAY_FIX" 2>/dev/null; then
+    git -C "$GOP" apply "$DISPLAY_FIX"
+    undo_display=1
+  elif ! git -C "$GOP" apply --reverse --check "$DISPLAY_FIX"; then
+    echo "Incompatible GopFramebuffer display attachment" >&2
     exit 1
   fi
   TEST_DIR=$(mktemp -d)

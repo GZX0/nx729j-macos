@@ -31,7 +31,7 @@ def stage(ctx, kernel, payload):
     identity = ctx.need_config()['XNU_OWNER_DATA_VOLUME_UUID'].encode()
     if data.count(identity) != 1 or any(marker not in data for marker in (
             b'_source_corecrypto14_bootstrap\0', b'NX729J UFS route changed before handoff',
-            b'NXWDT t=', b'NXMON t=', b'NXRUN ms=')):
+            b'NXWDT t=', b'NXMON t=', b'NXRUN ms=', b'NXLOG ms=', b'NXFRAME valid=', b'NXDISP kext=')):
         raise ValueError("kernel does not match this installation or diagnostic build")
     dest = Path('nx729j.macho').resolve()
     shutil.copyfile(src, dest)
