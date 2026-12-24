@@ -3475,6 +3475,40 @@ static void boot_reset_arm(void) {
 }
 STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, boot_reset_arm);
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Independent of the boot-progress renderer, the watchdog and the UFS writer.
+// Sample only existing counters. Never take storage locks or issue device I/O.
+extern int nprocs;
+extern volatile uint64_t native_ufs_block_failures, native_ufs_irqs;
+static void nx_run_sample(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  thread_set_thread_name(current_thread(), "nx_run_sample");
+  const uint64_t start = mach_absolute_time();
+  for (unsigned i = 0; i < 120; ++i) {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - start, &ns);
+    printf("NXRUN ms=%llu p=%d free=%u irq=%llu r=%llu w=%llu err=%llu/%llu\n",
+           (unsigned long long)(ns / 1000000), nprocs, vm_page_free_count,
+           (unsigned long long)native_ufs_irqs, (unsigned long long)native_ufs_block_reads,
+           (unsigned long long)native_data_persist_writes, (unsigned long long)native_ufs_block_failures,
+           (unsigned long long)native_data_persist_errors);
+    IOSleep(250);
+  }
+  thread_terminate(current_thread());
+}
+
+static void nx_run_start(void) {
+  static unsigned started;
+  uint32_t mode = 0;
+  if (!PE_parse_boot_argn("nx-run", &mode, sizeof mode) || mode != 1 ||
+      __atomic_exchange_n(&started, 1, __ATOMIC_ACQ_REL)) return;
+  thread_t worker;
+  kern_return_t rc = kernel_thread_start(nx_run_sample, NULL, &worker);
+  if (rc == KERN_SUCCESS) thread_deallocate(worker);
+  printf("NXRUN start=%d\n", (int)rc);
+}
+#endif
+
 // Called by the board page's monitor once a second; starts the writer the first time when log=1.
 void boot_log_tick(unsigned now) {
   if (now < 45 && __atomic_load_n(&nx_trace_active, __ATOMIC_ACQUIRE))
@@ -3483,6 +3517,9 @@ void boot_log_tick(unsigned now) {
   boot_log_started = 1;
   // The first tick also attempts watchdog setup when the startup hook has not run.
   boot_reset_arm();
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  nx_run_start();
+#endif
   uint32_t mode = 0;
   if (!PE_parse_boot_argn("log", &mode, sizeof mode) || mode != 1) return;
   log_groups_read();

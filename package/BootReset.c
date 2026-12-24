@@ -168,12 +168,14 @@ static void wdt_thread(void *arg, wait_result_t wr) {
   __atomic_store_n(&wdt_pinging, 1, __ATOMIC_RELEASE);
   while (!__atomic_load_n(&wdt_stopped, __ATOMIC_ACQUIRE) &&
          (!wdt_deadline || (watchdog_ticks() - start) / f < wdt_deadline)) {
+    uint64_t since = 0;
+    const int32_t status = wdt_trace && samples < 24 ? (int32_t)smc2(BR_WDT_STATUS, 0, 0, &since) : 0;
     const int32_t rc = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
     boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
     if (wdt_trace && samples < 24) {
       const uint64_t elapsed = (watchdog_ticks() - start) * 1000 / f;
-      printf("NXWDT t=%llums ping=%u rc=%d hz=%llu\n", (unsigned long long)elapsed,
-             ++samples, rc, (unsigned long long)f);
+      printf("NXWDT t=%llums ping=%u rc=%d hz=%llu status=%d x2=%llu\n", (unsigned long long)elapsed,
+             ++samples, rc, (unsigned long long)f, status, (unsigned long long)since);
     }
     IOSleep(wdt_trace ? 2000 : 10000);
   }
