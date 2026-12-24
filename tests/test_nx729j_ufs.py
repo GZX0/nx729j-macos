@@ -222,6 +222,37 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         result = make(self.raw, None, False, False, burst=True, single=True, **opts)
         self.assertEqual(control, tomllib.loads(result.decode()))
 
+    def test_pre_mount_wait_is_bounded_and_only_in_manual_record_entry(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, wait=True, **opts)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, wait=True, burst=True, single=True, **opts)
+        control = tomllib.loads(make(self.raw, None, False, False, burst=True, **opts).decode())
+        record = control["entry"][1]
+        record["args"] += " nx-wait=8"
+        record["title"] = "macOS - wait 8s then boot"
+        result = make(self.raw, None, False, False, burst=True, wait=True, **opts)
+        self.assertEqual(control, tomllib.loads(result.decode()))
+        self.assertEqual(result.count(b"nx-wait="), 1)
+        self.assertLessEqual(len(record["args"].encode()), 1000)
+
+    def test_display_fallback_does_not_change_wait_or_control(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True)
+        for extra in ({}, {"burst": True, "wait": True}, {"burst": True, "single": True}):
+            with self.assertRaises(ValueError):
+                make(self.raw, None, False, False, panel=True, **opts, **extra)
+        control = tomllib.loads(make(self.raw, None, False, False, burst=True, **opts).decode())
+        record = control["entry"][1]
+        record["args"] += " nx-panel=1"
+        record["title"] = "macOS - AppleDisplay log"
+        result = make(self.raw, None, False, False, burst=True, panel=True, **opts)
+        self.assertEqual(control, tomllib.loads(result.decode()))
+        self.assertEqual(result.count(b"nx-panel="), 1)
+        self.assertLessEqual(len(record["args"].encode()), 1000)
+
     def test_pe_burst_preserves_normal_entry_and_reservation(self):
         make = self.tools["console_menu"]
         opts = dict(shim=True, window=True, watchdog=True, progress=True)

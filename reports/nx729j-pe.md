@@ -77,6 +77,25 @@ PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽�
 
 使用同一份诊断内核，将 `--pe-burst` 换成 `--pe-single`。第 2 项 **macOS - 250ms single CPU** 仅将 `smp=1` 改为 `smp=0`，由 ArmCpu 跳过次级核心启动。保留中断选项、内核时基、控制台、预留区和 Data 参数。第 1 项仍是多核且不记录，不能拿它当作有日志的多核对照。切换测试前先保存上一轮日志。比较两个独立启动编号、次级核心上线记录、四个卷的挂载、看门狗响应时间和最后一个完整写入轮次。
 
+## 对照结果和下一轮诊断
+
+下表统计三次独立启动，均有两次完整读回且逐字节相同。时间以日志中的标记为准，不能直接当作黑屏时间。
+
+| 条件 | 次级 CPU 上线行数 | 完成挂载 | 保存轮数 | 最后 NXLOG | 距 UFS 启动消息 | 最后可见进展 |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 多核，接电脑 | 7 | 4 | 17 | 4572 ms | 4.761 s | PID 16 init_featureflag |
+| 单核，接电脑 | 0 | 2 | 17 | 4736 ms | 4.909 s | 正在挂载 Data |
+| 多核，菜单处拔线 | 7 | 4 | 20 | 4783 ms | 4.972 s | PID 32 init_exclavekit |
+
+三次均黑屏，均记录到第 4 次 PING 返回 0、零日志写入错误和零有效交换请求。单核日志中仍有 8 个 processor_init 拓扑记录，只有多核出现 cpu 1 至 7 online。拔线对照来自[一加扩展坞复位报告](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/13)，该项目是 SM8750 USB 主机模式，红魔接电脑的情况不同。以上结果不支持将多核启动、USB 连接或某一进程作为黑屏的必要条件。
+
+从 [UniXNU GopFramebuffer](https://github.com/UniXNU/GopFramebuffer/blob/06b3fbf5d403ccf80c6b7395333945b3e47aa37a/NativeLegacyDisplay.cpp#L3892) 和 [Apple IOGraphics](https://github.com/apple-oss-distributions/IOGraphics/blob/76285384ff0ce63965a21b8023bf6d7e447fcc19/IOGraphicsFamily/IODisplay.cpp#L138) 可以看到，前者尝试创建 IODisplay，后者将其定义为抽象类，并提供具体子类 [AppleDisplay](https://github.com/apple-oss-distributions/IOGraphics/blob/76285384ff0ce63965a21b8023bf6d7e447fcc19/IOGraphicsFamily/IODisplay.cpp#L1766)。本次 26C5035r 内核集合中 IOGraphicsFamily 的 IODisplay 元类分配函数也直接返回空。该对象用于提供 EDID 和容器标识，挂接成功不代表屏幕已出图。
+
+配套内核支持两组互斥的手动测试，用下列参数替换 `--pe-burst`。两版仅第 2 项记录日志，控制项不启动以下测试。诊断线程在前 24 次 PING 后额外读 STATUS，比较 `status`、`x2` 和 `post`、`after_x2`。参考[同机型看门狗补丁](https://github.com/2713385115/UniXNU-nx729j/blob/46add97ddd70ed9e758204880a7674c8f1654590/patches/stage7-wdt-keepalive.patch) 与 [Fuxi 继承模式](https://github.com/UniXNU/UniXNU-fuxi/blob/1882c572e67fd6e83c5baee7b3da79c0773e9290/package/BootReset.c#L226)。没有调整超时或停用看门狗。
+
+- `--pe-panel` 生成 **macOS - AppleDisplay log**。在加载成功但基类分配失败时尝试 AppleDisplay，要求其可转换为 IODisplay，再沿用原有 EDID 初始化和挂接逻辑。查看 `NXPANEL`、`NXDISP` 和 `NXFRAME`。不调用新对象的 start 或 registerService。
+- `--pe-wait` 生成 **macOS - wait 8s then boot**。只暂停 BSD 启动线程，记录线程和看门狗继续工作。若 `NXWAIT step=8` 和 `NXWAIT resume` 出现，再检查后续挂载。若只写到第 4 或 5 秒，先检查存储交接和更早的定时事件。需区分日志停止和整机停止。此项不会启用 AppleDisplay 回退。
+
 ## 参考
 
 - [红魔 8 Pro 主线 Linux 的板级设备树和引导代码](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)
