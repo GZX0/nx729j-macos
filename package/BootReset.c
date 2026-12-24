@@ -24,7 +24,7 @@ static uint64_t boot_reset_page_round(uint64_t size) {
 enum {PsciVersion = 0x84000000u, PsciFeatures = 0x8400000au, PsciSystemReset = 0x84000009u, PsciSystemReset2_32 = 0x84000012u,
       PsciSystemReset2_64 = 0xc4000012u};
 
-// SMCCC call with two arguments; x0 and x2 come back (the Gunyah watchdog's status reports the time since the last ping in x2).
+// Keep the raw x2 value. On NX729J it can increase across successful PINGs.
 static uint64_t smc2(uint64_t fid, uint64_t a1, uint64_t a2, uint64_t *r2) {
   register uint64_t x0 __asm__("x0") = fid, x1 __asm__("x1") = a1, x2 __asm__("x2") = a2, x3 __asm__("x3") = 0;
   __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) :: "memory", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12", "x13",
@@ -173,9 +173,12 @@ static void wdt_thread(void *arg, wait_result_t wr) {
     const int32_t rc = (int32_t)smc2(BR_WDT_PING, 0, 0, NULL);
     boot_reset_wdt_stats[3] = boot_reset_wdt_stats[3] + 1;
     if (wdt_trace && samples < 24) {
+      uint64_t after = 0;
+      const int32_t post = (int32_t)smc2(BR_WDT_STATUS, 0, 0, &after);
       const uint64_t elapsed = (watchdog_ticks() - start) * 1000 / f;
-      printf("NXWDT t=%llums ping=%u rc=%d hz=%llu status=%d x2=%llu\n", (unsigned long long)elapsed,
-             ++samples, rc, (unsigned long long)f, status, (unsigned long long)since);
+      printf("NXWDT t=%llums ping=%u rc=%d hz=%llu status=%d x2=%llu post=%d after_x2=%llu\n",
+             (unsigned long long)elapsed, ++samples, rc, (unsigned long long)f, status,
+             (unsigned long long)since, post, (unsigned long long)after);
     }
     IOSleep(wdt_trace ? 2000 : 10000);
   }

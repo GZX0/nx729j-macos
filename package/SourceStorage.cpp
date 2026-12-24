@@ -347,6 +347,24 @@ extern "C" void native_source_storage_start(void)
     if (PE_parse_boot_argn("log", &log, sizeof(log)) && log == 1 &&
         kernel_thread_start(boot_log_check, nullptr, &check) == KERN_SUCCESS)
         thread_deallocate(check);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // Pause this BSD startup thread only. No storage lock is held here.
+    // Leave the normal log, watchdog, interrupt and media workers running.
+    unsigned hold = 0, sample = 0, wdt = 0, reset = 0;
+    if (log == 1 && PE_parse_boot_argn("nx-wait", &hold, sizeof(hold)) && hold == 8 &&
+        PE_parse_boot_argn("nx-run", &sample, sizeof(sample)) && sample == 2 &&
+        PE_parse_boot_argn("nx-wdt", &wdt, sizeof(wdt)) && wdt == 1 &&
+        !PE_parse_boot_argn("data-reset", &reset, sizeof(reset)) &&
+        !PE_parse_boot_argn("autoreset", &reset, sizeof(reset))) {
+        printf("NXWAIT enter before BSD root mount\n");
+        for (unsigned i = 1; i <= 8; ++i) {
+            IOSleep(1000);
+            printf("NXWAIT step=%u rounds=%u state=%u errors=%u\n",
+                   i, boot_log_rounds, boot_log_state, boot_log_errors);
+        }
+        printf("NXWAIT resume BSD startup\n");
+    }
+#endif
     startup_mark("storage-benchmark");
     ufsBench();
     startup_mark("storage-return");
