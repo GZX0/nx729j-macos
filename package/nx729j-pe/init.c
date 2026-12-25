@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // RAM-only PID 1. Fixed USB requests, no shell, mounts or writes to phone storage.
 #define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#ifndef NXPE_SLOT_TEST
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <linux/reboot.h>
 #include <signal.h>
-#include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
-#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
@@ -19,12 +20,119 @@
 #include <sys/utsname.h>
 #include <termios.h>
 #include <unistd.h>
+#endif
 
 #define G "/sys/kernel/config/usb_gadget/nx"
 #define SIZE_BYTES 0x35f5cd3000ULL
 #define WINDOW (8192 * 4096)
 #define PREFIX (33 * 4096)
 static uint32_t logbuf[PREFIX / 4];
+
+// SHLOG001 v5. Slot offsets and sample points are fixed here, never supplied
+// by the host. On the wire: little-endian u32s, no tag, text or addresses.
+#define SLOT_BYTES (16 * 4096)
+#define SLOT_COUNT ((WINDOW - PREFIX) / SLOT_BYTES)
+static const unsigned early[] = {0, 8, 16, 24, 32, 40, 48, 52, 60};
+struct sample {
+    uint32_t seq, seconds, present;
+    uint32_t valid, kicks, copies, blank, flips, retires;
+    uint32_t hangs, restarts, failed, fence;
+    uint32_t mode, cp, cpu, live;
+    uint32_t irqs, last, seen;
+    uint32_t stage;
+    int32_t zap, init, setup, auth, secure;
+    uint32_t wire, active, inactive, free_pages, procs, submissions;
+    uint32_t bo_live_mib, bo_peak_mib, bo_refused;
+};
+static struct {
+    uint32_t boot_lo, boot_hi, written, uptime;
+    struct sample rows[12];
+} report;
+_Static_assert(sizeof report == 1696, "unexpected slot frame size");
+
+// Extract only counters from known BootLog.c rows. A missing group is
+// different from a measured zero. Keep the last complete ZAP stage.
+static void counters(struct sample *s, const char *line) {
+    unsigned a, b, c, d, e, f;
+    long long z, init, setup, auth, secure;
+    if (sscanf(line, "[swap stats] validated %9u kicks %9u refused(in flight %*9u not ready %*9u no head %*9u latch %*9u) fence waits %*9u copy %9u blank %9u flips %9u latches %*9u retires %9u",
+               &a, &b, &c, &d, &e, &f) == 6) {
+        s->present |= 1; s->valid = a; s->kicks = b; s->copies = c; s->blank = d; s->flips = e; s->retires = f;
+    } else if (sscanf(line, "[gpu recovery] hangs %9u restarts %9u failed %9u fence %9u", &a, &b, &c, &d) == 4) {
+        s->present |= 2; s->hangs = a; s->restarts = b; s->failed = c; s->fence = d;
+    } else if (sscanf(line, "[gpu tables] mode %9u aperture %*8x/%*8x check %*8x | cp %9u cpu %9u made %*9u freed %*9u live %9u",
+                      &a, &b, &c, &d) == 4) {
+        s->present |= 4; s->mode = a; s->cp = b; s->cpu = c; s->live = d;
+    } else if (sscanf(line, "[gpu fault-irq] n=%9u last=%8x seen=%8x", &a, &b, &c) == 3) {
+        s->present |= 8; s->irqs = a; s->last = b; s->seen = c;
+    } else if (sscanf(line, "[gpu bring-up] stage %8x", &a) == 1) {
+        s->present |= 16; s->stage = a;
+    } else if (sscanf(line, "GB%2u 2 Z%11lld/%*9u i%11lld.%*9u.%*9u m%11lld.%*9u.%*9u a%11lld.%*9u.%*9u s%11lld",
+                      &a, &z, &init, &setup, &auth, &secure) == 6 && a < 40) {
+        s->present |= 32; s->zap = z; s->init = init; s->setup = setup; s->auth = auth; s->secure = secure;
+    } else if (sscanf(line, "[mem] max=%*9uMiB actual=%*9uMiB sane=%*9uMiB | wire=%9u(%*9uMiB) active=%9u(%*9uMiB) inactive=%9u(%*9uMiB) free=%9u",
+                      &a, &b, &c, &d) == 4) {
+        s->present |= 64; s->wire = a; s->active = b; s->inactive = c; s->free_pages = d;
+    } else if (sscanf(line, "time=%*9us idle=%*9us IRQ=%*9u monitor=%*9u lost=%*9u root=%*9d procs=%9u", &a) == 1) {
+        s->present |= 128; s->procs = a;
+    } else if (sscanf(line, "[gpu ibs] submissions=%9u", &a) == 1) {
+        s->present |= 256; s->submissions = a;
+    } else if (sscanf(line, "[bo memory] system %*9u BOs %*9u spans, refused %9u (last %*8x), live %9u MiB (peak %9u)",
+                      &a, &b, &c) == 3) {
+        s->present |= 512; s->bo_live_mib = b; s->bo_peak_mib = c; s->bo_refused = a;
+    }
+}
+
+static int read_slot(int fd, uint32_t seq, char *buf);
+
+static int samples(int fd) {
+    static char buf[SLOT_BYTES];
+    const uint64_t boot = (uint64_t)logbuf[5] << 32 | logbuf[4];
+    const uint32_t written = logbuf[15], uptime = logbuf[16];
+    const char *tag = (const char *)&logbuf[22];
+    if (!boot || logbuf[12] != 33 || logbuf[13] != 16 || logbuf[14] != SLOT_COUNT ||
+        !written || written > logbuf[17] || logbuf[18] || logbuf[19] || logbuf[20] ||
+        (logbuf[21] != 2 && logbuf[21] != 5) || !memchr(tag, 0, 32)) return -1;
+    memset(&report, 0, sizeof report);
+    report.boot_lo = logbuf[4]; report.boot_hi = logbuf[5];
+    report.written = written; report.uptime = uptime;
+    unsigned n = 0, prev = 0;
+    for (uint32_t i = written > SLOT_COUNT ? written - SLOT_COUNT : 0; i < written; ++i) {
+        if (written - i > 3) {
+            unsigned j = 0;
+            while (j < sizeof early / sizeof *early && early[j] != i) ++j;
+            if (j == sizeof early / sizeof *early) continue;
+        }
+        if (read_slot(fd, i, buf) || !memchr(buf, 0, sizeof buf)) return -1;
+        // A shorter slot leaves old text beyond the first NUL. Require its
+        // sequence, uptime, tag and log-sys physical clock to match this run.
+        char *line = strchr(buf, '\n');
+        unsigned t, hz;
+        unsigned long long ticks;
+        if (!line || sscanf(buf, "#slot %*9u t=%9us", &t) != 1 || t < prev || t > uptime) return -1;
+        *line++ = 0;
+        char expected[96];
+        snprintf(expected, sizeof expected, "#slot %u t=%us tag=%s", i, t, tag);
+        if (strcmp(buf, expected) ||
+            sscanf(line, "[timebase] frequency=%9u physical=%18llu", &hz, &ticks) != 2 ||
+            !hz || ticks < boot || (ticks - boot) / hz < t || (ticks - boot) / hz > t + 1u) return -1;
+        struct sample *s = &report.rows[n++];
+        s->seq = i; s->seconds = prev = t;
+        char *end;
+        while ((end = strchr(line, '\n'))) {
+            *end = 0;
+            counters(s, line);
+            line = end + 1;
+        }
+    }
+    return 0;
+}
+
+#ifndef NXPE_SLOT_TEST
+static int read_slot(int fd, uint32_t seq, char *buf) {
+    const off_t off = SIZE_BYTES - WINDOW + PREFIX + (seq % SLOT_COUNT) * SLOT_BYTES;
+    return pread(fd, buf, SLOT_BYTES, off) != SLOT_BYTES;
+}
 
 static int send_all(int fd, const void *buf, size_t n) {
     const char *ptr = buf;
@@ -111,7 +219,7 @@ static void request(int tty, const char *line) {
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, "bootloader");
         return;
     }
-    if (strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window")) return;
+    if (strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window") && strcmp(line, "slots")) return;
     int fd = userdata();
     if (!strcmp(line, "status")) {
         struct utsname u;
@@ -138,6 +246,12 @@ static void request(int tty, const char *line) {
                logbuf[3] != 168 || logbuf[6] != 0x3889ffb || logbuf[7] ||
                logbuf[8] != 8192 || logbuf[9] != 1 || logbuf[10] != 32 || logbuf[11] > 131072) {
         dprintf(tty, "NXPE no-log\n");
+    } else if (!strcmp(line, "slots")) {
+        if (samples(fd)) dprintf(tty, "NXPE no-slots\n");
+        else {
+            dprintf(tty, "NXPE slots %zu\n", sizeof report);
+            send_all(tty, &report, sizeof report);
+        }
     } else {
         dprintf(tty, "NXPE messages %u\n", PREFIX);
         send_all(tty, logbuf, PREFIX);
@@ -186,3 +300,4 @@ int main(void) {
         usleep(200000);
     }
 }
+#endif

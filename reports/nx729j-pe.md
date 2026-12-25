@@ -22,7 +22,7 @@ python scripts/check-nx729j-pe.py ../nx729j-linux-pe
 python scripts/nx729j-pe.py --observe 40
 ```
 
-仅连接 USB CDC ACM，VID:PID 为 `1d6b:0104`。协议只支持 `status`、`window`、`messages`、`fastboot`。没有网络服务、通用 shell 或分区刷写接口。固件和 Linux 启动时会初始化硬件，PE 用户空间只以只读方式打开唯一匹配的 userdata，且不挂载手机存储。
+仅连接 USB CDC ACM，VID:PID 为 `1d6b:0104`。原版协议支持 `status`、`window`、`messages`、`fastboot`，本分支另加可选的 `slots`。没有网络服务、通用 shell 或分区刷写接口。固件和 Linux 启动时会初始化硬件，PE 用户空间只以只读方式打开唯一匹配的 userdata，且不挂载手机存储。
 
 | 返回值 | 含义 |
 | --- | --- |
@@ -43,7 +43,7 @@ python scripts/nx729j-pe.py --observe 40
 python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --fastboot
 ```
 
-PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽位和缓存。工具支持线性和环形消息。核对 boot ID、运行时长、轮次及错误计数，避免将残留日志误当作最新启动。若未找到日志，工具不会创建空文件。没有 USB 连接或复位未生效时，手动回到 fastboot。
+`messages` 读取固定格式的 4 KiB 头和 128 KiB 消息区。工具支持线性和环形消息。核对 boot ID、运行时长、轮次及错误计数，避免将残留日志误当作最新启动。若未找到日志，工具不会创建空文件。没有 USB 连接或复位未生效时，手动回到 fastboot。
 
 若串口读取不完整，保留 PE，重新读取到新文件并核对摘要。已经保存日志时可用 `python scripts/nx729j-pe.py --fastboot-only` 单独请求重启，无需再次传输消息区。收到确认后仍须通过 `fastboot devices` 检查实际模式。
 
@@ -127,6 +127,31 @@ PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽�
 TimeSync 版实测记录 518 秒、298 轮、零写入错误。可见 IOTimeSyncDaemonService 注册 WindowServer 和显示类型查询，保留的消息中有 14 条 WindowServer 以信号 6 退出。重复出现的 xpcproxy 状态 0x4e00 属于另一进程，无法据此推断具体失败服务。尚无证据能确定 WindowServer 终止的具体原因。
 
 Metal 版会访问 GPU 硬件并安装原包组件到 Data。它不会初始化 Data。回刷精简镜像只能切换启动参数和载荷，无法撤销已写进 Data 的文件。该模式保留 `gpu-dcvs=0 fb-gpu=0 dpu-scanout=0`，不启用平板的调频、硬件扫描输出和 USB 走线。测试时应留存已验证的无摄像头版本，设备异常发热或再次复位时停止测试。
+
+## 红魔图形启动实测
+
+以下各项均保留持久化 Data，关闭摄像头与平板的 DPU 扫描输出。前三项双读一致，写入错误为零。每行时长取自本次日志写入器。消息环仅有 128 KiB，保留记录的长度不同，不能直接比较总故障数。
+
+| 模式 | 观察结果 |
+| --- | --- |
+| `--pe-metal` | 黑屏。756 秒、418 轮，保留 146 次 GPU 重启及 12 次挂起中断。 |
+| `--pe-one-ring` | 关闭 GPU 抢占和逐次进程跟踪。108 秒、97 轮，保留 140 次 GPU 重启及 32 次挂起中断。末次 NXFRAME 记录 14 次提交、复制和回收，拒绝 0 次。随后可见第 32 次复制，大小 11,070,720 字节。机主仍看到黑屏。 |
+| `--pe-cpu-tables` | 单队列加 `gpu-ttbr=1`。118 秒、98 轮。仅保留最后约 2.51 秒，出现 440 条完整的空闲进程清理消息，无法从这段日志判定 GPU 挂起是否消失。 |
+| `--pe-nx-gpu MBN` | 回到单队列配置，改用 NX729J 厂商签名固件并启用独立统计。机主确认第 2 项显示登录或锁屏画面，保留现场，尚未读取本轮日志。 |
+
+GPU 重启按 `gpuRestart pre-reset` 出现次数统计。此前的帧复制记录无法说明画面内容。红魔版是本轮首次观测到可辨识的 macOS 界面。不同启动之间还有日志配置及 Data 状态差异。此前小米固件的认证返回值没有保留下来，不能据此断定全部黑屏均由认证失败造成。
+
+### 消息环覆盖时的独立统计
+
+[新版 PE](../package/nx729j-pe/init.c) 可额外读取启用了 `log-sys=1 log-gpu=1 log-display=1` 的启动记录。旧构建 51531660233 仅支持原有消息读取。扩展命令已通过主机模拟测试，实机尚未验证。只在后续已切换到新版 Linux PE 时使用。
+
+```sh
+python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../private-slots.txt
+```
+
+采样限定为仍保留的第 0、8、16、24、32、40、48、52、60 号记录和末三条，去重后最多 12 条。PE 端按写入序号、标签和物理时钟检查归属，只返回 1696 字节的数字报告，不允许主机指定读盘地址。主机再核对启动编号、轮次和时间，双读一致后才输出。缺少统计表示没有相应记录。若采样失败，去掉 `--slots` 可单独保存消息环。
+
+查看 `[zap]` 的阶段和各步返回值。阶段 9 表示厂商固件已认证且安全模式切换命令完成。结合 `[gpu]` 的提交和恢复次数、`[tables]` 的实际切换模式、`[swap]` 的帧数与 `[pages]`、`[bo memory]` 的内存数据判断后续状态。完整日志只在本机保存。
 
 ## 参考
 

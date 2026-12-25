@@ -14,6 +14,9 @@ import zlib
 repack = runpy.run_path(str(Path(__file__).with_name("repack-nx729j-probe.py")))
 require = repack["require"]
 SOURCE = "1b2ac2eb6a2ebdcfbb0269a9674bd78829917d3dd30fe6f0788de691b91d1bc4"
+SHENG_ZAP = "4fd56fefa82c82a677b6ce09f24368cba47ed1b110d38860196787fb85cc17b4"
+NX729J_ZAP = "3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125"
+ZAP_BYTES = 12088
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "
@@ -155,7 +158,40 @@ def seed_identity(seed):
     return str(ids.pop()).upper()
 
 
-def replace_kernel(fat, kernel, digest):
+def with_nx729j_zap(kernel, firmware):
+    """Select the complete vendor-signed A740 MBN in the kit's constant data."""
+    require(len(firmware) == ZAP_BYTES and hashlib.sha256(firmware).hexdigest() == NX729J_ZAP,
+            "expected the pinned NX729J vendor/firmware/a740_zap.mbn")
+    # Both vendor files have the same ELF header, loadable segment and padding.
+    # The kit emits a page-aligned image followed by its uint64_t size.
+    prefix = firmware[:8192]
+    pos = kernel.find(prefix)
+    end = pos + ZAP_BYTES
+    require(pos > 0 and pos % 4096 == 0 and kernel.find(prefix, pos + 1) == -1
+            and kernel[end:end+8] == struct.pack("<Q", ZAP_BYTES)
+            and hashlib.sha256(kernel[pos:end]).hexdigest() == SHENG_ZAP,
+            "missing or ambiguous original Adreno firmware")
+    count, length = struct.unpack_from("<II", kernel, 16)
+    offset = 32
+    found = 0
+    require(count <= length // 8 and offset + length <= len(kernel), "bad kernel load commands")
+    for _ in range(count):
+        require(offset + 8 <= 32 + length, "truncated kernel command")
+        cmd, size = struct.unpack_from("<II", kernel, offset)
+        require(8 <= size <= 32 + length - offset, "bad kernel command size")
+        if cmd == 0x19:  # LC_SEGMENT_64
+            require(size >= 72, "short kernel segment")
+            name, start, n = struct.unpack_from("<16s16xQQ", kernel, offset + 8)
+            if start < end and start + n > pos:
+                require(name.rstrip(b"\0") == b"__DATA_CONST" and start <= pos
+                        and end + 8 <= start + n <= len(kernel), "firmware outside constant data")
+                found += 1
+        offset += size
+    require(offset == 32 + length and found == 1, "expected one firmware segment")
+    return kernel[:pos] + firmware + kernel[end:]
+
+
+def replace_kernel(fat, kernel, digest, *, zap=None):
     """Replace the pinned kernel, keeping every other file in its original clusters."""
     require(hashlib.sha256(kernel).hexdigest() == digest, "staged kernel SHA256 mismatch")
     require(kernel[:16] == bytes.fromhex("cffaedfe0c000001020000c00c000000")
@@ -164,6 +200,9 @@ def replace_kernel(fat, kernel, digest):
             "not the staged NX729J diagnostic kernel")
     identity = seed_identity(fat[15802368:15802368+21774496]).encode()
     require(kernel.count(identity) == 1, "kernel and Data seed do not match")
+    if zap is not None:
+        kernel = with_nx729j_zap(kernel, zap)
+        print("NX729J GPU kernel SHA256", hashlib.sha256(kernel).hexdigest())
     write_kernel_extent(fat, kernel)
 
 
@@ -201,16 +240,16 @@ def write_kernel_extent(fat, kernel):
         fat[tail:tail+delta*cluster] = kernel[old:].ljust(delta*cluster, b"\0")
 
 
-def update_prefix(payload, kernel, digest, *, keep_addon=False):
+def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None):
     fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
         fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
-    replace_kernel(fat, kernel, digest)
+    replace_kernel(fat, kernel, digest, zap=zap)
     return bytes(fat)
 
 
-def graphics_entries(common, logged, timesync, metal):
+def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu):
     """Both entries keep the camera disabled. Only the second writes a log."""
     label = "macOS - no camera"
     switches = {}
@@ -221,12 +260,35 @@ def graphics_entries(common, logged, timesync, metal):
     if metal:
         label = "macOS - Adreno 740"
         switches.update({"gpu-addon=0": "gpu-addon=1", "gpu-power=0": "gpu-power=9", "gpu-metal=0": "gpu-metal=1"})
+    if one_ring:
+        label = "macOS - CPU tables" if cpu_tables else "macOS - GPU one ring"
+    if nx_gpu:
+        label = "macOS - NX729J GPU"
 
     def arguments(line):
         tokens = line.split()
         required = {"wifi=0", "awdl=0", "usb=0", "gpu-dcvs=0", "fb-gpu=0", "dpu-scanout=0",
                     "data-persist=2", "apfs-boot-shim=1", "smp=1", "memory-outside=0"}
         require(required.union(switches) <= set(tokens), "unexpected graphics baseline")
+        if one_ring:
+            # Both switches default to zero. Avoid flooding the 128 KiB
+            # message ring with process events, and leave DCVS off.
+            require("exec-log=1" in tokens, "expected process tracing")
+            tokens.remove("exec-log=1")
+            tokens.remove("gpu-dcvs=0")
+            tokens.append("gpu-preempt=0")
+            if cpu_tables:
+                # AWDL is opt-in. Keep per-process address spaces, switching
+                # them from the CPU with the GPU idle instead of in-ring.
+                tokens.remove("awdl=0")
+                tokens.append("gpu-ttbr=1")
+            if nx_gpu:
+                # All three probes require explicit opt-in. Make room for
+                # the slot groups without enabling any additional hardware.
+                for arg in ("awdl=0", "bluetooth=0", "fingerprint=0"):
+                    tokens.remove(arg)
+                if "log=1" in tokens:
+                    tokens.extend(("log-gpu=1", "log-display=1", "log-sys=1"))
         return " ".join(switches.get(arg, arg) for arg in tokens) + " nx-panel=1 cam=0"
 
     return [("xnu", label, arguments(common)), ("record", label + " log", arguments(logged))]
@@ -235,7 +297,10 @@ def graphics_entries(common, logged, timesync, metal):
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
-                 no_camera=False, timesync=False, metal=False):
+                 no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False):
+    require(not nx_gpu or (one_ring and not cpu_tables), "NX729J GPU needs the single ring control")
+    require(not cpu_tables or one_ring, "CPU table switching comparison needs one ring")
+    require(not one_ring or metal, "GPU queue comparison needs Metal")
     require(not metal or timesync, "Metal needs the TimeSync source")
     require(not timesync or no_camera, "TimeSync needs the camera disabled")
     require(not no_camera or panel, "camera isolation needs the AppleDisplay log")
@@ -325,7 +390,7 @@ autoload=false
                                         logged = " ".join(tokens)
                                         title = "macOS - text only log"
                                     if no_camera:
-                                        entries = graphics_entries(common, logged, timesync, metal)
+                                        entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -414,7 +479,15 @@ def main():
     comparison.add_argument("--pe-no-camera", action="store_true", help="AppleDisplay with the sheng camera worker disabled in both entries")
     comparison.add_argument("--pe-timesync", action="store_true", help="add the en0 clock source to both no-camera entries, radios off")
     comparison.add_argument("--pe-metal", action="store_true", help="TimeSync with the original GPU addon and Adreno 740 Metal service")
+    comparison.add_argument("--pe-one-ring", action="store_true", help="Metal without GPU ring switching or per-process log noise")
+    comparison.add_argument("--pe-cpu-tables", action="store_true", help="one ring with GPU-idle CPU switching of per-process page tables")
+    comparison.add_argument("--pe-nx-gpu", type=Path, metavar="MBN",
+                            help="one ring with the original NX729J A740 ZAP file and separate GPU/display log slots")
     args = parser.parse_args()
+    if args.pe_cpu_tables or args.pe_nx_gpu:
+        args.pe_one_ring = True
+    if args.pe_one_ring:
+        args.pe_metal = True
     if args.pe_metal:
         args.pe_timesync = True
     if args.pe_timesync:
@@ -444,7 +517,8 @@ def main():
                           watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
                           burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel,
                           no_display=args.pe_no_display, no_camera=args.pe_no_camera, timesync=args.pe_timesync,
-                          metal=args.pe_metal)
+                          metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
+                          nx_gpu=bool(args.pe_nx_gpu))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -471,7 +545,17 @@ def main():
             require(all(key in kernel for key in (b"_sheng_gpu_power_probe\0", b"gpu-power\0", b"gpu-metal\0",
                                                    b"gpu-addon\0", b"NGPUADD2", b"NativeAdrenoMetal.bundle")),
                     "missing Adreno or addon support")
-        replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal)
+        if args.pe_one_ring:
+            require(b"gpu-preempt\0" in kernel and b"gpu-dcvs=1 " not in kernel, "unexpected GPU options")
+        if args.pe_cpu_tables:
+            require(b"gpu-ttbr\0" in kernel and b"awdl=1" not in kernel, "unexpected GPU or AWDL options")
+        if args.pe_nx_gpu:
+            require(all(k in kernel for k in (b"log-gpu\0", b"log-display\0", b"log-sys\0",
+                                               b"_native_adreno_zap_image\0", b"_native_gpu_zap\0"))
+                    and not any(k in kernel for k in (b"awdl=1", b"bluetooth=1 ", b"fingerprint=1 ")),
+                    "unexpected NX729J GPU kernel options")
+        replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
+                                    zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None)
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))

@@ -1,5 +1,8 @@
 """USB reader protocol and the 256 GB device geometry. No device I/O."""
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import runpy
 import struct
@@ -10,6 +13,9 @@ from unittest.mock import Mock
 ROOT = Path(__file__).resolve().parents[1]
 reader = runpy.run_path(str(ROOT / "scripts/nx729j-pe.py"))
 layout = tomllib.loads((ROOT / "board.toml").read_text())["userdata"]
+CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc")
+if not CC and Path(os.environ.get("CXX", "")).stem == "zig":
+    CC = os.environ["CXX"]
 
 
 def prefix(data, head=None):
@@ -19,6 +25,20 @@ def prefix(data, head=None):
     if head is not None:
         struct.pack_into("<IIQ", header, 148, 1, 0, head)
     return header + data.ljust(131072, b"\0")
+
+
+def slot_header(written=1, uptime=4):
+    data = prefix(b"messages")
+    struct.pack_into("<10I", data, 48, 33, 16, 509, written, uptime, written, 0, 0, 0, 2)
+    data[88:91] = b"tag"
+    return data
+
+
+def sample():
+    frame = bytearray(reader["REPORT_SIZE"])
+    struct.pack_into("<QII", frame, 0, 0x1234, 1, 4)
+    struct.pack_into("<4I", frame, 16, 0, 4, 1, 12)
+    return frame
 
 
 class Reader(unittest.TestCase):
@@ -112,3 +132,126 @@ class Reader(unittest.TestCase):
                 reader["collect"](link, output)
             self.assertFalse(output.exists())
         self.assertEqual(link.read.call_count, 1)
+
+    def test_optional_counters_are_part_of_verified_capture(self):
+        header = b"NXPE slots 1696\n"
+        data = b"NXPE messages 135168\n" + slot_header()
+        for changed in (False, True):
+            link = Mock()
+            link.read_until.return_value = b"NXPE window shlog\n"
+            second = sample()
+            if changed:
+                second[28] ^= 1
+            link.read.side_effect = [data, header + sample(), data, header + second]
+            with tempfile.TemporaryDirectory() as folder:
+                out, slots = Path(folder) / "msg", Path(folder) / "slots"
+                if changed:
+                    with self.assertRaises(ValueError):
+                        reader["collect"](link, out, verify=True, slots=slots)
+                    self.assertFalse(out.exists() or slots.exists())
+                else:
+                    reader["collect"](link, out, verify=True, slots=slots)
+                    self.assertEqual(out.read_bytes(), b"messages")
+                    self.assertIn(b"#slot 0 t=4s\n[swap] valid=12", slots.read_bytes())
+                    with self.assertRaises(FileExistsError):
+                        reader["collect"](link, None, slots=slots)
+            self.assertEqual([c.args[0] for c in link.write.call_args_list],
+                             [b"window\n", b"messages\n", b"slots\n"] * 2)
+
+    def test_slot_header_and_frame_checks(self):
+        decode = reader["decode_slots"]
+        for offset in (16, 48, 52, 56, 60, 64, 72, 76, 80, 84):
+            data = slot_header()
+            data[offset] ^= 1
+            with self.assertRaises(ValueError):
+                decode(sample(), data)
+        for pos in (0, 8, 12, 16, 20, 25, 52, -1):
+            frame = sample()
+            frame[pos] ^= 128
+            with self.assertRaises(ValueError):
+                decode(frame, slot_header())
+        with self.assertRaises(ValueError):
+            decode(sample()[:-1], slot_header())
+
+
+# The host test drives the real reader through a replacement for its sole
+# pread. Neither Linux device files nor the USB gadget are compiled in.
+HARNESS = r"""
+#define NXPE_SLOT_TEST
+#include "init.c"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
+static int read_slot(int fd, uint32_t seq, char *buf) {
+    (void)fd; (void)seq;
+    return fread(buf, 1, SLOT_BYTES, stdin) != SLOT_BYTES;
+}
+int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdin), _O_BINARY);
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    if (fread(logbuf, 1, PREFIX, stdin) != PREFIX || samples(0)) return 1;
+    return fwrite(&report, 1, sizeof report, stdout) != sizeof report;
+}
+"""
+
+
+@unittest.skipUnless(CC, "a C compiler is required to exercise the gadget's slot parser")
+class SlotParser(unittest.TestCase):
+    def test_filtered_ring_and_validation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "test.c"
+            source.write_text(HARNESS)
+            exe = root / ("slots.exe" if os.name == "nt" else "slots")
+            compiler = [CC, "cc"] if Path(CC).stem == "zig" else [CC]
+            subprocess.run([*compiler, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I",
+                            ROOT / "package/nx729j-pe", source, "-o", exe], check=True, cwd=root)
+
+            def row(seq, seconds):
+                return (f"#slot {seq} t={seconds}s tag=tag\n"
+                        f"[timebase] frequency=19200000 physical={4660 + 19200000 * seconds} virtual=0\n"
+                        "time=5s idle=1s IRQ=200 monitor=20 lost=0 root=1 procs=159 free=100\n"
+                        "[swap stats] validated 12 kicks 24 refused(in flight 0 not ready 0 no head 0 latch 0) "
+                        "fence waits 0 copy 12 blank 0 flips 0 latches 0 retires 11 slow 0\n"
+                        "[gpu recovery] hangs 4 restarts 3 failed 1 fence 34 status 0 far deadbeef\n"
+                        "[gpu tables] mode 1 aperture 0/0 check 0 | cp 0 cpu 2 made 4 freed 1 live 3\n"
+                        "[gpu fault-irq] n=2 last=800000 seen=800000 gx=0\n"
+                        "[gpu bring-up] stage ab rows 40\n"
+                        "GB01 2 Z1/4 i0.0.0 m0.0.0 a0.0.0 s0 f0\n"
+                        "GB09 2 Z6/4 i0.0.0 m0.0.0 a-13.0.0 s0 f0\n"
+                        "[mem] max=8000MiB actual=8000MiB sane=7900MiB | wire=10(1MiB) "
+                        "active=100(2MiB) inactive=4(0MiB) free=124(4MiB)\n"
+                        "[gpu ibs] submissions=125 ibs=42\n"
+                        "[bo memory] system 15 BOs 12 spans, refused 4 (last e00002bd), live 256 MiB (peak 512) | kernel 9 BOs\n"
+                        "[gpu client text] private\n\0[gpu ibs] submissions=999\n").encode().ljust(65536, b"X")
+
+            def run(blob):
+                return subprocess.run([exe], input=blob, stdout=subprocess.PIPE, cwd=root)
+
+            data = slot_header()
+            blob = data + row(0, 4)
+            result = run(blob)
+            self.assertEqual(result.returncode, 0)
+            text = reader["decode_slots"](result.stdout, data)
+            for word in (b"procs=159", b"retires=11", b"hangs=4", b"cpu=2", b"seen=0x800000",
+                         b"stage=0xab", b"stage=6", b"auth=-13", b"free=124", b"submissions=125",
+                         b"[bo memory] live_mib=256 peak_mib=512 refused=4"):
+                self.assertIn(word, text)
+            for word in (b"private", b"deadbeef", b"999", b"e00002bd"):
+                self.assertNotIn(word, text)
+            for bad in (row(1, 4), row(0, 5), row(0, 4).replace(b"tag=tag", b"tag=old"),
+                        row(0, 4).replace(b"physical=", b"physical=0 "), row(0, 4).replace(b"\0", b"!"),
+                        row(0, 4)[:-1]):
+                result = run(data + bad)
+                self.assertEqual((result.returncode, result.stdout), (1, b""))
+            for written in (3, 61, 98, 601):
+                data = slot_header(written, written)
+                indices = [i for i in (0, 8, 16, 24, 32, 40, 48, 52, 60) if written - 509 <= i < written - 3]
+                indices.extend(range(written - 3, written))
+                result = run(data + b"".join(row(i, i) for i in indices))
+                self.assertEqual(result.returncode, 0)
+                text = reader["decode_slots"](result.stdout, data)
+                self.assertEqual(text.count(b"#slot "), len(indices))

@@ -9,7 +9,60 @@ from pathlib import Path
 
 BLOCK = 4096
 PREFIX = 33 * BLOCK
+SLOT_COUNT = (8192 - 33) // 16
+EARLY = (0, 8, 16, 24, 32, 40, 48, 52, 60)
+SAMPLE = struct.Struct("<21I5i9I")
+REPORT_SIZE = 16 + (len(EARLY) + 3) * SAMPLE.size
+GROUPS = (
+    ("swap", "valid kicks copies blank flips retires"),
+    ("gpu", "hangs restarts failed fence"),
+    ("tables", "mode cp cpu live"),
+    ("irq", "count last seen"),
+    ("bringup", "stage"),
+    ("zap", "stage init setup auth secure"),
+    ("pages", "wired active inactive free"),
+    ("system", "procs"),
+    ("gpu", "submissions"),
+    ("bo memory", "live_mib peak_mib refused"),
+)
 STATUS = rb"NXPE 1 Linux ([A-Za-z0-9.+_-]+) userdata=(matched|unavailable) uptime=(\d+) cpus=(\d+)\n"
+
+
+def decode_slots(report, data):
+    """Only fixed numeric samples, tied to the already validated message header."""
+    if len(report) != REPORT_SIZE:
+        raise ValueError("wrong slot report size")
+    boot, = struct.unpack_from("<Q", data, 16)
+    first, blocks, count, written, uptime, rounds, errors, before, after, state = struct.unpack_from("<10I", data, 48)
+    if ((first, blocks, count) != (33, 16, SLOT_COUNT) or not boot or not 0 < written <= rounds
+            or errors or before or after or state not in (2, 5)
+            or struct.unpack_from("<QII", report) != (boot, written, uptime)):
+        raise ValueError("invalid or mismatched slot header")
+    indices = [i for i in range(max(0, written - SLOT_COUNT), written) if i in EARLY or written - i <= 3]
+    lines = [f"boot={boot:x} written={written} uptime={uptime}"]
+    last = 0
+    for seq, row in zip(indices, SAMPLE.iter_unpack(report[16:])):
+        number, t, mask = row[:3]
+        if number != seq or not last <= t <= uptime or mask >> len(GROUPS):
+            raise ValueError("unexpected slot sequence, time or flags")
+        last = t
+        lines.append(f"#slot {seq} t={t}s")
+        pos = 3
+        for flag, (name, fields) in enumerate(GROUPS):
+            names = fields.split()
+            values = row[pos:pos + len(names)]
+            pos += len(names)
+            if mask & (1 << flag):
+                pairs = []
+                for key, value in zip(names, values):
+                    fmt = "#x" if name == "bringup" or key in ("last", "seen") else "d"
+                    pairs.append(f"{key}={value:{fmt}}")
+                lines.append(f"[{name}] " + " ".join(pairs))
+            elif any(values):
+                raise ValueError("unexpected data for absent counters")
+    if any(report[16 + len(indices) * SAMPLE.size:]):
+        raise ValueError("unexpected extra slot")
+    return ("\n".join(lines) + "\n").encode("ascii")
 
 
 def decode(data):
@@ -56,14 +109,20 @@ def read_prefix(link):
     print(result.decode().strip(), flush=True)
     if result != b"NXPE window shlog\n":
         return
+    return read_frame(link, b"messages", PREFIX)
+
+
+def read_frame(link, command, size):
     # The gadget sends the body immediately after the line. One pending read
     # avoids a byte-at-a-time header loop while the Windows queue fills.
-    header = f"NXPE messages {PREFIX}\n".encode()
-    total = len(header) + PREFIX
+    header = b"NXPE " + command + b" %d\n" % size
+    total = len(header) + size
     for attempt in range(3):
-        link.write(b"messages\n")
+        link.write(command + b"\n")
         frame = link.read(total)
         if not frame.startswith(header):
+            if command == b"slots":
+                raise ValueError("slot capture requires the updated PE, log-sys=1 and valid slots")
             raise ValueError("PE refused the log header or framing was lost")
         if len(frame) == total:
             break
@@ -76,21 +135,30 @@ def read_prefix(link):
     return frame[len(header):]
 
 
-def collect(link, out, verify=False):
+def collect(link, out, verify=False, slots=None):
+    if slots and (slots.exists() or (out and (out.exists() or slots.resolve() == out.resolve()))):
+        raise FileExistsError("use separate new output files")
     data = read_prefix(link)
     if data is None:
-        if verify:
+        if verify or slots:
             raise ValueError("no PE log to verify")
         return
     summary, msg = decode(data)
+    if slots:
+        report = read_frame(link, b"slots", REPORT_SIZE)
+        text = decode_slots(report, data)
     if verify:
-        if read_prefix(link) != data:
+        if read_prefix(link) != data or (slots and read_frame(link, b"slots", REPORT_SIZE) != report):
             raise ValueError("PE log changed or second read failed")
         print("PE verified two identical full reads")
     print(summary, "message bytes", len(msg))
     if out:
         with out.open("xb") as f:
             f.write(msg)
+    if slots:
+        with slots.open("xb") as f:
+            f.write(text)
+        print("PE slot samples", text.count(b"#slot "))
 
 
 def main():
@@ -101,11 +169,12 @@ def main():
     parser.add_argument("--wait", type=int, default=30, help="seconds for USB discovery")
     parser.add_argument("--observe", type=int, default=0, help="seconds to poll Linux uptime")
     parser.add_argument("--out", type=Path, help="new private msgbuf file, outside the repository")
-    parser.add_argument("--verify", action="store_true", help="require two identical reads of header and message buffer")
+    parser.add_argument("--slots", type=Path, help="new file for fixed counter samples, requires updated PE and log-sys=1 log-gpu=1 log-display=1")
+    parser.add_argument("--verify", action="store_true", help="require two identical reads of the header, message buffer and any requested slot samples")
     parser.add_argument("--fastboot", action="store_true", help="request bootloader reboot after checks")
     parser.add_argument("--fastboot-only", action="store_true", help="check identity and reboot without reading the log")
     args = parser.parse_args()
-    if args.fastboot_only and (args.out or args.observe or args.fastboot or args.verify):
+    if args.fastboot_only and (args.out or args.slots or args.observe or args.fastboot or args.verify):
         parser.error("--fastboot-only cannot be combined with capture or observation")
     until = time.monotonic() + args.wait
     while True:
@@ -132,10 +201,10 @@ def main():
             if now < last:
                 raise SystemExit("Linux uptime decreased")
             last = now
-        if args.verify and not matched:
+        if (args.verify or args.slots) and not matched:
             raise ValueError("userdata unavailable for verification")
         if matched and not args.fastboot_only:
-            collect(link, args.out, args.verify)
+            collect(link, args.out, args.verify, args.slots)
         if args.fastboot or args.fastboot_only:
             if ask(link, b"fastboot") != b"NXPE reboot\n":
                 raise SystemExit("no reboot acknowledgement")

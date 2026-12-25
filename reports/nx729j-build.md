@@ -1,5 +1,24 @@
 # NX729J 构建与诊断
 
+## 红魔图形启动
+
+在 12 GB / 256 GB 的 NX729J 上，机主已确认第 2 项 **macOS - NX729J GPU log** 显示登录或锁屏画面。此处只更新已有安装的启动包。保留安装时的系统卷、Data、设备树和 UEFI。首次安装或其他卷布局不适用。
+
+使用构建 51297977621 的原始 `boot.img` 和按[已有安装的内核更新](#已有安装的内核更新)准备的配套内核。实测内核来自[构建 51699676487](https://github.com/GZX0/nx729j-macos/actions/runs/51699676487)。在本地从自有 NX729J ROM 提取 **完整的** `vendor/firmware/a740_zap.mbn`。本次验证的文件为 12,088 字节，SHA-256 为 `3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125`。不使用同目录的备份文件、拆分片段或平板固件。其他版本需另行核实。仓库不提供此文件或安装镜像。
+
+在仓库根目录运行以下离线命令，`KERNEL_SHA256` 为内核构建日志中的原始摘要。输出文件需为新路径。
+
+```sh
+python3 scripts/nx729j-ufs-report.py ../boot.img ../ufs-nx-gpu.img \
+  --watchdog ../nx729j.macho --kernel-sha256 "$KERNEL_SHA256" \
+  --pe-nx-gpu ../a740_zap.mbn
+python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
+```
+
+脚本检查内核、Data 卷标识和两份固件的固定摘要，要求原固件是 `__DATA_CONST` 内唯一匹配的页对齐对象。两份完整文件的 ELF 头和程序段一致。脚本替换整个等长对象，保持设备端固件认证流程和内核指令不变。参考[同型号 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts)和[加载流程](../package/GpuPowerProbe.cpp)。
+
+两个启动项都保留 `cam=0 nx-panel=1 ethernet=1 gpu-preempt=0 gpu-power=9 gpu-addon=1 gpu-metal=1 fb-gpu=0 dpu-scanout=0`。使用 CPU 复制到固件帧缓冲区。只有第 2 项开启预留区日志和独立统计。第 1 项尚未在本机验证。菜单手动选择，没有初始化 Data 或定时重启选项。测试前核对机型、槽和包的来源，仅使用配套的启动分区。系统本身会正常写入 Data。
+
 ## Linux 菜单测试
 
 运行 [package.yml](../.github/workflows/package.yml) 的 `menu` 目标，或按该作业的版本、目录和子模块清单准备四份 checkout。Ubuntu 24.04 使用 LLVM 18、mtools 和 dtc。这个目标只编译固件和打包诊断 FAT，无需 Apple 系统文件或平台标识。

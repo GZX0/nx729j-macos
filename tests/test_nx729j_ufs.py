@@ -1,10 +1,12 @@
 """Host checks for the NX729J menu and persistent Data boundary. No device I/O."""
+import hashlib
 from pathlib import Path
 import runpy
 import struct
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 storage = runpy.run_path(str(ROOT / "scripts/check-nx729j-storage.py"))
@@ -322,6 +324,87 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertNotIn(b"data-reset", result)
         with self.assertRaises(ValueError):
             make(self.raw.replace(b"fb-gpu=0", b"fb-gpu=1"), None, False, False, metal=True, **opts)
+
+    def test_one_ring_keeps_metal_disables_preemption_and_quiets_exec(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, one_ring=True, **opts)
+        opts["metal"] = True
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        for entry in expected["entry"][:2]:
+            entry["title"] = entry["title"].replace("Adreno 740", "GPU one ring")
+            tokens = entry["args"].split()
+            tokens.remove("exec-log=1")
+            tokens.remove("gpu-dcvs=0")
+            tokens.insert(-2, "gpu-preempt=0")
+            entry["args"] = " ".join(tokens)
+        result = make(self.raw, None, False, False, one_ring=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+        self.assertNotIn(b"data-reset", result)
+
+    def test_cpu_tables_retains_per_process_mode_and_disables_awdl(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True, metal=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, cpu_tables=True, **opts)
+        opts["one_ring"] = True
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        for entry in expected["entry"][:2]:
+            entry["title"] = entry["title"].replace("GPU one ring", "CPU tables")
+            entry["args"] = entry["args"].replace("awdl=0 ", "").replace("nx-panel=1", "gpu-ttbr=1 nx-panel=1")
+        result = make(self.raw, None, False, False, cpu_tables=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+        self.assertEqual(result.count(b"gpu-ttbr=1"), 2)
+        self.assertNotIn(b"awdl=1", result)
+
+    def test_nx_gpu_records_separate_groups_only_on_request(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True, metal=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_gpu=True, **opts)
+        opts["one_ring"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_gpu=True, cpu_tables=True, **opts)
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        for entry in expected["entry"][:2]:
+            entry["title"] = entry["title"].replace("GPU one ring", "NX729J GPU")
+            tokens = entry["args"].split()
+            for option in ("awdl=0", "bluetooth=0", "fingerprint=0"):
+                tokens.remove(option)
+            if entry["id"] == "record":
+                tokens[-2:-2] = ["log-gpu=1", "log-display=1", "log-sys=1"]
+            entry["args"] = " ".join(tokens)
+        result = make(self.raw, None, False, False, nx_gpu=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+        self.assertNotIn(b"data-reset", result)
+        self.assertEqual(result.count(b"cam=0"), 2)
+
+    def test_vendor_firmware_is_a_unique_full_constant_data_object(self):
+        replace = self.tools["with_nx729j_zap"]
+        size = self.tools["ZAP_BYTES"]
+        old = b"ELF".ljust(size, b"X")
+        new = old[:8192].ljust(size, b"Y")
+        record = old + struct.pack("<Q", size)
+        header = bytearray(4096)
+        struct.pack_into("<II", header, 16, 1, 72)
+        struct.pack_into("<II16s16xQQ", header, 32, 0x19, 72, b"__DATA_CONST", 4096, len(record))
+        original = bytes(header) + record
+        with self.assertRaises(ValueError):
+            replace(original, new)
+        with patch.dict(replace.__globals__, SHENG_ZAP=hashlib.sha256(old).hexdigest(),
+                        NX729J_ZAP=hashlib.sha256(new).hexdigest()):
+            self.assertEqual(replace(original, new), bytes(header) + new + record[size:])
+            for bad in (new[:-1], new[:-1] + b"Z", old):
+                with self.assertRaises(ValueError):
+                    replace(original, bad)
+            for malformed in (original + record, original[:-1], original.replace(b"__DATA_CONST", b"__TEXT_EXEC_"),
+                              original.replace(old, new), original[:36] + bytes(4) + original[40:]):
+                with self.assertRaises(ValueError):
+                    replace(malformed, new)
 
     def test_pe_burst_preserves_normal_entry_and_reservation(self):
         make = self.tools["console_menu"]

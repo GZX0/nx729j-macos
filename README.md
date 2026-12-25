@@ -1,6 +1,8 @@
 # 红魔 8 Pro · NX729J · UniXNU
 
-本分支用于调试 SM8550 的 UniXNU 引导链。12 GB / 256 GB 实机通过 Linux PE 读回了 macOS 27.3 的启动日志。第二阶段挂载完成后，`launchd` 已报告 `Early boot complete`，一次启动记录到 `WindowServer` 和 `loginwindow` 执行。启动仍会黑屏，尚未验证登录画面或桌面。
+**红魔 8 Pro（NX729J，12 GB / 256 GB）实机已显示 macOS 27.3（26C5035r）的登录或锁屏界面。** 机主在 UniXNU 菜单选择第 2 项 **macOS - NX729J GPU log** 后确认画面。尚未验证登录后的桌面、重复冷启动或长期稳定性。当前关闭触摸、USB 主机、摄像头和无线网络。
+
+本次使用配套的 UFS 安装、原有 Data、单 GPU 队列及机主本地提供的红魔 A740 签名固件。见[复现图形启动](reports/nx729j-build.md#红魔图形启动)和[对照记录](reports/nx729j-pe.md#红魔图形启动实测)。普通 Actions 菜单和早期诊断镜像不包含这套组合。请勿混用其他设备或安装的镜像。
 
 - [构建与启动诊断](reports/nx729j-build.md)
 - [Linux PE 与 USB 日志读取](reports/nx729j-pe.md) 用于在下一次启动时读取 XNU 已保存的内核消息。
