@@ -88,6 +88,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 红魔 8 Pro 使用屏下摄像头。旧版 `kernel.macho.adt` 的 `/product/partially-occluded-display` 继承了笔记本配置，值为 1。相机启动参数 `cam=0` 与屏幕遮挡属性独立。参考 [Vermeer 的改动](https://github.com/yalei16/UniXNU-vermeer/commit/9ce4802881ba79e05f4123e4a88ca06e40cae0e1)，新构建从板级配置中删除该属性。复用旧启动包时，[重打包脚本](../scripts/nx729j_cutout.py)核对目录、双份 FAT、原始摘要和所有节点，仅从 product 删除这一项。属性数从 38 变为 37，文件从 19,024 缩至 18,984 字节，簇链不变，保留 OLED、圆角和机型。另有 [OPPO 平板记录](https://github.com/ly666hhh/Mac27-for-OPPOpad5pro/blob/68fded2cd204e7ae1731ea6cb89cc43ab0a7fd1c/patches/kernel/0015-a840-notchless-product.patch#L4-L10)显示将属性置零后仍有遮蔽。需实机核实菜单栏中部是否恢复显示，并复测触控。
 
+[构建 51857416066](https://github.com/GZX0/nx729j-macos/actions/runs/51857416066) 对应 [35a5d98](https://github.com/GZX0/nx729j-macos/commit/35a5d980c0974107b03adcd55e1d02d9785c1b46)，使用 Xcode 26.3。配套内核的两个 sysctl 符号各有一份。本地打包后为 71,270,400 字节，三项参数分别为 962、995、996 字节。独立解包时将删除的属性插回原位置并复原属性数和文件长度，设备树摘要与原版一致。UEFI、DTB、附加包和 Data 种子也通过了比对。以上为离线检查。
+
 检查版内核提供只读的 `kern.rm8`。XNU 已有 `kern.nx`，使用不同名称避免重复注册。用 `--pe-nx-hardware` 打包后，手动选择第 2 项 **macOS - large + HW check**。这项在原放大横屏参数上只替换四项，使用 `wifi=1 adsp=1 log-wifi=1 log-audio=1`，保留 `log-sys=1 audio=0 cam=0`，不启动蓝牙控制器、DSP 或音频服务。无线和 ADSP 采样只读取启动时遗留的状态。系统仍正常写 Data，预留区仍会记录本次启动日志。
 
 进入桌面后在终端执行 `sysctl kern.rm8`，无需管理员权限。只保留五行数字报告，避开其他终端内容。可在开发机上用 `python3 scripts/nx729j-status.py status.txt` 离线解码。
@@ -109,6 +111,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | 屏幕亮度 | [红魔面板](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1098)是 RM692H0 OLED。[平板亮度驱动](../package/AppleARMBacklight.cpp)写两颗 KTZ8866 的 I²C 寄存器。 | 核对当前面板和原厂 DSI 亮度控制指令。保留 `backlight=0`。 |
 
 对本机 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。原厂 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。
+
+[585c5f5](https://github.com/GZX0/nx729j-macos/commit/585c5f5c860f5a12cb169062c2953f51c69c8ec9) 对已有 SMEM 项目重新检查实际长度。SMP2P 的 429、443 项均须 4 字节对齐，且能容纳所有条目。[GLINK 的 478 描述符](https://github.com/gregkh/linux/blob/v6.18.66/drivers/rpmsg/qcom_glink_smem.c#L266-L301)须恰好 32 字节且按 4 字节对齐。479 是 AP 申请的发送队列，480 是 DSP 提供的接收队列，两者长度独立。已用 16 组[合成用例](../tests/nx729j_adsp_survey.cpp)检查复用和拒绝路径，仍需真机验证。不要从队列存在推断电池服务已启动。
 
 从 e207848 起，[macOS 构建脚本](../scripts/build-gop-legacy-display-27.py)为 ADSP 启用 `NX729J_ADSP=1`。若后续启动 DSP，[加载器](../package/AdspProbe.cpp)仅接受本机同一 `modem:` 分区中的 `adsp_dtb` 和 `adsp`，拒绝其他固件目录。[边界检查](../package/NxAdspLayout.h)将 DTB 限于 `[0x9e980000, 0x9ea00000)`，DSP 限于 `[0x9ea00000, 0xa2a80000)`。两份镜像都要在 PAS 认证前通过逐段检查，可重定位镜像还要检查按页取整后的跨度。横屏菜单保持 `adsp=0`，未验证 DSP 启动、电池上报或音频。
 
