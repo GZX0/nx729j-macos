@@ -29,7 +29,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | `--pe-nx-screen ../a740_zap.mbn` | macOS - direct touch log | 内屏直触，使用绝对坐标。第 1 项 macOS - touchpad 可切回相对指针。两项均保留 `wifi=0`。 |
 | `--pe-nx-keys ../a740_zap.mbn` | macOS - touch and keys log | 直触和三个实体键，双音量键短按调出辅助功能快捷键。第 1 项 macOS - direct touch 关闭实体键和快捷键。 |
 | `--pe-nx-fence ../a740_zap.mbn` | macOS - GPU wait log | 两项都开直触和侧键。第 1 项 macOS - touch and keys 使用原显示路径。第 2 项在 CPU 读画面前检查 GPU 完成进度，记录 `NXFENCE`。 |
-| `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 旧图形内核可用。只开启 `wifi=1`、`log-wifi=1`，关闭 GPU 统计以腾出参数空间。保持 `touch=0`，不连接无线网络。 |
+| `--pe-nx-landscape ../a740_zap.mbn` | macOS - large landscape | 使用[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 或兼容内核。第 1 项保留竖屏，第 3 项按面板原生分辨率横屏。三项都保留直触、侧键和 GPU 等待。 |
+| `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 将 `wifi=0` 改为 `wifi=1`，用 `log-wifi=1` 替换 GPU 统计。保持 `touch=0`，不连接无线网络。新旧内核的探测范围不同，见下文。 |
 
 ### 内置触摸
 
@@ -55,13 +56,31 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 登录画面闪烁
 
-[构建 51807530021](https://github.com/GZX0/nx729j-macos/actions/runs/51807530021) 已在 NX729J 上验证。使用 `--pe-nx-fence` 打包，更新 `boot_a`，选择第 2 项 `macOS - GPU wait log`。机主确认登录窗口和辅助功能面板不再闪烁，屏幕键盘可向密码框输入字符。保留直触和双音量键快捷键。该结果覆盖这台设备的登录界面，尚无这轮的等待计数或长时间桌面测试数据。
+[构建 51807530021](https://github.com/GZX0/nx729j-macos/actions/runs/51807530021) 已在 NX729J 上验证。使用 `--pe-nx-fence` 打包，更新 `boot_a`，选择第 2 项 `macOS - GPU wait log`。机主确认登录窗口和辅助功能面板不再闪烁，屏幕键盘可向密码框输入字符。保留直触和双音量键快捷键。尚未确认登录进入桌面，也没有这轮的等待计数。
 
 上一版闪烁时的日志经 Linux PE 两次读取，结果一致。保留的两条辅助功能快捷键成功记录相隔约 176 秒，无法解释几秒内多次交替。WindowServer 在关机阶段正常退出。最后一份统计有 2546 次有效提交、2546 次 CPU 复制和 2546 次回收，没有空白帧请求、硬件翻页或 GPU 挂起记录。复制完成计数不能说明复制时源画面已经画完。
 
-[固定版本的显示驱动](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp#L1918)在直接扫描输出时等待 GPU。红魔当前使用 `fb-gpu=0 dpu-scanout=0`，由 CPU 把单层图像复制到固件帧缓冲。[实验补丁](../patches/nx729j-display.patch)保留 AppleDisplay 回退和原缓存刷新，仅在内屏 `nx-panel=2` 启用复制前等待。它按交换请求及验证时间固定第一次查询到的全局提交序号，后来的提交不延长目标。GPU 尚未发布且没有捕获目标时，早期画面直接复制。遇到锁忙或未完成，工作循环定时器每 200 微秒重查，达到 50 毫秒或定时失败后退回原复制路径。不开 DPU 直扫或硬件背光。
+[固定版本的显示驱动](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp#L1918)在直接扫描输出时等待 GPU。红魔当前使用 `fb-gpu=0 dpu-scanout=0`，由 CPU 把单层图像复制到固件帧缓冲。[实验补丁](../patches/nx729j-display.patch)保留 AppleDisplay 回退和原缓存刷新。上述实测版本在内屏 `nx-panel=2` 启用复制前等待，横屏版将其扩展到模式 3 和 4。它按交换请求及验证时间固定第一次查询到的全局提交序号，后来的提交不延长目标。GPU 尚未发布且没有捕获目标时，早期画面直接复制。遇到锁忙或未完成，工作循环定时器每 200 微秒重查，达到 50 毫秒或定时失败后退回原复制路径。不开 DPU 直扫或硬件背光。
 
 先确认 `NXFENCE start enabled=1`。统计中 `frames` 为检查次数，`waits` 为进入等待的请求数，`fallback` 统计超时或定时失败，`max_us` 为最长等待时间。若出现 `NXFENCE slot470 during wait`，需分开核对[上游 macOS 时序查询与队列清理的修复](https://github.com/UniXNU/GopFramebuffer/commit/c24022f03d812b2d7637825fe3e91896d6bba100)。此试验保留原队列接口。等待 GPU 只能改善复制前的源画面一致性，无法保证复制过程与面板刷新同步。
+
+### 横屏与直触对照
+
+[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 使用 Xcode 26.3 和现有安装的卷标识。本机重打包后为 71,278,592 字节。独立解包后逐簇比对内核，并与已出图的 51699676487 版本核对 UEFI、DTB、图形组件、Data 种子和其余 FAT 内容。三项内核参数长度依次为 962、996 和 996 字节。横屏尚待实机验证。
+
+[e207848](https://github.com/GZX0/nx729j-macos/commit/e207848e63aa0ae2b6a35efe789efd378915d244) 新增三种手动启动模式。[5b754e8](https://github.com/GZX0/nx729j-macos/commit/5b754e85ada0f199c8a02bf0344f736bab54d07e) 修复了 Apple Clang 在计算单指 HID 描述符长度时的编译错误。用 `--pe-nx-landscape` 单独打包。[脚本](../scripts/nx729j-ufs-report.py)检查内核中的横屏标记、FAT32 目录项和两份簇链，只在原菜单已占用的两个簇内扩展配置文件。三项均保留已有 Data，使用 `nx-touch=2 buttons=2 wifi=0 adsp=0`，没有初始化选项。
+
+| 菜单项 | `nx-panel` | macOS 逻辑尺寸 | 预留区日志 |
+| --- | ---: | --- | --- |
+| 1. macOS - portrait | 2 | 1116 × 2480，竖屏对照 | 关闭 |
+| 2. macOS - large landscape | 3 | 1760 × 792，等比例放大，界面元素较大 | 开启 |
+| 3. macOS - native landscape | 4 | 2480 × 1116，原生像素横屏 | 开启 |
+
+先试第 2 项，横握时让 **USB 接口朝右**。UniXNU 菜单和早期控制台仍按竖屏显示。进入图形界面后，检查登录窗口、辅助功能面板和屏幕键盘的显示及点按位置，再用第 3 项比较文字大小和操作流畅度。若方向或触点不对，重启后选第 1 项对照。保留已验证的竖屏镜像用于回退。
+
+第 3 项在满屏、同尺寸提交时一对一旋转像素。第 2 项使用最近邻将画面按 31/22 放大，细字可能有锯齿。macOS 还能自行选择界面缩放。两项的[联合测试](../tests/nx729j_landscape_host.cpp)把桌面坐标编码为像素，再把每个面板像素中心模拟为 GT9916R 输入。用 32768 档归一化坐标映射回桌面，原生档应逐像素相符，放大档各轴最多差一个逻辑像素。此测试不含 WindowServer 和真实触摸噪声。
+
+[显示驱动](../package/LegacyDisplayProbe.cpp)和[内屏触摸设备](../package/NxTouchScreen.inc)共用方向判断。内屏须为未旋转的 1116 × 2480、32 位固件帧缓冲，且关闭 GPU 复制和 DPU 直扫。[CPU 复制](../package/NxLandscape.h)负责旋转和缩放，保持面板时序与物理映射不变。[触点报告](../package/NxScreenReport.h)同步交换 HID 物理宽高，按归一化坐标 `(y, 32767 - x)` 上报。抬手和取消复用最后的位置。检查日志时，`NXLAND mode=1` 表示选择了横屏路径，具体尺寸看 `desktop`，面板仍应为 `panel=1116x2480`。`valid=1` 和 `NXTOUCH screen event bound=1` 分别表示尺寸检查和事件服务绑定成功，触点精度仍需实测。
 
 ### 下一步的硬件依赖
 
@@ -71,7 +90,17 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | 音频 | 红魔使用 [WCD9385 与 TFA98xx](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L755)。[现有平板音频路径](../package/AudioProbe.cpp)针对六个 CS35L43 功放。 | 先验证 ADSP 和音频服务，再核对耳机、麦克风和功放路由。保留功放关闭。 |
 | 屏幕亮度 | [红魔面板](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1098)是 RM692H0 OLED。[平板亮度驱动](../package/AppleARMBacklight.cpp)写两颗 KTZ8866 的 I²C 寄存器。 | 核对当前面板和原厂 DSI 亮度控制指令。保留 `backlight=0`。 |
 
-对本机 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。原厂 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。实体键镜像保留 `adsp=0`。在启动 DSP 前应按红魔预留区约束加载范围，核对每一段和本机固件来源，避免回落到平板固件。
+对本机 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。原厂 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。
+
+从 e207848 起，[macOS 构建脚本](../scripts/build-gop-legacy-display-27.py)为 ADSP 启用 `NX729J_ADSP=1`。若后续启动 DSP，[加载器](../package/AdspProbe.cpp)仅接受本机同一 `modem:` 分区中的 `adsp_dtb` 和 `adsp`，拒绝其他固件目录。[边界检查](../package/NxAdspLayout.h)将 DTB 限于 `[0x9e980000, 0x9ea00000)`，DSP 限于 `[0x9ea00000, 0xa2a80000)`。两份镜像都要在 PAS 认证前通过逐段检查，可重定位镜像还要检查按页取整后的跨度。横屏菜单保持 `adsp=0`，未验证 DSP 启动、电池上报或音频。
+
+### 电量与 USB 在线状态的只读探测
+
+[0a7f893](https://github.com/GZX0/nx729j-macos/commit/0a7f89383d07e0b7f27bdc6378446ef6c8cc1b25) 的电量探测代码晚于上述横屏版。参考 [NX729J Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109)、[该机型补丁](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0003-power-supply-qcom_battmgr-nx729j-bypass-charging.patch)及 [Linux 6.18.66 的 SM8550 电池驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/supply/qcom_battmgr.c)。平板的电池服务会配置充电电流、热管理等参数。新版 NX729J 的 macOS 构建给 `AdspProbe` 和 `BatteryProbe` 同时定义 `NX729J_ADSP`，跳过平板电池服务。
+
+[一次性采样](../package/NxBatteryProbe.h)要求显式选择 `adsp=2` 和 `battery=1`，现有横屏菜单没有这个组合。启动 ADSP 本身会改变硬件状态，仍需独立验证。GLINK 上的采样只被动接收 `PMIC_RTR_ADSP_APPS` 通道打开事件。电池读数有效后才发出 USB 在线查询。[消息检查](../package/NxBatteryRead.h)限定两种 GET，按 24 字节小端协议核对回复，电量按百分之一为单位并截断到整数。断开后不重发，无回复时不等待或重试。没有充电设置、通知订阅或电源服务发布。
+
+`NXBAT registered=1` 表示已注册接收通道。`phase=3` 等待电量，`phase=5` 等待 USB 状态，`phase=6` 表示两项都有读数，`phase=7` 表示提前停止。读数为 -1 表示未知。USB 在线不能证明正在充电。[主机测试](../tests/nx729j_battery_host.cpp)用两端实际的 GLINK 实现和内存 FIFO 验证消息与断线行为，尚无红魔 DSP 的实测读数。
 
 ### WCN7850 与远程调试
 
@@ -88,7 +117,14 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 上表用来识别差异。原厂另有 PDC 动态请求，部分电源还供给 UFS、显示和 USB 的上游稳压器。直接套用静态值或在失败后关闭全部电源都有风险。安装包中有无线认证服务、amss、m3 和两份板级数据，但 [BDF 生成器](../scripts/sheng_wifi_bdf.py)为平板改写了条目。需确认本机板号、校准数据和共享电源管理后再验证射频。
 
-[WifiProbe](../package/WifiProbe.cpp) 在 1 档向内存中的 IORegistry 发布本地地址，读取 GCC 和 TLMM，只在电源域与时钟条件满足时读 PCIe 根端口。2 档会改电源、时钟、总线和 DMA 配置。菜单不提供 2 档或更高等级。[ShengEthernet](../package/ShengEthernet.cpp) 在无线驱动接入之前会丢弃帧，即使 `en0` 报告链路已启用，也不能据此判断已联网。
+`--pe-nx-wcn` 的第 2 项固定使用 `wifi=1`。探测范围由内核决定，重打包旧内核不会改变其行为。
+
+- 旧图形内核沿用平板路径，向 IORegistry 发布本地地址，读取 GCC 和 TLMM，电源域与时钟满足条件时还会读取 PCIe 根端口。此时 `[wifi] st=3` 的 `id` 属于根端口，不能用来判断无线芯片型号。
+- e207848 的 macOS 构建为 [WifiProbe](../package/WifiProbe.cpp) 启用 `NX729J_WCN=1`。`wifi=0` 不启动探测。`wifi=1` 仅以只读方式映射 GCC 和 TLMM，不发布地址，不上电、不复位，也不映射 PCIe 根端口。采样成功止于 `[wifi] st=2`，后续根端口字段为零。这里的 `st=2` 是进度值，启动参数仍是 `wifi=1`。
+
+[引脚采样](../package/NxWcnSnapshot.h)保留 PE `--wcn` 原有的 GPIO80、82、94 三个字段。GPIO82 是蓝牙 SW_CTRL，WLAN SW_CTRL 是 GPIO83。需要区分两者时查看内核消息中两行 `NXWCN cfg/io`，分别记录 GPIO80 至 83 和 PCIe 的 PERST#、CLKREQ#、WAKE#（GPIO94 至 96）。每组斜线前为引脚配置低 10 位，后为输入和输出锁存值的低两位。单独读取 `--wcn` 不含这两行消息。
+
+菜单不提供 `wifi=2` 或更高等级。旧路径会改动共享电源、时钟、总线和 DMA 配置。新版探测线程只接受 1 档，其他驱动仍可能单独处理更高档参数。[ShengEthernet](../package/ShengEthernet.cpp) 在无线驱动接入之前会丢弃帧，即使 `en0` 报告链路已启用，也不能据此判断已联网。
 
 可用的 SSH 需要 macOS 获得可达地址、用户开启「系统设置 → 通用 → 共享 → 远程登录」并授权本机账户。仅在受信任的局域网中使用。SSH 可以在线查看服务、IORegistry 和用户态日志。内核集成在启动镜像中，修改后仍需重启。Linux PE 只能读取已保存的上一轮记录。
 
