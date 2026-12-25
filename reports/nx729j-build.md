@@ -19,6 +19,40 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 两个启动项都保留 `cam=0 nx-panel=1 ethernet=1 gpu-preempt=0 gpu-power=9 gpu-addon=1 gpu-metal=1 fb-gpu=0 dpu-scanout=0`。使用 CPU 复制到固件帧缓冲区。只有第 2 项开启预留区日志和独立统计。第 1 项尚未在本机验证。菜单手动选择，没有初始化 Data 或定时重启选项。测试前核对机型、槽和包的来源，仅使用配套的启动分区。系统本身会正常写入 Data。
 
+## 触摸和无线分开验证
+
+沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。两个菜单的第 1 项都是同一内核下关闭触摸、无线和日志的对照项。保留原来已出图的镜像，以便回退到旧内核。
+
+| 重打包参数 | 手动选择第 2 项 | 验证范围 |
+| --- | --- | --- |
+| `--pe-nx-touch ../a740_zap.mbn` | macOS - GT9916R log | 需要 [4ed8375](https://github.com/GZX0/nx729j-macos/commit/4ed83756f5a28185a0d7da0b3042dd6135bd4d1d) 或兼容内核。单指滑动控制相对指针，轻点在指针位置单击。保留 `wifi=0`。 |
+| `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 旧图形内核可用。只开启 `wifi=1`、`log-wifi=1`，关闭 GPU 统计以腾出参数空间。保持 `touch=0`，不连接无线网络。 |
+
+### 内置触摸
+
+按照[同机型设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L776)和原厂设备树，GT9916R 在 QUP1 SE4、SPI CS0 上工作，模式 0、上限 1 MHz。SPI 信号用 GPIO44 至 47，低有效中断为 GPIO25，低有效复位为 GPIO24，GPIO59 使能 IOVDD，L14B 为 3.2 V。坐标范围为 17856 × 39680，对应 1116 × 2480 面板。参考 [Linux Goodix Berlin](https://github.com/torvalds/linux/blob/v6.18/drivers/input/touchscreen/goodix_berlin_core.c) 和[同机型 Windows 驱动](https://github.com/NikkaGames/GT9916R_Windows_NX729J)。
+
+仅 `nx-touch=1` 启动 [Goodix 线程](../package/NxTouch.inc)。主机会先检查 [IOHIDDevice 鼠标](../package/NxTouchMouse.cpp)是否已挂接。禁止平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`，这个值仍需本机验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。多指或坏帧会取消单击。此版无屏幕键盘、键盘模拟和自动登录。
+
+### WCN7850 与远程调试
+
+[Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)已报告 Wi-Fi 可用。设备树和红魔 A17 中设备 ID 为 `17cb:1107` 的配置指向 PCIe0，WLAN_EN、BT_EN 和 PERST# 分别接 GPIO80、81、94。原厂树中另有其他器件的配置，不能只按节点名选择。
+
+| 供电 | 现有平板驱动 mV | 红魔 A17 1107 静态配置 mV |
+| --- | ---: | ---: |
+| S5G | 850 | 1000 |
+| L15B | 1800 | 1800 |
+| S2G | 850 | 980 |
+| S4E | 950 | 950 |
+| S4G | 1300 | 1350 |
+| S6G | 1860 | 1900 |
+
+上表用来识别差异。原厂另有 PDC 动态请求，部分电源还供给 UFS、显示和 USB 的上游稳压器。直接套用静态值或在失败后关闭全部电源都有风险。安装包中有无线认证服务、amss、m3 和两份板级数据，但 [BDF 生成器](../scripts/sheng_wifi_bdf.py)为平板改写了条目。需确认本机板号、校准数据和共享电源管理后再验证射频。
+
+[WifiProbe](../package/WifiProbe.cpp) 在 1 档向内存中的 IORegistry 发布本地地址，读取 GCC 和 TLMM，只在电源域与时钟条件满足时读 PCIe 根端口。2 档会改电源、时钟、总线和 DMA 配置。菜单不提供 2 档或更高等级。[ShengEthernet](../package/ShengEthernet.cpp) 在无线驱动接入之前会丢弃帧，即使 `en0` 报告链路已启用，也不能据此判断已联网。
+
+可用的 SSH 需要 macOS 获得可达地址、用户开启「系统设置 → 通用 → 共享 → 远程登录」并授权本机账户。仅在受信任的局域网中使用。SSH 可以在线查看服务、IORegistry 和用户态日志。内核集成在启动镜像中，修改后仍需重启。Linux PE 只能读取已保存的上一轮记录。
+
 ## Linux 菜单测试
 
 运行 [package.yml](../.github/workflows/package.yml) 的 `menu` 目标，或按该作业的版本、目录和子模块清单准备四份 checkout。Ubuntu 24.04 使用 LLVM 18、mtools 和 dtc。这个目标只编译固件和打包诊断 FAT，无需 Apple 系统文件或平台标识。

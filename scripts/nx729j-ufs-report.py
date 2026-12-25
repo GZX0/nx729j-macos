@@ -249,7 +249,7 @@ def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None):
     return bytes(fat)
 
 
-def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch):
+def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch, nx_wcn):
     """Both entries keep the camera disabled. Only the second writes a log."""
     label = "macOS - no camera"
     switches = {}
@@ -292,20 +292,34 @@ def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_g
         return " ".join(switches.get(arg, arg) for arg in tokens) + " nx-panel=1 cam=0"
 
     test = arguments(logged)
+    test_label = label + " log"
     if nx_touch:
         # Keep the first entry as the graphics control. The new switch
         # selects the Goodix transport exclusively, even on mixed profiles.
         require(test.split().count("touch=0") == 1 and "log=1" in test.split(), "unexpected touch baseline")
         test = " ".join("nx-touch=1" if a == "touch=0" else a for a in test.split())
-    return [("xnu", label, arguments(common)), ("record", "macOS - GT9916R log" if nx_touch else label + " log", test)]
+        test_label = "macOS - GT9916R log"
+    if nx_wcn:
+        # WifiProbe stage 1 snapshots inherited state. Stage 2 would program
+        # shared rails, PCIe and DMA. Do not take a numeric level from the CLI.
+        tokens = test.split()
+        require({"wifi=0", "log-gpu=1", "log-sys=1", "log=1", "touch=0"} <= set(tokens)
+                and not any(t.startswith(("wifi-", "bluetooth=", "awdl=", "nx-touch=")) for t in tokens),
+                "unexpected WCN baseline")
+        tokens[tokens.index("wifi=0")] = "wifi=1"
+        tokens[tokens.index("log-gpu=1")] = "log-wifi=1"
+        test = " ".join(tokens)
+        test_label = "macOS - WCN state log"
+    return [("xnu", label, arguments(common)), ("record", test_label, test)]
 
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
-                 nx_touch=False):
-    require(not nx_touch or nx_gpu, "Goodix test requires the NX729J GPU profile")
+                 nx_touch=False, nx_wcn=False):
+    require(not (nx_touch and nx_wcn), "test touch and wireless separately")
+    require(not (nx_touch or nx_wcn) or nx_gpu, "peripheral tests require the NX729J GPU profile")
     require(not nx_gpu or (one_ring and not cpu_tables), "NX729J GPU needs the single ring control")
     require(not cpu_tables or one_ring, "CPU table switching comparison needs one ring")
     require(not one_ring or metal, "GPU queue comparison needs Metal")
@@ -399,7 +413,7 @@ autoload=false
                                         title = "macOS - text only log"
                                     if no_camera:
                                         entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables,
-                                                                   nx_gpu, nx_touch)
+                                                                   nx_gpu, nx_touch, nx_wcn)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -494,9 +508,11 @@ def main():
                             help="one ring with the original NX729J A740 ZAP file and separate GPU/display log slots")
     comparison.add_argument("--pe-nx-touch", type=Path, metavar="MBN",
                             help="NX729J GPU plus a GT9916R pointer in the manual logging entry only")
+    comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
+                            help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
-    if args.pe_nx_touch:
-        args.pe_nx_gpu = args.pe_nx_touch
+    if args.pe_nx_touch or args.pe_nx_wcn:
+        args.pe_nx_gpu = args.pe_nx_touch or args.pe_nx_wcn
     if args.pe_cpu_tables or args.pe_nx_gpu:
         args.pe_one_ring = True
     if args.pe_one_ring:
@@ -531,7 +547,7 @@ def main():
                           burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel,
                           no_display=args.pe_no_display, no_camera=args.pe_no_camera, timesync=args.pe_timesync,
                           metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
-                          nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch))
+                          nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -566,6 +582,11 @@ def main():
             require(all(k in kernel for k in (b"nx-touch\0", b"NXTOUCH GT9916R ready", b"_nx_touch_begin\0",
                                                b"_nx_touch_mouse_update\0", b"[nx touch] step=", b"NX729J Touch Mouse")),
                     "missing GT9916R, HID pointer or touch log support")
+        if args.pe_nx_wcn:
+            require(all(k in kernel for k in (b"_sheng_wifi_probe\0", b"_native_wifi_stats\0", b"log-wifi\0",
+                                               b"[wifi] st=%d v8="))
+                    and not any(k in kernel for k in (b"wifi-aj=1", b"wifi=2", b"wifi=3", b"wifi=4", b"wifi=5")),
+                    "missing WCN snapshot or unexpected wireless defaults")
         if args.pe_nx_gpu:
             require(all(k in kernel for k in (b"log-gpu\0", b"log-display\0", b"log-sys\0",
                                                b"_native_adreno_zap_image\0", b"_native_gpu_zap\0"))

@@ -22,7 +22,7 @@ python scripts/check-nx729j-pe.py ../nx729j-linux-pe
 python scripts/nx729j-pe.py --observe 40
 ```
 
-仅连接 USB CDC ACM，VID:PID 为 `1d6b:0104`。原版协议支持 `status`、`window`、`messages`、`fastboot`，本分支另加可选的 `slots`。没有网络服务、通用 shell 或分区刷写接口。固件和 Linux 启动时会初始化硬件，PE 用户空间只以只读方式打开唯一匹配的 userdata，且不挂载手机存储。
+仅连接 USB CDC ACM，VID:PID 为 `1d6b:0104`。原版协议支持 `status`、`window`、`messages`、`fastboot`，本分支另加可选的 `slots`、`touch` 和 `wcn`。没有网络服务、通用 shell 或分区刷写接口。固件和 Linux 启动时会初始化硬件，PE 用户空间只以只读方式打开唯一匹配的 userdata，且不挂载手机存储。
 
 | 返回值 | 含义 |
 | --- | --- |
@@ -137,13 +137,13 @@ Metal 版会访问 GPU 硬件并安装原包组件到 Data。它不会初始化 
 | `--pe-metal` | 黑屏。756 秒、418 轮，保留 146 次 GPU 重启及 12 次挂起中断。 |
 | `--pe-one-ring` | 关闭 GPU 抢占和逐次进程跟踪。108 秒、97 轮，保留 140 次 GPU 重启及 32 次挂起中断。末次 NXFRAME 记录 14 次提交、复制和回收，拒绝 0 次。随后可见第 32 次复制，大小 11,070,720 字节。机主仍看到黑屏。 |
 | `--pe-cpu-tables` | 单队列加 `gpu-ttbr=1`。118 秒、98 轮。仅保留最后约 2.51 秒，出现 440 条完整的空闲进程清理消息，无法从这段日志判定 GPU 挂起是否消失。 |
-| `--pe-nx-gpu MBN` | 回到单队列配置，改用 NX729J 厂商签名固件并启用独立统计。机主确认第 2 项显示登录或锁屏画面，保留现场，尚未读取本轮日志。 |
+| `--pe-nx-gpu MBN` | 回到单队列配置，改用 NX729J 厂商签名固件并启用独立统计。机主确认第 2 项显示登录或锁屏画面。双读一致，232 秒、159 轮，写入错误为零。末次统计有 2180 帧通过校验、复制和回收，2227 次 GPU 提交，挂起、重启和失败计数均为零。 |
 
 GPU 重启按 `gpuRestart pre-reset` 出现次数统计。此前的帧复制记录无法说明画面内容。红魔版是本轮首次观测到可辨识的 macOS 界面。不同启动之间还有日志配置及 Data 状态差异。此前小米固件的认证返回值没有保留下来，不能据此断定全部黑屏均由认证失败造成。
 
 ### 消息环覆盖时的独立统计
 
-[新版 PE](../package/nx729j-pe/init.c) 可额外读取启用了 `log-sys=1 log-gpu=1 log-display=1` 的启动记录。旧构建 51531660233 仅支持原有消息读取。扩展命令已通过主机模拟测试，实机尚未验证。只在后续已切换到新版 Linux PE 时使用。
+[新版 PE](../package/nx729j-pe/init.c) 可额外读取启用了 `log-sys=1 log-gpu=1 log-display=1` 的启动记录。旧构建 51531660233 仅支持原有消息读取。更换 initramfs 后的 1696 字节 `slots` 报告已在这台手机上验证。末轮仍保留的 40 条 GPU 记录中，最后一条 ZAP 行为阶段 5，无法从它判断最终阶段。
 
 ```sh
 python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../private-slots.txt
@@ -152,6 +152,18 @@ python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../priv
 采样限定为仍保留的第 0、8、16、24、32、40、48、52、60 号记录和末三条，去重后最多 12 条。PE 端按写入序号、标签和物理时钟检查归属，只返回 1696 字节的数字报告，不允许主机指定读盘地址。主机再核对启动编号、轮次和时间，双读一致后才输出。缺少统计表示没有相应记录。若采样失败，去掉 `--slots` 可单独保存消息环。
 
 查看 `[zap]` 的阶段和各步返回值。阶段 9 表示厂商固件已认证且安全模式切换命令完成。结合 `[gpu]` 的提交和恢复次数、`[tables]` 的实际切换模式、`[swap]` 的帧数与 `[pages]`、`[bo memory]` 的内存数据判断后续状态。完整日志只在本机保存。
+
+## 外设计数
+
+使用[对应的第 2 启动项](nx729j-build.md#触摸和无线分开验证)后，若需要排查故障，回到 fastboot 并换用支持该命令的 PE，避免再启动 macOS 覆盖记录。以下两行分别用于两次不同的试验，输出路径必须是新文件。
+
+```sh
+python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../private-slots.txt --touch ../private-touch.txt
+python scripts/nx729j-pe.py --verify --wcn ../private-wcn.txt
+```
+
+- `touch` 返回 544 字节的采样报告。只统计处理次数，不记录触摸坐标。阶段 1 为 HID 注册，2 为时钟与引脚映射，3 为 SPI DMA，4 为复位和数字供电，5 为模拟供电，6 至 8 为芯片版本、长度和 IC 信息校验，9 为事件循环。`error=-60/-61/-62` 分别表示读失败、清状态失败和连续 16 次坏帧。`sent` 增长表示 HID 调用成功，光标移动与点击仍需实测。
+- 单独使用 `--wcn` 仅请求两份 640 字节的数字报告，不取消息环。阶段 1 为映射完成，2 为 GCC 与引脚快照，3 表示电源与时钟条件满足并读取了根端口。GPIO 字段低、中、高字节分别对应 80、82、94。阶段 2 的根端口字段是占位零。`root_id` 属于根端口，不能据此判断 WCN7850 已完成枚举。不要从这些计数推断 Wi-Fi 或 SSH 已经可用。
 
 ## 参考
 

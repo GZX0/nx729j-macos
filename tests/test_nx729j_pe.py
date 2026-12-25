@@ -49,6 +49,20 @@ def touch_sample():
 
 
 TOUCH_ROW = b"[nx touch] step=6 error=-12 hid=-3 frames=143 bad=1 contacts=3 sent=2 io=5"
+WCN_ROW = (b"[wifi] st=3 v8=1a v0=2 gdsc=80000001 off=3f0 gpio=030201 "
+           b"ltssm=100 id=123417cb lnk=00000042 phy=3")
+WCN_ZERO = (b"[wifi] st=-1 v8=0 v0=0 gdsc=0 off=0 gpio=000000 "
+            b"ltssm=0 id=00000000 lnk=00000000 phy=0")
+WCN_TAIL = (b" pins=000000 pwr=0 pcs=0 dbg0=0 dbg1=0 ep=00000000 ms=0 wlan=00000000"
+            b" perst=00000000 clkreq=00000000 rails=0 rsc=00000000 tcs=0/0/0/0 rsctest=0/0/0")
+
+
+def wcn_sample():
+    frame = bytearray(640)
+    struct.pack_into("<QII", frame, 0, 0x1234, 1, 4)
+    struct.pack_into("<3Ii9I", frame, 16, 0, 4, 1, 3, 0x1a, 2, 0x80000001, 0x3f0, 0x030201,
+                     0x100, 0x123417cb, 0x42, 3)
+    return frame
 
 
 class Reader(unittest.TestCase):
@@ -228,6 +242,62 @@ class Reader(unittest.TestCase):
             self.assertFalse(any(Path(folder).iterdir()))
             self.assertEqual([c.args[0] for c in link.write.call_args_list], [b"window\n", b"messages\n", b"touch\n"])
 
+    def test_wcn_alone_never_requests_window_or_messages(self):
+        head = b"NXPE wcn 640\n"
+        for changed in (False, True):
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "wcn"
+                link = Mock()
+                second = wcn_sample()
+                if changed:
+                    second[32] ^= 1
+                link.read.side_effect = [head + wcn_sample(), head + second]
+                if changed:
+                    with self.assertRaises(ValueError):
+                        reader["collect"](link, None, verify=True, wcn=path)
+                    self.assertFalse(path.exists())
+                else:
+                    reader["collect"](link, None, verify=True, wcn=path)
+                    self.assertIn(b"gpio80=1 gpio82=2 gpio94=3", path.read_bytes())
+                    self.assertIn(b"root_id=0x123417cb", path.read_bytes())
+                    self.assertIn(b"root port", path.read_bytes())
+                    with self.assertRaises(FileExistsError):
+                        reader["collect"](link, None, wcn=path)
+                self.assertEqual([c.args[0] for c in link.write.call_args_list], [b"wcn\n", b"wcn\n"])
+
+    def test_wcn_invalid_and_different_boot_samples(self):
+        decode = reader["decode_wcn"]
+        for pos, value in ((0, 0), (8, 0), (12, 2), (16, 1), (24, 0), (24, 2),
+                           (28, 17), (28, 2), (40, 0), (44, 0x400), (44, 0xff), (48, 4), (636, 1)):
+            frame = wcn_sample()
+            struct.pack_into("<I", frame, pos, value)
+            with self.assertRaises(ValueError):
+                decode(frame)
+        with self.assertRaises(ValueError):
+            decode(wcn_sample()[:-1])
+        with self.assertRaises(ValueError):
+            decode(wcn_sample(), slot_header(written=2))
+        for key, reference in (("slots", sample()), ("touch", touch_sample())):
+            reference[20] = 3
+            with self.assertRaises(ValueError):
+                decode(wcn_sample(), slot_header(), **{key: reference})
+
+    def test_wcn_combined_verification_covers_all_frames(self):
+        full = [b"NXPE messages 135168\n" + slot_header(), b"NXPE slots 1696\n" + sample(),
+                b"NXPE touch 544\n" + touch_sample(), b"NXPE wcn 640\n" + wcn_sample()]
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [Path(folder) / name for name in ("msg", "slots", "touch", "wcn")]
+            link = Mock()
+            link.read_until.return_value = b"NXPE window shlog\n"
+            link.read.side_effect = full * 2
+            reader["collect"](link, paths[0], True, *paths[1:])
+            self.assertEqual(paths[0].read_bytes(), b"messages")
+            self.assertIn(b"valid=12", paths[1].read_bytes())
+            self.assertIn(TOUCH_ROW, paths[2].read_bytes())
+            self.assertEqual(paths[3].read_bytes(), reader["decode_wcn"](wcn_sample()))
+            self.assertEqual([c.args[0] for c in link.write.call_args_list],
+                             [b"window\n", b"messages\n", b"slots\n", b"touch\n", b"wcn\n"] * 2)
+
 
 # The host test drives the real reader through a replacement for its sole
 # pread. Neither Linux device files nor the USB gadget are compiled in.
@@ -247,9 +317,10 @@ int main(int argc, char **argv) {
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    int touch = argc == 2 && !strcmp(argv[1], "touch");
-    if (fread(logbuf, 1, PREFIX, stdin) != PREFIX || samples(0, touch)) return 1;
-    if (touch) return fwrite(&touch_report, 1, sizeof touch_report, stdout) != sizeof touch_report;
+    enum sample_kind kind = argc == 1 ? SLOTS : !strcmp(argv[1], "touch") ? TOUCH : WCN;
+    if (fread(logbuf, 1, PREFIX, stdin) != PREFIX || samples(0, kind)) return 1;
+    if (kind == WCN) return fwrite(&wcn_report, 1, sizeof wcn_report, stdout) != sizeof wcn_report;
+    if (kind == TOUCH) return fwrite(&touch_report, 1, sizeof touch_report, stdout) != sizeof touch_report;
     return fwrite(&report, 1, sizeof report, stdout) != sizeof report;
 }
 """
@@ -303,6 +374,28 @@ class SlotParser(unittest.TestCase):
             def touch_blob(line):
                 return blob.replace(b"\ntime=", b"\n" + line + b"\ntime=", 1)[:len(blob)]
 
+            with_wcn = touch_blob(TOUCH_ROW + b"\n[wifi-note] private\n" + WCN_ROW + b"\n[wifi] unrelated")
+            self.assertEqual(run(with_wcn).stdout, result.stdout)
+            self.assertEqual(run(with_wcn, "touch").stdout, touch_sample())
+            self.assertEqual(run(with_wcn, "wcn").stdout, wcn_sample())
+            for st in (-7, -1, 1, 2):
+                line = WCN_ZERO.replace(b"st=-1", f"st={st}".encode())
+                for variant in ((line, line + WCN_TAIL) if st < 0 else (line,)):
+                    capture = run(touch_blob(variant), "wcn")
+                    text = reader["decode_wcn"](capture.stdout)
+                    self.assertIn(f"[wifi] st={st} ".encode(), text)
+                    self.assertNotIn(b"pins=", text)
+            for missing in (blob, touch_blob(b"unrelated " + WCN_ROW), touch_blob(b"\0" + WCN_ROW)):
+                text = reader["decode_wcn"](run(missing, "wcn").stdout)
+                self.assertNotIn(b"[wifi]", text)
+            for malformed in (WCN_ROW + b" ssid=private", WCN_ROW[:-1], WCN_ROW.replace(b"st=3", b"st=03"),
+                              WCN_ROW.replace(b"st=3", b"st=10"), WCN_ROW.replace(b"3f0", b"3ff"),
+                              WCN_ROW.replace(b"3f0", b"400"), WCN_ROW.replace(b"030201", b"030204"),
+                              WCN_ROW.replace(b"80000001", b"1"), WCN_ROW.replace(b"1a", b"1A"),
+                              WCN_ROW.replace(b"1a", b"100000000"), WCN_ZERO.replace(b"v8=0", b"v8=1"),
+                              WCN_ZERO + WCN_TAIL.replace(b"pwr=0", b"pwr=1"), WCN_ZERO.replace(b"-1", b"-9")):
+                capture = run(touch_blob(malformed + b"\n" + WCN_ROW), "wcn")
+                self.assertEqual((capture.returncode, capture.stdout), (1, b""))
             with_touch = touch_blob(TOUCH_ROW)
             self.assertEqual(run(with_touch).stdout, result.stdout)
             self.assertEqual(run(with_touch, "touch").stdout, touch_sample())
@@ -320,7 +413,7 @@ class SlotParser(unittest.TestCase):
             for bad in (row(1, 4), row(0, 5), row(0, 4).replace(b"tag=tag", b"tag=old"),
                         row(0, 4).replace(b"physical=", b"physical=0 "), row(0, 4).replace(b"\0", b"!"),
                         row(0, 4)[:-1]):
-                for args in ((), ("touch",)):
+                for args in ((), ("touch",), ("wcn",)):
                     result = run(data + bad, *args)
                     self.assertEqual((result.returncode, result.stdout), (1, b""))
             for written in (3, 61, 98, 601):
@@ -334,4 +427,7 @@ class SlotParser(unittest.TestCase):
                 self.assertEqual(text.count(b"#slot "), len(indices))
                 capture = run(raw, "touch")
                 text = reader["decode_slots"](capture.stdout, data, touch=True, reference=result.stdout)
+                self.assertEqual(text.count(b"#slot "), len(indices))
+                wcn = run(raw, "wcn")
+                text = reader["decode_wcn"](wcn.stdout, data, result.stdout, capture.stdout)
                 self.assertEqual(text.count(b"#slot "), len(indices))

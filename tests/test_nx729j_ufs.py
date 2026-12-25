@@ -401,6 +401,29 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                          "gpu-preempt=0", "data-persist=2"} <= set(entry["args"].split()))
         self.assertFalse(any(t.startswith(("touch=", "data-reset=", "autoreset=")) for t in entry["args"].split()))
 
+    def test_wcn_state_does_not_arm_radio_or_mix_with_touch(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True, metal=True, one_ring=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_wcn=True, **opts)
+        opts["nx_gpu"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_touch=True, nx_wcn=True, **opts)
+        base = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        expected = base["entry"][1]
+        expected["title"] = "macOS - WCN state log"
+        expected["args"] = expected["args"].replace("wifi=0", "wifi=1").replace("log-gpu=1", "log-wifi=1")
+        menu = tomllib.loads(make(self.raw, None, False, False, nx_wcn=True, **opts).decode())
+        self.assertEqual(menu, base)
+        for index, entry in enumerate(menu["entry"][:2]):
+            tokens = entry["args"].split()
+            self.assertEqual([t for t in tokens if t.startswith("wifi")], [f"wifi={index}"])
+            self.assertFalse(any(t.startswith(("bluetooth=", "awdl=", "nx-touch=", "data-reset=")) for t in tokens))
+            self.assertTrue({"touch=0", "cam=0", "usb=0", "data-persist=2", "ethernet=1"} <= set(tokens))
+            self.assertEqual("log-wifi=1" in tokens, bool(index))
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+
     def test_vendor_firmware_is_a_unique_full_constant_data_object(self):
         replace = self.tools["with_nx729j_zap"]
         size = self.tools["ZAP_BYTES"]

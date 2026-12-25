@@ -66,6 +66,48 @@ static struct {
 } touch_report;
 _Static_assert(sizeof touch_report == 544, "unexpected touch frame size");
 
+// wifi=1 reads the PCIe root port when powered. Its ID is not an endpoint ID.
+struct wcn_sample {
+    uint32_t seq, seconds, present;
+    int32_t st;
+    uint32_t v8, v0, gdsc, off, gpio, ltssm, root_id, link, phy;
+};
+static struct {
+    struct sample_header header;
+    struct wcn_sample rows[12];
+} wcn_report;
+_Static_assert(sizeof wcn_report == 640, "unexpected WCN frame size");
+
+static int wcn_counters(struct wcn_sample *s, char *timebase) {
+    // Only the first [wifi] row. Never forward log text or scan any Wi-Fi
+    // driver messages for identifiers, calibration data or user settings.
+    char *line = strstr(timebase, "\n[wifi]");
+    if (!line) return 0;
+    char *end = strchr(++line, '\n');
+    if (!end) return -1;
+    *end = 0;
+    if (sscanf(line, "[wifi] st=%3d v8=%8x v0=%8x gdsc=%8x off=%3x gpio=%6x ltssm=%8x id=%8x lnk=%8x phy=%8x",
+               &s->st, &s->v8, &s->v0, &s->gdsc, &s->off, &s->gpio, &s->ltssm, &s->root_id, &s->link, &s->phy) != 10)
+        return -1;
+    if (s->st != -7 && s->st != -1 && s->st != 1 && s->st != 2 && s->st != 3) return -1;
+    if (s->off > 0x3ff || (s->gpio & ~0x030303u)) return -1;
+    if (s->st < 0 && (s->v8 || s->v0 || s->gdsc || s->off || s->gpio)) return -1;
+    if (s->st == 3) {
+        if (!(s->gdsc & 0x80000000u) || (s->off & 0xf)) return -1;
+    } else if (s->ltssm || s->root_id || s->link || s->phy) return -1;
+    char expected[160];
+    snprintf(expected, sizeof expected, "[wifi] st=%d v8=%x v0=%x gdsc=%x off=%x gpio=%06x ltssm=%x id=%08x lnk=%08x phy=%x",
+             s->st, s->v8, s->v0, s->gdsc, s->off, s->gpio, s->ltssm, s->root_id, s->link, s->phy);
+    // BootLog.c also appends this zero-only extension for -1 and -7 when
+    // comparing the unsigned stage with 10. No extension fields are exported.
+    const char *zero_tail = " pins=000000 pwr=0 pcs=0 dbg0=0 dbg1=0 ep=00000000 ms=0 wlan=00000000"
+                            " perst=00000000 clkreq=00000000 rails=0 rsc=00000000 tcs=0/0/0/0 rsctest=0/0/0";
+    size_t len = strlen(expected);
+    if (strncmp(line, expected, len) || (line[len] && (s->st >= 0 || strcmp(line + len, zero_tail)))) return -1;
+    s->present = 1;
+    return 0;
+}
+
 static int touch_counters(struct touch_sample *s, char *timebase) {
     char *line = strchr(timebase, '\n');
     if (!line) return -1;
@@ -129,7 +171,8 @@ static void counters(struct sample *s, const char *line) {
 
 static int read_slot(int fd, uint32_t seq, char *buf);
 
-static int samples(int fd, int touch) {
+enum sample_kind { SLOTS, TOUCH, WCN };
+static int samples(int fd, enum sample_kind kind) {
     static char buf[SLOT_BYTES];
     const uint64_t boot = (uint64_t)logbuf[5] << 32 | logbuf[4];
     const uint32_t written = logbuf[15], uptime = logbuf[16];
@@ -138,7 +181,10 @@ static int samples(int fd, int touch) {
         !written || written > logbuf[17] || logbuf[18] || logbuf[19] || logbuf[20] ||
         (logbuf[21] != 2 && logbuf[21] != 5) || !memchr(tag, 0, 32)) return -1;
     const struct sample_header header = {logbuf[4], logbuf[5], written, uptime};
-    if (touch) {
+    if (kind == WCN) {
+        memset(&wcn_report, 0, sizeof wcn_report);
+        wcn_report.header = header;
+    } else if (kind == TOUCH) {
         memset(&touch_report, 0, sizeof touch_report);
         touch_report.header = header;
     } else {
@@ -165,7 +211,13 @@ static int samples(int fd, int touch) {
         if (strcmp(buf, expected) ||
             sscanf(line, "[timebase] frequency=%9u physical=%18llu", &hz, &ticks) != 2 ||
             !hz || ticks < boot || (ticks - boot) / hz < t || (ticks - boot) / hz > t + 1u) return -1;
-        if (touch) {
+        if (kind == WCN) {
+            struct wcn_sample *s = &wcn_report.rows[n++];
+            s->seq = i; s->seconds = prev = t;
+            if (wcn_counters(s, line)) return -1;
+            continue;
+        }
+        if (kind == TOUCH) {
             struct touch_sample *s = &touch_report.rows[n++];
             s->seq = i; s->seconds = prev = t;
             if (touch_counters(s, line)) return -1;
@@ -274,8 +326,9 @@ static void request(int tty, const char *line) {
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, "bootloader");
         return;
     }
-    int touch = !strcmp(line, "touch");
-    if (!touch && strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window") && strcmp(line, "slots")) return;
+    const int wcn = !strcmp(line, "wcn"), touch = !strcmp(line, "touch");
+    if (!wcn && !touch && strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window") && strcmp(line, "slots")) return;
+    const ssize_t bytes = wcn ? 4096 : PREFIX;
     int fd = userdata();
     if (!strcmp(line, "status")) {
         struct utsname u;
@@ -297,14 +350,17 @@ static void request(int tty, const char *line) {
             if (!strcmp(state, "zero")) state = "nonzero";
         }
         dprintf(tty, "NXPE window %s\n", state);
-    } else if (fd < 0 || pread(fd, logbuf, PREFIX, SIZE_BYTES - WINDOW) != PREFIX ||
+    } else if (fd < 0 || pread(fd, logbuf, bytes, SIZE_BYTES - WINDOW) != bytes ||
                memcmp(logbuf, "SHLOG001", 8) || logbuf[2] != 5 ||
                logbuf[3] != 168 || logbuf[6] != 0x3889ffb || logbuf[7] ||
                logbuf[8] != 8192 || logbuf[9] != 1 || logbuf[10] != 32 || logbuf[11] > 131072) {
         dprintf(tty, "NXPE no-log\n");
-    } else if (touch || !strcmp(line, "slots")) {
-        if (samples(fd, touch)) dprintf(tty, "NXPE no-slots\n");
-        else if (touch) {
+    } else if (wcn || touch || !strcmp(line, "slots")) {
+        if (samples(fd, wcn ? WCN : touch ? TOUCH : SLOTS)) dprintf(tty, "NXPE no-slots\n");
+        else if (wcn) {
+            dprintf(tty, "NXPE wcn %zu\n", sizeof wcn_report);
+            send_all(tty, &wcn_report, sizeof wcn_report);
+        } else if (touch) {
             dprintf(tty, "NXPE touch %zu\n", sizeof touch_report);
             send_all(tty, &touch_report, sizeof touch_report);
         } else {

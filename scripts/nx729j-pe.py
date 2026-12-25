@@ -16,6 +16,8 @@ REPORT_SIZE = 16 + (len(EARLY) + 3) * SAMPLE.size
 TOUCH = struct.Struct("<4I2i5I")
 TOUCH_SIZE = 16 + (len(EARLY) + 3) * TOUCH.size
 TOUCH_GROUPS = (("nx touch", "step error hid frames bad contacts sent io"),)
+WCN = struct.Struct("<3Ii9I")
+WCN_SIZE = 16 + (len(EARLY) + 3) * WCN.size
 GROUPS = (
     ("swap", "valid kicks copies blank flips retires"),
     ("gpu", "hangs restarts failed fence"),
@@ -31,19 +33,60 @@ GROUPS = (
 STATUS = rb"NXPE 1 Linux ([A-Za-z0-9.+_-]+) userdata=(matched|unavailable) uptime=(\d+) cpus=(\d+)\n"
 
 
+def sample_header(report, data):
+    boot, written, uptime = struct.unpack_from("<QII", report)
+    if not boot or not written:
+        raise ValueError("missing boot number or slot count")
+    if data is not None:
+        first, blocks, count, n, t, rounds, errors, before, after, state = struct.unpack_from("<10I", data, 48)
+        if ((first, blocks, count) != (33, 16, SLOT_COUNT) or written > rounds
+                or errors or before or after or state not in (2, 5)
+                or struct.unpack_from("<Q", data, 16)[0] != boot or (n, t) != (written, uptime)):
+            raise ValueError("invalid or mismatched slot header")
+    indices = [i for i in range(max(0, written - SLOT_COUNT), written) if i in EARLY or written - i <= 3]
+    return [f"boot={boot:x} written={written} uptime={uptime}"], indices, uptime
+
+
+def decode_wcn(report, data=None, slots=None, touch=None):
+    """wifi=1, fixed counters. No kernel message read is needed for --wcn alone."""
+    if len(report) != WCN_SIZE:
+        raise ValueError("wrong WCN report size")
+    lines, indices, uptime = sample_header(report, data)
+    lines.append("# PCIe root port only. root_id does not identify the Wi-Fi endpoint.")
+    last = 0
+    for i, (seq, row) in enumerate(zip(indices, WCN.iter_unpack(report[16:]))):
+        number, t, present, st, v8, v0, gdsc, off, gpio, ltssm, root_id, link, phy = row
+        if number != seq or not last <= t <= uptime or present not in (0, 1):
+            raise ValueError("unexpected WCN sample sequence, time or flags")
+        for reference, layout in ((slots, SAMPLE), (touch, TOUCH)):
+            if reference is not None and ((report[:16] != reference[:16])
+                    or (seq, t) != struct.unpack_from("<II", reference, 16 + i * layout.size)):
+                raise ValueError("WCN and other slot samples differ")
+        last = t
+        lines.append(f"#slot {seq} t={t}s")
+        if not present:
+            if any(row[3:]):
+                raise ValueError("unexpected data for absent WCN counters")
+            continue
+        if (st not in (-7, -1, 1, 2, 3) or off > 0x3ff or gpio & ~0x030303
+                or (st < 0 and any(row[4:]))
+                or (st == 3 and (not gdsc & 0x80000000 or off & 0xf))
+                or (st != 3 and any(row[9:]))):
+            raise ValueError("unexpected WCN probe state")
+        lines.append(f"[wifi] st={st} v8={v8:#x} v0={v0:#x} gdsc={gdsc:#x} off={off:#x} "
+                     f"gpio80={gpio & 3} gpio82={gpio >> 8 & 3} gpio94={gpio >> 16 & 3} "
+                     f"ltssm={ltssm:#x} root_id=0x{root_id:08x} lnk=0x{link:08x} phy={phy:#x}")
+    if any(report[16 + len(indices) * WCN.size:]):
+        raise ValueError("unexpected extra WCN slot")
+    return ("\n".join(lines) + "\n").encode("ascii")
+
+
 def decode_slots(report, data, *, touch=False, reference=None):
     """Only fixed numeric samples, tied to the already validated message header."""
     sample, groups = (TOUCH, TOUCH_GROUPS) if touch else (SAMPLE, GROUPS)
     if len(report) != (TOUCH_SIZE if touch else REPORT_SIZE):
         raise ValueError("wrong slot report size")
-    boot, = struct.unpack_from("<Q", data, 16)
-    first, blocks, count, written, uptime, rounds, errors, before, after, state = struct.unpack_from("<10I", data, 48)
-    if ((first, blocks, count) != (33, 16, SLOT_COUNT) or not boot or not 0 < written <= rounds
-            or errors or before or after or state not in (2, 5)
-            or struct.unpack_from("<QII", report) != (boot, written, uptime)):
-        raise ValueError("invalid or mismatched slot header")
-    indices = [i for i in range(max(0, written - SLOT_COUNT), written) if i in EARLY or written - i <= 3]
-    lines = [f"boot={boot:x} written={written} uptime={uptime}"]
+    lines, indices, uptime = sample_header(report, data)
     last = 0
     for i, (seq, row) in enumerate(zip(indices, sample.iter_unpack(report[16:]))):
         number, t, mask = row[:3]
@@ -127,6 +170,8 @@ def read_frame(link, command, size):
         link.write(command + b"\n")
         frame = link.read(total)
         if not frame.startswith(header):
+            if command == b"wcn":
+                raise ValueError("WCN capture requires the WCN-enabled PE and valid wifi=1 slots")
             if command == b"touch":
                 raise ValueError("touch capture requires the touch-enabled PE, log-sys=1 and valid slots")
             if command == b"slots":
@@ -143,29 +188,38 @@ def read_frame(link, command, size):
     return frame[len(header):]
 
 
-def collect(link, out, verify=False, slots=None, touch=None):
-    paths = [p.resolve() for p in (out, slots, touch) if p]
+def collect(link, out, verify=False, slots=None, touch=None, wcn=None):
+    paths = [p.resolve() for p in (out, slots, touch, wcn) if p]
     if len(paths) != len(set(paths)) or any(p.exists() for p in paths):
         raise FileExistsError("use separate new output files")
-    data = read_prefix(link)
-    if data is None:
-        if verify or slots or touch:
-            raise ValueError("no PE log to verify")
-        return
-    summary, msg = decode(data)
-    report = None
+    # The dedicated WCN request needs neither the raw message ring nor a
+    # window scan. Other capture modes retain their original protocol.
+    data = report = touch_report = None
+    if not wcn or out or slots or touch:
+        data = read_prefix(link)
+        if data is None:
+            if verify or slots or touch or wcn:
+                raise ValueError("no PE log to verify")
+            return
+        summary, msg = decode(data)
     if slots:
         report = read_frame(link, b"slots", REPORT_SIZE)
         text = decode_slots(report, data)
     if touch:
         touch_report = read_frame(link, b"touch", TOUCH_SIZE)
         touch_text = decode_slots(touch_report, data, touch=True, reference=report)
+    if wcn:
+        wcn_report = read_frame(link, b"wcn", WCN_SIZE)
+        wcn_text = decode_wcn(wcn_report, data, report, touch_report)
     if verify:
-        if (read_prefix(link) != data or (slots and read_frame(link, b"slots", REPORT_SIZE) != report)
-                or (touch and read_frame(link, b"touch", TOUCH_SIZE) != touch_report)):
+        if ((data is not None and read_prefix(link) != data)
+                or (slots and read_frame(link, b"slots", REPORT_SIZE) != report)
+                or (touch and read_frame(link, b"touch", TOUCH_SIZE) != touch_report)
+                or (wcn and read_frame(link, b"wcn", WCN_SIZE) != wcn_report)):
             raise ValueError("PE log changed or second read failed")
         print("PE verified two identical full reads")
-    print(summary, "message bytes", len(msg))
+    if data is not None:
+        print(summary, "message bytes", len(msg))
     if out:
         with out.open("xb") as f:
             f.write(msg)
@@ -177,6 +231,10 @@ def collect(link, out, verify=False, slots=None, touch=None):
         with touch.open("xb") as f:
             f.write(touch_text)
         print("PE touch rows", touch_text.count(b"[nx touch]"))
+    if wcn:
+        with wcn.open("xb") as f:
+            f.write(wcn_text)
+        print("PE WCN rows", wcn_text.count(b"[wifi]"))
 
 
 def main():
@@ -189,11 +247,12 @@ def main():
     parser.add_argument("--out", type=Path, help="new private msgbuf file, outside the repository")
     parser.add_argument("--slots", type=Path, help="new file for fixed counter samples, requires updated PE and log-sys=1 log-gpu=1 log-display=1")
     parser.add_argument("--touch", type=Path, help="new file for touch counters only, requires touch-enabled PE and log-sys=1")
+    parser.add_argument("--wcn", type=Path, help="PCIe root-port counters only, requires WCN-enabled PE and wifi=1 log-wifi=1 log-sys=1")
     parser.add_argument("--verify", action="store_true", help="require two identical reads of the header, message buffer and any requested slot samples")
     parser.add_argument("--fastboot", action="store_true", help="request bootloader reboot after checks")
     parser.add_argument("--fastboot-only", action="store_true", help="check identity and reboot without reading the log")
     args = parser.parse_args()
-    if args.fastboot_only and (args.out or args.slots or args.touch or args.observe or args.fastboot or args.verify):
+    if args.fastboot_only and (args.out or args.slots or args.touch or args.wcn or args.observe or args.fastboot or args.verify):
         parser.error("--fastboot-only cannot be combined with capture or observation")
     until = time.monotonic() + args.wait
     while True:
@@ -220,10 +279,10 @@ def main():
             if now < last:
                 raise SystemExit("Linux uptime decreased")
             last = now
-        if (args.verify or args.slots or args.touch) and not matched:
+        if (args.verify or args.slots or args.touch or args.wcn) and not matched:
             raise ValueError("userdata unavailable for verification")
         if matched and not args.fastboot_only:
-            collect(link, args.out, args.verify, args.slots, args.touch)
+            collect(link, args.out, args.verify, args.slots, args.touch, args.wcn)
         if args.fastboot or args.fastboot_only:
             if ask(link, b"fastboot") != b"NXPE reboot\n":
                 raise SystemExit("no reboot acknowledgement")
