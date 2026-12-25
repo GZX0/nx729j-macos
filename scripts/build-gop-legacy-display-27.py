@@ -854,7 +854,7 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
             TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
         )
         HAS_UVC = True
-        print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (default on; cam=0 disables)')
+        print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (NX729J requires opt-in cam=1)')
     else:
         print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
