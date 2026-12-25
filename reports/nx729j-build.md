@@ -30,9 +30,11 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 内置触摸
 
+[构建 51762660904](https://github.com/GZX0/nx729j-macos/actions/runs/51762660904) 对应 [3551990](https://github.com/GZX0/nx729j-macos/commit/3551990cf95bdfeba8e71259f4eb3ad0d9796f60)。保留原有安装，只更新 boot_a。机主确认第 2 项可进入登录画面，手指滑动能移动光标，轻点可以单击。没有为了提取日志再次重启。此结论只覆盖这台设备的单指输入。
+
 按照[同机型设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L776)和原厂设备树，GT9916R 在 QUP1 SE4、SPI CS0 上工作，模式 0、上限 1 MHz。SPI 信号用 GPIO44 至 47，低有效中断为 GPIO25，低有效复位为 GPIO24，GPIO59 使能 IOVDD，L14B 为 3.2 V。坐标范围为 17856 × 39680，对应 1116 × 2480 面板。参考 [Linux Goodix Berlin](https://github.com/torvalds/linux/blob/v6.18/drivers/input/touchscreen/goodix_berlin_core.c) 和[同机型 Windows 驱动](https://github.com/NikkaGames/GT9916R_Windows_NX729J)。
 
-仅 `nx-touch=1` 启动 [Goodix 线程](../package/NxTouch.inc)。主机会先检查 [IOHIDDevice 鼠标](../package/NxTouchMouse.cpp)是否已挂接。禁止平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`，这个值仍需本机验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。多指或坏帧会取消单击。此版无屏幕键盘、键盘模拟和自动登录。
+仅 `nx-touch=1` 启动 [Goodix 线程](../package/NxTouch.inc)。主机会先检查 [IOHIDDevice 鼠标](../package/NxTouchMouse.cpp)是否已挂接。禁止平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`。本机的滑动和单击都经过了该检查，其他面板或固件版本仍需验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。多指或坏帧会取消单击。驱动不模拟键盘，不自动登录。
 
 ### WCN7850 与远程调试
 
