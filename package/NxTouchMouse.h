@@ -11,6 +11,9 @@ int nx_screen_attach(IOService *resource);
 unsigned nx_screen_stage(void);
 int nx_screen_update(const nxgoodix::Point *points, unsigned count);
 void nx_screen_cancel(void);
+int nx_keys_attach(IOService *resource);
+void nx_buttons_begin(void);
+int nx_keys_sample(unsigned mask, bool valid);
 #endif
 
 // One complete GT9916 scan, in portrait sensor units. Only count==0 means a

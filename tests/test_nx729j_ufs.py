@@ -425,7 +425,33 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             self.assertIn(f"log={index}", tokens)
             self.assertLessEqual(len(entry["args"].encode()), 1000)
 
-    def test_screen_cli_checks_kernel_before_repacking(self):
+    def test_side_keys_only_in_the_logged_direct_touch_entry(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True,
+                    panel=True, no_camera=True, timesync=True, metal=True, one_ring=True, nx_gpu=True, nx_touch=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_keys=True, **opts)
+        opts["nx_screen"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_keys=True, nx_wcn=True, **opts)
+        for invalid in (b"buttons=1", b"buttons=2", b"no-buttons=0"):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "side key baseline"):
+                make(self.raw.replace(b"buttons=0", invalid), None, False, False, nx_keys=True, **opts)
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        normal, record, _ = expected["entry"]
+        normal["title"] = "macOS - direct touch"
+        normal["args"] = normal["args"].replace("nx-touch=1", "nx-touch=2")
+        record["title"] = "macOS - touch and keys log"
+        record["args"] = record["args"].replace("buttons=0", "buttons=2")
+        menu = make(self.raw, None, False, False, nx_keys=True, **opts)
+        self.assertEqual(len(menu), len(self.raw))
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        for index, entry in enumerate((normal, record)):
+            tokens = entry["args"].split()
+            self.assertTrue({"nx-touch=2", f"buttons={2*index}", f"log={index}"} <= set(tokens))
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+
+    def test_screen_and_side_keys_cli_check_kernel_before_repacking(self):
         main = self.tools["main"]
         base = (b"NXRUN ms=\0nx-run\0SHLOG001\0log-reserve\0NXLOG ms=\0NXFRAME valid=\0NXDISP kext=\0"
                 b"NXPANEL AppleDisplay\0nx-panel\0after_x2=\0_sheng_camera_probe\0_qcom_camera_probe\0cam\0"
@@ -437,6 +463,8 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         markers = (b"_nx_screen_update", b"_nx_screen_attach", b"NX729J GT9916R Screen",
                    b"displayUUID", b"kUSBContainerID", b"IOMFBUUID", b"DigitizerCollectionDispatch")
         kernel = base + b"".join(k + b"\0" for k in markers)
+        keys = (b"_nx_keys_sample", b"_nx_buttons_begin", b"NX729J Side Keys", b"NXKEYS ready")
+        keys_kernel = kernel + b"".join(k + b"\0" for k in keys)
 
         def run(option, image):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -454,11 +482,21 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-touch", base)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-screen", kernel)
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-keys", keys_kernel)
+        with self.assertRaisesRegex(ValueError, "side key"):
+            run("--pe-nx-keys", kernel)
         for key in markers + (b"_nx_touch_mouse_update", b"_native_gpu_zap"):
             suffix = b"" if key == b"NX729J GT9916R Screen" else key
             bad = kernel.replace(key + b"\0", suffix + b"-other\0")
             with self.subTest(key=key), self.assertRaises(ValueError):
                 run("--pe-nx-screen", bad)
+            with self.subTest(inherited=key), self.assertRaises(ValueError):
+                run("--pe-nx-keys", bad + keys_kernel[len(kernel):])
+        for key in keys:
+            replacement = key + b"_other" if key.startswith(b"_") else b"other"
+            with self.subTest(side_key=key), self.assertRaisesRegex(ValueError, "side key"):
+                run("--pe-nx-keys", keys_kernel.replace(key, replacement))
 
     def test_wcn_state_does_not_arm_radio_or_mix_with_touch(self):
         make = self.tools["console_menu"]

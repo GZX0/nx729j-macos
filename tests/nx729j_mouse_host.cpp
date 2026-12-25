@@ -4,13 +4,13 @@
 #include "MockHid.h"
 #include <cassert>
 
-static unsigned failures, observed, constructors, mode;
+static unsigned failures, observed, constructors, mode, keys, starts;
 class FaultHid : public IOHIDDevice {
 public:
     IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits flags) {
         const auto rc = IOHIDDevice::handleReport(report, type, flags);
         bool down = report->data[0] != 0;
-        if (mode == 2) {
+        if (mode == 2 && report->length == 61) {
             assert(report->length == 61 && report->data[0] == 1);
             down = false;
             for (unsigned i = 1; i < 61; i += 6) down |= (report->data[i] & 1) != 0;
@@ -44,11 +44,14 @@ struct OSMetaClass {
     static int postModLoad(void *) { return 0; }
 };
 static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
-    assert(!std::strcmp(name, "nx-touch") && size == sizeof *out);
+    assert(size == sizeof *out);
+    if (!std::strcmp(name, "buttons")) { *out = keys; return keys != 0; }
+    assert(!std::strcmp(name, "nx-touch"));
     *out = mode;
     return mode != 0;
 }
-extern "C" void native_hid_input_observed(unsigned event, int) { assert(event == 6); ++observed; }
+extern "C" void native_hid_input_observed(unsigned event, int) { assert(event == 6 || (event == 5 && keys == 2)); ++observed; }
+extern "C" void nx_buttons_begin(void) { ++starts; }
 #define IOHIDDevice FaultHid
 #include "../package/NxTouchMouse.cpp"
 #undef IOHIDDevice
@@ -165,7 +168,58 @@ static void testScreen() {
     OSSafeReleaseNULL(screen);
     assert(liveObjects == 1);
 }
+static void testKeys(bool failKeyboard) {
+    IOService provider;
+    mode = keys = 2;
+    if (failKeyboard) failSuperStartAt = 2;
+    assert(!nx_touch_mouse_start(&provider) && screen && !mouse && constructors == 1);
+    if (failKeyboard) {
+        assert(!starts && !nxkeys::consumer && !nxkeys::accessibility);
+    } else {
+        assert(starts == 1 && nxkeys::consumer && nxkeys::accessibility);
+        auto *timer = IOTimerEventSource::current;
+        unsigned time = 0;
+        auto hold = [&](unsigned raw, unsigned ticks, bool good=true) {
+            for (unsigned i = 0; i < ticks; ++i) {
+                hostClockNs = uint64_t(time += 10) * 1000000;
+                nx_keys_sample(raw, good);
+            }
+        };
+        hold(0, 10); hold(12, 12); hold(0, 5);
+        assert(reports.empty()); // screen not bound yet
+        IOService child;
+        child.attach(screen);
+        assert(IONotifier::current->publish(&child) && nx_screen_stage() == 11);
+        hold(12, 10); hold(0, 6);
+        assert(reports.empty()); // menu key held over boot
+        hold(4, 6); hold(0, 6);
+        expect({2}); expect({0});
+        hold(8, 19); hold(0, 6);
+        expect({4}); expect({0});
+        hold(2, 10); hold(0, 6);
+        expect({1}); expect({0});
+        hold(12, 14); hold(0, 5);
+        expect({12,0,62,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0});
+        assert(reports.empty() && observed == 7);
+        hold(12, 12); hold(0, 1, false); hold(0, 5);
+        assert(reports.empty());
+        failures = 2; // failed keyboard lift must retry only all-zero release
+        hold(12, 11); hold(0, 5);
+        assert(timer->armed);
+        timer->fire();
+        expect({12,0,62,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0});
+        assert(!timer->armed && reports.empty());
+        assert(nxkeys::accessibility->terminate() && nxkeys::consumer->terminate());
+        OSSafeReleaseNULL(nxkeys::accessibility);
+        OSSafeReleaseNULL(nxkeys::consumer);
+    }
+    assert(screen->terminate());
+    OSSafeReleaseNULL(screen);
+    assert(liveObjects == 1);
+}
 int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "keys")) { testKeys(false); return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "keys-fail")) { testKeys(true); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "screen")) { testScreen(); return 0; }
     IOService provider;
     assert(scan(0) && nx_touch_mouse_start(&provider));

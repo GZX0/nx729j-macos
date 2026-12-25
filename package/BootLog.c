@@ -953,9 +953,15 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   // GPIO APIDs, interrupts of other APIDs cleared, PDC version, last error, spurious interrupts.
   if (&native_buttons_stats) {
     char row[120];
-    snprintf(row, sizeof row, "B st=%d irq=%d rep=%d mask=%x apid=%d/%d off=%d pdc=%x err=%d spur=%d", native_buttons_stats[0], native_buttons_stats[1],
+    const int stage = native_buttons_stats[0];
+    if (stage == 4 || stage == 5 || stage <= -10) {
+      snprintf(row, sizeof row, "B st=%d samples=%d apid=%d/%d readerr=%d err=%d", stage, native_buttons_stats[2],
+               native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6], native_buttons_stats[8]);
+    } else {
+      snprintf(row, sizeof row, "B st=%d irq=%d rep=%d mask=%x apid=%d/%d off=%d pdc=%x err=%d spur=%d", stage, native_buttons_stats[1],
              native_buttons_stats[2], native_buttons_stats[3], native_buttons_stats[4], native_buttons_stats[5], native_buttons_stats[6],
              native_buttons_stats[7], native_buttons_stats[8], native_buttons_stats[9]);
+    }
     at = put(out, at, cap, row, sizeof row);
   }
   // Platform sleep (ShengSleep.cpp): the board's stage (2 registered), sleeps prepared, lid and power key wakes, lid reads closed while

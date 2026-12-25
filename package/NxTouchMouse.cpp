@@ -195,3 +195,4 @@ extern "C" void nx_touch_mouse_cancel(void) {
 // Share the deferred IOHIDFamily metaclass initializer. Only the device
 // selected at boot is instantiated and attached to IOHIDResource.
 #include "NxTouchScreen.inc"
+#include "NxSideKeys.inc"

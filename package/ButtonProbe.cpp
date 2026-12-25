@@ -7,7 +7,8 @@
 // Register layout as the mainline spmi-pmic-arb (version 7) and qcom-pdc (version 3.2: the enable bit sits in IRQ_i_CFG) drivers use it:
 // per APID in the "chnls" window +0x100 ACC_ENABLE, +0x104 IRQ_STATUS, +0x108 IRQ_CLEAR; the owner's accumulated status words at "intr" +
 // 0x1000 * EE + 4 * word; in the peripheral 0x10 RT_STS, 0x11 SET_TYPE, 0x12 POLARITY_HIGH, 0x13 POLARITY_LOW, 0x14 LATCHED_CLR, 0x15 EN_SET.
-// The interrupt handler acknowledges and wakes one thread; the thread reads the three levels and reports a change. Nothing polls.
+// In buttons=1 the interrupt handler acknowledges and wakes one thread. The
+// separate NX729J buttons=2 observer never arms an interrupt or writes a PMIC.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -299,3 +300,7 @@ extern "C" void sheng_buttons_probe(void) {
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(7, -12);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "NxButtonPoll.inc"
+#endif

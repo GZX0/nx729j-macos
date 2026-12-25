@@ -31,6 +31,6 @@ class TouchMouse(unittest.TestCase):
                             ROOT / "tests/nx729j_mouse_host.cpp", "-o", exe], check=True, cwd=base,
                            env=dict(os.environ, TMP=folder, TEMP=folder))
             # Each boot chooses one driver and gets one metaclass initialization.
-            for mode in ("mouse", "screen"):
+            for mode in ("mouse", "screen", "keys", "keys-fail"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], check=True, cwd=base, timeout=15)

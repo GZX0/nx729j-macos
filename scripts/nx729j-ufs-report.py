@@ -249,7 +249,8 @@ def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None):
     return bytes(fat)
 
 
-def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch, nx_wcn, nx_screen=False):
+def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch, nx_wcn,
+                     nx_screen=False, nx_keys=False):
     """Both entries keep the camera disabled. Only the second writes a log."""
     label = "macOS - no camera"
     switches = {}
@@ -302,8 +303,13 @@ def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_g
         test_label = "macOS - direct touch log" if nx_screen else "macOS - GT9916R log"
         if nx_screen:
             require(normal.split().count("touch=0") == 1 and "log=0" in normal.split(), "unexpected touchpad baseline")
-            normal = " ".join("nx-touch=1" if a == "touch=0" else a for a in normal.split())
-            label = "macOS - touchpad"
+            control_mode = "nx-touch=2" if nx_keys else "nx-touch=1"
+            normal = " ".join(control_mode if a == "touch=0" else a for a in normal.split())
+            label = "macOS - direct touch" if nx_keys else "macOS - touchpad"
+    if nx_keys:
+        require(all(line.split().count("buttons=0") == 1 for line in (normal, test)), "unexpected side key baseline")
+        test = " ".join("buttons=2" if a == "buttons=0" else a for a in test.split())
+        test_label = "macOS - touch and keys log"
     if nx_wcn:
         # WifiProbe stage 1 snapshots inherited state. Stage 2 would program
         # shared rails, PCIe and DMA. Do not take a numeric level from the CLI.
@@ -322,7 +328,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
-                 nx_touch=False, nx_wcn=False, nx_screen=False):
+                 nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False):
+    require(not nx_keys or nx_screen, "side keys need the NX729J direct touch profile")
     require(not nx_screen or nx_touch, "direct touch needs the NX729J touch profile")
     require(not (nx_touch and nx_wcn), "test touch and wireless separately")
     require(not (nx_touch or nx_wcn) or nx_gpu, "peripheral tests require the NX729J GPU profile")
@@ -419,7 +426,7 @@ autoload=false
                                         title = "macOS - text only log"
                                     if no_camera:
                                         entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables,
-                                                                   nx_gpu, nx_touch, nx_wcn, nx_screen)
+                                                                   nx_gpu, nx_touch, nx_wcn, nx_screen, nx_keys)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -516,9 +523,13 @@ def main():
                             help="NX729J GPU plus a GT9916R pointer in the manual logging entry only")
     comparison.add_argument("--pe-nx-screen", type=Path, metavar="MBN",
                             help="NX729J GPU with a GT9916R touchpad or direct touchscreen with logging")
+    comparison.add_argument("--pe-nx-keys", type=Path, metavar="MBN",
+                            help="NX729J direct touch with side keys enabled only in the logging entry")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_keys:
+        args.pe_nx_screen = args.pe_nx_keys
     if args.pe_nx_screen:
         args.pe_nx_touch = args.pe_nx_screen
     if args.pe_nx_touch or args.pe_nx_wcn:
@@ -558,7 +569,7 @@ def main():
                           no_display=args.pe_no_display, no_camera=args.pe_no_camera, timesync=args.pe_timesync,
                           metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
                           nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn),
-                          nx_screen=bool(args.pe_nx_screen))
+                          nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -598,6 +609,10 @@ def main():
                                                b"displayUUID\0", b"kUSBContainerID\0", b"IOMFBUUID\0",
                                                b"DigitizerCollectionDispatch\0")),
                     "missing GT9916R direct touch or display association support")
+        if args.pe_nx_keys:
+            require(all(k in kernel for k in (b"_nx_keys_sample\0", b"_nx_buttons_begin\0",
+                                               b"NX729J Side Keys", b"NXKEYS ready")),
+                    "missing NX729J side key support")
         if args.pe_nx_wcn:
             require(all(k in kernel for k in (b"_sheng_wifi_probe\0", b"_native_wifi_stats\0", b"log-wifi\0",
                                                b"[wifi] st=%d v8="))

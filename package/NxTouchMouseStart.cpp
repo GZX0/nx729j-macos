@@ -23,5 +23,12 @@ extern "C" int nx_touch_mouse_start(IOService *resource) {
     if (!handle) return kIOReturnNoMemory;
     nx_touch_mouse_static_init();
     if (OSMetaClass::postModLoad(handle)) return kIOReturnNotReady;
-    return enable == 2 ? nx_screen_attach(resource) : nx_touch_mouse_attach(resource);
+    if (enable == 1) return nx_touch_mouse_attach(resource);
+    const int status = nx_screen_attach(resource);
+    unsigned keys = 0;
+    if (!status && PE_parse_boot_argn("buttons", &keys, sizeof keys) && keys == 2) {
+        // Optional side keys cannot prevent the working touchscreen from starting.
+        if (!nx_keys_attach(resource)) nx_buttons_begin();
+    }
+    return status;
 }
