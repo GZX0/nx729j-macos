@@ -13,7 +13,8 @@ extern "C" int nx_touch_mouse_attach(IOService *);
 
 extern "C" int nx_touch_mouse_start(IOService *resource) {
     unsigned enable = 0;
-    if (!resource || !PE_parse_boot_argn("nx-touch", &enable, sizeof enable) || enable != 1)
+    if (!resource || !PE_parse_boot_argn("nx-touch", &enable, sizeof enable) ||
+        (enable != 1 && enable != 2))
         return kIOReturnNotReady;
     // A failed registration cannot safely run the metaclass constructor again.
     static unsigned attempted;
@@ -22,5 +23,5 @@ extern "C" int nx_touch_mouse_start(IOService *resource) {
     if (!handle) return kIOReturnNoMemory;
     nx_touch_mouse_static_init();
     if (OSMetaClass::postModLoad(handle)) return kIOReturnNotReady;
-    return nx_touch_mouse_attach(resource);
+    return enable == 2 ? nx_screen_attach(resource) : nx_touch_mouse_attach(resource);
 }

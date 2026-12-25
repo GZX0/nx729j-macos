@@ -191,3 +191,7 @@ extern "C" int nx_touch_mouse_update(unsigned count, int x, int y, unsigned id) 
 extern "C" void nx_touch_mouse_cancel(void) {
     if (auto *device = __atomic_load_n(&mouse, __ATOMIC_ACQUIRE)) device->deliver(nullptr);
 }
+
+// Share the deferred IOHIDFamily metaclass initializer. Only the device
+// selected at boot is instantiated and attached to IOHIDResource.
+#include "NxTouchScreen.inc"

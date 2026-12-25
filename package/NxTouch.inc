@@ -116,7 +116,12 @@ static bool identify(Session &s, uint32_t &event) {
     return true;
 }
 
-static void run(void *, wait_result_t) {
+static void run(void *arg, wait_result_t) {
+    const bool screen = reinterpret_cast<uintptr_t>(arg) == 2;
+    const auto cancel = [screen]() {
+        if (screen) nx_screen_cancel();
+        else nx_touch_mouse_cancel();
+    };
     thread_set_thread_name(current_thread(), "nx_goodix");
     IOSleep(2000);
     auto *s = static_cast<Session *>(IOMallocType(Session));
@@ -138,7 +143,7 @@ static void run(void *, wait_result_t) {
     if (!power(*s)) { error(-5); return; }
     uint32_t event = 0;
     if (!identify(*s, event)) { error(-19); return; }
-    step(9);
+    step(screen ? nx_screen_stage() : 9);
     IOLog("NXTOUCH GT9916R ready clock=%llu\n", (unsigned long long)s->actualHz);
     unsigned invalid = 0, idle = 0, empty = 0;
     bool contact = false;
@@ -147,11 +152,12 @@ static void run(void *, wait_result_t) {
         // Read on an asserted interrupt, with a slow fallback for missed pulses.
         if ((rd32(s->tlmmIrq.va, 4) & 1u) && ++idle < (contact ? 4u : 16u)) continue;
         idle = 0;
+        if (screen) step(nx_screen_stage());
         if (!readReg(*s, event, 90)) { error(-60); break; }
         const uint8_t *data = s->rx + 8;
         if (!data[0]) {
             if (contact && ++empty >= 32) {
-                nx_touch_mouse_cancel();
+                cancel();
                 contact = false;
             }
             continue;
@@ -166,7 +172,7 @@ static void run(void *, wait_result_t) {
             error(-61); break;
         }
         if (!valid) {
-            nx_touch_mouse_cancel();
+            cancel();
             contact = false;
             count(4);
             if (++invalid >= 16) { error(-62); break; }
@@ -176,25 +182,29 @@ static void run(void *, wait_result_t) {
         count(3);
         contact = n != 0;
         if (contact) count(5);
-        if (touchResting()) { nx_touch_mouse_cancel(); continue; }
+        if (touchResting()) { cancel(); continue; }
         const auto &p = points[0];
         const uint32_t before = native_hid_input_events[6];
-        const int rc = nx_touch_mouse_update(n, p.x < 17856 ? p.x : 17855,
-                                            p.y < 39680 ? p.y : 39679, p.id);
+        // The screen consumes every raw ID. Only the mouse uses a single
+        // position, clamped to the last pixel fraction at the panel edge.
+        const int rc = screen ? nx_screen_update(n ? points : nullptr, n)
+                              : nx_touch_mouse_update(n, p.x < 17856 ? p.x : 17855,
+                                                      p.y < 39680 ? p.y : 39679, p.id);
         nx_touch_stats[2] = static_cast<uint32_t>(rc);
-        if (rc) nx_touch_mouse_cancel();
+        if (rc) cancel();
         else if (native_hid_input_events[6] != before) count(6);
     }
-    nx_touch_mouse_cancel();
+    cancel();
 }
 } // namespace nxtouch
 
-extern "C" void nx_touch_begin(int hid) {
-    if (nx_touch_stats[0]) return;
+extern "C" void nx_touch_begin(int hid, unsigned mode) {
+    if ((mode != 1 && mode != 2) || nx_touch_stats[0]) return;
     nxtouch::step(1);
     nx_touch_stats[2] = static_cast<uint32_t>(hid);
     if (hid) { nxtouch::error(-1); return; }
     thread_t thread = nullptr;
-    if (kernel_thread_start(nxtouch::run, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    void *arg = reinterpret_cast<void *>(static_cast<uintptr_t>(mode));
+    if (kernel_thread_start(nxtouch::run, arg, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else nxtouch::error(-12);
 }

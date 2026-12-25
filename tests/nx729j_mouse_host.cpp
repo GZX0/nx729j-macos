@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// The real mouse driver and its deferred registration, with the existing
+// The real mouse and touchscreen drivers and deferred registration, with
 // synchronous IOHID stubs plus a controllable timer and report error injector.
 #include "MockHid.h"
 #include <cassert>
@@ -9,7 +9,13 @@ class FaultHid : public IOHIDDevice {
 public:
     IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits flags) {
         const auto rc = IOHIDDevice::handleReport(report, type, flags);
-        const unsigned bit = report->data[0] ? 1 : 2;
+        bool down = report->data[0] != 0;
+        if (mode == 2) {
+            assert(report->length == 61 && report->data[0] == 1);
+            down = false;
+            for (unsigned i = 1; i < 61; i += 6) down |= (report->data[i] & 1) != 0;
+        }
+        const unsigned bit = down ? 1 : 2;
         if (failures & bit) { failures &= ~bit; return kIOReturnNotReady; }
         return rc;
     }
@@ -57,10 +63,113 @@ static void expect(std::initializer_list<uint8_t> bytes) {
     assert(!reports.empty() && reports.front() == std::vector<uint8_t>(bytes));
     reports.erase(reports.begin());
 }
-int main() {
+// Slot 0 at the top left and slot 9 at the far corner. Compare every byte,
+// including the empty slots, retained coordinates and identifiers on lift.
+static void expectScreen(uint8_t first, uint8_t last = 0) {
+    std::vector<uint8_t> expected(61, 0);
+    expected[0] = 1;
+    if (first) { expected[1] = first; expected[2] = 1; }
+    if (last) {
+        expected[55] = last; expected[56] = 10;
+        expected[57] = expected[59] = 0xff;
+        expected[58] = expected[60] = 0x7f;
+    }
+    assert(!reports.empty() && reports.front() == expected);
+    reports.erase(reports.begin());
+}
+static void testScreen() {
+    IOService provider;
+    mode = 2;
+    assert(nx_touch_mouse_start(nullptr) && !constructors);
+    assert(nx_screen_update(nullptr, 0) == kIOReturnNotReady);
+    char fallback[37];
+    hostChipID = {1,2,3};
+    nxscreen::displayID(fallback);
+    assert(!std::strcmp(fallback, "2FF8CF9B-F12E-5990-8E08-C41910E3203D"));
+    for (int i = 0; i < 4; ++i) {
+        resetFailureCounters();
+        if (i < 2) failGateAddAt = i;
+        else if (i == 2) failCapacity = true;
+        else failSuperStart = true;
+        assert(nx_screen_attach(&provider) && !screen && !IONotifier::current && liveObjects == 1);
+    }
+    resetFailureCounters();
+    // Independent known answer from NativeLegacyDisplay::containerID.
+    hostChipID = {0xef,0xcd,0xab,0x89,0x67,0x45,0x23,0x01};
+    const std::string uuid = "5FD4E93C-DF05-537D-9E08-44E95FB34827";
+    assert(!nx_touch_mouse_start(&provider) && screen && !mouse && constructors == 1);
+    assert(nx_touch_mouse_start(&provider) && constructors == 1 && scan(0));
+    assert(screen->registered && screen->getProvider() == &provider);
+    for (auto name : {"Built-In", "DisplayIntegrated", "HIDDefaultBehavior", "DigitizerCollectionDispatch"})
+        assert(screen->boolProperties.at(name));
+    assert(screen->stringProperties.at("displayUUID") == uuid && screen->stringProperties.at("kUSBContainerID") == uuid);
+    auto *page = screen->newPrimaryUsagePageNumber(), *usage = screen->newPrimaryUsageNumber();
+    assert(page && usage && page->value == 0x0d && usage->value == 4);
+    page->release();
+    usage->release();
+    IOMemoryDescriptor *descriptor = nullptr;
+    assert(!screen->newReportDescriptor(&descriptor));
+    const uint8_t prefix[] = {0x05,0x0d,0x09,0x04,0xa1,0x01,0x85,0x01};
+    assert(descriptor->getLength() > sizeof prefix && !std::memcmp(descriptor->data.data(), prefix, sizeof prefix));
+    descriptor->release();
+    {
+        // First-publish notifications are global. Never bind sibling services.
+        auto *notify = IONotifier::current;
+        assert(notify && nx_screen_stage() == 10);
+        IOService unrelated, other, interface, child;
+        other.attach(&provider);
+        unrelated.attach(&other);
+        unrelated.setProperty("displayUUID", "other");
+        assert(notify->publish(&unrelated) && unrelated.stringProperties.at("displayUUID") == "other");
+        assert(nx_screen_stage() == 10);
+        interface.attach(screen);
+        child.attach(&interface);
+        child.rejectStringProperties = true;
+        assert(notify->publish(&child) && nx_screen_stage() == 12);
+        child.rejectStringProperties = false;
+        assert(notify->publish(&child) && nx_screen_stage() == 11 && child.stringProperties.at("displayUUID") == uuid);
+        assert(interface.stringProperties.empty() && provider.stringProperties.empty());
+    }
+    assert(reports.empty() && !observed);
+    const unsigned allocated = allocations;
+    auto *timer = IOTimerEventSource::current;
+    const nxgoodix::Point p[] = {{0,0,0}, {17856,39680,9}};
+    assert(!nx_screen_update(p, 2) && !nx_screen_update(p + 1, 1) && !nx_screen_update(nullptr, 0));
+    expectScreen(7,7); expectScreen(4,7); expectScreen(0,4);
+    assert(!nx_screen_update(nullptr, 0) && reports.empty() && observed == 3);
+    // Cancel sends Untouch then lift. Suppress new gestures until a clean lift.
+    assert(!nx_screen_update(p, 1));
+    nx_screen_cancel();
+    expectScreen(7); expectScreen(15); expectScreen(4);
+    assert(!nx_screen_update(p, 1) && !nx_screen_update(nullptr, 0) && reports.empty());
+    // Failed lifts retry without another interrupt. Never retry a press.
+    assert(!nx_screen_update(p, 1));
+    failures = 2;
+    assert(nx_screen_update(nullptr, 0) && timer->armed);
+    timer->fire();
+    expectScreen(7); expectScreen(4); expectScreen(4);
+    assert(!timer->armed && reports.empty());
+    // Simultaneous lift and down: only the newly pressed slot is cancelled.
+    assert(!nx_screen_update(p, 1));
+    failures = 1;
+    assert(nx_screen_update(p + 1, 1) && timer->armed);
+    timer->fire();
+    expectScreen(7); expectScreen(4,7); expectScreen(4,15); expectScreen(4,4);
+    assert(!nx_screen_update(nullptr, 0) && reports.empty() && !timer->armed);
+    reportCallback = [] { assert(nx_screen_update(nullptr, 0) == kIOReturnNotReady); };
+    assert(!nx_screen_update(p, 2));
+    reportCallback = nullptr;
+    assert(screen->terminate() && !IONotifier::current && !timer->armed);
+    expectScreen(7,7); expectScreen(15,15); expectScreen(4,4);
+    assert(reports.empty() && allocations == allocated);
+    OSSafeReleaseNULL(screen);
+    assert(liveObjects == 1);
+}
+int main(int argc, char **argv) {
+    if (argc == 2 && !std::strcmp(argv[1], "screen")) { testScreen(); return 0; }
     IOService provider;
     assert(scan(0) && nx_touch_mouse_start(&provider));
-    mode = 2;
+    mode = 3;
     assert(nx_touch_mouse_start(&provider) && !constructors);
     mode = 1;
     assert(nx_touch_mouse_start(nullptr) && !constructors);
@@ -73,7 +182,7 @@ int main() {
         assert(nx_touch_mouse_attach(&provider) && !mouse && liveObjects == 1);
     }
     resetFailureCounters();
-    assert(!nx_touch_mouse_start(&provider) && mouse && constructors == 1);
+    assert(!nx_touch_mouse_start(&provider) && mouse && !screen && constructors == 1);
     assert(nx_touch_mouse_start(&provider) && constructors == 1);
     assert(mouse->boolProperties.at("HIDDefaultBehavior"));
     IOMemoryDescriptor *descriptor = nullptr;

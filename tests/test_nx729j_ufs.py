@@ -401,6 +401,65 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                          "gpu-preempt=0", "data-persist=2"} <= set(entry["args"].split()))
         self.assertFalse(any(t.startswith(("touch=", "data-reset=", "autoreset=")) for t in entry["args"].split()))
 
+    def test_screen_changes_only_touch_modes_and_titles(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True, metal=True, one_ring=True, nx_gpu=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_screen=True, **opts)
+        opts["nx_touch"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_screen=True, nx_wcn=True, **opts)
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        normal, record, _ = expected["entry"]
+        normal["title"] = "macOS - touchpad"
+        normal["args"] = normal["args"].replace("touch=0", "nx-touch=1")
+        record["title"] = "macOS - direct touch log"
+        record["args"] = record["args"].replace("nx-touch=1", "nx-touch=2")
+        menu = make(self.raw, None, False, False, nx_screen=True, **opts)
+        self.assertEqual(len(menu), len(self.raw))
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        for index, entry in enumerate((normal, record)):
+            tokens = entry["args"].split()
+            self.assertEqual([t for t in tokens if t.startswith(("touch=", "nx-touch="))], [f"nx-touch={index+1}"])
+            self.assertIn(f"log={index}", tokens)
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+
+    def test_screen_cli_checks_kernel_before_repacking(self):
+        main = self.tools["main"]
+        base = (b"NXRUN ms=\0nx-run\0SHLOG001\0log-reserve\0NXLOG ms=\0NXFRAME valid=\0NXDISP kext=\0"
+                b"NXPANEL AppleDisplay\0nx-panel\0after_x2=\0_sheng_camera_probe\0_qcom_camera_probe\0cam\0"
+                b"_sheng_ethernet_probe\0ShengEthernet:\0IOTimeSyncClockManager\0_sheng_gpu_power_probe\0"
+                b"gpu-power\0gpu-metal\0gpu-addon\0NGPUADD2\0NativeAdrenoMetal.bundle\0gpu-preempt\0"
+                b"log-gpu\0log-display\0log-sys\0_native_adreno_zap_image\0_native_gpu_zap\0"
+                b"nx-touch\0NXTOUCH GT9916R ready\0_nx_touch_begin\0_nx_touch_mouse_update\0"
+                b"[nx touch] step=\0NX729J Touch Mouse\0")
+        markers = (b"_nx_screen_update", b"_nx_screen_attach", b"NX729J GT9916R Screen",
+                   b"displayUUID", b"kUSBContainerID", b"IOMFBUUID", b"DigitizerCollectionDispatch")
+        kernel = base + b"".join(k + b"\0" for k in markers)
+
+        def run(option, image):
+            argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
+            with patch("sys.argv", argv), patch.object(Path, "read_bytes", side_effect=[image, b"mbn"]), \
+                    patch.dict(self.tools["repack"], read_image=lambda *_: (b"", b"", b"")), \
+                    patch.dict(main.__globals__, update_prefix=stop_before_repack):
+                main()
+
+        def stop_before_repack(payload, image, digest, *, keep_addon, zap):
+            self.assertTrue(keep_addon)
+            self.assertEqual(zap, b"mbn")
+            raise RuntimeError("kernel checks passed")
+
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-touch", base)
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-screen", kernel)
+        for key in markers + (b"_nx_touch_mouse_update", b"_native_gpu_zap"):
+            suffix = b"" if key == b"NX729J GT9916R Screen" else key
+            bad = kernel.replace(key + b"\0", suffix + b"-other\0")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                run("--pe-nx-screen", bad)
+
     def test_wcn_state_does_not_arm_radio_or_mix_with_touch(self):
         make = self.tools["console_menu"]
         opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,

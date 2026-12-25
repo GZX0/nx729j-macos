@@ -21,11 +21,12 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ## 触摸和无线分开验证
 
-沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。两个菜单的第 1 项都是同一内核下关闭触摸、无线和日志的对照项。保留原来已出图的镜像，以便回退到旧内核。
+沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。第 1 项都关闭无线和日志，仅直触测试菜单的第 1 项保留触控板。保留原来已出图、已验证触控板的镜像，以便回退到旧内核。
 
 | 重打包参数 | 手动选择第 2 项 | 验证范围 |
 | --- | --- | --- |
 | `--pe-nx-touch ../a740_zap.mbn` | macOS - GT9916R log | 需要 [4ed8375](https://github.com/GZX0/nx729j-macos/commit/4ed83756f5a28185a0d7da0b3042dd6135bd4d1d) 或兼容内核。单指滑动控制相对指针，轻点在指针位置单击。保留 `wifi=0`。 |
+| `--pe-nx-screen ../a740_zap.mbn` | macOS - direct touch log | 实验性内屏直触，使用绝对坐标。第 1 项 macOS - touchpad 可切回相对指针。两项均保留 `wifi=0`。 |
 | `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 旧图形内核可用。只开启 `wifi=1`、`log-wifi=1`，关闭 GPU 统计以腾出参数空间。保持 `touch=0`，不连接无线网络。 |
 
 ### 内置触摸
@@ -34,7 +35,11 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 按照[同机型设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L776)和原厂设备树，GT9916R 在 QUP1 SE4、SPI CS0 上工作，模式 0、上限 1 MHz。SPI 信号用 GPIO44 至 47，低有效中断为 GPIO25，低有效复位为 GPIO24，GPIO59 使能 IOVDD，L14B 为 3.2 V。坐标范围为 17856 × 39680，对应 1116 × 2480 面板。参考 [Linux Goodix Berlin](https://github.com/torvalds/linux/blob/v6.18/drivers/input/touchscreen/goodix_berlin_core.c) 和[同机型 Windows 驱动](https://github.com/NikkaGames/GT9916R_Windows_NX729J)。
 
-仅 `nx-touch=1` 启动 [Goodix 线程](../package/NxTouch.inc)。主机会先检查 [IOHIDDevice 鼠标](../package/NxTouchMouse.cpp)是否已挂接。禁止平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`。本机的滑动和单击都经过了该检查，其他面板或固件版本仍需验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。多指或坏帧会取消单击。驱动不模拟键盘，不自动登录。
+`nx-touch=1` 挂接[相对鼠标](../package/NxTouchMouse.cpp)，多指或坏帧会取消单击。`nx-touch=2` 只挂接[内屏触摸设备](../package/NxTouchScreen.inc)。两者在挂接成功后才启动 [Goodix 线程](../package/NxTouch.inc)，跳过平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`。本机的滑动和单击都经过了该检查，其他面板或固件版本仍需验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。
+
+直触参考[一加平板的事件服务绑定](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/board/erhai/touch/Nt36536.cpp#L534)和 [UniXNU 的内屏标识](https://github.com/UniXNU/ShengHidInput/blob/57ad33add7ec79c129c0c657307e009c2f09ff3a/NativeHidInput.cpp#L481)。[触点报告](../package/NxScreenReport.h)使用 HID Digitizer / Touch Screen，按竖屏将两轴分别映射为 0 至 32767。十个固定槽位保留各自的触点编号。异常时取消并释放触点，等待手指全部离开。驱动只给自己的事件服务设置与内屏相同的 `displayUUID`。诊断计数不含坐标或屏幕标识。
+
+验证时先直接点右上角网络图标，再点空白处关闭菜单，最后点密码框。观察是否在手指位置响应、有无偏移或轴向颠倒。键盘能否出现需单独记录。驱动不模拟键盘，不自动登录。
 
 ### WCN7850 与远程调试
 

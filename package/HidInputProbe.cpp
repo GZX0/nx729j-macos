@@ -23,7 +23,7 @@ extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include "NxTouchMouse.h"
-extern "C" void nx_touch_begin(int);
+extern "C" void nx_touch_begin(int, unsigned);
 #endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
@@ -227,13 +227,14 @@ void native_hid_input_probe(void) {
     unsigned enabled=0, nx=0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     PE_parse_boot_argn("nx-touch",&nx,sizeof(nx));
+    if (nx > 2) return;
 #endif
-    if(nx!=1 && (!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1))return;
+    if(!nx && (!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1))return;
     if(native_hid_stage)return;
     native_hid_stage=1;
     native_hid_load_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
     // 26C5035r already provides IOHIDEventDriver in IOHIDFamily.
-    if(!native_hid_load_status && nx!=1)
+    if(!native_hid_load_status && !nx)
         native_hid_matching_load_status=OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
             true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
     native_hid_stage=2;
@@ -245,7 +246,7 @@ void native_hid_input_probe(void) {
         OSSafeReleaseNULL(name);
     }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    if (nx==1) {
+    if (nx) {
         int status = native_hid_load_status;
         if (!status && native_hid_class_sizes[4] != 208) status = -201;
         if (!status) {
@@ -257,8 +258,8 @@ void native_hid_input_probe(void) {
             OSSafeReleaseNULL(match);
         }
         native_hid_stage = 3;
-        IOLog("NXTOUCH HID status=%d class=%u\n", status, native_hid_class_sizes[4]);
-        nx_touch_begin(status);
+        IOLog("NXTOUCH HID status=%d class=%u mode=%u\n", status, native_hid_class_sizes[4], nx);
+        nx_touch_begin(status, nx);
         return;
     }
 #endif

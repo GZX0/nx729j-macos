@@ -501,7 +501,7 @@ def compile_hid_device(stem, extra=()):
 
 hid_objects = [SRC / 'NativeHidInput.o', compile_hid_device('KeyboardCover')]
 if MACOS:
-    # Standalone relative mouse using the same 26C5035r IOHIDDevice ABI.
+    # Both Goodix HID classes share this translation unit and its deferred initializer.
     hid_objects.append(compile_hid_device('NxTouchMouse', ('-Oz',)))
 hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi['bindings'].items()}
 by_diversity = {}
@@ -514,9 +514,10 @@ for hid_object in hid_objects:
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
     if hid_object.stem == 'NxTouchMouse':
-        require('__ZTV12NxTouchMouse' in vtables and
-                any(n == '__GLOBAL__sub_I_NxTouchMouse.cpp' and k != 1 for n, _, k in hid_found),
-                'NX729J mouse vtable and deferred class initializer')
+        for vt in ('__ZTV12NxTouchMouse', '__ZTV13NxTouchScreen'):
+            require(vt in vtables, f'NX729J missing IOHIDDevice vtable {vt}')
+        require(any(n == '__GLOBAL__sub_I_NxTouchMouse.cpp' and k != 1 for n, _, k in hid_found),
+                'NX729J deferred mouse and touchscreen class initializer')
     # An original method in an owned vtable is bound to the original entry of that slot (a base-class override signs with the
     # discriminator of the introducing IOService declaration, so its own name does not identify the slot); any other import by
     # the slot whose discriminator its name has.
@@ -1118,7 +1119,7 @@ if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
     sources += [KITS / name for name in ('NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
-                                        'NxTouch.inc', 'NxGoodix.h')]
+                                        'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h')]
     if not USE_UPSTREAM_QCOM_DEVAUTH:
         sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
                                              'ShengDevauth.c', 'ShengDevauth.h')]

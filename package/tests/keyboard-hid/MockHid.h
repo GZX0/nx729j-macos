@@ -108,10 +108,72 @@ public:
         std::lock_guard<std::recursive_mutex> guard(lock); return action(owner, a, b, nullptr, nullptr);
     }
 };
-class IOService : public OSObject {
+class OSData : public OSObject {
+public:
+    std::vector<uint8_t> bytes;
+    unsigned getLength() const { return static_cast<unsigned>(bytes.size()); }
+    const void *getBytesNoCopy() const { return bytes.data(); }
+};
+inline constexpr const char *gIODTPlane = "IODeviceTree";
+inline std::vector<uint8_t> hostChipID;
+class IORegistryEntry : public OSObject {
+    OSData *chip = nullptr;
+public:
+    static IORegistryEntry *fromPath(const char *path, const char *plane) {
+        if (plane != gIODTPlane || std::strcmp(path, "/chosen")) return nullptr;
+        auto *chosen = new IORegistryEntry;
+        if (!hostChipID.empty()) {
+            chosen->chip = new OSData;
+            chosen->chip->bytes = hostChipID;
+        }
+        return chosen;
+    }
+    OSObject *getProperty(const char *name) const {
+        return !std::strcmp(name, "unique-chip-id") ? chip : nullptr;
+    }
+    ~IORegistryEntry() override { OSSafeReleaseNULL(chip); }
+    std::map<std::string, std::string> stringProperties;
+    std::map<std::string, bool> boolProperties;
+    std::map<std::string, std::vector<uint8_t>> dataProperties;
+    bool rejectStringProperties = false;
+    bool setProperty(const char *key, const char *value) {
+        if (rejectStringProperties) return false;
+        stringProperties[key] = value;
+        return true;
+    }
+    bool setProperty(const char *key, bool value) {boolProperties[key] = value; return true;}
+    bool setProperty(const char *key, const void *bytes, unsigned length) {
+        dataProperties[key].assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + length); return true;
+    }
+};
+class IOService;
+class OSDictionary : public OSObject {};
+inline constexpr const char *gIOFirstPublishNotification = "IOFirstPublish";
+class IONotifier : public OSObject {
+public:
+    using Handler = bool (*)(void *, void *, IOService *, IONotifier *);
+    static inline IONotifier *current = nullptr;
+    Handler callback;
+    void *target, *refcon;
+    IONotifier(Handler fn, void *owner, void *context) : callback(fn), target(owner), refcon(context) { current = this; }
+    bool publish(IOService *event) { return callback(target, refcon, event, this); }
+    void remove() { current = nullptr; release(); }
+};
+class IOService : public IORegistryEntry {
 public:
     bool terminated = false;
+    bool registered = false;
     IOService *attachedProvider = nullptr;
+    IOService *getProvider() const {return attachedProvider;}
+    void registerService() {registered = true;}
+    static OSDictionary *serviceMatching(const char *name) {
+        return !std::strcmp(name, "IOHIDEventService") ? new OSDictionary : nullptr;
+    }
+    static IONotifier *addMatchingNotification(const char *type, OSDictionary *match,
+                                               IONotifier::Handler fn, void *owner, void *context) {
+        if (type != gIOFirstPublishNotification || !match || !fn || IONotifier::current) return nullptr;
+        return new IONotifier(fn, owner, context);
+    }
     virtual bool init() {return true;}
     virtual bool attach(IOService *p) {attachedProvider = p; return true;}
     virtual void detach(IOService *) {attachedProvider = nullptr;}
@@ -132,6 +194,8 @@ public:
     virtual OSString *newProductString() const {return nullptr;}
     virtual OSNumber *newVendorIDNumber() const {return nullptr;}
     virtual OSNumber *newProductIDNumber() const {return nullptr;}
+    virtual OSNumber *newPrimaryUsagePageNumber() const {return nullptr;}
+    virtual OSNumber *newPrimaryUsageNumber() const {return nullptr;}
     virtual IOReturn newReportDescriptor(IOMemoryDescriptor **) const {return kIOReturnUnsupported;}
     virtual IOReturn getReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) {return kIOReturnUnsupported;}
     virtual IOReturn setReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) {return kIOReturnUnsupported;}
@@ -140,12 +204,6 @@ public:
         return !(failSuperStart || idx == failSuperStartAt);
     }
     void stop(IOService *) override {}
-    std::map<std::string, bool> boolProperties;
-    bool setProperty(const char *key, bool value) {boolProperties[key] = value; return true;}
-    std::map<std::string, std::vector<uint8_t>> dataProperties;
-    bool setProperty(const char *key, const void *bytes, unsigned length) {
-        dataProperties[key].assign(static_cast<const uint8_t *>(bytes), static_cast<const uint8_t *>(bytes) + length); return true;
-    }
     int handleReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits) {
         const std::vector<uint8_t> before(report->data.begin(), report->data.begin() + report->length);
         if (reportCallback) reportCallback();
