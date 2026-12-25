@@ -44,11 +44,55 @@ struct sample {
     uint32_t wire, active, inactive, free_pages, procs, submissions;
     uint32_t bo_live_mib, bo_peak_mib, bo_refused;
 };
-static struct {
+struct sample_header {
     uint32_t boot_lo, boot_hi, written, uptime;
+};
+static struct {
+    struct sample_header header;
     struct sample rows[12];
 } report;
 _Static_assert(sizeof report == 1696, "unexpected slot frame size");
+
+// Keep the original slots frame unchanged. The separate touch request
+// carries aggregate counts and signed status codes only.
+struct touch_sample {
+    uint32_t seq, seconds, present, step;
+    int32_t error, hid;
+    uint32_t frames, bad, contacts, sent, io;
+};
+static struct {
+    struct sample_header header;
+    struct touch_sample rows[12];
+} touch_report;
+_Static_assert(sizeof touch_report == 544, "unexpected touch frame size");
+
+static int touch_counters(struct touch_sample *s, char *timebase) {
+    char *line = strchr(timebase, '\n');
+    if (!line) return -1;
+    ++line;
+    if (strncmp(line, "[nx touch]", 10)) return 0;
+    char *end = strchr(line, '\n');
+    if (!end) return -1;
+    *end = 0;
+    // Parse into wider temporaries to reject overflow. Compare the canonical
+    // decimal representation so no suffix or extra field can be accepted.
+    long long v[8];
+    if (sscanf(line, "[nx touch] step=%11lld error=%11lld hid=%11lld frames=%11lld bad=%11lld contacts=%11lld sent=%11lld io=%11lld",
+               &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) != 8) return -1;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (i == 1 || i == 2) {
+            if (v[i] < INT32_MIN || v[i] > INT32_MAX) return -1;
+        } else if (v[i] < 0 || v[i] > UINT32_MAX) return -1;
+    }
+    char expected[180];
+    snprintf(expected, sizeof expected, "[nx touch] step=%lld error=%lld hid=%lld frames=%lld bad=%lld contacts=%lld sent=%lld io=%lld",
+             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+    if (strcmp(line, expected)) return -1;
+    s->step = v[0]; s->error = v[1]; s->hid = v[2]; s->frames = v[3];
+    s->bad = v[4]; s->contacts = v[5]; s->sent = v[6]; s->io = v[7];
+    s->present = 1;
+    return 0;
+}
 
 // Extract only counters from known BootLog.c rows. A missing group is
 // different from a measured zero. Keep the last complete ZAP stage.
@@ -85,7 +129,7 @@ static void counters(struct sample *s, const char *line) {
 
 static int read_slot(int fd, uint32_t seq, char *buf);
 
-static int samples(int fd) {
+static int samples(int fd, int touch) {
     static char buf[SLOT_BYTES];
     const uint64_t boot = (uint64_t)logbuf[5] << 32 | logbuf[4];
     const uint32_t written = logbuf[15], uptime = logbuf[16];
@@ -93,9 +137,14 @@ static int samples(int fd) {
     if (!boot || logbuf[12] != 33 || logbuf[13] != 16 || logbuf[14] != SLOT_COUNT ||
         !written || written > logbuf[17] || logbuf[18] || logbuf[19] || logbuf[20] ||
         (logbuf[21] != 2 && logbuf[21] != 5) || !memchr(tag, 0, 32)) return -1;
-    memset(&report, 0, sizeof report);
-    report.boot_lo = logbuf[4]; report.boot_hi = logbuf[5];
-    report.written = written; report.uptime = uptime;
+    const struct sample_header header = {logbuf[4], logbuf[5], written, uptime};
+    if (touch) {
+        memset(&touch_report, 0, sizeof touch_report);
+        touch_report.header = header;
+    } else {
+        memset(&report, 0, sizeof report);
+        report.header = header;
+    }
     unsigned n = 0, prev = 0;
     for (uint32_t i = written > SLOT_COUNT ? written - SLOT_COUNT : 0; i < written; ++i) {
         if (written - i > 3) {
@@ -116,6 +165,12 @@ static int samples(int fd) {
         if (strcmp(buf, expected) ||
             sscanf(line, "[timebase] frequency=%9u physical=%18llu", &hz, &ticks) != 2 ||
             !hz || ticks < boot || (ticks - boot) / hz < t || (ticks - boot) / hz > t + 1u) return -1;
+        if (touch) {
+            struct touch_sample *s = &touch_report.rows[n++];
+            s->seq = i; s->seconds = prev = t;
+            if (touch_counters(s, line)) return -1;
+            continue;
+        }
         struct sample *s = &report.rows[n++];
         s->seq = i; s->seconds = prev = t;
         char *end;
@@ -219,7 +274,8 @@ static void request(int tty, const char *line) {
         syscall(SYS_reboot, LINUX_REBOOT_MAGIC1, LINUX_REBOOT_MAGIC2, LINUX_REBOOT_CMD_RESTART2, "bootloader");
         return;
     }
-    if (strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window") && strcmp(line, "slots")) return;
+    int touch = !strcmp(line, "touch");
+    if (!touch && strcmp(line, "status") && strcmp(line, "messages") && strcmp(line, "window") && strcmp(line, "slots")) return;
     int fd = userdata();
     if (!strcmp(line, "status")) {
         struct utsname u;
@@ -246,9 +302,12 @@ static void request(int tty, const char *line) {
                logbuf[3] != 168 || logbuf[6] != 0x3889ffb || logbuf[7] ||
                logbuf[8] != 8192 || logbuf[9] != 1 || logbuf[10] != 32 || logbuf[11] > 131072) {
         dprintf(tty, "NXPE no-log\n");
-    } else if (!strcmp(line, "slots")) {
-        if (samples(fd)) dprintf(tty, "NXPE no-slots\n");
-        else {
+    } else if (touch || !strcmp(line, "slots")) {
+        if (samples(fd, touch)) dprintf(tty, "NXPE no-slots\n");
+        else if (touch) {
+            dprintf(tty, "NXPE touch %zu\n", sizeof touch_report);
+            send_all(tty, &touch_report, sizeof touch_report);
+        } else {
             dprintf(tty, "NXPE slots %zu\n", sizeof report);
             send_all(tty, &report, sizeof report);
         }

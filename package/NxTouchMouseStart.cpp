@@ -1,0 +1,26 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Like HidInputProbe, register the IOHIDDevice subclass only after its family
+// is running. Keep this outside the translation unit that owns the constructor.
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSMetaClass.h>
+#include <mach/kmod.h>
+#include <pexpert/pexpert.h>
+#include "NxTouchMouse.h"
+
+extern kmod_info_t g_kernel_kmod_info;
+extern "C" void nx_touch_mouse_static_init(void) __asm__("__GLOBAL__sub_I_NxTouchMouse.cpp");
+extern "C" int nx_touch_mouse_attach(IOService *);
+
+extern "C" int nx_touch_mouse_start(IOService *resource) {
+    unsigned enable = 0;
+    if (!resource || !PE_parse_boot_argn("nx-touch", &enable, sizeof enable) || enable != 1)
+        return kIOReturnNotReady;
+    // A failed registration cannot safely run the metaclass constructor again.
+    static unsigned attempted;
+    if (__atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return kIOReturnNotReady;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) return kIOReturnNoMemory;
+    nx_touch_mouse_static_init();
+    if (OSMetaClass::postModLoad(handle)) return kIOReturnNotReady;
+    return nx_touch_mouse_attach(resource);
+}

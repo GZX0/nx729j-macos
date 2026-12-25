@@ -13,6 +13,9 @@ SLOT_COUNT = (8192 - 33) // 16
 EARLY = (0, 8, 16, 24, 32, 40, 48, 52, 60)
 SAMPLE = struct.Struct("<21I5i9I")
 REPORT_SIZE = 16 + (len(EARLY) + 3) * SAMPLE.size
+TOUCH = struct.Struct("<4I2i5I")
+TOUCH_SIZE = 16 + (len(EARLY) + 3) * TOUCH.size
+TOUCH_GROUPS = (("nx touch", "step error hid frames bad contacts sent io"),)
 GROUPS = (
     ("swap", "valid kicks copies blank flips retires"),
     ("gpu", "hangs restarts failed fence"),
@@ -28,9 +31,10 @@ GROUPS = (
 STATUS = rb"NXPE 1 Linux ([A-Za-z0-9.+_-]+) userdata=(matched|unavailable) uptime=(\d+) cpus=(\d+)\n"
 
 
-def decode_slots(report, data):
+def decode_slots(report, data, *, touch=False, reference=None):
     """Only fixed numeric samples, tied to the already validated message header."""
-    if len(report) != REPORT_SIZE:
+    sample, groups = (TOUCH, TOUCH_GROUPS) if touch else (SAMPLE, GROUPS)
+    if len(report) != (TOUCH_SIZE if touch else REPORT_SIZE):
         raise ValueError("wrong slot report size")
     boot, = struct.unpack_from("<Q", data, 16)
     first, blocks, count, written, uptime, rounds, errors, before, after, state = struct.unpack_from("<10I", data, 48)
@@ -41,14 +45,16 @@ def decode_slots(report, data):
     indices = [i for i in range(max(0, written - SLOT_COUNT), written) if i in EARLY or written - i <= 3]
     lines = [f"boot={boot:x} written={written} uptime={uptime}"]
     last = 0
-    for seq, row in zip(indices, SAMPLE.iter_unpack(report[16:])):
+    for i, (seq, row) in enumerate(zip(indices, sample.iter_unpack(report[16:]))):
         number, t, mask = row[:3]
-        if number != seq or not last <= t <= uptime or mask >> len(GROUPS):
+        if number != seq or not last <= t <= uptime or mask >> len(groups):
             raise ValueError("unexpected slot sequence, time or flags")
+        if reference is not None and (seq, t) != struct.unpack_from("<II", reference, 16 + i * SAMPLE.size):
+            raise ValueError("touch and slot samples differ")
         last = t
         lines.append(f"#slot {seq} t={t}s")
         pos = 3
-        for flag, (name, fields) in enumerate(GROUPS):
+        for flag, (name, fields) in enumerate(groups):
             names = fields.split()
             values = row[pos:pos + len(names)]
             pos += len(names)
@@ -60,7 +66,7 @@ def decode_slots(report, data):
                 lines.append(f"[{name}] " + " ".join(pairs))
             elif any(values):
                 raise ValueError("unexpected data for absent counters")
-    if any(report[16 + len(indices) * SAMPLE.size:]):
+    if any(report[16 + len(indices) * sample.size:]):
         raise ValueError("unexpected extra slot")
     return ("\n".join(lines) + "\n").encode("ascii")
 
@@ -121,6 +127,8 @@ def read_frame(link, command, size):
         link.write(command + b"\n")
         frame = link.read(total)
         if not frame.startswith(header):
+            if command == b"touch":
+                raise ValueError("touch capture requires the touch-enabled PE, log-sys=1 and valid slots")
             if command == b"slots":
                 raise ValueError("slot capture requires the updated PE, log-sys=1 and valid slots")
             raise ValueError("PE refused the log header or framing was lost")
@@ -135,20 +143,26 @@ def read_frame(link, command, size):
     return frame[len(header):]
 
 
-def collect(link, out, verify=False, slots=None):
-    if slots and (slots.exists() or (out and (out.exists() or slots.resolve() == out.resolve()))):
+def collect(link, out, verify=False, slots=None, touch=None):
+    paths = [p.resolve() for p in (out, slots, touch) if p]
+    if len(paths) != len(set(paths)) or any(p.exists() for p in paths):
         raise FileExistsError("use separate new output files")
     data = read_prefix(link)
     if data is None:
-        if verify or slots:
+        if verify or slots or touch:
             raise ValueError("no PE log to verify")
         return
     summary, msg = decode(data)
+    report = None
     if slots:
         report = read_frame(link, b"slots", REPORT_SIZE)
         text = decode_slots(report, data)
+    if touch:
+        touch_report = read_frame(link, b"touch", TOUCH_SIZE)
+        touch_text = decode_slots(touch_report, data, touch=True, reference=report)
     if verify:
-        if read_prefix(link) != data or (slots and read_frame(link, b"slots", REPORT_SIZE) != report):
+        if (read_prefix(link) != data or (slots and read_frame(link, b"slots", REPORT_SIZE) != report)
+                or (touch and read_frame(link, b"touch", TOUCH_SIZE) != touch_report)):
             raise ValueError("PE log changed or second read failed")
         print("PE verified two identical full reads")
     print(summary, "message bytes", len(msg))
@@ -159,6 +173,10 @@ def collect(link, out, verify=False, slots=None):
         with slots.open("xb") as f:
             f.write(text)
         print("PE slot samples", text.count(b"#slot "))
+    if touch:
+        with touch.open("xb") as f:
+            f.write(touch_text)
+        print("PE touch rows", touch_text.count(b"[nx touch]"))
 
 
 def main():
@@ -170,11 +188,12 @@ def main():
     parser.add_argument("--observe", type=int, default=0, help="seconds to poll Linux uptime")
     parser.add_argument("--out", type=Path, help="new private msgbuf file, outside the repository")
     parser.add_argument("--slots", type=Path, help="new file for fixed counter samples, requires updated PE and log-sys=1 log-gpu=1 log-display=1")
+    parser.add_argument("--touch", type=Path, help="new file for touch counters only, requires touch-enabled PE and log-sys=1")
     parser.add_argument("--verify", action="store_true", help="require two identical reads of the header, message buffer and any requested slot samples")
     parser.add_argument("--fastboot", action="store_true", help="request bootloader reboot after checks")
     parser.add_argument("--fastboot-only", action="store_true", help="check identity and reboot without reading the log")
     args = parser.parse_args()
-    if args.fastboot_only and (args.out or args.slots or args.observe or args.fastboot or args.verify):
+    if args.fastboot_only and (args.out or args.slots or args.touch or args.observe or args.fastboot or args.verify):
         parser.error("--fastboot-only cannot be combined with capture or observation")
     until = time.monotonic() + args.wait
     while True:
@@ -201,10 +220,10 @@ def main():
             if now < last:
                 raise SystemExit("Linux uptime decreased")
             last = now
-        if (args.verify or args.slots) and not matched:
+        if (args.verify or args.slots or args.touch) and not matched:
             raise ValueError("userdata unavailable for verification")
         if matched and not args.fastboot_only:
-            collect(link, args.out, args.verify, args.slots)
+            collect(link, args.out, args.verify, args.slots, args.touch)
         if args.fastboot or args.fastboot_only:
             if ask(link, b"fastboot") != b"NXPE reboot\n":
                 raise SystemExit("no reboot acknowledgement")

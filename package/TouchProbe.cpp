@@ -1254,7 +1254,16 @@ static void swipeThread(void *parameter, wait_result_t) {
     stroke(1, 8000, 10160, 22000, 10160, 38);    // back to page 1, which the run's closing screenshot then shows
 }
 
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "NxTouch.inc"
+#endif
+
 extern "C" void native_touch_probe(void) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    // A dedicated Goodix path starts after the HID resource is ready.
+    unsigned nx = 0;
+    if (PE_parse_boot_argn("nx-touch", &nx, sizeof nx) && nx) return;
+#endif
     unsigned stage = 0;
     if (!PE_parse_boot_argn("touch", &stage, sizeof stage) || stage < 1 || native_touch_stage_req) return;
     if (stage > 4) stage = 4;

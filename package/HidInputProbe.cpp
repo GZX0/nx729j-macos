@@ -21,6 +21,10 @@ extern "C" void native_hid_static_init(void) __asm__("__GLOBAL__sub_I_NativeHidI
 extern "C" IOService *native_hid_input_allocate(void);
 extern "C" IOService *native_hid_touch_allocate(void);
 extern "C" IOService *native_hid_power_key_allocate(void) __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+#include "NxTouchMouse.h"
+extern "C" void nx_touch_begin(int);
+#endif
 extern "C" {
 extern kern_return_t OSKextLoadKextWithIdentifier(const char *);
 volatile uint32_t native_hid_stage,native_hid_resource_found;
@@ -220,8 +224,11 @@ void native_hid_input_observed(unsigned event,int result) {
 }
 __attribute__((noinline)) void native_hid_checkpoint(void) { __asm__ volatile("" ::: "memory"); }
 void native_hid_input_probe(void) {
-    unsigned enabled=0;
-    if(!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1)return;
+    unsigned enabled=0, nx=0;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    PE_parse_boot_argn("nx-touch",&nx,sizeof(nx));
+#endif
+    if(nx!=1 && (!PE_parse_boot_argn("offline-hid-input",&enabled,sizeof(enabled)) || enabled!=1))return;
     if(native_hid_stage)return;
     native_hid_stage=1;
     native_hid_load_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
@@ -236,6 +243,24 @@ void native_hid_input_probe(void) {
         if(meta)native_hid_class_sizes[i]=meta->getClassSize();
         OSSafeReleaseNULL(name);
     }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    if (nx==1) {
+        int status = native_hid_load_status;
+        if (!status && native_hid_class_sizes[4] != 208) status = -201;
+        if (!status) {
+            OSDictionary *match = IOService::serviceMatching("IOHIDResource");
+            IOService *resource = match ? IOService::waitForMatchingService(match,5000000000ULL) : nullptr;
+            native_hid_resource_found = resource != nullptr;
+            status = resource ? nx_touch_mouse_start(resource) : -202;
+            OSSafeReleaseNULL(resource);
+            OSSafeReleaseNULL(match);
+        }
+        native_hid_stage = 3;
+        IOLog("NXTOUCH HID status=%d driver=%d class=%u\n", status, native_hid_matching_load_status, native_hid_class_sizes[4]);
+        nx_touch_begin(status);
+        return;
+    }
+#endif
     if(native_hid_load_status==0) {
         OSDictionary *match=IOService::serviceMatching("IOHIDResource");
         IOService *resource=match?IOService::waitForMatchingService(match,5000000000ULL):nullptr;

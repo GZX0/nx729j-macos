@@ -41,6 +41,16 @@ def sample():
     return frame
 
 
+def touch_sample():
+    frame = bytearray(reader["TOUCH_SIZE"])
+    struct.pack_into("<QII", frame, 0, 0x1234, 1, 4)
+    struct.pack_into("<4I2i5I", frame, 16, 0, 4, 1, 6, -12, -3, 143, 1, 3, 2, 5)
+    return frame
+
+
+TOUCH_ROW = b"[nx touch] step=6 error=-12 hid=-3 frames=143 bad=1 contacts=3 sent=2 io=5"
+
+
 class Reader(unittest.TestCase):
     def test_geometry(self):
         size = (layout["last_lba"] + 1 - layout["first_lba"]) * layout["lba_bytes"]
@@ -173,6 +183,51 @@ class Reader(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(sample()[:-1], slot_header())
 
+    def test_touch_is_optional_and_verified_before_any_output(self):
+        data = b"NXPE messages 135168\n" + slot_header()
+        slots = b"NXPE slots 1696\n" + sample()
+        touch = b"NXPE touch 544\n" + touch_sample()
+        for changed in (False, True):
+            link = Mock()
+            link.read_until.return_value = b"NXPE window shlog\n"
+            second = bytearray(touch)
+            if changed:
+                second[len(b"NXPE touch 544\n") + 56] ^= 1
+            link.read.side_effect = [data, slots, touch, data, slots, second]
+            with tempfile.TemporaryDirectory() as folder:
+                out, gpu, hid = [Path(folder) / name for name in ("msg", "slots", "touch")]
+                with self.assertRaises(FileExistsError):
+                    reader["collect"](link, out, verify=True, slots=gpu, touch=out)
+                if changed:
+                    with self.assertRaises(ValueError):
+                        reader["collect"](link, out, verify=True, slots=gpu, touch=hid)
+                    self.assertFalse(any(Path(folder).iterdir()))
+                else:
+                    reader["collect"](link, out, verify=True, slots=gpu, touch=hid)
+                    self.assertEqual(out.read_bytes(), b"messages")
+                    self.assertNotIn(b"[nx touch]", gpu.read_bytes())
+                    self.assertEqual(hid.read_bytes().splitlines()[-1], TOUCH_ROW)
+                    self.assertNotIn(b"[swap]", hid.read_bytes())
+                self.assertEqual([c.args[0] for c in link.write.call_args_list],
+                                 [b"window\n", b"messages\n", b"slots\n", b"touch\n"] * 2)
+
+    def test_touch_matches_same_slot_and_rejects_bad_frames(self):
+        for pos, value in ((0, 0), (16, 1), (20, 3), (24, 0), (24, 2), (-1, 1)):
+            report = touch_sample()
+            report[pos] = value
+            with self.assertRaises(ValueError):
+                reader["decode_slots"](report, slot_header(), touch=True, reference=sample())
+        with self.assertRaises(ValueError):
+            reader["decode_slots"](touch_sample()[:-1], slot_header(), touch=True)
+        with tempfile.TemporaryDirectory() as folder:
+            link = Mock()
+            link.read_until.return_value = b"NXPE window shlog\n"
+            link.read.side_effect = [b"NXPE messages 135168\n" + slot_header(), b"NXPE no-slots\n"]
+            with self.assertRaises(ValueError):
+                reader["collect"](link, None, touch=Path(folder) / "touch")
+            self.assertFalse(any(Path(folder).iterdir()))
+            self.assertEqual([c.args[0] for c in link.write.call_args_list], [b"window\n", b"messages\n", b"touch\n"])
+
 
 # The host test drives the real reader through a replacement for its sole
 # pread. Neither Linux device files nor the USB gadget are compiled in.
@@ -187,12 +242,14 @@ static int read_slot(int fd, uint32_t seq, char *buf) {
     (void)fd; (void)seq;
     return fread(buf, 1, SLOT_BYTES, stdin) != SLOT_BYTES;
 }
-int main(void) {
+int main(int argc, char **argv) {
 #ifdef _WIN32
     _setmode(_fileno(stdin), _O_BINARY);
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
-    if (fread(logbuf, 1, PREFIX, stdin) != PREFIX || samples(0)) return 1;
+    int touch = argc == 2 && !strcmp(argv[1], "touch");
+    if (fread(logbuf, 1, PREFIX, stdin) != PREFIX || samples(0, touch)) return 1;
+    if (touch) return fwrite(&touch_report, 1, sizeof touch_report, stdout) != sizeof touch_report;
     return fwrite(&report, 1, sizeof report, stdout) != sizeof report;
 }
 """
@@ -228,8 +285,8 @@ class SlotParser(unittest.TestCase):
                         "[bo memory] system 15 BOs 12 spans, refused 4 (last e00002bd), live 256 MiB (peak 512) | kernel 9 BOs\n"
                         "[gpu client text] private\n\0[gpu ibs] submissions=999\n").encode().ljust(65536, b"X")
 
-            def run(blob):
-                return subprocess.run([exe], input=blob, stdout=subprocess.PIPE, cwd=root)
+            def run(blob, *args):
+                return subprocess.run([exe, *args], input=blob, stdout=subprocess.PIPE, cwd=root)
 
             data = slot_header()
             blob = data + row(0, 4)
@@ -242,16 +299,39 @@ class SlotParser(unittest.TestCase):
                 self.assertIn(word, text)
             for word in (b"private", b"deadbeef", b"999", b"e00002bd"):
                 self.assertNotIn(word, text)
+
+            def touch_blob(line):
+                return blob.replace(b"\ntime=", b"\n" + line + b"\ntime=", 1)[:len(blob)]
+
+            with_touch = touch_blob(TOUCH_ROW)
+            self.assertEqual(run(with_touch).stdout, result.stdout)
+            self.assertEqual(run(with_touch, "touch").stdout, touch_sample())
+            for absent in (blob, touch_blob(b"unrelated\n" + TOUCH_ROW), touch_blob(b"\0" + TOUCH_ROW)):
+                capture = run(absent, "touch")
+                self.assertEqual(capture.returncode, 0)
+                self.assertNotIn(b"[nx touch]", reader["decode_slots"](capture.stdout, data, touch=True))
+            limit = TOUCH_ROW.replace(b"-12", b"-2147483648").replace(b"-3", b"2147483647").replace(b"143", b"4294967295")
+            self.assertIn(limit, reader["decode_slots"](run(touch_blob(limit), "touch").stdout, data, touch=True))
+            for malformed in (TOUCH_ROW + b" x=12", TOUCH_ROW[:-1], TOUCH_ROW.replace(b"143", b"-2"),
+                              TOUCH_ROW.replace(b"143", b"4294967296"), TOUCH_ROW.replace(b"-12", b"-2147483649"),
+                              TOUCH_ROW.replace(b"-3", b"2147483648")):
+                capture = run(touch_blob(malformed), "touch")
+                self.assertEqual((capture.returncode, capture.stdout), (1, b""))
             for bad in (row(1, 4), row(0, 5), row(0, 4).replace(b"tag=tag", b"tag=old"),
                         row(0, 4).replace(b"physical=", b"physical=0 "), row(0, 4).replace(b"\0", b"!"),
                         row(0, 4)[:-1]):
-                result = run(data + bad)
-                self.assertEqual((result.returncode, result.stdout), (1, b""))
+                for args in ((), ("touch",)):
+                    result = run(data + bad, *args)
+                    self.assertEqual((result.returncode, result.stdout), (1, b""))
             for written in (3, 61, 98, 601):
                 data = slot_header(written, written)
                 indices = [i for i in (0, 8, 16, 24, 32, 40, 48, 52, 60) if written - 509 <= i < written - 3]
                 indices.extend(range(written - 3, written))
-                result = run(data + b"".join(row(i, i) for i in indices))
+                raw = data + b"".join(row(i, i) for i in indices)
+                result = run(raw)
                 self.assertEqual(result.returncode, 0)
                 text = reader["decode_slots"](result.stdout, data)
+                self.assertEqual(text.count(b"#slot "), len(indices))
+                capture = run(raw, "touch")
+                text = reader["decode_slots"](capture.stdout, data, touch=True, reference=result.stdout)
                 self.assertEqual(text.count(b"#slot "), len(indices))

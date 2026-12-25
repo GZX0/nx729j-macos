@@ -803,6 +803,7 @@ static const char *log_step_max_where = "";
 #define LOG_AT(step) do {const uint64_t t_ = log_ticks(); \
     if (t_ - log_where_began > log_step_max) {log_step_max = t_ - log_where_began; log_step_max_where = log_where;} \
     log_where = (step); log_where_began = t_;} while (0)
+extern volatile uint32_t nx_touch_stats[8] __attribute__((weak_import));
 static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   size_t at = 0;
   char head[128];
@@ -818,6 +819,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
              (unsigned long long)frequency, (unsigned long long)log_ticks(), (unsigned long long)virtual_counter,
              (unsigned long long)mach_absolute_time(), (unsigned long long)second,
              &ml_timebase_scale_num ? ml_timebase_scale_num : 0, &ml_timebase_scale_den ? ml_timebase_scale_den : 0);
+    at = put(out, at, cap, row, sizeof row);
+  }
+  if (&nx_touch_stats && nx_touch_stats[0]) {
+    const volatile uint32_t *s = nx_touch_stats;
+    char row[192];
+    snprintf(row, sizeof row, "[nx touch] step=%u error=%d hid=%d frames=%u bad=%u contacts=%u sent=%u io=%u",
+             s[0], (int32_t)s[1], (int32_t)s[2], s[3], s[4], s[5], s[6], s[7]);
     at = put(out, at, cap, row, sizeof row);
   }
   if (&boot_progress_page_text) {
