@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 live = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-live.py"))
 SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
-EXPECTED = (b"touch_mouse=1 hid_interface=1 hid_event_child=1\n"
+EXPECTED = (b"touch_mouse=1 touch_screen=0 hid_interface=1 hid_event_child=1\n"
             b"window_server=1 login_window=1 finder=0\n"
             b"en0=1 active=1 ipv4=0 ipv6=0\n")
 
@@ -36,7 +36,8 @@ class LiveProbe(unittest.TestCase):
         fixture = r"""
 uname() { echo Darwin; }
 ioreg() {
-    printf '%s\n' '<class NxTouchMouse, id 0x10000>' '<class IOHIDInterface, id 0x10001>' \
+    [ "$5" = "${touch_class:-NxTouchMouse}" ] || return 0
+    printf '%s\n' "<class $5, id 0x10000>" '<class IOHIDInterface, id 0x10001>' \
         '<class AppleUserHIDEventService, id 0x10002>' 'serial=PRIVATE'
 }
 ps() { printf '%s\n' '/path/to/WindowServer' '/path/to/loginwindow' '/private/Other'; }
@@ -45,6 +46,8 @@ ifconfig() {
 }
 """
         for extra, expected in (("", EXPECTED),
+                                ("touch_class=NxTouchScreen", EXPECTED.replace(
+                                    b"touch_mouse=1 touch_screen=0", b"touch_mouse=0 touch_screen=1")),
                                 ("ifconfig() { return 1; }", EXPECTED.replace(b"en0=1 active=1", b"en0=0 active=0")),
                                 ("ifconfig() { echo 'inet 192.0.2.1'; echo 'status: active'; }",
                                  EXPECTED.replace(b"ipv4=0", b"ipv4=1"))):

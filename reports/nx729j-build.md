@@ -68,7 +68,7 @@ python scripts/nx729j-live.py --ssh unixnu@redmagic
 
 [状态工具](../scripts/nx729j-live.py)不配置网络和远程登录，不自动接受主机密钥。目标端使用 macOS 系统命令，无需安装 Python。只返回数字，不输出 IP、网络名、进程列表或注册表原文。
 
-- `touch_mouse`、`hid_interface`、`hid_event_child` 依次看鼠标实例、其下的 HID 接口和常见事件服务。服务类名可能因系统版本变化，计数不代表光标一定可用。
+- `touch_mouse` 和 `touch_screen` 分别统计相对鼠标和直触设备。`hid_interface` 和 `hid_event_child` 统计其下的 HID 接口和常见事件服务。服务类名可能因系统版本变化，计数不能证明触摸已生效。
 - `window_server`、`login_window`、`finder` 表示对应进程的数量，不能单独证明登录成功。
 - `active` 为 en0 的链路标记。`ipv4`、`ipv6` 排除回环和链路本地地址，地址存在也不能证明可以访问互联网。
 

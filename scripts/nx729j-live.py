@@ -12,12 +12,14 @@ PROBE = r"""
 set -eu
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 [ "$(uname -s)" = Darwin ] || exit 2
-tree=$(ioreg -p IOService -r -c NxTouchMouse -w 0)
-printf '%s\n' "$tree" | awk '
+mouse_tree=$(ioreg -p IOService -r -c NxTouchMouse -w 0)
+screen_tree=$(ioreg -p IOService -r -c NxTouchScreen -w 0)
+printf '%s\n' "$mouse_tree" "$screen_tree" | awk '
     /<class NxTouchMouse[,>]/ {mouse++}
+    /<class NxTouchScreen[,>]/ {screen++}
     /<class IOHIDInterface[,>]/ {iface++}
     /<class (IOHIDEventDriver|IOHIDEventService|AppleUserHIDEventService|AppleUserHIDEventDriver)[,>]/ {child++}
-    END {printf "touch_mouse=%d hid_interface=%d hid_event_child=%d\n", mouse, iface, child}'
+    END {printf "touch_mouse=%d touch_screen=%d hid_interface=%d hid_event_child=%d\n", mouse, screen, iface, child}'
 processes=$(ps -Aww -o comm=)
 printf '%s\n' "$processes" | awk -F/ '
     {sub(/^[ \t]+/, "", $NF); sub(/[ \t]+$/, "", $NF)}
@@ -36,7 +38,7 @@ else
 fi
 """
 
-FIELDS = (("touch_mouse", "hid_interface", "hid_event_child"),
+FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
           ("window_server", "login_window", "finder"),
           ("en0", "active", "ipv4", "ipv6"))
 
