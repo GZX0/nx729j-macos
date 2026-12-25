@@ -1,5 +1,6 @@
 """Host checks for the NX729J menu and persistent Data boundary. No device I/O."""
 import hashlib
+import mmap
 from pathlib import Path
 import runpy
 import struct
@@ -480,6 +481,77 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual([t for t in normal["args"].split() if not t.startswith(("log", "nx-run=", "nx-panel="))],
                          [t for t in record["args"].split() if not t.startswith(("log", "nx-run=", "nx-panel="))])
 
+    def test_landscape_menu_uses_only_its_two_allocated_clusters(self):
+        extend = self.tools["extend_landscape_menu"]
+        entry, start = 1065120, 186681344
+        tables = [base + 90637*4 for base in (16384, 538624)]
+        # Anonymous mapping keeps this pinned-layout fixture sparse.
+        with mmap.mmap(-1, 256 << 20) as fat:
+            struct.pack_into("<HBHB", fat, 11, 512, 4, 32, 2)
+            struct.pack_into("<II", fat, 32, 524288, 1020)
+            fat[entry:entry+12] = b"UNIXNU~1TOM\x20"
+            struct.pack_into("<H4xHI", fat, entry+20, 1, 90637-65536, 2552)
+            for at in tables:
+                struct.pack_into("<II", fat, at, 90638, 0x0fffffff)
+            raw = (b"version = 1\n[boot]\n" + self.raw.rstrip()).ljust(2552)
+            fat[start:start+2552] = raw
+            fat[start-1] = fat[start+4096] = 0xa5
+            header = fat[:entry+64]
+            extent = fat[start-1:start+4097]
+            for off in (11, 36, entry, entry+11, entry+20, entry+26, entry+28, *tables,
+                        tables[0]+4, tables[1]+4, start, start+2552, start+3839, start+4095):
+                with self.subTest(offset=off):
+                    fat[off] ^= 1
+                    with self.assertRaises(ValueError):
+                        extend(fat)
+                    fat[off] ^= 1
+                    self.assertEqual(fat[:entry+64], header)
+                    self.assertEqual(fat[start-1:start+4097], extent)
+            extend(fat)
+            self.assertEqual(fat[:entry+64], header[:entry+28] + struct.pack("<I", 3840) + header[entry+32:])
+            self.assertEqual(fat[start-1:start+4097], b"\xa5" + raw.ljust(3840) + bytes(256) + b"\xa5")
+            with self.assertRaises(ValueError):
+                extend(fat)
+
+    def test_landscape_retains_gpu_wait_and_data_in_all_three_modes(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True,
+                    panel=True, no_camera=True, timesync=True, metal=True, one_ring=True, nx_gpu=True,
+                    nx_touch=True, nx_screen=True, nx_keys=True)
+        with self.assertRaisesRegex(ValueError, "GPU wait profile"):
+            make(self.raw, None, False, False, nx_landscape=True, **opts)
+        opts["nx_fence"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_landscape=True, install=True, **opts)
+        with self.assertRaisesRegex(ValueError, "menu needs"):
+            make(self.raw, None, False, False, nx_landscape=True, **opts)
+        raw = self.raw.ljust(3840)
+        with self.assertRaisesRegex(ValueError, "peripheral settings"):
+            make(raw.replace(b"adsp=0", b"adsp=2"), None, False, False, nx_landscape=True, **opts)
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        portrait, landscape, power = expected["entry"]
+        portrait["title"] = "macOS - portrait"
+        portrait["args"] = portrait["args"].replace("nx-panel=1", "nx-panel=2")
+        landscape["title"] = "macOS - large landscape"
+        landscape["args"] = landscape["args"].replace("nx-panel=2", "nx-panel=3")
+        native = dict(landscape, id="native", title="macOS - native landscape",
+                      args=landscape["args"].replace("nx-panel=3", "nx-panel=4"))
+        expected["entry"].insert(2, native)
+        menu = make(raw, None, False, False, nx_landscape=True, **opts)
+        self.assertEqual(len(menu), len(raw))
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        self.assertEqual(expected["boot"], dict(timeout=-1, default="shutdown", fallback_timeout=120))
+        self.assertEqual(power["action"], "shutdown")
+        for term in (b"data-reset", b"confirm", b"install", b"autoreset"):
+            self.assertNotIn(term, menu)
+        for mode, entry in enumerate((portrait, landscape, native), 2):
+            logged = int(mode != 2)
+            self.assertEqual(entry["initrd"], "Payloads/scratch-data.img")
+            tokens = set(entry["args"].split())
+            self.assertTrue({"data-persist=2", "nx-touch=2", "buttons=2", "cam=0", f"nx-panel={mode}",
+                             "wifi=0", "adsp=0", f"log={logged}", f"nx-run={logged+1}"} <= tokens)
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+
     def test_nx_touch_profiles_check_kernel_before_repacking(self):
         main = self.tools["main"]
         base = (b"NXRUN ms=\0nx-run\0SHLOG001\0log-reserve\0NXLOG ms=\0NXFRAME valid=\0NXDISP kext=\0"
@@ -495,6 +567,7 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         keys = (b"_nx_keys_sample", b"_nx_buttons_begin", b"NX729J Side Keys", b"NXKEYS ready")
         keys_kernel = kernel + b"".join(k + b"\0" for k in keys)
         fence_kernel = keys_kernel + b"NXFENCE start mode=%u\0"
+        landscape_kernel = fence_kernel + b"NXLAND mode=%u\0_nx_legacy_landscape\0"
 
         def run(option, image):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -503,9 +576,10 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                     patch.dict(main.__globals__, update_prefix=stop_before_repack):
                 main()
 
-        def stop_before_repack(payload, image, digest, *, keep_addon, zap):
+        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
+            self.assertEqual(nx_landscape, image == landscape_kernel)
             raise RuntimeError("kernel checks passed")
 
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
@@ -516,6 +590,13 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-keys", keys_kernel)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-fence", fence_kernel)
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-landscape", landscape_kernel)
+        with self.assertRaisesRegex(ValueError, "GPU wait"):
+            run("--pe-nx-landscape", landscape_kernel.replace(b"NXFENCE start", b"unavailable"))
+        for marker in (b"NXLAND mode=", b"_nx_legacy_landscape\0"):
+            with self.subTest(landscape=marker), self.assertRaisesRegex(ValueError, "landscape"):
+                run("--pe-nx-landscape", landscape_kernel.replace(marker, marker[:-1] + b"-other\0"))
         with self.assertRaisesRegex(ValueError, "GPU wait"):
             run("--pe-nx-fence", keys_kernel)
         with self.assertRaisesRegex(ValueError, "side key"):

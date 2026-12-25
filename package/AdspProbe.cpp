@@ -3,7 +3,7 @@
 // the DSP's SMP2P state, the AOSS mailbox, the RSC, the command database) and writes nothing; adsp=2 starts the DSP and brings up
 // GLINK so the battery manager (PMIC GLINK) and the audio services (GPR) can talk to it.
 //
-// Devicetree facts: remoteproc@6800000 (qcom,sm8550-adsp-pas), PAS id 1 for adsp.mbn in adspslpi 0x9ea00000 + 0x4680000 and id 36 for
+// Sheng devicetree facts (NX729J carveouts in NxAdspLayout.h): PAS id 1 for adsp.mbn in adspslpi 0x9ea00000 + 0x4680000 and id 36 for
 // adsp_dtb.mbn in q6-adsp-dtb 0x9e980000 + 0x80000; proxy power domains lcx and lmx (RPMh ARC lcx.lvl, lmx.lvl) and the AOSS load_state
 // "adsp"; SMEM 0x81d00000 + 0x200000 with TCSR mutex 3 (0x1f40000, stride 0x1000); SMP2P items 443 (in) and 429 (out), remote pid 2,
 // entries "master-kernel" (bit 0 stop) and "slave-kernel" (fatal 0, ready 1, handover 2, stop ack 3); IPCC 0x408000 (SPI 229): LPASS
@@ -21,6 +21,9 @@
 #include <kern/thread.h>
 #include <sys/errno.h>
 #include <pexpert/pexpert.h>
+#if defined(NX729J_ADSP) && NX729J_ADSP
+#include "NxAdspLayout.h"
+#endif
 extern "C" {
 #include "QcomGlink.h"
 #include "QcomMdt.h"
@@ -52,7 +55,12 @@ enum Stage {
 };
 constexpr uint64_t kSmem = 0x81d00000, kSmemSize = 0x200000, kMutex = 0x1f40000 + 3 * 0x1000, kIpcc = 0x408000, kAoss = 0xc300000;
 constexpr uint64_t kRscDrv = 0x17a20000, kRscTcs = 0xd00, kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+constexpr uint64_t kAdspBase = nx_adsp::dsp.base, kAdspSize = nx_adsp::dsp.size;
+constexpr uint64_t kDtbBase = nx_adsp::dtb.base, kDtbSize = nx_adsp::dtb.size;
+#else
 constexpr uint64_t kAdspBase = 0x9ea00000, kAdspSize = 0x4680000, kDtbBase = 0x9e980000, kDtbSize = 0x80000;
+#endif
 constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kItemOut = 429, kItemCrash = 423;
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
@@ -318,6 +326,7 @@ int openImage(Image &image, const char *path) {
     int rc = sheng_fw_open(path, &image.file, &image.size);
     if (rc) {image.file = nullptr; return rc;}
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
+    if (rc) release(image);
     return rc ? 1000 - rc : 0;
 }
 // init_image with the metadata in physically contiguous memory, then the memory setup of a relocatable image.
@@ -495,10 +504,9 @@ bool attachIrqs() {
     return true;
 }
 
-// The firmware comes from the device's own firmware partition ("modem:", read in place) or, with adsp-fw=DIR, from DIR/adsp.mbn
-// and DIR/adsp_dtb.mbn on a mounted volume. Without the argument the partition is tried first, then the two directories files may be
-// installed in. The UFS driver and the Data volume may not be up when this thread starts: a few tries with growing pauses (about two
-// minutes in all), not a poll. source gets the source that opened ("modem:" or a directory).
+// NX729J reads both images in place from the device's modem partition. Sheng
+// also supports adsp-fw=DIR or two default firmware directories. Retry with
+// growing pauses while UFS or the selected volume is still coming up.
 int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t size) {
     const bool modem = !strcmp(source, "modem:");
     snprintf(path, size, modem ? "%sadsp_dtb" : "%s/adsp_dtb.mbn", source);
@@ -510,9 +518,19 @@ int openPair(Image &dtb, Image &adsp, const char *source, char *path, size_t siz
 }
 int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *chosen) {
     static const uint32_t pauses[] = {1, 2, 4, 8, 16, 30, 30, 30};
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // The two signed images must come from the same local modem partition.
+    if (chosen && strcmp(chosen, "modem:")) {
+        snprintf(path, size, "NX729J requires modem:");
+        return EINVAL;
+    }
+    const char *const sources[] = {"modem:"};
+    const unsigned count = 1;
+#else
     const char *sources[3] = {"modem:", "/private/var/firmware/qcom/sm8550/sheng", "/private/var/ngpu/fw"};
     const unsigned count = chosen ? 1 : 3;
     if (chosen) sources[0] = chosen;
+#endif
     int rc = 0;
     for (unsigned i = 0;; ++i) {
         int first = 0;
@@ -543,6 +561,16 @@ bool start() {
     native_adsp_stats[7] = (int32_t)(adsp.size >> 10);
     stage(StFirmware);
     if (native_adsp_stats[3] > 0) {fail(StFirmware, -114); release(dtb); release(adsp); return false;}  // running already: left alone
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    const bool dtbFits = nx_adsp::fits(dtb.mdt, nx_adsp::dtb);
+    if (!dtbFits || !nx_adsp::fits(adsp.mdt, nx_adsp::dsp)) {
+        note("fw: ", dtbFits ? "adsp outside NX729J region" : "adsp_dtb outside NX729J region");
+        fail(StFirmware, QcomMdtOutside);
+        release(dtb); release(adsp);
+        return false;
+    }
+#endif
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(StSmp2p, rc); release(dtb); release(adsp); return false;}

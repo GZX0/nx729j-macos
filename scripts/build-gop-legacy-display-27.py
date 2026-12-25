@@ -609,6 +609,10 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
+    if MACOS and stem == 'AdspProbe':
+        extra += ('-DNX729J_ADSP=1',)
+    if MACOS and stem == 'WifiProbe':
+        extra += ('-DNX729J_WCN=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
@@ -1065,7 +1069,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
            ROOT / 'drivers/GopFramebuffer/NativeHalfCodes.h', ROOT / 'drivers/GopFramebuffer/NativeLatchSchedule.h',
            ROOT / 'drivers/GopFramebuffer/NativeScanReturn.h', ROOT / 'drivers/GopFramebuffer/NativeSnapshotPin.h',
-           ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source,
+           ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source, KITS / 'NxLandscape.h',
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, KITS / 'AksDiagExport.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
@@ -1118,7 +1122,8 @@ sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
-    sources += [KITS / name for name in ('NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
+    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h',
+                                        'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]
     if not USE_UPSTREAM_QCOM_DEVAUTH:

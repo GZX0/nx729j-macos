@@ -240,18 +240,42 @@ def write_kernel_extent(fat, kernel):
         fat[tail:tail+delta*cluster] = kernel[old:].ljust(delta*cluster, b"\0")
 
 
-def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None):
+def extend_landscape_menu(fat):
+    """Grow only the pinned UniXNU TOML inside its two existing FAT32 clusters."""
+    entry, first, old, new = 1065120, 90637, 2552, 3840
+    start = 1060864 + (first - 2) * 2048
+    require(len(fat) == 256 << 20 and struct.unpack_from("<HBHB", fat, 11) == (512, 4, 32, 2)
+            and struct.unpack_from("<II", fat, 32) == (524288, 1020), "unexpected menu FAT32 geometry")
+    require(fat[entry:entry+12] == b"UNIXNU~1TOM\x20" and
+            struct.unpack_from("<H4xHI", fat, entry+20) == (first >> 16, first & 0xffff, old),
+            "unexpected UniXNU menu entry")
+    for table in (16384, 538624):
+        require(struct.unpack_from("<II", fat, table + first*4) == (first+1, 0x0fffffff),
+                "unexpected UniXNU menu chain")
+    # patch_payload finds the menu by its header and the next NUL in the
+    # same 1 MiB EFI chunk. Leave the final 256 bytes of the allocation zero.
+    require(start >> 20 == (start + 4095) >> 20
+            and fat[start:start+old].startswith(b"version = 1\n[boot]\n")
+            and b"\0" not in fat[start:start+old] and not any(fat[start+old:start+4096]),
+            "unexpected UniXNU menu contents or padding")
+    fat[start+old:start+new] = b" " * (new-old)
+    struct.pack_into("<I", fat, entry+28, new)
+
+
+def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False):
     fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
         fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
     replace_kernel(fat, kernel, digest, zap=zap)
+    if nx_landscape:
+        extend_landscape_menu(fat)
     return bytes(fat)
 
 
 def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch, nx_wcn,
-                     nx_screen=False, nx_keys=False, nx_fence=False):
-    """Both entries keep the camera disabled. Only the second writes a log."""
+                     nx_screen=False, nx_keys=False, nx_fence=False, nx_landscape=False):
+    """Keep the camera disabled and reserve logging for manual comparison entries."""
     label = "macOS - no camera"
     switches = {}
     if timesync:
@@ -311,14 +335,23 @@ def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_g
         test = " ".join("buttons=2" if a == "buttons=0" else a for a in test.split())
         test_label = "macOS - touch and keys log"
     if nx_fence:
-        # Keep touch and side keys active in both entries. Only the logged
-        # entry asks the CPU copy path to wait for the Metal producer.
+        # Keep touch and side keys active in both entries. The landscape
+        # comparison uses the GPU completion wait in both orientations.
         normal = " ".join("buttons=2" if a == "buttons=0" else a for a in normal.split())
         log_args = {"log=0", "log=1", "nx-run=1", "nx-run=2", "log-gpu=1", "log-display=1", "log-sys=1"}
         require(test.split().count("nx-panel=1") == 1 and
                 [a for a in normal.split() if a not in log_args] == [a for a in test.split() if a not in log_args],
                 "unexpected GPU wait baseline")
-        test = " ".join("nx-panel=2" if a == "nx-panel=1" else a for a in test.split())
+
+        def panel_mode(line, mode):
+            return " ".join(f"nx-panel={mode}" if a == "nx-panel=1" else a for a in line.split())
+
+        if nx_landscape:
+            require({"wifi=0", "adsp=0"} <= set(normal.split()), "unexpected landscape peripheral settings")
+            return [("xnu", "macOS - portrait", panel_mode(normal, 2)),
+                    ("record", "macOS - large landscape", panel_mode(test, 3)),
+                    ("native", "macOS - native landscape", panel_mode(test, 4))]
+        test = panel_mode(test, 2)
         label, test_label = "macOS - touch and keys", "macOS - GPU wait log"
     if nx_wcn:
         # WifiProbe stage 1 snapshots inherited state. Stage 2 would program
@@ -338,7 +371,9 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
-                 nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False):
+                 nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
+                 nx_landscape=False):
+    require(not nx_landscape or nx_fence, "landscape needs the NX729J GPU wait profile")
     require(not nx_fence or nx_keys, "GPU wait needs the NX729J side key profile")
     require(not nx_keys or nx_screen, "side keys need the NX729J direct touch profile")
     require(not nx_screen or nx_touch, "direct touch needs the NX729J touch profile")
@@ -437,7 +472,8 @@ autoload=false
                                         title = "macOS - text only log"
                                     if no_camera:
                                         entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables,
-                                                                   nx_gpu, nx_touch, nx_wcn, nx_screen, nx_keys, nx_fence)
+                                                                   nx_gpu, nx_touch, nx_wcn, nx_screen, nx_keys,
+                                                                   nx_fence, nx_landscape)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -538,9 +574,13 @@ def main():
                             help="NX729J direct touch with side keys enabled only in the logging entry")
     comparison.add_argument("--pe-nx-fence", type=Path, metavar="MBN",
                             help="NX729J touch and side keys with GPU completion wait in the logging entry")
+    comparison.add_argument("--pe-nx-landscape", type=Path, metavar="MBN",
+                            help="NX729J portrait or logged large/native landscape with GPU wait, touch and keys")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_landscape:
+        args.pe_nx_fence = args.pe_nx_landscape
     if args.pe_nx_fence:
         args.pe_nx_keys = args.pe_nx_fence
     if args.pe_nx_keys:
@@ -585,7 +625,7 @@ def main():
                           metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
                           nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn),
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
-                          nx_fence=bool(args.pe_nx_fence))
+                          nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -631,6 +671,9 @@ def main():
                     "missing NX729J side key support")
         if args.pe_nx_fence:
             require(b"NXFENCE start" in kernel, "missing NX729J GPU wait support")
+        if args.pe_nx_landscape:
+            require(b"NXLAND mode=" in kernel and b"_nx_legacy_landscape\0" in kernel,
+                    "missing NX729J landscape display or touch support")
         if args.pe_nx_wcn:
             require(all(k in kernel for k in (b"_sheng_wifi_probe\0", b"_native_wifi_stats\0", b"log-wifi\0",
                                                b"[wifi] st=%d v8="))
@@ -642,7 +685,8 @@ def main():
                     and not any(k in kernel for k in (b"awdl=1", b"bluetooth=1 ", b"fingerprint=1 ")),
                     "unexpected NX729J GPU kernel options")
         replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
-                                    zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None)
+                                    zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None,
+                                    nx_landscape=bool(args.pe_nx_landscape))
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))

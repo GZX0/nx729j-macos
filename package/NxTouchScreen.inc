@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Direct portrait digitizer for the NX729J internal panel. Included by
+// Direct digitizer for the NX729J internal panel. Included by
 // NxTouchMouse.cpp to share its deferred IOHIDFamily registration.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -8,6 +8,8 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include "NxScreenReport.h"
+
+extern "C" bool nx_legacy_landscape(void);
 
 namespace nxscreen {
 // Preserve the PE reader's eight counters. Step 10 means that we are
@@ -59,6 +61,7 @@ class NxTouchScreen : public IOHIDDevice {
     IONotifier *notifier = nullptr;
     char uuid[37] = {};
     bool gateAdded = false, timerAdded = false, stopping = false, sending = false, suppressed = false;
+    bool landscape = false;
     nxscreen::Router router{};
     uint8_t packet[nxscreen::bytes] = {};
     enum { None, Cancel, Lift } pending = None;
@@ -130,7 +133,7 @@ class NxTouchScreen : public IOHIDDevice {
             return drain();
         }
         if (!s->count && !router.active()) return kIOReturnSuccess;
-        if (!router.update(s->points, s->count, packet)) {
+        if (!router.update(s->points, s->count, packet, landscape)) {
             cancelContacts();
             return kIOReturnBadArgument;
         }
@@ -161,10 +164,20 @@ public:
     OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x04, 32); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **out) const override {
         if (!out) return kIOReturnBadArgument;
-        *out = IOBufferMemoryDescriptor::withBytes(nxscreen::descriptor, sizeof nxscreen::descriptor, kIODirectionNone);
-        return *out ? kIOReturnSuccess : kIOReturnNoMemory;
+        *out = nullptr;
+        if (nx_legacy_landscape() != landscape) return kIOReturnNotReady;
+        auto *buffer = IOBufferMemoryDescriptor::withCapacity(nxscreen::descriptorBytes, kIODirectionNone);
+        if (!buffer) return kIOReturnNoMemory;
+        buffer->setLength(nxscreen::descriptorBytes);
+        if (!nxscreen::writeDescriptor(*buffer, landscape)) {
+            buffer->release();
+            return kIOReturnNoSpace;
+        }
+        *out = buffer;
+        return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
+        landscape = nx_legacy_landscape();
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
         gate = IOCommandGate::commandGate(this);

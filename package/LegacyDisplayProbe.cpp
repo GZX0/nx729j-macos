@@ -15,6 +15,7 @@
 #include <mach/kmod.h>
 #include <machine/machine_routines.h>
 #include "LidClamshell.h"
+#include "NxLandscape.h"
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
@@ -55,6 +56,34 @@ static bool publishOrMatchWord(IORegistryEntry *entry,const char *key,uint32_t v
     bool result=data && entry->setProperty(key,data);OSSafeReleaseNULL(data);added=result;return result;
 }
 extern "C" {
+// The display and the GT9916R must agree even when HID starts first.
+// Keep the PE console, diagnostic anchor, and device mapping in panel pixels.
+bool nx_legacy_landscape(void) {
+    unsigned mode=0,dpu=0,gpu=0;
+    PE_Video video={};
+    return PE_parse_boot_argn("nx-panel",&mode,sizeof(mode)) && (mode==3 || mode==4) &&
+           PE_parse_boot_argn("dpu-scanout",&dpu,sizeof(dpu)) && !dpu &&
+           PE_parse_boot_argn("fb-gpu",&gpu,sizeof(gpu)) && !gpu &&
+           !PE_current_console(&video) && video.v_baseAddr && video.v_display==1 &&
+           video.v_width==nxland::panelW && video.v_height==nxland::panelH &&
+           video.v_depth==32 && !video.v_rotate && !(video.v_rowBytes&3u) &&
+           video.v_rowBytes>=nxland::panelW*4u && video.v_rowBytes<=65536;
+}
+void nx_legacy_dimensions(uint32_t *w,uint32_t *h) {
+    unsigned mode=0;
+    PE_parse_boot_argn("nx-panel",&mode,sizeof(mode));
+    *w=mode==4?nxland::panelH:nxland::largeW;
+    *h=mode==4?nxland::panelW:nxland::largeH;
+}
+bool nx_legacy_blit(volatile void *dst,uint64_t dstBytes,uint64_t dstStride,
+                    const void *src,uint64_t srcBytes,uint64_t srcStride,
+                    const uint32_t *s,const uint32_t *d,bool half,const uint8_t *table,
+                    uint32_t width,uint32_t height) {
+    if(width==nxland::panelH && height==nxland::panelW)
+        return nxland::blit<nxland::panelH,nxland::panelW>(dst,dstBytes,dstStride,src,srcBytes,srcStride,s,d,half,table);
+    if(width!=nxland::largeW || height!=nxland::largeH)return false;
+    return nxland::blit(dst,dstBytes,dstStride,src,srcBytes,srcStride,s,d,half,table);
+}
 volatile uint32_t native_legacy_stage;
 volatile int native_legacy_meta_status=-1;
 volatile uint32_t native_legacy_init_result,native_legacy_start_result,native_legacy_probe_match;

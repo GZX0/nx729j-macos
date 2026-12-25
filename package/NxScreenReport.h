@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// GT9916R portrait contacts to a HID Digitizer / Touch Screen.
+// GT9916R panel contacts to a HID Digitizer / Touch Screen.
 // See the HID Usage Tables and the OnePlus Pad 2 Pro TouchScreenHid.h
 // and TouchNative.h for the fixed finger collections and Untouch convention.
 #pragma once
@@ -11,23 +11,32 @@ static_assert(bytes == 61, "one report ID and ten absolute finger slots");
 
 // Both stock BF068 RM692H0 panel nodes specify 71 by 157 mm. With SI
 // centimeters and exponent -2 the physical maxima are 710 and 1570.
-#define NX729J_SCREEN_FINGER \
-    0x05,0x0d, 0x09,0x22, 0xa1,0x02,                         /* Finger */ \
-    0x15,0x00, 0x25,0x01, 0x35,0x00, 0x45,0x00, 0x55,0x00, 0x65,0x00, \
-    0x09,0x42, 0x09,0x32, 0x09,0x47, 0x09,0x34,               /* Tip, Range, Valid, Untouch */ \
-    0x75,0x01, 0x95,0x04, 0x81,0x02, 0x81,0x03,               /* 4 flags + 4 pad bits */ \
-    0x09,0x51, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x01, 0x81,0x02, /* Contact ID */ \
-    0x05,0x01, 0x26,0xff,0x7f, 0x75,0x10, 0x65,0x11, 0x55,0x0e, \
-    0x09,0x30, 0x46,0xc6,0x02, 0x81,0x02,                    /* X */ \
-    0x09,0x31, 0x46,0x22,0x06, 0x81,0x02, 0xc0,              /* Y */
-
-constexpr uint8_t descriptor[] = {
-    0x05,0x0d, 0x09,0x04, 0xa1,0x01, 0x85,0x01,
-    NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER
-    NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER NX729J_SCREEN_FINGER
-    0xc0
+constexpr uint8_t header[] = {0x05,0x0d, 0x09,0x04, 0xa1,0x01, 0x85,0x01};
+template<unsigned Width, unsigned Height>
+constexpr uint8_t finger[] = {
+    0x05,0x0d, 0x09,0x22, 0xa1,0x02,                         // Finger
+    0x15,0x00, 0x25,0x01, 0x35,0x00, 0x45,0x00, 0x55,0x00, 0x65,0x00,
+    0x09,0x42, 0x09,0x32, 0x09,0x47, 0x09,0x34,               // Tip, Range, Valid, Untouch
+    0x75,0x01, 0x95,0x04, 0x81,0x02, 0x81,0x03,               // 4 flags + 4 pad bits
+    0x09,0x51, 0x26,0xff,0x00, 0x75,0x08, 0x95,0x01, 0x81,0x02, // Contact ID
+    0x05,0x01, 0x26,0xff,0x7f, 0x75,0x10, 0x65,0x11, 0x55,0x0e,
+    0x09,0x30, 0x46,uint8_t(Width),uint8_t(Width >> 8), 0x81,0x02,
+    0x09,0x31, 0x46,uint8_t(Height),uint8_t(Height >> 8), 0x81,0x02, 0xc0
 };
-#undef NX729J_SCREEN_FINGER
+constexpr unsigned descriptorBytes = sizeof header + nxgoodix::kContacts * sizeof finger<710,1570> + 1;
+
+// Repeat the selected collection directly into the HID descriptor buffer.
+template<class Buffer> bool writeDescriptor(Buffer &out, bool landscape) {
+    const auto &item = landscape ? finger<1570,710> : finger<710,1570>;
+    if (out.writeBytes(0, header, sizeof header) != sizeof header) return false;
+    unsigned at = sizeof header;
+    for (unsigned i = 0; i < nxgoodix::kContacts; ++i) {
+        if (out.writeBytes(at, item, sizeof item) != sizeof item) return false;
+        at += sizeof item;
+    }
+    constexpr uint8_t end = 0xc0;
+    return out.writeBytes(at, &end, 1) == 1;
+}
 
 struct Router {
 private:
@@ -59,7 +68,7 @@ private:
     }
 public:
     bool active() const { return held != 0; }
-    bool update(const nxgoodix::Point *points, unsigned n, uint8_t *out) {
+    bool update(const nxgoodix::Point *points, unsigned n, uint8_t *out, bool landscape = false) {
         if (!out || n > nxgoodix::kContacts || (n && !points) || (!n && !held)) return false;
         unsigned next = 0;
         for (unsigned i = 0; i < n; ++i) {
@@ -69,7 +78,10 @@ public:
         }
         for (unsigned i = 0; i < n; ++i) {
             const auto &p = points[i];
-            last[p.id] = {axis(p.x, 17856), axis(p.y, 39680)};
+            const uint16_t x = axis(p.x, 17856), y = axis(p.y, 39680);
+            // USB port on the right. Store display coordinates once so
+            // cancel and lift reuse the last position without rotating again.
+            last[p.id] = landscape ? Position{y, uint16_t(32767u - x)} : Position{x, y};
         }
         emit(out, next, false);
         held = next;

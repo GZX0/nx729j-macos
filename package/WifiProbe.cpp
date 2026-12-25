@@ -10,6 +10,7 @@
 // slv_q2a 5, cnoc_sf 6) and 0x52000 (aggre_noc 12, ddrss_sf 19, phy_rchng 22); each branch reports CLK_OFF in bit 31 of its halt
 // register. The controller's registers are read only when the GDSC is on and the cfg_ahb, aux, master and slave branches run: a read
 // of an unclocked block stalls the bus.
+// NX729J_WCN selects a separate wifi=1 observer. It never maps the PCIe controller, even if the clock checks would pass on sheng.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -17,6 +18,9 @@
 #include <kern/cpu_data.h>
 #include <pexpert/pexpert.h>
 #include "WifiPcieTables.h"
+#if defined(NX729J_WCN) && NX729J_WCN
+#include "NxWcnSnapshot.h"
+#endif
 #include <string.h>
 #include "QcomRpmh.h"
 #include "BootResetCore.h"
@@ -1732,20 +1736,52 @@ void bringUp(Window &gcc, Window &tlmm) {
     release(config); release(atu); release(dbi); release(parf);
 }
 
-void wifiThread(void *arg, wait_result_t) {
+void sampleGcc(const volatile uint32_t *gcc, uint32_t &gdsc, uint32_t &off) {
+    native_wifi_stats[0] = 1;
+    native_wifi_stats[1] = gcc[kVote8 / 4];
+    native_wifi_stats[2] = gcc[kVote0 / 4];
+    gdsc = gcc[kGdsc / 4];
+    native_wifi_stats[3] = gdsc;
+    off = 0;
+    for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i)
+        if (gcc[kBranches[i] / 4] & (1u << 31)) off |= 1u << i;
+    native_wifi_stats[4] = off;
+}
+
+#if defined(NX729J_WCN) && NX729J_WCN
+void nxWcnThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nx-wcn");
+    Window gcc = {}, pins = {};
+    constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
+    if (!mapWindow(gcc, kGcc, 0x80000, options) ||
+        !mapWindow(pins, kTlmm + nx_wcn::offset, nx_wcn::span, options)) {
+        release(pins);
+        release(gcc);
+        native_wifi_stats[0] = -1;
+        return;
+    }
+    uint32_t gdsc, off;
+    sampleGcc(gcc.va, gdsc, off);
+    const auto p = nx_wcn::sample(pins.va);
+    release(pins);
+    release(gcc);
+    native_wifi_stats[5] = p.legacyWord();
+    native_wifi_stats[0] = 2;
+    // Separate from the fixed [wifi] PE record. Each pair is TLMM config / IO.
+    IOLog("NXWCN cfg/io wlan_en80=%03x/%x bt_en81=%03x/%x bt_sw82=%03x/%x wlan_sw83=%03x/%x\n",
+          p.wlanEn.cfg, p.wlanEn.io, p.btEn.cfg, p.btEn.io, p.btSw.cfg, p.btSw.io, p.wlanSw.cfg, p.wlanSw.io);
+    IOLog("NXWCN cfg/io perst94=%03x/%x clkreq95=%03x/%x wake96=%03x/%x gdsc=%x off=%x\n",
+          p.perst.cfg, p.perst.io, p.clkreq.cfg, p.clkreq.io, p.wake.cfg, p.wake.io, gdsc, off);
+}
+#endif
+
+[[maybe_unused]] void wifiThread(void *arg, wait_result_t) {
     thread_set_thread_name(current_thread(), "wifi");
     publishMac();
     Window gcc = {}, tlmm = {}, parf = {}, dbi = {};
     if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(tlmm, kTlmm, 0x60000)) {native_wifi_stats[0] = -1; release(gcc); release(tlmm); return;}
-    native_wifi_stats[0] = 1;
-    native_wifi_stats[1] = gcc.va[kVote8 / 4];
-    native_wifi_stats[2] = gcc.va[kVote0 / 4];
-    const uint32_t gdsc = gcc.va[kGdsc / 4];
-    native_wifi_stats[3] = gdsc;
-    uint32_t off = 0;
-    for (unsigned i = 0; i < sizeof kBranches / sizeof kBranches[0]; ++i)
-        if (gcc.va[kBranches[i] / 4] & (1u << 31)) off |= 1u << i;
-    native_wifi_stats[4] = off;
+    uint32_t gdsc, off;
+    sampleGcc(gcc.va, gdsc, off);
     native_wifi_stats[5] = pinWord(tlmm.va);
     native_wifi_stats[0] = 2;
     if (reinterpret_cast<uintptr_t>(arg) >= 2) {bringUp(gcc, tlmm); release(tlmm); release(gcc); return;}
@@ -1766,8 +1802,14 @@ extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *s
 extern "C" void sheng_wifi_probe(void) {
     unsigned stage = 0;
     if (!PE_parse_boot_argn("wifi", &stage, sizeof stage) || stage < 1 || native_wifi_stats[0]) return;
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (stage != 1) return;
+    auto worker = nxWcnThread;
+#else
+    auto worker = wifiThread;
+#endif
     thread_t thread = nullptr;
-    if (kernel_thread_start(wifiThread, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
+    if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else native_wifi_stats[0] = -7;
 }
 

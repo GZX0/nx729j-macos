@@ -3,10 +3,22 @@
 #include <cassert>
 #include <cstring>
 
+struct DescriptorBuffer {
+    uint8_t data[nxscreen::descriptorBytes] = {};
+    size_t length = sizeof data;
+    size_t writeBytes(size_t offset, const void *src, size_t size) {
+        if (offset > length || size > length - offset) return 0;
+        std::memcpy(data + offset, src, size);
+        return size;
+    }
+};
+
 // Decode the short HID items and check each logical collection, including
 // inherited report counts and physical units at the start of a new finger.
-static void checkDescriptor() {
-    const auto &d = nxscreen::descriptor;
+static void checkDescriptor(bool landscape) {
+    DescriptorBuffer buffer;
+    assert(nxscreen::writeDescriptor(buffer, landscape));
+    const auto &d = buffer.data;
     unsigned page = 0, usage = 0, size = 0, count = 0, maximum = 0, physical = 0;
     unsigned exponent = 0, unit = 0, depth = 0, fingers = 0, bits = 0, ids = 0;
     for (unsigned i = 0; i < sizeof d;) {
@@ -48,8 +60,8 @@ static void checkDescriptor() {
             case 16: case 32:
                 assert(page == 1 && v == 2 && size == 16 && count == 1 && maximum == 32767);
                 assert(unit == 0x11 && exponent == 0x0e);
-                if (bits % 48 == 16) assert(usage == 0x30 && physical == 710);
-                else assert(usage == 0x31 && physical == 1570);
+                if (bits % 48 == 16) assert(usage == 0x30 && physical == (landscape ? 1570 : 710));
+                else assert(usage == 0x31 && physical == (landscape ? 710 : 1570));
                 break;
             default: assert(false);
             }
@@ -60,6 +72,10 @@ static void checkDescriptor() {
         }
     }
     assert(!depth && fingers == 10 && bits + 8 == nxscreen::bytes * 8);
+    for (size_t n = 0; n < sizeof d; ++n) {
+        buffer.length = n;
+        assert(!nxscreen::writeDescriptor(buffer, landscape));
+    }
 }
 
 static void slot(const uint8_t *out, unsigned id, unsigned flags, unsigned x = 0, unsigned y = 0) {
@@ -68,8 +84,36 @@ static void slot(const uint8_t *out, unsigned id, unsigned flags, unsigned x = 0
     assert(nxgoodix::le16(p + 2) == x && nxgoodix::le16(p + 4) == y);
 }
 
+static void checkLandscape() {
+    nxscreen::Router r;
+    uint8_t out[nxscreen::bytes];
+    const nxgoodix::Point p[] = {{0,0,0}, {17855,0,1}, {17856,39680,2}, {0,39679,3}, {3200,30240,9}};
+    assert(r.update(p, 5, out, true));
+    slot(out, 0, 7, 0, 32767);
+    slot(out, 1, 7, 0, 0);
+    slot(out, 2, 7, 32767, 0);
+    slot(out, 3, 7, 32767, 32767);
+    for (unsigned i = 4; i < 9; ++i) slot(out, i, 0);
+    constexpr unsigned x = 30240u * 32767 / 39679, y = 32767 - 3200u * 32767 / 17855;
+    slot(out, 9, 7, x, y);
+    assert(r.update(p + 4, 1, out, true));
+    slot(out, 0, 4, 0, 32767);
+    slot(out, 9, 7, x, y);
+    assert(r.cancel(out));
+    slot(out, 0, 0);
+    slot(out, 9, 15, x, y);
+    assert(r.update(nullptr, 0, out, true) && !r.active());
+    slot(out, 9, 4, x, y);
+    nxgoodix::Point ten[10] = {};
+    for (unsigned i = 0; i < 10; ++i) ten[i] = {3200, 30240, uint8_t(9 - i)};
+    assert(r.update(ten, 10, out, true));
+    for (unsigned i = 0; i < 10; ++i) slot(out, i, 7, x, y);
+}
+
 int main() {
-    checkDescriptor();
+    checkDescriptor(false);
+    checkDescriptor(true);
+    checkLandscape();
     nxscreen::Router r;
     uint8_t storage[nxscreen::bytes + 2];
     std::memset(storage, 0xa5, sizeof storage);

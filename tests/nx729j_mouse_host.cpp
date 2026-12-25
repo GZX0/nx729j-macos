@@ -52,6 +52,8 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
 }
 extern "C" void native_hid_input_observed(unsigned event, int) { assert(event == 6 || (event == 5 && keys == 2)); ++observed; }
 extern "C" void nx_buttons_begin(void) { ++starts; }
+static bool landscape;
+extern "C" bool nx_legacy_landscape(void) { return landscape; }
 #define IOHIDDevice FaultHid
 #include "../package/NxTouchMouse.cpp"
 #undef IOHIDDevice
@@ -167,6 +169,43 @@ static void testScreen() {
     assert(reports.empty() && allocations == allocated);
     OSSafeReleaseNULL(screen);
     assert(liveObjects == 1);
+
+    // Start the same driver against a rotated console. Verify descriptor
+    // selection, the retried lift, and new contacts after both reset paths.
+    landscape = true;
+    assert(!nx_screen_attach(&provider));
+    IOMemoryDescriptor expected;
+    expected.data.resize(nxscreen::descriptorBytes);
+    expected.length = expected.data.size();
+    assert(nxscreen::writeDescriptor(expected, true));
+    assert(!screen->newReportDescriptor(&descriptor) && descriptor->data == expected.data);
+    descriptor->release();
+    landscape = false;
+    assert(screen->newReportDescriptor(&descriptor) == kIOReturnNotReady && !descriptor);
+    landscape = true;
+    auto corner = [](uint8_t flags) {
+        std::vector<uint8_t> bytes(61, 0);
+        bytes[0] = bytes[2] = 1;
+        bytes[1] = flags;
+        bytes[5] = 0xff;
+        bytes[6] = 0x7f;
+        assert(!reports.empty() && reports.front() == bytes);
+        reports.erase(reports.begin());
+    };
+    assert(!nx_screen_update(p, 1));
+    nx_screen_cancel();
+    corner(7); corner(15); corner(4);
+    assert(!nx_screen_update(nullptr, 0) && !nx_screen_update(p, 1));
+    failures = 2;
+    timer = IOTimerEventSource::current;
+    assert(nx_screen_update(nullptr, 0) && timer->armed);
+    timer->fire();
+    corner(7); corner(4); corner(4);
+    assert(!nx_screen_update(p, 1) && !nx_screen_update(nullptr, 0));
+    corner(7); corner(4);
+    assert(reports.empty() && screen->terminate());
+    OSSafeReleaseNULL(screen);
+    assert(liveObjects == 2); // provider and expected
 }
 static void testKeys(bool failKeyboard) {
     IOService provider;
