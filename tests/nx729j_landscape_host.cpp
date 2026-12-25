@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Check the real panel dimensions against an independent output-pixel oracle.
 #include "../package/NxLandscape.h"
+#include "../package/NxScreenReport.h"
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -20,6 +21,29 @@ uint32_t *const panel = buffer + guard;
 
 // The two coordinates and the non-opaque alpha must all survive a BGRA copy.
 uint32_t pattern(unsigned x, unsigned y) { return 0x34000000u | (y << 12) | x; }
+
+// Feed a synthetic GT9916R contact at the centre of every physical pixel.
+// Read the expected desktop coordinates back from the actual scanned image.
+// The normalized HID range includes both edges. Quantization can put a
+// contact just across a nearest-neighbour boundary on the enlarged desktop.
+void checkTouch(unsigned width, unsigned height, unsigned tolerance) {
+    nxscreen::Router router;
+    uint8_t report[nxscreen::bytes] = {};
+    for (unsigned py = 0; py < PH; ++py) {
+        for (unsigned px = 0; px < PW; ++px) {
+            const nxgoodix::Point point{uint16_t(px * 16 + 8), uint16_t(py * 16 + 8), 0};
+            assert(router.update(&point, 1, report, true));
+            assert(report[0] == 1 && report[1] == 7 && report[2] == 1);
+            const unsigned x = nxgoodix::le16(report + 3) * width / 32768;
+            const unsigned y = nxgoodix::le16(report + 5) * height / 32768;
+            const uint32_t pixel = panel[py * dstPitch + px];
+            const unsigned expectedX = pixel & 4095, expectedY = (pixel >> 12) & 4095;
+            assert(x <= expectedX + tolerance && expectedX <= x + tolerance);
+            assert(y <= expectedY + tolerance && expectedY <= y + tolerance);
+        }
+    }
+    assert(router.update(nullptr, 0, report, true) && !router.active());
+}
 
 struct Call {
     volatile void *out = panel;
@@ -73,6 +97,7 @@ void checkBgra() {
         for (unsigned x = 0; x < srcPitch; ++x) bgra[y * srcPitch + x] = pattern(x, y);
     Call c;
     check(c, pattern);
+    checkTouch(W, H, 1);
     assert(panel[0] == pattern(0, H - 1));
     assert(panel[PW - 1] == pattern(0, 0));
     assert(panel[(PH - 1) * dstPitch] == pattern(W - 1, H - 1));
@@ -157,6 +182,7 @@ void checkNative() {
     memset(buffer, 0x5a, sizeof buffer);
     assert((nxland::blit<PH, PW>(panel, dstBytes, dstPitch * 4, native, sizeof native, PH * 4,
                                  rect, rect, false, nullptr)));
+    checkTouch(PH, PW, 0);
     for (unsigned py = 0; py < PH; ++py) {
         for (unsigned px = 0; px < PW; ++px)
             assert(panel[py * dstPitch + px] == native[PW - 1 - px][py]);

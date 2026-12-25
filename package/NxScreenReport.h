@@ -12,8 +12,11 @@ static_assert(bytes == 61, "one report ID and ten absolute finger slots");
 // Both stock BF068 RM692H0 panel nodes specify 71 by 157 mm. With SI
 // centimeters and exponent -2 the physical maxima are 710 and 1570.
 constexpr uint8_t header[] = {0x05,0x0d, 0x09,0x04, 0xa1,0x01, 0x85,0x01};
+// Apple Clang 17 can keep the conditional reference to two variable
+// template specializations incomplete if the array bound is inferred.
+constexpr unsigned fingerBytes = 71;
 template<unsigned Width, unsigned Height>
-constexpr uint8_t finger[] = {
+constexpr uint8_t finger[fingerBytes] = {
     0x05,0x0d, 0x09,0x22, 0xa1,0x02,                         // Finger
     0x15,0x00, 0x25,0x01, 0x35,0x00, 0x45,0x00, 0x55,0x00, 0x65,0x00,
     0x09,0x42, 0x09,0x32, 0x09,0x47, 0x09,0x34,               // Tip, Range, Valid, Untouch
@@ -23,16 +26,16 @@ constexpr uint8_t finger[] = {
     0x09,0x30, 0x46,uint8_t(Width),uint8_t(Width >> 8), 0x81,0x02,
     0x09,0x31, 0x46,uint8_t(Height),uint8_t(Height >> 8), 0x81,0x02, 0xc0
 };
-constexpr unsigned descriptorBytes = sizeof header + nxgoodix::kContacts * sizeof finger<710,1570> + 1;
+constexpr unsigned descriptorBytes = sizeof header + nxgoodix::kContacts * fingerBytes + 1;
 
 // Repeat the selected collection directly into the HID descriptor buffer.
 template<class Buffer> bool writeDescriptor(Buffer &out, bool landscape) {
-    const auto &item = landscape ? finger<1570,710> : finger<710,1570>;
+    const uint8_t *item = landscape ? finger<1570,710> : finger<710,1570>;
     if (out.writeBytes(0, header, sizeof header) != sizeof header) return false;
     unsigned at = sizeof header;
     for (unsigned i = 0; i < nxgoodix::kContacts; ++i) {
-        if (out.writeBytes(at, item, sizeof item) != sizeof item) return false;
-        at += sizeof item;
+        if (out.writeBytes(at, item, fingerBytes) != fingerBytes) return false;
+        at += fingerBytes;
     }
     constexpr uint8_t end = 0xc0;
     return out.writeBytes(at, &end, 1) == 1;
