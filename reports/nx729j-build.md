@@ -2,7 +2,7 @@
 
 ## 红魔图形启动
 
-在 12 GB / 256 GB 的 NX729J 上，机主已确认第 2 项 **macOS - NX729J GPU log** 显示登录或锁屏画面。此处只更新已有安装的启动包。保留安装时的系统卷、Data、设备树和 UEFI。首次安装或其他卷布局不适用。
+在 12 GB / 256 GB 的 NX729J 上，[横屏版](#横屏与直触对照)已进入 macOS 桌面。最初验证登录窗口的是第 2 项 **macOS - NX729J GPU log**。以下步骤只更新已有安装的启动包，保留系统卷、Data 和 UEFI。首次安装或其他卷布局不适用。
 
 使用构建 51297977621 的原始 `boot.img` 和按[已有安装的内核更新](#已有安装的内核更新)准备的配套内核。实测内核来自[构建 51699676487](https://github.com/GZX0/nx729j-macos/actions/runs/51699676487)。在本地从自有 NX729J ROM 提取 **完整的** `vendor/firmware/a740_zap.mbn`。本次验证的文件为 12,088 字节，SHA-256 为 `3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125`。不使用同目录的备份文件、拆分片段或平板固件。其他版本需另行核实。仓库不提供此文件或安装镜像。
 
@@ -19,7 +19,7 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 两个启动项都保留 `cam=0 nx-panel=1 ethernet=1 gpu-preempt=0 gpu-power=9 gpu-addon=1 gpu-metal=1 fb-gpu=0 dpu-scanout=0`。使用 CPU 复制到固件帧缓冲区。只有第 2 项开启预留区日志和独立统计。第 1 项尚未在本机验证。菜单手动选择，没有初始化 Data 或定时重启选项。测试前核对机型、槽和包的来源，仅使用配套的启动分区。系统本身会正常写入 Data。
 
-## 触摸和无线分开验证
+## 手动启动与硬件验证
 
 沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。第 1 项均关闭无线和日志。保留原来已出图、已验证触控板和直接点按的镜像，以便回退到旧内核。
 
@@ -30,6 +30,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | `--pe-nx-keys ../a740_zap.mbn` | macOS - touch and keys log | 直触和三个实体键，双音量键短按调出辅助功能快捷键。第 1 项 macOS - direct touch 关闭实体键和快捷键。 |
 | `--pe-nx-fence ../a740_zap.mbn` | macOS - GPU wait log | 两项都开直触和侧键。第 1 项 macOS - touch and keys 使用原显示路径。第 2 项在 CPU 读画面前检查 GPU 完成进度，记录 `NXFENCE`。 |
 | `--pe-nx-landscape ../a740_zap.mbn` | macOS - large landscape | 使用[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 或兼容内核。第 1 项保留竖屏，第 3 项按面板原生分辨率横屏。三项都保留直触、侧键和 GPU 等待。 |
+| `--pe-nx-landscape ../a740_zap.mbn --nx-fullscreen` | macOS - large landscape | 用同一横屏内核，仅从 Apple 设备树移除屏幕开孔属性。三种模式共用该设备树。 |
+| `--pe-nx-hardware ../a740_zap.mbn` | macOS - large + HW check | 包含上述屏幕修改。仅第 2 项增加 ADSP 和 WCN 只读采样。第 1、3 项保留原横屏版的参数。 |
 | `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 将 `wifi=0` 改为 `wifi=1`，用 `log-wifi=1` 替换 GPU 统计。保持 `touch=0`，不连接无线网络。新旧内核的探测范围不同，见下文。 |
 
 ### 内置触摸
@@ -66,7 +68,7 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 横屏与直触对照
 
-[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 使用 Xcode 26.3 和现有安装的卷标识。本机重打包后为 71,278,592 字节。独立解包后逐簇比对内核，并与已出图的 51699676487 版本核对 UEFI、DTB、图形组件、Data 种子和其余 FAT 内容。三项内核参数长度依次为 962、996 和 996 字节。横屏尚待实机验证。
+[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 使用 Xcode 26.3 和现有安装的卷标识。本机重打包后为 71,278,592 字节。独立解包后逐簇比对内核，并与已出图的 51699676487 版本核对 UEFI、DTB、图形组件、Data 种子和其余 FAT 内容。三项内核参数长度依次为 962、996 和 996 字节。机主已在横屏下登录原账户，照片显示 Finder、Dock 和系统设置，未确认选的是第 2 项还是第 3 项。首次进入桌面看到 WindowServer 意外退出提示，尚未核实对应崩溃时间。
 
 [e207848](https://github.com/GZX0/nx729j-macos/commit/e207848e63aa0ae2b6a35efe789efd378915d244) 新增三种手动启动模式。[5b754e8](https://github.com/GZX0/nx729j-macos/commit/5b754e85ada0f199c8a02bf0344f736bab54d07e) 修复了 Apple Clang 在计算单指 HID 描述符长度时的编译错误。用 `--pe-nx-landscape` 单独打包。[脚本](../scripts/nx729j-ufs-report.py)检查内核中的横屏标记、FAT32 目录项和两份簇链，只在原菜单已占用的两个簇内扩展配置文件。三项均保留已有 Data，使用 `nx-touch=2 buttons=2 wifi=0 adsp=0`，没有初始化选项。
 
@@ -81,6 +83,22 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 第 3 项在满屏、同尺寸提交时一对一旋转像素。第 2 项使用最近邻将画面按 31/22 放大，细字可能有锯齿。macOS 还能自行选择界面缩放。两项的[联合测试](../tests/nx729j_landscape_host.cpp)把桌面坐标编码为像素，再把每个面板像素中心模拟为 GT9916R 输入。用 32768 档归一化坐标映射回桌面，原生档应逐像素相符，放大档各轴最多差一个逻辑像素。此测试不含 WindowServer 和真实触摸噪声。
 
 [显示驱动](../package/LegacyDisplayProbe.cpp)和[内屏触摸设备](../package/NxTouchScreen.inc)共用方向判断。内屏须为未旋转的 1116 × 2480、32 位固件帧缓冲，且关闭 GPU 复制和 DPU 直扫。[CPU 复制](../package/NxLandscape.h)负责旋转和缩放，保持面板时序与物理映射不变。[触点报告](../package/NxScreenReport.h)同步交换 HID 物理宽高，按归一化坐标 `(y, 32767 - x)` 上报。抬手和取消复用最后的位置。检查日志时，`NXLAND mode=1` 表示选择了横屏路径，具体尺寸看 `desktop`，面板仍应为 `panel=1116x2480`。`valid=1` 和 `NXTOUCH screen event bound=1` 分别表示尺寸检查和事件服务绑定成功，触点精度仍需实测。
+
+### 全面屏和桌面检查
+
+红魔 8 Pro 使用屏下摄像头。旧版 `kernel.macho.adt` 的 `/product/partially-occluded-display` 继承了笔记本配置，值为 1。相机启动参数 `cam=0` 与屏幕遮挡属性独立。参考 [Vermeer 的改动](https://github.com/yalei16/UniXNU-vermeer/commit/9ce4802881ba79e05f4123e4a88ca06e40cae0e1)，新构建从板级配置中删除该属性。复用旧启动包时，[重打包脚本](../scripts/nx729j_cutout.py)核对目录、双份 FAT、原始摘要和所有节点，仅从 product 删除这一项。属性数从 38 变为 37，文件从 19,024 缩至 18,984 字节，簇链不变，保留 OLED、圆角和机型。另有 [OPPO 平板记录](https://github.com/ly666hhh/Mac27-for-OPPOpad5pro/blob/68fded2cd204e7ae1731ea6cb89cc43ab0a7fd1c/patches/kernel/0015-a840-notchless-product.patch#L4-L10)显示将属性置零后仍有遮蔽。需实机核实菜单栏中部是否恢复显示，并复测触控。
+
+[内核 fd5467a](https://github.com/GZX0/nx729j-macos/commit/fd5467a847e64f414aca64a099aa6c4df9df3807)增加只读的 `kern.nx`。用 `--pe-nx-hardware` 打包后，手动选择第 2 项 **macOS - large + HW check**。这项在原放大横屏参数上只替换四项，使用 `wifi=1 adsp=1 log-wifi=1 log-audio=1`，保留 `log-sys=1 audio=0 cam=0`，不启动蓝牙控制器、DSP 或音频服务。无线和 ADSP 采样只读取启动时遗留的状态。系统仍正常写 Data，预留区仍会记录本次启动日志。
+
+进入桌面后在终端执行 `sysctl kern.nx`，无需管理员权限。只保留五行数字报告，避开其他终端内容。可在开发机上用 `python3 scripts/nx729j-status.py status.txt` 离线解码。
+
+- `writes`、`errors` 和 `read_errors` 分别是本次启动的 Data 写入、持久化错误和 UFS 块失败计数。看不到块错误也不能证明账户服务工作正常。
+- `adsp st=2` 表示完成调查。负数表示失败，核对 `err`。共享内存中的项目存在不代表电池服务已就绪。未知电量不能当作零电量。
+- `wcn st=2` 才有有效的时钟和引脚快照。后三组数字依次为 GPIO76–79、80–83、94–96 的复用配置和输入输出位。若处于外设复用模式，不能单靠 GPIO 位推断供电状态。此版不提供无线连接或电量图标。
+
+### 账户与 Data
+
+现有账户能登录，改密时报过含 general 的错误，新建用户也无法正常登录。[Apple 的 passwd](https://github.com/apple-oss-distributions/system_cmds/blob/408bba7453608006b89772db185defbac8fe2fd0/passwd/pam_passwd.c#L44-L73)调用 PAM，[OpenDirectory 模块](https://github.com/apple-oss-distributions/pam_modules/blob/a8705983365bdb9b5c6c1ff5fd55c321dc01deec/modules/pam_opendirectory/pam_opendirectory.m#L382-L411)可能返回 PAM_ABORT，对应 [general failure](https://github.com/apple-oss-distributions/OpenPAM/blob/4109ed3e83de0ff27e0e5b8a2be9cf911ffda483/openpam/lib/pam_strerror.c#L154-L155)。该描述不足以判断具体原因。[UniXNU 账户问题记录](https://github.com/UniXNU/UniXNU/pull/429)包含相同症状。保留现有账户和钥匙串。这里的内核更新不改认证配置、不重置密码，也不重新生成 Data。
 
 ### 下一步的硬件依赖
 

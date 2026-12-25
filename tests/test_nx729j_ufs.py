@@ -552,6 +552,40 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                              "wifi=0", "adsp=0", f"log={logged}", f"nx-run={logged+1}"} <= tokens)
             self.assertLessEqual(len(entry["args"].encode()), 1000)
 
+    def test_hardware_survey_changes_only_large_landscape(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True,
+                    panel=True, no_camera=True, timesync=True, metal=True, one_ring=True, nx_gpu=True,
+                    nx_touch=True, nx_screen=True, nx_keys=True, nx_fence=True)
+        raw = self.raw.ljust(3840)
+        with self.assertRaisesRegex(ValueError, "landscape profile"):
+            make(raw, None, False, False, nx_hardware=True, **opts)
+        opts["nx_landscape"] = True
+        expected = tomllib.loads(make(raw, None, False, False, **opts).decode())
+        large = expected["entry"][1]
+        before = large["args"]
+        large["title"] = "macOS - large + HW check"
+        large["args"] = (before.replace("wifi=0", "wifi=1").replace("adsp=0", "adsp=1")
+                         .replace("log-gpu=1", "log-wifi=1").replace("log-display=1", "log-audio=1"))
+        menu = make(raw, None, False, False, nx_hardware=True, **opts)
+        self.assertEqual(len(menu), 3840)
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        self.assertEqual(len(large["args"].encode()), 995)
+        self.assertTrue({"wifi=1", "adsp=1", "audio=0", "cam=0", "log-wifi=1", "log-audio=1",
+                         "log-sys=1", "nx-touch=2", "buttons=2", "nx-panel=3", "data-persist=2",
+                         "usb=0", "platform-sleep=0"} <= set(large["args"].split()))
+        for arg in ("data-reset=1", "autoreset=1", "wifi=2", "wifi-aj=1", "battery=1", "adsp=2",
+                    "bluetooth=1", "awdl=1", "log-wifi=1", "log-audio=1", "adsp-fw=1"):
+            if arg not in ("log-wifi=1", "log-audio=1"):
+                self.assertNotIn(arg, menu.decode().split())
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                self.tools["hardware_args"](before + " " + arg)
+        for arg in ("adsp=0", "wifi=0", "cam=0", "nx-panel=3", "log=1", "log-display=1"):
+            with self.subTest(missing=arg), self.assertRaises(ValueError):
+                self.tools["hardware_args"](" ".join(a for a in before.split() if a != arg))
+        with self.assertRaisesRegex(ValueError, "fullscreen needs"):
+            self.tools["update_prefix"](b"", b"", "", nx_fullscreen=True)
+
     def test_nx_touch_profiles_check_kernel_before_repacking(self):
         main = self.tools["main"]
         base = (b"NXRUN ms=\0nx-run\0SHLOG001\0log-reserve\0NXLOG ms=\0NXFRAME valid=\0NXDISP kext=\0"
@@ -568,6 +602,10 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         keys_kernel = kernel + b"".join(k + b"\0" for k in keys)
         fence_kernel = keys_kernel + b"NXFENCE start mode=%u\0"
         landscape_kernel = fence_kernel + b"NXLAND mode=%u\0_nx_legacy_landscape\0"
+        hardware_markers = (b"NXADSP survey", b"NXWCN uart14", b"NX729J data writes=", b"_nx_bt_uart_pins",
+                            b"_nx_wcn_pins", b"log-audio", b"_sheng_wifi_probe", b"_native_wifi_stats",
+                            b"log-wifi", b"[wifi] st=%d v8=")
+        hardware_kernel = landscape_kernel + b"".join(k + b"\0" for k in hardware_markers)
 
         def run(option, image):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -576,10 +614,11 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                     patch.dict(main.__globals__, update_prefix=stop_before_repack):
                 main()
 
-        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape):
+        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_landscape, image == landscape_kernel)
+            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel))
+            self.assertEqual(nx_fullscreen, image == hardware_kernel)
             raise RuntimeError("kernel checks passed")
 
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
@@ -592,6 +631,14 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-fence", fence_kernel)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-landscape", landscape_kernel)
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-hardware", hardware_kernel)
+        for marker in hardware_markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                run("--pe-nx-hardware", hardware_kernel.replace(marker, b"missing"))
+        for arg in (b"wifi=2", b"wifi-aj=1", b"bluetooth=1", b"adsp=2", b"battery=1"):
+            with self.subTest(arg=arg), self.assertRaises(ValueError):
+                run("--pe-nx-hardware", hardware_kernel + arg)
         with self.assertRaisesRegex(ValueError, "GPU wait"):
             run("--pe-nx-landscape", landscape_kernel.replace(b"NXFENCE start", b"unavailable"))
         for marker in (b"NXLAND mode=", b"_nx_legacy_landscape\0"):

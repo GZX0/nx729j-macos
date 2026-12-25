@@ -262,7 +262,8 @@ def extend_landscape_menu(fat):
     struct.pack_into("<I", fat, entry+28, new)
 
 
-def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False):
+def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False, nx_fullscreen=False):
+    require(not nx_fullscreen or nx_landscape, "fullscreen needs the NX729J landscape profile")
     fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
@@ -270,11 +271,29 @@ def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_lan
     replace_kernel(fat, kernel, digest, zap=zap)
     if nx_landscape:
         extend_landscape_menu(fat)
+    if nx_fullscreen:
+        cutout = runpy.run_path(str(Path(__file__).with_name("nx729j_cutout.py")))
+        cutout["remove_nx_cutout"](fat)
     return bytes(fat)
 
 
+def hardware_args(line):
+    """Sample inherited WCN/ADSP state without enabling the controllers."""
+    tokens = line.split()
+    changes = {"wifi=0": "wifi=1", "adsp=0": "adsp=1",
+               "log-gpu=1": "log-wifi=1", "log-display=1": "log-audio=1"}
+    baseline = {"audio=0", "cam=0", "usb=0", "nx-touch=2", "buttons=2", "nx-panel=3",
+                "platform-sleep=0", "log=1", "log-sys=1", "data-persist=2"}
+    keys = [arg.partition("=")[0] for arg in tokens]
+    require(baseline.union(changes) <= set(tokens) and len(keys) == len(set(keys))
+            and not {"battery", "bluetooth", "awdl", "data-reset", "autoreset", "log-audio", "log-wifi"} & set(keys)
+            and not any(k.startswith(("wifi-", "bluetooth-", "adsp-", "battery-")) for k in keys),
+            "unexpected NX729J hardware survey baseline")
+    return " ".join(changes.get(arg, arg) for arg in tokens)
+
+
 def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch, nx_wcn,
-                     nx_screen=False, nx_keys=False, nx_fence=False, nx_landscape=False):
+                     nx_screen=False, nx_keys=False, nx_fence=False, nx_landscape=False, nx_hardware=False):
     """Keep the camera disabled and reserve logging for manual comparison entries."""
     label = "macOS - no camera"
     switches = {}
@@ -348,8 +367,13 @@ def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_g
 
         if nx_landscape:
             require({"wifi=0", "adsp=0"} <= set(normal.split()), "unexpected landscape peripheral settings")
+            large = panel_mode(test, 3)
+            large_title = "macOS - large landscape"
+            if nx_hardware:
+                large = hardware_args(large)
+                large_title = "macOS - large + HW check"
             return [("xnu", "macOS - portrait", panel_mode(normal, 2)),
-                    ("record", "macOS - large landscape", panel_mode(test, 3)),
+                    ("record", large_title, large),
                     ("native", "macOS - native landscape", panel_mode(test, 4))]
         test = panel_mode(test, 2)
         label, test_label = "macOS - touch and keys", "macOS - GPU wait log"
@@ -372,7 +396,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
-                 nx_landscape=False):
+                 nx_landscape=False, nx_hardware=False):
+    require(not nx_hardware or nx_landscape, "hardware survey needs the NX729J landscape profile")
     require(not nx_landscape or nx_fence, "landscape needs the NX729J GPU wait profile")
     require(not nx_fence or nx_keys, "GPU wait needs the NX729J side key profile")
     require(not nx_keys or nx_screen, "side keys need the NX729J direct touch profile")
@@ -473,7 +498,7 @@ autoload=false
                                     if no_camera:
                                         entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables,
                                                                    nx_gpu, nx_touch, nx_wcn, nx_screen, nx_keys,
-                                                                   nx_fence, nx_landscape)
+                                                                   nx_fence, nx_landscape, nx_hardware)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -576,9 +601,18 @@ def main():
                             help="NX729J touch and side keys with GPU completion wait in the logging entry")
     comparison.add_argument("--pe-nx-landscape", type=Path, metavar="MBN",
                             help="NX729J portrait or logged large/native landscape with GPU wait, touch and keys")
+    parser.add_argument("--nx-fullscreen", action="store_true",
+                        help="remove the MacBook cutout from the pinned ADT with --pe-nx-landscape")
+    comparison.add_argument("--pe-nx-hardware", type=Path, metavar="MBN",
+                            help="fullscreen landscape with read-only WCN/ADSP samples in the large entry only")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_hardware:
+        args.pe_nx_landscape = args.pe_nx_hardware
+        args.nx_fullscreen = True
+    if args.nx_fullscreen and not args.pe_nx_landscape:
+        parser.error("--nx-fullscreen requires --pe-nx-landscape or --pe-nx-hardware")
     if args.pe_nx_landscape:
         args.pe_nx_fence = args.pe_nx_landscape
     if args.pe_nx_fence:
@@ -625,7 +659,8 @@ def main():
                           metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
                           nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn),
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
-                          nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape))
+                          nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
+                          nx_hardware=bool(args.pe_nx_hardware))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -674,7 +709,12 @@ def main():
         if args.pe_nx_landscape:
             require(b"NXLAND mode=" in kernel and b"_nx_legacy_landscape\0" in kernel,
                     "missing NX729J landscape display or touch support")
-        if args.pe_nx_wcn:
+        if args.pe_nx_hardware:
+            require(all(k in kernel for k in (b"NXADSP survey", b"NXWCN uart14", b"NX729J data writes=",
+                                               b"_nx_bt_uart_pins\0", b"_nx_wcn_pins\0", b"log-audio\0"))
+                    and not any(k in kernel for k in (b"adsp=2", b"battery=1", b"bluetooth=1")),
+                    "missing NX729J board status or unexpected hardware defaults")
+        if args.pe_nx_wcn or args.pe_nx_hardware:
             require(all(k in kernel for k in (b"_sheng_wifi_probe\0", b"_native_wifi_stats\0", b"log-wifi\0",
                                                b"[wifi] st=%d v8="))
                     and not any(k in kernel for k in (b"wifi-aj=1", b"wifi=2", b"wifi=3", b"wifi=4", b"wifi=5")),
@@ -686,7 +726,7 @@ def main():
                     "unexpected NX729J GPU kernel options")
         replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
                                     zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None,
-                                    nx_landscape=bool(args.pe_nx_landscape))
+                                    nx_landscape=bool(args.pe_nx_landscape), nx_fullscreen=args.nx_fullscreen)
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
