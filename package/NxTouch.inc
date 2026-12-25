@@ -46,7 +46,14 @@ static bool analogSupply() {
         (rd32(base, l.irq_status) & (1u << tcs))) return false;
     for (unsigned i = 0; i < n; ++i) wr32(base, writes[i].offset, writes[i].value);
     for (unsigned i = 0; i < 2500; ++i) {
-        if ((rd32(base, l.irq_status) & (1u << tcs)) && (rd32(base, offset + l.status) & 1u)) {
+        // APPS leaves the shared TCS2 interrupt masked. Match the CPU
+        // governor's completion check without enabling an unhandled IRQ.
+        bool done = (rd32(base, offset + l.status) & 1u) != 0;
+        if (done && !(rd32(base, l.irq_status) & (1u << tcs))) {
+            for (unsigned c = 0; c < 3; ++c)
+                if (!(rd32(base, offset + c * l.cmd_stride + l.cmd_data + 4) & (1u << 16))) done = false;
+        }
+        if (done) {
             n = qcom_rpmh_finish(&l, tcs, writes, 24);
             for (unsigned j = 0; j < n; ++j) wr32(base, writes[j].offset, writes[j].value);
             return n != 0;
@@ -121,6 +128,7 @@ static void run(void *, wait_result_t) {
     if (!snapshot(*s) || !enable(*s)) { error(native_touch_error); return; }
     step(3);
     constexpr unsigned hz = 1000000;
+    s->spi.poll_only = 1; // No SE interrupt handler is installed in this path.
     if (!openBus(*s, hz) || !configureClock(*s, hz)) { error(native_touch_error); return; }
     s->spi.poll_limit = 20000;
     s->tx = static_cast<uint8_t *>(IOMallocData(2 * 1032));

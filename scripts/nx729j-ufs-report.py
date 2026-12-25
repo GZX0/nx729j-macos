@@ -249,7 +249,7 @@ def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None):
     return bytes(fat)
 
 
-def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu):
+def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu, nx_touch):
     """Both entries keep the camera disabled. Only the second writes a log."""
     label = "macOS - no camera"
     switches = {}
@@ -291,13 +291,21 @@ def graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_g
                     tokens.extend(("log-gpu=1", "log-display=1", "log-sys=1"))
         return " ".join(switches.get(arg, arg) for arg in tokens) + " nx-panel=1 cam=0"
 
-    return [("xnu", label, arguments(common)), ("record", label + " log", arguments(logged))]
+    test = arguments(logged)
+    if nx_touch:
+        # Keep the first entry as the graphics control. The new switch
+        # selects the Goodix transport exclusively, even on mixed profiles.
+        require(test.split().count("touch=0") == 1 and "log=1" in test.split(), "unexpected touch baseline")
+        test = " ".join("nx-touch=1" if a == "touch=0" else a for a in test.split())
+    return [("xnu", label, arguments(common)), ("record", "macOS - GT9916R log" if nx_touch else label + " log", test)]
 
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
-                 no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False):
+                 no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
+                 nx_touch=False):
+    require(not nx_touch or nx_gpu, "Goodix test requires the NX729J GPU profile")
     require(not nx_gpu or (one_ring and not cpu_tables), "NX729J GPU needs the single ring control")
     require(not cpu_tables or one_ring, "CPU table switching comparison needs one ring")
     require(not one_ring or metal, "GPU queue comparison needs Metal")
@@ -390,7 +398,8 @@ autoload=false
                                         logged = " ".join(tokens)
                                         title = "macOS - text only log"
                                     if no_camera:
-                                        entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables, nx_gpu)
+                                        entries = graphics_entries(common, logged, timesync, metal, one_ring, cpu_tables,
+                                                                   nx_gpu, nx_touch)
                                     else:
                                         entries[1] = ("record", title, logged)
                         else:
@@ -483,7 +492,11 @@ def main():
     comparison.add_argument("--pe-cpu-tables", action="store_true", help="one ring with GPU-idle CPU switching of per-process page tables")
     comparison.add_argument("--pe-nx-gpu", type=Path, metavar="MBN",
                             help="one ring with the original NX729J A740 ZAP file and separate GPU/display log slots")
+    comparison.add_argument("--pe-nx-touch", type=Path, metavar="MBN",
+                            help="NX729J GPU plus a GT9916R pointer in the manual logging entry only")
     args = parser.parse_args()
+    if args.pe_nx_touch:
+        args.pe_nx_gpu = args.pe_nx_touch
     if args.pe_cpu_tables or args.pe_nx_gpu:
         args.pe_one_ring = True
     if args.pe_one_ring:
@@ -518,7 +531,7 @@ def main():
                           burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel,
                           no_display=args.pe_no_display, no_camera=args.pe_no_camera, timesync=args.pe_timesync,
                           metal=args.pe_metal, one_ring=args.pe_one_ring, cpu_tables=args.pe_cpu_tables,
-                          nx_gpu=bool(args.pe_nx_gpu))
+                          nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -549,6 +562,10 @@ def main():
             require(b"gpu-preempt\0" in kernel and b"gpu-dcvs=1 " not in kernel, "unexpected GPU options")
         if args.pe_cpu_tables:
             require(b"gpu-ttbr\0" in kernel and b"awdl=1" not in kernel, "unexpected GPU or AWDL options")
+        if args.pe_nx_touch:
+            require(all(k in kernel for k in (b"nx-touch\0", b"NXTOUCH GT9916R ready", b"_nx_touch_begin\0",
+                                               b"_nx_touch_mouse_update\0", b"[nx touch] step=", b"NX729J Touch Mouse")),
+                    "missing GT9916R, HID pointer or touch log support")
         if args.pe_nx_gpu:
             require(all(k in kernel for k in (b"log-gpu\0", b"log-display\0", b"log-sys\0",
                                                b"_native_adreno_zap_image\0", b"_native_gpu_zap\0"))

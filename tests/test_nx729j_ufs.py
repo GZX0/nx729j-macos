@@ -383,6 +383,24 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertNotIn(b"data-reset", result)
         self.assertEqual(result.count(b"cam=0"), 2)
 
+    def test_touch_changes_only_the_logging_entry(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True, timesync=True, metal=True, one_ring=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_touch=True, **opts)
+        opts["nx_gpu"] = True
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        entry = expected["entry"][1]
+        entry["title"] = "macOS - GT9916R log"
+        entry["args"] = entry["args"].replace("touch=0", "nx-touch=1")
+        result = tomllib.loads(make(self.raw, None, False, False, nx_touch=True, **opts).decode())
+        self.assertEqual(expected, result)
+        self.assertLessEqual(len(entry["args"].encode()), 1000)
+        self.assertTrue({"log=1", "log-sys=1", "nx-touch=1", "cam=0", "usb=0", "gpu-power=9",
+                         "gpu-preempt=0", "data-persist=2"} <= set(entry["args"].split()))
+        self.assertFalse(any(t.startswith(("touch=", "data-reset=", "autoreset=")) for t in entry["args"].split()))
+
     def test_vendor_firmware_is_a_unique_full_constant_data_object(self):
         replace = self.tools["with_nx729j_zap"]
         size = self.tools["ZAP_BYTES"]

@@ -232,7 +232,8 @@ void native_hid_input_probe(void) {
     if(native_hid_stage)return;
     native_hid_stage=1;
     native_hid_load_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOHIDFamily");
-    if(!native_hid_load_status)
+    // 26C5035r already provides IOHIDEventDriver in IOHIDFamily.
+    if(!native_hid_load_status && nx!=1)
         native_hid_matching_load_status=OSKext::loadKextWithIdentifier("com.apple.iokit.IOHIDEventDriver",
             true,false,kOSKextExcludeNone,kOSKextExcludeNone,nullptr);
     native_hid_stage=2;
@@ -256,7 +257,7 @@ void native_hid_input_probe(void) {
             OSSafeReleaseNULL(match);
         }
         native_hid_stage = 3;
-        IOLog("NXTOUCH HID status=%d driver=%d class=%u\n", status, native_hid_matching_load_status, native_hid_class_sizes[4]);
+        IOLog("NXTOUCH HID status=%d class=%u\n", status, native_hid_class_sizes[4]);
         nx_touch_begin(status);
         return;
     }
