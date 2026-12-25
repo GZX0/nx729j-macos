@@ -45,6 +45,13 @@
 
 extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 
+#if defined(NX729J_WCN) && NX729J_WCN
+// GPIO76..79, config[9:0] | IO[1:0] << 16. Valid at native_wifi_stats[0] == 2.
+extern "C" { volatile uint32_t nx_bt_uart_pins[4]; }
+// GPIO80..83, 94..96 in the same format, latched before stage 2.
+extern "C" { volatile uint32_t nx_wcn_pins[7]; }
+#endif
+
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
 // [3] GDSC, [4] halt bits (bit i set: branch i of kBranches is off), [5] GPIO 80 | 82 << 8 | 94 << 16 (bit 0 input level, bit 1 output),
 // [6] PARF LTSSM, [7] root port vendor/device, [8] link control/status, [9] PARF PHY control.
@@ -1765,13 +1772,19 @@ void nxWcnThread(void *, wait_result_t) {
     const auto p = nx_wcn::sample(pins.va);
     release(pins);
     release(gcc);
+    for (unsigned i = 0; i < 4; ++i) nx_bt_uart_pins[i] = p.uart[i].packed();
+    const nx_wcn::Pin board[] = {p.wlanEn, p.btEn, p.btSw, p.wlanSw, p.perst, p.clkreq, p.wake};
+    for (unsigned i = 0; i < 7; ++i) nx_wcn_pins[i] = board[i].packed();
     native_wifi_stats[5] = p.legacyWord();
-    native_wifi_stats[0] = 2;
+    __atomic_store_n(&native_wifi_stats[0], 2u, __ATOMIC_RELEASE);
     // Separate from the fixed [wifi] PE record. Each pair is TLMM config / IO.
     IOLog("NXWCN cfg/io wlan_en80=%03x/%x bt_en81=%03x/%x bt_sw82=%03x/%x wlan_sw83=%03x/%x\n",
           p.wlanEn.cfg, p.wlanEn.io, p.btEn.cfg, p.btEn.io, p.btSw.cfg, p.btSw.io, p.wlanSw.cfg, p.wlanSw.io);
     IOLog("NXWCN cfg/io perst94=%03x/%x clkreq95=%03x/%x wake96=%03x/%x gdsc=%x off=%x\n",
           p.perst.cfg, p.perst.io, p.clkreq.cfg, p.clkreq.io, p.wake.cfg, p.wake.io, gdsc, off);
+    IOLog("NXWCN uart14 cfg/io cts76=%03x/%x rts77=%03x/%x tx78=%03x/%x rx79=%03x/%x\n",
+          p.uart[0].cfg, p.uart[0].io, p.uart[1].cfg, p.uart[1].io,
+          p.uart[2].cfg, p.uart[2].io, p.uart[3].cfg, p.uart[3].io);
 }
 #endif
 

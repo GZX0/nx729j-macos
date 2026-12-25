@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The audio DSP (ADSP, LPASS) of the sheng board: boot argument adsp=1 surveys what the boot stages left (SMEM partition and items,
-// the DSP's SMP2P state, the AOSS mailbox, the RSC, the command database) and writes nothing; adsp=2 starts the DSP and brings up
+// the DSP's SMP2P state, the AOSS mailbox and the RSC) and writes nothing; adsp=2 starts the DSP and brings up
 // GLINK so the battery manager (PMIC GLINK) and the audio services (GPR) can talk to it.
 //
 // Sheng devicetree facts (NX729J carveouts in NxAdspLayout.h): PAS id 1 for adsp.mbn in adspslpi 0x9ea00000 + 0x4680000 and id 36 for
@@ -191,7 +191,16 @@ int allocItem(uint16_t item, uint32_t size) {
 }
 volatile uint8_t *item(uint16_t id, uint32_t *size) {
     uint32_t at = 0, bytes = 0;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!gSmem.base || !gPart.offset || !gPart.size || gPart.offset > gSmem.size ||
+        gPart.size > gSmem.size - gPart.offset) return nullptr;
+#endif
     if (qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) return nullptr;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (at < gPart.offset || at - gPart.offset >= gPart.size || bytes > gPart.size - (at - gPart.offset)) return nullptr;
+    // The SMP2P core reads 32-bit words and can inspect all 16 entries.
+    if (id == kItemIn && ((at & 3u) || bytes < QCOM_SMP2P_ITEM_BYTES)) return nullptr;
+#endif
     if (size) *size = bytes;
     return gSmemW.va + at;
 }
@@ -210,18 +219,23 @@ void readCrashReason() {
 }
 
 // ---- the survey (adsp=1 and the first step of 2): reads only ----
-void survey() {
+int survey() {
     int32_t bits = 0;
-    if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart)) {
+    gPart = {};
+    const int partition = qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart);
+    volatile uint8_t *in = nullptr;
+    if (!partition) {
         bits |= 1 << 8;
-        const uint16_t ids[5] = {kItemIn, kItemOut, kItemGlinkDesc, kItemGlinkTx, kItemGlinkRx};
-        for (unsigned i = 0; i < 5; ++i) if (item(ids[i], nullptr)) bits |= 1 << i;
+        in = item(kItemIn, nullptr);
+        if (in) bits |= 1;
+        const uint16_t ids[] = {kItemOut, kItemGlinkDesc, kItemGlinkTx, kItemGlinkRx};
+        for (unsigned i = 0; i < 4; ++i) if (item(ids[i], nullptr)) bits |= 2 << i;
     }
     QcomSmemPartition global;
     if (!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_GLOBAL, QCOM_SMEM_HOST_GLOBAL, &global)) bits |= 1 << 9;
     native_adsp_stats[4] = bits;
     native_adsp_stats[3] = -1;
-    if (volatile uint8_t *in = item(kItemIn, nullptr)) {
+    if (in) {
         QcomSmp2p view = {};
         view.in = reinterpret_cast<volatile uint32_t *>(in);
         view.local_pid = 0; view.remote_pid = kRemotePid;
@@ -232,8 +246,38 @@ void survey() {
     native_adsp_stats[5] = (rd(gAoss, 0) == 0x4d41494cu ? 1 : 0) << 12 | (rd(gAoss, 0xc) == up) << 8 | (rd(gAoss, 0x24) == up) << 9 |
                            (rd(gAoss, 0x14) == up) << 10 | (rd(gAoss, 0x2c) == up) << 11;
     native_adsp_stats[6] = (int32_t)rd(gRsc, 0);
+#if !defined(NX729J_ADSP) || !NX729J_ADSP
     readCrashReason();
+#endif
+    return partition;
 }
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// adsp=1 uses only inherited state. Do not map the mutex, IPCC doorbells,
+// firmware or any writable region, and never copy a DSP crash string.
+void nxSurvey() {
+    constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
+    native_adsp_stats[3] = -1;
+    if (!mapWindow(gSmemW, kSmem, kSmemSize, options) || !mapWindow(gAoss, kAoss, 0x400, options) ||
+        !mapWindow(gRsc, kRscDrv, sizeof(uint32_t), options)) {
+        fail(StMapped, -12);
+    } else {
+        gSmem = {gSmemW.va, (uint32_t)kSmemSize};
+        stage(StMapped);
+        const int rc = survey();
+        if (rc) fail(StSurveyed, rc);
+        else stage(StSurveyed);
+    }
+    gSmem = {};
+    gPart = {};
+    unmap(gRsc);
+    unmap(gAoss);
+    unmap(gSmemW);
+    IOLog("NXADSP survey stage=%d err=%d slave=%d items=%x aoss=%x rsc=%x\n",
+          native_adsp_stats[0], native_adsp_stats[1], native_adsp_stats[3], unsigned(native_adsp_stats[4]),
+          unsigned(native_adsp_stats[5]), unsigned(native_adsp_stats[6]));
+}
+#endif
 
 void service(uint32_t bits);
 
@@ -678,6 +722,10 @@ void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "adsp");
     unsigned mode = 0;
     PE_parse_boot_argn("adsp", &mode, sizeof mode);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (mode == 1) {nxSurvey(); return;}
+    if (mode != 2) return;
+#endif
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
@@ -686,7 +734,11 @@ void adspThread(void *, wait_result_t) {
     gSmem = {gSmemW.va, (uint32_t)kSmemSize};
     gLayout = qcom_rsc_layout(rd(gRsc, 0));
     stage(StMapped);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (const int rc = survey()) {fail(StSurveyed, rc); return;}
+#else
     survey();
+#endif
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
@@ -742,7 +794,13 @@ extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
-    gClientLock = IOLockAlloc();
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (mode > 2) return;
+    const bool clients = mode == 2;
+#else
+    const bool clients = true;
+#endif
+    if (clients) gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Sheng registers its full power source here. NX729J registers its
@@ -750,6 +808,6 @@ extern "C" void sheng_adsp_probe(void) {
         if (sheng_battery_probe) sheng_battery_probe();
     }
     thread_t thread = nullptr;
-    if (!gClientLock || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
+    if ((clients && !gClientLock) || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
     thread_deallocate(thread);
 }

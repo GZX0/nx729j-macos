@@ -13,26 +13,51 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 
 @unittest.skipUnless(CXX, "a C++17 compiler is required for ADSP tests")
 class Adsp(unittest.TestCase):
+    def compile_host(self, folder, cores):
+        compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+        options = dict(cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
+        flags = [*compiler, "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-I", folder, "-I", PACKAGE]
+        objects = []
+        for name in cores:
+            obj = Path(folder) / (name + ".o")
+            subprocess.run([*flags, "-x", "c", "-std=c11", "-c", PACKAGE / (name + ".c"), "-o", obj], **options)
+            objects.append(obj)
+
+        def run(name, board, args=(), extra=()):
+            exe = Path(folder) / (name + (".exe" if os.name == "nt" else ""))
+            subprocess.run([*flags, "-std=c++17", "-fno-exceptions", "-fno-rtti", "-nostdinc++", *extra,
+                            f"-DNX729J_ADSP={board}", ROOT / f"tests/{name}.cpp", *objects, "-o", exe], **options)
+            subprocess.run([exe, *args], timeout=20, **options)
+        return run
+
+    def test_survey(self):
+        source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
+
+        def block(begin, end):
+            start = source.index(begin)
+            return source[start:source.index(end, start)]
+
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            # Use the actual board entry, mode dispatch and survey against
+            # synthetic mappings and the production SMEM/SMP2P parsers.
+            parts = (block("volatile uint8_t *item(", "void readCrashReason("),
+                     block("int survey()", "void service(uint32_t bits);"),
+                     block("void adspThread(", "}  // namespace"),
+                     source[source.index('extern "C" void sheng_adsp_probe('):])
+            (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
+            (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
+            run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p"))
+            run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
+
     def test_carveouts_and_sources(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
         start = source.index("int openFirmware(")
         end = source.index("void shutdownDsp(", start)
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             (Path(folder) / "NxAdspSources.inc").write_text(source[start:end], encoding="utf-8")
-            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
-            options = dict(cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
-            flags = [*compiler, "-Wall", "-Wextra", "-Werror", "-I", folder, "-I", PACKAGE]
-            objects = []
-            for name in ("FatVolume", "QcomMdt"):
-                obj = Path(folder) / (name + ".o")
-                subprocess.run([*flags, "-x", "c", "-std=c11", "-c", PACKAGE / (name + ".c"), "-o", obj], **options)
-                objects.append(obj)
+            run = self.compile_host(folder, ("FatVolume", "QcomMdt"))
             for board in (0, 1):
                 with self.subTest(nx729j=board):
-                    exe = Path(folder) / ("test.exe" if os.name == "nt" else "test")
-                    subprocess.run([*flags, "-std=c++17", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
-                                    f"-DNX729J_ADSP={board}", ROOT / "tests/nx729j_adsp_host.cpp", *objects,
-                                    "-o", exe], **options)
                     modem = os.environ.get("NX729J_ADSP_MODEM")
                     args = [Path(modem).resolve()] if board and modem else []
-                    subprocess.run([exe, *args], timeout=20, **options)
+                    run("nx729j_adsp_host", board, args)

@@ -611,7 +611,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
     if MACOS and stem in ('AdspProbe', 'BatteryProbe'):
         extra += ('-DNX729J_ADSP=1',)
-    if MACOS and stem == 'WifiProbe':
+    if MACOS and stem in ('WifiProbe', 'BluetoothProbe'):
         extra += ('-DNX729J_WCN=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))

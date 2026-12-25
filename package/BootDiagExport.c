@@ -532,6 +532,47 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLF
             d_mic_diag);
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Read with "sysctl kern.nx" from the on-screen keyboard. Only latched
+// numeric samples. No device I/O, user records, network IDs or log data.
+extern volatile uint32_t nx_bt_uart_pins[4] __attribute__((weak_import));
+extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
+extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
+extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
+extern volatile uint64_t native_ufs_block_failures __attribute__((weak_import));
+static int nx_board_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_wifi_stats || !&nx_bt_uart_pins || !&nx_wcn_pins || !&native_adsp_stats ||
+      !&native_data_persist_writes || !&native_data_persist_errors || !&native_ufs_block_failures)
+    return ENOTSUP;
+  char text[448];
+  uint32_t pins[11] = {0};
+  const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
+  if (w == 2) {
+    for (unsigned i = 0; i < 4; ++i) pins[i] = nx_bt_uart_pins[i];
+    for (unsigned i = 0; i < 7; ++i) pins[i + 4] = nx_wcn_pins[i];
+  }
+  const volatile int32_t *a = native_adsp_stats;
+  static const char fmt[] BDE_DC =
+      "NX729J data writes=%llu errors=%llu read_errors=%llu\n"
+      "adsp st=%d err=%d slave=%d items=%x aoss=%x rsc=%x\n"
+      "wcn st=%d gdsc=%x off=%x\n"
+      "bt76-79 %x %x %x %x\n"
+      "wcn80-83 %x %x %x %x  pcie94-96 %x %x %x";
+  const int n = snprintf(text, sizeof text, fmt,
+      (unsigned long long)native_data_persist_writes, (unsigned long long)native_data_persist_errors,
+      (unsigned long long)native_ufs_block_failures,
+      a[0], a[1], a[0] ? a[3] : -1, (unsigned)a[4], (unsigned)a[5], (unsigned)a[6],
+      w, w == 2 ? native_wifi_stats[3] : 0u, w == 2 ? native_wifi_stats[4] : 0u,
+      pins[0], pins[1], pins[2], pins[3], pins[4], pins[5], pins[6], pins[7], pins[8], pins[9], pins[10]);
+  if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_board[] BDE_DC = "NX729J storage counters and inherited ADSP and WCN state";
+SYSCTL_PROC(_kern, OID_AUTO, nx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nx_board_status, "A",
+            d_nx_board);
+#endif
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
 extern char native_wifi_note[128][112] __attribute__((weak_import));

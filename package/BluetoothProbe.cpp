@@ -481,7 +481,7 @@ void sleepResumeOnWorker() {
 IONotifier *gBtSleepNotifier;
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t);
 #endif
-void worker(void *,wait_result_t) {
+[[maybe_unused]] void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"bluetooth");
     struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
     if (bt.log >= 3) {
@@ -616,7 +616,7 @@ int processSeen(struct proc *process,void *found) {
     for(unsigned i=0;name && i<2;i++)if(!strcmp(name,names[i]))static_cast<int *>(found)[i]=proc_pid(process);
     return 0;
 }
-void processWatch(void *,wait_result_t) {
+[[maybe_unused]] void processWatch(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"sheng-bluetooth-procs");
     for(;;) {
         int found[2]={0,0};
@@ -631,6 +631,13 @@ void processWatch(void *,wait_result_t) {
 extern "C" void sheng_bluetooth_probe(void) {
     unsigned enabled=0;
     if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;
+#if defined(NX729J_WCN) && NX729J_WCN
+    // No NX729J controller bring-up yet. Stop before publishing an address or
+    // starting the sheng worker, which configures DMA before voting for power.
+    // Only the wifi=1 observer samples the UART pins, through TLMM.
+    native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOTSUP;
+    native_bluetooth_stats[0]=3;
+#else
     uint32_t expected=0;if(!__atomic_compare_exchange_n(&bt.started,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))return;
     native_bluetooth_stats[0]=1;
     if(!address()){native_bluetooth_stats[0]=3;native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOENT;return;}
@@ -640,4 +647,5 @@ extern "C" void sheng_bluetooth_probe(void) {
     if(kernel_thread_start(worker,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
     else native_bluetooth_stats[0]=3;
     if(bt.log>=2 && kernel_thread_start(processWatch,nullptr,&thread)==KERN_SUCCESS)thread_deallocate(thread);
+#endif
 }

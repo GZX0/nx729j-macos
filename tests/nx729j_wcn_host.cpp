@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -19,10 +20,24 @@ static uint32_t gccRegs[0x80000 / 4], tlmmRegs[0x64000 / 4], rootRegs[0x3000 / 4
 static uint32_t savedGcc[0x80000 / 4], savedTlmm[0x64000 / 4];
 static unsigned stage, starts, maps, releases, failMap, macs, powers, lines;
 static bool present, failThread;
-static char logLines[2][128];
+static char logLines[3][128];
+static unsigned allocations, logQueries, btWorkers, watchers;
+static volatile uint64_t native_bluetooth_stats[32];
+struct { uint32_t started; unsigned log; } bt;
+char *native_bluetooth_boot_text;
+bool address() { ++macs; return true; }
+void *IOMallocData(size_t) { ++allocations; return nullptr; }
+void worker(void *, wait_result_t) { ++btWorkers; }
+void processWatch(void *, wait_result_t) { ++watchers; }
 
 bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
-    assert(!strcmp(arg, "wifi") && length == sizeof *value);
+    assert(length == sizeof *value);
+    if (!strcmp(arg, "log-bluetooth")) {
+        ++logQueries;
+        *value = 2;
+        return true;
+    }
+    assert(!strcmp(arg, "wifi") || !strcmp(arg, "bluetooth"));
     *value = stage;
     return present;
 }
@@ -39,7 +54,7 @@ void thread_set_thread_name(thread_t, const char *) {}
 void publishMac() { ++macs; }
 void bringUp(Window &, Window &) { ++powers; }
 void IOLog(const char *format, ...) {
-    assert(lines < 2);
+    assert(lines < 3);
     va_list args;
     va_start(args, format);
     int n = vsnprintf(logLines[lines], sizeof logLines[0], format, args);
@@ -55,11 +70,11 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits opts = kIOM
         assert(opts == (kIOMapReadOnly | kIOMapInhibitCache));
         assert(maps <= 2);
         if (maps == 1) assert(base == 0x100000 && size == sizeof gccRegs);
-        else assert(base == 0xf150000 && size == 0x14000);
+        else assert(base == 0xf14c000 && size == 0x18000);
     } else assert(opts == kIOMapInhibitCache);
     if (maps == failMap) return false;
     if (base == 0x100000) w.va = gccRegs;
-    else if (base == 0xf150000) w.va = tlmmRegs + 0x50000 / 4;
+    else if (base == 0xf14c000) w.va = tlmmRegs + 0x4c000 / 4;
     else if (base == 0xf100000) w.va = tlmmRegs;
     else {
         assert(base == 0x1c00000 || base == 0x60000000);
@@ -76,13 +91,44 @@ void release(Window &w) {
 
 static void reset() {
     for (auto &v : native_wifi_stats) v = 0;
+    for (auto &v : native_bluetooth_stats) v = 0;
+#if NX729J_WCN
+    for (auto &v : nx_bt_uart_pins) v = 0;
+    for (auto &v : nx_wcn_pins) v = 0;
+#endif
+    bt = {};
+    allocations = logQueries = btWorkers = watchers = 0;
     starts = maps = releases = failMap = macs = powers = lines = 0;
     present = true;
     failThread = false;
     stage = 1;
 }
 
+static void checkBluetooth() {
+    const unsigned args[] = {0, 1, 2, UINT32_MAX};
+    for (unsigned value : args) {
+        reset();
+        stage = value;
+        present = false;
+        sheng_bluetooth_probe();
+        assert(!starts && !macs && !native_bluetooth_stats[0]);
+        present = true;
+        sheng_bluetooth_probe();
+        sheng_bluetooth_probe();
+        if (NX729J_WCN || !value) {
+            assert(!bt.started && !logQueries && !allocations && !macs && !starts && !btWorkers && !watchers);
+            assert(!maps && !powers && !lines && !native_wifi_stats[0]);
+            assert(native_bluetooth_stats[0] == (value ? 3u : 0u));
+            assert((int64_t)native_bluetooth_stats[1] == (value ? -ENOTSUP : 0));
+        } else {
+            assert(bt.started && macs == 1 && logQueries == 1 && allocations == 1);
+            assert(starts == 2 && btWorkers == 1 && watchers == 1);
+        }
+    }
+}
+
 int main() {
+    checkBluetooth();
     reset();
     present = false;
     sheng_wifi_probe();
@@ -95,6 +141,9 @@ int main() {
         sheng_wifi_probe();
     }
     assert(!starts && !maps && !lines && !native_wifi_stats[0]);
+#if NX729J_WCN
+    for (auto v : nx_bt_uart_pins) assert(!v);
+#endif
     reset();
     failThread = true;
     sheng_wifi_probe();
@@ -105,6 +154,9 @@ int main() {
         sheng_wifi_probe();
         assert((int32_t)native_wifi_stats[0] == -1 && maps == failure && releases == maps && !lines);
         for (unsigned i = 1; i < 29; ++i) assert(!native_wifi_stats[i]);
+#if NX729J_WCN
+        for (auto v : nx_bt_uart_pins) assert(!v);
+#endif
     }
     if (!NX729J_WCN) {
         reset();
@@ -120,9 +172,9 @@ int main() {
 
     gccRegs[0x52008 / 4] = 0x52;
     gccRegs[0x52000 / 4] = 0x11223344;
-    const unsigned pins[] = {80, 81, 82, 83, 94, 95, 96};
-    const unsigned io[] = {1, 0, 2, 3, 3, 0, 1};
-    for (unsigned i = 0; i < 7; ++i) {
+    const unsigned pins[] = {80, 81, 82, 83, 94, 95, 96, 76, 77, 78, 79};
+    const unsigned io[] = {1, 0, 2, 3, 3, 0, 1, 3, 2, 0, 1};
+    for (unsigned i = 0; i < sizeof pins / sizeof pins[0]; ++i) {
         unsigned at = pins[i] * 0x1000 / 4;
         tlmmRegs[at] = 0xfffffc00u | (0x200 + i);
         tlmmRegs[at + 1] = 0xfffffffcu | io[i];
@@ -141,8 +193,15 @@ int main() {
         assert(native_wifi_stats[3] == (powered << 31) && native_wifi_stats[4] == (powered ? 0u : 0x204u));
         assert(native_wifi_stats[5] == 0x030201);
         for (unsigned i = 6; i < 29; ++i) assert(!native_wifi_stats[i]);
-        assert(lines == 2);
+        assert(lines == 3);
         assert(strstr(logLines[0], "wlan_en80=200/1 bt_en81=201/0 bt_sw82=202/2 wlan_sw83=203/3"));
         assert(strstr(logLines[1], "perst94=204/3 clkreq95=205/0 wake96=206/1"));
+        assert(!strcmp(logLines[2], "NXWCN uart14 cfg/io cts76=207/3 rts77=208/2 tx78=209/0 rx79=20a/1\n"));
+#if NX729J_WCN
+        const uint32_t expected[] = {0x30207, 0x20208, 0x00209, 0x1020a};
+        static_assert(sizeof nx_bt_uart_pins == sizeof expected);
+        for (unsigned i = 0; i < 4; ++i) assert(nx_bt_uart_pins[i] == expected[i]);
+        for (unsigned i = 0; i < 7; ++i) assert(nx_wcn_pins[i] == ((0x200 + i) | (io[i] << 16)));
+#endif
     }
 }

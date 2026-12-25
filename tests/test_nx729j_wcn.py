@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -23,17 +24,30 @@ class WcnProbe(unittest.TestCase):
         constants = part("constexpr uint64_t kGcc =", "struct Window {")
         # Several GCC and PCIe constants are only used by the full driver.
         constants = constants.replace("constexpr ", "[[maybe_unused]] constexpr ")
-        code = (constants + part("uint32_t pinWord(", "bool waitClear(")
+        bluetooth = (ROOT / "package/BluetoothProbe.cpp").read_text(encoding="utf-8")
+        code = (part('extern "C" void native_wifi_logf(', "// [0] stage")
+                + constants + part("uint32_t pinWord(", "bool waitClear(")
                 + part("void sampleGcc(", "}  // namespace")
-                + part('extern "C" void sheng_wifi_probe(', "// ---- The charger PMIC"))
+                + part('extern "C" void sheng_wifi_probe(', "// ---- The charger PMIC")
+                + bluetooth[bluetooth.index('extern "C" void sheng_bluetooth_probe('):])
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             (Path(folder) / "WcnProbe.inc").write_text(code, encoding="utf-8")
             compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
-            exe = Path(folder) / ("wcn.exe" if os.name == "nt" else "wcn")
             for board in (1, 0):
                 with self.subTest(NX729J_WCN=board):
+                    exe = Path(folder) / (f"wcn-{board}.exe" if os.name == "nt" else "wcn")
                     subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                                     "-fno-exceptions", "-fno-rtti", "-nostdinc++", f"-DNX729J_WCN={board}",
                                     "-I", folder, "-I", ROOT / "package", ROOT / "tests/nx729j_wcn_host.cpp",
                                     "-o", exe], check=True, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
                     subprocess.run([exe], check=True, cwd=folder, timeout=10)
+                    if os.name == "nt":
+                        # Windows can hold the executable briefly after process exit.
+                        for attempt in range(10):
+                            try:
+                                exe.unlink()
+                                break
+                            except PermissionError:
+                                if attempt == 9:
+                                    raise
+                                time.sleep(0.1)
