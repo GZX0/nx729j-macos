@@ -1,0 +1,9 @@
+--- a/osfmk/arm64/start.s
++++ b/osfmk/arm64/start.s
+@@ -240,5 +240,5 @@
+  * during CPU bootstrap (see cpu.c).
+  */
+-	.align 12, 0
++	.p2alignl 12, 0
+ 	.global	EXT(LowExceptionVectorBase)
+ LEXT(LowExceptionVectorBase)
