@@ -1,6 +1,102 @@
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
-@@ -2601,10 +2601,22 @@
+@@ -786,8 +786,70 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+         return false;
+ #endif
+     }
++    // NX729J uses a single CPU-copied GOP buffer. A Metal swap can arrive
++    // when the producer is scheduled, before the pixels are readable.
++    // These fields are zeroed by IOKit. The existing stop/cancel paths own
++    // fenceTimer and invalidate fenceFor under the display work loop.
++    bool nxCpuFence;
++    uint64_t nxGeneration;
++    unsigned nxChecked,nxWaits,nxFallbacks,nxMaxUs;
++    static void nxCpuFired(OSObject *owner,IOTimerEventSource *source) {
++        auto *d=static_cast<NativeLegacyDisplay *>(owner);
++        if(!d->nxCpuFence || source!=d->fenceTimer || !d->fenceFor || !d->transferred)return;
++        const auto *head=d->pendingSwapRequest();
++        if(head!=d->fenceFor || !d->isValidated(head) || d->validatedMachAt(head)!=d->nxGeneration)
++            d->fenceFor=nullptr;
++        d->transferred=false;
++        d->kickSwapQueue();
++    }
++    bool nxCpuReady(const OriginalLegacySwapRequest *request) {
++        const uint64_t generation=validatedMachAt(request);
++        if(fenceFor!=request || nxGeneration!=generation) {
++            fenceFor=request;nxGeneration=generation;
++            fenceCaptured=false;fenceTarget=0;fenceSince=0;
++            ++nxChecked;
++        }
++        // Take one global prefix per request. Do not chase later submissions
++        // or mix a ring-local completion with a global target on retry.
++        uint32_t submitted=0,retired=0,detail[3]={};
++        const bool known=native_adreno_fences_detail(&submitted,&retired,detail);
++        if(known && !fenceCaptured) {fenceTarget=submitted;fenceCaptured=true;}
++        const bool ready=known && (!fenceTarget || int32_t(retired-fenceTarget)>=0);
++        const bool cpuOnly=!known && !fenceCaptured && detail[2]==0;
++        const uint64_t now=nowUs();
++        const uint64_t elapsed=fenceSince?now-fenceSince:0;
++        const bool fallback=!ready && !cpuOnly;
++        if(fallback && elapsed<50000 && fenceTimer->setTimeoutUS(200)==kIOReturnSuccess) {
++            if(!fenceSince) {fenceSince=now;++nxWaits;stat(6);}
++            transferred=true;
++            return false;
++        }
++        // A failed timer or a stuck provider must not strand the queue.
++        // Use the old copy path and report it separately from completion.
++        if(fallback)++nxFallbacks;
++        if(elapsed>nxMaxUs)nxMaxUs=unsigned(elapsed);
++        if(nxChecked==1 || !(nxChecked&127) || (fenceSince && nxWaits==1) ||
++           (fallback && (nxFallbacks<=3 || !(nxFallbacks&127))))
++            IOLog("NXFENCE frames=%u waits=%u fallback=%u max_us=%u state=%u target=%u done=%u\n",
++                  nxChecked,nxWaits,nxFallbacks,nxMaxUs,detail[2],fenceTarget,retired);
++        fenceFor=nullptr;
++        return true;
++    }
+     void startDirect() {
+         unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
++        unsigned panel=0,gpu=0;
++        nxCpuFence=false;
++        if(!mode && primary && PE_parse_boot_argn("nx-panel",&panel,sizeof(panel)) && panel==2 &&
++           PE_parse_boot_argn("fb-gpu",&gpu,sizeof(gpu)) && !gpu) {
++            nxChecked=nxWaits=nxFallbacks=nxMaxUs=0;
++            IOWorkLoop *loop=getWorkLoop();
++            if(loop && &native_adreno_fences_detail)
++                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::nxCpuFired);
++            nxCpuFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
++            if(!nxCpuFence) {OSSafeReleaseNULL(fenceTimer);}
++            IOLog("NXFENCE start enabled=%u poll_us=200 limit_us=50000\n",unsigned(nxCpuFence));
++            return;
++        }
+         if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
+         IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
+         mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
+@@ -1649,6 +1711,7 @@ public:
+             d->scanReturn.reset();
+             d->snapshotPin.cancelPendingWork();
+             d->directOn=false;
++            d->nxCpuFence=false;
+             if(d->backendActive) {
+                 if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
+                     if(ops->stop)ops->stop(ops->context);
+@@ -1886,6 +1949,7 @@ public:
+         }
+         const bool nativeFull=native_legacy_is_full_rect(srcRect,width,height) &&
+             native_legacy_is_full_rect(dstRect,width,height) && surfW>=width && surfH>=height;
++        if(nxCpuFence && !nxCpuReady(request))return;
+         // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
+         // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
+         if(!gpuBypass) {
+@@ -2133,6 +2197,8 @@ public:
+     // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
+     // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
+     bool cancelSwapsAfterTimeout() override {
++        if(nxCpuFence && fenceFor)
++            IOLog("NXFENCE slot470 during wait frames=%u target=%u\n",nxChecked,fenceTarget);
+         native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
+         disarmFenceWatch();
+         if(fenceTimer)fenceTimer->cancelTimeout();
+@@ -2601,10 +2667,22 @@ public:
          NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
          const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
          OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
@@ -8,7 +104,7 @@
 +        // contract, with no start(), registration, or panel hardware access.
 +        unsigned nxPanel=0;
 +        if(!object && loaded==kOSReturnSuccess &&
-+           PE_parse_boot_argn("nx-panel",&nxPanel,sizeof(nxPanel)) && nxPanel==1) {
++           PE_parse_boot_argn("nx-panel",&nxPanel,sizeof(nxPanel)) && (nxPanel==1 || nxPanel==2)) {
 +            object=OSMetaClass::allocClassWithName("AppleDisplay");
 +            const bool compatible=object && object->metaCast("IODisplay");
 +            IOLog("NXPANEL AppleDisplay alloc=%u compatible=%u\n",
@@ -24,7 +120,7 @@
              const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
              display->setProperty("IODisplayEDID",edid);
              display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
-@@ -2612,6 +2624,11 @@
+@@ -2612,6 +2690,11 @@ public:
              display->setName("NativeDisplay");
              attached=display->attach(self);
          }

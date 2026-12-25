@@ -451,7 +451,36 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             self.assertTrue({"nx-touch=2", f"buttons={2*index}", f"log={index}"} <= set(tokens))
             self.assertLessEqual(len(entry["args"].encode()), 1000)
 
-    def test_screen_and_side_keys_cli_check_kernel_before_repacking(self):
+    def test_fence_changes_only_panel_mode_besides_logging(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True,
+                    panel=True, no_camera=True, timesync=True, metal=True, one_ring=True, nx_gpu=True,
+                    nx_touch=True, nx_screen=True)
+        with self.assertRaisesRegex(ValueError, "side key profile"):
+            make(self.raw, None, False, False, nx_fence=True, **opts)
+        opts["nx_keys"] = True
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, nx_fence=True, nx_wcn=True, **opts)
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        normal, record, _ = expected["entry"]
+        normal["title"] = "macOS - touch and keys"
+        normal["args"] = normal["args"].replace("buttons=0", "buttons=2")
+        record["title"] = "macOS - GPU wait log"
+        record["args"] = record["args"].replace("nx-panel=1", "nx-panel=2")
+        menu = make(self.raw, None, False, False, nx_fence=True, **opts)
+        self.assertEqual(len(menu), len(self.raw))
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        groups = {"log-gpu=1", "log-display=1", "log-sys=1"}
+        for index, entry in enumerate((normal, record)):
+            tokens = set(entry["args"].split())
+            self.assertTrue({"nx-touch=2", "buttons=2", f"nx-panel={index+1}", f"log={index}",
+                             f"nx-run={index+1}", "gpu-metal=1", "fb-gpu=0", "dpu-scanout=0"} <= tokens)
+            self.assertEqual(tokens & groups, groups if index else set())
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+        self.assertEqual([t for t in normal["args"].split() if not t.startswith(("log", "nx-run=", "nx-panel="))],
+                         [t for t in record["args"].split() if not t.startswith(("log", "nx-run=", "nx-panel="))])
+
+    def test_nx_touch_profiles_check_kernel_before_repacking(self):
         main = self.tools["main"]
         base = (b"NXRUN ms=\0nx-run\0SHLOG001\0log-reserve\0NXLOG ms=\0NXFRAME valid=\0NXDISP kext=\0"
                 b"NXPANEL AppleDisplay\0nx-panel\0after_x2=\0_sheng_camera_probe\0_qcom_camera_probe\0cam\0"
@@ -465,6 +494,7 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         kernel = base + b"".join(k + b"\0" for k in markers)
         keys = (b"_nx_keys_sample", b"_nx_buttons_begin", b"NX729J Side Keys", b"NXKEYS ready")
         keys_kernel = kernel + b"".join(k + b"\0" for k in keys)
+        fence_kernel = keys_kernel + b"NXFENCE start mode=%u\0"
 
         def run(option, image):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -484,6 +514,14 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-screen", kernel)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-keys", keys_kernel)
+        with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
+            run("--pe-nx-fence", fence_kernel)
+        with self.assertRaisesRegex(ValueError, "GPU wait"):
+            run("--pe-nx-fence", keys_kernel)
+        with self.assertRaisesRegex(ValueError, "side key"):
+            run("--pe-nx-fence", fence_kernel.replace(b"NXKEYS ready", b"unavailable"))
+        with self.assertRaisesRegex(ValueError, "direct touch"):
+            run("--pe-nx-fence", fence_kernel.replace(b"_nx_screen_update\0", b"unavailable"))
         with self.assertRaisesRegex(ValueError, "side key"):
             run("--pe-nx-keys", kernel)
         for key in markers + (b"_nx_touch_mouse_update", b"_native_gpu_zap"):

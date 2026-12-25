@@ -21,12 +21,14 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ## 触摸和无线分开验证
 
-沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。第 1 项都关闭无线和日志，仅直触测试菜单的第 1 项保留触控板。保留原来已出图、已验证触控板的镜像，以便回退到旧内核。
+沿用上面的原始启动包、Data 和本机签名的 GPU 固件。为每个试验选一个新输出文件，将最后的 `--pe-nx-gpu` 换成下表中的一个选项。第 1 项均关闭无线和日志。保留原来已出图、已验证触控板和直接点按的镜像，以便回退到旧内核。
 
 | 重打包参数 | 手动选择第 2 项 | 验证范围 |
 | --- | --- | --- |
 | `--pe-nx-touch ../a740_zap.mbn` | macOS - GT9916R log | 需要 [4ed8375](https://github.com/GZX0/nx729j-macos/commit/4ed83756f5a28185a0d7da0b3042dd6135bd4d1d) 或兼容内核。单指滑动控制相对指针，轻点在指针位置单击。保留 `wifi=0`。 |
-| `--pe-nx-screen ../a740_zap.mbn` | macOS - direct touch log | 实验性内屏直触，使用绝对坐标。第 1 项 macOS - touchpad 可切回相对指针。两项均保留 `wifi=0`。 |
+| `--pe-nx-screen ../a740_zap.mbn` | macOS - direct touch log | 内屏直触，使用绝对坐标。第 1 项 macOS - touchpad 可切回相对指针。两项均保留 `wifi=0`。 |
+| `--pe-nx-keys ../a740_zap.mbn` | macOS - touch and keys log | 直触和三个实体键，双音量键短按调出辅助功能快捷键。第 1 项 macOS - direct touch 关闭实体键和快捷键。 |
+| `--pe-nx-fence ../a740_zap.mbn` | macOS - GPU wait log | 两项都开直触和侧键。第 1 项 macOS - touch and keys 使用原显示路径。第 2 项在 CPU 读画面前检查 GPU 完成进度，记录 `NXFENCE`。 |
 | `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 旧图形内核可用。只开启 `wifi=1`、`log-wifi=1`，关闭 GPU 统计以腾出参数空间。保持 `touch=0`，不连接无线网络。 |
 
 ### 内置触摸
@@ -39,7 +41,35 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 直触参考[一加平板的事件服务绑定](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/board/erhai/touch/Nt36536.cpp#L534)和 [UniXNU 的内屏标识](https://github.com/UniXNU/ShengHidInput/blob/57ad33add7ec79c129c0c657307e009c2f09ff3a/NativeHidInput.cpp#L481)。[触点报告](../package/NxScreenReport.h)使用 HID Digitizer / Touch Screen，按竖屏将两轴分别映射为 0 至 32767。十个固定槽位保留各自的触点编号。异常时取消并释放触点，等待手指全部离开。驱动只给自己的事件服务设置与内屏相同的 `displayUUID`。诊断计数不含坐标或屏幕标识。
 
-验证时先直接点右上角网络图标，再点空白处关闭菜单，最后点密码框。观察是否在手指位置响应、有无偏移或轴向颠倒。键盘能否出现需单独记录。驱动不模拟键盘，不自动登录。
+[构建 51783075845](https://github.com/GZX0/nx729j-macos/actions/runs/51783075845) 的第 2 项已在这台手机上验证。机主确认登录画面能在手指落点直接点按，点密码框没有自动弹出键盘。PE 两次读取一致。第 10 秒的采样已进入阶段 11，最后一份采样在第 50 秒，383 帧、0 个坏帧、301 次成功上报，GPU 挂起和重启均为 0。尚未验证多指手势和桌面登录。选择重设密码后记录到 launchd 的关机流程，记录结束前未见内核崩溃。没有证据证明已进入恢复环境或已更改密码。
+
+### 侧键和辅助功能
+
+仅在 `nx-touch=2 buttons=2` 时启动[侧键轮询](../package/NxButtonPoll.inc)。参考[红魔主线 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L84)和[现有驱动](../package/ButtonProbe.cpp)。PMK8550 PON 的 RT_STS 位 7 和 6 分别是电源键和音量减，PM8550 GPIO6 的位 0 低有效表示音量加。通过 SPMI 观察窗口读取，不配置 PMIC 中断、PDC 或平台休眠。连续八次读取失败停止轮询，直触保持独立。
+
+登录画面出现后先松开所有按键，再同时按住音量加减约 0.2 秒，随后一起松开。[按键过滤器](../package/NxKeyFilter.h)要求两个按键相隔不超过 120 毫秒，重叠至少 40 毫秒，700 毫秒内完全松开。夹按电源键、读取错误或长按都会取消快捷键。[独立 HID 设备](../package/NxSideKeys.inc)只发送一次 Option + Command + F5 及其释放，不输入密码。面板打开后用手指选择[辅助功能键盘](https://support.apple.com/zh-cn/guide/mac-help/mchlc74c1c9f/mac)。登录窗口允许的选项受系统配置影响。
+
+单按侧键走 Consumer Control，电源键不延长按压时间。试验保留 `audio=0 adsp=0 platform-sleep=0`。不要同时按住双音量键插拔 USB 或开机。
+
+[构建 51788094584](https://github.com/GZX0/nx729j-macos/actions/runs/51788094584) 已验证音量键响应和双音量键调出辅助功能面板。面板与壁纸快速交替，未验证键盘选择、密码输入、实际音量变化或休眠唤醒。遇到强烈闪烁请停止观看。
+
+### 登录画面闪烁
+
+Linux PE 双读一致。保留的两条辅助功能快捷键成功记录相隔约 176 秒，无法解释几秒内多次交替。WindowServer 在关机阶段正常退出。最后一份统计有 2546 次有效提交、2546 次 CPU 复制和 2546 次回收，没有空白帧请求、硬件翻页或 GPU 挂起记录。复制完成计数不能说明复制时源画面已经画完。
+
+[固定版本的显示驱动](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp#L1918)在直接扫描输出时等待 GPU。红魔当前使用 `fb-gpu=0 dpu-scanout=0`，由 CPU 把单层图像复制到固件帧缓冲。[实验补丁](../patches/nx729j-display.patch)保留 AppleDisplay 回退和原缓存刷新，仅在内屏 `nx-panel=2` 启用复制前等待。它按交换请求及验证时间固定第一次查询到的全局提交序号，后来的提交不延长目标。GPU 尚未发布且没有捕获目标时，早期画面直接复制。遇到锁忙或未完成，工作循环定时器每 200 微秒重查，达到 50 毫秒或定时失败后退回原复制路径。不开 DPU 直扫或硬件背光。
+
+先确认 `NXFENCE start enabled=1`。统计中 `frames` 为检查次数，`waits` 为进入等待的请求数，`fallback` 统计超时或定时失败，`max_us` 为最长等待时间。若出现 `NXFENCE slot470 during wait`，需分开核对[上游 macOS 时序查询与队列清理的修复](https://github.com/UniXNU/GopFramebuffer/commit/c24022f03d812b2d7637825fe3e91896d6bba100)。此试验保留原队列接口。等待 GPU 只能改善复制前的源画面一致性，无法保证复制过程与面板刷新同步。
+
+### 下一步的硬件依赖
+
+| 功能 | 红魔硬件与现有代码 | 验证顺序 |
+| --- | --- | --- |
+| 电量与充电状态 | [设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L987)指定 NX729J 的 ADSP 固件。[电池服务](../package/BatteryProbe.cpp)依赖 DSP 的 PMIC GLINK。 | 先核对预留区和本机固件。[ADSP 探测](../package/AdspProbe.cpp)的 1 档只检查继承状态，2 档才会加载固件并启动通信。 |
+| 音频 | 红魔使用 [WCD9385 与 TFA98xx](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L755)。[现有平板音频路径](../package/AudioProbe.cpp)针对六个 CS35L43 功放。 | 先验证 ADSP 和音频服务，再核对耳机、麦克风和功放路由。保留功放关闭。 |
+| 屏幕亮度 | [红魔面板](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1098)是 RM692H0 OLED。[平板亮度驱动](../package/AppleARMBacklight.cpp)写两颗 KTZ8866 的 I²C 寄存器。 | 核对当前面板和原厂 DSI 亮度控制指令。保留 `backlight=0`。 |
+
+对本机 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。原厂 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。实体键镜像保留 `adsp=0`。在启动 DSP 前应按红魔预留区约束加载范围，核对每一段和本机固件来源，避免回落到平板固件。
 
 ### WCN7850 与远程调试
 
