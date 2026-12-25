@@ -74,6 +74,34 @@ class Reader(unittest.TestCase):
         self.assertEqual([c.args[0] for c in link.write.call_args_list],
                          [b"window\n", b"messages\n", b"status\n", b"messages\n"])
 
+    def test_verified_capture_compares_the_header_and_ring(self):
+        header = b"NXPE messages 135168\n"
+        data = prefix(b"same")
+        for pos in (16, 4096, len(data) - 1, None):
+            link = Mock()
+            link.read_until.return_value = b"NXPE window shlog\n"
+            second = bytearray(data)
+            if pos is not None:
+                second[pos] ^= 1
+            link.read.side_effect = [header + data, header + second]
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / "verified.txt"
+                if pos is None:
+                    reader["collect"](link, output, verify=True)
+                    self.assertEqual(output.read_bytes(), b"same")
+                else:
+                    with self.assertRaises(ValueError):
+                        reader["collect"](link, output, verify=True)
+                    self.assertFalse(output.exists())
+            self.assertEqual(link.read.call_count, 2)
+
+    def test_verification_requires_a_log(self):
+        link = Mock()
+        link.read_until.return_value = b"NXPE window zero\n"
+        with self.assertRaises(ValueError):
+            reader["collect"](link, None, verify=True)
+        link.read.assert_not_called()
+
     def test_refusal_never_retried_or_saved(self):
         link = Mock()
         link.read_until.return_value = b"NXPE window shlog\n"

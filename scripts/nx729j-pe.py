@@ -48,7 +48,7 @@ def status(link):
     return int(match[3]), match[2] == b"matched"
 
 
-def collect(link, out):
+def read_prefix(link):
     result = ask(link, b"window")
     if result not in (b"NXPE window zero\n", b"NXPE window nonzero\n",
                       b"NXPE window shlog\n", b"NXPE window unreadable\n"):
@@ -73,7 +73,20 @@ def collect(link, out):
         link.reset_input_buffer()
         if not status(link)[1]:
             raise ValueError("userdata unavailable during retry")
-    summary, msg = decode(frame[len(header):])
+    return frame[len(header):]
+
+
+def collect(link, out, verify=False):
+    data = read_prefix(link)
+    if data is None:
+        if verify:
+            raise ValueError("no PE log to verify")
+        return
+    summary, msg = decode(data)
+    if verify:
+        if read_prefix(link) != data:
+            raise ValueError("PE log changed or second read failed")
+        print("PE verified two identical full reads")
     print(summary, "message bytes", len(msg))
     if out:
         with out.open("xb") as f:
@@ -88,10 +101,11 @@ def main():
     parser.add_argument("--wait", type=int, default=30, help="seconds for USB discovery")
     parser.add_argument("--observe", type=int, default=0, help="seconds to poll Linux uptime")
     parser.add_argument("--out", type=Path, help="new private msgbuf file, outside the repository")
+    parser.add_argument("--verify", action="store_true", help="require two identical reads of header and message buffer")
     parser.add_argument("--fastboot", action="store_true", help="request bootloader reboot after checks")
     parser.add_argument("--fastboot-only", action="store_true", help="check identity and reboot without reading the log")
     args = parser.parse_args()
-    if args.fastboot_only and (args.out or args.observe or args.fastboot):
+    if args.fastboot_only and (args.out or args.observe or args.fastboot or args.verify):
         parser.error("--fastboot-only cannot be combined with capture or observation")
     until = time.monotonic() + args.wait
     while True:
@@ -118,8 +132,10 @@ def main():
             if now < last:
                 raise SystemExit("Linux uptime decreased")
             last = now
+        if args.verify and not matched:
+            raise ValueError("userdata unavailable for verification")
         if matched and not args.fastboot_only:
-            collect(link, args.out)
+            collect(link, args.out, args.verify)
         if args.fastboot or args.fastboot_only:
             if ask(link, b"fastboot") != b"NXPE reboot\n":
                 raise SystemExit("no reboot acknowledgement")
