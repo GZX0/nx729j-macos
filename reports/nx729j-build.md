@@ -53,6 +53,18 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 可用的 SSH 需要 macOS 获得可达地址、用户开启「系统设置 → 通用 → 共享 → 远程登录」并授权本机账户。仅在受信任的局域网中使用。SSH 可以在线查看服务、IORegistry 和用户态日志。内核集成在启动镜像中，修改后仍需重启。Linux PE 只能读取已保存的上一轮记录。
 
+在手机上的 macOS 已接入局域网、已验证主机密钥且已有密钥登录的情况下，可从电脑运行以下命令。将 `redmagic` 换成已有的 SSH 配置别名或主机名。
+
+```sh
+python scripts/nx729j-live.py --ssh unixnu@redmagic
+```
+
+[状态工具](../scripts/nx729j-live.py)不配置网络和远程登录，不自动接受主机密钥。目标端使用 macOS 系统命令，无需安装 Python。只返回数字，不输出 IP、网络名、进程列表或注册表原文。
+
+- `touch_mouse`、`hid_interface`、`hid_event_child` 依次看鼠标实例、其下的 HID 接口和常见事件服务。服务类名可能因系统版本变化，计数不代表光标一定可用。
+- `window_server`、`login_window`、`finder` 表示对应进程的数量，不能单独证明登录成功。
+- `active` 为 en0 的链路标记。`ipv4`、`ipv6` 排除回环和链路本地地址，地址存在也不能证明可以访问互联网。
+
 ## Linux 菜单测试
 
 运行 [package.yml](../.github/workflows/package.yml) 的 `menu` 目标，或按该作业的版本、目录和子模块清单准备四份 checkout。Ubuntu 24.04 使用 LLVM 18、mtools 和 dtc。这个目标只编译固件和打包诊断 FAT，无需 Apple 系统文件或平台标识。
