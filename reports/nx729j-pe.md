@@ -112,6 +112,22 @@ PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽�
 
 `--pe-no-camera` 在两个启动项中都指定 `nx-panel=1 cam=0`，第 1 项不写预留日志，第 2 项 **macOS - no camera log** 与 `--pe-panel` 第 2 项仅差标题和 `cam=0`。两项均保留已安装的 Data，没有初始化或定时重启。比较时记录 4.5 秒以后的进展、是否有有效帧和设备实际画面。即使能够启动，也不能据此定位到某个摄像头寄存器。
 
+## 关闭摄像头后的图形启动
+
+实机只修改 `--pe-panel` 第 2 项的摄像头开关后，屏幕连续刷新数分钟。PE 双读一致，写入器运行 **390 秒**，共 238 轮，零写入错误。128 KiB 消息环已覆盖启动开头，保留的 81 条 NXFRAME 采样均为零，最后一条 NXRUN 在 32.44 秒报告 158 个进程，读写错误均为零。这是首次持续跨过此前的复位时段。仍未看到图形。新编译的 [CameraProbe](../package/CameraProbe.cpp) 默认不创建工作线程，旧内核重打包时应明确使用带 `cam=0` 的菜单。不要在本机上启用平板摄像头。
+
+后续测试沿用相同内核、原系统卷、原安装种子和持久化 Data。构建方式见[重打包说明](nx729j-build.md)，最后一个模式参数使用下表中的一项。第 1 项关闭预留日志，第 2 项开启日志。两项都需要手动选择，保留 `nx-panel=1 cam=0`。有有效交换时显示驱动才接管文字控制台。
+
+| 模式 | 相对上一版的改动 | 目的 |
+| --- | --- | --- |
+| `--pe-no-camera` | 关闭摄像头工作线程 | 复查此前的复位窗口 |
+| `--pe-timesync` | 仅增加 `ethernet=1`，保持 `wifi=0 awdl=0 usb=0` | 让 [IOTimeSyncFamily 通过 en0 取得时钟标识](../package/ShengEthernet.cpp) |
+| `--pe-metal` | 恢复原包中完整的 373 项 NGPUADD2，并设置 `gpu-addon=1 gpu-power=9 gpu-metal=1` | 测试 [Adreno 740 硬件初始化和 Metal 发布](../package/GpuPowerProbe.cpp)，保留 GOP 输出及 CPU 拷贝 |
+
+TimeSync 版实测记录 518 秒、298 轮、零写入错误。可见 IOTimeSyncDaemonService 注册 WindowServer 和显示类型查询，保留的消息中有 14 条 WindowServer 以信号 6 退出。重复出现的 xpcproxy 状态 0x4e00 属于另一进程，无法据此推断具体失败服务。尚无证据能确定 WindowServer 终止的具体原因。
+
+Metal 版会访问 GPU 硬件并安装原包组件到 Data。它不会初始化 Data。回刷精简镜像只能切换启动参数和载荷，无法撤销已写进 Data 的文件。该模式保留 `gpu-dcvs=0 fb-gpu=0 dpu-scanout=0`，不启用平板的调频、硬件扫描输出和 USB 走线。测试时应留存已验证的无摄像头版本，设备异常发热或再次复位时停止测试。
+
 ## 参考
 
 - [红魔 8 Pro 主线 Linux 的板级设备树和引导代码](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)

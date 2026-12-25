@@ -288,6 +288,41 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             self.assertTrue({log, "cam=0", "nx-panel=1", "data-persist=2"} <= set(entry["args"].split()))
         self.assertNotIn(b"data-reset", result)
 
+    def test_timesync_only_enables_ethernet_for_the_clock(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True, panel=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, timesync=True, **opts)
+        opts["no_camera"] = True
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        for entry in expected["entry"][:2]:
+            entry["title"] = entry["title"].replace("no camera", "TimeSync")
+            entry["args"] = entry["args"].replace("ethernet=0", "ethernet=1")
+            self.assertTrue({"ethernet=1", "cam=0", "usb=0", "wifi=0", "awdl=0"} <= set(entry["args"].split()))
+        result = make(self.raw, None, False, False, timesync=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+
+    def test_metal_retains_gop_and_existing_data(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True,
+                    burst=True, panel=True, no_camera=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, metal=True, **opts)
+        opts["timesync"] = True
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        for entry in expected["entry"][:2]:
+            entry["title"] = entry["title"].replace("TimeSync", "Adreno 740")
+            for key, value in (("gpu-addon", 1), ("gpu-power", 9), ("gpu-metal", 1)):
+                entry["args"] = entry["args"].replace(key + "=0", f"{key}={value}")
+            self.assertTrue({"cam=0", "nx-panel=1", "ethernet=1", "gpu-power=9", "gpu-metal=1",
+                             "gpu-addon=1", "fb-gpu=0", "dpu-scanout=0", "gpu-dcvs=0",
+                             "data-persist=2", "apfs-boot-shim=1"} <= set(entry["args"].split()))
+        result = make(self.raw, None, False, False, metal=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+        self.assertNotIn(b"data-reset", result)
+        with self.assertRaises(ValueError):
+            make(self.raw.replace(b"fb-gpu=0", b"fb-gpu=1"), None, False, False, metal=True, **opts)
+
     def test_pe_burst_preserves_normal_entry_and_reservation(self):
         make = self.tools["console_menu"]
         opts = dict(shim=True, window=True, watchdog=True, progress=True)

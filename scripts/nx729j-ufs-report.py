@@ -84,8 +84,8 @@ def boot_args(raw):
     return " ".join(args)
 
 
-def shim_prefix(payload):
-    """Shrink only the pinned FAT32 kernel.macho.gpuaddon to its existing APFS helper."""
+def shim_prefix(payload, *, keep_addon=False):
+    """Validate the pinned FAT32 addon and optionally retain it alongside the APFS helper."""
     repack["check"]["check_chunks"](payload)
     fat = bytearray()
     for i in range(15):
@@ -115,6 +115,9 @@ def shim_prefix(payload):
             records.append(addon[pos:end])
         pos = end
     require(pos == size and len(records) == 1, "expected exactly one boot helper")
+    if keep_addon:
+        # Original FAT, including both tables and the directory size, untouched.
+        return bytes(fat)
     new_size = 24 + len(records[0])
     require(new_size <= 2048, "helper exceeds one FAT cluster")
     clusters = (size + 2047) // 2048
@@ -198,8 +201,8 @@ def write_kernel_extent(fat, kernel):
         fat[tail:tail+delta*cluster] = kernel[old:].ljust(delta*cluster, b"\0")
 
 
-def update_prefix(payload, kernel, digest):
-    fat = bytearray(shim_prefix(payload))
+def update_prefix(payload, kernel, digest, *, keep_addon=False):
+    fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
         fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
@@ -207,10 +210,34 @@ def update_prefix(payload, kernel, digest):
     return bytes(fat)
 
 
+def graphics_entries(common, logged, timesync, metal):
+    """Both entries keep the camera disabled. Only the second writes a log."""
+    label = "macOS - no camera"
+    switches = {}
+    if timesync:
+        # IOTimeSyncFamily derives the clock identifier from en0, even offline.
+        label = "macOS - TimeSync"
+        switches["ethernet=0"] = "ethernet=1"
+    if metal:
+        label = "macOS - Adreno 740"
+        switches.update({"gpu-addon=0": "gpu-addon=1", "gpu-power=0": "gpu-power=9", "gpu-metal=0": "gpu-metal=1"})
+
+    def arguments(line):
+        tokens = line.split()
+        required = {"wifi=0", "awdl=0", "usb=0", "gpu-dcvs=0", "fb-gpu=0", "dpu-scanout=0",
+                    "data-persist=2", "apfs-boot-shim=1", "smp=1", "memory-outside=0"}
+        require(required.union(switches) <= set(tokens), "unexpected graphics baseline")
+        return " ".join(switches.get(arg, arg) for arg in tokens) + " nx-panel=1 cam=0"
+
+    return [("xnu", label, arguments(common)), ("record", label + " log", arguments(logged))]
+
+
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
-                 no_camera=False):
+                 no_camera=False, timesync=False, metal=False):
+    require(not metal or timesync, "Metal needs the TimeSync source")
+    require(not timesync or no_camera, "TimeSync needs the camera disabled")
     require(not no_camera or panel, "camera isolation needs the AppleDisplay log")
     require(not no_display or (burst and not (single or wait or panel)), "display control needs its own SMP burst log")
     require(not panel or (burst and not single and not wait), "panel test needs its own SMP burst log")
@@ -287,15 +314,9 @@ autoload=false
                                         require("smp=1" in logged.split(), "missing SMP control")
                                         logged += " nx-wait=8"
                                         title = "macOS - wait 8s then boot"
-                                    if panel:
+                                    if panel and not no_camera:
                                         logged += " nx-panel=1"
                                         title = "macOS - AppleDisplay log"
-                                    if no_camera:
-                                        # The sheng camera worker runs 4.5 s after late probe,
-                                        # even when USB is disabled. Keep it off in both paths.
-                                        entries[0] = ("xnu", "macOS - no camera", common + " nx-panel=1 cam=0")
-                                        logged += " cam=0"
-                                        title = "macOS - no camera log"
                                     if no_display:
                                         tokens = logged.split()
                                         require(tokens.count("offline-legacy-register=1") == 1 and "vc-text=1" in tokens,
@@ -303,7 +324,10 @@ autoload=false
                                         tokens[tokens.index("offline-legacy-register=1")] = "offline-legacy-register=0"
                                         logged = " ".join(tokens)
                                         title = "macOS - text only log"
-                                    entries[1] = ("record", title, logged)
+                                    if no_camera:
+                                        entries = graphics_entries(common, logged, timesync, metal)
+                                    else:
+                                        entries[1] = ("record", title, logged)
                         else:
                             entries = [("xnu", "SMP - IRQ on CPU0", common + " armcpu-spi-cpu=0"),
                                        ("paced", "SMP - UFS paced", common + " native-ufs-wait=0")]
@@ -388,7 +412,13 @@ def main():
     comparison.add_argument("--pe-panel", action="store_true", help="like --pe-burst with the AppleDisplay fallback")
     comparison.add_argument("--pe-no-display", action="store_true", help="like --pe-burst without legacy display registration")
     comparison.add_argument("--pe-no-camera", action="store_true", help="AppleDisplay with the sheng camera worker disabled in both entries")
+    comparison.add_argument("--pe-timesync", action="store_true", help="add the en0 clock source to both no-camera entries, radios off")
+    comparison.add_argument("--pe-metal", action="store_true", help="TimeSync with the original GPU addon and Adreno 740 Metal service")
     args = parser.parse_args()
+    if args.pe_metal:
+        args.pe_timesync = True
+    if args.pe_timesync:
+        args.pe_no_camera = True
     if args.pe_no_camera:
         args.pe_panel = True
     if args.pe_single or args.pe_wait or args.pe_panel or args.pe_no_display:
@@ -413,7 +443,8 @@ def main():
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
                           watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
                           burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel,
-                          no_display=args.pe_no_display, no_camera=args.pe_no_camera)
+                          no_display=args.pe_no_display, no_camera=args.pe_no_camera, timesync=args.pe_timesync,
+                          metal=args.pe_metal)
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -433,7 +464,14 @@ def main():
         if args.pe_no_camera:
             require(all(key in kernel for key in (b"_sheng_camera_probe\0", b"_qcom_camera_probe\0", b"cam\0")),
                     "missing sheng camera probe or switch")
-        replacement = update_prefix(payload, kernel, args.kernel_sha256)
+        if args.pe_timesync:
+            require(all(key in kernel for key in (b"_sheng_ethernet_probe\0", b"ShengEthernet:", b"IOTimeSyncClockManager")),
+                    "missing Ethernet or TimeSync support")
+        if args.pe_metal:
+            require(all(key in kernel for key in (b"_sheng_gpu_power_probe\0", b"gpu-power\0", b"gpu-metal\0",
+                                                   b"gpu-addon\0", b"NGPUADD2", b"NativeAdrenoMetal.bundle")),
+                    "missing Adreno or addon support")
+        replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal)
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
