@@ -253,6 +253,41 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(result.count(b"nx-panel="), 1)
         self.assertLessEqual(len(record["args"].encode()), 1000)
 
+    def test_no_display_only_changes_legacy_registration(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True)
+        for other in ("panel", "wait", "single"):
+            with self.assertRaises(ValueError):
+                make(self.raw, None, False, False, no_display=True, **opts, **{other: True})
+        control = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        record = control["entry"][1]
+        record["args"] = record["args"].replace("offline-legacy-register=1", "offline-legacy-register=0")
+        record["title"] = "macOS - text only log"
+        result = make(self.raw, None, False, False, no_display=True, **opts)
+        self.assertEqual(control, tomllib.loads(result.decode()))
+        self.assertIn("vc-text=1", record["args"].split())
+        self.assertEqual(result.count(b"offline-legacy-register=0"), 1)
+
+    def test_no_camera_keeps_panel_and_disables_worker_in_both_entries(self):
+        make = self.tools["console_menu"]
+        opts = dict(shim=True, window=True, watchdog=True, progress=True, pe_log=True, burst=True)
+        with self.assertRaises(ValueError):
+            make(self.raw, None, False, False, no_camera=True, **opts)
+        opts["panel"] = True
+        for other in ("no_display", "wait", "single"):
+            with self.assertRaises(ValueError):
+                make(self.raw, None, False, False, no_camera=True, **opts, **{other: True})
+        expected = tomllib.loads(make(self.raw, None, False, False, **opts).decode())
+        normal, record, _ = expected["entry"]
+        normal.update(title="macOS - no camera", args=normal["args"] + " nx-panel=1 cam=0")
+        record.update(title="macOS - no camera log", args=record["args"] + " cam=0")
+        result = make(self.raw, None, False, False, no_camera=True, **opts)
+        self.assertEqual(expected, tomllib.loads(result.decode()))
+        for entry, log in ((normal, "log=0"), (record, "log=1")):
+            self.assertLessEqual(len(entry["args"].encode()), 1000)
+            self.assertTrue({log, "cam=0", "nx-panel=1", "data-persist=2"} <= set(entry["args"].split()))
+        self.assertNotIn(b"data-reset", result)
+
     def test_pe_burst_preserves_normal_entry_and_reservation(self):
         make = self.tools["console_menu"]
         opts = dict(shim=True, window=True, watchdog=True, progress=True)

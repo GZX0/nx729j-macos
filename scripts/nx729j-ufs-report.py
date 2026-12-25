@@ -209,7 +209,10 @@ def update_prefix(payload, kernel, digest):
 
 def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim=False,
                  snapshot=False, timing=False, window=False, watchdog=False, irq=False, progress=False,
-                 pe_log=False, burst=False, single=False, wait=False, panel=False):
+                 pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
+                 no_camera=False):
+    require(not no_camera or panel, "camera isolation needs the AppleDisplay log")
+    require(not no_display or (burst and not (single or wait or panel)), "display control needs its own SMP burst log")
     require(not panel or (burst and not single and not wait), "panel test needs its own SMP burst log")
     require(not wait or (burst and not single), "pre-mount wait needs the SMP burst log")
     require(not single or burst, "single-core comparison needs the burst log")
@@ -287,6 +290,19 @@ autoload=false
                                     if panel:
                                         logged += " nx-panel=1"
                                         title = "macOS - AppleDisplay log"
+                                    if no_camera:
+                                        # The sheng camera worker runs 4.5 s after late probe,
+                                        # even when USB is disabled. Keep it off in both paths.
+                                        entries[0] = ("xnu", "macOS - no camera", common + " nx-panel=1 cam=0")
+                                        logged += " cam=0"
+                                        title = "macOS - no camera log"
+                                    if no_display:
+                                        tokens = logged.split()
+                                        require(tokens.count("offline-legacy-register=1") == 1 and "vc-text=1" in tokens,
+                                                "expected a legacy display and text console")
+                                        tokens[tokens.index("offline-legacy-register=1")] = "offline-legacy-register=0"
+                                        logged = " ".join(tokens)
+                                        title = "macOS - text only log"
                                     entries[1] = ("record", title, logged)
                         else:
                             entries = [("xnu", "SMP - IRQ on CPU0", common + " armcpu-spi-cpu=0"),
@@ -370,8 +386,12 @@ def main():
     comparison.add_argument("--pe-single", action="store_true", help="like --pe-burst with secondary CPU startup off in the second entry")
     comparison.add_argument("--pe-wait", action="store_true", help="like --pe-burst with an 8 second pause before BSD root mount")
     comparison.add_argument("--pe-panel", action="store_true", help="like --pe-burst with the AppleDisplay fallback")
+    comparison.add_argument("--pe-no-display", action="store_true", help="like --pe-burst without legacy display registration")
+    comparison.add_argument("--pe-no-camera", action="store_true", help="AppleDisplay with the sheng camera worker disabled in both entries")
     args = parser.parse_args()
-    if args.pe_single or args.pe_wait or args.pe_panel:
+    if args.pe_no_camera:
+        args.pe_panel = True
+    if args.pe_single or args.pe_wait or args.pe_panel or args.pe_no_display:
         args.pe_burst = True
     if args.pe_burst:
         args.pe_log = True
@@ -392,7 +412,8 @@ def main():
         builder = partial(console_menu, install=args.install, trace=args.trace,
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
                           watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
-                          burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel)
+                          burst=args.pe_burst, single=args.pe_single, wait=args.pe_wait, panel=args.pe_panel,
+                          no_display=args.pe_no_display, no_camera=args.pe_no_camera)
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -409,6 +430,9 @@ def main():
         if args.pe_panel:
             require(all(key in kernel for key in (b"NXPANEL AppleDisplay", b"nx-panel\0", b"after_x2=")),
                     "missing AppleDisplay fallback")
+        if args.pe_no_camera:
+            require(all(key in kernel for key in (b"_sheng_camera_probe\0", b"_qcom_camera_probe\0", b"cam\0")),
+                    "missing sheng camera probe or switch")
         replacement = update_prefix(payload, kernel, args.kernel_sha256)
     else:
         replacement = shim_prefix(payload) if shim else None

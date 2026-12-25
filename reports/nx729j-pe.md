@@ -96,6 +96,22 @@ PE 仅读取固定格式的 4 KiB 头和 128 KiB 消息区，不导出其余槽�
 - `--pe-panel` 生成 **macOS - AppleDisplay log**。在加载成功但基类分配失败时尝试 AppleDisplay，要求其可转换为 IODisplay，再沿用原有 EDID 初始化和挂接逻辑。查看 `NXPANEL`、`NXDISP` 和 `NXFRAME`。不调用新对象的 start 或 registerService。
 - `--pe-wait` 生成 **macOS - wait 8s then boot**。只暂停 BSD 启动线程，记录线程和看门狗继续工作。若 `NXWAIT step=8` 和 `NXWAIT resume` 出现，再检查后续挂载。若只写到第 4 或 5 秒，先检查存储交接和更早的定时事件。需区分日志停止和整机停止。此项不会启用 AppleDisplay 回退。
 
+## 缩小黑屏范围
+
+下列测试使用同一内核，均已双读确认。时间从同一轮的 `sheng pm policy: registered` 到最后一条保存的带时间戳消息计算。[ShengSleep](../package/ShengSleep.cpp) 调用 [ShengPowerPolicy](../package/ShengPowerPolicy.cpp) 时打印该标记。它只能近似表示驱动探测阶段的起点，无法精确标定摄像头工作线程的启动时刻。
+
+| 第 2 项 | 相对时间 | 观察结果 |
+| --- | ---: | --- |
+| `--pe-panel` | 4.417 s | AppleDisplay 分配、类型、EDID、初始化、挂接均成功，尚未看到交换请求 |
+| `--pe-wait` | 3.611 s | 8 次等待均完成，恢复启动并挂载四卷，采样已切回正常周期 |
+| `--pe-no-display` | 4.390 s | 只把 `offline-legacy-register` 改成 0，保留文字，未出现 NXDISP，launchd 完成早期启动，末次采样有 80 个进程 |
+
+三次均黑屏。另三次高频记录（多核、单核、拔线）分别为 4.393、4.360、4.418 秒。上述值是日志能确认的运行时间下限。五次高频记录的最后一轮都落在 4.5 秒之前，按当时的 250 毫秒采样周期，下一轮预计会跨过 4.5 秒。
+
+[LegacyDisplayProbe.cpp](../package/LegacyDisplayProbe.cpp) 在判断是否有待发布显示对象前调用摄像头探测。旧的 [CameraProbe.cpp](https://github.com/GZX0/nx729j-macos/blob/cd78904ad4a28d0a230b686f72ea353f03ecef54/package/CameraProbe.cpp) 在 macOS 上默认启动线程，休眠 4500 毫秒后调用 [QcomCamera](https://github.com/UniXNU/QcomCamera/tree/e84684dd850a3c9e4bd5dd3c1ed680af861c92af) 的硬件探测，成功后还会启动虚拟 UVC。关闭 USB 或显示注册都无法阻止这个线程。
+
+`--pe-no-camera` 在两个启动项中都指定 `nx-panel=1 cam=0`，第 1 项不写预留日志，第 2 项 **macOS - no camera log** 与 `--pe-panel` 第 2 项仅差标题和 `cam=0`。两项均保留已安装的 Data，没有初始化或定时重启。比较时记录 4.5 秒以后的进展、是否有有效帧和设备实际画面。即使能够启动，也不能据此定位到某个摄像头寄存器。
+
 ## 参考
 
 - [红魔 8 Pro 主线 Linux 的板级设备树和引导代码](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)
