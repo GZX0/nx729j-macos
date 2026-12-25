@@ -15,6 +15,11 @@ extern "C" void sheng_battery_start(void);
 extern "C" {volatile int32_t native_battery_stats[16];}
 
 extern "C" void sheng_battery_probe(void) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // The tablet power source can set charge current and thermal limits.
+    // The NX729J probe in AdspProbe.cpp owns the PMIC channel instead.
+    return;
+#else
     unsigned enabled = 0, adsp = 0;
     if (!PE_parse_boot_argn("battery", &enabled, sizeof enabled)) enabled = PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2;
     if (enabled != 1 || native_battery_stats[0]) return;
@@ -23,4 +28,5 @@ extern "C" void sheng_battery_probe(void) {
     native_battery_static_init();
     if (OSMetaClass::postModLoad(handle)) {native_battery_stats[0] = -11; return;}
     sheng_battery_start();
+#endif
 }

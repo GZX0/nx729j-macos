@@ -23,6 +23,7 @@
 #include <pexpert/pexpert.h>
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
+#include "NxBatteryProbe.h"
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -98,6 +99,10 @@ QcomSmp2p gP2p;
 int gStopEntry = -1;
 QcomQmp gQmp;
 QcomGlink gGlink;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Owned exclusively by the ADSP thread, including GLINK callbacks.
+nx_battery::Probe gNxBattery{};
+#endif
 bool gGlinkStarted;
 QcomRscLayout gLayout;
 uint32_t gRscIrqBits;
@@ -398,7 +403,16 @@ void serviceGlink() {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    const auto before = gNxBattery.phase;
+#endif
     qcom_glink_poll(&gGlink);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    gNxBattery.step(gGlink);
+    if (before != gNxBattery.phase)
+        IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(gNxBattery.phase),
+              gNxBattery.capacity, gNxBattery.online);
+#endif
     pumpSends();
     uint32_t up = 0;
     for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
@@ -646,6 +660,14 @@ bool startGlink() {
     // Descriptor words: our FIFO's tail and head, then the DSP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};
     qcom_glink_init(&gGlink, tx, rx, kickGlink, nullptr);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    unsigned adsp = 0, battery = 0;
+    if (PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2 &&
+        PE_parse_boot_argn("battery", &battery, sizeof battery) && battery == 1) {
+        const bool registered = gNxBattery.start(gGlink, adsp, battery);
+        IOLog("NXBAT registered=%u\n", unsigned(registered));
+    }
+#endif
     gGlinkStarted = true;
     applyClients();
     serviceGlink();
@@ -723,7 +745,8 @@ extern "C" void sheng_adsp_probe(void) {
     gClientLock = IOLockAlloc();
     if (gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
-        // Register PMIC_RTR_ADSP_APPS before the DSP boots and sends its first GLINK OPEN.
+        // Sheng registers its full power source here. NX729J registers its
+        // optional PMIC snapshot in startGlink before the first poll.
         if (sheng_battery_probe) sheng_battery_probe();
     }
     thread_t thread = nullptr;

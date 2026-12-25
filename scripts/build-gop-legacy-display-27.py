@@ -609,7 +609,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
-    if MACOS and stem == 'AdspProbe':
+    if MACOS and stem in ('AdspProbe', 'BatteryProbe'):
         extra += ('-DNX729J_ADSP=1',)
     if MACOS and stem == 'WifiProbe':
         extra += ('-DNX729J_WCN=1',)
@@ -1122,7 +1122,7 @@ sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
-    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h',
+    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxBatteryRead.h', 'NxBatteryProbe.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

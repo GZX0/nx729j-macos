@@ -1,0 +1,255 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Fixed wire fixtures are independent of the encoder. Both GLINK endpoints
+// use the production C implementation with in-memory FIFOs.
+#include "../package/NxBatteryRead.h"
+#include "../package/NxBatteryProbe.h"
+#include <assert.h>
+#include <string.h>
+
+namespace {
+using namespace nx_battery;
+constexpr uint8_t capacityGet[] = {
+    0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x30, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0
+};
+constexpr uint8_t usbGet[] = {
+    0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+};
+constexpr uint8_t capacityReply[] = {
+    0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x30, 0, 0, 0, 4, 0, 0, 0, 0xeb, 0x13, 0, 0, 0, 0, 0, 0
+};
+constexpr uint8_t usbReply[] = {
+    0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x32, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+};
+static_assert(bytes == 24);
+
+void reject(Query q, const uint8_t *data, size_t length) {
+    uint32_t out = 0xdeadbeef;
+    assert(!reply(q, data, length, &out) && out == 0xdeadbeef);
+}
+
+void check(Query q, const uint8_t (&get)[24], const uint8_t (&response)[24], uint32_t expected) {
+    uint8_t frame[26];
+    uint8_t *const message = frame + 1;  // Deliberately unaligned.
+    memset(frame, 0xa5, sizeof frame);
+    assert(!request(q, nullptr, bytes));
+    for (size_t n = 0; n <= bytes + 1; ++n) {
+        if (n == bytes) continue;
+        assert(!request(q, message, n));
+        reject(q, response, n);
+    }
+    const Query invalid[] = {Query(2), Query(0x30), Query(UINT32_MAX)};
+    for (auto unknown : invalid) {
+        assert(!request(unknown, message, bytes));
+        reject(unknown, response, bytes);
+    }
+    for (auto b : frame) assert(b == 0xa5);
+    assert(request(q, message, bytes) && !memcmp(message, get, bytes));
+    assert(frame[0] == 0xa5 && frame[25] == 0xa5);
+
+    memcpy(message, response, bytes);
+    uint32_t out = UINT32_MAX;
+    assert(reply(q, message, bytes, &out) && out == expected);
+    reject(q, nullptr, bytes);
+    assert(!reply(q, message, bytes, nullptr));
+    reject(q == Query::Capacity ? Query::UsbOnline : Query::Capacity, message, bytes);
+    // All bytes of owner, type, opcode, property and result are significant.
+    for (size_t i = 0; i < bytes; ++i) {
+        if (i >= 16 && i < 20) continue;
+        message[i] ^= 0x80;
+        reject(q, message, bytes);
+        message[i] ^= 0x80;
+    }
+    assert(!memcmp(message, response, bytes));
+}
+
+struct Fifo {
+    uint32_t head = 0, tail = 0;
+    uint8_t data[1024] = {};
+    QcomGlinkFifo view() { return {&head, &tail, data, sizeof data}; }
+};
+
+struct Pair {
+    Fifo toDsp, toHost;
+    QcomGlink host{}, dsp{};
+    Probe probe{};
+    QcomGlinkChannel *channel = nullptr;
+    uint8_t storage[64] = {};
+    bool gotCapacity = false, gotUsb = false;
+
+    static void receive(void *context, QcomGlinkChannel *channel, const uint8_t *data, uint32_t n) {
+        auto &pair = *static_cast<Pair *>(context);
+        assert(channel == pair.channel && n == bytes);
+        // No subscriptions, writes, OEM messages or repeat GETs.
+        if (!memcmp(data, capacityGet, bytes)) {
+            assert(!pair.gotCapacity);
+            pair.gotCapacity = true;
+        } else {
+            assert(!memcmp(data, usbGet, bytes) && !pair.gotUsb);
+            pair.gotUsb = true;
+        }
+    }
+
+    void run(unsigned count = 12) {
+        while (count--) {
+            assert(qcom_glink_poll(&host) >= 0);
+            probe.step(host);
+            assert(qcom_glink_poll(&dsp) >= 0);
+            assert(!host.dropped && !dsp.dropped && !host.unknown_opens && !dsp.unknown_opens);
+        }
+    }
+
+    void open(unsigned intents = 1) {
+        qcom_glink_init(&host, toDsp.view(), toHost.view(), nullptr, nullptr);
+        qcom_glink_init(&dsp, toHost.view(), toDsp.view(), nullptr, nullptr);
+        assert(probe.capacity == -1 && probe.online == -1);
+        for (unsigned adsp = 0; adsp <= 3; ++adsp)
+            for (unsigned battery = 0; battery <= 2; ++battery)
+                if (adsp != 2 || battery != 1) {
+                    Probe inactive{};
+                    assert(!inactive.start(host, adsp, battery));
+                    assert(host.next_lcid == 1);
+                }
+        assert(probe.start(host, 2, 1));
+        assert(!probe.start(host, 2, 1) && host.next_lcid == 2);
+        run();
+        assert(host.version_agreed && dsp.version_agreed && !host.channel[0].initiator);
+        assert(!host.channel[0].up && !dsp.rx_data);
+        const QcomGlinkClient client = {nullptr, receive};
+        channel = qcom_glink_channel(&dsp, "PMIC_RTR_ADSP_APPS", sizeof storage, intents,
+                                     storage, &client, this, 1);
+        assert(channel);
+        run();
+        assert(channel->up && host.channel[0].up);
+    }
+
+    void send(const uint8_t (&data)[24], unsigned length = bytes) {
+        const unsigned before = host.rx_data;
+        assert(length <= sizeof data);
+        assert(qcom_glink_send(&dsp, channel, data, length) == QcomGlinkOk);
+        run();
+        assert(host.rx_data == before + 1);
+    }
+
+    void close() {
+        // GLINK exposes no close sender. Append a remote CLOSE and let the
+        // actual control path complete the handshake and reopen the channel.
+        const uint8_t message[] = {QCOM_GLINK_CLOSE, 0, uint8_t(channel->lcid),
+                                   uint8_t(channel->lcid >> 8), 0, 0, 0, 0};
+        assert(qcom_glink_tx_avail(&dsp.tx) >= sizeof message);
+        for (uint8_t b : message) {
+            toHost.data[toHost.head] = b;
+            toHost.head = (toHost.head + 1) % sizeof toHost.data;
+        }
+        run(1);
+        assert(!host.channel[0].up);
+    }
+};
+
+void exchange(bool online) {
+    Pair pair{};
+    pair.open();
+    assert(pair.gotCapacity && !pair.gotUsb && pair.probe.capacity == -1 && pair.probe.online == -1);
+    pair.send(usbReply);  // Unsolicited until the second GET.
+    pair.send(capacityReply, 23);
+    uint8_t bad[24];
+    memcpy(bad, capacityReply, bytes);
+    bad[0] ^= 1;
+    pair.send(bad);
+    bad[0] ^= 1;
+    bad[12] ^= 1;
+    pair.send(bad);
+    bad[12] ^= 1;
+    bad[20] = 1;
+    pair.send(bad);
+    bad[20] = 0;
+    bad[16] = 0x11;
+    bad[17] = 0x27;  // 100.01%
+    pair.send(bad);
+    assert(!pair.gotUsb && pair.probe.capacity == -1 && pair.probe.online == -1);
+    pair.send(capacityReply);
+    assert(pair.probe.capacity == 50 && pair.gotUsb && pair.probe.online == -1);
+    memcpy(bad, capacityReply, bytes);
+    bad[16] = bad[17] = 0;
+    pair.send(bad);  // A late capacity reply cannot replace a completed sample.
+    assert(pair.probe.capacity == 50 && pair.probe.online == -1);
+    uint8_t usb[24];
+    memcpy(usb, usbReply, bytes);
+    usb[16] = uint8_t(online);
+    pair.send(usb);
+    usb[16] ^= 1;
+    pair.send(usb);
+    pair.run(256);
+    assert(pair.probe.capacity == 50 && pair.probe.online == int(online));
+    assert(pair.dsp.rx_data == 2);
+}
+
+void interrupted() {
+    Pair broken{};
+    broken.open();
+    broken.host.broken = 1;
+    broken.probe.step(broken.host);
+    assert(broken.probe.phase == Probe::Stopped);
+    Probe another{};
+    assert(!another.start(broken.host, 2, 1));
+
+    Pair silent{};
+    silent.open();
+    assert(silent.gotCapacity && !silent.gotUsb);
+    silent.run(256);
+    assert(silent.dsp.rx_data == 1 && silent.probe.capacity == -1 && silent.probe.online == -1);
+    silent.send(capacityReply);
+    silent.run(256);
+    assert(silent.dsp.rx_data == 2 && silent.probe.capacity == 50 && silent.probe.online == -1);
+    silent.close();
+    silent.run();
+    silent.send(usbReply);
+    assert(silent.probe.online == -1 && silent.dsp.rx_data == 2);
+
+    Pair waiting{};
+    waiting.open(0);  // No remote intent yet. No request has been delivered.
+    assert(!waiting.dsp.rx_data);
+    waiting.close();
+    waiting.channel->intent_count = 1;
+    waiting.run(32);
+    assert(waiting.channel->up && !waiting.dsp.rx_data);
+    waiting.send(capacityReply);
+    waiting.send(usbReply);
+    assert(waiting.probe.capacity == -1 && waiting.probe.online == -1 && !waiting.dsp.rx_data);
+
+    Pair delayed{};
+    delayed.open(0);
+    assert(!delayed.dsp.rx_data);
+    delayed.channel->intent_count = 1;
+    delayed.run();
+    assert(delayed.gotCapacity && delayed.dsp.rx_data == 1);
+    delayed.send(capacityReply);
+    delayed.send(usbReply);
+    assert(delayed.dsp.rx_data == 2 && delayed.probe.capacity == 50 && delayed.probe.online == 1);
+}
+}  // namespace
+
+int main() {
+    using namespace nx_battery;
+    check(Query::Capacity, capacityGet, capacityReply, 50);  // 50.99%, truncated.
+    check(Query::UsbOnline, usbGet, usbReply, 1);
+    uint8_t message[24];
+    uint32_t value = UINT32_MAX;
+    memcpy(message, capacityReply, bytes);
+    for (unsigned raw = 0; raw <= 10000; ++raw) {
+        message[16] = uint8_t(raw);
+        message[17] = uint8_t(raw >> 8);
+        assert(reply(Query::Capacity, message, bytes, &value) && value == raw / 100);
+    }
+    ++message[16];  // 100.01% must fail before truncation.
+    reject(Query::Capacity, message, bytes);
+    memset(message + 16, 0xff, 4);
+    reject(Query::Capacity, message, bytes);
+    memcpy(message, usbReply, bytes);
+    message[16] = 0;
+    assert(reply(Query::UsbOnline, message, bytes, &value) && value == 0);
+    message[19] = 0x80;
+    assert(reply(Query::UsbOnline, message, bytes, &value) && value == 1);
+    exchange(false);
+    exchange(true);
+    interrupted();
+}
