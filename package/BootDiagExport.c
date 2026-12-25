@@ -533,7 +533,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-// Read with "sysctl kern.nx" from the on-screen keyboard. Only latched
+// Read with "sysctl kern.rm8" from the on-screen keyboard. Only latched
 // numeric samples. No device I/O, user records, network IDs or log data.
 extern volatile uint32_t nx_bt_uart_pins[4] __attribute__((weak_import));
 extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
@@ -570,7 +570,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 static const char d_nx_board[] BDE_DC = "NX729J storage counters and inherited ADSP and WCN state";
-SYSCTL_PROC(_kern, OID_AUTO, nx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nx_board_status, "A",
+SYSCTL_PROC(_kern, OID_AUTO, rm8, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nx_board_status, "A",
             d_nx_board);
 #endif
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));

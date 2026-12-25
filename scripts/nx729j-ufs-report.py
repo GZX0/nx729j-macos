@@ -711,7 +711,7 @@ def main():
                     "missing NX729J landscape display or touch support")
         if args.pe_nx_hardware:
             require(all(k in kernel for k in (b"NXADSP survey", b"NXWCN uart14", b"NX729J data writes=",
-                                               b"_nx_bt_uart_pins\0", b"_nx_wcn_pins\0", b"log-audio\0"))
+                                               b"_sysctl__kern_rm8\0", b"_nx_bt_uart_pins\0", b"_nx_wcn_pins\0", b"log-audio\0"))
                     and not any(k in kernel for k in (b"adsp=2", b"battery=1", b"bluetooth=1")),
                     "missing NX729J board status or unexpected hardware defaults")
         if args.pe_nx_wcn or args.pe_nx_hardware:

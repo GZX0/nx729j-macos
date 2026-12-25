@@ -1,4 +1,4 @@
-"""Exercise the actual kern.nx handler and registration without an XNU SDK."""
+"""Exercise the actual kern.rm8 handler and registration without an XNU SDK."""
 import os
 from pathlib import Path
 import shutil

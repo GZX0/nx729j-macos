@@ -51,7 +51,7 @@ static void check(const char *expected, int error) {
 }
 
 int main(void) {
-    assert(!strcmp(path, "_kern.nx") && !strcmp(type, "A") && *description);
+    assert(!strcmp(path, "_kern.rm8") && !strcmp(type, "A") && *description);
     // Distinct fields and pins catch index shifts between groups.
     input = (struct samples){
         .wifi = {[0] = 2, [3] = 0x80000000, [4] = 0x13c},

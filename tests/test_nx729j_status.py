@@ -1,4 +1,4 @@
-"""Offline kern.nx decoding. Never query the system under test."""
+"""Offline kern.rm8 decoding. Never query the system under test."""
 from pathlib import Path
 import runpy
 import subprocess
@@ -20,7 +20,7 @@ EMPTY = b"wcn st=0 gdsc=0 off=0\nbt76-79 0 0 0 0\nwcn80-83 0 0 0 0  pcie94-96 0 
 class BoardStatusReader(unittest.TestCase):
     def test_report(self):
         report = decode(FRAME)
-        self.assertEqual(report, decode(b"kern.nx: " + FRAME.replace(b"\n", b"\r\n")))
+        self.assertEqual(report, decode(b"kern.rm8: " + FRAME.replace(b"\n", b"\r\n")))
         self.assertEqual(report, decode(FRAME[:-1]))
         self.assertIn("Data writes=123 errors=45 UFS read_errors=67", report)
         self.assertIn("ADSP st=2 survey err=0", report)
@@ -67,7 +67,7 @@ class BoardStatusReader(unittest.TestCase):
             path = Path(folder) / "private-marker.txt"
             path.write_bytes(FRAME)
             saved = invoke(path)
-            piped = invoke(data=b"kern.nx: " + FRAME)
+            piped = invoke(data=b"kern.rm8: " + FRAME)
             self.assertEqual(saved.returncode, 0)
             self.assertEqual(piped.returncode, 0)
             self.assertEqual(saved.stdout, piped.stdout)

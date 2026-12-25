@@ -88,9 +88,9 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 红魔 8 Pro 使用屏下摄像头。旧版 `kernel.macho.adt` 的 `/product/partially-occluded-display` 继承了笔记本配置，值为 1。相机启动参数 `cam=0` 与屏幕遮挡属性独立。参考 [Vermeer 的改动](https://github.com/yalei16/UniXNU-vermeer/commit/9ce4802881ba79e05f4123e4a88ca06e40cae0e1)，新构建从板级配置中删除该属性。复用旧启动包时，[重打包脚本](../scripts/nx729j_cutout.py)核对目录、双份 FAT、原始摘要和所有节点，仅从 product 删除这一项。属性数从 38 变为 37，文件从 19,024 缩至 18,984 字节，簇链不变，保留 OLED、圆角和机型。另有 [OPPO 平板记录](https://github.com/ly666hhh/Mac27-for-OPPOpad5pro/blob/68fded2cd204e7ae1731ea6cb89cc43ab0a7fd1c/patches/kernel/0015-a840-notchless-product.patch#L4-L10)显示将属性置零后仍有遮蔽。需实机核实菜单栏中部是否恢复显示，并复测触控。
 
-[内核 fd5467a](https://github.com/GZX0/nx729j-macos/commit/fd5467a847e64f414aca64a099aa6c4df9df3807)增加只读的 `kern.nx`。用 `--pe-nx-hardware` 打包后，手动选择第 2 项 **macOS - large + HW check**。这项在原放大横屏参数上只替换四项，使用 `wifi=1 adsp=1 log-wifi=1 log-audio=1`，保留 `log-sys=1 audio=0 cam=0`，不启动蓝牙控制器、DSP 或音频服务。无线和 ADSP 采样只读取启动时遗留的状态。系统仍正常写 Data，预留区仍会记录本次启动日志。
+检查版内核提供只读的 `kern.rm8`。XNU 已有 `kern.nx`，使用不同名称避免重复注册。用 `--pe-nx-hardware` 打包后，手动选择第 2 项 **macOS - large + HW check**。这项在原放大横屏参数上只替换四项，使用 `wifi=1 adsp=1 log-wifi=1 log-audio=1`，保留 `log-sys=1 audio=0 cam=0`，不启动蓝牙控制器、DSP 或音频服务。无线和 ADSP 采样只读取启动时遗留的状态。系统仍正常写 Data，预留区仍会记录本次启动日志。
 
-进入桌面后在终端执行 `sysctl kern.nx`，无需管理员权限。只保留五行数字报告，避开其他终端内容。可在开发机上用 `python3 scripts/nx729j-status.py status.txt` 离线解码。
+进入桌面后在终端执行 `sysctl kern.rm8`，无需管理员权限。只保留五行数字报告，避开其他终端内容。可在开发机上用 `python3 scripts/nx729j-status.py status.txt` 离线解码。
 
 - `writes`、`errors` 和 `read_errors` 分别是本次启动的 Data 写入、持久化错误和 UFS 块失败计数。看不到块错误也不能证明账户服务工作正常。
 - `adsp st=2` 表示完成调查。负数表示失败，核对 `err`。共享内存中的项目存在不代表电池服务已就绪。未知电量不能当作零电量。

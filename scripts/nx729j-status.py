@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode five lines from sysctl kern.nx offline. No hardware or network access."""
+"""Decode five lines from sysctl kern.rm8 offline. No hardware or network access."""
 from pathlib import Path
 import re
 import sys
@@ -12,7 +12,7 @@ DEC = r"(0|[1-9][0-9]{0,19})"
 INT = r"(0|-?[1-9][0-9]{0,9})"
 HEX = r"([0-9a-fA-F]{1,8})"
 ROWS = (
-    rf"(?:kern\.nx: )?NX729J data writes={DEC} errors={DEC} read_errors={DEC}",
+    rf"(?:kern\.rm8: )?NX729J data writes={DEC} errors={DEC} read_errors={DEC}",
     rf"adsp st={INT} err={INT} slave={INT} items={HEX} aoss={HEX} rsc={HEX}",
     rf"wcn st={INT} gdsc={HEX} off={HEX}",
     "bt76-79 " + " ".join([HEX] * 4),
@@ -99,7 +99,7 @@ def main(args):
         return 0
     except (OSError, ValueError):
         # Do not expose a path, incomplete capture or unrelated terminal text.
-        print("Expected only the five lines from sysctl kern.nx on stdin or in one local file.", file=sys.stderr)
+        print("Expected only the five lines from sysctl kern.rm8 on stdin or in one local file.", file=sys.stderr)
         return 2
 
 

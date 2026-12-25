@@ -603,7 +603,7 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         fence_kernel = keys_kernel + b"NXFENCE start mode=%u\0"
         landscape_kernel = fence_kernel + b"NXLAND mode=%u\0_nx_legacy_landscape\0"
         hardware_markers = (b"NXADSP survey", b"NXWCN uart14", b"NX729J data writes=", b"_nx_bt_uart_pins",
-                            b"_nx_wcn_pins", b"log-audio", b"_sheng_wifi_probe", b"_native_wifi_stats",
+                            b"_sysctl__kern_rm8", b"_nx_wcn_pins", b"log-audio", b"_sheng_wifi_probe", b"_native_wifi_stats",
                             b"log-wifi", b"[wifi] st=%d v8=")
         hardware_kernel = landscape_kernel + b"".join(k + b"\0" for k in hardware_markers)
 

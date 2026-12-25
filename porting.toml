@@ -2112,7 +2112,7 @@ next_action = ["Add captured host or device evidence when repeating a checkpoint
 [[area.evidence]]
 kind = "source"
 reference = "scripts/nx729j-status.py"
-result = "The NX729J kern.nx handler publishes storage counters and cached survey results. The offline parser accepts only the five expected rows."
+result = "The NX729J kern.rm8 handler publishes storage counters and cached survey results. The offline parser accepts only the five expected rows."
 
 [[area.evidence]]
 kind = "source"
