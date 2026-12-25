@@ -9,9 +9,9 @@ on:
         options: ["menu", "macos", "root", "install", "kernel", "linux-pe"]
         default: "menu"
       boot_runner:
-        description: "macOS boot builder (15 uses Xcode 26.3, Intel for kernel only)"
+        description: "macOS boot builder (15 uses Xcode 26.3)"
         type: choice
-        options: ["macos-26", "macos-15", "macos-26-intel"]
+        options: ["macos-26", "macos-15"]
         default: "macos-26"
       recipient:
         description: "age public recipient for encrypted macOS or root artifacts"
@@ -153,7 +153,7 @@ jobs:
           path: root.img.zst.age
   package:
     if: inputs.target == 'macos' || inputs.target == 'install' || inputs.target == 'kernel'
-    runs-on: ${{ inputs.boot_runner == 'macos-26-intel' && 'macos-26-intel' || inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    runs-on: ${{ inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 360
     env:
       AGE_RECIPIENT: ${{ inputs.recipient }}
@@ -162,14 +162,6 @@ jobs:
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
-      - name: Check Intel cross-build target
-        if: inputs.boot_runner == 'macos-26-intel'
-        env:
-          BUILD_TARGET: ${{ inputs.target }}
-        run: |
-          [[ "$BUILD_TARGET" == kernel && "$(uname -m)" == x86_64 ]]
-          xcrun --sdk iphoneos clang -arch arm64e -dM -E -x c /dev/null > "$RUNNER_TEMP/arm64e.macros"
-          grep -F '#define __arm64e__ 1' "$RUNNER_TEMP/arm64e.macros"
       - uses: actions/checkout@v4
         with:
           path: device
@@ -203,9 +195,9 @@ jobs:
           brew install age dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           {
             echo "$HOME/.cargo/bin"
-            echo "$(brew --prefix llvm)/bin"
-            echo "$(brew --prefix lld)/bin"
-            echo "$(brew --prefix bison)/bin"
+            echo "/opt/homebrew/opt/llvm/bin"
+            echo "/opt/homebrew/opt/lld/bin"
+            echo "/opt/homebrew/opt/bison/bin"
           } >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           xcodebuild -version
