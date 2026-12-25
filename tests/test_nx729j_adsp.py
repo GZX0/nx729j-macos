@@ -40,7 +40,7 @@ class Adsp(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             # Use the actual board entry, mode dispatch and survey against
             # synthetic mappings and the production SMEM/SMP2P parsers.
-            parts = (block("volatile uint8_t *item(", "void readCrashReason("),
+            parts = (block("int allocItem(", "void readCrashReason("),
                      block("int survey()", "void service(uint32_t bits);"),
                      block("void adspThread(", "}  // namespace"),
                      source[source.index('extern "C" void sheng_adsp_probe('):])

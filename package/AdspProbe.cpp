@@ -198,12 +198,34 @@ volatile uint8_t *item(uint16_t id, uint32_t *size) {
     if (qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) return nullptr;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (at < gPart.offset || at - gPart.offset >= gPart.size || bytes > gPart.size - (at - gPart.offset)) return nullptr;
-    // The SMP2P core reads 32-bit words and can inspect all 16 entries.
-    if (id == kItemIn && ((at & 3u) || bytes < QCOM_SMP2P_ITEM_BYTES)) return nullptr;
+    // Both sides of SMP2P use 32-bit words and up to 16 entries.
+    if ((id == kItemIn || id == kItemOut) && ((at & 3u) || bytes < QCOM_SMP2P_ITEM_BYTES)) return nullptr;
+    // Linux qcom_glink_smem requires exactly 32 descriptor bytes. The AP
+    // requests 16 KiB for TX. RX is supplied independently by the DSP.
+    if (id == kItemGlinkDesc && ((at & 3u) || bytes != 32)) return nullptr;
+    if (id == kItemGlinkTx || id == kItemGlinkRx) {
+        // The byte FIFOs wrap at 8-byte message boundaries. Even the
+        // smallest command needs 8 bytes plus the 8 + 16 byte reserves.
+        const uint32_t minimum = id == kItemGlinkTx ? kGlinkFifo : 8 + 8 + 16;
+        if ((bytes & 7u) || bytes < minimum) return nullptr;
+    }
 #endif
     if (size) *size = bytes;
     return gSmemW.va + at;
 }
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// An allocation can report Exists for an incompatible inherited entry.
+// Resolve and validate the actual storage before allowing the first write.
+int nxOutputItem(uint16_t id, uint32_t requested, volatile uint8_t *&data, uint32_t *size = nullptr) {
+    data = nullptr;
+    if (size) *size = 0;
+    const int rc = allocItem(id, requested);
+    if (rc) return rc;
+    data = item(id, size);
+    return data ? 0 : QcomSmemCorrupt;
+}
+#endif
 
 void readCrashReason() {
     QcomSmemPartition global;
@@ -631,8 +653,16 @@ bool start() {
 #endif
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    volatile uint8_t *out = nullptr;
+    if ((rc = nxOutputItem(kItemOut, QCOM_SMP2P_ITEM_BYTES, out))) {
+        fail(StSmp2p, rc); release(dtb); release(adsp); return false;
+    }
+#else
     if ((rc = allocItem(kItemOut, QCOM_SMP2P_ITEM_BYTES))) {fail(StSmp2p, rc); release(dtb); release(adsp); return false;}
-    qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(item(kItemOut, nullptr)), 0, kRemotePid);
+    volatile uint8_t *out = item(kItemOut, nullptr);
+#endif
+    qcom_smp2p_init_out(&gP2p, reinterpret_cast<volatile uint32_t *>(out), 0, kRemotePid);
     gStopEntry = qcom_smp2p_add_entry(&gP2p, "master-kernel");
     stage(StSmp2p);
     if (!attachIrqs()) {release(dtb); release(adsp); return false;}
@@ -695,11 +725,19 @@ bool start() {
 }
 
 bool startGlink() {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    volatile uint8_t *desc = nullptr, *txf = nullptr;
+    uint32_t size = 0;
+    int rc = nxOutputItem(kItemGlinkDesc, 32, desc);
+    if (!rc) rc = nxOutputItem(kItemGlinkTx, kGlinkFifo, txf, &size);
+    if (rc) {fail(StGlink, rc); return false;}
+#else
     int rc = allocItem(kItemGlinkDesc, 32);
     if (!rc) rc = allocItem(kItemGlinkTx, kGlinkFifo);
     uint32_t size = 0;
     volatile uint8_t *desc = item(kItemGlinkDesc, nullptr), *txf = item(kItemGlinkTx, &size);
     if (rc || !desc || !txf) {fail(StGlink, rc ? rc : -2); return false;}
+#endif
     volatile uint32_t *d = reinterpret_cast<volatile uint32_t *>(desc);
     // Descriptor words: our FIFO's tail and head, then the DSP's FIFO's tail and head.
     const QcomGlinkFifo tx = {&d[1], &d[0], txf, size}, rx = {&d[3], &d[2], nullptr, 0};

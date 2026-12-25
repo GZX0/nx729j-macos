@@ -21,6 +21,11 @@ next_action = ["Compare the effective status output whenever a profile, source o
 
 [[area.evidence]]
 kind = "source"
+reference = "board.toml"
+result = "NX729J macOS removes the inherited partially-occluded-display property. The original OLED and rounded-display properties remain."
+
+[[area.evidence]]
+kind = "source"
 reference = "scripts/prepare-nx729j-uefi.py"
 result = "NX729J run 51215984371 lacks all four UniXNU FFS files. Run 51238816005 contains them and the device displayed NX729J RAM disk OK on a temporary fastboot boot. The menu test does not start XNU."
 
@@ -430,6 +435,11 @@ limits = ["The late display builder needs qualified prelink candidates and ABI r
 next_action = ["Record frame timing, pixel format and presentation evidence for each image used to qualify display.", "On iPadOS 27, verify that sleep turns the backlight off."]
 
 [[area.evidence]]
+kind = "source"
+reference = "reports/nx729j-build.md"
+result = "NX729J run 51841623436 reached a landscape Finder desktop on the existing installation. The selected landscape scale was not recorded. The separate cutout change still needs a panel check."
+
+[[area.evidence]]
 kind = "host"
 reference = "package/ShengDpu9Backend.cpp"
 revision = "bfb976e4c0e426ad9abfdee1ea0561068fcda5d2"
@@ -633,6 +643,11 @@ findings = ["New contacts require a peak at the adaptive down threshold and at l
 completion = ["Touches map to the display, simultaneous contacts keep stable IDs, release events arrive, and buttons produce expected HID reports."]
 limits = ["Sensor firmware and board dimensions remain sheng inputs.", "23F84 HID linking/startup and edge gestures remain unqualified. Apple IOHIDFamily 2238.120.5 omits event-type/struct headers and the complete device build needs private reporting/analytics dependencies."]
 next_action = ["Attach contact and orientation observations when firmware or geometry changes."]
+
+[[area.evidence]]
+kind = "source"
+reference = "reports/nx729j-build.md"
+result = "NX729J GT9916R direct taps, the volume-key accessibility shortcut and on-screen input were confirmed on the phone."
 
 [[area.evidence]]
 kind = "source"
@@ -922,6 +937,11 @@ limits = ["A740 coverage depends on the selected firmware and OS ABI; board qual
 next_action = ["Qualify concurrent Metal clients, repeated preemption, rendered pixels and frame pacing on sheng with iPadOS 27.", "Run third-party Metal applications with cryptid 0 on the metal2vulkan 963f0e64 build. Find why backboardd stopped presenting with metal-flow=1 before enabling any of its three paths."]
 
 [[area.evidence]]
+kind = "source"
+reference = "patches/nx729j-display.patch"
+result = "The owner confirmed that the login panel stopped flickering with the GPU wait in NX729J run 51807530021."
+
+[[area.evidence]]
 kind = "host"
 reference = "reports/ipados27-gpu.md"
 command = "python3 scripts/check-native-adreno-scheduling.py"
@@ -1098,6 +1118,11 @@ findings = ["The macOS profile explicitly selects QcaBluetooth so the kernel com
 completion = ["The integrated kernel and payload boot with independent Bluetooth power and live UART DMA/IRQ.", "The native stack scans, pairs, reconnects, stores keys, supports BLE and plays Bluetooth audio.", "Idle power, audio continuity, recovery and Wi-Fi coexistence have device measurements tied to the image revision."]
 limits = ["Calls and microphone (HFP/SCO), sleep and wake, idle power and recovery are not tested.", "The kern.qbt_* sysctl names compile but have not run on the device; the device results use the earlier names. A build that resolves the driver from the submodule has not been run.", "Features that need Apple vendor commands are unavailable. Non-connectable advertising uses a non-resolvable address because the secondary IRK is zero."]
 next_action = ["Boot an image built from the submodule to confirm the kern.qbt_* sysctls, then test calls and microphone, sleep and wake, idle power and recovery."]
+
+[[area.evidence]]
+kind = "source"
+reference = "package/BluetoothProbe.cpp"
+result = "NX729J blocks the tablet Bluetooth power and DMA path. The optional WCN snapshot observes the four UART pins via TLMM."
 
 [[area.evidence]]
 kind = "host"
@@ -1392,6 +1417,11 @@ limits = ["Current-image device checks pending: cancellation/timeout completion,
 next_action = ["Complete the pending device checks and tune packet processing, scheduling and power from the measured results."]
 
 [[area.evidence]]
+kind = "source"
+reference = "package/WifiProbe.cpp"
+result = "NX729J wifi=1 samples inherited clock and pin state without enabling radio power or programming PCIe. Connectivity is unverified."
+
+[[area.evidence]]
 kind = "host"
 reference = "scripts/build-wifi-userspace.py"
 command = "python3 scripts/build-wifi-userspace.py OUT ios27"
@@ -1566,6 +1596,11 @@ findings = ["The macOS source-storage startup registers a PSCI SMC halt/restart 
 completion = ["Declared power controls and battery readings match observations; each claimed sleep/resume transition restores its dependent peripherals."]
 limits = ["Charge current stays at 2 A without fuel gauge and adapter authentication.", "A low-battery shutdown panics in vnode_rele_ext during unmount.", "Per-peripheral controls and battery publication have separate coverage from system suspend.", "The GPU governor changes level several times a second and spends most busy time at 680 MHz; its effect on frame times is not measured."]
 next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and battery temperature with the physical adapter and cable; compare the matching Linux and macOS captures."]
+
+[[area.evidence]]
+kind = "source"
+reference = "tests/nx729j_adsp_survey.cpp"
+result = "NX729J synthetic SMEM tests exercise inherited ADSP mappings and validate existing SMP2P and GLINK buffers. No battery percentage has been read from the phone yet."
 
 [[area.evidence]]
 kind = "source"
@@ -1767,6 +1802,11 @@ findings = ["The selected --icon-path capture requests the chosen IconServices t
 completion = ["Kernel and prelink succeed, payload contains all declared inputs, and the boot image matches the bootloader format and size limit."]
 limits = ["Device logging confirms the reference/import repair passed corecrypto initialization and reached the native legacy-display constructor. The next failure exposed unrelocated absolute adapter branches. Hardware verifies the branch repair and vnode descriptor repair through OS/SystemCryptex mounting. The final collection still reports two unresolved data references and 24 trap references; later boot validation must be recorded separately.", "Image output depends on the selected ABI audits, firmware and volume policy inputs."]
 next_action = ["Attach artifact paths and exact source revisions to the next image build record."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/nx729j_cutout.py"
+result = "The NX729J repacker checks the pinned FAT and Apple device tree before deleting a single 40-byte product property. Host tests cover wrong input and repeated application."
 
 [[area.evidence]]
 kind = "source"
@@ -2068,6 +2108,11 @@ findings = ["prepare-macos-install.py resolves UniXNU through board.toml and use
 completion = ["Each claimed milestone has a reproducible command, a matching source/image revision and an accessible result."]
 limits = ["Source references in this record describe implemented behavior. Host and device status require their respective evidence entries."]
 next_action = ["Add captured host or device evidence when repeating a checkpoint on a known image."]
+
+[[area.evidence]]
+kind = "source"
+reference = "scripts/nx729j-status.py"
+result = "The NX729J kern.nx handler publishes storage counters and cached survey results. The offline parser accepts only the five expected rows."
 
 [[area.evidence]]
 kind = "source"

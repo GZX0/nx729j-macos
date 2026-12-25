@@ -155,7 +155,7 @@ python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../priv
 
 ## 外设计数
 
-使用[对应的第 2 启动项](nx729j-build.md#触摸和无线分开验证)后，若需要排查故障，回到 fastboot 并换用支持该命令的 PE，避免再启动 macOS 覆盖记录。以下两行分别用于两次不同的试验，输出路径必须是新文件。
+使用[对应的第 2 启动项](nx729j-build.md#手动启动与硬件验证)后，若需要排查故障，回到 fastboot 并换用支持该命令的 PE，避免再启动 macOS 覆盖记录。以下两行分别用于两次不同的试验，输出路径必须是新文件。
 
 ```sh
 python scripts/nx729j-pe.py --verify --out ../private-msgbuf.txt --slots ../private-slots.txt --touch ../private-touch.txt

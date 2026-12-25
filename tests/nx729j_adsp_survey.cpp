@@ -70,6 +70,9 @@ bool start() { abort(); }
 bool startGlink() { abort(); }
 unsigned waitEvents(unsigned) { abort(); }
 void service(unsigned) { abort(); }
+bool allowAlloc, locked;
+bool lockSmem() { assert(allowAlloc && !locked); return locked = true; }
+void unlockSmem() { assert(locked); locked = false; }
 #include "NxSurvey.inc"
 
 constexpr unsigned toc = (kSmemSize - 4096) / 4;
@@ -109,6 +112,37 @@ void run(unsigned arg, unsigned failMap = 0) {
     sheng_adsp_probe();
     assert(threads == 1 && logs == 1);
 }
+
+// Use a real pre-existing SMEM entry. qcom_smem_alloc reports Exists even
+// for entries smaller than requested. Neither lookup nor reuse may change it.
+void inherited(uint16_t id, uint32_t bytes, unsigned padding, bool valid) {
+    fixture(bytes, padding);
+    smem[toc + 9] = smem[part + 2] = smem[part + 4] = 65536;
+    smem[part + 8] = 0xa5a5 | (uint32_t(id) << 16);
+    static uint32_t before[kSmemSize / 4];
+    memcpy(before, smem, sizeof smem);
+    gSmemW.va = reinterpret_cast<uint8_t *>(smem);
+    gSmem = {gSmemW.va, sizeof smem};
+    assert(!qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &gPart));
+    uint32_t actual = 0;
+    volatile uint8_t *data = item(id, &actual);
+    assert((data != nullptr) == valid && actual == (valid ? bytes : 0));
+    if (id == kItemOut || id == kItemGlinkDesc || id == kItemGlinkTx) {
+        const unsigned request = id == kItemOut ? QCOM_SMP2P_ITEM_BYTES : id == kItemGlinkDesc ? 32 : kGlinkFifo;
+        allowAlloc = true;
+        data = gSmemW.va;
+        actual = UINT32_MAX;
+        const int rc = nxOutputItem(id, request, data, &actual);
+        allowAlloc = false;
+        assert(!locked && rc == (valid ? 0 : QcomSmemCorrupt));
+        assert((data != nullptr) == valid && actual == (valid ? bytes : 0));
+        if (valid) assert(data == gSmemW.va + (part + 12) * 4 + padding);
+    }
+    assert(!memcmp(before, smem, sizeof smem));
+    gPart = {};
+    gSmem = {};
+    gSmemW = {};
+}
 int main() {
     fixture();
     run(0); run(3); run(UINT32_MAX);
@@ -135,4 +169,20 @@ int main() {
     smem[toc] = 0;
     run(1);
     assert(native_adsp_stats[1] == QcomSmemNoTable);
+    inherited(kItemOut, QCOM_SMP2P_ITEM_BYTES, 0, true);
+    inherited(kItemOut, QCOM_SMP2P_ITEM_BYTES - 1, 0, false);
+    inherited(kItemOut, QCOM_SMP2P_ITEM_BYTES, 2, false);
+    inherited(kItemGlinkDesc, 32, 0, true);
+    inherited(kItemGlinkDesc, 32, 4, true);
+    inherited(kItemGlinkDesc, 32, 2, false);
+    inherited(kItemGlinkDesc, 16, 0, false);
+    inherited(kItemGlinkDesc, 40, 0, false);
+    inherited(kItemGlinkTx, 16384, 0, true);
+    inherited(kItemGlinkTx, 32768, 0, true);
+    inherited(kItemGlinkTx, 16376, 0, false);
+    inherited(kItemGlinkTx, 16385, 0, false);
+    inherited(kItemGlinkRx, 4096, 0, true);
+    inherited(kItemGlinkRx, 32, 0, true);
+    inherited(kItemGlinkRx, 24, 0, false);
+    inherited(kItemGlinkRx, 4095, 0, false);
 }
