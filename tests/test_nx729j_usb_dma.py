@@ -27,6 +27,13 @@ class UsbDma(unittest.TestCase):
             subprocess.run([*compiler, *flags, ROOT / "tests/nx729j_usb_dma.cpp", "-o", exe],
                            cwd=folder, env=env, check=True)
             subprocess.run([exe], check=True, cwd=folder, timeout=15)
+            memory = (ROOT / "tests/nx729j_usb_dma.cpp").read_text(encoding="utf-8")
+            memory = memory[:memory.index("static void reject(")]
+            (Path(folder) / "UsbMemory.inc").write_text(memory, encoding="utf-8")
+            stream = Path(folder) / ("stream.exe" if os.name == "nt" else "stream")
+            subprocess.run([*compiler, *flags, "-I", folder, ROOT / "tests/nx729j_usb_stream.cpp",
+                            "-o", stream], check=True, cwd=folder, env=env)
+            subprocess.run([stream], check=True, cwd=folder, timeout=15)
 
 
 if __name__ == "__main__":
