@@ -215,7 +215,7 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。旧 SPMI 版的九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔原厂设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
 
-[启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。仅接受命令数据库中明确标为完整 VRM 的 S5G、S2G，拒绝只能开关的 XOB。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI 菜单不会触发这组事务。
+[启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。原入口只查询 S5G、S2G，扩展入口加入 S6G、S4G 和 L1E。仅接受命令数据库中明确标为完整 VRM 的电源，拒绝只能开关的 XOB。扩展只影响读地址，供电写入白名单不变。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI、Link 和 Wire 菜单均不会触发这组事务。
 
 [PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径现在共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。UFS 需要在自身初始化时为流 0x1401 建立 96 至 128 MiB 的映射。现有菜单仍为 `wifi=1`，不会建立该映射或进入这两条路径。842c627 起，总线主控还要求 UFS 驱动的 ATOS 记录覆盖整个窗口，每个 4 KiB 页翻译成功，拒绝超时、缺页或地址错译。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
 
@@ -237,7 +237,13 @@ Link 第 2 项已经在红魔 8 Pro 进入 macOS 桌面。原厂无线固件长�
 
 USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DWC_usb31 处于设备模式，已停机且空闲，输入和输出各有 16 个端点，含 EP0。单口 ACM 的端点数量够用。还没有证据表明 USB 已枚举、DMA 可用或有物理 VBUS。
 
+原厂 A17 的 regulator-ocp-notifier 还给出了 1cf、4c1、4c3 到 L15B、L1E、L3E 的对应关系，可与实测交叉验证。原厂的 S5G 和 S2G 初始设置都是 852，S6G 初始设置为 1856，恰好吻合这次读到的三个选择值。它们与无线工作时要求的 1000、980、1900 不同。L1E 在 A17 中的整轨范围为 880–912 mV，PCIe0 的请求为 880 mV。当前选择值 896 与这个请求不同，不能为此降低共享供电。原型仍保持保守限制，不自动启动。
+
+[高通对 RPMh 读回的说明](https://patchew.org/linux/20260801-b4-read-rpmh-v5-v6-0-9fcb54928523@oss.qualcomm.com/)和 [SM8550 调压器驱动](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/regulator/rpmh-regulator.c#L677-L764)区分应用处理器的请求与 PMIC 聚合结果。A17 的三个活动 TCS 都属于 DRV2。换用另一条命令序列不能分离原始请求。扩展入口两轮共 30 条只读命令，检查所有活动 TCS 的等待掩码、状态和中断，在模拟环境里遇到超时或未知完成状态就停用本次事务。上电前仍需有可信的请求记录与独占时段，能在退出时恢复原始请求。
+
 **Wire 版的第 2 项**
+
+[51953318700](https://github.com/GZX0/nx729j-macos/actions/runs/51953318700) 在 macos-15 ARM 构建 [abfce96](https://github.com/GZX0/nx729j-macos/commit/abfce961172c994a0dc2e4636e59f6768905607c)。本机已校验加密产物，合入本机的 GPU 固件并生成 71,282,688 字节的启动镜像。独立解包确认引导固件、DTB、ADT、FAT、完整内核、Data 种子、374 个附加文件及三项启动参数，保留 Link 回退版本。尚未在真机验证 Wire。后续 [ccda8e3](https://github.com/GZX0/nx729j-macos/commit/ccda8e3f6de879067dd94a3a8c1c09d9f185edff) 和 [1200767](https://github.com/GZX0/nx729j-macos/commit/120076730aa7daac2415d6ac27532615b4700dfb) 的主机代码包含 USB 启动流程和五路 RPMh 读取原型，167 项测试通过。两项原型都未随该镜像启动。
 
 `macOS - NX729J Wire` 使用 `nx-kiwi=4`，保持 `wifi=1 nx-rails=1 usb=0 adsp=0`。第 1、3 项保持原来配置。运行 `sysctl kern.rm8` 可一次取得两条路径的状态。只需最后从 `spmi` 到 `sid` 的几行，避免拍入其他窗口。新字段含义如下。
 
@@ -285,11 +291,13 @@ python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FI
 
 #### USB 串口与 SSH
 
-目标是 Windows 10 自带的 [Usbser.sys](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-driver-installation-based-on-compatible-ids)。这条路线只需要普通数据线，不依赖 DHCP、USBMux 或 OTG。**Link 镜像仍不启动串口，不包含手机端转发程序。** 当前进展如下。
+目标是 Windows 10 自带的 [Usbser.sys](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-driver-installation-based-on-compatible-ids)。这条路线只需要普通数据线，不依赖 DHCP、USBMux 或 OTG。**Link 和 Wire 镜像均不启动串口，也不包含手机端转发程序。** 当前进展如下。
 
 - [构建脚本](../scripts/nx729j-acm.py)校验[一加 DWC3 源码](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3)的五个可移植头文件、LICENSE 和 UPSTREAM。仅在新目录生成带许可的单端口副本，保留私测 VID/PID 1209:0001，使用固定通用串号 NX729JACM。不引入对方的电源、输入模拟、命令行或内存映射代码。复现时设置环境变量 `NX729J_ACM_SOURCE` 指向该版本的 Sm8750Dwc3 目录，执行 `python -B -m unittest discover -s tests -p 'test_nx729j_usb_serial.py'`。
 - [专用页表](../package/NxUsbDma.h)参考 [SM8550 QUP](https://github.com/UniXNU/UniXNU-sm8550-common/blob/507be685956d29a7e0f256f44547b732618c5375/kits/Sm8550Platform/Sm8550QupDma.c#L10-L83)。仅在 RAM 中为 SID 0x40 准备从 IOVA 0x90000000 开始的 32 个 4 KiB 页。主机测试逐页遍历 32 位地址空间，确认只覆盖 128 KiB 数据区。[USB 流映射](../package/NxUsbStream.h)在模拟控制器中核验独占保留、拒绝已有或掩码重叠的 SID、逐页检查 ATOS 翻译，最后发布一条 SID 匹配。47 个写入点分别注入故障，并测试 29 种状态异常。真机仍需接入资源所有者、缓存同步和 MMIO 后端。
 - [串口控制器](../package/NxUsbSerial.h)与[缓冲区](../package/NxUsbAcm.h)在模型中测试了设备模式、重置、双向收发和 DTR 断开。上一连接有待处理传输时，先结束传输再接受新连接。没有向串口暴露终端或调试命令。
+- [单口 ACM 资源检查](../package/NxUsbFifo.h)按 [Linux DWC3](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/usb/dwc3/gadget.c#L3312-L3396)和实测 64 位总线宽度，检查三个发送 FIFO 至少为 11、5、67 字，接收 FIFO 至少为 197 字。每字 8 字节。无论共用还是独立 RAM 都检查范围和重叠。离线解码器可以回放 Wire 报告。即便初次检查通过，软复位后仍需复核。
+- [单次 USB 启动流程](../package/NxUsbOwner.h)在主机模型中串联了硬件检查、独立页表、SID 选择、映射和串口启动。启用前检查现有会话配置、设备角色、事件缓冲区和端点。共享锁仅用于映射及复核，不跨越 USB 复位。拔线、角色改变、错误或枚举超时均停止转发，不自动重新接管。已交叉编译 ARM64 模板。实际接入 XNU 仍需绑定总线读写、独占资源、供电确认、物理内存和缓存属性、轮询任务及设备节点。这些代码未在 Wire 内核中启用。
 - [手机端前台转发器](../scripts/nx729j-acm-relay.c)只连接本机 127.0.0.1:22，不启动服务。已交叉编译为 macOS ARM64。[设备节点原型](../package/NxUsbNode.cpp)使用 `/dev/nx729j-acm`，限指定的前台用户独占打开，跟随 DTR 会话切换。真实内核尚未注册该节点，回调只在模拟 XNU 接口下测试。[Windows 客户端](../scripts/nx729j-acm-ssh.py)限一个明确指定的 COM 口。串号只用来筛选，SSH 主机身份通过手机显示的 ED25519 指纹验证。已用真实 Windows OpenSSH、模拟串口、回环服务和临时测试密钥完成两次连接，覆盖主机指纹核对与登录。没有在红魔上完成 USB 枚举或 SSH 登录。
 
 #### USB 直连 SSH
