@@ -152,6 +152,10 @@ def s4g_details(line, page_error, kind):
     if (kind == 0x1c11 and page_error == 6 and checks and not error and last in (first, second)
             and {first, second} == {0x87800518, 0x8f800518}):
         changed += "\nS4G status bit 3 changed, enable=0x80 selector=1304 unchanged (UFS shared)"
+        # BOOT.MXF.2.5.1 c60ac2f1 PmicLib pm_smps_driver.c and
+        # pm_pwr_alg.c. Do not infer VSET_VALID (0x42/43) from 0x40/41.
+        changed += ("\nFTS525 STATUS[7] ready in both samples, STATUS[5] clear. "
+                    "Request=1304 mV (A17 initial setting), effective VSET unknown.")
     if not checks:
         result = "no recheck"
     elif error:
@@ -465,12 +469,48 @@ def typec(line):
             "Boot snapshot only. No live VBUS or data-role grant.")
 
 
+def acm_status(line):
+    form = rf"acm st={INT} sid={INT} iso={INT} active={INT} vbus={INT} map={INT} phase={INT}"
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid USB ACM report")
+    stage, sid, iso, active, vbus, mapping, phase = map(int, match.groups())
+    steps = {-1: "boot profile rejected", -2: "port or early handoff unavailable",
+             -3: "physical 5V sink or dual PHY unavailable", -4: "pinned allocation failed",
+             -5: "controller start refused", -6: "worker thread failed", 2: "worker entered"}
+    if (stage not in steps and not -206 <= stage < -100 or sid not in (0, 2, *range(-7, 0)) or
+            iso not in (0, 2, *range(-6, 0)) or not 0 <= active <= 70 or
+            vbus not in range(3) or mapping not in range(4) or phase not in range(5)):
+        raise ValueError("out of range USB ACM state")
+    if ((stage == 2 or stage < -100) and
+            (sid != 2 or iso != 2 or active or vbus != 2 or mapping != 3 or
+             (stage == 2 and phase != 3))):
+        raise ValueError("inconsistent USB ACM session")
+    if stage in (-1, -2, -3, -4) and (sid or iso or active or mapping or phase):
+        raise ValueError("late state in an early USB ACM failure")
+    steps_text = steps.get(stage, f"worker stopped, errno={-100 - stage}")
+    if sid == -4:
+        steps_text += ", SID 0x40 already covered"
+    elif active or iso in (-5, -6):
+        steps_text += ", active or incompatible translation domain"
+    return (f"USB ACM {steps_text}. Initial VBUS={('unknown', 'absent', '5V')[vbus]} "
+            f"SID={sid} isolation={iso} active={active} "
+            f"DMA={('new', 'rejected', 'retained', 'mapped')[mapping]} "
+            f"phase={('new', 'rejected', 'retained', 'online', 'stopped')[phase]}. "
+            "Worker status alone cannot confirm host enumeration or SSH.")
+
+
 def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    acm = None
+    if lines[-1].startswith("acm "):
+        if len(lines) < 2 or len(lines) != len(ROWS) + 4 + int(lines[-2].startswith("port ")):
+            raise ValueError("unexpected USB ACM record")
+        acm = acm_status(lines.pop())
     port = None
-    if len(lines) >= len(ROWS) + 10 and lines[-1].startswith("port "):
+    if (acm or len(lines) >= len(ROWS) + 10) and lines[-1].startswith("port "):
         port = typec(lines.pop())
     extension = lines[len(ROWS) + 6:]
     if len(lines) < len(ROWS) or len(extension) not in (0, 3, 4):
@@ -539,6 +579,10 @@ def decode(data):
                     report.append(port)
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
+    if acm:
+        if port:
+            report.append(port)
+        report.append(acm)
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")
     return "\n".join(report)
 

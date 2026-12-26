@@ -628,6 +628,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       }
     }
   }
+  int have_wire = 0;
   if (pages && &nx_usb_handoff) {
     // 1 is a final USB state too. The worker publishes 0 until all words are ready.
     const int st = __atomic_load_n(&nx_usb_handoff[0], __ATOMIC_ACQUIRE);
@@ -660,20 +661,23 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
             a1[18], a1[19], a1[20], a1[21], a1[22]);
         if (extra < 0 || (size_t)extra >= sizeof text - len) return EOVERFLOW;
         len += (size_t)extra;
-        const int port = &nx_typec ? __atomic_load_n(&nx_typec[0], __ATOMIC_ACQUIRE) : 0;
-        if (port) {
-          unsigned c[6];
-          for (unsigned i = 0; i < 6; ++i) c[i] = (unsigned)__atomic_load_n(&nx_typec[i + 1], __ATOMIC_RELAXED);
-          static const char port_fmt[] BDE_DC = "\nport st=%d model=%x kind=%x own=%x sink=%x sm=%x misc=%x";
-          const int count = snprintf(text + len, sizeof text - len, port_fmt,
-                                     port, c[0], c[1], c[2], c[3], c[4], c[5]);
-          if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
-          len += (size_t)count;
-        }
+        have_wire = 1;
       }
     }
   }
   const int acm = &nx_acm_status ? __atomic_load_n(&nx_acm_status[0], __ATOMIC_ACQUIRE) : 0;
+  if (have_wire || acm) {
+    const int port = &nx_typec ? __atomic_load_n(&nx_typec[0], __ATOMIC_ACQUIRE) : 0;
+    if (port) {
+      unsigned c[6];
+      for (unsigned i = 0; i < 6; ++i) c[i] = (unsigned)__atomic_load_n(&nx_typec[i + 1], __ATOMIC_RELAXED);
+      static const char port_fmt[] BDE_DC = "\nport st=%d model=%x kind=%x own=%x sink=%x sm=%x misc=%x";
+      const int count = snprintf(text + len, sizeof text - len, port_fmt,
+                                 port, c[0], c[1], c[2], c[3], c[4], c[5]);
+      if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
+      len += (size_t)count;
+    }
+  }
   if (acm) {
     int a[6];
     for (unsigned i = 0; i < 6; ++i) a[i] = __atomic_load_n(&nx_acm_status[i + 1], __ATOMIC_RELAXED);

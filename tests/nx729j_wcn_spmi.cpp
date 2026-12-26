@@ -3,6 +3,7 @@
 #include "NxWcnSpmi.h"
 #include "NxUsbSense.h"
 #include "NxUsbObserver.h"
+uint32_t nx_usb::ObserverGuard::state = 0;
 #include <assert.h>
 #include <string.h>
 

@@ -31,6 +31,7 @@
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
+uint32_t nx_usb::ObserverGuard::state = 0;
 #endif
 #include <string.h>
 #include "QcomRpmh.h"

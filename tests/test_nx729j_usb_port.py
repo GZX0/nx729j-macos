@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import runpy
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -100,6 +101,7 @@ class UsbPort(unittest.TestCase):
                 dest.write_text(IOKIT if h == "IOKit/IOLib.h" else "", encoding="utf-8")
             (folder / "lock.cpp").write_text(
                 '#include "NxUsbObserver.h"\n'
+                'uint32_t nx_usb::ObserverGuard::state = 0;\n'
                 'bool otherObserver() { nx_usb::ObserverGuard g; return g.ready(); }\n', encoding="utf-8")
             exe = folder / ("port.exe" if os.name == "nt" else "port")
             flags = ["-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
@@ -130,13 +132,31 @@ class UsbPort(unittest.TestCase):
                 header.parent.mkdir(exist_ok=True)
                 header.write_text(code, encoding="utf-8")
             obj = folder / "NxUsbStart.o"
-            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
+            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Oz", "-fapple-kext",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-ffreestanding",
                             "-I", folder, "-I", folder / "src", "-I", ROOT / "package",
                             "-c", ROOT / "package/NxUsbStart.cpp", "-o", obj],
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             # Mach-O 64-bit little-endian magic and CPU_TYPE_ARM64.
-            self.assertEqual(obj.read_bytes()[:8], bytes.fromhex("cf fa ed fe 0c 00 00 01"))
+            data = obj.read_bytes()
+            self.assertEqual(data[:8], bytes.fromhex("cf fa ed fe 0c 00 00 01"))
+            # The PMIC guard must be an undefined external reference,
+            # resolved once by WifiProbe, even under kernel linkage.
+            pos = 32
+            for _ in range(struct.unpack_from("<I", data, 16)[0]):
+                cmd, size = struct.unpack_from("<II", data, pos)
+                if cmd == 2:  # LC_SYMTAB
+                    sym, n, strings = struct.unpack_from("<III", data, pos + 8)
+                    kinds = []
+                    for off in range(sym, sym + 16*n, 16):
+                        key, kind = struct.unpack_from("<IB", data, off)
+                        if data.startswith(b"__ZN6nx_usb13ObserverGuard5stateE\0", strings + key):
+                            kinds.append(kind)
+                    self.assertEqual(kinds, [1])
+                    break
+                pos += size
+            else:
+                self.fail("missing Mach-O symbol table")
 
 
 if __name__ == "__main__":

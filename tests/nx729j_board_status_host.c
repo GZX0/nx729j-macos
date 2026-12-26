@@ -85,6 +85,17 @@ int main(void) {
 #define NO_RAILS "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1" NO_GCC
     const char valid[] = BASE INACTIVE NO_RAILS;
     check(valid, 0);
+    const int32_t acm[] = {2,2,2,0,2,3,3};
+    memcpy(acm_state, acm, sizeof acm);
+#define ACM "\nacm st=2 sid=2 iso=2 active=0 vbus=2 map=3 phase=3"
+    check(BASE INACTIVE NO_RAILS ACM, 0);
+    input.port[0] = -2;
+    check(BASE INACTIVE NO_RAILS "\nport st=-2 model=0 kind=0 own=0 sink=0 sm=0 misc=0" ACM, 0);
+    input.port[0] = 0;
+    missing = 17;
+    check(valid, 0);
+    missing = 0;
+    memset(acm_state, 0, sizeof acm_state);
     check(valid, ENOMEM);  // Forward SYSCTL_OUT failures to the reader.
     const int32_t domains[6] = {1, 2, 0, 3, 1, 29};
     memcpy(input.gcc, domains, sizeof domains);

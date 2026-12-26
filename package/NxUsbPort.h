@@ -189,7 +189,8 @@ public:
         } else return false;
         return word != UINT32_MAX || failed();
     }
-    Vbus physicalVbus() {
+    Vbus physicalVbus(Sense *initial = nullptr) {
+        if (initial) *initial = {};
         if (!ready) return Vbus::Unknown;
         ObserverGuard guard;
         if (!guard.ready()) return Vbus::Unknown;
@@ -197,6 +198,7 @@ public:
         const auto sample = sensePort(arb, [&](int apid, uint8_t reg, uint8_t *byte) {
             return br_read8(windows[Obs].words, &arb, apid, reg, byte);
         }, &channels);
+        if (initial) *initial = sample;
         if (sample.state == -3) guard.poison();
         switch (portSignal(sample)) {
         case PortSignal::Sink5V: return Vbus::Present;

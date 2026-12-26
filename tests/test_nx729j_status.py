@@ -52,6 +52,33 @@ SKIPPED = (b"wire st=-5 aux=10000 gsts=0 hw=0/0/0 evt=0 q=0/0/0\n"
 
 
 class BoardStatusReader(unittest.TestCase):
+    def test_acm_boot_and_failure_codes(self):
+        start = (FRAME + b"fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1\n"
+                 b"rails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1\n"
+                 b"gcc pcie=-1/-1 usb=-1/-1 reset=-1 off=-1 amss=0\n")
+        good = b"acm st=2 sid=2 iso=2 active=0 vbus=2 map=3 phase=3\n"
+        self.assertIn("worker entered", decode(start + good))
+        port = b"port st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b\n"
+        self.assertIn("possible 5V sink", decode(start + port + good))
+        self.assertIn("Type-C APID", decode(start +
+            b"port st=-2 model=0 kind=0 own=0 sink=0 sm=0 misc=0\n"
+            b"acm st=-3 sid=0 iso=0 active=0 vbus=0 map=0 phase=0\n"))
+        self.assertIn("cannot confirm host", decode(start + good))
+        stopped = good.replace(b"st=2", b"st=-113").replace(b"phase=3", b"phase=4")
+        self.assertIn("worker stopped, errno=13", decode(start + stopped))
+        self.assertIn("already covered", decode(start +
+            b"acm st=-5 sid=-4 iso=-1 active=0 vbus=2 map=0 phase=0\n"))
+        self.assertIn("5V sink", decode(start +
+            b"acm st=-3 sid=0 iso=0 active=0 vbus=0 map=0 phase=0\n"))
+        for bad in (good + good, good.replace(b"iso=2", b"iso=-6"),
+                    good.replace(b"active=0", b"active=1"), good.replace(b"phase=3", b"phase=5"),
+                    good.replace(b"st=2", b"st=-1"), good.replace(b"map=3", b"map=2")):
+            with self.assertRaises(ValueError):
+                decode(start + bad)
+        for invalid in (WIRE_HW + good, good):
+            with self.assertRaises(ValueError):
+                decode(invalid)
+
     def test_port_sample(self):
         port = b"port st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b\n"
         self.assertIn("possible 5V sink", decode(WIRE_HW + port))
@@ -73,6 +100,12 @@ class BoardStatusReader(unittest.TestCase):
 
     def test_wire_device_report(self):
         text = decode(WIRE_HW)
+        self.assertIn("Request=1304 mV", text)
+        self.assertIn("effective VSET unknown", text)
+        for data in (WIRE_HW.replace(b"8f800518", b"0f800518"),
+                     WIRE_HW.replace(b"87800518", b"87800519"),
+                     WIRE_HW.replace(b"1c11", b"1c10")):
+            self.assertNotIn("FTS525 STATUS", decode(data))
         for fragment in ("status bit 3 changed, enable=0x80 selector=1304 unchanged", "Page remains unavailable",
                          "GPIO3 DTEST off and drive match Wire", "sleep clock route=mismatch",
                          "TX FIFO depths=67/781/131 words RAM=3462 words", "ACM FIFO fits only the pre-reset",

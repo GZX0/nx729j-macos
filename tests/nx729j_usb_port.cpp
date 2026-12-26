@@ -173,7 +173,9 @@ static void observer() {
         ObserverGuard busy;
         assert(busy.ready() && p.physicalVbus() == Vbus::Unknown && !samples);
     }
-    assert(otherObserver() && p.physicalVbus() == Vbus::Present && samples == 16);
+    Sense initial{};
+    assert(otherObserver() && p.physicalVbus(&initial) == Vbus::Present && samples == 16);
+    assert(initial.state == 2 && initial.kind == 0x2ae && initial.misc == misc);
     sink = 0; sm = 0xc0; misc = 0;
     assert(p.physicalVbus() == Vbus::Absent && samples == 32);
     misc = 0x2b;
@@ -185,7 +187,8 @@ static void observer() {
     assert(p.physicalVbus() == Vbus::Unknown && samples == 48);
     memory[6][0x2000 / 4] ^= 1u << 24;
     error = 1;
-    assert(p.physicalVbus() == Vbus::Unknown && samples == 49 && !otherObserver());
+    assert(p.physicalVbus(&initial) == Vbus::Unknown && samples == 49 && !otherObserver());
+    assert(initial.state == -3 && !initial.misc);
     assert(p.physicalVbus() == Vbus::Unknown && samples == 49);
 }
 struct Lease {

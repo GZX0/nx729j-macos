@@ -8,7 +8,9 @@ namespace nx_usb {
 class ObserverGuard final {
     // No allocation or waiting while another owner holds a peripheral
     // lease. A timed out command may still complete. Retire the channels.
-    inline static uint32_t state = 0; // available, held, poisoned
+    // -mkernel gives inline variables internal linkage. Keep one strong
+    // definition in WifiProbe.cpp for every translation unit to share.
+    static uint32_t state; // available, held, poisoned
     bool held;
 public:
     ObserverGuard() {

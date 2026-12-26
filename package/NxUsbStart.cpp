@@ -16,6 +16,7 @@ extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
 // No PAs, serial data, account names or host identifiers in the report.
 extern "C" { volatile int32_t nx_acm_status[7]; }
+extern "C" volatile int32_t nx_typec[7];
 
 namespace nx_usb {
 namespace {
@@ -70,7 +71,14 @@ public:
         base = reinterpret_cast<volatile uint32_t *>(va);
         if (!port.prepare()) return false;
         mark(0, -3);
-        const Vbus initial = port.physicalVbus();
+        // The profile excludes nx-rails. Publish the first Type-C
+        // sample, including errors, without repeating the transaction.
+        Sense sense{};
+        const Vbus initial = port.physicalVbus(&sense);
+        const uint32_t words[] = {sense.model, sense.kind, sense.owner, sense.sink, sense.sm, sense.misc};
+        for (unsigned i = 0; i < 6; ++i)
+            __atomic_store_n(&nx_typec[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+        __atomic_store_n(&nx_typec[0], sense.state, __ATOMIC_RELEASE);
         mark(4, int(initial));
         if (initial != Vbus::Present || !port.dualPeripheralReady()) return false;
         mark(0, -4);
