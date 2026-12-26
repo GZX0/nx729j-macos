@@ -437,7 +437,7 @@ next_action = ["Record frame timing, pixel format and presentation evidence for 
 [[area.evidence]]
 kind = "source"
 reference = "reports/nx729j-build.md"
-result = "NX729J run 51841623436 reached a landscape Finder desktop on the existing installation. The selected landscape scale was not recorded. The separate cutout change still needs a panel check."
+result = "NX729J run 51841623436 reached a landscape Finder desktop on the existing installation. The selected landscape scale was not recorded. Removing the occlusion property alone did not remove the center pill in run 51857416066. The separate plain-artwork comparison keeps the same kernel and rounded OLED settings."
 
 [[area.evidence]]
 kind = "host"
@@ -1122,7 +1122,7 @@ next_action = ["Boot an image built from the submodule to confirm the kern.qbt_*
 [[area.evidence]]
 kind = "source"
 reference = "package/BluetoothProbe.cpp"
-result = "NX729J blocks the tablet Bluetooth power and DMA path. The optional WCN snapshot observes the four UART pins via TLMM."
+result = "NX729J blocks the tablet Bluetooth power and DMA path. The WCN snapshot in run 51857416066 found all four UART pins in GPIO input mode. Local A17 firmware inventory found eight distinct hmtnv20 calibration payloads among 45 board aliases."
 
 [[area.evidence]]
 kind = "host"
@@ -1419,7 +1419,7 @@ next_action = ["Complete the pending device checks and tune packet processing, s
 [[area.evidence]]
 kind = "source"
 reference = "package/WifiProbe.cpp"
-result = "NX729J wifi=1 samples inherited clock and pin state without enabling radio power or programming PCIe. Connectivity is unverified."
+result = "NX729J wifi=1 samples inherited clock and pin state without enabling radio power or programming PCIe. The NX729J desktop report showed the PCIe0 power domain off at sampling time. The A17 image has 54 distinct bdwlan board variants. Connectivity is unverified."
 
 [[area.evidence]]
 kind = "host"
@@ -1600,7 +1600,7 @@ next_action = ["Measure PD/PPS and MiPPS input power, both charge pumps and batt
 [[area.evidence]]
 kind = "source"
 reference = "tests/nx729j_adsp_survey.cpp"
-result = "NX729J synthetic SMEM tests exercise inherited ADSP mappings and validate existing SMP2P and GLINK buffers. No battery percentage has been read from the phone yet."
+result = "NX729J synthetic SMEM tests exercise inherited ADSP mappings and validate existing SMP2P and GLINK buffers. The NX729J snapshot reported SMEM 478 and 479. Later host tests check incomplete and timed-out RSC requests. No battery percentage has been read from the phone yet."
 
 [[area.evidence]]
 kind = "source"
@@ -2112,7 +2112,7 @@ next_action = ["Add captured host or device evidence when repeating a checkpoint
 [[area.evidence]]
 kind = "source"
 reference = "scripts/nx729j-status.py"
-result = "The NX729J kern.rm8 handler publishes storage counters and cached survey results. The offline parser accepts only the five expected rows."
+result = "The NX729J kern.rm8 handler publishes storage counters and cached survey results. The owner obtained five rows from the desktop in run 51857416066. The offline parser also accepts a TCS1 snapshot on the ADSP row from newer kernels."
 
 [[area.evidence]]
 kind = "source"

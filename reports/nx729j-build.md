@@ -122,6 +122,10 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 [585c5f5](https://github.com/GZX0/nx729j-macos/commit/585c5f5c860f5a12cb169062c2953f51c69c8ec9) 对已有 SMEM 项目重新检查实际长度。SMP2P 的 429、443 项均须 4 字节对齐，且能容纳所有条目。[GLINK 的 478 描述符](https://github.com/gregkh/linux/blob/v6.18.66/drivers/rpmsg/qcom_glink_smem.c#L266-L301)须恰好 32 字节且按 4 字节对齐。479 是 AP 申请的发送队列，480 是 DSP 提供的接收队列，两者长度独立。已用 16 组[合成用例](../tests/nx729j_adsp_survey.cpp)检查复用和拒绝路径，仍需真机验证。不要从队列存在推断电池服务已启动。
 
+后续源码在 `adsp=1` 的只读调查里核对 RSC v3 的 TCS1。新版状态行增加 `tcs`，-1 表示无可用快照，低三位依次为控制器空闲、命令使能和中断待处理。即便值为 1 也只能说明采样瞬间的状态，不能确认通道所有权、时钟和互连带宽。解析工具同时兼容构建 51857416066 的旧五行输出。
+
+尚未开放的 ADSP 启动路径要求邮箱实际接受发送，同时检查 IPCC 和 RSC 中断挂接结果。投票需同时收到本次中断、控制器空闲和两条命令完成。超时则停止，不清空或复用在途请求。参考 [Linux rpmh-rsc](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c)，用[模拟寄存器测试](../tests/nx729j_adsp_power.cpp)验证成功、失败及迟到的中断。以上变化不在 51857416066 的两个屏幕对照包中。
+
 从 e207848 起，[macOS 构建脚本](../scripts/build-gop-legacy-display-27.py)为 ADSP 启用 `NX729J_ADSP=1`。若后续启动 DSP，[加载器](../package/AdspProbe.cpp)仅接受本机同一 `modem:` 分区中的 `adsp_dtb` 和 `adsp`，拒绝其他固件目录。[边界检查](../package/NxAdspLayout.h)将 DTB 限于 `[0x9e980000, 0x9ea00000)`，DSP 限于 `[0x9ea00000, 0xa2a80000)`。两份镜像都要在 PAS 认证前通过逐段检查，可重定位镜像还要检查按页取整后的跨度。横屏菜单保持 `adsp=0`，未验证 DSP 启动、电池上报或音频。
 
 ### 电量与 USB 在线状态的只读探测
@@ -133,6 +137,10 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 `NXBAT registered=1` 表示已注册接收通道。`phase=3` 等待电量，`phase=5` 等待 USB 状态，`phase=6` 表示两项都有读数，`phase=7` 表示提前停止。读数为 -1 表示未知。USB 在线不能证明正在充电。[主机测试](../tests/nx729j_battery_host.cpp)用两端实际的 GLINK 实现和内存 FIFO 验证消息与断线行为，尚无红魔 DSP 的实测读数。
 
 ### WCN7850 与远程调试
+
+在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该逻辑不影响内核 FAT 读取器。
+
+A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `bdwlan.eXX` 的内容各不相同。不能按文件名、尺寸、默认别名或 GPIO 状态推断本机板号。首次加载前仍需匹配控制器版本与板号。蓝牙和 Wi-Fi 共用部分电源，当前保持控制器关闭。
 
 [Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)已报告 Wi-Fi 可用。设备树和红魔 A17 中设备 ID 为 `17cb:1107` 的配置指向 PCIe0，WLAN_EN、BT_EN 和 PERST# 分别接 GPIO80、81、94。原厂树中另有其他器件的配置，不能只按节点名选择。
 
