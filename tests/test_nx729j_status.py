@@ -45,6 +45,28 @@ SKIPPED = (b"wire st=-5 aux=10000 gsts=0 hw=0/0/0 evt=0 q=0/0/0\n"
 
 
 class BoardStatusReader(unittest.TestCase):
+    def test_device_fifo_replay(self):
+        # Same split RAM fixture as nx729j_usb_fifo.cpp, with a mocked
+        # candidate SID. The photo did not contain this extension.
+        split = (LINK + b"wire st=2 aux=10003 gsts=0 hw=8000/0/c50053 evt=0 q=0/10100000/1000000\n"
+                 b"fifo tx=b/b0005/100043 rx=c5\n" + SID)
+        text = decode(split)
+        self.assertIn("ACM FIFO fits only the pre-reset check", text)
+        self.assertIn("session bits set. Physical VBUS unverified", text)
+        self.assertIn("session bits incomplete", decode(split.replace(b"/10100000/", b"/100000/")))
+        for before, after, message in (
+                (b"hw=8000", b"hw=0", "unsupported bus width"),
+                (b"evt=0", b"evt=4", "pending event"),
+                (b"gsts=0", b"gsts=80", "core not idle"),
+                (b"c50053", b"53", "unknown RAM layout"),
+                (b"100043", b"100042", "TX2 too small"),
+                (b"100043", b"110043", "TX2 outside RAM"),
+                (b"b0005", b"a0005", "TX1 overlaps"),
+                (b"rx=c5", b"rx=c4", "RX too small"),
+                (b"8000/0/c50053", b"808000/1180000/0", "RX overlaps")):
+            with self.subTest(message):
+                self.assertIn(message, decode(split.replace(before, after)))
+
     def test_report(self):
         report = decode(FRAME)
         self.assertEqual(report, decode(b"kern.rm8: " + FRAME.replace(b"\n", b"\r\n")))
@@ -234,6 +256,7 @@ class BoardStatusReader(unittest.TestCase):
             self.assertEqual(text, decode((LINK + row + EXTRA).replace(b"\n", b"\r\n")))
             self.assertIn("page=6a4 unavailable (changed sample)", text)
             self.assertIn(f"changed={change}\n", text)
+            self.assertEqual("status bit 7 unchanged" in text, change == "status")
             self.assertIn("checks=2 err=0 matching pair last=0x80800355", text)
             self.assertIn("Page remains unavailable. No voltage measurement", text)
             self.assertNotIn("page=6a4 en7=", text)

@@ -45,7 +45,7 @@ static void stream() {
 }
 
 #if WITH_GADGET
-#include "NxUsbSerial.h"
+#include "NxUsbOwner.h"
 using namespace nx_usb::dma;
 using namespace sm8750usb::dwc3;
 static uint8_t buffer[kBytes + kTableBytes];
@@ -56,7 +56,11 @@ static Window w{buffer + ((-uintptr_t(buffer)) & 0x3fff), kBytes,
 // Register and transfer model. No host USB stack, physical address or
 // Windows device enumeration is involved.
 struct Board {
-    bool owned = true, mapped = true;
+    bool owned = true, mapped = true, resetOk = true, runOk = true, changeRole = false;
+    bool eventRace = false, locked = false, busy = false, badConfig = false;
+    bool lockStream() { assert(!locked); locked = !busy; return locked; }
+    void unlockStream() { assert(locked); locked = false; }
+    unsigned starts = 0, stops = 0, after = 0, before = 0;
     unsigned writes = 0, eventAt = 0;
     uint64_t now = 0;
     uint32_t regs[0x1000 / 4]{}, transfer[6]{};
@@ -83,12 +87,30 @@ struct Board {
         assert(!(off & 3) && off >= 0xc100 && off < 0xc860);
         return regs[(off - 0xc000) / 4];
     }
-    uint32_t rd(uint32_t off) { assert(owned); return reg(off); }
+    bool afterReset(const Config &c) {
+        assert(held(c) && reg(DSTS) == DSTS_DEVCTRLHLT && !reg(GEVNTADRLO) && !starts);
+        ++after;
+        return resetOk;
+    }
+    bool beforeRun(const Config &c) {
+        assert(held(c) && reg(DSTS) == DSTS_DEVCTRLHLT && reg(GEVNTADRLO) == kIova && !starts && after == 1);
+        ++before;
+        if (changeRole) reg(GSTS) = GSTS_CURMOD_HOST;
+        return runOk;
+    }
+    uint32_t rd(uint32_t off) {
+        assert(owned);
+        if (off == GEVNTCOUNT && eventRace) { eventRace = false; reg(off) = 4097; return 0; }
+        return reg(off);
+    }
     void wr(uint32_t off, uint32_t v) {
-        assert(owned && mapped);
+        assert(owned && mapped && !locked);
+        if (off == DCFG && badConfig) v |= 4;
         ++writes;
         if (off == GEVNTCOUNT) { assert(v <= reg(off)); reg(off) -= v; return; }
         if (off == DCTL) {
+            if (v & DCTL_RUN_STOP) ++starts;
+            if (!(v & DCTL_RUN_STOP) && (reg(off) & DCTL_RUN_STOP)) ++stops;
             v &= ~DCTL_CSFTRST;
             reg(DSTS) = v & DCTL_RUN_STOP ? 0 : DSTS_DEVCTRLHLT;
         }
@@ -135,7 +157,8 @@ struct Board {
         transfer[ep] = 0;
         event(ep << 1 | EPT_XFER_COMPLETE << 6);
     }
-    void command(Serial<Board> &dev, uint8_t kind, uint8_t request, uint8_t value) {
+    template<class Port>
+    void command(Port &dev, uint8_t kind, uint8_t request, uint8_t value) {
         const uint8_t setup[] = {kind, request, value, 0, 0, 0, 0, 0};
         done(0, setup, 8);
         assert(dev.poll());
@@ -146,10 +169,205 @@ struct Board {
     }
 };
 
+// End-to-end owner test. GSNPSID, GCTL, DCTL, DSTS, GHWPARAMS0/3
+// follow the device's Link capture. SMMU and FIFO are synthetic.
+struct DeviceBus : Board {
+    uint32_t smmu[0x8000/4]{};
+    unsigned fault, locks = 0, unlocks = 0, probes = 0, stores = 0;
+    bool clean = false, voltage = true;
+    explicit DeviceBus(unsigned f) : fault(f) {
+        reg(GSNPSID) = 0x33313130;
+        reg(GCTL) = 0x102001;
+        reg(DCTL) = 0xf00000;
+        reg(DSTS) = 0xd2b8b4;
+        reg(GHWPARAMS0) = 0x4020400a;
+        reg(GHWPARAMS1) = 1 << 15;
+        reg(GHWPARAMS3) = 0x10420086;
+        reg(GHWPARAMS7) = (197u << 16) | 83;
+        reg(GTXFIFOSIZ0) = 11;
+        reg(GTXFIFOSIZ0 + 4) = (11 << 16) | 5;
+        reg(GTXFIFOSIZ0 + 8) = (16 << 16) | 67;
+        reg(GRXFIFOSIZ0) = 197;
+        smmu[0] = 0x400; smmu[8] = 0x48000008; smmu[9] = 0x10000004; smmu[10] = 0x1022;
+        smmu[0x800/4] = 0x80000060; smmu[0xc00/4] = 1;
+        if (f == 4) smmu[0x808/4] = 0x803f0043;
+        if (f == 5) reg(GRXFIFOSIZ0)--;
+        if (f == 6) reg(GEVNTCOUNT) = 4;
+    }
+    uint64_t claimPeripheral(Window area) {
+        assert(area.data == w.data && area.tables == w.tables);
+        return fault == 1 ? 0 : 23;
+    }
+    bool peripheralHeld(uint64_t id) {
+        assert(id == 23);
+        return owned && voltage && fault != 2;
+    }
+    bool coherent(uint64_t id) { assert(id == 23 && locked); return fault != 3; }
+    bool lockStream() {
+        assert(!locked);
+        ++locks;
+        if ((fault >= 7 && fault <= 10) && locks == fault - 6) return false;
+        locked = true;
+        if (fault == 11 && locks == 2) smmu[0x808/4] = 0x80000040;
+        if (fault == 12 && locks == 3) smmu[0x6020/4] ^= 0x1000;
+        if (fault == 13 && locks == 4) smmu[0x6058/4] = 1;
+        return true;
+    }
+    void unlockStream() { assert(locked); locked = false; ++unlocks; }
+    bool readPhysical(uint64_t pa, uint32_t &v) {
+        assert(owned && voltage);
+        if (pa == 0x139008 || pa == 0x15001c) v = 0x10000;
+        else if (pa == 0x139060 || pa == 0x139064 || pa == 0x139068 ||
+                 pa == 0x1fd5108 || pa == 0x1fd5118) v = 1;
+        else if (pa >= 0x100000 && pa < 0x180000) v = 0;
+        else if (pa == gluePage + 0x808) v = 0;
+        else if (pa == gluePage + 0x810) v = fault == 14 ? 0 : 0x10100000;
+        else if (pa == gluePage + 0x830) v = fault == 15 ? 0 : 0x01000000;
+        else {
+            assert(pa >= dwcPage && pa < dwcPage + 0x1000);
+            v = rd(uint32_t(pa - dwcPage + 0xc000));
+        }
+        return true;
+    }
+    bool load32(uint32_t reg, uint32_t &word) {
+        assert(locked && reg < sizeof smmu);
+        word = smmu[reg / 4];
+        return true;
+    }
+    bool store32(uint32_t reg, uint32_t word) {
+        assert(locked && reg < sizeof smmu && clean && !writes);
+        if (reg == 0xc04 || reg == 0x804) assert(probes == 32);
+        smmu[reg / 4] = word;
+        ++stores;
+        return true;
+    }
+    bool store64(uint32_t reg, uint64_t word) {
+        assert(locked && reg == 0x6800 && word == kIova + probes * 4096);
+        ++probes;
+        return true;
+    }
+    bool load64(uint32_t reg, uint64_t &word) {
+        assert(locked && reg == 0x6050 && probes);
+        word = 0xa0000000 + (probes - 1) * 4096;
+        if (fault == 16 && probes == 8) word |= 1;
+        return true;
+    }
+    bool cleanToPoC(void *p, unsigned bytes) {
+        assert(locked && p == w.tables && bytes == kTableBytes && !clean);
+        clean = true;
+        return true;
+    }
+    void wr(uint32_t off, uint32_t value) {
+        assert(!locked && probes == 32 && smmu[0x804/4] == 0x80000040);
+        Board::wr(off, value);
+        if (off == DCTL && !(value & DCTL_RUN_STOP)) reg(DSTS) = 0xd2b8b4;
+        if (fault == 17 && off == DCTL && (value & DCTL_CSFTRST)) reg(GRXFIFOSIZ0)--;
+        if (fault == 18 && off == GEVNTSIZ) reg(GEVNTADRHI) = 1;
+    }
+};
+static void owner() {
+    for (unsigned i = 0; i <= 18; ++i) {
+        DeviceBus b(i);
+        nx_usb::Owner<DeviceBus> o(b);
+        assert(o.start(w) == !i && !b.locked && b.starts == !i);
+        assert(!o.start(w) && b.smmu[0x800/4] == 0x80000060 && b.smmu[0xc00/4] == 1);
+        assert(b.locks == b.unlocks + (i >= 7 && i <= 10));
+        if (i == 16) {
+            assert(b.probes == 8 && o.mapping() == StreamState::Retained && !b.smmu[0x804/4]);
+        } else if ((i >= 1 && i <= 7) || i == 14 || i == 15) {
+            assert(!b.stores && !b.writes);
+        } else {
+            assert(o.mapping() == StreamState::Mapped && b.probes == 32);
+        }
+        if (i) {
+            assert(!o.poll());
+            if (i == 8 || i == 11) assert(!b.writes);
+            continue;
+        }
+        assert(b.locks == 4);
+        b.event(1 | DEVT_RESET << 8);
+        b.event(1 | DEVT_CONNECT_DONE << 8);
+        assert(o.poll());
+        b.command(o, 0, 5, 1);
+        b.command(o, 0, 9, 1);
+        b.command(o, 0x21, 0x22, 1);
+        const uint64_t id = o.pipe().acquire();
+        uint8_t packet[] = {0x13, 0, 0xff, 0x0a, 0x0d}, rx[sizeof packet];
+        assert(id && o.poll() && b.transfer[4]);
+        b.done(4, packet, sizeof packet);
+        assert(o.poll() && o.pipe().read(id, rx, sizeof rx) == sizeof rx);
+        assert(!memcmp(packet, rx, sizeof rx));
+        assert(o.pipe().write(id, rx, sizeof rx) == sizeof rx && o.poll());
+        b.done(5, packet, sizeof packet);
+        assert(o.poll() && b.locks == 4 && b.unlocks == 4);
+        b.voltage = false;
+        unsigned writes = b.writes;
+        assert(!o.poll() && !o.halt() && b.writes == writes && !o.pipe().live(id));
+    }
+}
+
+static void terminal() {
+    for (unsigned scenario = 0; scenario < 12; ++scenario) {
+        Board b{};
+        Config c{};
+        assert(build(b, w, {1, false}, c) == Status::Ok);
+        Serial<Board> dev{};
+        b.resetOk = scenario != 0;
+        b.runOk = scenario != 1;
+        b.changeRole = scenario == 2;
+        if (scenario <= 2) {
+            assert(!dev.start(b, w, c) && dev.phase() == Phase::Retained);
+            assert(b.after == 1 && b.before == unsigned(scenario != 0) && !b.starts);
+            if (scenario == 2) assert(!dev.halt());
+            continue;
+        }
+        assert(dev.start(b, w, c) && b.starts == 1 && b.before == 1);
+        b.event(1 | DEVT_RESET << 8);
+        if (scenario == 10) b.reg(DSTS) = SPEED_SS;
+        if (scenario == 11) b.reg(DSTS) = SPEED_LS;
+        b.event(1 | DEVT_CONNECT_DONE << 8);
+        if (scenario >= 10) {
+            assert(!dev.poll() && dev.phase() == Phase::Retained && b.starts == 1);
+            continue;
+        }
+        assert(dev.poll());
+        b.command(dev, 0, 5, 1);
+        unsigned writes = b.writes;
+        if (scenario == 3) b.reg(GSTS) = GSTS_CURMOD_HOST;
+        if (scenario == 4) b.eventRace = true;
+        if (scenario == 5) b.now += 11000000; // no SET_CONFIGURATION, never reconnect
+        if (scenario == 6) b.event(1 | DEVT_ERRATIC << 8);
+        if (scenario == 7) b.event(1 | DEVT_OVERFLOW << 8);
+        if (scenario == 8) b.reg(GEVNTCOUNT) = 3;
+        if (scenario == 9) {
+            b.command(dev, 0, 9, 1);
+            b.command(dev, 0x21, 0x22, 1);
+            auto id = dev.pipe().acquire();
+            assert(dev.pipe().live(id));
+            b.event(1 | DEVT_DISCONNECT << 8);
+            b.event(1 | DEVT_RESET << 8); // trailing reset must be discarded
+            writes = b.writes;
+        }
+        assert(!dev.poll() && dev.phase() == Phase::Retained);
+        assert(b.starts == 1 && !b.stops && !dev.pipe().live(1));
+        if (scenario == 3 || scenario == 4 || scenario == 5 || scenario == 8)
+            assert(writes == b.writes);
+        if (scenario == 9) assert(b.writes == writes + 1); // event ack only
+        writes = b.writes;
+        assert(!dev.poll() && !dev.start(b, w, c) && b.writes == writes);
+        if (scenario == 3) assert(!dev.halt() && writes == b.writes);
+        else assert(dev.halt() && b.stops == 1);
+    }
+}
+
 static void exercise() {
     Board b{};
     Config c{};
     assert(build(b, w, {1, false}, c) == Status::Ok);
+    Serial<Board> blocked{};
+    b.busy = true;
+    assert(!blocked.start(b, w, c) && !b.locked && !b.writes);
+    b.busy = false;
     Serial<Board> rejected{};
     b.mapped = false;
     assert(!rejected.start(b, w, c) && !b.writes && rejected.phase() == Phase::Rejected);
@@ -162,6 +380,11 @@ static void exercise() {
     Serial<Board> host{};
     assert(!host.start(b, w, c) && !host.halt() && !b.writes);
     b.reg(GSTS) = GSTS_CURMOD_DEVICE;
+    Board fail{};
+    fail.badConfig = true;
+    Serial<Board> wrongSpeed{};
+    assert(!wrongSpeed.start(fail, w, c) && !fail.locked && !fail.starts && !fail.before);
+    assert(wrongSpeed.halt());
     Serial<Board> dev{};
     assert(dev.start(b, w, c) && dev.phase() == Phase::Online);
     assert(!dev.start(b, w, c));
@@ -212,5 +435,7 @@ int main() {
     stream();
 #if WITH_GADGET
     exercise();
+    terminal();
+    owner();
 #endif
 }

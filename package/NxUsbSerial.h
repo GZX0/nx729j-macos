@@ -4,7 +4,7 @@
 // Applies to an already halted USB device with PHY, VBUS and clocks held.
 // There is no host takeover, PMIC write or stream programming here.
 #pragma once
-#include "NxUsbDma.h"
+#include "NxUsbFifo.h"
 #include "NxUsbAcm.h"
 #include "Dwc3Gadget.h"
 
@@ -30,8 +30,22 @@ template<class Board> class Serial final : private Acm {
     void udelay(unsigned usec) { board->udelay(usec); }
     uint64_t nowUs() { return board->nowUs(); }
     void note(const char *, ...) {} // never log serial or setup payloads
-    bool usbcEmpty(uint32_t *detaches) { *detaches = 0; return false; }
-    bool sessionOverride(bool) { return false; }
+    bool device() {
+        using namespace sm8750usb::dwc3;
+        return board->held(config) && core.deviceRole() &&
+               (rd(GSTS) & GSTS_CURMOD_MASK) == GSTS_CURMOD_DEVICE;
+    }
+    bool quiescent() {
+        using namespace sm8750usb::dwc3;
+        if (!device() || (rd(DCTL) & (DCTL_CSFTRST | DCTL_RUN_STOP))) return false;
+        const auto status = rd(DSTS);
+        return status != UINT32_MAX && (status & DSTS_DEVCTRLHLT);
+    }
+    bool error() const {
+        return (core.stats.connects && !acmConnectedSpeed(core.stats.speed)) ||
+               core.wedged() || core.stats.disconnects || core.stats.overflows || core.stats.erratic ||
+               core.stats.cmdErrors || core.stats.startErrors;
+    }
     bool retain() {
         stop();
         state = Phase::Retained;
@@ -46,8 +60,11 @@ public:
     bool start(Board &owner, dma::Window memory, const dma::Config &plan) {
         if (state != Phase::Fresh) return false;
         state = Phase::Rejected;
-        if (dma::audit(owner, memory, {1, false}, plan) != dma::Status::Ok ||
-            !owner.installed(plan)) return false;
+        if (!owner.lockStream()) return false;
+        const bool valid = dma::audit(owner, memory, {1, false}, plan) == dma::Status::Ok &&
+                           owner.installed(plan);
+        owner.unlockStream(); // never hold the shared SMMU lock across USB reset
+        if (!valid) return false;
         board = &owner;
         area = memory;
         config = plan;
@@ -64,23 +81,24 @@ public:
         core.bind(this, 1, sm8750usb::kProduct, 0, false);
         uint32_t waited = 0;
         if (!core.softReset((rd(GSNPSID) >> 16) != 0x5533, &waited) ||
-            !owner.held(config) || !core.deviceRole() || !(rd(DSTS) & DSTS_DEVCTRLHLT) ||
-            !core.init() || !core.run(10)) return false;
+            !quiescent() || !owner.afterReset(config) || !quiescent() || !core.init() ||
+            !quiescent() || !acmDeviceConfig(rd(DCFG)) || !owner.beforeRun(config) || !quiescent() ||
+            !core.run(10) || error() || !device()) return retain();
         state = Phase::Online;
         return true;
     }
     bool poll() {
         if (state != Phase::Online) return false;
-        if (!board->held(config) || !core.deviceRole()) return retain();
+        if (!device()) return retain();
         using namespace sm8750usb::dwc3;
         const unsigned pending = rd(GEVNTCOUNT) & 0xffffu;
         if (pending > sm8750usb::Layout::kEventBytes || (pending & 3)) return retain();
         core.poll();
-        if (core.wedged() || core.stats.overflows || core.stats.cmdErrors || core.stats.startErrors)
-            return retain();
+        if (error() || !device()) return retain();
         core.pump();
+        if (error()) return retain();
         core.tick();
-        if (core.wedged() || core.stats.cmdErrors || core.stats.startErrors) return retain();
+        if (error()) return retain();
         return true;
     }
     // A halt never frees DMA. Even on success the owner must retire the
@@ -88,9 +106,7 @@ public:
     bool halt() {
         if (state != Phase::Online && state != Phase::Retained) return false;
         stop();
-        if (!board->held(config) || !core.deviceRole() ||
-            (rd(sm8750usb::dwc3::GSTS) & sm8750usb::dwc3::GSTS_CURMOD_MASK) !=
-                sm8750usb::dwc3::GSTS_CURMOD_DEVICE || !core.halt(10)) return retain();
+        if (!device() || !core.halt(10)) return retain();
         state = Phase::Stopped;
         return true;
     }

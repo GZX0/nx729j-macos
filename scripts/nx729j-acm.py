@@ -65,6 +65,32 @@ def prepare(source, output):
            b"""\
     if (!cmd(phys, CMD_ENDTRANSFER | DEPCMD_FORCERM | depcmdParam(ep[phys].resource), 0, 0, 0, nullptr))
       markWedged("ACM transfer did not stop", phys);""")
+    # One takeover per boot. A host stall, physical disconnect, role
+    # change or malformed event must not trigger DCTL or QSCRATCH writes
+    # to resurrect a session. DTR changes remain valid on the same cable.
+    change(core, b"    followPort();", b"    // NX729J keeps the firmware role.")
+    change(core, b"      reconnect();", b'      markWedged("ACM enumeration timeout", 0);')
+    change(core, b'      snapshot("no request for 10 s and not configured: soft disconnect, connect again");',
+           b'      snapshot("no request for 10 s and not configured");')
+    change(core, b"      busReset(false);\n      break;",
+           b'      markWedged("ACM disconnect", 0);\n      break;')
+    change(core, b"      stats.speed = uint8_t(speed);", b"""\
+      if (speed != SPEED_HS && speed != SPEED_FS_30_60 && speed != SPEED_FS_48) {
+        markWedged("ACM unexpected speed", speed);
+        return;
+      }
+      stats.speed = uint8_t(speed);""")
+    # A second read in poll() can observe more events than the outer
+    # guard. Leave a malformed count for a controlled shutdown. Discard
+    # the remainder of a terminal batch without processing later SETUPs.
+    change(core, b"""\
+      count = count > Layout::kEventBytes ? Layout::kEventBytes : count & ~3u;
+      if (!count) return 0;""", b"""\
+      markWedged("ACM invalid event count", count);
+      return 0;""")
+    change(core, b"      handle(e);", b"""\
+      handle(e);
+      if (wedged_ || stats.erratic || stats.overflows || stats.cmdErrors || stats.startErrors) break;""")
     output.mkdir(exist_ok=False)
     for name, data in files.items():
         (output / name).write_bytes(data)

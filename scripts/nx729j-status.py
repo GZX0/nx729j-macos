@@ -147,6 +147,8 @@ def s4g_details(line, page_error, kind):
         raise ValueError("inconsistent S4G report")
     fields = (("status", 0xff000000), ("enable", 0xff0000), ("selector", 0xffff))
     changed = ",".join(name for name, mask in fields if (first ^ second) & mask)
+    if changed == "status" and not (first ^ second) & 0x80000000:
+        changed += "\nS4G status bit 7 unchanged"
     if not checks:
         result = "no recheck"
     elif error:
@@ -275,7 +277,36 @@ def sid(line, inspected):
     return text
 
 
-def wire(rows, gpio, usb_state, core, status, hw, fits):
+def fifo_check(status, hw, cap, gsts, hw1, hw6, hw7, events, regs):
+    """Mirror NxUsbFifo.h for a halted Wire capture. Never grant ownership."""
+    idle = (1 << 23) | (1 << 17)
+    if gsts & 0xf3 or status & (idle | (3 << 24) | (1 << 29)) != idle:
+        return "core not idle or outstanding error/IRQ"
+    if hw & 0xffffff03 != 0x40204002 or cap >> 2 & 3 != 1 or not (hw1 >> 15 & 63):
+        return "unsupported bus width, PHY or interrupt count"
+    if events:
+        return "pending event state"
+    shared = bool(hw1 & (1 << 23))
+    tx_ram = hw6 >> 16 if shared else hw7 & 0xffff
+    rx_ram = tx_ram if shared else hw7 >> 16
+    if not tx_ram or not rx_ram or any(word & 0x8000 for word in regs):
+        return "unknown RAM layout"
+    spans = []
+    for i, (word, minimum) in enumerate(zip(regs, (11, 5, 67, 197))):
+        name = ("TX0", "TX1", "TX2", "RX")[i]
+        start, size = word >> 16, word & 0x7fff
+        end = start + size
+        if size < minimum:
+            return f"{name} too small ({size} < {minimum} words)"
+        if end > (rx_ram if i == 3 else tx_ram):
+            return f"{name} outside RAM"
+        if (i < 3 or shared) and any(start < b and a < end for a, b in spans):
+            return f"{name} overlaps another FIFO"
+        spans.append((start, end))
+    return "fits only the pre-reset check"
+
+
+def wire(rows, gpio, usb_state, core, status, hw, cap, fits):
     form = (rf"wire st={INT} aux={HEX} gsts={HEX} hw={HEX}/{HEX}/{HEX} "
             rf"evt={HEX} q={HEX}/{HEX}/{HEX}")
     match = re.fullmatch(form, rows[0])
@@ -315,6 +346,11 @@ def wire(rows, gpio, usb_state, core, status, hw, fits):
                      f"HS=0x{hs:x} SS=0x{ss:x}")
         lines.append(f"TX FIFO depths={depths} words RAM={ram} words MDWIDTH={hw >> 8 & 255} bits "
                      f"RX=0x{rx:x}. Inherited values only.")
+        result = fifo_check(status, hw, cap, gsts, hw1, hw6, hw7, events, (tx0, tx1, tx2, rx))
+        lines.append("ACM FIFO " + result)
+        inherited = hs & 0x10100000 == 0x10100000 and ss & 0x01000000
+        lines.append("QSCRATCH session bits " + ("set" if inherited else "incomplete") +
+                     ". Physical VBUS unverified.")
     lines.append(sid(rows[2], stage == 2))
     return "\n".join(lines)
 
@@ -382,11 +418,12 @@ def usb(line, extension=(), gpio=False):
             lines.append(f"GHWPARAMS3 endpoints IN={ep_in} OUT={ep_out} (includes EP0)")
             # NxUsbDma.h checks both directions through bulk endpoint 2.
             fit = "sufficient" if fits else "insufficient"
-            lines.append(f"Single-port ACM endpoint counts {fit} (minimum IN=3 OUT=3). FIFO capacity unverified.")
+            lines.append(f"Single-port ACM endpoint counts {fit} (minimum IN=3 OUT=3)." +
+                         ("" if extension else " FIFO capacity unverified."))
         else:
             lines.append("GHWPARAMS3 endpoint counts unconfirmed")
     if extension:
-        lines.append(wire(extension, gpio, state, core, status, hw, fits))
+        lines.append(wire(extension, gpio, state, core, status, hw, cap, fits))
     lines.append("USB ownership, DMA safety and enumeration are unverified.")
     return "\n".join(lines)
 
