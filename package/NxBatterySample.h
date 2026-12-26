@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One bounded sample on the ADSP thread. No I/O, waits or power publication.
+// Bounded sampling on the ADSP thread. No I/O, waits or power publication.
 #pragma once
 #include "NxBatteryProbe.h"
 #include "NxChargerPd.h"
@@ -7,16 +7,20 @@
 namespace nx_battery {
 struct Sample {
     enum Phase : unsigned { Off, Waiting, AskCapacity, AwaitCapacity, AskUsb, AwaitUsb,
-                            Complete, CapacityOnly, Expired, Stopped };
+                            Complete, CapacityOnly, Expired, Stopped, AskDetail, AwaitDetail };
     struct View {
-        Phase phase;
-        bool maySend;             // caller may run Probe::step once
-        int capacity, usbOnline;  // -1 unknown. Online is not charging status.
+        Phase phase = Off;
+        bool maySend = false;          // caller may run Probe::step once
+        int capacity = -1, usbOnline = -1;
+        int status = -1, charging = -1; // Linux STATUS, -1 unavailable. STATUS=0 means unknown.
+        uint64_t sampledMs = 0;         // time of the published capacity. Zero can be a valid clock reading.
+        int voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     };
-    static constexpr uint64_t discoveryMs = 15000, requestMs = 2000, validityMs = 30000;
+    static constexpr uint64_t discoveryMs = 15000, requestMs = 2000, validityMs = 30000, refreshMs = 10000;
 
     bool begin(unsigned adsp, unsigned battery, uint64_t now) {
-        if (adsp != 2 || battery != 1 || phase != Off) return false;
+        if (adsp != 2 || (battery != 1 && battery != 2) || phase != Off) return false;
+        periodic = battery == 2;
         phase = Waiting;
         since = last = now;
         return true;
@@ -25,19 +29,24 @@ struct Sample {
     // Poll before and after GLINK processing, immediately after each allowed
     // Probe::step, and on a monotonic timer even if the link goes silent.
     // Pass the actual PMIC channel's up flag, false if the link is broken.
-    // Consume this view only. The underlying one-shot Probe retains raw
+    // Consume this view only. The underlying Probe retains intermediate
     // values after disconnect and has no transaction ID to match late GETs.
     // A timeout cannot be retried safely on the same channel.
-    View poll(uint64_t now, ChargerPd &pd, bool pmicUp, const Probe &probe) {
+    View poll(uint64_t now, ChargerPd &pd, bool pmicUp, Probe &probe) {
         if (phase == Off || phase == Stopped || phase == Expired) return view();
         const bool ready = pd.ready(now);
         if (now < last || pd.failed() || probe.phase == Probe::Stopped ||
             (phase != Waiting && (!pmicUp || !ready || pd.outages() != losses))) return stop();
         last = now;
-        if (capacity >= 0 && now - captured >= validityMs) {
+        if (published.capacity >= 0 && now - published.sampledMs >= validityMs) {
             phase = Expired;
-            capacity = online = -1;
+            published = {};
             return view();
+        }
+        if (periodic && phase == Complete && now - since >= refreshMs) {
+            if (!probe.refresh()) return stop();
+            since = now;
+            phase = AskCapacity;
         }
         if (phase == Waiting) {
             if (now - since >= discoveryMs || (probe.phase != Probe::Opening && probe.phase != Probe::NeedCapacity))
@@ -47,8 +56,14 @@ struct Sample {
             since = now;
             phase = AskCapacity;
         }
-        if ((phase == AskCapacity || phase == AwaitCapacity) && now - since >= requestMs) return stop();
-        if ((phase == AskUsb || phase == AwaitUsb) && now - since >= requestMs) phase = CapacityOnly;
+        if (now - since >= requestMs) {
+            if (phase == AskCapacity || phase == AwaitCapacity || phase == AskDetail || phase == AwaitDetail)
+                return stop();
+            if (phase == AskUsb || phase == AwaitUsb) {
+                if (periodic) return stop();
+                phase = CapacityOnly;
+            }
+        }
         switch (phase) {
         case AskCapacity:
             if (probe.phase == Probe::WaitCapacity) phase = AwaitCapacity;
@@ -57,8 +72,11 @@ struct Sample {
         case AwaitCapacity:
             if (probe.phase == Probe::NeedUsb) {
                 if (probe.capacity < 0 || probe.capacity > 100 || probe.online != -1) return stop();
-                capacity = probe.capacity;
                 captured = since = now;
+                if (!periodic) {
+                    published.capacity = probe.capacity;
+                    published.sampledMs = now;
+                }
                 phase = AskUsb;
             } else if (probe.phase != Probe::WaitCapacity) return stop();
             break;
@@ -67,11 +85,41 @@ struct Sample {
             else if (probe.phase != Probe::NeedUsb) return stop();
             break;
         case AwaitUsb:
-            if (probe.phase == Probe::Done) {
-                if (probe.capacity != capacity || (probe.online != 0 && probe.online != 1)) return stop();
-                online = probe.online;
-                phase = Complete;
+            if (probe.phase == (periodic ? Probe::NeedDetail : Probe::Done)) {
+                if (probe.online != 0 && probe.online != 1) return stop();
+                since = now;
+                if (periodic) phase = AskDetail;
+                else {
+                    if (probe.capacity != published.capacity) return stop();
+                    published.usbOnline = probe.online;
+                    phase = Complete;
+                }
             } else if (probe.phase != Probe::WaitUsb) return stop();
+            break;
+        case AskDetail:
+            if (probe.phase == Probe::WaitDetail) phase = AwaitDetail;
+            else if (probe.phase != Probe::NeedDetail) return stop();
+            break;
+        case AwaitDetail:
+            if (probe.phase == Probe::NeedDetail) {
+                since = now;
+                phase = AskDetail;
+            } else if (probe.phase == Probe::Done) {
+                // Publish a coherent round. During a refresh the prior view
+                // remains valid until superseded, lost, expired or timed out.
+                if (probe.status < 0 || probe.status > 4 || probe.voltageUv <= 0 ||
+                    probe.currentUa == INT32_MIN || probe.temperatureDeciC == INT32_MIN) return stop();
+                published.capacity = probe.capacity;
+                published.usbOnline = probe.online;
+                published.status = probe.status;
+                published.charging = probe.status == 0 ? -1 : int(probe.status == 1);
+                published.voltageUv = probe.voltageUv;
+                published.currentUa = probe.currentUa;
+                published.temperatureDeciC = probe.temperatureDeciC;
+                published.sampledMs = captured;
+                since = now;
+                phase = Complete;
+            } else if (probe.phase != Probe::WaitDetail) return stop();
             break;
         default: break;
         }
@@ -80,13 +128,19 @@ struct Sample {
 
 private:
     Phase phase = Off;
-    int capacity = -1, online = -1;
+    bool periodic = false;
+    View published{};
     unsigned losses = 0;
     uint64_t last = 0, since = 0, captured = 0;
-    View view() const { return {phase, phase == AskCapacity || phase == AskUsb, capacity, online}; }
+    View view() const {
+        View result = published;
+        result.phase = phase;
+        result.maySend = phase == AskCapacity || phase == AskUsb || phase == AskDetail;
+        return result;
+    }
     View stop() {
         phase = Stopped;
-        capacity = online = -1;
+        published = {};
         return view();
     }
 };

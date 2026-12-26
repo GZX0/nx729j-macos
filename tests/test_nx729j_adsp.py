@@ -59,7 +59,7 @@ class Adsp(unittest.TestCase):
                      block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
                      block("struct Image {", "// init_image with the metadata"),
                      "#if NX729J_ADSP", block("struct NxRead {", "void adspThread("),
-                     block("bool nxPrepareStart()", "// Stop only authenticated images"),
+                     block("bool nxCanLoad();", "// Stop only authenticated images"),
                      block("int openPair(", "// ---- failure recovery"),
                      block("bool loadFailed(", "bool startGlink()"),
                      block("void adspThread(", "}  // namespace"),

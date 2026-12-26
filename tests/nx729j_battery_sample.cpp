@@ -85,10 +85,10 @@ struct Registry {
 void registryTests() {
     Registry r;
     for (unsigned adsp = 0; adsp <= 3; ++adsp) {
-        for (unsigned battery = 0; battery <= 2; ++battery) {
+        for (unsigned battery = 0; battery <= 3; ++battery) {
             if (adsp == 2 && battery == 1) continue;
             Sample disabled;
-            assert(!disabled.begin(adsp, battery, 0));
+            assert(disabled.begin(adsp, battery, 0) == (adsp == 2 && battery == 2));
             assert(!r.pd.begin(r.host, adsp, battery, 1, 0, r.output) && !r.output.length);
         }
     }
@@ -272,7 +272,7 @@ struct Integration : Registry {
     QcomGlink apps{}, remote{};
     QcomGlinkChannel *pmic;
     uint8_t storage[64] = {};
-    unsigned messages = 0, gets = 0;
+    unsigned messages = 0, gets = 0, mode;
     static void requestPd(void *ctx, QcomQrtr *, uint32_t local, uint32_t node, uint32_t port,
                           const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Integration *>(ctx);
@@ -283,23 +283,26 @@ struct Integration : Registry {
     }
     static void get(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t n) {
         auto &s = *static_cast<Integration *>(ctx);
-        uint8_t want[24];
-        assert(s.gets < 2 && n == sizeof want);
-        assert(request(s.gets ? Query::UsbOnline : Query::Capacity, want, n));
+        constexpr uint8_t properties[] = {4, 0, 0, 7, 9, 12};
+        uint8_t want[24] = {0x0a, 0x80, 0, 0, 1};
+        assert((s.mode == 2 || s.gets < 2) && n == sizeof want);
+        want[8] = s.gets % 6 == 1 ? 0x32 : 0x30;
+        want[16] = properties[s.gets % 6];
         assert(!memcmp(data, want, n));
         ++s.gets;
     }
-    Integration() {
+    explicit Integration(unsigned battery = 1) : mode(battery) {
         tick = 0;
         dsp.local[1].context = this;
         dsp.local[1].receive = requestPd;
         qcom_glink_init(&apps, out.view(), in.view(), nullptr, nullptr);
         qcom_glink_init(&remote, in.view(), out.view(), nullptr, nullptr);
-        assert(!live.start(apps, &host, timeMs, 2, 1)); // occupied hook
+        assert(!live.start(apps, &host, timeMs, 2, battery)); // occupied hook
         assert(host.data_hook == Registry::receive);
         qcom_qrtr_set_data_hook(&host, nullptr, nullptr);
-        assert(!live.start(apps, &host, timeMs, 3, 1) && !live.timed());
-        assert(live.start(apps, &host, timeMs, 2, 1) && !host.local_count);
+        assert(!live.start(apps, &host, timeMs, 3, battery) && !live.timed());
+        assert(!live.start(apps, &host, timeMs, 2, 3) && !live.timed());
+        assert(live.start(apps, &host, timeMs, 2, battery) && !host.local_count);
         const QcomGlinkClient callbacks = {nullptr, get};
         pmic = qcom_glink_channel(&remote, "PMIC_RTR_ADSP_APPS", sizeof storage, 1, storage, &callbacks, this, 1);
         pump();
@@ -316,6 +319,19 @@ struct Integration : Registry {
     template<unsigned N> void notify(const uint8_t (&data)[N], unsigned to = Session::client) {
         assert(!qcom_qrtr_send_data(&dsp, 21, 1, to, data, N));
         pump();
+    }
+    void property(uint8_t id, int32_t value, bool usb = false) {
+        uint8_t packet[24] = {0x0a, 0x80, 0, 0, 1};
+        packet[8] = usb ? 0x32 : 0x30;
+        packet[12] = id;
+        for (unsigned i = 0; i < 4; ++i) packet[16 + i] = uint8_t(uint32_t(value) >> (8 * i));
+        assert(!qcom_glink_send(&remote, pmic, packet, sizeof packet));
+        pump();
+    }
+    void complete() {
+        property(4, 5099); property(0, 1, true); property(0, 3);
+        property(7, 3980000); property(9, -120000); property(12, 2325);
+        assert(live.report.phase == Sample::Complete);
     }
 };
 void integrationTests() {
@@ -334,6 +350,9 @@ void integrationTests() {
     assert(!qcom_glink_send(&s.remote, s.pmic, reply, sizeof reply));
     s.pump();
     assert(s.live.report.phase == Sample::Complete && s.live.report.usbOnline == 1);
+    tick += 2 * Sample::refreshMs;
+    s.pump();
+    assert(s.gets == 2 && s.live.report.status == -1 && s.live.report.charging == -1);
     s.host.service_hook(s.host.service_hook_context, &s.host, 0x42, 0x4a01, 2, 21, 0);
     s.pump();
     assert(!s.live.timed() && s.live.report.capacity == -1 && s.live.report.usbOnline == -1);
@@ -346,10 +365,92 @@ void integrationTests() {
     error.notify(upEvent);
     assert(!error.gets && !error.live.timed());
 }
+
+void withdrawn(const Integration &s) {
+    const auto &v = s.live.report;
+    assert(!s.live.timed() && !v.maySend && v.capacity == -1 && v.usbOnline == -1);
+    assert(v.status == -1 && v.charging == -1 && !v.sampledMs);
+    assert(v.voltageUv == INT32_MIN && v.currentUa == INT32_MIN && v.temperatureDeciC == INT32_MIN);
+}
+
+void periodicTests() {
+    Integration s(2);
+    s.notify(initialUp);
+    assert(s.gets == 1 && s.messages == 1);
+    auto &v = s.live.report;
+    // Distinguish status from USB online even though they share property ID 0.
+    // Keep all fields from the last success together until the next one.
+    const int states[] = {3, 1, 4, 2, 0, 1};
+    for (unsigned round = 0; round < 6; ++round) {
+        const unsigned base = 6 * round;
+        assert(s.gets == base + 1 && v.phase == Sample::AwaitCapacity);
+        tick += 10;
+        const uint64_t received = tick;
+        const auto previous = v;
+        s.property(4, 5099 + int(round) * 100);
+        s.property(0, 1, true);
+        assert(s.gets == base + 3);
+        s.property(0, 1, true); // delayed USB reply
+        s.property(0, 7); // invalid Linux status
+        assert(s.gets == base + 3);
+        s.property(0, states[round]);
+        tick += 100;
+        s.property(7, 4012000 + int(round) * 1000);
+        s.property(9, -123456);
+        assert(s.gets == base + 6 && v.capacity == previous.capacity &&
+               v.status == previous.status && v.voltageUv == previous.voltageUv &&
+               v.sampledMs == previous.sampledMs && v.usbOnline == previous.usbOnline);
+        s.property(12, 2425);
+        assert(s.gets == base + 6 && v.phase == Sample::Complete && s.messages == 1);
+        assert(v.capacity == 50 + int(round) && v.usbOnline == 1 && v.status == states[round]);
+        assert(v.charging == (states[round] == 0 ? -1 : int(states[round] == 1)));
+        assert(v.sampledMs == received && v.voltageUv == 4012000 + int(round) * 1000 &&
+               v.currentUa == -123456 && v.temperatureDeciC == 243);
+        tick += Sample::refreshMs - 1;
+        s.pump();
+        assert(s.gets == base + 6 && v.phase == Sample::Complete);
+        ++tick;
+        s.pump();
+    }
+    s.apps.broken = 1;
+    s.live.poll(s.apps, false);
+    withdrawn(s);
+    for (unsigned i = 0; i < 6; ++i) {
+        Integration stalled(2);
+        stalled.notify(initialUp);
+        stalled.complete();
+        tick += Sample::refreshMs;
+        stalled.pump();
+        const uint8_t ids[] = {4, 0, 0, 7, 9, 12};
+        const int32_t values[] = {4100, 0, 2, 4010000, 430000, -50};
+        for (unsigned j = 0; j < i; ++j) stalled.property(ids[j], values[j], j == 1);
+        assert(stalled.gets == 7 + i && stalled.live.report.capacity == 50);
+        tick += Sample::requestMs;
+        stalled.property(ids[i], values[i], i == 1);
+        withdrawn(stalled);
+        tick += Sample::validityMs;
+        stalled.pump();
+        assert(stalled.gets == 7 + i && stalled.messages == 1);
+    }
+    Integration aged(2);
+    aged.notify(initialUp);
+    aged.complete();
+    tick = Sample::validityMs;
+    aged.pump();
+    assert(aged.live.report.phase == Sample::Expired && aged.gets == 6);
+    withdrawn(aged);
+    Integration lost(2);
+    lost.notify(initialUp);
+    lost.complete();
+    lost.host.service_hook(lost.host.service_hook_context, &lost.host, 0x42, 0x4a01, 2, 21, 0);
+    lost.pump();
+    withdrawn(lost);
+}
 } // namespace
 
 int main() {
     registryTests();
     sampleTests();
     integrationTests();
+    periodicTests();
 }

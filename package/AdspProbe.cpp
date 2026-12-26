@@ -243,13 +243,17 @@ int allocItem(uint16_t item, uint32_t size) {
     unlockSmem();
     return rc == QcomSmemExists ? 0 : rc;
 }
-volatile uint8_t *item(uint16_t id, uint32_t *size) {
+volatile uint8_t *item(uint16_t id, uint32_t *size, bool *missing = nullptr) {
     uint32_t at = 0, bytes = 0;
+    if (missing) *missing = false;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (!gSmem.base || !gPart.offset || !gPart.size || gPart.offset > gSmem.size ||
         gPart.size > gSmem.size - gPart.offset) return nullptr;
 #endif
-    if (qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) return nullptr;
+    if (const int rc = qcom_smem_find(&gSmem, &gPart, id, &at, &bytes)) {
+        if (missing) *missing = rc == QcomSmemMissing;
+        return nullptr;
+    }
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (at < gPart.offset || at - gPart.offset >= gPart.size || bytes > gPart.size - (at - gPart.offset)) return nullptr;
     // Both sides of SMP2P use 32-bit words and up to 16 entries.
@@ -829,6 +833,7 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
 // ---- failure recovery ----
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxPreflight(bool active);
+bool nxCanLoad();
 bool nxPrepareStart() {
     __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
     if (!nxPreflight(true)) return false;
@@ -837,13 +842,28 @@ bool nxPrepareStart() {
     if (const int rc = survey()) {fail(StSurveyed, rc); return false;}
     __atomic_store_n(&nx_rsc_sample, nxRscState(uint32_t(native_adsp_stats[6])), __ATOMIC_RELEASE);
     if ((native_adsp_stats[4] & 1) && native_adsp_stats[3] != 0) {fail(StFirmware, -114); return false;}
-    return nxDoorbellsAvailable();
+    return nxCanLoad() && nxDoorbellsAvailable();
 }
 bool nxCanLoad() {
     if (nxBlocked()) {fail(StDoorbells, -16); return false;}
-    // A response from a DSP before we released its reset must not count as
-    // this boot's ready or handover.
+    // A vote defers doorbells, and both image copies run synchronously.
+    // Read the live inbound item even if no interrupt was serviced. Never
+    // negotiate or acknowledge SMP2P here. Only an absent item or a valid
+    // slave-kernel at zero is consistent with this DSP still being down.
     if (gSlave) {fail(StSmp2p, -114); return false;}
+    bool missing = false;
+    QcomSmp2p view = {};
+    view.in = reinterpret_cast<volatile uint32_t *>(item(kItemIn, nullptr, &missing));
+    if (missing && !gP2p.in) return true;
+    if (!view.in || (gP2p.in && gP2p.in != view.in) || qcom_smp2p_check_in(view.in, 0, kRemotePid)) {
+        fail(StSmp2p, QcomSmemCorrupt);
+        return false;
+    }
+    const int index = qcom_smp2p_find_in(&view, "slave-kernel");
+    if (index < 0) {fail(StSmp2p, QcomSmemCorrupt); return false;}
+    const uint32_t value = qcom_smp2p_in_value(&view, index);
+    native_adsp_stats[3] = int32_t(value);
+    if (value) {fail(StSmp2p, -114); return false;}
     return true;
 }
 
@@ -953,10 +973,14 @@ bool start() {
 #endif
 
     // The DSP's devicetree image first, as its own authenticated image, then the DSP image.
-    if ((rc = authenticateHeader(dtb, kPasDtb, kDtbBase)) || (rc = loadSegments(dtb, kDtbBase, kDtbSize)) ||
-        (rc = scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0)) ? 0 : -3)) {
+    if ((rc = authenticateHeader(dtb, kPasDtb, kDtbBase)) || (rc = loadSegments(dtb, kDtbBase, kDtbSize))) {
         return loadFailed(StDtb, rc);
     }
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxCanLoad()) return false;
+#endif
+    if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0)))
+        return loadFailed(StDtb, -3);
     stage(StDtb);
     if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
         return loadFailed(StLoaded, rc);

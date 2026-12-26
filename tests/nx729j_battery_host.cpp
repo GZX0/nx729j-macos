@@ -37,7 +37,7 @@ void check(Query q, const uint8_t (&get)[24], const uint8_t (&response)[24], uin
         assert(!request(q, message, n));
         reject(q, response, n);
     }
-    const Query invalid[] = {Query(2), Query(0x30), Query(UINT32_MAX)};
+    const Query invalid[] = {Query(6), Query(0x30), Query(UINT32_MAX)};
     for (auto unknown : invalid) {
         assert(!request(unknown, message, bytes));
         reject(unknown, response, bytes);
@@ -60,6 +60,32 @@ void check(Query q, const uint8_t (&get)[24], const uint8_t (&response)[24], uin
         message[i] ^= 0x80;
     }
     assert(!memcmp(message, response, bytes));
+}
+
+void detailMessages() {
+    struct Example { Query query; uint8_t property; int32_t wire, decoded; };
+    const Example examples[] = {
+        {Query::Status, 0, 0, 0}, {Query::Status, 0, 1, 1}, {Query::Status, 0, 4, 4},
+        {Query::Voltage, 7, 3846000, 3846000}, {Query::Current, 9, -215000, -215000},
+        {Query::Temperature, 12, 2845, 285}, {Query::Temperature, 12, -155, -16},
+        {Query::Temperature, 12, 2844, 284},
+    };
+    for (const auto &example : examples) {
+        uint8_t get[24] = {0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x30};
+        uint8_t response[24];
+        memcpy(response, get, sizeof get);
+        get[16] = response[12] = example.property;
+        for (unsigned i = 0; i < 4; ++i) response[16 + i] = uint8_t(uint32_t(example.wire) >> (8 * i));
+        check(example.query, get, response, uint32_t(example.decoded));
+        reject(Query::UsbOnline, response, sizeof response); // status also uses ID 0
+        memset(response + 16, 0, 4);
+        response[19] = 0x80;
+        reject(example.query, response, sizeof response);
+        if (example.query == Query::Status) {
+            response[19] = 0; response[16] = 5;
+            reject(example.query, response, sizeof response);
+        }
+    }
 }
 
 struct Fifo {
@@ -103,8 +129,8 @@ struct Pair {
         qcom_glink_init(&dsp, toHost.view(), toDsp.view(), nullptr, nullptr);
         assert(probe.capacity == -1 && probe.online == -1);
         for (unsigned adsp = 0; adsp <= 3; ++adsp)
-            for (unsigned battery = 0; battery <= 2; ++battery)
-                if (adsp != 2 || battery != 1) {
+            for (unsigned battery = 0; battery <= 3; ++battery)
+                if (adsp != 2 || (battery != 1 && battery != 2)) {
                     Probe inactive{};
                     assert(!inactive.start(host, adsp, battery));
                     assert(host.next_lcid == 1);
@@ -232,6 +258,7 @@ int main() {
     using namespace nx_battery;
     check(Query::Capacity, capacityGet, capacityReply, 50);  // 50.99%, truncated.
     check(Query::UsbOnline, usbGet, usbReply, 1);
+    detailMessages();
     uint8_t message[24];
     uint32_t value = UINT32_MAX;
     memcpy(message, capacityReply, bytes);

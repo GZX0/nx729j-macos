@@ -4,13 +4,14 @@
 // drivers/power/supply/qcom_battmgr.c (qcom_battmgr_request_property,
 // qcom_battmgr_sm8350_callback, also used for SM8550). KFCheems/
 // nx729j-mainline-linux@fcd37871e01c5fca37d1fb2859a54469647ed132
-// kernel/dts/sm8550-nubia-nx729j.dts and patch 0003 retain these two GETs.
+// kernel/dts/sm8550-nubia-nx729j.dts and patch 0003 retain this GET ABI.
+// STATUS follows the enum in include/linux/power_supply.h.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
 
 namespace nx_battery {
-enum class Query : uint32_t { Capacity, UsbOnline };
+enum class Query : uint32_t { Capacity, UsbOnline, Status, Voltage, Current, Temperature };
 constexpr size_t bytes = 24;
 constexpr uint32_t owner = 32778, requestResponse = 1;
 
@@ -20,6 +21,10 @@ inline bool lookup(Query query, Property &p) {
     switch (query) {
         case Query::Capacity: p = {0x30, 4}; return true;
         case Query::UsbOnline: p = {0x32, 0}; return true;
+        case Query::Status: p = {0x30, 0}; return true;
+        case Query::Voltage: p = {0x30, 7}; return true;
+        case Query::Current: p = {0x30, 9}; return true;
+        case Query::Temperature: p = {0x30, 12}; return true;
         default: return false;
     }
 }
@@ -50,8 +55,34 @@ inline bool reply(Query pending, const uint8_t *data, size_t length, uint32_t *v
         detail::le32(data + 8) != p.opcode || detail::le32(data + 12) != p.id ||
         detail::le32(data + 20) != 0) return false;
     const uint32_t raw = detail::le32(data + 16);
-    if (pending == Query::Capacity && raw > 10000) return false;
-    *value = pending == Query::Capacity ? raw / 100 : uint32_t(raw != 0);
+    switch (pending) {
+        case Query::Capacity:
+            if (raw > 10000) return false;
+            *value = raw / 100;
+            break;
+        case Query::UsbOnline: *value = uint32_t(raw != 0); break;
+        case Query::Status:
+            if (raw > 4) return false;
+            *value = raw;
+            break;
+        case Query::Voltage:
+            if (!raw || raw > INT32_MAX) return false;
+            *value = raw; // microvolts
+            break;
+        case Query::Current:
+            if (raw == uint32_t(INT32_MIN)) return false;
+            *value = raw; // signed microamps, retain the firmware's polarity
+            break;
+        case Query::Temperature: {
+            // Signed hundredths of a degree to tenths, nearest as in
+            // qcom_battmgr. Exclude the unavailable sentinel and widen
+            // before rounding to avoid overflowing a signed word.
+            if (raw == uint32_t(INT32_MIN)) return false;
+            const int64_t t = int32_t(raw);
+            *value = uint32_t((t + (t < 0 ? -5 : 5)) / 10);
+            break;
+        }
+    }
     return true;
 }
 }  // namespace nx_battery

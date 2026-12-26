@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One snapshot from the NX729J PMIC service. Only the ADSP thread accesses
+// One round of GETs from the NX729J PMIC service. Only the ADSP thread accesses
 // this object. Receiving a reply never queues a send from a GLINK callback.
 #pragma once
 #include "NxBatteryRead.h"
@@ -7,17 +7,30 @@
 
 namespace nx_battery {
 struct Probe {
-    enum Phase : unsigned { Off, Opening, NeedCapacity, WaitCapacity, NeedUsb, WaitUsb, Done, Stopped };
+    enum Phase : unsigned { Off, Opening, NeedCapacity, WaitCapacity, NeedUsb, WaitUsb, Done, Stopped,
+                            NeedDetail, WaitDetail };
     Phase phase = Off;
     int capacity = -1, online = -1;
+    int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     bool connected() const { return channel && channel->up; }
 
     bool start(QcomGlink &link, unsigned adsp, unsigned battery) {
-        if (adsp != 2 || battery != 1 || phase != Off || link.broken) return false;
+        if (adsp != 2 || (battery != 1 && battery != 2) || phase != Off || link.broken) return false;
+        periodic = battery == 2;
         const QcomGlinkClient client = {state, receive};
         channel = qcom_glink_channel(&link, "PMIC_RTR_ADSP_APPS", 1024, 4, storage, &client, this, 0);
         phase = channel ? Opening : Stopped;
         return channel != nullptr;
+    }
+
+    // Only a complete, acknowledged round is eligible for another GET.
+    // PMIC replies carry the property ID but no transaction number.
+    bool refresh() {
+        if (!periodic || phase != Done || !connected()) return false;
+        capacity = online = status = -1;
+        voltageUv = currentUa = temperatureDeciC = INT32_MIN;
+        phase = NeedCapacity;
+        return true;
     }
 
     // Run after qcom_glink_poll. If there is no intent or room, defer to
@@ -25,19 +38,21 @@ struct Probe {
     void step(QcomGlink &link) {
         if (!channel || phase == Done || phase == Stopped) return;
         if (link.broken) { phase = Stopped; return; }
-        if (phase != NeedCapacity && phase != NeedUsb) return;
-        const bool first = phase == NeedCapacity;
+        if (phase != NeedCapacity && phase != NeedUsb && phase != NeedDetail) return;
+        const Query query = phase == NeedCapacity ? Query::Capacity : phase == NeedUsb ? Query::UsbOnline : detailQuery;
         uint8_t body[bytes];
-        if (!request(first ? Query::Capacity : Query::UsbOnline, body, sizeof body)) {
+        if (!request(query, body, sizeof body)) {
             phase = Stopped;
             return;
         }
         const int rc = qcom_glink_send(&link, channel, body, sizeof body);
-        if (rc == QcomGlinkOk) phase = first ? WaitCapacity : WaitUsb;
+        if (rc == QcomGlinkOk) phase = phase == NeedCapacity ? WaitCapacity : phase == NeedUsb ? WaitUsb : WaitDetail;
         else if (rc != QcomGlinkAgain) phase = Stopped;
     }
 
 private:
+    bool periodic = false;
+    Query detailQuery = Query::Status;
     QcomGlinkChannel *channel = nullptr;
     uint8_t storage[4 * 1024] = {};
     static void state(void *context, QcomGlinkChannel *, int up) {
@@ -53,7 +68,17 @@ private:
             self.phase = NeedUsb;
         } else if (self.phase == WaitUsb && reply(Query::UsbOnline, data, length, &value)) {
             self.online = int(value);
-            self.phase = Done;
+            self.phase = self.periodic ? NeedDetail : Done;
+            self.detailQuery = Query::Status;
+        } else if (self.phase == WaitDetail && reply(self.detailQuery, data, length, &value)) {
+            self.phase = NeedDetail;
+            switch (self.detailQuery) {
+                case Query::Status: self.status = int(value); self.detailQuery = Query::Voltage; break;
+                case Query::Voltage: self.voltageUv = int(value); self.detailQuery = Query::Current; break;
+                case Query::Current: self.currentUa = int32_t(value); self.detailQuery = Query::Temperature; break;
+                case Query::Temperature: self.temperatureDeciC = int32_t(value); self.phase = Done; break;
+                default: self.phase = Stopped; break;
+            }
         }
     }
 };

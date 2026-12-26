@@ -8,11 +8,11 @@ namespace nx_battery {
 struct Session {
     using Clock = uint64_t (*)();
     static constexpr uint32_t client = 0x5201;
-    Sample::View report{Sample::Off, false, -1, -1};
+    Sample::View report{};
 
     bool start(QcomGlink &link, QcomQrtr *q, Clock now, unsigned adsp, unsigned battery) {
         // The ALS and TFTP paths may use the same hooks. Leave them alone.
-        if (router || adsp != 2 || battery != 1 || !q || !q->send || !now || q->data_hook ||
+        if (router || adsp != 2 || (battery != 1 && battery != 2) || !q || !q->send || !now || q->data_hook ||
             q->service_hook || q->local_count > QCOM_QRTR_MAX_LOCAL || link.broken) return false;
         for (uint32_t i = 0; i < q->local_count; ++i) if (q->local[i].port == client) return false;
         if (!probe.start(link, adsp, battery) || !sample.begin(adsp, battery, now())) return false;
@@ -36,6 +36,7 @@ struct Session {
         if (!after || !timed()) return;
         if (!pd.peerPort()) {
             ChargerPd::Packet packet{};
+            // Both sampling modes require one identical PDR listener.
             if (pd.begin(*router, 2, 1, 1, clockMs(), packet)) send(packet);
         } else if (report.maySend) {
             probe.step(link);

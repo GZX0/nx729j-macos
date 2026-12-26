@@ -87,17 +87,31 @@ QcomSmp2p gP2p;
 QcomQmp gQmp;
 int gStopEntry;
 uint32_t gSlave;
+unsigned inject, copies, resets;
+volatile uint32_t *remoteValue;
 bool PE_parse_boot_argn(const char *arg, char *, size_t) { assert(!strcmp(arg, "adsp-fw")); return false; }
 void note(const char *, const char *) { abort(); }
-void kickSmp2p() { abort(); }
+void kickSmp2p() { assert(inject); }
 void kickAop(void *) { abort(); }
-bool attachIrqs() { abort(); }
-int sendLoadState() { abort(); }
-int vote(uint32_t, uint32_t) { abort(); }
-int authenticateHeader(Image &, unsigned, uint64_t) { abort(); }
-int loadSegments(Image &, uint64_t, uint64_t) { abort(); }
-bool scm(unsigned, unsigned, unsigned, unsigned, unsigned) { abort(); }
-bool scmOk(bool) { abort(); }
+bool attachIrqs() { assert(inject); return true; }
+int sendLoadState() { assert(inject); return 0; }
+int vote(uint32_t cx, uint32_t mx) {
+    assert(inject && cx == 2 && mx == 3);
+    if (inject == 1) *remoteValue = kHandover;
+    return 0;
+}
+int authenticateHeader(Image &, unsigned, uint64_t) { assert(inject); return 0; }
+int loadSegments(Image &, uint64_t base, uint64_t) {
+    assert(inject && base == (copies ? kAdspBase : kDtbBase));
+    if (++copies + 1 == inject) *remoteValue = kReady;
+    return 0;
+}
+bool scm(unsigned command, unsigned, unsigned pas, unsigned, unsigned) {
+    assert(inject == 3 && command == QCOM_SCM_PAS_AUTH_AND_RESET && pas == kPasDtb && !resets);
+    ++resets;
+    return true;
+}
+bool scmOk(bool ok) { return ok; }
 template<class F> bool waitUntil(uint32_t, F) { abort(); }
 void absolutetime_to_nanoseconds(uint64_t, uint64_t *) { abort(); }
 void readCrashReason() { abort(); }
@@ -397,6 +411,55 @@ void activeChecks() {
     }
 }
 
+void delayedDoorbells() {
+    // Simulate READY/HANDOVER arriving while no event callback can run.
+    // A stale gSlave==0 must never authorize the following PAS reset.
+    for (inject = 1; inject <= 3; ++inject) {
+        checkFixture();
+        mode = 2;
+        gP2p = {};
+        opens = closes = copies = resets = 0;
+        native_adsp_stats[3] = -1;
+        remoteValue = &smem[part + 12 + 9];
+        *remoteValue = 0;
+        aoss[1] = 1;
+        aoss[5] = aoss[10] = aoss[11] = aoss[12] = 0xffff;
+        aoss[13] = 0x100; aoss[14] = 0x40;
+        allowAlloc = true;
+        assert(!start());
+        allowAlloc = false;
+        assert(!gSlave && !gP2p.in && !gP2p.negotiated && copies == inject - 1 && resets == unsigned(inject == 3));
+        assert(native_adsp_stats[0] == -StSmp2p && native_adsp_stats[1] == -114);
+        assert(uint32_t(native_adsp_stats[3]) == *remoteValue);
+        release(gDtbImage); release(gAdspImage);
+    }
+    inject = 0;
+    // Absence is distinct from a malformed or truncated inherited item.
+    for (unsigned fault = 0; fault < 11; ++fault) {
+        checkFixture();
+        gP2p = {};
+        *remoteValue = 0;
+        if (fault == 1) smem[part + 3] = 32; // absent
+        if (fault == 2) smem[part + 9] -= 4;
+        if (fault == 3) smem[part + 12] = 0; // magic
+        if (fault == 4) smem[part + 12 + 2] = 0; // wrong peer
+        if (fault == 5) smem[part + 12 + 3] = 0; // no slave-kernel
+        if (fault == 6) smem[part + 12 + 5] = 0; // wrong name
+        if (fault == 7) smem[part + 8] = 0; // corrupt SMEM entry
+        if (fault == 8) *remoteValue = UINT32_MAX;
+        if (fault == 9) *remoteValue = kFatal;
+        if (fault == 10) *remoteValue = kHandover;
+        static uint32_t before[kSmemSize / 4];
+        memcpy(before, smem, sizeof smem);
+        assert(nxCanLoad() == (fault < 2));
+        if (fault >= 2) {
+            assert(native_adsp_stats[0] == -StSmp2p);
+            assert(native_adsp_stats[1] == (fault < 8 ? int(QcomSmemCorrupt) : -114));
+        }
+        assert(!gP2p.in && !gP2p.negotiated && !memcmp(before, smem, sizeof smem));
+    }
+}
+
 int main() {
     fixture();
     run(0); run(4); run(UINT32_MAX);
@@ -450,4 +513,5 @@ int main() {
     inherited(kItemGlinkRx, 4095, 0, false);
     preflight();
     activeChecks();
+    delayedDoorbells();
 }
