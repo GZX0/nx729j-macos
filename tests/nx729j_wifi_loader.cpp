@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Run the actual WiFi callbacks with a synthetic QMI peer and inert storage.
+#include "NxWifiLoader.h"
+#include <assert.h>
+#include <errno.h>
+
+static int macFile(const uint8_t **, size_t *) { return -1; }
+#include "Callbacks.inc"
+extern "C" int request(unsigned fault, const NxWifiCaps *caps);
+extern "C" int fetch(int board, int transfer_error);
+
+constexpr uint32_t pci = 0x110717cb, tcsr = 0x40170200;
+constexpr NxWifiCaps target{2, 4, 0x0a, tcsr};
+static const char *names[] = {"amss.bin", "regdb.bin", "board.bin", "m3.bin"};
+static const char *paths[] = {"image/kiwi/amss20.bin", "image/kiwi/regdb.bin",
+                              "image/kiwi/bdwlan.e0a", "image/kiwi/phy_ucode20.elf"};
+static const size_t sizes[] = {6008896, 24278, 88792, 299660};
+static uint8_t payload[6008896 + 24278 + 88792 + 299660];
+static uint8_t *buffers[] = {payload, payload + 6008896, payload + 6008896 + 24278,
+                             payload + 6008896 + 24278 + 88792};
+static unsigned calls, reads[4], lookups;
+static bool missing;
+
+extern "C" int nx_wifi_storage_read(uint32_t id, uint32_t version, const NxWifiCaps *caps,
+                                    NxWifiPart part, uint8_t **bytes, size_t *size) {
+    assert(id == pci && version == tcsr);
+    assert(part >= NxWifiAmss && part <= NxWifiPhy);
+    assert((part == NxWifiAmss) == (caps == nullptr));
+    if (caps)
+        assert(caps->board == target.board && caps->chip == target.chip &&
+               caps->family == target.family && caps->soc == target.soc);
+    NxWifiFile file{};
+    assert(nx_wifi_select(id, version, caps, part, &file) == NxWifiOk);
+    const unsigned i = unsigned(part) - 1;
+    assert(!strcmp(file.path, paths[i]) && file.bytes == sizes[i]);
+    ++calls;
+    ++reads[i];
+    *bytes = missing ? nullptr : buffers[i];
+    *size = missing ? 0 : sizes[i];
+    return missing ? ENOENT : 0;
+}
+
+extern "C" int lookup(const char *name) {
+    ++lookups;
+    const uint8_t *out = nullptr;
+    size_t size = 0;
+    return pFwGet(name, &out, &size);
+}
+
+static void denied(const char *name) {
+    const unsigned before = calls;
+    const uint8_t *out = payload;
+    size_t size = 1;
+    assert(nxLoader.get(name, &out, &size) != 0);
+    assert(!out && !size && calls == before);
+}
+
+static void blocked() {
+    for (unsigned i = 1; i < 4; ++i) denied(names[i]);
+}
+
+static void cached(unsigned i) {
+    const unsigned before = calls;
+    const uint8_t *out = nullptr;
+    size_t size = 0;
+    assert(pFwGet(names[i], &out, &size) == 0);
+    assert(out == buffers[i] && size == sizes[i] && calls == before);
+}
+
+static void load(unsigned i) {
+    const uint8_t *out = payload;
+    size_t size = 1;
+    assert(!reads[i]);
+    missing = true;
+    assert(pFwGet(names[i], &out, &size) != 0);
+    assert(!out && !size && reads[i] == 1);
+    assert(!nxLoader.files[i].bytes && !nxLoader.files[i].size);
+    missing = false;
+    if (i == 1 || i == 2) {
+        assert(fetch(i == 2, 0) == 0);
+    } else {
+        assert(pFwGet(names[i], &out, &size) == 0);
+        assert(out == buffers[i] && size == sizes[i]);
+    }
+    assert(reads[i] == 2);
+    cached(i);
+}
+
+int main() {
+    for (const auto name : names) denied(name);
+    assert(!nxLoader.identify(pci ^ 1, tcsr));
+    denied("amss.bin");
+    assert(!nxLoader.identify(pci, 0x40170100));
+    denied("amss.bin");
+    assert(nxLoader.identify(pci, tcsr));
+    assert(request(0, &target) != 0); // No verified AMSS yet.
+    blocked();
+    load(0);
+    blocked();
+    const NxWifiCaps unsupported[] = {{3, 4, 10, tcsr}, {2, 5, 10, tcsr}, {2, 4, 10, tcsr + 1},
+                                      {2, 4, 0, tcsr}, {2, 4, 5, tcsr}, {2, 4, 0xff, tcsr},
+                                      {2, 4, 0x10a, tcsr}};
+    for (const auto &cap : unsupported) {
+        assert(request(0, &cap) != 0);
+        blocked();
+    }
+    assert(!nxLoader.bound && request(0, &target) == 0);
+    load(1);
+    load(2);
+    load(3);
+    assert(calls == 8 && lookups == 2);
+    assert(fetch(1, -37) == -37 && lookups == 3); // No retry after QMI rejects BDF.
+    const char *forbidden[] = {nullptr, "", "BOARD.BIN", "board-2.bin", "amss2.bin", "amss20.bin",
+                               "join.txt", "firmware-2.bin", "board.bin.old", "bdwlan.e0a",
+                               "wlan_mac.bin", "caldata.bin", "../board.bin"};
+    for (const auto name : forbidden) denied(name);
+    assert(lookup("ath12k/WCN7850/hw2.0/board-2.bin") != 0);
+    assert(lookup("ath12k/WCN7850/hw2.0/board.bin") == 0);
+    const uint8_t *out = nullptr;
+    size_t size = 0;
+    assert(nxLoader.get("m3.bin", nullptr, &size) != 0);
+    assert(nxLoader.get("m3.bin", &out, nullptr) != 0);
+
+    // A failed transaction must revoke access even with all four files cached.
+    for (unsigned fault = 1; fault <= 7; ++fault) {
+        assert(request(fault, &target) != 0);
+        blocked();
+        cached(0);
+        assert(request(0, &target) == 0);
+        for (unsigned i = 0; i < 4; ++i) cached(i);
+    }
+    const NxWifiCaps other{2, 4, 1, tcsr};
+    NxWifiFile file{};
+    assert(nx_wifi_select(pci, tcsr, &other, NxWifiBdf, &file) == NxWifiOk);
+    assert(request(0, &other) != 0);
+    blocked();
+    assert(request(0, &target) == 0);
+    assert(!nxLoader.identify(pci, tcsr + 1));
+    denied("amss.bin");
+    blocked();
+    assert(nxLoader.identify(pci, tcsr));
+    cached(0);
+    blocked();
+    assert(request(0, &target) == 0);
+    for (unsigned i = 0; i < 4; ++i) cached(i);
+    assert(calls == 8);
+    return 0;
+}
