@@ -1134,7 +1134,8 @@ sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
-    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxBatteryRead.h', 'NxBatteryProbe.h',
+    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxUsbHandoff.h',
+                                        'NxBatteryRead.h', 'NxBatteryProbe.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',

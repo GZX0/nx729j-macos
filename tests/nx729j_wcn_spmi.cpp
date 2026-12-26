@@ -6,7 +6,7 @@
 
 using namespace nx_wcn;
 static_assert(pages == 9 && gpio3 == 8, "SPMI report layout");
-constexpr uint16_t ppids[] = {0x6a7, 0x14e, 0x69e, 0x4a4, 0x6a4, 0x6aa, 0x440, 0x442, 0xba};
+constexpr uint16_t ppids[] = {0x6a7, 0x1cf, 0x69e, 0x4a4, 0x6a4, 0x6aa, 0x4c1, 0x4c3, 0xba};
 constexpr int ids[] = {0, 44, 6, 508, 4, 103, 16, 66, 767};
 constexpr unsigned railRegs[] = {4, 5, 8, 0x46, 0x40, 0x41};
 constexpr unsigned pinRegs[] = {4, 5, 0x46, 0x40, 0x41, 0x42, 0x44};
@@ -65,11 +65,20 @@ struct Arb {
             if (err) assert(!r.raw() && !r.pull && !r.source);
             replies[logs++] = {id, err, r};
         };
-        return observe(bus, read, log, out);
+        const int status = observe(bus, read, log, out);
+        uint32_t selected = 0;
+        for (unsigned i = 0; i < 9; ++i) {
+            assert(out.kinds[i] == replies[i].sample.kind);
+            assert(((out.errors >> (3 * i)) & 7) == replies[i].error);
+            if (i < logs && replies[i].id >= 0 && !(cnfg[replies[i].id] & 7)) selected |= 1u << i;
+        }
+        assert(out.owned == selected && !(out.errors >> 27));
+        return status;
     }
     void rejected() {
         assert(run() == -2 && !logs && !out.valid && !out.failed && !out.clock && !out.clockMux);
-        assert(!out.regulated && !out.enabled);
+        assert(!out.regulated && !out.enabled && !out.errors && !out.owned);
+        for (auto v : out.kinds) assert(v == 0);
         for (auto v : out.selector) assert(v == 0);
         for (auto n : calls) assert(n == 0);
     }
@@ -78,7 +87,7 @@ struct Arb {
         assert(run() == (timeout ? -3 : -4));
         assert(logs == (timeout ? i + 1 : 9));
         assert(replies[i].error == err && calls[i] == reads);
-        assert(out.failed == (1u << i));
+        assert(out.failed == (1u << i) && out.errors == (err << (3 * i)));
         const unsigned valid = timeout ? (1u << i) - 1 : 0x1ffu ^ (1u << i);
         assert(out.valid == valid && out.enabled == (valid & 0xcc) && out.regulated == (valid & 0xaa));
         for (unsigned n = 0; n < 8; ++n) {
@@ -111,18 +120,28 @@ static void routing() {
     Arb duplicate;
     duplicate.map(31, ppids[8], 0);
     duplicate.failed(8, Ambiguous, 0);
+    assert(duplicate.out.owned == 1 && !duplicate.out.kinds[8]);
     Arb unique;
     unique.map(32, ppids[1], 7);
     unique.map(72, ppids[1], 0);
     unique.map(150, ppids[1], 3);
     unique.map(151, ppids[0], 5);
     assert(unique.run() == 2 && unique.replies[1].id == 72 && unique.replies[0].id == 0);
+    assert(unique.out.owned == 0x103);
+    Arb previous;
+    // Old LDO guesses must not be used as fallbacks.
+    previous.map(ids[1], 0x14e, 0);
+    previous.map(ids[6], 0x440, 0);
+    previous.map(ids[7], 0x442, 0);
+    assert(previous.run() == -4 && previous.out.failed == 0xc2);
+    assert(!previous.calls[1] && !previous.calls[6] && !previous.calls[7]);
 }
 
 static void valid() {
     Arb a;
     const Arb pristine;
     assert(a.run() == 2 && a.logs == 9 && !a.out.failed && a.out.valid == 0x1ff);
+    assert(!a.out.errors && a.out.owned == 0x101);
     assert(!memcmp(a.core, pristine.core, sizeof a.core) && !memcmp(a.cnfg, pristine.cnfg, sizeof a.cnfg));
     assert(a.out.enabled == 0xcc && a.out.regulated == 0xaa);
     for (unsigned i = 0; i < 9; ++i) {
@@ -185,6 +204,20 @@ static void faults() {
     mixed.regs[2][4] = 0xff;
     mixed.injectPage = 4; mixed.rc = 1;
     assert(mixed.run() == -3 && mixed.out.valid == 0xa && mixed.out.failed == 0x15 && mixed.logs == 5);
+    assert(mixed.out.errors == (Missing | WrongType << 6 | Timeout << 12));
+    assert(!mixed.out.owned && mixed.out.kinds[2] == 0xff0b && !mixed.out.kinds[8]);
+
+    // Recreate the observed failed-page mask with distinct synthetic causes.
+    Arb partial;
+    partial.map(ids[1], 0x7cf, 0);
+    partial.map(32, ppids[4], 2);
+    partial.map(ids[6], ppids[6], 0);
+    partial.injectPage = 6; partial.injectRead = 2; partial.rc = 2;
+    partial.regs[7][4] = 0x10;
+    assert(partial.run() == -4 && partial.out.valid == 0x12d && partial.out.failed == 0xd2);
+    assert(partial.out.errors == (Missing << 3 | Ambiguous << 12 | Denied << 18 | WrongType << 21));
+    assert(partial.out.owned == 0x141 && !partial.out.kinds[1] && !partial.out.kinds[4]);
+    assert(partial.out.kinds[6] == 0x040b && partial.out.kinds[7] == 0x100b);
 }
 
 static void observerChannel() {
@@ -236,6 +269,7 @@ static void IOLog(const char *, ...) { ++logs; }
 #include "SpmiWorker.inc"
 
 static void exercise() {
+    static_assert(sizeof nx_wcn_spmi / sizeof *nx_wcn_spmi == 26, "SPMI publication layout");
     for (failAt = 0; failAt <= 3; ++failAt) {
         maps = releases = logs = 0;
         for (auto &v : nx_wcn_spmi) v = 0;
@@ -247,15 +281,26 @@ static void exercise() {
         nxObserveSpmi();  // a published result is final, including failures
         if (failAt) {
             assert(maps == failAt && releases == failAt - 1 && !logs && nx_wcn_spmi[0] == -1);
-            for (unsigned i = 1; i < 15; ++i) assert(!nx_wcn_spmi[i]);
+            for (unsigned i = 1; i < 26; ++i) assert(!nx_wcn_spmi[i]);
         } else {
             assert(maps == 3 && releases == 3 && logs == 9);
             assert(nx_wcn_spmi[0] == 2 && nx_wcn_spmi[1] == 0x1ff);
             assert(!nx_wcn_spmi[2] && !nx_wcn_spmi[3] && !nx_wcn_spmi[4]);
             for (unsigned i = 0; i < 8; ++i) assert(nx_wcn_spmi[5 + i] == 0x101 * board.regs[i][4]);
             assert(nx_wcn_spmi[13] == 0x101010 && nx_wcn_spmi[14] == 0x1010);
+            assert(!nx_wcn_spmi[15] && nx_wcn_spmi[16] == 0x101);
+            for (unsigned i = 0; i < 9; ++i) assert(nx_wcn_spmi[17 + i] == 0x101 * board.regs[i][4]);
         }
     }
+    maps = releases = logs = failAt = 0;
+    for (auto &v : nx_wcn_spmi) v = 0;
+    obs[8 * ids[0] + 6] = 0x10;  // wrong type, EE0 APID
+    obs[8 * ids[4] + 2] = 0;     // timeout, no later page may be touched
+    nxObserveSpmi();
+    assert(logs == 5 && releases == 3 && nx_wcn_spmi[0] == -3);
+    assert(nx_wcn_spmi[15] == (WrongType | Timeout << 12) && nx_wcn_spmi[16] == 1);
+    assert(nx_wcn_spmi[17] == 0x1010 && nx_wcn_spmi[18] == 0x0404);
+    for (unsigned i = 21; i < 26; ++i) assert(!nx_wcn_spmi[i]);
 }
 } // namespace worker
 

@@ -442,7 +442,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
                  nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False,
-                 nx_spmi=False):
+                 nx_spmi=False, nx_link=False):
+    require(not nx_link or nx_spmi, "Link requires SPMI")
     require(not nx_spmi or nx_kiwi, "SPMI requires Kiwi")
     require(not nx_kiwi or nx_rails, "Kiwi requires wireless resources")
     require(not nx_rails or nx_preflight, "wireless resources require preflight")
@@ -583,8 +584,9 @@ autoload=false
             if nx_kiwi:
                 # Avoid concurrent modem reads while loading the radio image.
                 tokens[tokens.index("adsp=3")] = "adsp=0"
-                tokens[tokens.index("log-wifi=1")] = "nx-kiwi=2" if nx_spmi else "nx-kiwi=1"
-                label = "macOS - NX729J SPMI" if nx_spmi else "macOS - NX729J Kiwi"
+                level = 3 if nx_link else 2 if nx_spmi else 1
+                tokens[tokens.index("log-wifi=1")] = f"nx-kiwi={level}"
+                label = "macOS - NX729J " + {1: "Kiwi", 2: "SPMI", 3: "Link"}[level]
         entries[1] = (ident, label, " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
@@ -685,9 +687,13 @@ def main():
                             help="load the A17 AMSS candidate locally, keep RF off, include the manual LAN helper")
     comparison.add_argument("--pe-nx-spmi", type=Path, metavar="MBN",
                             help="Kiwi plus read-only SPMI supply checks in the large entry, keep RF off")
+    comparison.add_argument("--pe-nx-link", type=Path, metavar="MBN",
+                            help="SPMI plus a read-only USB handoff sample, no controller activation or RF")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_link:
+        args.pe_nx_spmi = args.pe_nx_link
     if args.pe_nx_spmi:
         args.pe_nx_kiwi = args.pe_nx_spmi
     if args.pe_nx_kiwi:
@@ -753,7 +759,7 @@ def main():
                           nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
                           nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
                           nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi),
-                          nx_spmi=bool(args.pe_nx_spmi))
+                          nx_spmi=bool(args.pe_nx_spmi), nx_link=bool(args.pe_nx_link))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -811,6 +817,10 @@ def main():
             require(all(k in kernel for k in (b"_nx_wcn_spmi\0", b"NXWCN SPMI page=",
                                                b"spmi st=%d ok=%x fail=%x en=%x reg=%x")),
                     "missing NX729J SPMI checks")
+        if args.pe_nx_link:
+            require(all(k in kernel for k in (b"_nx_usb_handoff\0", b"pages err=%x own=%x type=",
+                                               b"usb st=%d off=%x reset=%x pipe=%x ref=%x")),
+                    "missing NX729J Link checks")
         if args.pe_nx_rails:
             require(all(k in kernel for k in (b"nx-rails\0", b"_nx_wcn_rails\0", b"NXWCN rails st=",
                                                b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")),

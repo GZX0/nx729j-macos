@@ -7,10 +7,14 @@ namespace nx_wcn {
 // A17: pmk8550@0, pm8550@1, pm8550vs@4 (E), pm8550vs@6 (G).
 // These are candidate pages, NOT an assignment of power ownership. The
 // first six follow the CNSS rail order. Include the two PCIe PHY rails.
-constexpr uint16_t candidate[] = {0x6a7, 0x14e, 0x69e, 0x4a4, 0x6a4, 0x6aa, 0x440, 0x442, 0x0ba};
+// L15B, L1E and L3E PPIDs follow live SM8550 S23 observations. Only
+// borrow the page numbers, never its radio wiring or regulator requests.
+// https://github.com/MahanYTT/s23-windows-11/blob/11249a83ab560a87d3260068455cb22ccbd30584/docs/archive/PCIE0_PROBE_AUDIT.md#L48-L60
+constexpr uint16_t candidate[] = {0x6a7, 0x1cf, 0x69e, 0x4a4, 0x6a4, 0x6aa, 0x4c1, 0x4c3, 0x0ba};
 constexpr unsigned pages = sizeof candidate / sizeof *candidate;
 constexpr unsigned gpio3 = pages - 1;
 enum : unsigned { Missing = 1, Ambiguous, Timeout, Denied, WrongType, Changed };
+static_assert(3 * pages <= 32 && Changed < 8, "SPMI error packing");
 struct Reading {
     uint16_t kind;     // TYPE:SUBTYPE
     uint8_t status, enable, low, high, pull, source;
@@ -21,7 +25,7 @@ struct Reading {
 
 // Select the sole matching APID, or the unique one owned by this EE.
 // IRQ ownership is not required for an observer read.
-inline int observerId(const br_arbiter &arb, unsigned count, unsigned page) {
+inline int observerId(const br_arbiter &arb, unsigned count, unsigned page, bool &selectedOwner) {
     int first = -1, owned = -1;
     for (unsigned i = 0; i < count; ++i) {
         const uint32_t word = arb.core[BR_APID_MAP / 4 + i];
@@ -30,6 +34,7 @@ inline int observerId(const br_arbiter &arb, unsigned count, unsigned page) {
         if ((arb.cnfg[BR_CNFG_OWNER / 4 + i] & 7) == arb.ee)
             owned = owned == -1 ? int(i) : -2;
     }
+    selectedOwner = owned >= 0;
     return owned == -1 ? first : owned;
 }
 
@@ -80,6 +85,9 @@ unsigned samplePage(unsigned index, int apid, Read read, Reading &out) {
 struct Observation {
     uint32_t valid, failed, enabled, regulated;
     uint32_t selector[8], clock, clockMux;
+    uint32_t errors;  // Three bits per candidate, zero on success or if not sampled.
+    uint32_t owned;   // Selected APID belongs to EE0. Does not imply a power vote.
+    uint16_t kinds[pages];  // Last complete TYPE:SUBTYPE, including rejected types.
 };
 template<class Read, class Log>
 int observe(const br_arbiter &arb, Read read, Log log, Observation &result) {
@@ -88,9 +96,13 @@ int observe(const br_arbiter &arb, Read read, Log log, Observation &result) {
     if (arb.ee || !arb.core || !arb.cnfg || arb.core[0] != 0x70000001u ||
         (arb.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK) != 768) return -2;
     for (unsigned i = 0; i < pages; ++i) {
-        const int apid = observerId(arb, 768, candidate[i]);
+        bool selectedOwner;
+        const int apid = observerId(arb, 768, candidate[i], selectedOwner);
         Reading r{};
         const unsigned err = samplePage(i, apid, read, r);
+        if (selectedOwner) result.owned |= 1u << i;
+        result.errors |= err << (3 * i);
+        result.kinds[i] = r.kind;
         log(candidate[i], apid, err, r);
         if (err) {
             result.failed |= 1u << i;

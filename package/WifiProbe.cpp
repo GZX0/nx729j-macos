@@ -23,6 +23,7 @@
 #include "NxWcnSnapshot.h"
 #include "NxWcnRails.h"
 #include "NxWcnSpmi.h"
+#include "NxUsbHandoff.h"
 #include "NxWifiLoader.h"
 #endif
 #include <string.h>
@@ -62,7 +63,10 @@ extern "C" { volatile int32_t nx_wcn_gcc[6] = {-1, -1, -1, -1, -1, -1}; }
 extern "C" { volatile int32_t nx_wcn_rails[6] = {0, 0, 0, 0, 0, -1}; }
 extern "C" { volatile int32_t nx_wifi_amss_status; }
 // st, valid/failed/enabled/regulated masks, eight raw selectors, GPIO3 bytes
-extern "C" { volatile int32_t nx_wcn_spmi[15]; }
+// followed by per-page errors, APID ownership mask and TYPE:SUBTYPE.
+extern "C" { volatile int32_t nx_wcn_spmi[26]; }
+// Final state, clock/reset masks, PIPE, ref and six DWC3 words. Zero until published.
+extern "C" { volatile int32_t nx_usb_handoff[11]; }
 #endif
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
@@ -1040,18 +1044,55 @@ void nxObserveSpmi() {
     release(core);
     const uint32_t result[] = {o.valid, o.failed, o.enabled, o.regulated,
         o.selector[0], o.selector[1], o.selector[2], o.selector[3], o.selector[4],
-        o.selector[5], o.selector[6], o.selector[7], o.clock, o.clockMux};
+        o.selector[5], o.selector[6], o.selector[7], o.clock, o.clockMux, o.errors, o.owned,
+        o.kinds[0], o.kinds[1], o.kinds[2], o.kinds[3], o.kinds[4],
+        o.kinds[5], o.kinds[6], o.kinds[7], o.kinds[8]};
     static_assert(sizeof result + sizeof(int32_t) == sizeof nx_wcn_spmi, "SPMI fields");
     for (unsigned i = 0; i < sizeof result / sizeof *result; ++i)
         __atomic_store_n(&nx_wcn_spmi[i + 1], int32_t(result[i]), __ATOMIC_RELAXED);
     __atomic_store_n(&nx_wcn_spmi[0], st, __ATOMIC_RELEASE);
 }
 
+// Observe the inherited device controller only in the Link menu entry.
+// Keep usb=0. No PHY bringup, event buffer inspection or endpoint writes.
+void nxObserveUsb() {
+    static uint32_t started;
+    if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
+    Window gcc = {}, tcsr = {}, core = {};
+    auto read = [&](uint64_t pa, uint32_t &word) -> bool {
+        if (pa & 3u) return false;
+        constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
+        constexpr uint64_t refs = 0x1fd4000, dwc = 0xa60c000;
+        if (pa >= kGcc && pa - kGcc < nx_wcn::gccBytes) {
+            if (!gcc.va && !mapWindow(gcc, kGcc, nx_wcn::gccBytes, ro)) return false;
+            word = gcc.va[(pa - kGcc) / 4];
+        } else if (pa == refs + 0x1108 || pa == refs + 0x1118) {
+            if (!tcsr.va && !mapWindow(tcsr, refs, 0x4000, ro)) return false;
+            word = tcsr.va[(pa - refs) / 4];
+        } else if (pa == dwc + 0x120 || pa == dwc + 0x110 || pa == dwc + 0x140 ||
+                   pa == dwc + 0x14c || pa == dwc + 0x704 || pa == dwc + 0x70c) {
+            if (!core.va && !mapWindow(core, dwc, 0x4000, ro)) return false;
+            word = core.va[(pa - dwc) / 4];
+        } else return false;
+        return true;
+    };
+    const auto o = nx_usb::sample(read);
+    release(core);
+    release(tcsr);
+    release(gcc);
+    const uint32_t result[] = {o.off, o.reset, o.pipe, o.ref, o.id, o.ctl, o.hw, o.dev, o.status, o.cap};
+    static_assert(sizeof result + sizeof(int32_t) == sizeof nx_usb_handoff, "USB fields");
+    for (unsigned i = 0; i < sizeof result / sizeof *result; ++i)
+        __atomic_store_n(&nx_usb_handoff[i + 1], int32_t(result[i]), __ATOMIC_RELAXED);
+    __atomic_store_n(&nx_usb_handoff[0], o.state, __ATOMIC_RELEASE);
+}
+
 // Candidate-only boots do not need to keep 6 MiB wired after verification.
 void nxStageKiwi() {
     unsigned requested = 0;
-    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || (requested != 1 && requested != 2)) return;
-    if (requested == 2) nxObserveSpmi();
+    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested < 1 || requested > 3) return;
+    if (requested >= 2) nxObserveSpmi();
+    if (requested == 3) nxObserveUsb();
     uint8_t *blob = nullptr;
     size_t size = 0;
     int rc = ENXIO;

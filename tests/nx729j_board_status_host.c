@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[15];
+    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[26], usb[11];
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -27,6 +27,7 @@ static unsigned missing;
 #define nx_wcn_gcc SAMPLE(11, gcc)
 #define nx_wifi_amss_status SAMPLE(12, amss)
 #define nx_wcn_spmi SAMPLE(13, spmi)
+#define nx_usb_handoff SAMPLE(14, usb)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -92,11 +93,28 @@ int main(void) {
     input.amss = 6008896;
     check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896", 0);
 #define KIWI BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896"
-    const int32_t spmi[15] = {1, 511, 0, 128, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x800001, 0x205};
+    const int32_t spmi[26] = {1, 511, 0, 128, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x800001, 0x205,
+        0, 0x1d4, 0x301, 0x402, 0x303, 0x304, 0x305, 0x306, 0x407, 0x408, 0x1010};
     memcpy(input.spmi, spmi, sizeof spmi);
     check(KIWI "\nspmi st=1 ok=0 fail=0 en=0 reg=0 sel=0/0/0/0/0/0/0/0 clk=0/0", 0);
     input.spmi[0] = 2;
-    check(KIWI "\nspmi st=2 ok=1ff fail=0 en=80 reg=2 sel=1/2/3/4/5/6/7/8 clk=800001/205", 0);
+#define PAGES KIWI "\nspmi st=2 ok=1ff fail=0 en=80 reg=2 sel=1/2/3/4/5/6/7/8 clk=800001/205" \
+        "\npages err=0 own=1d4 type=301/402/303/304/305/306/407/408/1010"
+    check(PAGES, 0);
+    const int32_t usb[11] = {1, 0xa00, 0, 7, 3, 0x33310000, 0x2000, 0x408002, (int32_t)0x80000000, 0, 0x210005};
+    memcpy(input.usb, usb, sizeof usb);
+    check(PAGES "\nusb st=1 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=80000000 status=0 cap=210005", 0);
+    input.usb[0] = 2; input.usb[8] = 0; input.usb[9] = 0x400000;
+    check(PAGES "\nusb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=0 status=400000 cap=210005", 0);
+    missing = 14;
+    check(PAGES, 0);
+    missing = 0;
+    input.spmi[0] = -4; input.spmi[1] = 0x1ef; input.spmi[2] = 0x10; input.spmi[15] = 5 << 12;
+    input.usb[0] = -2; input.usb[2] = 2; input.usb[4] = 0;
+    input.usb[5] = input.usb[6] = input.usb[7] = input.usb[9] = input.usb[10] = 0;
+    check(KIWI "\nspmi st=-4 ok=1ef fail=10 en=80 reg=2 sel=1/2/3/4/5/6/7/8 clk=800001/205"
+          "\npages err=5000 own=1d4 type=301/402/303/304/305/306/407/408/1010"
+          "\nusb st=-2 off=a00 reset=2 pipe=7 ref=0 id=0 ctl=0 hw=0 dev=0 status=0 cap=0", 0);
     missing = 13;
     check(KIWI, 0);
     input.spmi[0] = 0;
