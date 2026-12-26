@@ -5,9 +5,20 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+static unsigned wireProfile;
 #if NX729J_WCN
 #include "NxWcnSnapshot.h"
 #include "NxWcnRails.h"
+#include "NxWcnDrv2.h"
+static unsigned drvLocks, drvUnlocks;
+static bool grantDrv;
+static bool (*sm8550_apps_smmu_lock)() = [] { ++drvLocks; return grantDrv; };
+static void (*sm8550_apps_smmu_unlock)() = [] { ++drvUnlocks; };
+struct AppsSmmuLock {
+    bool held = sm8550_apps_smmu_lock();
+    bool ready() const { return held; }
+    ~AppsSmmuLock() { if (held) sm8550_apps_smmu_unlock(); }
+};
 #endif
 
 using IOOptionBits = unsigned;
@@ -24,7 +35,7 @@ static bool present, failThread;
 static char logLines[5][128];
 static unsigned rails, railQueries, frees;
 static bool outOfMemory;
-static uint32_t cmdDb[0x20000 / 4], rsc[0x1000 / 4], dbCopy[0x20000 / 4];
+static uint32_t cmdDb[0x20000 / 4], rsc[0x2000 / 4], dbCopy[0x20000 / 4];
 static unsigned allocations, logQueries, btWorkers, watchers;
 static volatile uint64_t native_bluetooth_stats[32];
 struct { uint32_t started; unsigned log; } bt;
@@ -48,6 +59,11 @@ bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
         *value = rails;
         return rails != 0;
     }
+#if NX729J_WCN
+    if (!strcmp(arg, "nx-kiwi")) { *value = wireProfile; return wireProfile != 0; }
+    if (!strcmp(arg, "adsp")) { *value = 0; return true; }
+    if (!strcmp(arg, "nx-acm")) return false;
+#endif
     if (!strcmp(arg, "log-bluetooth")) {
         ++logQueries;
         *value = 2;
@@ -88,7 +104,8 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits opts = kIOM
         if (maps == 1) assert(base == 0x100000 && size == sizeof gccRegs);
         else if (maps == 2) assert(base == 0xf14c000 && size == 0x18000);
         else if (base == 0x81c60000) assert(maps == 3 && !outOfMemory && size == sizeof cmdDb);
-        else assert(base == 0x17a20000 && maps == (outOfMemory ? 3u : 4u) && size == sizeof rsc);
+        else assert(base == 0x17a20000 && maps == (outOfMemory ? 3u : 4u) &&
+                    size == (NX729J_WCN && wireProfile == 4 ? sizeof rsc : 0x1000));
     } else assert(opts == kIOMapInhibitCache);
     if (maps == failMap) return false;
     if (base == 0x100000) w.va = gccRegs;

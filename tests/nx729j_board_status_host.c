@@ -30,7 +30,9 @@ static unsigned missing;
 #define nx_usb_handoff SAMPLE(14, usb)
 #define nx_usb_wire SAMPLE(15, wire)
 #define nx_typec SAMPLE(16, port)
-static int32_t acm_state[7];
+static int32_t acm_state[7], vset[6], drv2[10];
+#define nx_wcn_vset (*(missing == 18 ? NULL : &vset))
+#define nx_wcn_drv2 (*(missing == 19 ? NULL : &drv2))
 #define nx_acm_status (*(missing == 17 ? NULL : &acm_state))
 
 struct request { const char *expected; unsigned calls; int error; };
@@ -129,6 +131,19 @@ int main(void) {
 #define EXTRA "\nwire st=2 aux=10003 gsts=0 hw=2/3/4 evt=5 q=6/7/8" \
               "\nfifo tx=9/a/b rx=c\nsid st=-4 cr=400 id=f/10/11 pick=18/19/0 match=80000040/13"
     check(LINK EXTRA, 0);
+    const int32_t s4[] = {-10, 0x1c11, 1304, 1304, (int32_t)0x87878f87, 128};
+    const int32_t rsc[] = {-6, 0x104, -1, (int32_t)0x80008000, 1, 6, 0, 0, 7, 0x30000};
+#define VSET "\nvset st=-10 kind=1c11 req=1304 applied=1304 status=87878f87 en=80"
+#define DRV2 "\ndrv2 st=-6 issues=104 off=ffffffff cfg=80008000 irq=1/6 wait=0/0/7 ver=30000"
+    memcpy(vset, s4, sizeof s4);
+    memcpy(drv2, rsc, sizeof rsc);
+    check(LINK EXTRA VSET DRV2, 0);
+    missing = 18;
+    check(LINK EXTRA DRV2, 0);
+    missing = 19;
+    check(LINK EXTRA VSET, 0);
+    missing = 0;
+    vset[0] = drv2[0] = 0;
     const int32_t port[] = {2, 0x5147, 0x2ae, 1, 4, 0x20, 0x2b};
     memcpy(input.port, port, sizeof port);
     check(LINK EXTRA "\nport st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b", 0);

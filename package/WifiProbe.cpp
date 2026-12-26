@@ -23,6 +23,8 @@
 #include "NxWcnSnapshot.h"
 #include "NxWcnRails.h"
 #include "NxWcnSpmi.h"
+#include "NxWcnS4g.h"
+#include "NxWcnDrv2.h"
 #include "NxUsbHandoff.h"
 #include "NxUsbWire.h"
 #include "NxUsbSelect.h"
@@ -73,6 +75,12 @@ extern "C" { volatile int32_t nx_wifi_amss_status; }
 // followed by per-page errors, APID ownership mask, TYPE:SUBTYPE,
 // S4G disagreement, recheck summary and GPIO3 DTEST/drive bytes.
 extern "C" { volatile int32_t nx_wcn_spmi[32]; }
+// Independent, opt-in Wire sample. Never replaces a failed page or
+// changes the shared UFS/WLAN voltage. State published last.
+extern "C" { volatile int32_t nx_wcn_vset[6]; }
+// DRV2 primary state, concurrent issues, failing offset, config,
+// IRQ_ENABLE, IRQ_STATUS, WAIT0/1/2 and version. Wire profile only.
+extern "C" { volatile int32_t nx_wcn_drv2[10]; }
 // One cached sample, explicitly separate from a live hardware VBUS grant.
 extern "C" { volatile int32_t nx_typec[7]; }
 // Final state, clock/reset masks, PIPE, ref and six DWC3 words. Zero until published.
@@ -1089,11 +1097,23 @@ void nxObserveSpmi(bool detailed) {
         // channel error, but a failed S4G recheck must terminate sampling.
         if (detailed && (st == 2 || (st == -4 && o.failed == 0x10 &&
             o.errors == (nx_wcn::Changed << 12) && o.s4gChecks && !o.s4gError))) {
-            const auto port = nx_usb::sensePort(arb, read);
-            const uint32_t words[] = {port.model, port.kind, port.owner, port.sink, port.sm, port.misc};
-            for (unsigned i = 0; i < 6; ++i)
-                __atomic_store_n(&nx_typec[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
-            __atomic_store_n(&nx_typec[0], port.state, __ATOMIC_RELEASE);
+            int32_t vs = 0;
+            if (o.kinds[4] == 0x1c11) {
+                const auto v = nx_wcn::readS4g(arb, read);
+                const uint32_t data[] = {v.kind, v.requested, v.applied, v.status, v.enable};
+                for (unsigned i = 0; i < 5; ++i)
+                    __atomic_store_n(&nx_wcn_vset[i + 1], int32_t(data[i]), __ATOMIC_RELAXED);
+                vs = v.state;
+                __atomic_store_n(&nx_wcn_vset[0], vs, __ATOMIC_RELEASE);
+            }
+            if (vs == 0 || vs == nx_wcn::S4g::Stable || vs == nx_wcn::S4g::Bit3 ||
+                vs == nx_wcn::S4g::Mismatch) {
+                const auto port = nx_usb::sensePort(arb, read);
+                const uint32_t words[] = {port.model, port.kind, port.owner, port.sink, port.sm, port.misc};
+                for (unsigned i = 0; i < 6; ++i)
+                    __atomic_store_n(&nx_typec[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+                __atomic_store_n(&nx_typec[0], port.state, __ATOMIC_RELEASE);
+            }
         }
     }
     release(observer);
@@ -2079,8 +2099,35 @@ void nxWcnReadRails() {
         IOFreeData(db, kCmdDbSize);
     }
     Window rsc = {};
-    if (mapWindow(rsc, kRscDrv, 0x1000, options)) {
+    unsigned profile = 0, adsp = 0, acm = 0;
+    const bool wire = PE_parse_boot_argn("nx-kiwi", &profile, sizeof profile) && profile == 4 &&
+        PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && !adsp &&
+        !(PE_parse_boot_argn("nx-acm", &acm, sizeof acm) && acm);
+    if (mapWindow(rsc, kRscDrv, wire ? 0x2000 : 0x1000, options)) {
         result[5] = nx_wcn::tcs0(rsc.va, kRscTcs);
+        // Exclude the Goodix request during the snapshot. It may run
+        // later. Never modify TCS2 WAIT or acknowledge any interrupt.
+        if (wire) {
+            auto state = nx_wcn::Drv2State::ReadError;
+            nx_wcn::Drv2Snapshot d{};
+            uint32_t failure = UINT32_MAX;
+            if (sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock) {
+                AppsSmmuLock owner;
+                if (owner.ready()) {
+                    state = nx_wcn::observeDrv2([&](uint32_t off, uint32_t &v) {
+                        if ((off & 3) || off >= 0x2000) return false;
+                        v = rsc.va[off / 4];
+                        return true;
+                    }, d, &failure);
+                }
+            }
+            const uint32_t words[] = {d.issues, failure, d.config, d.irqEnable, d.irqStatus,
+                                      d.tcs[0].wait, d.tcs[1].wait, d.tcs[2].wait, d.version};
+            static_assert(sizeof words + sizeof(int32_t) == sizeof nx_wcn_drv2);
+            for (unsigned i = 0; i < sizeof words / sizeof *words; ++i)
+                __atomic_store_n(&nx_wcn_drv2[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+            __atomic_store_n(&nx_wcn_drv2[0], int32_t(state), __ATOMIC_RELEASE);
+        }
         if (result[5] != 1) record(-3, result[5] < 0 ? -95 : -16);
     } else record(-1, -5);
     release(rsc);

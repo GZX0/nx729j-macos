@@ -79,6 +79,31 @@ class BoardStatusReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(invalid)
 
+    def test_wire_vset_and_drv2(self):
+        v = b"vset st=-10 kind=1c11 req=1304 applied=1304 status=87878f87 en=80\n"
+        d = b"drv2 st=-6 issues=104 off=ffffffff cfg=80008000 irq=1/6 wait=0/0/7 ver=30000\n"
+        port = b"port st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b\n"
+        text = decode(WIRE_HW + port + v + d)
+        for item in ("pending interrupt", "applied selector=1304", "WAIT=0/0/7", "Page remains unavailable"):
+            self.assertIn(item, text)
+        stable = v.replace(b"st=-10", b"st=2").replace(b"8f87", b"8787")
+        self.assertIn("VSET stable", decode(WIRE_HW + stable))
+        mismatch = v.replace(b"st=-10", b"st=-9").replace(b"applied=1304", b"applied=1352")
+        self.assertIn("request differs", decode(WIRE_HW + mismatch))
+        idle = b"drv2 st=2 issues=0 off=ffffffff cfg=80008000 irq=1/0 wait=0/0/0 ver=30000\n"
+        self.assertIn("DRV2 idle", decode(WIRE_HW + idle))
+        error = b"drv2 st=-3 issues=0 off=1260 cfg=0 irq=0/0 wait=0/0/0 ver=0\n"
+        self.assertIn("changed offset=0x1260", decode(WIRE_HW + error))
+        for bad in (d + v, d + d, v + v, d.replace(b"104", b"4"), d.replace(b"st=-6", b"st=2"),
+                    error.replace(b"1260", b"d08"), error.replace(b"cfg=0", b"cfg=8"),
+                    v.replace(b"8f87", b"8787"), v.replace(b"8f87", b"af87"),
+                    stable.replace(b"1304", b"1301"), mismatch.replace(b"1352", b"1304")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode(WIRE_HW + bad)
+        for bad in (d, v, LINK + v, SUCCESS + USB + EXTRA + v):
+            with self.assertRaises(ValueError):
+                decode(bad)
+
     def test_port_sample(self):
         port = b"port st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b\n"
         self.assertIn("possible 5V sink", decode(WIRE_HW + port))

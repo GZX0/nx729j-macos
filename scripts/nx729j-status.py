@@ -469,6 +469,67 @@ def typec(line):
             "Boot snapshot only. No live VBUS or data-role grant.")
 
 
+def s4g_vset(line):
+    form = rf"vset st={INT} kind={HEX} req={DEC} applied={DEC} status={HEX} en={HEX}"
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid S4G VSET record")
+    state, kind, req, applied, status, en = (int(n, b) for n, b in zip(match.groups(), (10, 16, 10, 10, 16, 16)))
+    states = {2: "stable", -1: "layout", -2: "APID", -3: "timeout", -4: "read error",
+              -5: "model", -6: "not ready", -7: "changed", -8: "out of range",
+              -9: "request differs", -10: "status bit 3 changed"}
+    if state not in states or en > 255 or kind > 65535:
+        raise ValueError("invalid S4G VSET state")
+    label = f"S4G VSET {states[state]}"
+    if state in (2, -9, -10):
+        samples = set(status.to_bytes(4, "little"))
+        if (kind != 0x1c11 or en != 0x80 or any(v & 0xe0 != 0x80 or (v ^ (status & 255)) & ~8 for v in samples)
+                or any(v < 1200 or v > 1352 or v % 4 for v in (req, applied)) or (req != applied) != (state == -9)
+                or (state != -9 and (len(samples) > 1) != (state == -10))):
+            raise ValueError("inconsistent S4G VSET changes")
+        label += f" request={req} mV applied selector={applied} mV"
+    elif req or applied:
+        raise ValueError("unexpected S4G VSET selectors")
+    return label + ". No ADC measurement or permission to change UFS power."
+
+
+def drv2_status(line):
+    form = (rf"drv2 st={INT} issues={HEX} off={HEX} cfg={HEX} irq={HEX}/{HEX} "
+            rf"wait={HEX}/{HEX}/{HEX} ver={HEX}")
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid DRV2 record")
+    st = int(match[1])
+    issues, offset, cfg, mask, pending, w0, w1, w2, version = (int(x, 16) for x in match.groups()[1:])
+    states = {2: "idle", -1: "read unavailable", -2: "timeout", -3: "changed", -4: "layout",
+              -5: "invalid read", -6: "pending interrupt", -7: "foreign IRQ", -8: "busy",
+              -9: "WAIT set", -10: "TCS2 IRQ enabled", -11: "TCS0 IRQ disabled"}
+    if st not in states:
+        raise ValueError("unknown DRV2 state")
+    if -5 <= st <= -1:
+        registers = {0, 0xc, 0xd00, 0xd04}
+        registers.update(0xd20 + i * 0x2a0 + j * 4 for i in range(3) for j in range(4))
+        if st == -1:
+            registers.add(0xffffffff)  # lock unavailable before MMIO
+        if any((issues, cfg, mask, pending, w0, w1, w2, version)) or offset not in registers:
+            raise ValueError("unexpected DRV2 failure data")
+        failure = "lock unavailable" if offset == 0xffffffff else f"offset=0x{offset:x}"
+        return f"DRV2 {states[st]} {failure}"
+    waits = (w0, w1, w2)
+    expected = sum(1 << i for i, w in enumerate(waits) if w)
+    expected |= (bool(pending) << 8) | (bool((pending | mask) & ~7) << 9)
+    expected |= (bool(mask & 4) << 10) | (int(not mask & 1) << 11)
+    code = next((s for bits, s in ((256, -6), (512, -7), (112, -8), (7, -9),
+                                    (1024, -10), (2048, -11)) if issues & bits), 2)
+    if (st != code or (issues & ~0x70) != expected or offset != 0xffffffff or version >> 16 & 255 != 3
+            or not 8 <= (cfg >> 12 & 63) <= 32 or not 3 <= cfg >> 27 <= 16 or
+            0xffffffff in (mask, pending, *waits)):
+        raise ValueError("inconsistent DRV2 snapshot")
+    return (f"DRV2 {states[st]} IRQ enable=0x{mask:x} pending=0x{pending:x} "
+            f"WAIT={w0:x}/{w1:x}/{w2:x} busy mask=0x{issues >> 4 & 7:x}. "
+            "Snapshot only. IRQ routing and exclusive ownership remain unverified.")
+
+
 def acm_status(line):
     form = rf"acm st={INT} sid={INT} iso={INT} active={INT} vbus={INT} map={INT} phase={INT}"
     match = re.fullmatch(form, line)
@@ -504,6 +565,10 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    drv = drv2_status(lines.pop()) if lines[-1].startswith("drv2 ") else None
+    vset = s4g_vset(lines.pop()) if lines and lines[-1].startswith("vset ") else None
+    if (drv or vset) and (len(lines) < len(ROWS) + 9 or not any(row.startswith("wire st=") for row in lines)):
+        raise ValueError("missing Wire report")
     acm = None
     if lines[-1].startswith("acm "):
         if len(lines) < 2 or len(lines) != len(ROWS) + 4 + int(lines[-2].startswith("port ")):
@@ -571,12 +636,20 @@ def decode(data):
             report.append(sample)
             if len(lines) >= len(ROWS) + 6:
                 report.append(usb(lines[len(ROWS) + 5], extension, gpio))
-                if port:
+                if port or vset:
                     prefix = lines[len(ROWS) + 3]
                     if not (prefix.startswith("spmi st=2 ") or (
                             prefix.startswith("spmi st=-4 ok=1ef fail=10 ") and recheck and " err=0 " in recheck)):
                         raise ValueError("unexpected Type-C sample after a channel failure")
-                    report.append(port)
+                    # spmi() has validated all nine page types and their order.
+                    if vset and int(pages.split(" type=")[1].split("/")[4], 16) != 0x1c11:
+                        raise ValueError("wrong S4G model for VSET")
+                    if port:
+                        report.append(port)
+                    if vset:
+                        report.append(vset)
+                if drv:
+                    report.append(drv)
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     if acm:

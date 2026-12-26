@@ -544,6 +544,8 @@ extern volatile int32_t nx_wcn_spmi[32] __attribute__((weak_import));
 extern volatile int32_t nx_usb_wire[23] __attribute__((weak_import));
 extern volatile int32_t nx_typec[7] __attribute__((weak_import));
 extern volatile int32_t nx_acm_status[7] __attribute__((weak_import));
+extern volatile int32_t nx_wcn_vset[6] __attribute__((weak_import));
+extern volatile int32_t nx_wcn_drv2[10] __attribute__((weak_import));
 extern volatile int32_t nx_usb_handoff[11] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
@@ -674,6 +676,27 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       static const char port_fmt[] BDE_DC = "\nport st=%d model=%x kind=%x own=%x sink=%x sm=%x misc=%x";
       const int count = snprintf(text + len, sizeof text - len, port_fmt,
                                  port, c[0], c[1], c[2], c[3], c[4], c[5]);
+      if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
+      len += (size_t)count;
+    }
+  }
+  if (have_wire && !acm) {
+    const int vs = &nx_wcn_vset ? __atomic_load_n(&nx_wcn_vset[0], __ATOMIC_ACQUIRE) : 0;
+    if (vs) {
+      unsigned s[5];
+      for (unsigned i = 0; i < 5; ++i) s[i] = (unsigned)__atomic_load_n(&nx_wcn_vset[i + 1], __ATOMIC_RELAXED);
+      static const char fmt[] BDE_DC = "\nvset st=%d kind=%x req=%u applied=%u status=%x en=%x";
+      const int count = snprintf(text + len, sizeof text - len, fmt, vs, s[0], s[1], s[2], s[3], s[4]);
+      if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
+      len += (size_t)count;
+    }
+    const int drv = &nx_wcn_drv2 ? __atomic_load_n(&nx_wcn_drv2[0], __ATOMIC_ACQUIRE) : 0;
+    if (drv) {
+      unsigned d[9];
+      for (unsigned i = 0; i < 9; ++i) d[i] = (unsigned)__atomic_load_n(&nx_wcn_drv2[i + 1], __ATOMIC_RELAXED);
+      static const char fmt[] BDE_DC = "\ndrv2 st=%d issues=%x off=%x cfg=%x irq=%x/%x wait=%x/%x/%x ver=%x";
+      const int count = snprintf(text + len, sizeof text - len, fmt, drv, d[0], d[1], d[2], d[3],
+                                 d[4], d[5], d[6], d[7], d[8]);
       if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
       len += (size_t)count;
     }

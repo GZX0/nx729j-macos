@@ -3,6 +3,7 @@
 #include "NxWcnSpmi.h"
 #include "NxUsbSense.h"
 #include "NxUsbObserver.h"
+#include "NxWcnS4g.h"
 uint32_t nx_usb::ObserverGuard::state = 0;
 #include <assert.h>
 #include <string.h>
@@ -405,9 +406,23 @@ static void release(Window &w) {
     w.va = nullptr;
 }
 static void IOLog(const char *, ...) { ++logs; }
-static bool varyStatus;
+static bool varyStatus, wireRail;
+static unsigned vsetReads;
 static unsigned statusReads;
 static auto br_read8 = [](volatile uint32_t *base, const br_arbiter *arb, int id, uint8_t reg, uint8_t *value) {
+    if (wireRail && id == ids[4]) {
+        if (reg == 0x42 || reg == 0x43) ++vsetReads;
+        switch (reg) {
+        case 4: *value = 0x1c; break;
+        case 5: *value = 0x11; break;
+        case 8: *value = ++statusReads == 2 ? 0x8f : 0x87; break;
+        case 0x46: *value = 0x80; break;
+        case 0x40: case 0x42: *value = 0x18; break;
+        case 0x41: case 0x43: *value = 5; break;
+        default: assert(false);
+        }
+        return 0;
+    }
     if (id == 91 || id == 92) {
         if (id == 91) *value = reg == 4 ? 0x51 : 0x47;
         else *value = reg == 4 ? 2 : reg == 5 ? 0xae : reg == 6 ? 4 : reg == 10 ? 32 : 43;
@@ -471,6 +486,23 @@ static void exercise() {
         }
     }
     varyStatus = false;
+    assert(!nx_wcn_vset[0] && !vsetReads);
+    wireRail = true;
+    for (unsigned detail = 0; detail < 2; ++detail) {
+        maps = releases = logs = failAt = statusReads = 0;
+        for (auto &v : nx_wcn_spmi) v = 0;
+        nxObserveSpmi(detail != 0);
+        assert(nx_wcn_spmi[0] == -4 && nx_wcn_spmi[2] == 0x10 && !nx_wcn_spmi[9]);
+        if (!detail) assert(!nx_wcn_vset[0] && !vsetReads);
+        else {
+            assert(vsetReads == 4 && nx_wcn_vset[0] == 2 && nx_wcn_vset[1] == 0x1c11);
+            assert(nx_wcn_vset[2] == 1304 && nx_wcn_vset[3] == 1304);
+            assert(uint32_t(nx_wcn_vset[4]) == 0x87878787 && nx_wcn_vset[5] == 128 && nx_typec[0] == 2);
+            for (auto &v : nx_wcn_vset) v = 0;
+            for (auto &v : nx_typec) v = 0;
+        }
+    }
+    wireRail = false;
     maps = releases = logs = failAt = 0;
     for (auto &v : nx_wcn_spmi) v = 0;
     obs[8 * ids[0] + 6] = 0x10;  // wrong type, EE0 APID
