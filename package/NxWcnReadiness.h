@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Pure cross-check for WlanPower's backend. No MMIO, votes or GPIO changes.
+#pragma once
+#include "NxWcnPower.h"
+#include "NxWcnSpmi.h"
+
+namespace nx_wcn {
+static_assert(gpio3 == 8 && resourceCount == 15, "NX729J SPMI and cmd-db layout");
+struct WlanReadiness {
+    // Same bit order as resources[]. Only S5G and S2G can be requested.
+    // L15B, S4E, S4G, S6G, L1E and L3E must already be on and in regulation.
+    static constexpr uint32_t dedicated = 0x05, shared = 0xfa;
+    uint32_t unknown = 0xff;           // absent, failed, invalid or unsettled
+    uint32_t sharedBlocked = shared;   // includes unknown shared supplies
+    uint32_t wlanOff = 0;              // both bits clear, not permission to vote
+    bool clockEnabled = false;         // GPIO3 enable bit only
+    bool complete = false;             // all nine typed observations present
+
+    unsigned offCount() const { return (wlanOff & 1) + ((wlanOff >> 2) & 1); }
+};
+
+inline WlanReadiness spmiReadiness(int status, const Observation &o) {
+    WlanReadiness r{};
+    const uint32_t seen = o.valid | o.failed;
+    if ((o.valid & o.failed) || (seen & ~0x1ffu) || (o.owned & ~seen) ||
+        ((o.enabled | o.regulated) & ~(o.valid & 0xffu)) ||
+        (o.errors >> (3 * pages)) || o.clock > 0xffffff || o.clockMux > 0xffff ||
+        (!(o.valid & 0x100) && (o.clock || o.clockMux))) return r;
+    if (status == 2) {
+        if (o.valid != 0x1ff) return r;
+    } else if (status == -4) {
+        if (seen != 0x1ff || !o.failed) return r;
+    } else if (status == -3) {
+        // A timeout is terminal. Only a contiguous prefix can be observed.
+        if ((seen & (seen + 1)) || !(o.failed & ((seen + 1) >> 1))) return r;
+    } else return r;
+
+    // Reports before the LDO page correction only carried aggregate masks.
+    // They can describe past on/off bits but cannot corroborate a PowerSample.
+    bool legacy = !o.errors && !o.owned;
+    for (auto kind : o.kinds) if (kind) legacy = false;
+    uint32_t usable = o.valid;
+    for (unsigned i = 0; i < pages; ++i) {
+        const uint32_t bit = 1u << i;
+        if (i < gpio3 && (o.selector[i] > 0xffff || (!(o.valid & bit) && o.selector[i]))) return {};
+        if (legacy) continue;
+        const unsigned err = (o.errors >> (3 * i)) & 7;
+        if (err > Changed || bool(err) != bool(o.failed & bit) ||
+            (err == Timeout) != (status == -3 && bit == ((seen + 1) >> 1))) return {};
+        if (!(o.valid & bit)) continue;
+        const unsigned type = o.kinds[i] >> 8;
+        const bool ldo = i == 1 || i == 6 || i == 7;
+        if (i == gpio3 ? o.kinds[i] < 0x1010 || o.kinds[i] > 0x1013 :
+            ldo ? type != 4 && type != 0x21 : type != 3 && type != 0x1c && type != 0x22)
+            usable &= ~bit;
+    }
+    r.unknown = 0xffu & (~usable | (o.enabled ^ o.regulated));
+    r.sharedBlocked = WlanReadiness::shared & (r.unknown | ~o.enabled);
+    r.wlanOff = WlanReadiness::dedicated & ~(r.unknown | o.enabled);
+    r.clockEnabled = (usable & (1u << gpio3)) && (o.clock & (1u << 23));
+    r.complete = !legacy && status == 2 && usable == 0x1ff;
+    return r;
+}
+
+// A veto inside Backend::read, with both samples taken under the same lease.
+// The backend must independently verify board routing and decode each active
+// selector for its precise PMIC type. No assumption that a raw value is mV.
+// The caller still passes the original PowerSample to WlanPower for its
+// voltage limits, saved AP votes, ownership, clock and sequencing checks.
+template<class Decode>
+bool corroboratesPower(int status, const Observation &o, const PowerSample &s, Decode decode) {
+    const auto r = spmiReadiness(status, o);
+    if (!r.complete || r.unknown || r.sharedBlocked || !r.clockEnabled ||
+        !s.nx729jA17_1107 || !s.exclusive || !s.sleepClockLive) return false;
+    for (unsigned i = 0; i < 12; ++i) {
+        const uint32_t bit = 1u << i;
+        const Rail &rail = s.rail[i];
+        if (r.wlanOff & bit) {
+            // Only the owner of a saved AP request can attest RestorableOff.
+            // The selector of an off regulator can contain a stale value.
+            if (rail.state != Supply::RestorableOff) return false;
+            continue;
+        }
+        if (rail.state != Supply::InheritedOn &&
+            (!(WlanReadiness::dedicated & bit) || rail.state != Supply::OwnedOn)) return false;
+        if (!rail.mv) return false;
+        // L1G, L3G, L1D and L17B are independent guards outside this sweep.
+        if (i >= gpio3) continue;
+        uint16_t mv = 0;
+        if (!decode(candidate[i], o.kinds[i], uint16_t(o.selector[i]), mv) || mv != rail.mv) return false;
+    }
+    return true;
+}
+} // namespace nx_wcn

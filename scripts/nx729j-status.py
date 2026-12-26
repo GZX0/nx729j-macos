@@ -27,6 +27,7 @@ CHECKS = {0: "not sampled", 1: "running", 2: "checked", -1: "DTB", -2: "DSP",
 RAILS = rf"rails st={INT} err={INT} wcn={HEX} guard={HEX} pcie={HEX} tcs0=(-1|[0-7])"
 GCC = rf"gcc pcie={INT}/{INT} usb={INT}/{INT} reset={INT} off={INT}"
 USB_CLOCKS = ("master", "cfg_noc", "aggre", "mock_utmi", "sleep")
+POWER = ("unknown", "down", "up", "conflicting")
 RESOURCES = (("smpg5", "ldob15", "smpg2", "smpe4", "smpg4", "smpg6"),
              ("ldoe1", "ldoe3", "ldog1", "ldog3", "ldod1", "ldob17"), ("cx.lvl", "mx.lvl", "SN7"))
 
@@ -39,12 +40,11 @@ def gcc(line, wcn_stage):
     if domains == [-1] * 4 and reset == off == -1:
         return "GCC completion bits and USB clocks not sampled"
     # CFG_GDSCR bits 16:15. Neither flag or both flags are inconclusive.
-    states = ("unknown", "down", "up", "conflicting")
-    if (wcn_stage != 2 or any(not 0 <= d < len(states) for d in domains)
+    if (wcn_stage != 2 or any(not 0 <= d < len(POWER) for d in domains)
             or reset not in (0, 1) or not 0 <= off < 1 << len(USB_CLOCKS)):
         raise ValueError("invalid GCC fields")
     labels = ("PCIe0", "PCIe0_PHY", "USB30", "USB3_PHY")
-    power = " ".join(f"{name}={states[d]}" for name, d in zip(labels, domains))
+    power = " ".join(f"{name}={POWER[d]}" for name, d in zip(labels, domains))
     stopped = ", ".join(name for bit, name in enumerate(USB_CLOCKS) if off & (1 << bit))
     return (f"CFG_GDSCR {power}\n"
             f"USB30 reset={reset} clock_off_mask=0x{off:x} stopped={stopped or 'none'}\n"
@@ -126,7 +126,45 @@ def pin(number, role, alternate, word):
             f"oe={word >> 9 & 1} in={word >> 16 & 1} out={word >> 17 & 1}")
 
 
-def spmi(line, wcn_stage):
+# NxWcnSpmi.h changed three candidate PPIDs when adding the pages row.
+LEGACY_PAGES = ("6a7", "14e", "69e", "4a4", "6a4", "6aa", "440", "442", "0ba")
+PAGES = ("6a7", "1cf", "69e", "4a4", "6a4", "6aa", "4c1", "4c3", "0ba")
+PAGE_ERRORS = ("", "missing APID", "ambiguous APID", "observer timeout",
+               "observer channel error", "wrong peripheral type", "changed sample")
+
+
+def page_details(line, stage, ok, fail):
+    match = re.fullmatch(rf"pages err={HEX} own={HEX} type=" + "/".join([HEX] * len(PAGES)), line)
+    if not match or stage == 1:
+        raise ValueError("invalid SPMI pages report")
+    errors, owned, *types = (int(v, 16) for v in match.groups())
+    seen = ok | fail
+    if errors >> (3 * len(PAGES)) or owned & ~seen:
+        raise ValueError("invalid SPMI page masks")
+    details = []
+    for i, kind in enumerate(types):
+        bit = 1 << i
+        code = errors >> (3 * i) & 7
+        if i == 8:
+            valid = 0x1010 <= kind <= 0x1013
+        elif i in (1, 6, 7):
+            valid = kind >> 8 in (4, 0x21)
+        else:
+            valid = kind >> 8 in (3, 0x1c, 0x22)
+        # Timeout ends sampling immediately. Access failures can occur
+        # either before or after the first complete TYPE:SUBTYPE read.
+        if (code >= len(PAGE_ERRORS) or kind > 0xffff or bool(code) != bool(fail & bit)
+                or (code == 3) != (stage == -3 and i == seen.bit_length() - 1)
+                or ((not seen & bit or code in (1, 2)) and (kind or owned & bit))
+                or ((ok & bit or code == 6) and not valid)
+                or (code == 5 and valid) or (code in (3, 4) and kind and not valid)):
+            raise ValueError("inconsistent SPMI page")
+        reason = f" ({PAGE_ERRORS[code]})" if code else ""
+        details.append(f"{reason} type=0x{kind:04x} EE0_APID={owned >> i & 1}")
+    return details
+
+
+def spmi(line, wcn_stage, pages=None):
     form = (rf"spmi st={INT} ok={HEX} fail={HEX} en={HEX} reg={HEX} sel="
             + "/".join([HEX] * 8) + rf" clk={HEX}/{HEX}")
     match = re.fullmatch(form, line)
@@ -147,14 +185,75 @@ def spmi(line, wcn_stage):
             or (not ok & 0x100 and any(values[8:]))):
         raise ValueError("inconsistent SPMI fields")
     lines = [f"SPMI {states[stage]} (candidate pages only, AP votes unknown)"]
-    for i, page in enumerate(("6a7", "14e", "69e", "4a4", "6a4", "6aa", "440", "442", "0ba")):
+    ids = LEGACY_PAGES if pages is None else PAGES
+    details = [""] * len(ids) if pages is None else page_details(pages, stage, ok, fail)
+    for i, (page, detail) in enumerate(zip(ids, details)):
         if ok & (1 << i):
             if i == 8:
-                lines.append(f"GPIO3 config=0x{values[8]:06x} mux=0x{values[9]:04x} (clock unconfirmed)")
+                lines.append(f"GPIO3 config=0x{values[8]:06x} mux=0x{values[9]:04x} (clock unconfirmed){detail}")
             else:
-                lines.append(f"page={page} en7={en >> i & 1} status7={reg >> i & 1} selector={values[i]}")
+                lines.append(f"page={page} en7={en >> i & 1} status7={reg >> i & 1} selector={values[i]}{detail}")
         elif fail & (1 << i):
-            lines.append(f"page={page} unavailable")
+            lines.append(f"page={page} unavailable{detail}")
+    return "\n".join(lines)
+
+
+def usb(line):
+    # NxUsbHandoff.h samples the clocks independently of the GCC row.
+    form = (rf"usb st={INT} off={HEX} reset={HEX} pipe={HEX} ref={HEX} id={HEX} "
+            rf"ctl={HEX} hw={HEX} dev={HEX} status={HEX} cap={HEX}")
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid USB report")
+    state = int(match[1])
+    off, reset, pipe, ref, core, ctl, hw, dev, status, cap = (int(v, 16) for v in match.groups()[1:])
+    states = {-1: "read failed (partial sample)", -2: "clocks unavailable", -3: "unstable",
+              -4: "unknown core or invalid GHWPARAMS3/DSTS", -5: "wrong mode or reset",
+              1: "active (halt unconfirmed)", 2: "halted"}
+    if state not in states or off > 0xfff or reset > 15 or pipe & ~0x307 or ref > 3:
+        raise ValueError("invalid USB fields")
+    clocks = off == 0xa00 and not reset and pipe == 7
+    sampled = state not in (-1, -2)
+    registers = any((core, ctl, hw, dev, status, cap))
+    if ((not clocks and ref) or (state == -2 and registers)
+            or ((sampled or registers) and not (clocks and ref == 3))):
+        raise ValueError("inconsistent USB clock sample")
+    run, halt = dev >> 31, status >> 22 & 1
+    if sampled:
+        if core >> 16 not in (0x5533, 0x3331, 0x3332):
+            valid = state == -4 and not any((ctl, hw, dev, status, cap))
+        elif not hw or hw & 1 or (ctl >> 12 & 3) != 2 or ctl & (1 << 11):
+            valid = state == -5 and not (cap or dev or status)
+        elif cap in (0, 0xffffffff):
+            valid = state == -4 and not (dev or status)
+        elif dev & (1 << 30):
+            valid = state == -5 and not status
+        elif status == 0xffffffff:
+            valid = state == -4
+        else:
+            valid = state == -3 or state == (2 if not run and halt else 1)
+        if not valid:
+            raise ValueError("inconsistent USB sample")
+    lines = [f"USB handoff {states[state]} st={state} off=0x{off:x} reset=0x{reset:x} pipe=0x{pipe:x} ref=0x{ref:x}"]
+    if state != -1:
+        branches = USB_CLOCKS + ("phy_aux", "phy_com_aux", "pipe")
+        stopped = ", ".join(name for i, name in enumerate(branches) if off & (1 << i))
+        resets = ", ".join(name for i, name in enumerate(("USB", "eUSB2", "QMP", "COM")) if reset & (1 << i))
+        lines.append(f"USB30={POWER[off >> 8 & 3]} USB3_PHY={POWER[off >> 10]} stopped={stopped or 'none'} "
+                     f"resets={resets or 'none'} AUX={pipe & 1} COM_AUX={pipe >> 1 & 1} "
+                     f"PIPE={pipe >> 2 & 1} mux={pipe >> 8}")
+    if sampled:
+        lines.append(f"DWC3 id=0x{core:08x} ctl=0x{ctl:x} hw=0x{hw:x} dev=0x{dev:x} "
+                     f"status=0x{status:x} cap=0x{cap:x}")
+    if state > 0:
+        lines.append(f"Device mode RUN_STOP={run} DEVCTRLHLT={halt}")
+        total, ep_in = cap >> 12 & 0x3f, cap >> 18 & 0x1f
+        ep_out = total - ep_in
+        if 1 <= ep_in <= 16 and 1 <= ep_out <= 16:
+            lines.append(f"GHWPARAMS3 endpoints IN={ep_in} OUT={ep_out} (includes EP0)")
+        else:
+            lines.append("GHWPARAMS3 endpoint counts unconfirmed")
+    lines.append("USB ownership, DMA safety and enumeration are unverified.")
     return "\n".join(lines)
 
 
@@ -162,8 +261,8 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if not len(ROWS) <= len(lines) <= len(ROWS) + 4:
-        raise ValueError("expected five to nine lines")
+    if not len(ROWS) <= len(lines) <= len(ROWS) + 6:
+        raise ValueError("expected five to eleven lines")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -211,10 +310,13 @@ def decode(data):
                 report.append("Kiwi AMSS verified in modem_a. No transfer to the radio.")
             elif length != "0":
                 report.append(f"Kiwi AMSS unavailable, errno={-int(length)}")
-        if len(lines) == len(ROWS) + 4:
+        if len(lines) >= len(ROWS) + 4:
             if not separator:
                 raise ValueError("missing Kiwi status")
-            report.append(spmi(lines[-1], w))
+            pages = lines[len(ROWS) + 4] if len(lines) >= len(ROWS) + 5 else None
+            report.append(spmi(lines[len(ROWS) + 3], w, pages))
+        if len(lines) == len(ROWS) + 6:
+            report.append(usb(lines[-1]))
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")
