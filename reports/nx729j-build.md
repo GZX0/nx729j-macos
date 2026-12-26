@@ -32,6 +32,7 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | `--pe-nx-landscape ../a740_zap.mbn` | macOS - large landscape | 使用[构建 51841623436](https://github.com/GZX0/nx729j-macos/actions/runs/51841623436) 或兼容内核。第 1 项保留竖屏，第 3 项按面板原生分辨率横屏。三项都保留直触、侧键和 GPU 等待。 |
 | `--pe-nx-landscape ../a740_zap.mbn --nx-fullscreen` | macOS - large landscape | 用同一横屏内核，仅从 Apple 设备树移除屏幕开孔属性。三种模式共用该设备树。 |
 | `--pe-nx-hardware ../a740_zap.mbn` | macOS - large + HW check | 包含上述屏幕修改。仅第 2 项增加 ADSP 和 WCN 只读采样。第 1、3 项保留原横屏版的参数。 |
+| `--pe-nx-preflight ../a740_zap.mbn` | macOS - driver checks | [固件与账户联合检查](#固件与账户联合检查)。第 2 项放大横屏，只读检查固件布局和供电档位。三个启动项共用通用屏幕外形和手动诊断脚本。 |
 | `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 将 `wifi=0` 改为 `wifi=1`，用 `log-wifi=1` 替换 GPU 统计。保持 `touch=0`，不连接无线网络。新旧内核的探测范围不同，见下文。 |
 
 ### 内置触摸
@@ -110,6 +111,34 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 现有账户能登录，终端在确认新密码后报 `passwd: general failure`，新建用户也无法正常登录。两个账户的 Secure Token 状态均报 DISABLED。此结果仅反映查询时的状态，不能确定改密时的令牌申请结果。[Apple 的 passwd](https://github.com/apple-oss-distributions/system_cmds/blob/408bba7453608006b89772db185defbac8fe2fd0/passwd/pam_passwd.c#L44-L73)调用 PAM，[OpenDirectory 模块](https://github.com/apple-oss-distributions/pam_modules/blob/a8705983365bdb9b5c6c1ff5fd55c321dc01deec/modules/pam_opendirectory/pam_opendirectory.m#L382-L411)可能返回 PAM_ABORT，对应 [general failure](https://github.com/apple-oss-distributions/OpenPAM/blob/4109ed3e83de0ff27e0e5b8a2be9cf911ffda483/openpam/lib/pam_strerror.c#L154-L155)。该描述不足以判断具体原因。[UniXNU 账户问题记录](https://github.com/UniXNU/UniXNU/pull/429)包含相同症状。保留现有账户和钥匙串。这里的内核更新不改认证配置、不重置密码，也不重新生成 Data。
 
+### 固件与账户联合检查
+
+[51902027822](https://github.com/GZX0/nx729j-macos/actions/runs/51902027822) 加入 `adsp=3`。[51915412836](https://github.com/GZX0/nx729j-macos/actions/runs/51915412836) 还检查 UFS 分区界限、分配失败，并编入电池服务等待逻辑。后者为下一次实机检查准备，尚未在手机启动。
+
+按[图形启动](#红魔图形启动)的命令将最后一项改为 `--pe-nx-preflight ../a740_zap.mbn`。打包器要求内核含 NX729J 专用的预检函数、导出符号和报告格式。不要手动将其他内核改成 `adsp=3`，旧平板代码可能直接启动 DSP。保留开孔属性删除和通用外形，尚不确定顶部胶囊是否消失。
+
+两个构建的第 2 项均使用 `wifi=1 adsp=3 audio=0 cam=0`。第 1、3 项仍为 `wifi=0 adsp=0`。核对三个菜单的参数分别为 962、995、996 字节。两份本地镜像均通过逐簇内核对照。独立解包后还原菜单、Apple 设备树和附加文件，UEFI、DTB、Data 种子和其余 FAT 内容与已出图版相符。
+
+进入桌面后可手动运行以下命令，无需管理员权限。只查看硬件时用 `sysctl kern.rm8` 即可。
+
+```sh
+sh /var/ngpu/rm8
+```
+
+[脚本](../scripts/nx729j-rm8.sh)作为第 374 个文件加入 NGPUADD2。打包器核对原文件、脚本和双份 FAT，仅使用原始末簇的 1,968 字节空闲空间，本次占用 1,064 字节。正常开机会通过现有附加包安装流程在 Data 放置 `/private/var/ngpu/rm8`，权限 0444。脚本不会随开机执行，不提示输入密码，不改账户，不写诊断文件，不访问网络。旧启动包不会主动删除这个文件。
+
+报告前六行为硬件数字，可单独交给 `scripts/nx729j-status.py`。旧版五行格式仍可读。另有 `token` 和本机最近十分钟事件计数。系统可能过滤消息，窗口也可能包含其他账户或不同操作的事件。计数为零只说明没看到对应文字。若有一次正常的[系统设置改密](https://support.apple.com/guide/mac-help/mchlp1550/mac)失败，在十分钟内看一次结果即可。不要反复尝试，也不需要上传原始日志。
+
+| 字段 | 解读 |
+| --- | --- |
+| `fw st` | 0 未采样，1 进行中，2 布局与档位检查通过。−1 至 −5 依次是 DTB、DSP、命令数据库拷贝、LCX、LMX 首个失败项，`err` 为错误值。继承状态调查独立看 `adsp st`。 |
+| `dtb_kib dsp_kib lcx lmx` | 加载范围和最大供电档位索引。−1 未取得。A17 样本实际跨度 12 和 66,048 KiB。只检查分片首尾、头部、边界和重叠，不执行 PAS 认证、加载或供电。 |
+| `token` | 当前账户 Secure Token 状态。[Apple 说明](https://support.apple.com/guide/deployment/dep24dbdcf9e/web)涉及卷密钥，不能据此判定账户被停用或密码错误。 |
+| `policy_allow policy_reject od_fail` | 分别命中允许改密、策略拒绝、OpenDirectory 通用失败。未检查新旧密码内容。 |
+| `first_sep sep_fail verifier_fail unsupported` | [同版本 OPPO 报告](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/97)显示策略通过后仍可能创建凭据失败。只有同一行同时出现创建 AKS 验证器失败和 `0xe00002c7` 才计入 `unsupported`。 |
+| `unlock_fail unlock_eilseq` | 与 APFSVolumeSetUnlockRecord 同行的失败或 EILSEQ 特征。参考[一加案例](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/272)。本机尚未证实。 |
+| `logs=unavailable` | 系统日志工具未成功完成，丢弃部分结果。不据此判断凭据状态。 |
+
 ### 下一步的硬件依赖
 
 | 功能 | 红魔硬件与现有代码 | 验证顺序 |
@@ -130,6 +159,14 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 电量与 USB 在线状态的只读探测
 
+[2c7d6f2](https://github.com/GZX0/nx729j-macos/commit/2c7d6f2dc70542cf9486b390087b6273fac0dceb) 将一次性采样接到 [charger_pd 就绪检查](../package/NxBatterySession.h)。以下逻辑仅供后续主动测试内核使用。当前菜单不包含 `adsp=2 battery=1`，不会启动这条路径。
+
+参考 [Linux PMIC GLINK](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/pmic_glink.c) 和[一加 QRTR](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/power/Sm8750Power/Sm8750Qrtr.c)。红魔 A17 固件中 `msm/adsp/charger_pd` 对应实例 74。保留通道就绪回调前收到的 HELLO 和服务列表，断开时清理。若 ALS 或 TFTP 已占用回调则退出。只有服务 0x42 实例 0x4a01 的状态确认上线且 PMIC 通道可用后才发 GET。发现限时 15 秒，请求限时 2 秒，电量 30 秒后失效。协议没有查询事务号，超时后同一通道不重发。
+
+新版 `NXBAT phase` 为 1 等待、2/3 电量待发或待收、4/5 USB 待发或待收、6 两项都有效、7 仅有电量、8 过期、9 停止。USB 在线不能推断是否正在充电。未发布 macOS 电池图标。已在[内存双端测试](../tests/nx729j_battery_sample.cpp)中验证服务通知、确认、迟到响应、丢失服务、断线和过期。
+
+#### 旧版采样记录
+
 [0a7f893](https://github.com/GZX0/nx729j-macos/commit/0a7f89383d07e0b7f27bdc6378446ef6c8cc1b25) 的电量探测代码晚于上述横屏版。参考 [NX729J Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109)、[该机型补丁](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0003-power-supply-qcom_battmgr-nx729j-bypass-charging.patch)及 [Linux 6.18.66 的 SM8550 电池驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/supply/qcom_battmgr.c)。平板的电池服务会配置充电电流、热管理等参数。新版 NX729J 的 macOS 构建给 `AdspProbe` 和 `BatteryProbe` 同时定义 `NX729J_ADSP`，跳过平板电池服务。
 
 [一次性采样](../package/NxBatteryProbe.h)要求显式选择 `adsp=2` 和 `battery=1`，现有横屏菜单没有这个组合。启动 ADSP 本身会改变硬件状态，仍需独立验证。GLINK 上的采样只被动接收 `PMIC_RTR_ADSP_APPS` 通道打开事件。电池读数有效后才发出 USB 在线查询。[消息检查](../package/NxBatteryRead.h)限定两种 GET，按 24 字节小端协议核对回复，电量按百分之一为单位并截断到整数。断开后不重发，无回复时不等待或重试。没有充电设置、通知订阅或电源服务发布。
@@ -141,6 +178,10 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该逻辑不影响内核 FAT 读取器。
 
 A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `bdwlan.eXX` 的内容各不相同。不能按文件名、尺寸、默认别名或 GPIO 状态推断本机板号。首次加载前仍需匹配控制器版本与板号。蓝牙和 Wi-Fi 共用部分电源，当前保持控制器关闭。
+
+[Hamilton 蓝牙](../package/NxBtFirmware.c)与 [Kiwi Wi-Fi](../package/NxWifiFirmware.c)新增独立选择和校验模块。蓝牙按版本响应与完整板号选择补丁和 NVM。Wi-Fi 先按 PCI 标识和硬件大版本选 AMSS，再按 WLFW 0x0024 响应校验芯片、系列、SoC 和板号。未识别型号、缺失板号、扩展板号截断或错误摘要均不允许回退到平板配置。控制器响应使用合成数据，实际硬件尚未读取，两模块未接入无线启动。
+
+可选的本地测试变量 `NX729J_ADSP_MODEM`、`NX729J_WIFI_IMAGE` 均指向自有的原始 A17 modem.img，`NX729J_BT_IMAGE` 指向 bluetooth.img。使用 C11、C++17 编译器及图形启动命令所需的 Python 包，在仓库根目录运行 `python -B -m unittest discover -s tests -p "test_nx729j*.py"`。实测校验了蓝牙补丁、45 个 NVM 路径与 Wi-Fi 的 AMSS、PHY、REGDB、54 份 BDF。请勿提交原厂镜像或私人日志。
 
 [Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)已报告 Wi-Fi 可用。设备树和红魔 A17 中设备 ID 为 `17cb:1107` 的配置指向 PCIe0，WLAN_EN、BT_EN 和 PERST# 分别接 GPIO80、81、94。原厂树中另有其他器件的配置，不能只按节点名选择。
 
