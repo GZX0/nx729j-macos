@@ -22,11 +22,11 @@ class Dwc3(unittest.TestCase):
     @unittest.skipUnless(DWC3.is_file(), "requires the pinned QcomDwc3 submodule")
     def test_board_isolation(self):
         src = generate(DWC3.read_text(encoding="utf-8"))
-        for word in ("0xf100000", "0xa80000", "retimerWrite", "selectUtmiClock",
+        for word in ("nx_usb_claim_resources", "0xf100000", "0xa80000", "retimerWrite", "selectUtmiClock",
                      "superSpeedInit", "forceHostThread", "usb-host", "gSmmu", "gXhciRegs", "enterHost(", "powerRails",
                      "qcom_rpmh_active_request", "smmuIdentity", "followOrientation"):
             self.assertTrue(word not in src, word)
-        for word in ("standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
+        for word in ("return bringUp(nullptr);", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
                      "OSDefineMetaClassAndStructors(QcomDwc3Xhci",
                      "if (read(0x700) & 7u) return kIOReturnError;",
                      "if (!sm8550_gcc_update32(gGcc.va + 0x3906c",
@@ -45,7 +45,7 @@ class Dwc3(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             code = Path(folder) / "Controller.inc"
             code.write_text("\n".join(function(k) for k in (
-                "bool gdsc(", "bool repeater(", "bool bringUp()", "void wantRole(",
+                "bool gdsc(", "bool repeater(", "bool bringUp(", "void wantRole(",
                 "void cableChanged()")), encoding="utf-8")
             cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
             exe = Path(folder) / ("usb.exe" if os.name == "nt" else "usb")

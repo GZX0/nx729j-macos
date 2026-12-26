@@ -43,11 +43,12 @@ constexpr uint32_t kIrq = 133 + 32;
 """)
     section("// After the module's metaclasses are registered:", 'extern "C" void qcom_dwc3_publish(',
             'extern "C" void qcom_dwc3_diag(bool) {}\n')
-    replace("bool sm8550_gcc_update32(", """\
-bool nx_usb_claim_resources(void) __attribute__((weak_import));
-bool sm8550_gcc_update32(""")
-    replace("    if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();", """\
-    if (!nx_usb_claim_resources || !nx_usb_claim_resources()) {stage(-18); return false;}""")
+    # An optional weak_import would still need to resolve at static link.
+    # No boot argument may synthesize board ownership.
+    replace("bool bringUp() {", "bool bringUp(bool (*claimResources)()) {")
+    replace("return bringUp();", "return bringUp(nullptr);")
+    replace("    if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();",
+            "    if (!claimResources || !claimResources()) {stage(-18); return false;}")
     section("    stage(2);", "    stage(3);")
     section("    stage(5);", "    stage(6);")
     # These SM8550 domains use POLL_CFG_GDSCR. Do not accept the down bit

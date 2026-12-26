@@ -11,7 +11,6 @@ static Region gGcc, gTcsrMap, gPhy, gScratch;
 constexpr uint64_t kGcc=1, kTcsr=2, kPhy=3, kQscratch=0x4800, kAppleWindow=5;
 static int state, mappings, writes, qmp;
 static bool claimed, pipe;
-static bool (*nx_usb_claim_resources)();
 static uint32_t native_usb_stats[54];
 static void stage(int x) {state=x;}
 static bool mapRegion(Region &r, uint64_t base, uint64_t) {
@@ -47,33 +46,33 @@ static void IOLockWakeup(int,int*,bool) {}
 #include "Controller.inc"
 
 int main() {
-    assert(!bringUp() && state == -18 && mappings == 0);
-    nx_usb_claim_resources=[](){return claimed;};
-    assert(!bringUp() && state == -18 && mappings == 0);
+    assert(!bringUp(nullptr) && state == -18 && mappings == 0);
+    auto claim=[](){return claimed;};
+    assert(!bringUp(claim) && state == -18 && mappings == 0);
     claimed=true;
     gcc[0x50018/4]=gcc[0x39004/4]=1u << 31; // stale legacy GDSCR
-    assert(!bringUp() && state == -3);
+    assert(!bringUp(claim) && state == -3);
     gcc[0x5001c/4]=3u << 15;
-    assert(!bringUp() && state == -3);
+    assert(!bringUp(claim) && state == -3);
     gcc[0x5001c/4]=gcc[0x39008/4]=2u << 15;
     coreRegs[0]=0x70000001;
     coreRegs[1]=768;
-    assert(!bringUp() && state == -6 && !writes);
+    assert(!bringUp(claim) && state == -6 && !writes);
     coreRegs[0x2000/4+11]=0x7fd00;
     owners[11]=1;
-    assert(!bringUp() && state == -6 && !writes);
+    assert(!bringUp(claim) && state == -6 && !writes);
     coreRegs[0x2000/4+22]=0x7fd00;
     owners[11]=0;
-    assert(!bringUp() && state == -6 && !writes);
+    assert(!bringUp(claim) && state == -6 && !writes);
     owners[11]=1;
     coreRegs[1]=767;
-    assert(!bringUp() && state == -6 && !writes);
+    assert(!bringUp(claim) && state == -6 && !writes);
     coreRegs[1]=768;
-    assert(!bringUp() && state == -7 && writes && qmp == 1);
+    assert(!bringUp(claim) && state == -7 && writes && qmp == 1);
     pipe=true;
-    assert(!bringUp() && state == -9);
+    assert(!bringUp(claim) && state == -9);
     controller[0x120/4]=0x33310000;
-    assert(bringUp() && state == 9);
+    assert(bringUp(claim) && state == 9);
     wantRole(kRoleHost);
     assert(gRoleWanted == kRoleNone);
     gVbusOn=1;
