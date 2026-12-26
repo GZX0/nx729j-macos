@@ -98,9 +98,17 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 - `adsp st=2` 表示完成调查。负数表示失败，核对 `err`。共享内存中的项目存在不代表电池服务已就绪。未知电量不能当作零电量。
 - `wcn st=2` 才有有效的时钟和引脚快照。后三组数字依次为 GPIO76–79、80–83、94–96 的复用配置和输入输出位。若处于外设复用模式，不能单靠 GPIO 位推断供电状态。此版不提供无线连接或电量图标。
 
+### 51857416066 桌面实测与屏幕外形
+
+手机已从检查版进入横屏桌面，终端成功读到五行状态。Data 持久化错误和 UFS 块失败均为零。调查时可见 SMEM 的 ADSP 和全局分区，以及 478 和 479 两项，未确认 DSP 已运行或电池服务已上线。PCIe0 电源域没有报告开启，蓝牙串口和无线使能引脚处于 GPIO 输入模式。这些结果描述启动阶段，不能判断用户态密码修改是否能成功。
+
+删除 `partially-occluded-display` 后，顶部黑色胶囊仍在。[OPPO Pad Mini 同版本记录](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/pull/18)指出 `artwork-device-subtype = 1986` 会选择含中央开孔的屏幕外形。另有[同版本记录](https://github.com/mccding/Snapdragon8Elite-Hackintosh/blob/827cd283edeaf92b8abaf6c119761be1c7f2945f/docs/kb/v0.7.0-20261222/issues/display/DISPLAY-002-26c5035r-on-demand-dynamic-island-pin-workflow.md)涉及独立绘制的菜单栏浮层。两种效果需分别验证。
+
+在原始打包命令中使用 `--pe-nx-hardware ../a740_zap.mbn --nx-plain-artwork`。使用构建 51857416066 的同一内核，沿用该版四项菜单。新加的开关仅将 Apple 设备树 product 节点的 `artwork-device-subtype` 从 1986 改为 0，保留 OLED、圆角、原机型及触屏映射。把该值还原后，新旧 FAT 逐字节相同。测试第 2 项时观察菜单栏中央与左右两角，并验证菜单点击和触控落点。该变体不更新账户服务。
+
 ### 账户与 Data
 
-现有账户能登录，改密时报过含 general 的错误，新建用户也无法正常登录。[Apple 的 passwd](https://github.com/apple-oss-distributions/system_cmds/blob/408bba7453608006b89772db185defbac8fe2fd0/passwd/pam_passwd.c#L44-L73)调用 PAM，[OpenDirectory 模块](https://github.com/apple-oss-distributions/pam_modules/blob/a8705983365bdb9b5c6c1ff5fd55c321dc01deec/modules/pam_opendirectory/pam_opendirectory.m#L382-L411)可能返回 PAM_ABORT，对应 [general failure](https://github.com/apple-oss-distributions/OpenPAM/blob/4109ed3e83de0ff27e0e5b8a2be9cf911ffda483/openpam/lib/pam_strerror.c#L154-L155)。该描述不足以判断具体原因。[UniXNU 账户问题记录](https://github.com/UniXNU/UniXNU/pull/429)包含相同症状。保留现有账户和钥匙串。这里的内核更新不改认证配置、不重置密码，也不重新生成 Data。
+现有账户能登录，终端在确认新密码后报 `passwd: general failure`，新建用户也无法正常登录。两个账户的 Secure Token 状态均报 DISABLED。此结果仅反映查询时的状态，不能确定改密时的令牌申请结果。[Apple 的 passwd](https://github.com/apple-oss-distributions/system_cmds/blob/408bba7453608006b89772db185defbac8fe2fd0/passwd/pam_passwd.c#L44-L73)调用 PAM，[OpenDirectory 模块](https://github.com/apple-oss-distributions/pam_modules/blob/a8705983365bdb9b5c6c1ff5fd55c321dc01deec/modules/pam_opendirectory/pam_opendirectory.m#L382-L411)可能返回 PAM_ABORT，对应 [general failure](https://github.com/apple-oss-distributions/OpenPAM/blob/4109ed3e83de0ff27e0e5b8a2be9cf911ffda483/openpam/lib/pam_strerror.c#L154-L155)。该描述不足以判断具体原因。[UniXNU 账户问题记录](https://github.com/UniXNU/UniXNU/pull/429)包含相同症状。保留现有账户和钥匙串。这里的内核更新不改认证配置、不重置密码，也不重新生成 Data。
 
 ### 下一步的硬件依赖
 

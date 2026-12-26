@@ -262,7 +262,9 @@ def extend_landscape_menu(fat):
     struct.pack_into("<I", fat, entry+28, new)
 
 
-def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False, nx_fullscreen=False):
+def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False, nx_fullscreen=False,
+                  nx_plain_artwork=False):
+    require(not nx_plain_artwork or nx_fullscreen, "plain artwork requires the fullscreen ADT")
     require(not nx_fullscreen or nx_landscape, "fullscreen needs the NX729J landscape profile")
     fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
@@ -273,7 +275,7 @@ def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_lan
         extend_landscape_menu(fat)
     if nx_fullscreen:
         cutout = runpy.run_path(str(Path(__file__).with_name("nx729j_cutout.py")))
-        cutout["remove_nx_cutout"](fat)
+        cutout["remove_nx_cutout"](fat, plain_artwork=nx_plain_artwork)
     return bytes(fat)
 
 
@@ -603,6 +605,8 @@ def main():
                             help="NX729J portrait or logged large/native landscape with GPU wait, touch and keys")
     parser.add_argument("--nx-fullscreen", action="store_true",
                         help="remove the MacBook cutout from the pinned ADT with --pe-nx-landscape")
+    parser.add_argument("--nx-plain-artwork", action="store_true",
+                        help="use generic display artwork instead of subtype 1986, implies --nx-fullscreen")
     comparison.add_argument("--pe-nx-hardware", type=Path, metavar="MBN",
                             help="fullscreen landscape with read-only WCN/ADSP samples in the large entry only")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
@@ -610,6 +614,8 @@ def main():
     args = parser.parse_args()
     if args.pe_nx_hardware:
         args.pe_nx_landscape = args.pe_nx_hardware
+        args.nx_fullscreen = True
+    if args.nx_plain_artwork:
         args.nx_fullscreen = True
     if args.nx_fullscreen and not args.pe_nx_landscape:
         parser.error("--nx-fullscreen requires --pe-nx-landscape or --pe-nx-hardware")
@@ -726,7 +732,8 @@ def main():
                     "unexpected NX729J GPU kernel options")
         replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
                                     zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None,
-                                    nx_landscape=bool(args.pe_nx_landscape), nx_fullscreen=args.nx_fullscreen)
+                                    nx_landscape=bool(args.pe_nx_landscape), nx_fullscreen=args.nx_fullscreen,
+                                    nx_plain_artwork=args.nx_plain_artwork)
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))

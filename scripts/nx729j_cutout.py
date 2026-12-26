@@ -10,6 +10,7 @@ _START = 1060864 + (_FIRST - 2) * 2048
 _CUTOUT = b"partially-occluded-display"
 _TREE_SHA256 = "45147cfd021745a2fc1ac8dd868c888d782da469c240bab19d57f49b4ae0cbbf"
 _RESULT_SHA256 = "df4e54be046a745c1be3a02cb22c8f9accaf780edc907a17a9e88979b6f2b723"
+_PLAIN_SHA256 = "fdbfda22981459c191ac2a92cc625569c2528dd7c57d9df96bd18c71b46543b8"
 
 
 def _require(ok, reason):
@@ -17,7 +18,7 @@ def _require(ok, reason):
         raise ValueError("NX729J ADT: " + reason)
 
 
-def _without_cutout(tree):
+def _without_cutout(tree, *, plain_artwork=False):
     """Walk the packed Apple nodes as DarwinBoot does, consuming the entire file."""
     target = None
 
@@ -46,7 +47,11 @@ def _without_cutout(tree):
             _require(target is None, "duplicate product")
             for key in (_CUTOUT, b"has-round-cornered-mac-display", b"oled-display"):
                 _require(key in props and props[key][1] == struct.pack("<I", 1), "unexpected display flags")
-            target = node, count, props[_CUTOUT][0]
+            if plain_artwork:
+                subtype = props.get(b"artwork-device-subtype")
+                _require(subtype is not None and subtype[1] == struct.pack("<I", 1986),
+                         "unexpected artwork subtype")
+            target = node, count, props[_CUTOUT][0], subtype[0] if plain_artwork else None
         else:
             _require(_CUTOUT not in props, "cutout outside /product")
         _require(children <= (len(tree) - at) // 8, "bad child count")
@@ -55,13 +60,18 @@ def _without_cutout(tree):
         return at
 
     _require(visit(0, 0) == len(tree) and target is not None, "missing product or trailing data")
-    node, count, at = target
-    result = bytearray(tree[:at] + tree[at+40:])
+    node, count, at, subtype_at = target
+    result = bytearray(tree)
+    if subtype_at is not None:
+        # Change only display artwork selection. Keep the machine model,
+        # OLED flag, rounded corners and touch/display IDs intact.
+        struct.pack_into("<I", result, subtype_at + 36, 0)
+    del result[at:at+40]
     struct.pack_into("<I", result, node, count - 1)
     return result
 
 
-def remove_nx_cutout(fat: bytearray) -> None:
+def remove_nx_cutout(fat: bytearray, *, plain_artwork=False) -> None:
     """Edit only kernel.macho.adt and its size in the expanded 256 MiB FAT32 image."""
     _require(len(fat) == 256 << 20 and not memoryview(fat).readonly
              and struct.unpack_from("<HBHB", fat, 11) == (512, 4, 32, 2)
@@ -87,8 +97,9 @@ def remove_nx_cutout(fat: bytearray) -> None:
     _require(not any(fat[_START+_SIZE:_START+10*2048]), "nonzero ADT cluster padding")
     tree = fat[_START:_START+_SIZE]
     _require(hashlib.sha256(tree).hexdigest() == _TREE_SHA256, "unexpected source SHA256")
-    result = _without_cutout(tree)
-    _require(len(result) == _SIZE-40 and hashlib.sha256(result).hexdigest() == _RESULT_SHA256,
+    result = _without_cutout(tree, plain_artwork=plain_artwork)
+    expected = _PLAIN_SHA256 if plain_artwork else _RESULT_SHA256
+    _require(len(result) == _SIZE-40 and hashlib.sha256(result).hexdigest() == expected,
              "unexpected result SHA256")
     # Both versions use the same ten clusters. Commit only after every check.
     fat[_START:_START+_SIZE] = result.ljust(_SIZE, b"\0")

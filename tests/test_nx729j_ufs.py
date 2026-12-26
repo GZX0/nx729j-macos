@@ -607,18 +607,21 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                             b"log-wifi", b"[wifi] st=%d v8=")
         hardware_kernel = landscape_kernel + b"".join(k + b"\0" for k in hardware_markers)
 
-        def run(option, image):
+        def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
+            argv.extend(extra)
             with patch("sys.argv", argv), patch.object(Path, "read_bytes", side_effect=[image, b"mbn"]), \
                     patch.dict(self.tools["repack"], read_image=lambda *_: (b"", b"", b"")), \
                     patch.dict(main.__globals__, update_prefix=stop_before_repack):
                 main()
 
-        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen):
+        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen, nx_plain_artwork):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
             self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel))
-            self.assertEqual(nx_fullscreen, image == hardware_kernel)
+            self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
+            if nx_plain_artwork:
+                raise RuntimeError("plain artwork selected")
             raise RuntimeError("kernel checks passed")
 
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
@@ -633,6 +636,11 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-landscape", landscape_kernel)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-hardware", hardware_kernel)
+        for option, image in (("--pe-nx-landscape", landscape_kernel), ("--pe-nx-hardware", hardware_kernel)):
+            with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+                run(option, image, "--nx-plain-artwork")
+        with self.assertRaisesRegex(ValueError, "plain artwork requires"):
+            self.tools["update_prefix"](b"", b"", "", nx_plain_artwork=True)
         for marker in hardware_markers:
             with self.subTest(missing=marker), self.assertRaises(ValueError):
                 run("--pe-nx-hardware", hardware_kernel.replace(marker, b"missing"))

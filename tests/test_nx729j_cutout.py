@@ -26,6 +26,8 @@ def node(name, props=(), children=()):
 OLED = prop(b"oled-display", struct.pack("<I", 1))
 ROUND = prop(b"has-round-cornered-mac-display", struct.pack("<I", 1))
 CUTOUT = prop(b"partially-occluded-display", struct.pack("<I", 1))
+MAC_ART = prop(b"artwork-device-subtype", struct.pack("<I", 1986))
+PLAIN_ART = prop(b"artwork-device-subtype", struct.pack("<I", 0))
 
 
 def synthetic_tree(flags, fill=0):
@@ -104,6 +106,25 @@ class CameraCutout(unittest.TestCase):
                     struct.pack_into("<I", self.fat, table+cluster*4, prior)
         with patch.dict(remove.__globals__, _RESULT_SHA256="0"*64):
             self.reject()
+
+    def test_plain_artwork_is_opt_in_and_preserves_rounded_oled(self):
+        strip = module["_without_cutout"]
+        for flags in ((MAC_ART, OLED, ROUND, CUTOUT), (CUTOUT, MAC_ART, OLED, ROUND)):
+            tree = synthetic_tree(flags, SIZE - len(synthetic_tree(flags)))
+            baseline = strip(tree)
+            expected = baseline.replace(MAC_ART, PLAIN_ART)
+            self.assertIn(MAC_ART, baseline)
+            self.assertIn(OLED, expected)
+            self.assertIn(ROUND, expected)
+            self.assertEqual(strip(tree, plain_artwork=True), expected)
+            layout(self.fat, tree)
+            with patch.dict(remove.__globals__, _TREE_SHA256=hashlib.sha256(tree).hexdigest(),
+                            _PLAIN_SHA256=hashlib.sha256(expected).hexdigest()):
+                remove(self.fat, plain_artwork=True)
+            self.assertEqual(self.fat[START:START+SIZE], expected + bytes(40))
+        for bad in (self.original, tree.replace(MAC_ART, PLAIN_ART), tree.replace(MAC_ART, ROUND)):
+            with self.assertRaises(ValueError):
+                strip(bad, plain_artwork=True)
 
     def test_malformed_tree_or_wrong_node(self):
         strip = module["_without_cutout"]
