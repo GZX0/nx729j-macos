@@ -9,9 +9,9 @@ on:
         options: ["menu", "macos", "root", "install", "kernel", "linux-pe"]
         default: "menu"
       boot_runner:
-        description: "macOS boot builder (15 uses Xcode 26.3)"
+        description: "macOS boot builder (15 uses Xcode 26.3, Intel for kernel only)"
         type: choice
-        options: ["macos-26", "macos-15"]
+        options: ["macos-26", "macos-15", "macos-15-intel"]
         default: "macos-26"
       recipient:
         description: "age public recipient for encrypted macOS or root artifacts"
@@ -153,7 +153,9 @@ jobs:
           path: root.img.zst.age
   package:
     if: inputs.target == 'macos' || inputs.target == 'install' || inputs.target == 'kernel'
-    runs-on: ${{ inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
+    # Only the existing kernel-only path can use the Intel cross-build.
+    # Keep an explicit hosted runner allowlist for this secrets-bearing job.
+    runs-on: ${{ inputs.boot_runner == 'macos-15-intel' && 'macos-15-intel' || inputs.boot_runner == 'macos-15' && 'macos-15' || 'macos-26' }}
     timeout-minutes: 360
     env:
       AGE_RECIPIENT: ${{ inputs.recipient }}
@@ -162,6 +164,13 @@ jobs:
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       HOMEBREW_NO_AUTO_UPDATE: 1
     steps:
+      - name: Check Intel cross-build
+        if: inputs.boot_runner == 'macos-15-intel'
+        env:
+          NX_TARGET: ${{ inputs.target }}
+        run: |
+          test "$NX_TARGET" = kernel || { echo 'Choose an ARM runner for full images.' >&2; exit 1; }
+          test "$(uname -m)" = x86_64
       - uses: actions/checkout@v4
         with:
           path: device
@@ -182,7 +191,7 @@ jobs:
         with:
           python-version: '3.14'
       - name: Select Xcode 26 on the alternate runner
-        if: inputs.boot_runner == 'macos-15'
+        if: inputs.boot_runner == 'macos-15' || inputs.boot_runner == 'macos-15-intel'
         run: |
           sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
           xcodebuild -version
@@ -198,9 +207,9 @@ jobs:
           brew install age dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
           {
             echo "$HOME/.cargo/bin"
-            echo "/opt/homebrew/opt/llvm/bin"
-            echo "/opt/homebrew/opt/lld/bin"
-            echo "/opt/homebrew/opt/bison/bin"
+            echo "$(brew --prefix llvm)/bin"
+            echo "$(brew --prefix lld)/bin"
+            echo "$(brew --prefix bison)/bin"
           } >> "$GITHUB_PATH"
           rustup toolchain install 1.98.0 --profile minimal --component rust-src
           xcodebuild -version
@@ -268,7 +277,7 @@ jobs:
         env:
           NX729J_KERNEL_ONLY: ${{ inputs.target == 'kernel' && '1' || '0' }}
         run: |
-          if [[ "${{ inputs.boot_runner }}" == macos-15 ]]; then
+          if [[ "${{ inputs.boot_runner == 'macos-15' || inputs.boot_runner == 'macos-15-intel' }}" == true ]]; then
             # Xcode 26.3 does not recognize this newer upstream diagnostic.
             # Drop only that exact suppression, leaving -Werror enabled.
             check=(xcrun --sdk iphoneos clang++ -arch arm64e -Werror -Wno-unnecessary-virtual-specifier -x c++ -fsyntax-only /dev/null)
