@@ -20,7 +20,7 @@ ZAP_BYTES = 12088
 ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
 ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
 RM8_SHA = "5554ea05aac7d1a4ae8c8ec6707006cf7dbb6983f73534f62807fae5da7fe12b"
-NET_SHA = "9d1ee890d6df8908fc2675aaeab49ac4ea1c98a9269620db3816aa3a138995d6"
+NET_SHA = "315d720cdacb538727d4dc8521e05833c38bce10b9bc958f2b43077e8d830670"
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "

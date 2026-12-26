@@ -3,6 +3,10 @@
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 exec </dev/null
 echo 'Local only. Do not share this screen.'
+case "${1:-}" in
+    ''|init) [ "$#" -le 1 ] || exit 2 ;;
+    *) echo 'Usage: sh /var/ngpu/net [init]'; exit 2 ;;
+esac
 
 # Only active Ethernet-family interfaces on an RFC 1918 LAN. A self-assigned
 # address or an "active" en0 alone does not demonstrate network access.
@@ -33,10 +37,31 @@ case "$listeners" in
     '') echo 'TCP/22 no IPv4 listener' ;;
     *) echo 'TCP/22 IPv4 listener present' ;;
 esac
-fingerprint=$(ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null |
-    awk 'NR == 1 && $1 == 256 && $NF == "(ED25519)" && length($2)==50 &&
-         $2 ~ /^SHA256:[A-Za-z0-9+\/]+$/ {print $2}')
+host_key() {
+    ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null |
+        awk 'NR == 1 && $1 == 256 && $NF == "(ED25519)" && length($2)==50 &&
+             $2 ~ /^SHA256:[A-Za-z0-9+\/]+$/ {print $2}'
+}
+fingerprint=$(host_key)
+loopback=no
+for addr in $listeners; do
+    case "$addr" in all|127.0.0.1) loopback=yes ;; esac
+done
+# macOS can generate host keys on the first incoming connection. Only when
+# requested, wake an existing loopback listener. Never trust its wire key.
+if [ -z "$fingerprint" ] && [ "$loopback" = yes ]; then
+    if [ "${1:-}" = init ]; then
+        ssh-keyscan -4 -T 5 -t ed25519 127.0.0.1 >/dev/null 2>&1
+        fingerprint=$(host_key)
+    else
+        echo 'For first use, run sh /var/ngpu/net init to contact local sshd.'
+    fi
+fi
 printf 'ED25519 %s\n' "${fingerprint:-unavailable}"
+if [ -n "$fingerprint" ] && [ "$loopback" = yes ]; then
+    echo 'USB requires a working USBMux device.'
+    printf 'python scripts/nx729j-usb-ssh.py USER --fingerprint %s\n' "$fingerprint"
+fi
 if [ -z "$lan" ]; then
     echo 'LAN IPv4 unavailable. Check Wi-Fi or Ethernet.'
     exit 1
