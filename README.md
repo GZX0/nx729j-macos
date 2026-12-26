@@ -6,7 +6,7 @@
 
 原账户可用，改密码和新账户登录仍有[已知问题](reports/nx729j-build.md#账户与-data)。尚未验证重复冷启动或长期稳定性。仓库不含个人账户和设备专用镜像。
 
-**Wi-Fi 尚不能联网，SSH 还没有可达链路。** [无线适配](reports/nx729j-build.md#wcn7850-与远程调试)已接入红魔 A17 固件读取、ath12k 目标匹配和 SPMI 供电采样。实验菜单保持射频关闭。Windows 端支持按主机指纹连接局域网或[通过 USBMux 转发 SSH](reports/nx729j-build.md#usb-直连-ssh)。手机端的无线供电、PCIe 和 USB 设备模式仍待验证。见[与小米 Pad 6S Pro 的差距](reports/nx729j-comparison.md)。
+**Wi-Fi 尚不能联网，SSH 还没有可达链路。** [无线适配](reports/nx729j-build.md#wcn7850-与远程调试)已在真机上读出并校验红魔 A17 无线固件。PCIe0 仍断电，休眠时钟引脚配置与原厂不同。第 2 项 Link 会合并采样无线供电和 USB 交接状态，保持射频和 USB 驱动关闭。Windows 端已在回环中测试[普通 USB 数据线串口方案](reports/nx729j-build.md#usb-串口与-ssh)和 [USBMux 方案](reports/nx729j-build.md#usb-直连-ssh)，手机尚未实测枚举。见[与小米 Pad 6S Pro 的差距](reports/nx729j-comparison.md)。
 
 本次使用配套的 UFS 安装、原有 Data、单 GPU 队列及机主本地提供的红魔 A740 签名固件。见[复现图形启动](reports/nx729j-build.md#红魔图形启动)和[对照记录](reports/nx729j-pe.md#红魔图形启动实测)。普通 Actions 菜单和早期诊断镜像不包含这套组合。请勿混用其他设备或安装的镜像。
 

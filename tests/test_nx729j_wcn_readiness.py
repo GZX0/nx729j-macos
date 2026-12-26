@@ -32,3 +32,14 @@ class WcnReadiness(unittest.TestCase):
                             ROOT / "tests/nx729j_wcn_readiness.cpp", rpmh, "-o", exe],
                            check=True, cwd=folder, env=env)
             subprocess.run([exe], check=True, cwd=folder, timeout=10)
+
+    def test_clock_route(self):
+        compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+            folder = Path(tmp)
+            exe = folder / ("clock.exe" if os.name == "nt" else "clock")
+            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+                            "-fno-rtti", "-fno-exceptions", "-nostdinc++", "-I", ROOT / "package",
+                            ROOT / "tests/nx729j_wcn_clock.cpp", "-o", exe], check=True, cwd=folder,
+                           env=dict(os.environ, TMP=tmp, TEMP=tmp))
+            subprocess.run([exe], check=True, cwd=folder, timeout=10)

@@ -6,6 +6,7 @@
 
 namespace nx_wcn {
 static_assert(gpio3 == 8 && resourceCount == 15, "NX729J SPMI and cmd-db layout");
+enum class ClockRoute : uint8_t { Unknown, Mismatch, Matched };
 struct WlanReadiness {
     // Same bit order as resources[]. Only S5G and S2G can be requested.
     // L15B, S4E, S4G, S6G, L1E and L3E must already be on and in regulation.
@@ -14,6 +15,7 @@ struct WlanReadiness {
     uint32_t sharedBlocked = shared;   // includes unknown shared supplies
     uint32_t wlanOff = 0;              // both bits clear, not permission to vote
     bool clockEnabled = false;         // GPIO3 enable bit only
+    ClockRoute clockRoute = ClockRoute::Unknown;
     bool complete = false;             // all nine typed observations present
 
     unsigned offCount() const { return (wlanOff & 1) + ((wlanOff >> 2) & 1); }
@@ -57,7 +59,17 @@ inline WlanReadiness spmiReadiness(int status, const Observation &o) {
     r.unknown = 0xffu & (~usable | (o.enabled ^ o.regulated));
     r.sharedBlocked = WlanReadiness::shared & (r.unknown | ~o.enabled);
     r.wlanOff = WlanReadiness::dedicated & ~(r.unknown | o.enabled);
-    r.clockEnabled = (usable & (1u << gpio3)) && (o.clock & (1u << 23));
+    if (usable & (1u << gpio3)) {
+        // A17 alt_sleep_clk_default, PMK8550 GPIO3. Linux v6.18.66
+        // drivers/pinctrl/qcom/pinctrl-spmi-gpio.c, LV/MV register layout.
+        // 46[7] enabled, 41[2:0] VIN0, 40[1:0] output only.
+        // 44[7,3:0] non-inverted func1, 42[2:0] bias disabled.
+        r.clockEnabled = (o.clock & (1u << 23)) != 0;
+        if ((o.clock & 0x800703u) != 0x800001u || (o.clockMux & 0x8f07u) != 0x0205u)
+            r.clockRoute = ClockRoute::Mismatch;
+        else if (!legacy)
+            r.clockRoute = ClockRoute::Matched; // configuration only, no proof of oscillation
+    }
     r.complete = !legacy && status == 2 && usable == 0x1ff;
     return r;
 }
@@ -70,7 +82,7 @@ inline WlanReadiness spmiReadiness(int status, const Observation &o) {
 template<class Decode>
 bool corroboratesPower(int status, const Observation &o, const PowerSample &s, Decode decode) {
     const auto r = spmiReadiness(status, o);
-    if (!r.complete || r.unknown || r.sharedBlocked || !r.clockEnabled ||
+    if (!r.complete || r.unknown || r.sharedBlocked || r.clockRoute != ClockRoute::Matched ||
         !s.nx729jA17_1107 || !s.exclusive || !s.sleepClockLive) return false;
     for (unsigned i = 0; i < 12; ++i) {
         const uint32_t bit = 1u << i;

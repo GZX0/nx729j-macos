@@ -52,8 +52,35 @@ static void previousBoot() {
     old.clock = 0x800000; old.clockMux = 4;
     const auto r = spmiReadiness(-4, old);
     assert(!r.complete && r.clockEnabled && r.unknown == 0xd2 && r.sharedBlocked == 0xd2);
+    assert(r.clockRoute == ClockRoute::Mismatch);
     assert(r.wlanOff == 5 && r.offCount() == 2);
     assert(!corroboratesPower(-4, old, Board{}.s, decode));
+}
+
+static void clockRouting() {
+    const auto s = Board{}.s;
+    const auto good = sweep(s);
+    assert(good.clock == 0x800001 && good.clockMux == 0x0205);
+    for (unsigned i = 0; i < 40; ++i) {
+        auto o = good;
+        // Flip each sampled bit independently, including the inversion flag.
+        if (i < 24) o.clock ^= 1u << i;
+        else o.clockMux ^= 1u << (i - 24);
+        const bool mismatch = i < 2 || (i >= 8 && i <= 10) || i == 23 ||
+                              (i >= 24 && i <= 26) || (i >= 32 && i <= 35) || i == 39;
+        assert(spmiReadiness(2, o).clockRoute == (mismatch ? ClockRoute::Mismatch : ClockRoute::Matched));
+        assert(corroboratesPower(2, o, s, decode) == !mismatch);
+    }
+    auto o = good;
+    o.clock = 0x800000; o.clockMux = 4;
+    assert(!corroboratesPower(2, o, s, decode)); // even when the owner reports a live clock
+    o = good; o.kinds[gpio3] = 0x1009;
+    assert(spmiReadiness(2, o).clockRoute == ClockRoute::Unknown);
+    o = good; memset(o.kinds, 0, sizeof o.kinds);
+    assert(spmiReadiness(2, o).clockRoute == ClockRoute::Unknown);
+    o = good; o.valid = 0xff; o.failed = 0x100; o.errors = Denied << 24;
+    o.clock = o.clockMux = 0;
+    assert(spmiReadiness(-4, o).clockRoute == ClockRoute::Unknown);
 }
 
 static void failures() {
@@ -158,6 +185,7 @@ static void lifecycleWithObserver() {
 
 int main() {
     previousBoot();
+    clockRouting();
     failures();
     lifecycleWithObserver();
 }

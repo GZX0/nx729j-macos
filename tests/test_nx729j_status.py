@@ -193,6 +193,7 @@ class BoardStatusReader(unittest.TestCase):
         self.assertIn("SPMI partial", text)
         self.assertIn("page=4a4 en7=1 status7=1 selector=964", text)
         self.assertIn("GPIO3 config=0x800000 mux=0x0004 (clock unconfirmed)", text)
+        self.assertIn("route=mismatch enable=1 direction=0 vin=0 source=0 invert=0 pull=4", text)
         for page in ("14e", "6a4", "440", "442"):
             self.assertIn(f"page={page} unavailable\n", text)
         for detail in ("EE0_APID", "page=1cf", "page=4c1", "page=4c3", "USB handoff"):
@@ -231,6 +232,11 @@ class BoardStatusReader(unittest.TestCase):
                     SUCCESS.replace(b" amss=6008896", b""), SUCCESS + blank, CAPTURE + USB):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 decode(bad)
+
+    def test_pmk_sleep_clock_route(self):
+        self.assertIn("route=matches", decode(SUCCESS))
+        for changed in (b"1/205", b"800101/205", b"800003/205", b"800001/5", b"800001/8205", b"800001/204"):
+            self.assertIn("route=mismatch", decode(SUCCESS.replace(b"800001/205", changed)))
 
     def test_usb_handoff(self):
         text = decode(SUCCESS + USB)

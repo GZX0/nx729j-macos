@@ -190,7 +190,15 @@ def spmi(line, wcn_stage, pages=None):
     for i, (page, detail) in enumerate(zip(ids, details)):
         if ok & (1 << i):
             if i == 8:
-                lines.append(f"GPIO3 config=0x{values[8]:06x} mux=0x{values[9]:04x} (clock unconfirmed){detail}")
+                control, mux = values[8:]
+                lines.append(f"GPIO3 config=0x{control:06x} mux=0x{mux:04x} (clock unconfirmed){detail}")
+                # PMK8550 LV/MV GPIO3, A17 alt_sleep_clk. Never infer
+                # oscillation or AP ownership from a static route.
+                route = control & 0x800703 == 0x800001 and mux & 0x8f07 == 0x0205
+                label = ("matches" if pages is not None else "untyped") if route else "mismatch"
+                lines.append(f"GPIO3 sleep clock route={label} enable={control >> 23 & 1} "
+                             f"direction={control & 3} vin={control >> 8 & 7} source={mux >> 8 & 15} "
+                             f"invert={mux >> 15 & 1} pull={mux & 7}")
             else:
                 lines.append(f"page={page} en7={en >> i & 1} status7={reg >> i & 1} selector={values[i]}{detail}")
         elif fail & (1 << i):

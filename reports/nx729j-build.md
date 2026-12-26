@@ -213,7 +213,7 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [供电控制原型](../package/NxWcnPower.h)使用模拟后端，依据 [Linux WCN7850 时序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/sequencing/pwrseq-qcom-wcn.c)和 [RPMh 驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom-rpmh-regulator.c)。在确认继承的共享电压和休眠时钟后，仅对已取得独占控制权、能精确恢复原请求的 S5G 和 S2G 发起请求。拉高 WLAN_EN 后至少等待 100 毫秒。超时或失去控制权时不继续写。仍需确认 PMIC 各页、处理器原始请求、PDC 仲裁及引脚控制，主机测试不证明实际供电已工作。
 
-[SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔原厂设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
+[SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。旧 SPMI 版的九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔原厂设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
 
 [启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。仅接受命令数据库中明确标为完整 VRM 的 S5G、S2G，拒绝只能开关的 XOB。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI 菜单不会触发这组事务。
 
@@ -221,9 +221,21 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [51927889133](https://github.com/GZX0/nx729j-macos/actions/runs/51927889133) 已编出 Kiwi 内核。本机解密结果与构建端摘要一致。将本机 GPU 固件合入后重打包，已独立比对引导固件、设备树、菜单、原有 Data 种子、内核和全部 374 个附加文件。尚未刷入真机。
 
-[51935616496](https://github.com/GZX0/nx729j-macos/actions/runs/51935616496) 使用 macos-15 在 [1a05c29](https://github.com/GZX0/nx729j-macos/commit/1a05c2931858dd578e054177297f051a3e8d3efc) 编出 SPMI 版。已在本机校验加密产物和原内核摘要，合入本机 GPU 固件，得到 71,274,496 字节的启动镜像。独立解包对照了整份内核、两个设备树、UEFI、Data 种子、FAT 和 374 个附加文件。菜单三个系统项的参数长度为 962、993、996 字节。主机端 138 项测试通过。尚无该镜像的手机实测。
+[51935616496](https://github.com/GZX0/nx729j-macos/actions/runs/51935616496) 使用 macos-15 在 [1a05c29](https://github.com/GZX0/nx729j-macos/commit/1a05c2931858dd578e054177297f051a3e8d3efc) 编出 SPMI 版。已在本机校验加密产物和原内核摘要，合入本机 GPU 固件，得到 71,274,496 字节的启动镜像。独立解包对照了整份内核、两个设备树、UEFI、Data 种子、FAT 和 374 个附加文件。菜单三个系统项的参数长度为 962、993、996 字节。主机端 138 项测试通过。已在真机启动到桌面。
 
-首次测试只需选第 2 项，进入桌面后在终端执行 `sysctl kern.rm8`，记录最后三行 `rails`、`gcc`、`spmi`。不要用 `net` 的屏幕照片代替硬件报告。检测不需要联网或 SSH，也不需要重置 Data。
+SPMI 版第 2 项实测 `amss=6008896`，原厂 modem_a 无线固件已读出并校验，尚未送入 WCN7850。PCIe0 和 PHY 为 1/1，九个时钟都停，GPIO80 仍为输入。USB 两域为 2/2，五个时钟均未报告停止，不能推断 USB 已枚举。SPMI 有效页掩码为 `12d`，失败页为 `d2`。S5G、S2G 均未使能。S4E、S6G 已使能，原始选择值为 `0x3c4`、`0x740`。未读到的页不能按零伏处理。
+
+原厂 A17 和 [红魔 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L941-L950) 均要求 PMK8550 GPIO3 使用 func1 输出、VIN0、无偏置。实际读到 `clk=800000/4`，即总使能已开、输入、GPIO、下拉。按 [Linux 的 LV/MV 字段](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c#L612-L651)，目标字段为 `800001/205`。即便路由符合也要独立验证振荡。[时钟路由原型](../package/NxWcnClock.h)只在模拟的独占、收发器静止、类型及驱动强度已确认时，从已知状态切换，逐步读回，结束时恢复原设置。任何一步失败后不自动重试。尚未接入硬件写入。
+
+[供电交叉检查](../package/NxWcnReadiness.h)在主机测试中将 SPMI 采样与独立的电源状态核对。EE0 所有权不能证明应用处理器的原始请求。L15B、S4G、L1E、L3E 均待核实，涉及 UFS 和 USB。原厂 S4G 请求为 1350 mV，主线 FT525 的 4 mV 档位对应 1352 mV。两者都不能直接当作本机原始选择值。原厂 [CNSS 电源处理](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/power.c#L475-L488) 解除的是消费者的请求，不能直接关闭共享供电。
+
+**Link 版的真机步骤**
+
+选择第 2 项 `macOS - NX729J Link`，进桌面后用 `sysctl kern.rm8` 读取最后四行 `gcc`、`spmi`、`pages`、`usb`。无需 sudo、重置 Data、切换 PE 或重新开启远程登录。第 1、3 项均关闭无线和 USB 探测。该版的第二项参数为 `wifi=1 nx-rails=1 nx-kiwi=3 usb=0 adsp=0`。只读硬件寄存器也可能触发总线异常。
+
+依据 [S23 同代 PMIC 读数](https://github.com/MahanYTT/s23-windows-11/blob/11249a83ab560a87d3260068455cb22ccbd30584/docs/archive/PCIE0_PROBE_AUDIT.md#L48-L60) 和 [一加项目的 LDO 选页](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3/UsbCold.h#L119-L135)，将 L15B/L1E/L3E 的候选改为 1cf/4c1/4c3。保留 S4G 6a4。新版 `pages` 的顺序为 `6a7 1cf 69e 4a4 6a4 6aa 4c1 4c3 0ba`。每页三位错误码从最低位开始排列，1 缺映射、2 映射重复、3 超时、4 通道错误、5 类型错误、6 读数变化。4 包括失败、拒绝、丢弃。另有 EE0 归属掩码和类型/子类型。`scripts/nx729j-status.py` 可解析旧报告和新版 10、11 行格式。
+
+[USB 交接采样](../package/NxUsbHandoff.h)检查 GCC、复位、PIPE 和参考时钟，连续两次满足条件才映射 DWC3 核心。仅读身份和模式，确认设备模式后再读端点能力、设备控制和状态。状态 −1 至 −5 依次为读取失败、时钟或复位条件未满足、采样变化、核心或能力值异常、角色或软复位不符。1 表示未确认停机，2 表示已停机。末尾 `cap` 为 GHWPARAMS3，端点数含 EP0。状态 2 也不能单独证明可接管。
 
 **菜单和状态字段**
 
@@ -252,6 +264,15 @@ Kiwi 和 SPMI 镜像的第 374 个附加文件是 [net](../scripts/nx729j-net.sh
 ```sh
 python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FINGERPRINT
 ```
+
+#### USB 串口与 SSH
+
+目标是 Windows 10 自带的 [Usbser.sys](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-driver-installation-based-on-compatible-ids)。这条路线只需要普通数据线，不依赖 DHCP、USBMux 或 OTG。**Link 镜像仍不启动串口，不包含手机端转发程序。** 当前进展如下。
+
+- [构建脚本](../scripts/nx729j-acm.py)校验[一加 DWC3 源码](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3)的五个可移植头文件、LICENSE 和 UPSTREAM。仅在新目录生成带许可的单端口副本，保留私测 VID/PID 1209:0001，使用固定通用串号 NX729JACM。不引入对方的电源、输入模拟、命令行或内存映射代码。复现时设置环境变量 `NX729J_ACM_SOURCE` 指向该版本的 Sm8750Dwc3 目录，执行 `python -B -m unittest discover -s tests -p 'test_nx729j_usb_serial.py'`。
+- [专用页表](../package/NxUsbDma.h)参考 [SM8550 QUP](https://github.com/UniXNU/UniXNU-sm8550-common/blob/507be685956d29a7e0f256f44547b732618c5375/kits/Sm8550Platform/Sm8550QupDma.c#L10-L83)。仅在 RAM 中为 SID 0x40 准备从 IOVA 0x90000000 开始的 32 个 4 KiB 页。主机测试逐页遍历 32 位地址空间，确认只覆盖 128 KiB 数据区。真机仍需在锁内验证资源、缓存同步、SMMU 配置与翻译读回。
+- [串口控制器](../package/NxUsbSerial.h)与[缓冲区](../package/NxUsbAcm.h)在模型中测试了设备模式、重置、双向收发和 DTR 断开。上一连接有待处理传输时，先结束传输再接受新连接。没有向串口暴露终端或调试命令。
+- [手机端前台转发器](../scripts/nx729j-acm-relay.c)只连接本机 127.0.0.1:22，不启动服务。已交叉编译为 macOS ARM64。[设备节点原型](../package/NxUsbNode.cpp)使用 `/dev/nx729j-acm`，限指定的前台用户独占打开，跟随 DTR 会话切换。真实内核尚未注册该节点，回调只在模拟 XNU 接口下测试。[Windows 客户端](../scripts/nx729j-acm-ssh.py)限一个明确指定的 COM 口。串号只用来筛选，SSH 主机身份通过手机显示的 ED25519 指纹验证。已用真实 Windows OpenSSH、模拟串口、回环服务和临时测试密钥完成两次连接，覆盖主机指纹核对与登录。没有在红魔上完成 USB 枚举或 SSH 登录。
 
 #### USB 直连 SSH
 
