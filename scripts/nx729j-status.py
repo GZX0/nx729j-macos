@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Decode five lines from sysctl kern.rm8 offline. No hardware or network access."""
+"""Decode current or legacy sysctl kern.rm8 reports offline. No device or network access."""
 from pathlib import Path
 import re
 import sys
@@ -7,7 +7,7 @@ import sys
 
 # BootDiagExport.c nx_board_status, AdspProbe.cpp survey and WifiProbe.cpp
 # nxWcnThread. Limit the read before decoding, including the sysctl prefix.
-LIMIT = 512
+LIMIT = 768
 DEC = r"(0|[1-9][0-9]{0,19})"
 INT = r"(0|-?[1-9][0-9]{0,9})"
 HEX = r"([0-9a-fA-F]{1,8})"
@@ -21,6 +21,36 @@ ROWS = (
 ADSP = ("not sampled", "mapping", "survey", "firmware", "SMP2P", "doorbells",
         "load state", "rails", "DTB", "load", "start", "ready", "GLINK", "channel")
 WCN = {-7: "thread failed", -1: "mapping failed", 0: "not sampled", 1: "mapped", 2: "snapshot"}
+FIRMWARE = rf"fw st={INT} err={INT} dtb_kib={INT} dsp_kib={INT} lcx={INT} lmx={INT}"
+CHECKS = {0: "not sampled", 1: "running", 2: "checked", -1: "DTB", -2: "DSP",
+          -3: "cmd-db copy", -4: "LCX", -5: "LMX"}
+
+
+def firmware(line):
+    match = re.fullmatch(FIRMWARE, line)
+    if not match:
+        raise ValueError("invalid firmware row")
+    state, err, dtb, dsp, lcx, lmx = map(int, match.groups())
+    spans = dtb, dsp
+    rails = lcx, lmx
+    if (state not in CHECKS or not -(1 << 31) <= err < 1 << 31 or bool(err) != (state < 0) or
+            any(n != -1 and not 0 < n <= bound for n, bound in zip(spans + rails, (512, 66048, 15, 15)))):
+        raise ValueError("invalid firmware fields")
+    # Results are published together. On failure, the worker still attempts
+    # the later checks but only reports the first failure code.
+    unavailable = [v == -1 for v in spans + rails]
+    if state in (0, 1):
+        if not all(unavailable):
+            raise ValueError("unpublished firmware fields")
+        return "Firmware " + CHECKS[state]
+    if ((state == 2 and any(unavailable)) or
+            (state == -1 and dtb != -1) or (state == -2 and (dtb == -1 or dsp != -1)) or
+            (state <= -3 and -1 in spans) or (state == -3 and rails != (-1, -1)) or
+            (state == -4 and lcx != -1) or (state == -5 and lmx != -1)):
+        raise ValueError("inconsistent firmware results")
+    result = CHECKS[state] if state == 2 else f"first failure={CHECKS[state]} err={err}"
+    return (f"Firmware {result} DTB={dtb}KiB DSP={dsp}KiB LCX={lcx} LMX={lmx}\n"
+            "Layout and ARC samples only. No DSP start or signature check.")
 
 # https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-sm8550.c#L1574-L1594
 # https://github.com/gregkh/linux/blob/v6.18.66/arch/arm64/boot/dts/qcom/sm8550.dtsi#L4903-L4917
@@ -46,8 +76,8 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if len(lines) != len(ROWS):
-        raise ValueError("expected five lines")
+    if len(lines) not in (len(ROWS), len(ROWS) + 1):
+        raise ValueError("expected five or six lines")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -77,6 +107,8 @@ def decode(data):
         if abs(stage) < 2 or ((rsc >> 16) & 255) != 3:
             raise ValueError("unexpected TCS sample")
         report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
+    if len(lines) > len(ROWS):
+        report.append(firmware(lines[-1]))
     report.append(f"WCN st={w} {WCN.get(w, 'unknown')}")
     if w == 2:
         report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x}")
@@ -104,7 +136,7 @@ def main(args):
         return 0
     except (OSError, ValueError):
         # Do not expose a path, incomplete capture or unrelated terminal text.
-        print("Expected only the five lines from sysctl kern.rm8 on stdin or in one local file.", file=sys.stderr)
+        print("Expected only the sysctl kern.rm8 report on stdin or in one local file.", file=sys.stderr)
         return 2
 
 

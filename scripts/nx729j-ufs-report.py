@@ -17,6 +17,9 @@ SOURCE = "1b2ac2eb6a2ebdcfbb0269a9674bd78829917d3dd30fe6f0788de691b91d1bc4"
 SHENG_ZAP = "4fd56fefa82c82a677b6ce09f24368cba47ed1b110d38860196787fb85cc17b4"
 NX729J_ZAP = "3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125"
 ZAP_BYTES = 12088
+ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
+ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
+RM8_SHA = "16ebb7f861c6c9d8ecb1bce8f2c2a37b74990a7604b4d9cb0af6004c066d2340"
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "
@@ -87,7 +90,39 @@ def boot_args(raw):
     return " ".join(args)
 
 
-def shim_prefix(payload, *, keep_addon=False):
+def append_rm8(fat):
+    """Use only zero padding in the pinned addon's final cluster. No new FAT links."""
+    entry, first, size, base = 1067136, 6, 14278736, 1069056
+    clusters = (size + 2047) // 2048
+    end = base + 2048 * clusters
+    require(isinstance(fat, bytearray) and len(fat) >= end and
+            struct.unpack_from("<HBHB", fat, 11) == (512, 4, 32, 2) and
+            struct.unpack_from("<II", fat, 32) == (524288, 1020), "unexpected rm8 FAT geometry")
+    require(hashlib.sha256(fat[entry-64:entry+32]).hexdigest() == ADDON_DIR_SHA and
+            struct.unpack_from("<H4xHI", fat, entry+20) == (0, first, size) and
+            struct.unpack_from("<8sIIQ", fat, base) == (b"NGPUADD2", 373, 0, size) and
+            hashlib.sha256(fat[base:base+size]).hexdigest() == ADDON_SHA, "unexpected rm8 addon")
+    table = fat[16384:538624]
+    require(table == fat[538624:1060864] and
+            struct.unpack_from(f"<{clusters}I", table, first*4) == (*range(first+1, first+clusters), 0x0fffffff),
+            "unexpected rm8 FAT chain")
+    for i, (link,) in enumerate(struct.iter_unpack("<I", table)):
+        if first <= (link & 0x0fffffff) < first+clusters:
+            require(first <= i < first+clusters-1, "cross-linked rm8 chain")
+    raw = Path(__file__).with_name("nx729j-rm8.sh").read_bytes().replace(b"\r\n", b"\n")
+    require(hashlib.sha256(raw).hexdigest() == RM8_SHA, "unexpected rm8 helper")
+    data = zlib.compress(raw, 9)
+    # NGPUADD2 names include the terminator. Mode has no execute or write bits.
+    record = struct.pack("<IIQQ8s", 4, 0o444, len(raw), len(data), b"rm8\0") + data + bytes(-len(data) % 8)
+    new = size + len(record)
+    require(base + new <= end and not any(fat[base+size:end]) and zlib.decompress(data) == raw,
+            "rm8 does not fit in unused addon space")
+    fat[base+size:base+new] = record
+    struct.pack_into("<IIQ", fat, base+8, 374, 0, new)
+    struct.pack_into("<I", fat, entry+28, new)
+
+
+def shim_prefix(payload, *, keep_addon=False, nx_preflight=False):
     """Validate the pinned FAT32 addon and optionally retain it alongside the APFS helper."""
     repack["check"]["check_chunks"](payload)
     fat = bytearray()
@@ -101,9 +136,7 @@ def shim_prefix(payload, *, keep_addon=False):
     require(fat[entry:entry+11] == b"KERNEL~1GPU" and first == 6, "unexpected addon entry")
     base = (32 + 2*1020)*512 + (first-2)*2048
     addon = fat[base:base+size]
-    require(hashlib.sha256(addon).hexdigest() ==
-            "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90",
-            "wrong addon extent")
+    require(hashlib.sha256(addon).hexdigest() == ADDON_SHA, "wrong addon extent")
     magic, count, flags, total = struct.unpack_from("<8sIIQ", addon)
     require(magic == b"NGPUADD2" and total == size and count == 373, "unexpected addon header")
     pos, records = 24, []
@@ -118,6 +151,10 @@ def shim_prefix(payload, *, keep_addon=False):
             records.append(addon[pos:end])
         pos = end
     require(pos == size and len(records) == 1, "expected exactly one boot helper")
+    if nx_preflight:
+        require(keep_addon, "rm8 requires the original GPU addon")
+        append_rm8(fat)
+        return bytes(fat)
     if keep_addon:
         # Original FAT, including both tables and the directory size, untouched.
         return bytes(fat)
@@ -263,10 +300,11 @@ def extend_landscape_menu(fat):
 
 
 def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False, nx_fullscreen=False,
-                  nx_plain_artwork=False):
+                  nx_plain_artwork=False, nx_preflight=False):
+    require(not nx_preflight or (nx_plain_artwork and keep_addon and zap), "incomplete preflight profile")
     require(not nx_plain_artwork or nx_fullscreen, "plain artwork requires the fullscreen ADT")
     require(not nx_fullscreen or nx_landscape, "fullscreen needs the NX729J landscape profile")
-    fat = bytearray(shim_prefix(payload, keep_addon=keep_addon))
+    fat = bytearray(shim_prefix(payload, keep_addon=keep_addon, nx_preflight=nx_preflight))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
         fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
@@ -398,7 +436,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
-                 nx_landscape=False, nx_hardware=False):
+                 nx_landscape=False, nx_hardware=False, nx_preflight=False):
+    require(not nx_preflight or nx_hardware, "preflight needs the hardware survey")
     require(not nx_hardware or nx_landscape, "hardware survey needs the NX729J landscape profile")
     require(not nx_landscape or nx_fence, "landscape needs the NX729J GPU wait profile")
     require(not nx_fence or nx_keys, "GPU wait needs the NX729J side key profile")
@@ -518,6 +557,13 @@ autoload=false
         for delay in (3, 12):
             entries.append((f"stats{delay}", f"UFS stop {delay}s",
                             f"{BASE} {LIMITS} native-ufs-probe=13 native-ufs-stats-delay={delay}"))
+    if nx_preflight:
+        ident, label, cmd = entries[1]
+        tokens = cmd.split()
+        require(len(entries) == 3 and (ident, label) == ("record", "macOS - large + HW check") and
+                tokens.count("adsp=1") == 1, "wrong preflight entry")
+        tokens[tokens.index("adsp=1")] = "adsp=3"
+        entries[1] = (ident, "macOS - driver checks", " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
         require(len(cmd.encode()) <= 1000 and len(keys) == len(set(keys)), "bad kernel arguments")
@@ -609,9 +655,14 @@ def main():
                         help="use generic display artwork instead of subtype 1986, implies --nx-fullscreen")
     comparison.add_argument("--pe-nx-hardware", type=Path, metavar="MBN",
                             help="fullscreen landscape with read-only WCN/ADSP samples in the large entry only")
+    comparison.add_argument("--pe-nx-preflight", type=Path, metavar="MBN",
+                            help="plain artwork, manual rm8 helper and read-only firmware checks in the large entry")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_preflight:
+        args.pe_nx_hardware = args.pe_nx_preflight
+        args.nx_plain_artwork = True
     if args.pe_nx_hardware:
         args.pe_nx_landscape = args.pe_nx_hardware
         args.nx_fullscreen = True
@@ -666,7 +717,7 @@ def main():
                           nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn),
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
                           nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
-                          nx_hardware=bool(args.pe_nx_hardware))
+                          nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -715,6 +766,11 @@ def main():
         if args.pe_nx_landscape:
             require(b"NXLAND mode=" in kernel and b"_nx_legacy_landscape\0" in kernel,
                     "missing NX729J landscape display or touch support")
+        if args.pe_nx_preflight:
+            # Generic sheng treats values >= 2 as a request to start the DSP.
+            require(all(k in kernel for k in (b"NXADSP preflight st=", b"_nx_adsp_preflight\0", b"_nx_rsc_sample\0",
+                                               b"fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d")),
+                    "missing NX729J read-only preflight kernel")
         if args.pe_nx_hardware:
             require(all(k in kernel for k in (b"NXADSP survey", b"NXWCN uart14", b"NX729J data writes=",
                                                b"_sysctl__kern_rm8\0", b"_nx_bt_uart_pins\0", b"_nx_wcn_pins\0", b"log-audio\0"))
@@ -733,7 +789,7 @@ def main():
         replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
                                     zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None,
                                     nx_landscape=bool(args.pe_nx_landscape), nx_fullscreen=args.nx_fullscreen,
-                                    nx_plain_artwork=args.nx_plain_artwork)
+                                    nx_plain_artwork=args.nx_plain_artwork, nx_preflight=bool(args.pe_nx_preflight))
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))

@@ -69,6 +69,29 @@ class BoardStatusReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(changed)
 
+    def test_firmware(self):
+        frame = FRAME.replace(b"rsc=1234", b"rsc=30000 tcs=1")
+
+        def sample(st=2, err=0, dtb=12, dsp=66048, lcx=6, lmx=7):
+            row = f"fw st={st} err={err} dtb_kib={dtb} dsp_kib={dsp} lcx={lcx} lmx={lmx}\n"
+            return decode(frame + row.encode())
+
+        self.assertIn("Firmware checked DTB=12KiB DSP=66048KiB LCX=6 LMX=7", sample())
+        self.assertIn("not sampled", sample(0, 0, -1, -1, -1, -1))
+        self.assertIn("running", sample(1, 0, -1, -1, -1, -1))
+        for name, params in (("DTB", (-1, -1, -1)), ("DSP", (-2, 60, 12, -1)),
+                             ("cmd-db copy", (-3, 12, 12, 66048, -1, -1)),
+                             ("LCX", (-4, -1, 12, 66048, -1)), ("LMX", (-5, -2, 12, 66048, 5, -1)),
+                             ("LMX", (-5, -2, 12, 66048, -1, -1))):
+            self.assertIn("first failure=" + name, sample(*params))
+        for args in ((3,), (-6, 12), (2, -1), (1,), (2, 0, 0), (2, 0, 513),
+                     (2, 0, 12, 66049), (2, 0, 12, 1, 16), (-1, -2147483649, -1), (-2, 0, 1, -1),
+                     (-3, 7), (-4, -1), (-5, -1), (-5, 2, 12, -1, 5, -1)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                sample(*args)
+        with self.assertRaises(ValueError):
+            decode(frame + b"fw st=2 err=0 dtb_kib=12 dsp_kib=1 lcx=6 lmx=7 private\n")
+
     def test_cli(self):
         def invoke(*args, data=b""):
             return subprocess.run([sys.executable, "-B", SCRIPT, *args], input=data, capture_output=True, timeout=10)

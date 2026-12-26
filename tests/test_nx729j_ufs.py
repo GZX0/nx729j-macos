@@ -7,6 +7,7 @@ import struct
 import tempfile
 import tomllib
 import unittest
+import zlib
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -585,6 +586,66 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                 self.tools["hardware_args"](" ".join(a for a in before.split() if a != arg))
         with self.assertRaisesRegex(ValueError, "fullscreen needs"):
             self.tools["update_prefix"](b"", b"", "", nx_fullscreen=True)
+        with self.assertRaisesRegex(ValueError, "hardware survey"):
+            make(raw, None, False, False, nx_preflight=True, **opts)
+        large["title"] = "macOS - driver checks"
+        large["args"] = large["args"].replace("adsp=1", "adsp=3")
+        menu = make(raw, None, False, False, nx_hardware=True, nx_preflight=True, **opts)
+        self.assertEqual(len(menu), 3840)
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        self.assertEqual(menu.count(b"adsp=3"), 1)
+        self.assertNotIn(b"data-reset", menu)
+
+    def test_rm8_append_only_within_final_cluster(self):
+        # Synthetic geometry and addon bytes. Override only the two input hashes.
+        put = self.tools["append_rm8"]
+        slot, size, base = 1067136, 14278736, 1069056
+        fat = bytearray(15 << 20)
+        struct.pack_into("<HBHB", fat, 11, 512, 4, 32, 2)
+        struct.pack_into("<II", fat, 32, 524288, 1020)
+        struct.pack_into("<H4xHI", fat, slot+20, 0, 6, size)
+        struct.pack_into("<8sIIQ", fat, base, b"NGPUADD2", 373, 0, size)
+        for table in (16384, 538624):
+            struct.pack_into("<6973I", fat, table+24, *range(7, 6979), 0x0fffffff)
+        before = bytes(fat)
+        with self.assertRaises(ValueError):
+            put(fat)
+        with patch.dict(put.__globals__, ADDON_SHA=hashlib.sha256(fat[base:base+size]).hexdigest(),
+                        ADDON_DIR_SHA=hashlib.sha256(fat[slot-64:slot+32]).hexdigest()):
+            for offset in (11, 16384+24, 538624+6978*4, slot-5, slot+26, base+9,
+                           base+size-1, base+size, base+2048*6973-1):
+                with self.subTest(offset=offset):
+                    fat[offset] ^= 1
+                    with self.assertRaises(ValueError):
+                        put(fat)
+                    fat[offset] ^= 1
+                    self.assertEqual(fat, before)
+            for table in (16384, 538624):
+                struct.pack_into("<I", fat, table+8000*4, 6978)
+            with self.assertRaisesRegex(ValueError, "cross-linked"):
+                put(fat)
+            fat[:] = before
+            with patch.object(Path, "read_bytes", return_value=b"untrusted"):
+                with self.assertRaisesRegex(ValueError, "helper"):
+                    put(fat)
+            self.assertEqual(fat, before)
+            put(fat)
+            with self.assertRaises(ValueError):
+                put(fat)
+        new, = struct.unpack_from("<I", fat, slot+28)
+        self.assertEqual(struct.unpack_from("<8sIIQ", fat, base), (b"NGPUADD2", 374, 0, new))
+        nb, mode, raw, packed, name = struct.unpack_from("<IIQQ8s", fat, base+size)
+        self.assertEqual((nb, mode, name), (4, 0o444, b"rm8" + bytes(5)))
+        self.assertEqual(new, size + 32 + ((packed+7) & ~7))
+        self.assertLessEqual(new, 6973*2048)
+        pos = base+size+32
+        actual = zlib.decompress(fat[pos:pos+packed])
+        self.assertEqual(actual, (ROOT / "scripts/nx729j-rm8.sh").read_text(encoding="ascii").encode())
+        self.assertEqual(len(actual), raw)
+        self.assertFalse(any(fat[pos+packed:base+new]))
+        for start, end in ((slot+28, slot+32), (base+8, base+24), (base+size, base+new)):
+            fat[start:end] = before[start:end]
+        self.assertEqual(fat, before)
 
     def test_nx_touch_profiles_check_kernel_before_repacking(self):
         main = self.tools["main"]
@@ -606,6 +667,9 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                             b"_sysctl__kern_rm8", b"_nx_wcn_pins", b"log-audio", b"_sheng_wifi_probe", b"_native_wifi_stats",
                             b"log-wifi", b"[wifi] st=%d v8=")
         hardware_kernel = landscape_kernel + b"".join(k + b"\0" for k in hardware_markers)
+        checks = (b"NXADSP preflight st=", b"_nx_adsp_preflight", b"_nx_rsc_sample",
+                  b"fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d")
+        preflight_kernel = hardware_kernel + b"".join(k + b"\0" for k in checks)
 
         def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -615,10 +679,12 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                     patch.dict(main.__globals__, update_prefix=stop_before_repack):
                 main()
 
-        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen, nx_plain_artwork):
+        def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen,
+                               nx_plain_artwork, nx_preflight):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel))
+            self.assertEqual(nx_preflight, image == preflight_kernel)
+            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel, preflight_kernel))
             self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
             if nx_plain_artwork:
                 raise RuntimeError("plain artwork selected")
@@ -636,6 +702,13 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-landscape", landscape_kernel)
         with self.assertRaisesRegex(RuntimeError, "kernel checks passed"):
             run("--pe-nx-hardware", hardware_kernel)
+        with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+            run("--pe-nx-preflight", preflight_kernel)
+        for marker in checks:
+            with self.subTest(missing=marker), self.assertRaisesRegex(ValueError, "read-only preflight"):
+                run("--pe-nx-preflight", preflight_kernel.replace(marker, b"missing"))
+        with self.assertRaisesRegex(ValueError, "read-only preflight"):
+            run("--pe-nx-preflight", hardware_kernel)
         for option, image in (("--pe-nx-landscape", landscape_kernel), ("--pe-nx-hardware", hardware_kernel)):
             with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
                 run(option, image, "--nx-plain-artwork")
