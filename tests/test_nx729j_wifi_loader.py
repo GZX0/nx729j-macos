@@ -125,8 +125,11 @@ class WifiLoader(unittest.TestCase):
         probe = (PKG / "WifiProbe.cpp").read_text(encoding="utf-8")
         begin = probe.index("nx_wifi::Loader nxLoader")
         path = probe.index("int pFwGet(", begin)
+        firmware = probe.index("struct Fw {")
+        lookup = probe.index("bool findFirmware(", firmware)
         callbacks = (probe[begin:probe.index("\n}", begin) + 2] + "\n"
-                     + probe[path:probe.index("\n}", path) + 2])
+                     + probe[path:probe.index("\n}", path) + 2] + "\n"
+                     + probe[firmware:probe.index("\n}", lookup) + 2])
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             folder = Path(tmp)
             (folder / "Callbacks.inc").write_text(callbacks, encoding="utf-8")

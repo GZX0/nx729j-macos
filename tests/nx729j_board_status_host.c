@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss;
+    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[15];
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -26,6 +26,7 @@ static unsigned missing;
 #define nx_wcn_rails SAMPLE(10, rails)
 #define nx_wcn_gcc SAMPLE(11, gcc)
 #define nx_wifi_amss_status SAMPLE(12, amss)
+#define nx_wcn_spmi SAMPLE(13, spmi)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -90,6 +91,15 @@ int main(void) {
     check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC, 0);
     input.amss = 6008896;
     check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896", 0);
+#define KIWI BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896"
+    const int32_t spmi[15] = {1, 511, 0, 128, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x800001, 0x205};
+    memcpy(input.spmi, spmi, sizeof spmi);
+    check(KIWI "\nspmi st=1 ok=0 fail=0 en=0 reg=0 sel=0/0/0/0/0/0/0/0 clk=0/0", 0);
+    input.spmi[0] = 2;
+    check(KIWI "\nspmi st=2 ok=1ff fail=0 en=80 reg=2 sel=1/2/3/4/5/6/7/8 clk=800001/205", 0);
+    missing = 13;
+    check(KIWI, 0);
+    input.spmi[0] = 0;
     missing = 12;
     check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC, 0);
     input.amss = 0;
@@ -132,6 +142,7 @@ int main(void) {
     }
     missing = 0;
     memset(&input, 0xff, sizeof input);
+    input.spmi[0] = 0;
     input.wifi[0] = 2;
     input.adsp[0] = input.adsp[1] = input.adsp[3] = INT32_MIN;
     for (unsigned i = 0; i < 6; ++i) input.fw[i] = input.gcc[i] = INT32_MIN;

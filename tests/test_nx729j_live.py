@@ -112,6 +112,74 @@ class InteractiveLan(unittest.TestCase):
             self.assertFalse(saved[0].parent.exists())
 
 
+class ForwardedUsbMux(unittest.TestCase):
+    target = "local_test@127.0.0.1"
+    cli = ["--connect", target, "--fingerprint", PRINT, "--via-usbmux", "2222"]
+    row = b"[127.0.0.1]:2222 " + KEY + b"\n"
+
+    def test_explicit_loopback_forward_only(self):
+        with patch("subprocess.run") as run, patch("sys.stderr", io.StringIO()):
+            for args in (["--via-usbmux", "2222"], ["--ssh", "alias", "--via-usbmux", "2222"],
+                         ["--connect", self.target, "--via-usbmux", "2222"],
+                         [*self.cli[:-2], "--via-usb", "2222"], self.cli[:-2],
+                         ["--connect", self.target, "--fingerprint", PRINT[:-1], *self.cli[-2:]]):
+                with self.subTest(args=args), self.assertRaises(SystemExit):
+                    live["main"](args)
+            for port in ("", "-1", "0", "22", "65536", "00022", "+2222", "2222:22",
+                         "1.5", "2222\n", "2222 -o", "１２３４"):
+                with self.subTest(port=port), self.assertRaises(SystemExit):
+                    live["main"]([*self.cli[:-1], port])
+            for target in (TARGET, "127.0.0.1", "user@localhost", "user@127.0.0.2",
+                           "user@127.1", "user@::1", self.target + ":2222", self.target + "\n"):
+                with self.subTest(target=target), self.assertRaises(SystemExit):
+                    live["main"](["--connect", target, *self.cli[2:]])
+            run.assert_not_called()
+
+    def test_wrong_endpoint_or_fingerprint_never_opens_login(self):
+        for row in (ROW, self.row + self.row, self.row.replace(b"[127.0.0.1]:2222", b"127.0.0.1"),
+                    self.row.replace(b"2222", b"2223"), self.row.replace(b"127.0.0.1", b"127.0.0.2")):
+            with patch("subprocess.run") as run, self.assertRaises(SystemExit):
+                run.return_value.stdout = row
+                live["main"](self.cli)
+            self.assertEqual(run.call_count, 1)
+        with patch("subprocess.run") as run, patch("tempfile.TemporaryDirectory") as temp:
+            run.side_effect = [subprocess.CompletedProcess([], 0, self.row),
+                               subprocess.CompletedProcess([], 0, KEYGEN.replace(b"x", b"y"))]
+            with self.assertRaisesRegex(SystemExit, "mismatch"):
+                live["main"](self.cli)
+            self.assertEqual(run.call_count, 2)
+            temp.assert_not_called()
+
+    def test_temporary_host_key_and_login_use_same_forward(self):
+        calls, files = [], []
+
+        def simulate(args, **kwargs):
+            calls.append(args[0])
+            if args[0] == "ssh-keyscan":
+                self.assertEqual(args[1:], ["-4", "-T", "5", "-t", "ed25519", "-p", "2222", "127.0.0.1"])
+                return subprocess.CompletedProcess(args, 0, self.row)
+            if args[0] == "ssh-keygen":
+                self.assertEqual(kwargs["input"], KEY + b" nx729j\n")
+                return subprocess.CompletedProcess(args, 0, KEYGEN)
+            self.assertEqual(args[0:3], ["ssh", "-F", "none"])
+            self.assertEqual(args[-1], self.target)
+            self.assertEqual(args.count("-p"), 1)
+            self.assertEqual(args[args.index("-p") + 1], "2222")
+            self.assertEqual(set(kwargs), {"cwd"})
+            for flag in ("UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=none",
+                         "NoHostAuthenticationForLocalhost=no", "StrictHostKeyChecking=yes",
+                         "UpdateHostKeys=no", "ClearAllForwardings=yes", "HostKeyAlgorithms=ssh-ed25519"):
+                self.assertIn(flag, args)
+            files.append(Path(kwargs["cwd"]) / "known_hosts")
+            self.assertEqual(files[-1].read_bytes(), self.row)
+            return subprocess.CompletedProcess(args, 0)
+
+        with patch("subprocess.run", side_effect=simulate):
+            self.assertEqual(live["main"](self.cli), 0)
+        self.assertEqual(calls, ["ssh-keyscan", "ssh-keygen", "ssh"])
+        self.assertFalse(files[0].parent.exists())
+
+
 class LiveProbe(unittest.TestCase):
     def test_existing_verified_login_only(self):
         for bad in ("-oProxyCommand=foo", "root@-x", "a b", "user@host;echo", "a\nb"):

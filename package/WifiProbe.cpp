@@ -22,6 +22,7 @@
 #if defined(NX729J_WCN) && NX729J_WCN
 #include "NxWcnSnapshot.h"
 #include "NxWcnRails.h"
+#include "NxWcnSpmi.h"
 #include "NxWifiLoader.h"
 #endif
 #include <string.h>
@@ -60,6 +61,8 @@ extern "C" { volatile int32_t nx_wcn_gcc[6] = {-1, -1, -1, -1, -1, -1}; }
 // TCS0 state. Stage 2 means resource metadata and idle sample only.
 extern "C" { volatile int32_t nx_wcn_rails[6] = {0, 0, 0, 0, 0, -1}; }
 extern "C" { volatile int32_t nx_wifi_amss_status; }
+// st, valid/failed/enabled/regulated masks, eight raw selectors, GPIO3 bytes
+extern "C" { volatile int32_t nx_wcn_spmi[15]; }
 #endif
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
@@ -486,6 +489,23 @@ bool dmaAlloc(Dma &b, size_t bytes) {
 int pFwGet(const char *path, const uint8_t **data, size_t *size);
 struct Fw {const uint8_t *image; uint32_t amssSize;};
 bool findFirmware(Fw &f) {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // Same six-second retry budget as the A17 candidate check. Only a
+    // not-yet-available UFS partition can benefit from waiting here.
+    f = {};
+    for (unsigned attempt = 0; ; ++attempt) {
+        const uint8_t *image = nullptr;
+        size_t size = 0;
+        const int rc = pFwGet("amss.bin", &image, &size);
+        if (!rc) {
+            if (!image || size != NX_WIFI_AMSS_BYTES) return false;
+            f = {image, static_cast<uint32_t>(size)};
+            return true;
+        }
+        if (rc != -ENXIO || attempt == 12) return false;
+        IOSleep(500);
+    }
+#else
     for (unsigned i = 0; i < 240; ++i) {
         size_t size = 0;
         if (!pFwGet("amss.bin", &f.image, &size) && size <= UINT32_MAX) {
@@ -494,6 +514,7 @@ bool findFirmware(Fw &f) {
         IOSleep(500);
     }
     return false;
+#endif
 }
 
 struct BarIo {volatile uint32_t *m;};
@@ -988,12 +1009,49 @@ void pDmaSync(uint64_t, size_t, int) {}
 nx_wifi::Loader nxLoader{};
 extern "C" void nx_wlan_target_begin(void) { nxLoader.beginRequest(); }
 extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t board, uint32_t soc) {
-    return nxLoader.accept({chip, family, board, soc}) ? 0 : -1;
+    const bool accepted = nxLoader.accept({chip, family, board, soc});
+    IOLog("NXWCN target chip=%x family=%x board=%x soc=%x matched=%u\n",
+          chip, family, board, soc, unsigned(accepted));
+    return accepted ? 0 : -1;
 }
+// Only the dedicated SPMI profile issues observer read commands. Unlike
+// pmicOpen this never maps the PMIC write channels or changes gPmic.
+void nxObserveSpmi() {
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&nx_wcn_spmi[0], &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    Window core = {}, config = {}, observer = {};
+    constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
+    nx_wcn::Observation o{};
+    int st = -1;
+    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
+        mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+        const br_arbiter arb{core.va, config.va, 0};
+        auto read = [&](int apid, uint8_t reg, uint8_t *value) {
+            return br_read8(observer.va, &arb, apid, reg, value);
+        };
+        auto log = [](unsigned page, int apid, unsigned error, const nx_wcn::Reading &r) {
+            IOLog("NXWCN SPMI page=%03x apid=%d err=%u type=%04x raw=%08x mux=%02x/%02x\n",
+                  page, apid, error, unsigned(r.kind), r.raw(), unsigned(r.source), unsigned(r.pull));
+        };
+        st = nx_wcn::observe(arb, read, log, o);
+    }
+    release(observer);
+    release(config);
+    release(core);
+    const uint32_t result[] = {o.valid, o.failed, o.enabled, o.regulated,
+        o.selector[0], o.selector[1], o.selector[2], o.selector[3], o.selector[4],
+        o.selector[5], o.selector[6], o.selector[7], o.clock, o.clockMux};
+    static_assert(sizeof result + sizeof(int32_t) == sizeof nx_wcn_spmi, "SPMI fields");
+    for (unsigned i = 0; i < sizeof result / sizeof *result; ++i)
+        __atomic_store_n(&nx_wcn_spmi[i + 1], int32_t(result[i]), __ATOMIC_RELAXED);
+    __atomic_store_n(&nx_wcn_spmi[0], st, __ATOMIC_RELEASE);
+}
+
 // Candidate-only boots do not need to keep 6 MiB wired after verification.
 void nxStageKiwi() {
     unsigned requested = 0;
-    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested != 1) return;
+    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || (requested != 1 && requested != 2)) return;
+    if (requested == 2) nxObserveSpmi();
     uint8_t *blob = nullptr;
     size_t size = 0;
     int rc = ENXIO;
@@ -1327,14 +1385,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     { uint32_t mrrs = 512; PE_parse_boot_argn("wifi-mrrs", &mrrs, sizeof mrrs); board.pci_mrrs = static_cast<uint16_t>(mrrs); }
     // the board's address window for the endpoint to reach sleep clock and sibling blocks is already set up by the earlier stages
     st[0] = 20;
-#if defined(NX729J_WCN) && NX729J_WCN
-    // Only after PCI enumeration and BAR0 setup. The version register is
-    // the one in ath12k wifi7/pci.c, not the host Snapdragon version.
-    if (barBytes < 0x100000 || gCfg[0] != 0x110717cb ||
-        !nxLoader.identify(gCfg[0], chipRead(m, 0x1b00000))) {
-        st[0] = (uint32_t)-13; return;
-    }
-#endif
+
     Fw firmware{};
     if (!findFirmware(firmware)) {
 #if defined(NX729J_WCN) && NX729J_WCN
@@ -1573,6 +1624,10 @@ void mhiBring(volatile uint32_t *m, uint64_t barBytes) {
 // memory decoding and bus mastering on and read the MHI registers the BAR starts with. The endpoint's configuration space is reached through
 // the 1 MiB window iATU region 0 maps to bus 1 (c), the root port's through the DBI (d), the iATU through a (unrolled, 0x200 per region).
 void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t *d) {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // BAR sizing assumes a newly reset endpoint. Never reprogram a live one.
+    if (c[0] != 0x110717cb || (c[1] & 6)) {native_wifi_stats[0] = uint32_t(-18); return;}
+#endif
     gCfg = c; gDbi = d;
     volatile uint32_t *ep = native_wifi_ep;
     // region 1: memory, CPU window to the same PCI addresses
@@ -1586,6 +1641,9 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     r1[0x00 / 4] = 0x0;
     r1[0x04 / 4] = 1u << 31;
     for (unsigned i = 0; i < 5 && !(r1[0x04 / 4] & (1u << 31)); ++i) IODelay(10);
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (!(r1[0x04 / 4] & (1u << 31))) {ep[0] = uint32_t(-1); return;}
+#endif
     // type 1 header memory base (bits 15:4 = address bits 31:20) and limit (31:20)
     d[0x20 / 4] = uint32_t(((kMemBase + kMemSize - 1) & 0xfff00000u) | ((kMemBase >> 16) & 0xfff0u));
     ep[4] = d[0x20 / 4];
@@ -1601,23 +1659,54 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     // a BAR sits at an address aligned to its size: the first such address of the window
     const uint32_t address = uint32_t((kMemBase + size - 1) & ~uint64_t(size - 1));
     ep[1] = mask;
+#if defined(NX729J_WCN) && NX729J_WCN
+    if ((mask & 1) || ((mask & 6) != 0 && (mask & 6) != 4) || (size & (size - 1)) ||
+        size < 0x100000 || uint64_t(address) + size > kMemBase + kMemSize) {
+        ep[0] = uint32_t(-2); return;
+    }
+#endif
     c[0x10 / 4] = address | (mask & 0xfu);
     if ((mask & 6u) == 4u) c[0x14 / 4] = 0;
+#if defined(NX729J_WCN) && NX729J_WCN
+    // Only enable memory decoding to read the live TCSR. Defer bus
+    // mastering until the endpoint identity and DMA aperture are known.
+    if ((c[4] & ~0xfu) != address || ((mask & 6u) == 4u && c[5])) {ep[0] = uint32_t(-3); return;}
+    c[1] = (c[1] & 0xfffbu) | 2u;
+    if ((c[1] & 6) != 2) {ep[0] = uint32_t(-4); return;}
+#else
     c[0x04 / 4] = (c[0x04 / 4] & 0xffffu) | 0x6u;
+#endif
     gBar0 = address | (mask & 0xfu);
     ep[2] = c[0x10 / 4];
     ep[3] = c[0x04 / 4];
     ep[0] = 2;
     Window bar = {};
-    if (!mapWindow(bar, address, size < 0x200000 ? size : 0x200000)) return;
+    if (!mapWindow(bar, address, size < 0x200000 ? size : 0x200000)) {release(bar); return;}
     volatile uint32_t *m = bar.va;
+    uint32_t level5 = 0;
+    PE_parse_boot_argn("wifi", &level5, sizeof level5);
+#if defined(NX729J_WCN) && NX729J_WCN
+    // Both standalone MHI and ath12k request AMSS. Neither should
+    // consume a candidate before the WCN7850 has identified itself.
+    if (c[0] != 0x110717cb || !nxLoader.identify(c[0], chipRead(m, 0x1b00000))) {
+        native_wifi_mhi[0] = uint32_t(-13); release(bar); return;
+    }
+    if (&native_ufs_extra_stream == nullptr || !(native_ufs_extra_stream & (1u << 31)) ||
+        &native_ufs_extra_va == nullptr || !native_ufs_extra_va || &native_ufs_extra_bytes == nullptr ||
+        &native_ufs_extra_iova == nullptr || native_ufs_extra_iova != 0x10000000u ||
+        native_ufs_extra_bytes < (96u << 20) || native_ufs_extra_bytes > (128u << 20) ||
+        (native_ufs_extra_bytes & ((2u << 20) - 1)) || level5 < 3 || level5 > 5) {
+        native_wifi_mhi[0] = uint32_t(-11); release(bar); return;
+    }
+    c[1] = (c[1] & 0xffffu) | 6u;
+    if ((c[1] & 6) != 6) {ep[0] = uint32_t(-5); release(bar); return;}
+    ep[3] = c[1];
+#endif
     for (unsigned i = 0; i < 7; ++i) {
         static const uint32_t regs[7] = {0x00, 0x08, 0x10, 0x28, 0x2c, 0x38, 0x48};
         ep[5 + i] = m[regs[i] / 4];
     }
     ep[0] = 3;
-    uint32_t level5 = 0;
-    PE_parse_boot_argn("wifi", &level5, sizeof level5);
     if (level5 >= 5) {ep[0] = 4; wifiStack(m, size < 0x200000 ? size : 0x200000); release(bar); return;}
     const uint32_t bhi = m[0x28 / 4];
     if (bhi && bhi < 0x20000 - 0x40) {
@@ -1657,8 +1746,17 @@ void bringUp(Window &gcc, Window &tlmm) {
     // both GDSCs are votable: a set bit in the collapse register (PCIe0 bit 0, PHY bit 3) keeps them collapsed
     g[kCollapse / 4] &= ~(1u << 0 | 1u << 3);
     unsigned tries = 0;
+#if defined(NX729J_WCN) && NX729J_WCN
+    const auto completed = [&]() {
+        return uint32_t(((g[(kGdsc + 4) / 4] >> 15) & 3) == 2) |
+               uint32_t(((g[(kPhyGdsc + 4) / 4] >> 15) & 3) == 2) << 1;
+    };
+    while (tries++ < 100 && completed() != 3) IODelay(10);
+    uint32_t power = completed();
+#else
     while (tries++ < 100 && (!(g[kGdsc / 4] & (1u << 31)) || !(g[kPhyGdsc / 4] & (1u << 31)))) IODelay(10);
     uint32_t power = (g[kGdsc / 4] >> 31) | (g[kPhyGdsc / 4] >> 31) << 1;
+#endif
     native_wifi_stats[11] = power;
     if (power != 3) {native_wifi_stats[0] = -11; return;}
     native_wifi_stats[0] = 11;
@@ -1668,8 +1766,14 @@ void bringUp(Window &gcc, Window &tlmm) {
     g[kAuxRcg / 4] |= 1u;
     g[(kRchngRcg + 4) / 4] = 6u << 8 | 5u;
     g[kRchngRcg / 4] |= 1u;
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (!waitClear(&g[kAuxRcg / 4], 1u, 100) || !waitClear(&g[kRchngRcg / 4], 1u, 100)) {
+        native_wifi_stats[0] = uint32_t(-12); return;
+    }
+#else
     waitClear(&g[kAuxRcg / 4], 1u, 100);
     waitClear(&g[kRchngRcg / 4], 1u, 100);
+#endif
     g[kPipeMux / 4] = (g[kPipeMux / 4] & ~3u) | 2u;
     g[kVote8 / 4] |= kVote8Bits;
     g[kVote0 / 4] |= kVote0Bits;
@@ -1794,6 +1898,13 @@ void bringUp(Window &gcc, Window &tlmm) {
         a[0x00 / 4] = 0x4;
         a[0x04 / 4] = 1u << 31;
         for (unsigned i = 0; i < 5 && !(a[0x04 / 4] & (1u << 31)); ++i) IODelay(10);
+#if defined(NX729J_WCN) && NX729J_WCN
+        if (!(a[0x04 / 4] & (1u << 31))) {
+            native_wifi_stats[0] = uint32_t(-17);
+            release(config); release(atu); release(dbi); release(parf);
+            return;
+        }
+#endif
         native_wifi_stats[15] = config.va[0];
         native_wifi_stats[0] = 17;
         if ((config.va[0] & 0xffff) == 0x17cb) endpointProbe(a, config.va, d);

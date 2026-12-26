@@ -102,7 +102,7 @@ static const char boot_log_dc_fmt_50[] __attribute__((section("__DATA_CONST,__co
 static const char boot_log_dc_fmt_51[] __attribute__((section("__DATA_CONST,__const"))) = "[export] pieces=%u refused=%u generation=%u bytes=%u | complete generation=%u bytes=%u";
 static const char boot_log_dc_fmt_52[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi] st=%d v8=%x v0=%x gdsc=%x off=%x gpio=%06x ltssm=%x id=%08x lnk=%08x phy=%x";
 static const char boot_log_dc_fmt_53[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-pmic] arb=%x apids=%u regs=%u/%u gpio3=%x before=%08x.%08x.%08x write=%x after=%08x.%08x.%08x";
-static const char boot_log_dc_fmt_54[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-rails] cmd-db addresses ldob15 smpg6 smpg4 smpe4 smpg5 smpg2: %x %x %x %x %x %x";
+static const char boot_log_dc_fmt_54[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-rails] cmd-db addresses smpg5 ldob15 smpg2 smpe4 smpg4 smpg6: %x %x %x %x %x %x";
 static const char boot_log_dc_fmt_55[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-rails] enabled-by-pmic-read=%x looked-at=%x last-wait-ms=%u total-ms=%u";
 static const char boot_log_dc_fmt_56[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-1v8] before: %08x/%08x %08x/%08x %08x/%08x %08x/%08x %08x/%08x %08x/%08x";
 static const char boot_log_dc_fmt_57[] __attribute__((section("__DATA_CONST,__const"))) = "[wifi-1v8] after: %08x/%08x %08x/%08x %08x/%08x %08x/%08x %08x/%08x %08x/%08x";

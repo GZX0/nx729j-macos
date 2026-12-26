@@ -441,7 +441,9 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
-                 nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False):
+                 nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False,
+                 nx_spmi=False):
+    require(not nx_spmi or nx_kiwi, "SPMI requires Kiwi")
     require(not nx_kiwi or nx_rails, "Kiwi requires wireless resources")
     require(not nx_rails or nx_preflight, "wireless resources require preflight")
     require(not nx_preflight or nx_hardware, "preflight needs the hardware survey")
@@ -581,8 +583,8 @@ autoload=false
             if nx_kiwi:
                 # Avoid concurrent modem reads while loading the radio image.
                 tokens[tokens.index("adsp=3")] = "adsp=0"
-                tokens[tokens.index("log-wifi=1")] = "nx-kiwi=1"
-                label = "macOS - NX729J Kiwi"
+                tokens[tokens.index("log-wifi=1")] = "nx-kiwi=2" if nx_spmi else "nx-kiwi=1"
+                label = "macOS - NX729J SPMI" if nx_spmi else "macOS - NX729J Kiwi"
         entries[1] = (ident, label, " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
@@ -681,9 +683,13 @@ def main():
                             help="preflight plus read-only wireless supply metadata and TCS0 in the large entry")
     comparison.add_argument("--pe-nx-kiwi", type=Path, metavar="MBN",
                             help="load the A17 AMSS candidate locally, keep RF off, include the manual LAN helper")
+    comparison.add_argument("--pe-nx-spmi", type=Path, metavar="MBN",
+                            help="Kiwi plus read-only SPMI supply checks in the large entry, keep RF off")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_spmi:
+        args.pe_nx_kiwi = args.pe_nx_spmi
     if args.pe_nx_kiwi:
         args.pe_nx_rails = args.pe_nx_kiwi
     if args.pe_nx_rails:
@@ -746,7 +752,8 @@ def main():
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
                           nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
                           nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
-                          nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi))
+                          nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi),
+                          nx_spmi=bool(args.pe_nx_spmi))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -800,6 +807,10 @@ def main():
                         b"_nx_wifi_amss_stage\0", b"_nx_wifi_storage_read\0", b"_nx_wlan_target_accept\0",
                         b"image/kiwi/amss20.bin", b"NXWCN AMSS err=", b"gcc pcie=%d/%d usb=%d/%d reset=%d off=%d amss=%d")),
                     "missing NX729J Kiwi loader")
+        if args.pe_nx_spmi:
+            require(all(k in kernel for k in (b"_nx_wcn_spmi\0", b"NXWCN SPMI page=",
+                                               b"spmi st=%d ok=%x fail=%x en=%x reg=%x")),
+                    "missing NX729J SPMI checks")
         if args.pe_nx_rails:
             require(all(k in kernel for k in (b"nx-rails\0", b"_nx_wcn_rails\0", b"NXWCN rails st=",
                                                b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")),

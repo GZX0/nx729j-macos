@@ -613,6 +613,14 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(tomllib.loads(menu.decode()), expected)
         self.assertEqual(menu.count(b"nx-kiwi=1"), 1)
         self.assertEqual(len(large["args"].encode()), 993)
+        with self.assertRaisesRegex(ValueError, "SPMI requires Kiwi"):
+            make(raw, None, False, False, nx_hardware=True, nx_preflight=True, nx_rails=True,
+                 nx_spmi=True, **opts)
+        spmi_menu = make(raw, None, False, False, nx_hardware=True, nx_preflight=True,
+                         nx_rails=True, nx_kiwi=True, nx_spmi=True, **opts)
+        self.assertEqual(spmi_menu, menu.replace(b"macOS - NX729J Kiwi", b"macOS - NX729J SPMI")
+                                       .replace(b"nx-kiwi=1", b"nx-kiwi=2"))
+        self.assertEqual(spmi_menu.count(b"nx-kiwi=2"), 1)
 
     def test_rm8_append_only_within_final_cluster(self):
         # Synthetic geometry and addon bytes. Override only the two input hashes.
@@ -705,6 +713,8 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                 b"_nx_wifi_storage_read", b"_nx_wlan_target_accept", b"image/kiwi/amss20.bin",
                 b"NXWCN AMSS err=", b"gcc pcie=%d/%d usb=%d/%d reset=%d off=%d amss=%d")
         kiwi_kernel = rails_kernel + b"".join(k + b"\0" for k in kiwi)
+        spmi = (b"_nx_wcn_spmi", b"NXWCN SPMI page=", b"spmi st=%d ok=%x fail=%x en=%x reg=%x")
+        spmi_kernel = kiwi_kernel + b"".join(k + b"\0" for k in spmi)
 
         def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -718,8 +728,8 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                                nx_plain_artwork, nx_preflight, nx_kiwi):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_kiwi, image == kiwi_kernel)
-            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel, kiwi_kernel))
+            self.assertEqual(nx_kiwi, image in (kiwi_kernel, spmi_kernel))
+            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel, kiwi_kernel, spmi_kernel))
             self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel) or nx_preflight)
             self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
             if nx_plain_artwork:
@@ -749,6 +759,15 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-rails", rails_kernel)
         with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
             run("--pe-nx-kiwi", kiwi_kernel)
+        with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+            run("--pe-nx-spmi", spmi_kernel)
+        with self.assertRaisesRegex(ValueError, "SPMI"):
+            run("--pe-nx-spmi", kiwi_kernel)
+        with self.assertRaisesRegex(ValueError, "SPMI"):
+            run("--pe-nx-spmi", spmi_kernel.replace(b"_nx_wcn_spmi\0", b"_nx_wcn_spmi_other\0"))
+        for marker in spmi + kiwi + rails + checks + hardware_markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                run("--pe-nx-spmi", spmi_kernel.replace(marker, b"missing"))
         for marker in kiwi + rails:
             with self.subTest(missing=marker), self.assertRaises(ValueError):
                 run("--pe-nx-kiwi", kiwi_kernel.replace(marker, b"missing"))

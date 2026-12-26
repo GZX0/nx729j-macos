@@ -7,7 +7,7 @@ import sys
 
 # BootDiagExport.c nx_board_status, AdspProbe.cpp survey and WifiProbe.cpp
 # nxWcnThread. Limit the read before decoding, including the sysctl prefix.
-LIMIT = 768
+LIMIT = 1024
 DEC = r"(0|[1-9][0-9]{0,19})"
 INT = r"(0|-?[1-9][0-9]{0,9})"
 HEX = r"([0-9a-fA-F]{1,8})"
@@ -126,12 +126,44 @@ def pin(number, role, alternate, word):
             f"oe={word >> 9 & 1} in={word >> 16 & 1} out={word >> 17 & 1}")
 
 
+def spmi(line, wcn_stage):
+    form = (rf"spmi st={INT} ok={HEX} fail={HEX} en={HEX} reg={HEX} sel="
+            + "/".join([HEX] * 8) + rf" clk={HEX}/{HEX}")
+    match = re.fullmatch(form, line)
+    if not match or wcn_stage != 2:
+        raise ValueError("invalid SPMI report")
+    stage = int(match[1])
+    ok, fail, en, reg, *values = (int(v, 16) for v in match.groups()[1:])
+    states = {1: "running", 2: "complete", -1: "map failure", -2: "unsupported arbiter",
+              -3: "observer timeout", -4: "partial"}
+    seen = ok | fail
+    if (stage not in states or seen > 0x1ff or ok & fail or (en | reg) & ~(ok & 0xff)
+            or (stage in (1, -1, -2) and seen)
+            or (stage == 2 and ok != 0x1ff)
+            or (stage == -4 and (seen != 0x1ff or not fail))
+            or (stage == -3 and (not fail or seen & (seen + 1) or not fail & ((seen + 1) >> 1)))
+            or any(v > 0xffff or (v and not ok & (1 << i)) for i, v in enumerate(values[:8]))
+            or values[8] > 0xffffff or values[9] > 0xffff
+            or (not ok & 0x100 and any(values[8:]))):
+        raise ValueError("inconsistent SPMI fields")
+    lines = [f"SPMI {states[stage]} (candidate pages only, AP votes unknown)"]
+    for i, page in enumerate(("6a7", "14e", "69e", "4a4", "6a4", "6aa", "440", "442", "0ba")):
+        if ok & (1 << i):
+            if i == 8:
+                lines.append(f"GPIO3 config=0x{values[8]:06x} mux=0x{values[9]:04x} (clock unconfirmed)")
+            else:
+                lines.append(f"page={page} en7={en >> i & 1} status7={reg >> i & 1} selector={values[i]}")
+        elif fail & (1 << i):
+            lines.append(f"page={page} unavailable")
+    return "\n".join(lines)
+
+
 def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if not len(ROWS) <= len(lines) <= len(ROWS) + 3:
-        raise ValueError("expected five to eight lines")
+    if not len(ROWS) <= len(lines) <= len(ROWS) + 4:
+        raise ValueError("expected five to nine lines")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -169,8 +201,8 @@ def decode(data):
     if w == 2:
         report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x} "
                       "(legacy status bit cannot confirm power completion)")
-    if len(lines) == len(ROWS) + 3:
-        fields, separator, length = lines[-1].partition(" amss=")
+    if len(lines) >= len(ROWS) + 3:
+        fields, separator, length = lines[len(ROWS) + 2].partition(" amss=")
         report.append(gcc(fields, w))
         if separator:
             if not re.fullmatch(r"0|6008896|-[1-9][0-9]{0,2}", length) or (length != "0" and w != 2):
@@ -179,6 +211,10 @@ def decode(data):
                 report.append("Kiwi AMSS verified in modem_a. No transfer to the radio.")
             elif length != "0":
                 report.append(f"Kiwi AMSS unavailable, errno={-int(length)}")
+        if len(lines) == len(ROWS) + 4:
+            if not separator:
+                raise ValueError("missing Kiwi status")
+            report.append(spmi(lines[-1], w))
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")

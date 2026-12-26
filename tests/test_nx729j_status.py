@@ -148,6 +148,28 @@ class BoardStatusReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(bad)
 
+    def test_spmi(self):
+        head = (FRAME + b"fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1\n"
+                b"rails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1\n"
+                b"gcc pcie=1/1 usb=1/1 reset=1 off=31 amss=6008896\n")
+        row = b"spmi st=2 ok=1ff fail=0 en=3 reg=1 sel=354/708/0/0/0/0/0/0 clk=800001/205"
+        text = decode(head + row)
+        self.assertIn("page=6a7 en7=1 status7=1 selector=852", text)
+        self.assertIn("page=14e en7=1 status7=0 selector=1800", text)
+        self.assertIn("GPIO3 config=0x800001 mux=0x0205 (clock unconfirmed)", text)
+        failure = b"spmi st=-3 ok=3 fail=4 en=1 reg=0 sel=354/708/0/0/0/0/0/0 clk=0/0"
+        self.assertIn("observer timeout", decode(head + failure))
+        partial = failure.replace(b"st=-3 ok=3", b"st=-4 ok=1fb")
+        self.assertIn("page=69e unavailable", decode(head + partial))
+        for bad in (row + b" extra", row.replace(b"1ff", b"ff"), row.replace(b"en=3", b"en=100"),
+                    row.replace(b"708", b"10000"), row.replace(b"205", b"10000"),
+                    failure.replace(b"fail=4", b"fail=5"), failure.replace(b"fail=4", b"fail=8"),
+                    partial.replace(b"/708/0", b"/708/1"), partial.replace(b"st=-4", b"st=1")):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode(head + bad)
+        with self.assertRaises(ValueError):
+            decode(head.replace(b" amss=6008896", b"") + row)
+
     def test_cli(self):
         def invoke(*args, data=b""):
             return subprocess.run([sys.executable, "-B", SCRIPT, *args], input=data, capture_output=True, timeout=10)

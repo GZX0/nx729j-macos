@@ -50,8 +50,10 @@ struct Loader {
         Blob &file = files[unsigned(part) - 1];
         if (!file.bytes) {
             Blob temp{};
-            if (nx_wifi_storage_read(pci, tcsr, part == NxWifiAmss ? nullptr : &target,
-                                     part, &temp.bytes, &temp.size)) return -1;
+            // Preserve the storage errno for the AMSS readiness wait.
+            const int rc = nx_wifi_storage_read(pci, tcsr, part == NxWifiAmss ? nullptr : &target,
+                                                part, &temp.bytes, &temp.size);
+            if (rc) return -rc;
             file = temp;
         }
         *out = file.bytes;

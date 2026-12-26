@@ -540,6 +540,7 @@ extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
 extern volatile int32_t nx_wcn_rails[6] __attribute__((weak_import));
 extern volatile int32_t nx_wcn_gcc[6] __attribute__((weak_import));
 extern volatile int32_t nx_wifi_amss_status __attribute__((weak_import));
+extern volatile int32_t nx_wcn_spmi[15] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
 extern int32_t nx_adsp_preflight[6] __attribute__((weak_import));
@@ -551,7 +552,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
   if (!&native_wifi_stats || !&nx_bt_uart_pins || !&nx_wcn_pins || !&native_adsp_stats ||
       !&native_data_persist_writes || !&native_data_persist_errors || !&native_ufs_block_failures)
     return ENOTSUP;
-  char text[736];
+  char text[960];
   uint32_t pins[11] = {0};
   int32_t gcc[6] = {-1, -1, -1, -1, -1, -1};
   const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
@@ -598,7 +599,22 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       gcc[0], gcc[1], gcc[2], gcc[3], gcc[4], gcc[5],
       w == 2 && &nx_wifi_amss_status ? __atomic_load_n(&nx_wifi_amss_status, __ATOMIC_ACQUIRE) : 0);
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
-  return SYSCTL_OUT(req, text, (size_t)n + 1);
+  size_t len = (size_t)n;
+  if (w == 2 && &nx_wcn_spmi) {
+    const int st = __atomic_load_n(&nx_wcn_spmi[0], __ATOMIC_ACQUIRE);
+    if (st) {
+      unsigned v[15] = {0};
+      if (st < 0 || st == 2)
+        for (unsigned i = 1; i < 15; ++i) v[i] = (unsigned)__atomic_load_n(&nx_wcn_spmi[i], __ATOMIC_RELAXED);
+      static const char spmi_fmt[] BDE_DC =
+          "\nspmi st=%d ok=%x fail=%x en=%x reg=%x sel=%x/%x/%x/%x/%x/%x/%x/%x clk=%x/%x";
+      const int more = snprintf(text + len, sizeof text - len, spmi_fmt, st, v[1], v[2], v[3], v[4],
+          v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
+      if (more < 0 || (size_t)more >= sizeof text - len) return EOVERFLOW;
+      len += (size_t)more;
+    }
+  }
+  return SYSCTL_OUT(req, text, len + 1);
 }
 static const char d_nx_board[] BDE_DC = "NX729J storage counters and inherited ADSP, WCN and USB state";
 SYSCTL_PROC(_kern, OID_AUTO, rm8, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nx_board_status, "A",

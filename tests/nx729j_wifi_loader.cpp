@@ -4,7 +4,10 @@
 #include <assert.h>
 #include <errno.h>
 
+static unsigned sleeps;
+static void IOSleep(unsigned milliseconds) { assert(milliseconds == 500); ++sleeps; }
 static int macFile(const uint8_t **, size_t *) { return -1; }
+static void IOLog(const char *, ...) {}
 #include "Callbacks.inc"
 extern "C" int request(unsigned fault, const NxWifiCaps *caps);
 extern "C" int fetch(int board, int transfer_error);
@@ -19,7 +22,8 @@ static uint8_t payload[6008896 + 24278 + 88792 + 299660];
 static uint8_t *buffers[] = {payload, payload + 6008896, payload + 6008896 + 24278,
                              payload + 6008896 + 24278 + 88792};
 static unsigned calls, reads[4], lookups;
-static bool missing;
+static unsigned unavailable;
+static int storageError;
 
 extern "C" int nx_wifi_storage_read(uint32_t id, uint32_t version, const NxWifiCaps *caps,
                                     NxWifiPart part, uint8_t **bytes, size_t *size) {
@@ -35,9 +39,13 @@ extern "C" int nx_wifi_storage_read(uint32_t id, uint32_t version, const NxWifiC
     assert(!strcmp(file.path, paths[i]) && file.bytes == sizes[i]);
     ++calls;
     ++reads[i];
-    *bytes = missing ? nullptr : buffers[i];
-    *size = missing ? 0 : sizes[i];
-    return missing ? ENOENT : 0;
+    *bytes = nullptr;
+    *size = 0;
+    if (unavailable) { --unavailable; return ENXIO; }
+    if (storageError) return storageError;
+    *bytes = buffers[i];
+    *size = sizes[i];
+    return 0;
 }
 
 extern "C" int lookup(const char *name) {
@@ -71,11 +79,11 @@ static void load(unsigned i) {
     const uint8_t *out = payload;
     size_t size = 1;
     assert(!reads[i]);
-    missing = true;
-    assert(pFwGet(names[i], &out, &size) != 0);
+    storageError = ENOENT;
+    assert(pFwGet(names[i], &out, &size) == -ENOENT);
     assert(!out && !size && reads[i] == 1);
     assert(!nxLoader.files[i].bytes && !nxLoader.files[i].size);
-    missing = false;
+    storageError = 0;
     if (i == 1 || i == 2) {
         assert(fetch(i == 2, 0) == 0);
     } else {
@@ -86,7 +94,41 @@ static void load(unsigned i) {
     cached(i);
 }
 
+static void readiness() {
+    Fw fw{payload, 1};
+    assert(!findFirmware(fw) && !fw.image && !fw.amssSize && !calls && !sleeps);
+    assert(nxLoader.identify(pci, tcsr));
+    // Positive storage errno, including XNU EFTYPE and EAUTH.
+    const int terminal[] = {EINVAL, ENOENT, ENOMEM, ENODEV, EIO, 79, 80};
+    for (const int error : terminal) {
+        const unsigned before = calls;
+        storageError = error;
+        assert(!findFirmware(fw) && calls == before + 1 && !sleeps);
+        assert(!fw.image && !fw.amssSize && !nxLoader.files[0].bytes);
+    }
+    unsigned before = calls;
+    unavailable = 2;
+    storageError = EIO;
+    assert(!findFirmware(fw) && calls == before + 3 && sleeps == 2);
+    assert(!fw.image && !fw.amssSize && !nxLoader.files[0].bytes);
+    before = calls;
+    sleeps = storageError = 0;
+    unavailable = 14;
+    assert(!findFirmware(fw) && calls == before + 13 && sleeps == 12 && unavailable == 1);
+    assert(!fw.image && !fw.amssSize && !nxLoader.files[0].bytes);
+    before = calls;
+    sleeps = 0;
+    unavailable = 12;
+    assert(findFirmware(fw) && calls == before + 13 && sleeps == 12);
+    assert(fw.image == payload && fw.amssSize == sizes[0]);
+    assert(findFirmware(fw) && calls == before + 13 && sleeps == 12);
+    assert(reads[0] == calls && !reads[1] && !reads[2] && !reads[3]);
+    nxLoader = {};
+    reads[0] = calls = sleeps = 0;
+}
+
 int main() {
+    readiness();
     for (const auto name : names) denied(name);
     assert(!nxLoader.identify(pci ^ 1, tcsr));
     denied("amss.bin");

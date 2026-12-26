@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read a macOS status report or open an interactive SSH session on a verified LAN host."""
+"""Read a macOS status report or open an interactive, fingerprint-verified SSH session."""
 import argparse
 import ipaddress
 from pathlib import Path
@@ -72,26 +72,39 @@ def collect(host=None):
 _LAN = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
-def verified_host_line(target, fingerprint):
+def verified_host_line(target, fingerprint, via_usbmux=None):
     """Obtain exactly one ED25519 public key and compare it to the phone display."""
     user, _, host = target.partition("@")
     if not re.fullmatch(r"[a-zA-Z0-9_][\w.-]*", user, re.ASCII):
-        raise ValueError("Use the Mac short account name followed by @ and its LAN IPv4 address.")
-    try:
-        address = ipaddress.IPv4Address(host)
-    except ipaddress.AddressValueError:
-        address = None
-    if address is None or not any(address in net for net in _LAN) or str(address) != host:
-        raise ValueError("Use a single private LAN IPv4 address from the phone.")
+        raise ValueError("Use the Mac short account name followed by @ and the target IPv4 address.")
+    port_args = []
+    host_field = host
+    if via_usbmux is not None:
+        if host != "127.0.0.1":
+            raise ValueError("--via-usbmux requires --connect USER@127.0.0.1")
+        # OpenSSH treats 22 as the default host entry without a port suffix.
+        # Keep the forwarded phone distinct from the local machine's own SSH.
+        port = str(via_usbmux)
+        if not re.fullmatch(r"[1-9][0-9]{0,4}", port) or int(port) > 65535 or port == "22":
+            raise ValueError("Specify the existing local USBMux forward port (1-65535 except 22).")
+        host_field = f"[{host}]:{port}"
+        port_args = ["-p", port]
+    else:
+        try:
+            address = ipaddress.IPv4Address(host)
+        except ipaddress.AddressValueError:
+            address = None
+        if address is None or not any(address in net for net in _LAN) or str(address) != host:
+            raise ValueError("Use a single private LAN IPv4 address from the phone.")
     if not re.fullmatch(r"SHA256:[a-zA-Z0-9+/]{43}", fingerprint):
         raise ValueError("Copy the full SHA256 fingerprint shown by sh /var/ngpu/net.")
     # Never pass scan output directly to a known_hosts parser. Only one public
     # key for this exact address may be presented to ssh-keygen, with no options.
-    result = subprocess.run(["ssh-keyscan", "-4", "-T", "5", "-t", "ed25519", host],
+    result = subprocess.run(["ssh-keyscan", "-4", "-T", "5", "-t", "ed25519", *port_args, host],
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                             timeout=10, check=True)
     row = result.stdout.strip()
-    if not re.fullmatch(re.escape(host.encode()) + rb" ssh-ed25519 [A-Za-z0-9+/]{68}", row):
+    if not re.fullmatch(re.escape(host_field.encode()) + rb" ssh-ed25519 [A-Za-z0-9+/]{68}", row):
         raise ValueError("Expected one ED25519 host key from the specified address.")
     result = subprocess.run(["ssh-keygen", "-E", "sha256", "-lf", "-"],
                             input=row.split(b" ", 1)[1] + b" nx729j\n", stdout=subprocess.PIPE,
@@ -101,9 +114,9 @@ def verified_host_line(target, fingerprint):
     return row + b"\n"
 
 
-def connect(target, fingerprint):
+def connect(target, fingerprint, via_usbmux=None):
     """Run OpenSSH with the verified public host key scoped to this session."""
-    line = verified_host_line(target, fingerprint)
+    line = verified_host_line(target, fingerprint, via_usbmux)
     with tempfile.TemporaryDirectory(prefix="nx729j-") as directory:
         known = Path(directory).resolve() / "known_hosts"
         known.write_bytes(line)
@@ -114,6 +127,8 @@ def connect(target, fingerprint):
                    "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ClearAllForwardings=yes",
                    "ForwardAgent=no", "ForwardX11=no", "ConnectTimeout=10")
         args = ["ssh", "-F", "none", "-4", "-t"]
+        if via_usbmux is not None:
+            args.extend(["-p", str(via_usbmux), "-o", "NoHostAuthenticationForLocalhost=no"])
         for option in options:
             args.extend(["-o", option])
         # OpenSSH owns the terminal, including authentication and all I/O.
@@ -121,21 +136,27 @@ def connect(target, fingerprint):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ssh", metavar="USER@HOST", help="status over an existing verified key login")
-    mode.add_argument("--connect", metavar="USER@IP", help="interactive OpenSSH session on the phone's LAN IPv4")
+    mode.add_argument("--connect", metavar="USER@IP", help="interactive OpenSSH over LAN or an existing USBMux forward")
+    parser.add_argument("--via-usbmux", metavar="PORT",
+                        help="use an existing 127.0.0.1 forward (port 1-65535 except 22) with --connect USER@127.0.0.1. "
+                             "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
+    if args.via_usbmux is not None and args.connect is None:
+        parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
     if args.connect is not None:
         try:
-            return connect(args.connect, args.fingerprint)
+            return connect(args.connect, args.fingerprint, args.via_usbmux)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
-            raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, LAN and Remote Login.") from None
+            link = "USBMux forward" if args.via_usbmux is not None else "LAN"
+            raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
         print(collect(args.ssh))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
