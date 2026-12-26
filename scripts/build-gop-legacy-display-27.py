@@ -639,6 +639,8 @@ for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'Sheng
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ('LegacyDisplaySupport27',)):
     # Cold graph/DSP-init builders shrink dramatically under -Oz (~19.6 KiB saved in __PRELINK_TEXT).
     c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp', 'ShengBattmgr') else ()
+    if MACOS and stem == 'ShengQrtr':
+        c_extra += ('-DNX729J_ADSP=1',)
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Local stock tuning is consumed by this existing board builder, never by a
@@ -1123,6 +1125,7 @@ if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxBatteryRead.h', 'NxBatteryProbe.h',
+                                        'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

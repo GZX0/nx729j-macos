@@ -78,6 +78,7 @@ unsigned gClientCount;
 struct Client { unsigned count; } gClients[1];
 bool start() { abort(); }
 bool startGlink() { abort(); }
+bool nxBatteryTimed() { abort(); }
 unsigned waitEvents(unsigned) { abort(); }
 void service(unsigned) { abort(); }
 bool allowAlloc, locked;

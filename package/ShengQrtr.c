@@ -102,15 +102,32 @@ static void linkState(void *context, int up)
     (void)context;
     if (up) {
         native_qrtr_stats[10]++;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        /* The peer can send HELLO and NEW_SERVER after our first intent,
+         * before GLINK has advertised all intents and called state(up). */
+        native_qrtr_stats[0] = 2;
+        if (!gQrtr.hello_sent) qcom_qrtr_start(&gQrtr);
+#else
         /* a fresh link: forget the old one's hello and services, keep ours */
         gQrtr.hello_sent = gQrtr.hello_received = 0;
         gQrtr.remote_count = 0;
         gQrtr.remote_node = QCOM_QRTR_NODE_BROADCAST;
         native_qrtr_stats[0] = 2;
         qcom_qrtr_start(&gQrtr);
+#endif
     } else {
         native_qrtr_stats[11]++;
         native_qrtr_stats[0] = 1;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (gQrtr.service_hook) {
+            for (uint32_t i = 0; i < gQrtr.remote_count; ++i)
+                gQrtr.service_hook(gQrtr.service_hook_context, &gQrtr, gQrtr.remote[i].service, gQrtr.remote[i].instance,
+                                   gQrtr.remote[i].node, gQrtr.remote[i].port, 0);
+        }
+        gQrtr.hello_sent = gQrtr.hello_received = 0;
+        gQrtr.remote_count = 0;
+        gQrtr.remote_node = QCOM_QRTR_NODE_BROADCAST;
+#endif
     }
     counters();
 }

@@ -10,6 +10,7 @@ struct Probe {
     enum Phase : unsigned { Off, Opening, NeedCapacity, WaitCapacity, NeedUsb, WaitUsb, Done, Stopped };
     Phase phase = Off;
     int capacity = -1, online = -1;
+    bool connected() const { return channel && channel->up; }
 
     bool start(QcomGlink &link, unsigned adsp, unsigned battery) {
         if (adsp != 2 || battery != 1 || phase != Off || link.broken) return false;
@@ -41,7 +42,7 @@ private:
     uint8_t storage[4 * 1024] = {};
     static void state(void *context, QcomGlinkChannel *, int up) {
         Probe &self = *static_cast<Probe *>(context);
-        if (!up && self.phase != Done) self.phase = Stopped;
+        if (!up) self.phase = Stopped;
         else if (up && self.phase == Opening) self.phase = NeedCapacity;
     }
     static void receive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {

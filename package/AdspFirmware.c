@@ -27,6 +27,7 @@ extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, voi
 struct partition {
     uint32_t lun;
     uint64_t first;
+    uint64_t blocks;
     uint64_t cached;  // block in block (UINT64_MAX: none)
     uint8_t block[4096];
 };
@@ -38,6 +39,8 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
 {
     struct partition *p = context;
     uint8_t *out = to;
+    const uint64_t size = p->blocks * 4096;
+    if (offset > size || length > size - offset) return EIO;
     while (length) {
         const uint64_t lba = offset / 4096;
         const size_t within = (size_t)(offset % 4096);
@@ -65,12 +68,19 @@ static int mountPartition(void)
     if (gVolume) return 0;
     if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
     struct partition *p = IOMallocType(struct partition);
+    if (!p) return ENOMEM;
     FatVolume *v = IOMallocType(FatVolume);
+    if (!v) {IOFreeType(p, struct partition); return ENOMEM;}
     int rc = ENOENT;
     for (unsigned i = 0; i < 2 && rc; ++i) {
         uint64_t blocks = 0;
         // ENXIO while the UFS driver is not ready yet: the caller tries again later
         if (!native_ufs_part_find(names[i], &p->lun, &p->first, &blocks)) {rc = ENXIO; continue;}
+        if (!blocks || blocks > UINT64_MAX / 4096 || p->first > UINT64_MAX - (blocks - 1)) {
+            rc = EFTYPE;
+            break;
+        }
+        p->blocks = blocks;
         p->cached = UINT64_MAX;
         rc = fat_mount(v, blocks * 4096, partitionRead, p) ? EFTYPE : 0;
     }
@@ -97,6 +107,7 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     int rc = mountPartition();
     if (rc) return rc;
     struct modem_image *m = IOMallocType(struct modem_image);
+    if (!m) return ENOMEM;
     snprintf(path, sizeof path, "image/%s.b00", name);
     FatFile headers;
     rc = fat_open(gVolume, path, &headers);
@@ -104,6 +115,7 @@ static int openModem(const char *name, struct modem_image **image, uint64_t *siz
     else if (rc) rc = EIO;
     else if (headers.size < 52 || headers.size > 64 * 1024) rc = EFTYPE;
     uint8_t *bytes = rc ? NULL : IOMallocData(headers.size);
+    if (!rc && !bytes) rc = ENOMEM;
     if (!rc && fat_read(gVolume, &headers, 0, bytes, headers.size)) rc = EIO;
     if (!rc && qcom_mdt_split(&m->split, bytes, headers.size)) rc = EFTYPE;
     if (bytes) IOFreeData(bytes, headers.size);
@@ -128,6 +140,9 @@ struct sheng_fw {
 int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 {
     struct sheng_fw *fw = IOMallocType(struct sheng_fw);
+    if (!fw) return ENOMEM;
+    fw->vnode = NULLVP;
+    fw->modem = NULL;
     int error;
     if (!strncmp(path, "modem:", 6)) {
         error = openModem(path + 6, &fw->modem, size);

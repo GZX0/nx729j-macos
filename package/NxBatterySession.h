@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Lifetimes: one static owner on the ADSP thread, one QRTR router and one
+// GLINK link. The client port is never advertised as a server or reused.
+#pragma once
+#include "NxBatterySample.h"
+
+namespace nx_battery {
+struct Session {
+    using Clock = uint64_t (*)();
+    static constexpr uint32_t client = 0x5201;
+    Sample::View report{Sample::Off, false, -1, -1};
+
+    bool start(QcomGlink &link, QcomQrtr *q, Clock now, unsigned adsp, unsigned battery) {
+        // The ALS and TFTP paths may use the same hooks. Leave them alone.
+        if (router || adsp != 2 || battery != 1 || !q || !q->send || !now || q->data_hook ||
+            q->service_hook || q->local_count > QCOM_QRTR_MAX_LOCAL || link.broken) return false;
+        for (uint32_t i = 0; i < q->local_count; ++i) if (q->local[i].port == client) return false;
+        if (!probe.start(link, adsp, battery) || !sample.begin(adsp, battery, now())) return false;
+        router = q;
+        clockMs = now;
+        qcom_qrtr_set_data_hook(q, receive, this);
+        qcom_qrtr_set_service_hook(q, service, this);
+        report = sample.poll(now(), pd, false, probe);
+        return true;
+    }
+    bool timed() const {
+        return report.phase != Sample::Off && report.phase != Sample::Stopped && report.phase != Sample::Expired;
+    }
+    // Run on both sides of qcom_glink_poll. Only the second call may send.
+    void poll(QcomGlink &link, bool after) {
+        if (!timed()) return;
+        if (link.broken || probe.phase == Probe::Stopped || router->data_hook != receive || router->data_hook_context != this ||
+            router->service_hook != service || router->service_hook_context != this ||
+            (pd.peerPort() && !router->hello_received)) pd.stop();
+        report = sample.poll(clockMs(), pd, probe.connected(), probe);
+        if (!after || !timed()) return;
+        if (!pd.peerPort()) {
+            ChargerPd::Packet packet{};
+            if (pd.begin(*router, 2, 1, 1, clockMs(), packet)) send(packet);
+        } else if (report.maySend) {
+            probe.step(link);
+        }
+        report = sample.poll(clockMs(), pd, probe.connected(), probe);
+    }
+
+private:
+    Probe probe{};
+    ChargerPd pd{};
+    Sample sample{};
+    QcomQrtr *router = nullptr;
+    Clock clockMs = nullptr;
+    void send(const ChargerPd::Packet &packet) {
+        if (qcom_qrtr_send_data(router, client, pd.peerNode(), pd.peerPort(), packet.data, packet.length))
+            pd.stop();
+    }
+    static void receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from,
+                        const uint8_t *data, uint32_t length) {
+        auto &s = *static_cast<Session *>(ctx);
+        if (s.router != q || port != client || !q->hello_received || !s.pd.peerPort()) return;
+        ChargerPd::Packet ack{};
+        if (s.pd.receive(s.clockMs(), node, from, data, length, ack) && ack.length) s.send(ack);
+    }
+    static void service(void *ctx, QcomQrtr *q, uint32_t id, uint32_t instance, uint32_t node,
+                        uint32_t port, int added) {
+        auto &s = *static_cast<Session *>(ctx);
+        if (s.router != q || !s.pd.peerPort()) return;
+        const bool same = node == s.pd.peerNode() && port == s.pd.peerPort();
+        const bool matches = id == ChargerPd::service && instance == ChargerPd::instance;
+        // A replacement on the same port, a second provider, BYE or DEL_SERVER
+        // invalidates this sample even if discovery finishes again in one poll.
+        if ((same && (!added || !matches)) || (!same && added && matches)) s.pd.stop();
+    }
+};
+} // namespace nx_battery

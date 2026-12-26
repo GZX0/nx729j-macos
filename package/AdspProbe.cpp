@@ -24,7 +24,8 @@
 #include <pexpert/pexpert.h>
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
-#include "NxBatteryProbe.h"
+#include "NxBatterySession.h"
+extern "C" QcomQrtr *sheng_qrtr_handle(void);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -111,7 +112,13 @@ QcomQmp gQmp;
 QcomGlink gGlink;
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // Owned exclusively by the ADSP thread, including GLINK callbacks.
-nx_battery::Probe gNxBattery{};
+nx_battery::Session gNxBattery{};
+uint64_t nxBatteryClock() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns / 1000000;
+}
+bool nxBatteryTimed() { return gNxBattery.timed(); }
 #endif
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -562,14 +569,15 @@ void serviceGlink() {
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
     }
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    const auto before = gNxBattery.phase;
+    const auto before = gNxBattery.report.phase;
+    gNxBattery.poll(gGlink, false);
 #endif
     qcom_glink_poll(&gGlink);
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    gNxBattery.step(gGlink);
-    if (before != gNxBattery.phase)
-        IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(gNxBattery.phase),
-              gNxBattery.capacity, gNxBattery.online);
+    gNxBattery.poll(gGlink, true);
+    const auto &view = gNxBattery.report;
+    if (before != view.phase)
+        IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
 #endif
     pumpSends();
     uint32_t up = 0;
@@ -870,7 +878,7 @@ bool startGlink() {
     unsigned adsp = 0, battery = 0;
     if (PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2 &&
         PE_parse_boot_argn("battery", &battery, sizeof battery) && battery == 1) {
-        const bool registered = gNxBattery.start(gGlink, adsp, battery);
+        const bool registered = gNxBattery.start(gGlink, sheng_qrtr_handle(), nxBatteryClock, adsp, battery);
         IOLog("NXBAT registered=%u\n", unsigned(registered));
     }
 #endif
@@ -989,13 +997,17 @@ void adspThread(void *, wait_result_t) {
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room (then it looks again every second).
+    // a send waits for an intent or FIFO room or an explicit NX battery sample is in progress.
     for (;;) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
         if (native_adsp_stats[0] < 0) return;
 #endif
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        // Expire a missing service or reply even if the DSP stops ringing.
+        if (nxBatteryTimed()) {service(waitEvents(250) | kEvSend); continue;}
+#endif
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }

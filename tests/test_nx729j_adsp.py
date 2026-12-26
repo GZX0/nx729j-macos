@@ -13,6 +13,20 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 
 @unittest.skipUnless(CXX, "a C++17 compiler is required for ADSP tests")
 class Adsp(unittest.TestCase):
+    def test_partition_limits(self):
+        source = (PACKAGE / "AdspFirmware.c").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            (Path(folder) / "Partition.inc").write_text(
+                source[source.index("struct partition {"):source.index("// ---- both kinds")], encoding="utf-8")
+            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            exe = Path(folder) / ("modem.exe" if os.name == "nt" else "modem")
+            args = [os.environ["NX729J_ADSP_MODEM"]] if os.environ.get("NX729J_ADSP_MODEM") else []
+            subprocess.run([*compiler, "-x", "c", "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
+                            "-I", folder, "-I", PACKAGE, ROOT / "tests/nx729j_modem_host.c",
+                            PACKAGE / "FatVolume.c", PACKAGE / "QcomMdt.c", "-o", exe],
+                           check=True, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
+            subprocess.run([exe, *args], check=True, timeout=20)
+
     def compile_host(self, folder, cores):
         compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
         options = dict(cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
