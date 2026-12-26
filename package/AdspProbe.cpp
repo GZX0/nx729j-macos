@@ -48,6 +48,10 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // up (bit per client) | version agreed << 14 | link broken << 15, [12] channel opens nobody serves, [13] last SCM x0, [14] its x1,
 // [15] votes: lcx index | lmx index << 8 | RSC done interrupts << 16
 extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// One read-only snapshot of TCS1. -1 unavailable, bits 0..2 idle, commands enabled, IRQ pending.
+extern "C" {int32_t nx_rsc_sample = -1;}
+#endif
 
 namespace {
 enum Stage {
@@ -148,9 +152,20 @@ void ipccIrq(void *) {
     if (bits) wake(bits);
 }
 void rscIrq(void *) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    const uint32_t mask = __atomic_load_n(&gRscIrqBits, __ATOMIC_ACQUIRE);
+    if (!mask) return;
+    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & mask;
+    if (!status) return;
+    // Mask just this level interrupt. Only the thread may clear the request,
+    // after checking the controller and both commands. This also covers a
+    // late interrupt after timeout, when the thread has already stopped.
+    wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) & ~status);
+#else
     const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
     if (!status) return;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
+#endif
     __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
     native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
     wake(kEvRsc);
@@ -275,18 +290,32 @@ int survey() {
 }
 
 #if defined(NX729J_ADSP) && NX729J_ADSP
+constexpr unsigned kNxTcs = 1, kNxIrq = 1u << kNxTcs;
+int nxRscState(uint32_t version) {
+    // SM8550 apps RSC DRV2, active TCS1, Linux rpmh-rsc.c v3.0 layout.
+    if (((version >> 16) & 0xff) != 3) return -1;
+    const auto layout = qcom_rsc_layout(version);
+    const uint64_t base = kRscTcs + kNxTcs * layout.tcs_stride;
+    const bool idle = (rd(gRsc, base + layout.status) & 1u) != 0;
+    const bool enabled = rd(gRsc, base + layout.cmd_enable) != 0;
+    const bool pending = (rd(gRsc, kRscTcs + layout.irq_status) & kNxIrq) != 0;
+    return int(idle) | (int(enabled) << 1) | (int(pending) << 2);
+}
+
 // adsp=1 uses only inherited state. Do not map the mutex, IPCC doorbells,
 // firmware or any writable region, and never copy a DSP crash string.
 void nxSurvey() {
     constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
+    __atomic_store_n(&nx_rsc_sample, -1, __ATOMIC_RELEASE);
     native_adsp_stats[3] = -1;
     if (!mapWindow(gSmemW, kSmem, kSmemSize, options) || !mapWindow(gAoss, kAoss, 0x400, options) ||
-        !mapWindow(gRsc, kRscDrv, sizeof(uint32_t), options)) {
+        !mapWindow(gRsc, kRscDrv, 0x1000, options)) {
         fail(StMapped, -12);
     } else {
         gSmem = {gSmemW.va, (uint32_t)kSmemSize};
         stage(StMapped);
         const int rc = survey();
+        __atomic_store_n(&nx_rsc_sample, nxRscState(uint32_t(native_adsp_stats[6])), __ATOMIC_RELEASE);
         if (rc) fail(StSurveyed, rc);
         else stage(StSurveyed);
     }
@@ -312,6 +341,55 @@ bool readCmdDb(uint8_t *copy) {
     return true;
 }
 QcomRpmhResource gLcx, gLmx;
+bool gIrq;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Only the ADSP thread owns this flag. Timeout leaves it set permanently.
+bool nxVoteInFlight;
+bool nxVoteDone() {
+    if (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & kNxIrq)) return false;
+    const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
+    if (!(rd(gRsc, base + gLayout.status) & 1u)) return false;
+    for (unsigned i = 0; i < 2; ++i)
+        if (!(rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride) & (1u << 16))) return false;
+    return true;
+}
+int vote(uint32_t lcx, uint32_t lmx) {
+    if (!gIrq || nxVoteInFlight || nxRscState(rd(gRsc, 0)) != 1) return -16;
+    const uint32_t addresses[] = {gLcx.address, gLmx.address}, values[] = {lcx, lmx};
+    QcomRpmhWrite writes[16];
+    const unsigned n = qcom_rpmh_active_request(&gLayout, kNxTcs, addresses, values, 2, writes, 16);
+    if (!n) return -22;
+    nxVoteInFlight = true;
+    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gRscIrqBits, kNxIrq, __ATOMIC_RELEASE);
+    const uint32_t irqEnable = rd(gRsc, kRscTcs);
+    wr(gRsc, kRscTcs, irqEnable | kNxIrq);
+    for (unsigned i = 0; i < n; ++i) {
+        // Already checked there was no pending interrupt. Do not acknowledge
+        // anything until this request completes.
+        if (writes[i].offset != gLayout.irq_clear) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    }
+    uint64_t deadline;
+    clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+    uint32_t deferred = 0;
+    // A handover callback can itself vote. Keep other messages pending until
+    // the caller has finished with TCS1 instead of recursing into service().
+    bool done = nxVoteDone();
+    while (!done && mach_absolute_time() < deadline) {
+        deferred |= waitEvents(10) & ~kEvRsc;
+        done = nxVoteDone();
+    }
+    if (deferred) __atomic_fetch_or(&gPending, deferred, __ATOMIC_RELEASE);
+    native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
+    if (!done) return -60;
+    __atomic_store_n(&gRscIrqBits, 0, __ATOMIC_RELEASE);
+    const unsigned m = qcom_rpmh_finish(&gLayout, kNxTcs, writes, 16);
+    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
+    if (irqEnable & kNxIrq) wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | kNxIrq);
+    nxVoteInFlight = false;
+    return 0;
+}
+#else
 int gTcs = -1;
 
 // Votes both rails to the given ARC index pair through active TCS 1 and waits up to 100 ms for its done interrupt. The active TCSs are 0
@@ -339,6 +417,8 @@ int vote(uint32_t lcx, uint32_t lmx) {
     native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
     return 0;
 }
+
+#endif
 
 // ---- secure world calls ----
 // Yielding PAS calls, all on the ADSP thread: each attempt holds the board's SCM lock through its resumes (ShengScm.h), not
@@ -456,8 +536,14 @@ void serviceSmp2p() {
     native_adsp_stats[3] = (int32_t)value;
     if ((changed & value & kFatal)) readCrashReason();
     if ((value & kHandover) && !gHandedOver) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (native_adsp_stats[0] < StStarted) return;
+        if (const int rc = vote(0, 0)) {fail(StRails, rc); return;}
+        gHandedOver = true;
+#else
         gHandedOver = true;
         vote(0, 0);  // the DSP holds its own votes now
+#endif
     }
 }
 
@@ -493,6 +579,9 @@ void serviceGlink() {
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (native_adsp_stats[0] < 0) return;
+#endif
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
 // Runs events until done() holds or ms pass; returns done().
@@ -565,9 +654,13 @@ void pumpSends() {
 }
 
 // ---- the bring-up ----
-bool gIrq;
 bool attachIrqs() {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!armcpu_spi_attach) {fail(StDoorbells, -19); return false;}
+    if (nxRscState(rd(gRsc, 0)) != 1) {fail(StRails, -16); return false;}
+#else
     if (!armcpu_spi_attach) return false;
+#endif
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
         rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
@@ -575,13 +668,35 @@ bool attachIrqs() {
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
-    if (armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr)) native_adsp_stats[15] |= 0x80 << 16;
+    rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr);
+    if (rc) {
+        native_adsp_stats[15] |= 0x80 << 16;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        fail(StDoorbells, rc);
+        return false;
+#endif
+    }
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
     for (uint32_t id : enable) wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
     gIrq = true;
     return true;
+}
+
+int sendLoadState() {
+    const int sent = qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // Busy leaves the channel Open. That state alone is not an acknowledgement.
+    if (sent != QcomQmpSending) return sent < 0 ? sent : -5;
+#else
+    (void)sent;
+#endif
+    if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) return 0;
+#if !defined(NX729J_ADSP) || !NX729J_ADSP
+    qcom_qmp_abandon(&gQmp);
+#endif
+    return -60;
 }
 
 // NX729J reads both images in place from the device's modem partition. Sheng
@@ -674,11 +789,7 @@ bool start() {
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
     if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;}
-    qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
-    if (!waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
-        qcom_qmp_abandon(&gQmp);
-        fail(StLoadState, -60); release(dtb); release(adsp); return false;
-    }
+    if ((rc = sendLoadState())) {fail(StLoadState, rc); release(dtb); release(adsp); return false;}
     stage(StLoadState);
 
     // A copy of the command database, held only while the levels are looked up (a static copy would sit in the kernel's __DATA).
@@ -707,12 +818,19 @@ bool start() {
         fail(StStarted, -3); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
     }
     stage(StStarted);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0 || native_adsp_stats[0] < 0;});
+#else
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
+#endif
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_adsp_stats[8] = (int32_t)(ns / 1000000);
     release(dtb);
     release(adsp);  // the metadata may go once the images are authenticated
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (native_adsp_stats[0] < 0) return false;
+#endif
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
         fail(StReady, ready ? -5 : -60);
@@ -782,6 +900,9 @@ void adspThread(void *, wait_result_t) {
     // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
     // a send waits for an intent or FIFO room (then it looks again every second).
     for (;;) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (native_adsp_stats[0] < 0) return;
+#endif
         bool pending = false;
         for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));

@@ -48,6 +48,16 @@ class BoardStatusReader(unittest.TestCase):
         self.assertNotIn("SMEM", decode(DATA.replace(b"st=2", b"st=0") + EMPTY))
         self.assertIn("writes=18446744073709551615", decode(FRAME.replace(b"writes=123", b"writes=18446744073709551615")))
 
+    def test_optional_tcs_snapshot(self):
+        self.assertNotIn("TCS1", decode(FRAME))
+        for flags in range(8):
+            row = FRAME.replace(b"rsc=1234", f"rsc=30000 tcs={flags}".encode())
+            self.assertIn(f"TCS1 idle={flags & 1} enabled={flags >> 1 & 1} pending={flags >> 2}", decode(row))
+        self.assertNotIn("TCS1", decode(FRAME.replace(b"rsc=1234", b"rsc=1234 tcs=-1")))
+        for bad in (b"rsc=30000 tcs=8", b"rsc=20000 tcs=1", b"rsc=30000 tcs=-2"):
+            with self.assertRaises(ValueError):
+                decode(FRAME.replace(b"rsc=1234", bad))
+
     def test_reject_bad_frames(self):
         for changed in (b"", FRAME[:-5], FRAME + b"\n", b"prompt\n" + FRAME, FRAME + FRAME,
                         FRAME.replace(b"errors=45", b"errors=-1"), FRAME.replace(b"st=2", b"st=2147483648"),

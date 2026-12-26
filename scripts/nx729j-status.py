@@ -13,7 +13,7 @@ INT = r"(0|-?[1-9][0-9]{0,9})"
 HEX = r"([0-9a-fA-F]{1,8})"
 ROWS = (
     rf"(?:kern\.rm8: )?NX729J data writes={DEC} errors={DEC} read_errors={DEC}",
-    rf"adsp st={INT} err={INT} slave={INT} items={HEX} aoss={HEX} rsc={HEX}",
+    rf"adsp st={INT} err={INT} slave={INT} items={HEX} aoss={HEX} rsc={HEX}(?: tcs=(-1|[0-7]))?",
     rf"wcn st={INT} gdsc={HEX} off={HEX}",
     "bt76-79 " + " ".join([HEX] * 4),
     "wcn80-83 " + " ".join([HEX] * 4) + " {1,2}pcie94-96 " + " ".join([HEX] * 3),
@@ -57,8 +57,9 @@ def decode(data):
     writes, errors, reads = map(int, values[:3])
     stage, err, slave = map(int, values[3:6])
     items, aoss, rsc = (int(x, 16) for x in values[6:9])
-    w = int(values[9])
-    gdsc, off, *pins = (int(x, 16) for x in values[10:])
+    tcs = int(values[9] or "-1")
+    w = int(values[10])
+    gdsc, off, *pins = (int(x, 16) for x in values[11:])
     if (max(writes, errors, reads) >= 1 << 64 or off > 0x3ff or
             any(not -(1 << 31) <= n < 1 << 31 for n in (stage, err, slave, w))):
         raise ValueError("out of range")
@@ -72,6 +73,10 @@ def decode(data):
         found = [str(item) for i, item in enumerate((443, 429, 478, 479, 480)) if items & (1 << i)]
         report.append(f"SMEM adsp={items >> 8 & 1} global={items >> 9 & 1} items={','.join(found) or '-'} "
                       f"slave={slave if slave != -1 else 'unknown'} aoss={aoss:x} rsc={rsc:x}")
+    if tcs >= 0:
+        if abs(stage) < 2 or ((rsc >> 16) & 255) != 3:
+            raise ValueError("unexpected TCS sample")
+        report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
     report.append(f"WCN st={w} {WCN.get(w, 'unknown')}")
     if w == 2:
         report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x}")

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "NxAdspLayout.h"
+#include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "NxSurveyConstants.inc"
@@ -16,10 +17,11 @@ Window gSmemW, gAoss, gRsc, gMutex, gIpcc;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
 int32_t native_adsp_stats[16];
+int32_t nx_rsc_sample = -1;
 void stage(int n) { native_adsp_stats[0] = n; }
 void fail(int n, int err) { stage(-n); native_adsp_stats[1] = err; }
-uint32_t smem[kSmemSize / 4], aoss[0x400 / 4], rsc = 0x30010000;
-unsigned mode, maps, releases, failAt, logs, threads;
+uint32_t smem[kSmemSize / 4], aoss[0x400 / 4], rsc[0x1000 / 4];
+unsigned mode, maps, releases, failAt, logs, threads, tcsReads;
 char logLine[160];
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
@@ -27,7 +29,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     if (++maps == failAt) return false;
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
-    else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(&rsc);
+    else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
     else abort();
     return true;
 }
@@ -36,7 +38,10 @@ void unmap(Window &w) {
     w = {};
 }
 uint32_t rd(const Window &w, uint64_t at) {
-    assert((&w == &gRsc && !at) || (&w == &gAoss && at <= 0x2c && !(at & 3)));
+    if (&w == &gRsc && at) {
+        assert(rsc[0] == 0x30000 && (at == 0xfc8 || at == 0xfcc || at == 0xd04));
+        ++tcsReads;
+    } else assert((&w == &gRsc && !at) || (&w == &gAoss && at <= 0x2c && !(at & 3)));
     return *reinterpret_cast<volatile uint32_t *>(w.va + at);
 }
 #define IOLog(...) do { ++logs; snprintf(logLine, sizeof logLine, __VA_ARGS__); } while (0)
@@ -63,9 +68,9 @@ void *gClientLock;
 void *IOLockAlloc() { abort(); }
 void sheng_qrtr_start() { abort(); }
 void (*sheng_battery_probe)() = abort;
-unsigned gLayout, gClientCount;
+QcomRscLayout gLayout;
+unsigned gClientCount;
 struct Client { unsigned count; } gClients[1];
-unsigned qcom_rsc_layout(uint32_t) { abort(); }
 bool start() { abort(); }
 bool startGlink() { abort(); }
 unsigned waitEvents(unsigned) { abort(); }
@@ -94,6 +99,7 @@ void fixture(unsigned bytes = QCOM_SMP2P_ITEM_BYTES, unsigned padding = 0) {
     memcpy(reinterpret_cast<uint8_t *>(&smem[part + 12]) + padding, payload, sizeof payload);
     aoss[0] = 0x4d41494c;
     aoss[3] = aoss[9] = 0xffff;
+    rsc[0] = 0x30010000;
 }
 
 void run(unsigned arg, unsigned failMap = 0) {
@@ -101,7 +107,7 @@ void run(unsigned arg, unsigned failMap = 0) {
     memcpy(before, smem, sizeof before);
     memset(native_adsp_stats, 0, sizeof native_adsp_stats);
     mode = arg; failAt = failMap;
-    maps = releases = logs = threads = 0;
+    maps = releases = logs = threads = tcsReads = 0;
     sheng_adsp_probe();
     assert(!gSmemW.va && !gAoss.va && !gRsc.va && !gMutex.va && !gIpcc.va);
     assert(!gSmem.base && !gPart.size && !gClientLock);
@@ -109,6 +115,8 @@ void run(unsigned arg, unsigned failMap = 0) {
     if (arg != 1) { assert(!threads && !logs && !maps); return; }
     assert(threads == 1 && logs == 1 && strstr(logLine, "NXADSP survey ") == logLine);
     assert(maps == (failMap ? failMap : 3) && releases == maps - (failMap ? 1 : 0));
+    assert(tcsReads == ((!failMap && rsc[0] == 0x30000) ? 3u : 0u));
+    if (!tcsReads) assert(nx_rsc_sample == -1);
     sheng_adsp_probe();
     assert(threads == 1 && logs == 1);
 }
@@ -146,10 +154,19 @@ void inherited(uint16_t id, uint32_t bytes, unsigned padding, bool valid) {
 int main() {
     fixture();
     run(0); run(3); run(UINT32_MAX);
+    rsc[0] = 0x30000;
+    for (int mask = 0; mask < 8; ++mask) {
+        rsc[0xfc8 / 4] = 0x80 | (mask & 1);
+        rsc[0xfcc / 4] = (mask & 2) ? 0x8000 : 0;
+        rsc[0xd04 / 4] = (mask & 4) ? 0x7 : 0x5;
+        run(1);
+        assert(nx_rsc_sample == mask);
+    }
     for (unsigned step = 1; step <= 3; ++step) {
         run(1, step);
         assert(native_adsp_stats[0] == -StMapped && native_adsp_stats[3] == -1);
     }
+    fixture();
     run(1);
     assert(!strcmp(logLine, "NXADSP survey stage=2 err=0 slave=6 items=101 aoss=1300 rsc=30010000\n"));
     fixture(QCOM_SMP2P_ITEM_BYTES - 1);

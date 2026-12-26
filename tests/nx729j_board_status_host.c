@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16];
+    int32_t adsp[16], tcs;
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -21,6 +21,7 @@ static unsigned missing;
 #define native_data_persist_writes SAMPLE(5, writes)
 #define native_data_persist_errors SAMPLE(6, errors)
 #define native_ufs_block_failures SAMPLE(7, failures)
+#define nx_rsc_sample SAMPLE(8, tcs)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -57,37 +58,39 @@ int main(void) {
         .wifi = {[0] = 2, [3] = 0x80000000, [4] = 0x13c},
         .uart = {0x101, 0x10202, 0x20303, 0x30004},
         .wcn = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70},
-        .adsp = {2, -4, 99, 7, 12, 13, 14}, .writes = 123, .errors = 45, .failures = 67,
+        .adsp = {2, -4, 99, 7, 12, 13, 14}, .tcs = 5, .writes = 123, .errors = 45, .failures = 67,
     };
     for (missing = 1; missing <= 7; ++missing) check(NULL, ENOTSUP);
     missing = 0;
     const char valid[] =
         "NX729J data writes=123 errors=45 read_errors=67\n"
-        "adsp st=2 err=-4 slave=7 items=c aoss=d rsc=e\n"
+        "adsp st=2 err=-4 slave=7 items=c aoss=d rsc=e tcs=5\n"
         "wcn st=2 gdsc=80000000 off=13c\n"
         "bt76-79 101 10202 20303 30004\n"
         "wcn80-83 10 20 30 40  pcie94-96 50 60 70";
     check(valid, 0);
     check(valid, ENOMEM);  // Forward SYSCTL_OUT failures to the reader.
     input.adsp[0] = 0;
+    missing = 8;
     const int stages[] = {0, 1, 3, -1, -7, INT32_MIN, INT32_MAX};
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         input.wifi[0] = (uint32_t)stages[i];
         char expected[256];
         int n = snprintf(expected, sizeof expected,
             "NX729J data writes=123 errors=45 read_errors=67\n"
-            "adsp st=0 err=-4 slave=-1 items=c aoss=d rsc=e\n"
+            "adsp st=0 err=-4 slave=-1 items=c aoss=d rsc=e tcs=-1\n"
             "wcn st=%d gdsc=0 off=0\n"
             "bt76-79 0 0 0 0\n"
             "wcn80-83 0 0 0 0  pcie94-96 0 0 0", stages[i]);
         assert(n > 0 && (size_t)n < sizeof expected);
         check(expected, 0);
     }
+    missing = 0;
     memset(&input, 0xff, sizeof input);
     input.wifi[0] = 2;
     input.adsp[0] = input.adsp[1] = input.adsp[3] = INT32_MIN;
     check("NX729J data writes=18446744073709551615 errors=18446744073709551615 read_errors=18446744073709551615\n"
-          "adsp st=-2147483648 err=-2147483648 slave=-2147483648 items=ffffffff aoss=ffffffff rsc=ffffffff\n"
+          "adsp st=-2147483648 err=-2147483648 slave=-2147483648 items=ffffffff aoss=ffffffff rsc=ffffffff tcs=-1\n"
           "wcn st=2 gdsc=ffffffff off=ffffffff\n"
           "bt76-79 ffffffff ffffffff ffffffff ffffffff\n"
           "wcn80-83 ffffffff ffffffff ffffffff ffffffff  pcie94-96 ffffffff ffffffff ffffffff", 0);
