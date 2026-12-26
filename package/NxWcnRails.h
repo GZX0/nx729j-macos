@@ -82,6 +82,39 @@ inline int checkDatabase(const uint8_t *db, size_t bytes, int32_t masks[3]) {
     return firstError;
 }
 
+// Only S5G and S2G. Use the same address and alias checks on reads and votes.
+inline bool wlanRoutes(const uint8_t *db, size_t bytes, uint32_t (&bases)[2]) {
+    int32_t masks[3];
+    if (bytes != 0x20000 || checkDatabase(db, bytes, masks)) return false;
+    for (unsigned n = 0; n < 2; ++n) {
+        QcomRpmhResource r{};
+        if (qcom_cmd_db_find(db, bytes, resources[n * 2], &r)) return false;
+        if (r.address >> 16 != Vrm) return false;
+        bases[n] = r.address;
+    }
+    // Also reject aliases under names outside the 15 observed resources.
+    // checkDatabase has already checked every slave's entry bounds.
+    unsigned hits[2] = {};
+    for (unsigned i = 0; i < 8; ++i) {
+        const uint8_t *s = db + 8 + 16 * i;
+        if (!word(s)) break;
+        const uint8_t *entry = db + 144 + word(s + 2);
+        for (unsigned j = 0; j < word(s + 6); ++j, entry += 24) {
+            const uint32_t addr = word(entry + 16) | uint32_t(word(entry + 18)) << 16;
+            for (unsigned n = 0; n < 2; ++n) {
+                if (((bases[n] ^ addr) & 0xffff0u) != 0) continue;
+                // Linux qcom-rpmh-regulator.c: an enable-only XOB slot
+                // (type 2) may not respond to voltage or mode requests.
+                const size_t at = 144u + word(s + 4) + word(entry + 22);
+                const size_t len = word(entry + 20);
+                if (len < 4 || at > bytes || len > bytes - at || (db[at] & 15) != 1) return false;
+                ++hits[n];
+            }
+        }
+    }
+    return hits[0] == 1 && hits[1] == 1;
+}
+
 // The previous sheng WLAN path uses active TCS0. This instantaneous state
 // does not establish ownership or indicate which supplies are powered.
 inline int tcs0(const volatile uint32_t *rsc, unsigned base) {

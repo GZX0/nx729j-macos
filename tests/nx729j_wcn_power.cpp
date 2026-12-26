@@ -21,7 +21,14 @@ static void fixture() {
         put16(slave + 6, i < 12 ? 12 : i < 14 ? 2 : 1);
         memcpy(entry(i), resources[i], strlen(resources[i]));
         put32(entry(i) + 16, kind * 0x10000 + 16 * i);
-        if (i < 12) continue;
+        if (i < 12) {
+            if (i == 0 || i == 2) {
+                put16(entry(i) + 20, 4);
+                put16(entry(i) + 22, i * 8);
+                put32(db + 144 + 0x400 + i * 8, 1); // full VRM, not XOB
+            }
+            continue;
+        }
         put16(entry(i) + 20, 8);
         put16(entry(i) + 22, i * 8);
         uint8_t *aux = db + 144 + 0x400 + i * 8;

@@ -57,27 +57,10 @@ class WlanPower {
     bool owned[2] = {}, enabled = false;
 
     bool routes(const uint8_t *db, size_t bytes) {
-        int32_t masks[3];
-        if (bytes != 0x20000 || checkDatabase(db, bytes, masks)) return false;
-        for (unsigned n = 0; n < 2; ++n) {
-            QcomRpmhResource r{};
-            if (qcom_cmd_db_find(db, bytes, resources[n * 2], &r)) return false;
-            votes[n].base = r.address;
-        }
-        // Also reject aliases under names outside the 15 observed resources.
-        // checkDatabase has already checked every slave's entry bounds.
-        unsigned hits[2] = {};
-        for (unsigned i = 0; i < 8; ++i) {
-            const uint8_t *s = db + 8 + 16 * i;
-            if (!word(s)) break;
-            const uint8_t *entry = db + 144 + word(s + 2);
-            for (unsigned j = 0; j < word(s + 6); ++j, entry += 24) {
-                const uint32_t addr = word(entry + 16) | uint32_t(word(entry + 18)) << 16;
-                for (unsigned n = 0; n < 2; ++n)
-                    if (((votes[n].base ^ addr) & 0xffff0u) == 0) ++hits[n];
-            }
-        }
-        return hits[0] == 1 && hits[1] == 1;
+        uint32_t bases[2];
+        if (!wlanRoutes(db, bytes, bases)) return false;
+        for (unsigned n = 0; n < 2; ++n) votes[n].base = bases[n];
+        return true;
     }
 
     bool valid(const PowerSample &s) const {

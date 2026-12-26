@@ -1426,7 +1426,7 @@ next_action = ["Complete the pending device checks and tune packet processing, s
 [[area.evidence]]
 kind = "source"
 reference = "package/WifiProbe.cpp"
-result = "NX729J wifi=1 samples clocks and pins without enabling radio power or programming PCIe. Earlier snapshots showed stopped clocks. CFG_GDSCR completion was not sampled on the phone. nx-kiwi=1 verifies the A17 AMSS candidate. nx-kiwi=2 also reads eight candidate regulator pages and GPIO3 through the SPMI observer. No PMIC writes. Neither sample establishes AP votes. The A17 image has 54 distinct bdwlan board variants. Connectivity is unverified."
+result = "NX729J wifi=1 samples clocks and pins without enabling radio power or programming PCIe. Earlier snapshots showed stopped clocks. CFG_GDSCR completion was not sampled on the phone. nx-kiwi=1 verifies the A17 AMSS candidate. nx-kiwi=2 also reads eight candidate regulator pages and GPIO3 through the SPMI observer. No PMIC writes. Neither sample establishes AP votes. The A17 image has 54 distinct bdwlan board variants. Host tests cover full VRM slot checks, two-pass TCS0 reads and local SSH forwarding. No RPMh resource read commands are issued on the phone. Connectivity is unverified."
 
 [[area.evidence]]
 kind = "host"
