@@ -3,6 +3,14 @@
 // until the last close, even if the host disconnects and reconnects.
 #include "NxUsbNode.h"
 #ifndef NX_USB_NODE_HOST_TEST
+#include <IOKit/IOService.h>
+#include <IOKit/IOKitKeysPrivate.h>
+#include <libkern/c++/OSArray.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
+#include <kern/task.h>
 #include <sys/param.h>
 #include <sys/conf.h>
 #include <sys/errno.h>
@@ -11,10 +19,15 @@
 #include <sys/kauth.h>
 #include <sys/proc.h>
 #include <sys/select.h>
-#include <sys/systm.h>
+#include <libkern/libkern.h>
 #include <sys/uio.h>
 #include <sys/vnode.h>
 #include <miscfs/devfs/devfs.h>
+#ifndef XNU_KERNEL_PRIVATE
+// Static kernel link only. XNU 12377.121.6 kern/task.h:1184,
+// kern/task.c:7875. Non-blocking token snapshot, not a kext KPI.
+extern "C" void task_get_audit_token(task_t, audit_token_t *);
+#endif
 #endif
 
 namespace nx_usb {
@@ -45,7 +58,9 @@ struct Guard {
 bool foreground() {
     return node.io.foregroundLocked(node.io.context, node.io.user);
 }
-bool allowed() { return kauth_getuid() == node.io.user && foreground(); }
+bool allowed() {
+    return kauth_getuid() == node.io.user && node.io.callerLocked(node.io.context) && foreground();
+}
 bool live(uint64_t id) {
     return !node.disabled && node.epoch == id && node.io.channel->live(id);
 }
@@ -188,15 +203,21 @@ int selectNode(dev_t dev, int which, void *wql, struct proc *p) {
     return 0;
 }
 
+// Keep the arm64e function-pointer types exact. The BSD eno_* macros
+// cast enodev(void) and enodev_strat(void) to unrelated signatures.
+int unsupportedStop(struct tty *, int) { return ENODEV; }
+int unsupportedReset(int) { return ENODEV; }
+int unsupported() { return ENODEV; }
+void unsupportedStrategy(struct buf *) {}
 const struct cdevsw operations = {
-    openNode, closeNode, readNode, writeNode, ioctlNode, eno_stop, eno_reset, nullptr,
-    selectNode, eno_mmap, eno_strat, eno_getc, eno_putc, 0
+    openNode, closeNode, readNode, writeNode, ioctlNode, unsupportedStop, unsupportedReset, nullptr,
+    selectNode, unsupported, unsupportedStrategy, unsupported, unsupported, 0
 };
 } // namespace
 
 int publishNode(const NodeBackend &backend) {
     if (!backend.lock || !backend.channel || !backend.user || backend.user == UINT32_MAX ||
-        !backend.foregroundLocked || !backend.kickLocked) return EINVAL;
+        !backend.foregroundLocked || !backend.kickLocked || !backend.callerLocked) return EINVAL;
     int old = Unused;
     if (!__atomic_compare_exchange_n(&publication, &old, Publishing, false,
                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return EBUSY;
@@ -235,4 +256,74 @@ void disableNodeLocked() {
     node.io.channel->stop();
     notifyLocked();
 }
+
+#if !defined(NX_USB_NODE_HOST_TEST) || defined(NX_USB_WORKER_HOST_TEST)
+// XNU 12377.121.6 IOService.cpp:579,7469-7602. The resource is a
+// withValueNoCopy(SInt32), despite the OSNumber comment in IOKitKeysPrivate.
+// Pin it for the full lifetime of a grant. Never use a userspace uid,
+// console vnode ownership or the worker thread's credentials as evidence.
+ConsoleUser consoleUser(uint32_t user) {
+    ConsoleUser out{};
+    // These accessors return the raw boot globals. In XNU IOService
+    // creates gIOResources only after the registry and keys are ready.
+    auto *resources = IOService::getResourceService();
+    if (!resources || !user || user == UINT32_MAX) return out;
+    auto *root = IORegistryEntry::getRegistryRoot();
+    if (!root || !kOSBooleanTrue || !kOSBooleanFalse) return out;
+    OSObject *object = resources->copyProperty(kIOConsoleUsersSeedKey);
+    OSData *data = OSDynamicCast(OSData, object);
+    if (data && data->getLength() == sizeof(int32_t)) {
+        auto *seed = static_cast<const int32_t *>(data->getBytesNoCopy());
+        if (seed && !(reinterpret_cast<uintptr_t>(seed) & 3)) {
+            out.object = object;
+            out.seed = seed;
+            out.revision = __atomic_load_n(seed, __ATOMIC_ACQUIRE);
+        }
+    }
+    if (!out.revision) {
+        if (object) object->release();
+        return {};
+    }
+    OSObject *users = root->copyProperty(kIOConsoleUsersKey);
+    OSObject *locked = root->copyProperty(kIOConsoleLockedKey);
+    OSArray *array = OSDynamicCast(OSArray, users);
+    if (locked == kOSBooleanFalse && array && array->getCount() <= 64) {
+        for (unsigned i = 0; i < array->getCount(); ++i) {
+            auto *entry = OSDynamicCast(OSDictionary, array->getObject(i));
+            if (!entry) { out.audit = 0; break; }
+            auto *front = entry->getObject(kIOConsoleSessionOnConsoleKey);
+            if (front == kOSBooleanFalse) continue;
+            auto *uid = OSDynamicCast(OSNumber, entry->getObject(kIOConsoleSessionUIDKey));
+            auto *audit = OSDynamicCast(OSNumber, entry->getObject(kIOConsoleSessionAuditIDKey));
+            auto *screen = entry->getObject(kIOConsoleSessionScreenIsLockedKey);
+            // The session lock key can be absent when unlocked. The
+            // registry root must separately and explicitly say unlocked.
+            if (out.audit || front != kOSBooleanTrue || !uid || uid->unsigned64BitValue() != user ||
+                !audit || !audit->unsigned64BitValue() || audit->unsigned64BitValue() > INT32_MAX ||
+                entry->getObject(kIOConsoleSessionLoginDoneKey) != kOSBooleanTrue ||
+                (screen && screen != kOSBooleanFalse)) {
+                out.audit = 0;
+                break;
+            }
+            out.audit = audit->unsigned32BitValue();
+        }
+    }
+    if (locked) locked->release();
+    if (users) users->release();
+    if (!out.current()) out.release();
+    return out;
+}
+void ConsoleUser::release() {
+    if (object) static_cast<OSObject *>(object)->release();
+    *this = {};
+}
+bool ConsoleUser::caller(uint32_t user) const {
+    if (!current()) return false;
+    audit_token_t token{};
+    task_get_audit_token(current_task(), &token);
+    // Effective and real uid and the GUI audit session. Reject another
+    // login of the same account (including a remote shell or passed fd).
+    return token.val[1] == user && token.val[3] == user && token.val[6] == audit && current();
+}
+#endif
 } // namespace nx_usb

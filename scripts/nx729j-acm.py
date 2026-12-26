@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Prepare the portable CDC ACM core from an unmodified OnePlus source directory.
 
-No network access, hardware setup, or changes to the shared checkout. The
+No hardware setup or changes to the shared checkout. The
 caller supplies drivers/soc/usb/Sm8750Dwc3 at REV. Preserve its licence and
 provenance with every copy. Only the generic USB core is used, not the SoC
 driver, user shell, HID monitor, power management or SMMU implementation.
@@ -94,6 +94,31 @@ def prepare(source, output):
     output.mkdir(exist_ok=False)
     for name, data in files.items():
         (output / name).write_bytes(data)
+
+
+def build_headers(output, local=None):
+    """Kernel builder only. A local pin skips network access entirely."""
+    from tempfile import TemporaryDirectory
+    from urllib.request import urlopen
+    root = ("https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/"
+            + REV + "/drivers/soc/usb/Sm8750Dwc3/")
+    with TemporaryDirectory(dir=output.parent) as folder:
+        source = Path(local) if local else Path(folder) / "upstream"
+        if not local:
+            source.mkdir()
+            for name in FILES:
+                with urlopen(root + name, timeout=30) as response:
+                    raw = response.read(256 * 1024 + 1)
+                if len(raw) > 256 * 1024:
+                    raise ValueError("oversized USB source")
+                (source / name).write_bytes(raw)
+        stage = Path(folder) / "ACM"
+        prepare(source, stage)
+        output.mkdir(exist_ok=True)
+        if output.is_symlink() or any(p.name not in FILES or p.is_symlink() for p in output.iterdir()):
+            raise ValueError("unexpected USB build directory")
+        for name in FILES:
+            (stage / name).replace(output / name)
 
 
 if __name__ == "__main__":

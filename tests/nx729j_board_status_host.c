@@ -30,6 +30,8 @@ static unsigned missing;
 #define nx_usb_handoff SAMPLE(14, usb)
 #define nx_usb_wire SAMPLE(15, wire)
 #define nx_typec SAMPLE(16, port)
+static int32_t acm_state[7];
+#define nx_acm_status (*(missing == 17 ? NULL : &acm_state))
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {

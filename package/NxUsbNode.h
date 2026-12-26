@@ -8,7 +8,7 @@
 namespace nx_usb {
 // All fields are boot-lifetime. The backend supplies the selected local
 // account and checks its current foreground status from trusted state.
-// Both callbacks run under lock. They must not sleep, acquire this lock
+// All callbacks run under lock. They must not sleep, acquire this lock
 // again or call the gadget. kickLocked only signals the worker.
 struct NodeBackend {
     Acm *channel;
@@ -17,7 +17,24 @@ struct NodeBackend {
     void *context;
     bool (*foregroundLocked)(void *, uint32_t);
     void (*kickLocked)(void *);
+    bool (*callerLocked)(void *);
 };
+
+// IOService::updateConsoleUsers advances the seed on every console
+// publication, including a lock/unlock cycle between worker polls.
+// Capture and release the retained OSData outside the node mutex.
+struct ConsoleUser {
+    void *object;
+    const int32_t *seed;
+    int32_t revision;
+    uint32_t audit;
+    bool current() const {
+        return seed && revision && audit && __atomic_load_n(seed, __ATOMIC_ACQUIRE) == revision;
+    }
+    bool caller(uint32_t user) const;
+    void release();
+};
+ConsoleUser consoleUser(uint32_t user);
 
 // Call once from a sleepable thread after BSD and the ACM worker are
 // ready, with lock released. No registration occurs on file inclusion.

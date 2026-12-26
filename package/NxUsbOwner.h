@@ -5,12 +5,12 @@
 #include "NxUsbSerial.h"
 #include "NxUsbSelect.h"
 #include "NxUsbStream.h"
-#include "NxUsbSession.h"
+#include "NxUsbDualSession.h"
 #include "NxSmmuIsolation.h"
 
 namespace nx_usb {
 // Requesting a software table walk alone must never authorize a session write.
-enum class Startup { Inherited, WireInherited, WireHighSpeed };
+enum class Startup { Inherited, WireInherited, WireHighSpeed, WireDual };
 
 // Bus supplies pinned memory, an exclusive peripheral lease, the shared
 // Apps SMMU lock and MMIO at the A17 offsets. The lease pins VBUS,
@@ -34,7 +34,9 @@ class Owner final {
     friend class dma::Stream<Owner>;
 
     HsSession<Owner> session;
-    bool needsHs = false, permitHs = false;
+    DualSession<Owner> dual;
+    bool needsHs = false, permitHs = false, useDual = false;
+    friend class DualSession<Owner>;
     friend class HsSession<Owner>;
 
     bool live() const {
@@ -42,12 +44,16 @@ class Owner final {
     }
     bool peripheralHeld(uint64_t id) const { return id == lease && live(); }
     bool hsPeripheralReady(uint64_t id) { return peripheralHeld(id) && bus.hsPeripheralReady(id); }
+    bool dualPeripheralReady(uint64_t id) { return useDual && peripheralHeld(id) && bus.dualPeripheralReady(id); }
+    bool writeDualScratch(uint64_t pa, uint32_t word) {
+        return useDual && needsHs && wireWalk && !locked_ && live() && bus.writeDualScratch(pa, word);
+    }
     Vbus physicalVbus(uint64_t id) { return peripheralHeld(id) ? bus.physicalVbus(id) : Vbus::Unknown; }
     bool readPhysical(uint64_t pa, uint32_t &word) {
         return live() && bus.readPhysical(pa, word);
     }
     bool writeScratch(uint64_t pa, uint32_t word) {
-        return needsHs && wireWalk && !locked_ && live() && bus.writeScratch(pa, word);
+        return !useDual && needsHs && wireWalk && !locked_ && live() && bus.writeScratch(pa, word);
     }
     bool lockStream() {
         if (locked_ || !live() || !bus.lockStream()) return false;
@@ -86,10 +92,13 @@ class Owner final {
         if (auditFifos(r, wire) != FifoStatus::Ok || !live()) return false;
         // Do not silently change session strategy across a reset.
         const bool inherited = (wire.hs & 0x10100000u) == 0x10100000u && (wire.ss & 0x1000000u);
+        // Only the explicit dual-PHY strategy may update both session
+        // indications. It may not adopt a pre-existing connection.
+        if (useDual && inherited) return false;
         if (first) needsHs = !inherited;
         if (!needsHs) return inherited;
         return permitHs && wireWalk && wire.general == 4 && wire.hs == 0x10000000 && !wire.ss &&
-               session.eligible(lease);
+               (useDual ? dual.eligible(lease) : session.eligible(lease));
     }
     bool same(uint32_t off, uint32_t val) {
         uint32_t word = 0;
@@ -138,7 +147,7 @@ class Owner final {
         if (!revalidate(c) || !live() || rd(GEVNTADRLO) != dma::kIova || rd(GEVNTADRHI) ||
             rd(GEVNTSIZ) != (GEVNTSIZ_INTMASK | sm8750usb::Layout::kEventBytes) ||
             rd(GEVNTCOUNT) || rd(DALEPENA) != 3 || !live()) return false;
-        if (needsHs) return session.begin(lease);
+        if (needsHs) return useDual ? dual.begin(lease) : session.begin(lease);
         uint32_t hs, ss;
         return readPhysical(gluePage + 0x810, hs) && readPhysical(gluePage + 0x830, ss) &&
                hs != UINT32_MAX && ss != UINT32_MAX && (hs & 0x10100000u) == 0x10100000u &&
@@ -150,7 +159,7 @@ class Owner final {
     void udelay(unsigned us) { bus.udelay(us); }
     uint64_t nowUs() { return bus.nowUs(); }
 public:
-    explicit Owner(Bus &context) : bus(context), stream(*this), session(*this) {}
+    explicit Owner(Bus &context) : bus(context), stream(*this), session(*this), dual(*this) {}
     Owner(const Owner &) = delete;
     Owner &operator=(const Owner &) = delete;
 
@@ -176,10 +185,11 @@ public:
         if (!live() || !lockStream()) return false;
         auto read = [&](uint32_t off, uint32_t &word) { return load32(off, word); };
         selected = dma::selectStream(read);
-        permitHs = mode == Startup::WireHighSpeed;
+        useDual = mode == Startup::WireDual;
+        permitHs = useDual || mode == Startup::WireHighSpeed;
         wireWalk = (permitHs || mode == Startup::WireInherited) &&
                    dma::wireLayout(selected.control, selected.id0, selected.id1, selected.id2);
-        const bool attached = selected.state == 2 && (!(selected.id0 & (1u << 26)) || wireWalk) &&
+        const bool attached = (!useDual || wireWalk) && selected.state == 2 && (!(selected.id0 & (1u << 26)) || wireWalk) &&
             live() && usable(r, true) && (!wireWalk || dma::verifyIsolation(bus, lease, read)) &&
             dma::build(*this, w, {1, false}, plan) == dma::Status::Ok &&
             stream.attach({selected.slot, selected.bank}, w, plan, wireWalk);
@@ -188,7 +198,8 @@ public:
     }
     bool poll() {
         if (serial.phase() != Phase::Online) return false;
-        if (needsHs && (!session.active() || !hsPeripheralReady(lease) ||
+        if (needsHs && ((useDual ? (!dual.active() || !dualPeripheralReady(lease)) :
+                                  (!session.active() || !hsPeripheralReady(lease))) ||
                         physicalVbus(lease) != Vbus::Present)) {
             halt();
             return false;
@@ -198,9 +209,11 @@ public:
     bool halt() {
         // No session change until the controller has stopped. Unknown
         // cable state, a lost lease or a failed write cannot be retried.
-        return serial.halt() && !session.retained() && (!session.active() || session.restore(lease));
+        if (!serial.halt() || sessionRetained()) return false;
+        if (useDual) return !dual.active() || dual.restore(lease);
+        return !session.active() || session.restore(lease);
     }
-    bool sessionRetained() const { return session.retained(); }
+    bool sessionRetained() const { return useDual ? dual.retained() : session.retained(); }
     Acm &pipe() { return serial.pipe(); }
     Phase phase() const { return serial.phase(); }
     dma::StreamState mapping() const { return stream.state(); }

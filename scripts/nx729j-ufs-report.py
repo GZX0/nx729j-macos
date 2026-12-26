@@ -20,7 +20,7 @@ ZAP_BYTES = 12088
 ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
 ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
 RM8_SHA = "5554ea05aac7d1a4ae8c8ec6707006cf7dbb6983f73534f62807fae5da7fe12b"
-NET_SHA = "315d720cdacb538727d4dc8521e05833c38bce10b9bc958f2b43077e8d830670"
+NET_SHA = "365a0774712619db6b526504a22bd2c8e68f07a9040702fb8d1db64ff699dada"
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "
@@ -442,7 +442,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
                  nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False,
-                 nx_spmi=False, nx_link=False, nx_wire=False):
+                 nx_spmi=False, nx_link=False, nx_wire=False, nx_acm=False):
+    require(not nx_acm or nx_wire, "USB ACM requires Wire")
     require(not nx_wire or nx_link, "Wire requires Link")
     require(not nx_link or nx_spmi, "Link requires SPMI")
     require(not nx_spmi or nx_kiwi, "SPMI requires Kiwi")
@@ -588,6 +589,16 @@ autoload=false
                 level = 4 if nx_wire else 3 if nx_link else 2 if nx_spmi else 1
                 tokens[tokens.index("log-wifi=1")] = f"nx-kiwi={level}"
                 label = "macOS - NX729J " + {1: "Kiwi", 2: "SPMI", 3: "Link", 4: "Wire"}[level]
+                if nx_acm:
+                    # Keep the two known desktop profiles intact. Avoid a second
+                    # observer and any concurrent S1 setup for the video engine.
+                    require({"nx-rails=1", "native-ufs-coherent=0", "log-sys=1", "dpu-scanout=0",
+                             "usb=0", "cam=0", "board-clock=0", "cpufreq=0"} <= set(tokens) and
+                            not any(a.startswith(("nx-acm=", "sheng-video=", "log-power=")) for a in tokens),
+                            "unexpected USB ACM baseline")
+                    tokens[tokens.index("nx-rails=1")] = "nx-acm=1"
+                    tokens[tokens.index("log-sys=1")] = "sheng-video=0"
+                    label = "macOS - USB serial"
         entries[1] = (ident, label, " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
@@ -690,11 +701,15 @@ def main():
                             help="Kiwi plus read-only SPMI supply checks in the large entry, keep RF off")
     comparison.add_argument("--pe-nx-link", type=Path, metavar="MBN",
                             help="SPMI plus a read-only USB handoff sample, no controller activation or RF")
+    comparison.add_argument("--pe-nx-acm", type=Path, metavar="MBN",
+                            help="opt in to the NX729J device-only USB serial port on the large entry")
     comparison.add_argument("--pe-nx-wire", type=Path, metavar="MBN",
                             help="Link plus S4G, GPIO3, USB FIFOs and SID 0x40 checks without enabling DMA or RF")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_acm:
+        args.pe_nx_wire = args.pe_nx_acm
     if args.pe_nx_wire:
         args.pe_nx_link = args.pe_nx_wire
     if args.pe_nx_link:
@@ -765,7 +780,7 @@ def main():
                           nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
                           nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi),
                           nx_spmi=bool(args.pe_nx_spmi), nx_link=bool(args.pe_nx_link),
-                          nx_wire=bool(args.pe_nx_wire))
+                          nx_wire=bool(args.pe_nx_wire), nx_acm=bool(args.pe_nx_acm))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -827,6 +842,11 @@ def main():
             require(all(k in kernel for k in (b"_nx_usb_handoff\0", b"pages err=%x own=%x type=",
                                                b"usb st=%d off=%x reset=%x pipe=%x ref=%x")),
                     "missing NX729J Link checks")
+        if args.pe_nx_acm:
+            require(all(k in kernel for k in (b"_nx729j_begin_acm\0", b"nx-acm\0", b"nx729j-acm\0",
+                                               b"_nx_acm_status\0", b"acm st=%d sid=%d iso=",
+                                               b"_nx729j_scan_usb_smmu\0", b"nx_acm\0", b"NX729JACM")),
+                    "missing NX729J USB serial implementation")
         if args.pe_nx_wire:
             require(all(k in kernel for k in (b"_nx_usb_wire\0", b"_sm8550_apps_smmu_lock\0",
                                                b"_sm8550_apps_smmu_unlock\0", b"s4g first=%x second=%x checks=",

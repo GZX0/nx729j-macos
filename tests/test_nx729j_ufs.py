@@ -637,6 +637,20 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(wire, link.replace(b"macOS - NX729J Link", b"macOS - NX729J Wire")
                                    .replace(b"nx-kiwi=3", b"nx-kiwi=4"))
         self.assertEqual(wire.count(b"nx-kiwi=4"), 1)
+        acm = make(raw, None, False, False, nx_hardware=True, nx_preflight=True,
+                   nx_rails=True, nx_kiwi=True, nx_spmi=True, nx_link=True, nx_wire=True, nx_acm=True, **opts)
+        items = tomllib.loads(acm.decode())["entry"]
+        before = tomllib.loads(wire.decode())["entry"]
+        self.assertEqual(items[0], before[0])
+        self.assertEqual(items[2:], before[2:])
+        self.assertEqual(items[1]["title"], "macOS - USB serial")
+        self.assertEqual(items[1]["args"], before[1]["args"].replace("nx-rails=1","nx-acm=1")
+                                                           .replace("log-sys=1","sheng-video=0"))
+        self.assertLessEqual(len(items[1]["args"]), 1000)
+        self.assertEqual(acm.count(b"nx-acm=1"), 1)
+        self.assertNotIn(b"data-reset", acm)
+        with self.assertRaisesRegex(ValueError, "USB ACM requires Wire"):
+            make(raw, None, False, False, nx_acm=True, **opts)
 
     def test_rm8_append_only_within_final_cluster(self):
         # Synthetic geometry and addon bytes. Override only the two input hashes.

@@ -1,27 +1,12 @@
 #!/bin/sh
-# Local display only. Do not send this output to the support log.
 export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
 exec </dev/null
 echo 'Local only. Do not share this screen.'
 case "${1:-}" in
-    ''|init) [ "$#" -le 1 ] || exit 2 ;;
-    *) echo 'Usage: sh /var/ngpu/net [init]'; exit 2 ;;
+    ''|init|usb) [ "$#" -le 1 ] || exit 2 ;;
+    *) echo 'Usage: sh /var/ngpu/net [init|usb]'; exit 2 ;;
 esac
 
-# Only active Ethernet-family interfaces on an RFC 1918 LAN. A self-assigned
-# address or an "active" en0 alone does not demonstrate network access.
-lan=$(ifconfig -a 2>/dev/null | awk '
-    /^[^[:space:]]/ { dev = ($1 ~ /^en[0-9]+:$/ ? $1 : "") }
-    dev && $1 == "status:" && $2 == "active" { active[dev]=1 }
-    dev && $1 == "inet" && $2 ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ {
-        if (split($2,a,"[.]") != 4) next
-        ok=1
-        for(i=1;i<=4;i++) if (a[i] !~ /^[0-9]+$/ || a[i]+0>255) ok=0
-        if (ok) ip[dev]=$2
-    }
-    END { for (d in ip) if (active[d]) print ip[d] }')
-
-# launchd can own tcp/22 before the first sshd child is started.
 listeners=unknown
 if sockets=$(netstat -an -p tcp 2>/dev/null); then
     listeners=$(printf '%s\n' "$sockets" | awk '
@@ -38,7 +23,8 @@ case "$listeners" in
     *) echo 'TCP/22 IPv4 listener present' ;;
 esac
 host_key() {
-    ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null |
+    k=$(ssh-keygen -E sha256 -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null) || return 1
+    printf '%s\n' "$k" |
         awk 'NR == 1 && $1 == 256 && $NF == "(ED25519)" && length($2)==50 &&
              $2 ~ /^SHA256:[A-Za-z0-9+\/]+$/ {print $2}'
 }
@@ -47,8 +33,6 @@ loopback=no
 for addr in $listeners; do
     case "$addr" in all|127.0.0.1) loopback=yes ;; esac
 done
-# macOS can generate host keys on the first incoming connection. Only when
-# requested, wake an existing loopback listener. Never trust its wire key.
 if [ -z "$fingerprint" ] && [ "$loopback" = yes ]; then
     if [ "${1:-}" = init ]; then
         ssh-keyscan -4 -T 5 -t ed25519 127.0.0.1 >/dev/null 2>&1
@@ -58,10 +42,59 @@ if [ -z "$fingerprint" ] && [ "$loopback" = yes ]; then
     fi
 fi
 printf 'ED25519 %s\n' "${fingerprint:-unavailable}"
+if [ "${1:-}" = usb ]; then
+    [ -n "$fingerprint" ] && [ "$loopback" = yes ] || exit 1
+    echo 'Ctrl-C stops USB.'
+    echo "python scripts/nx729j-acm-ssh.py USER --port COMx --fingerprint $fingerprint"
+    exec /usr/bin/perl -T -MSocket -MFcntl -e '
+    $SIG{PIPE}="IGNORE";
+    for $t (12,900) {
+        alarm($t==12?120:20);
+        -t STDOUT && $<==501 && $>==501 && (stat "/dev/console")[4]==501 or die "Use local account 501\n";
+        sysopen D,"/dev/nx729j-acm",O_RDWR|O_NOFOLLOW or die "USB: $!\n";
+        -c D && (stat D)[4]==501 && ((stat D)[2]&07777)==0600 or die;
+        alarm 15;
+        socket S,AF_INET,SOCK_STREAM,0 and connect S,sockaddr_in(22,INADDR_LOOPBACK) or die;
+        @f=(\*D,\*S);
+        @q=("","");
+        SESSION: while(1) {
+            $r=$w="";
+            for (0,1) {
+                if(length $q[$_]) { vec($w,fileno($f[1-$_]),1)=1 }
+                else { vec($r,fileno($f[$_]),1)=1 }
+            }
+            alarm 0 if $t==900;
+            select($r,$w,undef,length($w)?5:$t)>0 or die;
+            alarm 5 if $t==900;
+            for (0,1) {
+                ($a,$b)=@f[$_,1-$_];
+                if(vec($w,fileno($b),1)) {
+                    $n=syswrite($b,$q[$_]);
+                    substr($q[$_],0,$n,"") if $n;
+                } elsif(vec($r,fileno($a),1)) {
+                    $n=sysread($a,$q[$_],1024);
+                } else { next }
+                die unless defined($n) || $!{ECONNRESET} || $!{EPIPE};
+                last SESSION unless $n;
+            }
+        }
+        close S; close D;
+    }'
+fi
 if [ -n "$fingerprint" ] && [ "$loopback" = yes ]; then
     echo 'USB requires a working USBMux device.'
     printf 'python scripts/nx729j-usb-ssh.py USER --fingerprint %s\n' "$fingerprint"
 fi
+lan=$(ifconfig -a 2>/dev/null | awk '
+    /^[^[:space:]]/ { dev = ($1 ~ /^en[0-9]+:$/ ? $1 : "") }
+    dev && $1 == "status:" && $2 == "active" { active[dev]=1 }
+    dev && $1 == "inet" && $2 ~ /^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/ {
+        if (split($2,a,"[.]") != 4) next
+        for(i=1;i<=4;i++) if (a[i] !~ /^[0-9]+$/ || a[i]+0>255) next
+        ip[dev]=$2
+    }
+    END { for (d in ip) if (active[d]) print ip[d] }')
+
 if [ -z "$lan" ]; then
     echo 'LAN IPv4 unavailable. Check Wi-Fi or Ethernet.'
     exit 1

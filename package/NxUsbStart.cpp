@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Built into the NX729J macOS kernel only. UFS borrows no USB memory.
+// All SMMU reads/writes finish in its synchronous early handoff.
+#include <IOKit/IOLib.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <kern/task.h>
+#include <kern/thread.h>
+#include <vm/memory_types.h>
+#include <pexpert/pexpert.h>
+#include "AppsSmmuLock.h"
+#include "NxUsbPort.h"
+#include "NxUsbBus.h"
+#include "NxUsbWorker.h"
+
+extern "C" unsigned int pmap_cache_attributes(unsigned int);
+extern "C" vm_offset_t ml_vtophys(vm_offset_t);
+// No PAs, serial data, account names or host identifiers in the report.
+extern "C" { volatile int32_t nx_acm_status[7]; }
+
+namespace nx_usb {
+namespace {
+void mark(unsigned field, int value) {
+    __atomic_store_n(&nx_acm_status[field], value, __ATOMIC_RELEASE);
+}
+bool requested() {
+    return acmProfile([](const char *key, unsigned &n) {
+        return PE_parse_boot_argn(key, &n, sizeof n);
+    });
+}
+struct Memory {
+    IOBufferMemoryDescriptor *memory = nullptr;
+    uint8_t *bytes = nullptr;
+    uint64_t physical = 0;
+    unsigned size = 0;
+    bool allocate(unsigned n) {
+        const IOOptionBits options = IOOptionBits(kIODirectionInOut) |
+            IOOptionBits(kIOMemoryPhysicallyContiguous) | IOOptionBits(kIOMemoryMapperNone);
+        memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, options, n, dma::kTableBytes);
+        if (!memory || memory->getLength() != n || memory->prepare() != kIOReturnSuccess) return false;
+        bytes = static_cast<uint8_t *>(memory->getBytesNoCopy());
+        IOByteCount span = 0;
+        physical = memory->getPhysicalSegment(0, &span, kIOMemoryMapperNone);
+        if (!bytes || span < n || physical < 0x80000000 || physical > (uint64_t(1)<<36) - n ||
+            ((uintptr_t(bytes) | physical) & 0x3fff)) return false;
+        size = n;
+        bzero(bytes, n);
+        return true;
+    }
+    bool page(const void *p, dma::Page &out) {
+        const uintptr_t offset = uintptr_t(p) - uintptr_t(bytes);
+        if (!size || offset >= size || (offset & 4095)) return false;
+        IOByteCount span = 0;
+        const auto pa = memory->getPhysicalSegment(offset, &span, kIOMemoryMapperNone);
+        if (pa != physical + offset || span < 4096 || ml_vtophys(uintptr_t(p)) != pa ||
+            pmap_cache_attributes(unsigned(pa >> PAGE_SHIFT)) != VM_WIMG_DEFAULT) return false;
+        out = {pa, true, true, true};
+        return true;
+    }
+};
+
+class Platform final {
+    Memory data{}, tables{};
+    volatile uint32_t *base = nullptr;
+    bool leased = false, holding = false;
+public:
+    Port port{};
+    bool prepare(uintptr_t va) {
+        if (!va || (va & 4095) || PAGE_SIZE != dma::kTableBytes ||
+            !sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
+        base = reinterpret_cast<volatile uint32_t *>(va);
+        if (!port.prepare()) return false;
+        mark(0, -3);
+        const Vbus initial = port.physicalVbus();
+        mark(4, int(initial));
+        if (initial != Vbus::Present || !port.dualPeripheralReady()) return false;
+        mark(0, -4);
+        return data.allocate(dma::kBytes) && tables.allocate(dma::kTableBytes);
+    }
+    dma::Window window() {
+        return {data.bytes, data.size, reinterpret_cast<uint64_t *>(tables.bytes), tables.size};
+    }
+    bool claim(const dma::Window &w) {
+        if (leased || !base || !port.healthy() || !requested() ||
+            w.data != data.bytes || w.bytes != dma::kBytes || w.bytes != data.size ||
+            w.tables != window().tables || w.tableBytes != dma::kTableBytes ||
+            w.tableBytes != tables.size || port.physicalVbus() != Vbus::Present) return false;
+        leased = true;
+        return true;
+    }
+    bool lock() {
+        if (!base || !leased || holding || !sm8550_apps_smmu_lock()) return false;
+        holding = true;
+        return true;
+    }
+    void unlock() {
+        holding = false;
+        sm8550_apps_smmu_unlock();
+    }
+    void dropMapping() { base = nullptr; }
+    bool healthy() const { return leased && port.healthy(); }
+    // This is the same platform trust boundary as Sm8550QupDma.c: the
+    // stock boot chain has handed off its NS clients and does not leave
+    // implementation-specific locked TLB entries. No software read of
+    // IDR0 or a zero SCTLR could establish that by itself. The manual
+    // profile excludes other S1 writers for this boot. Require an empty
+    // S1 survey, a newly selected ASID and successful TLBIALL + SYNC.
+    bool exclusive() const { return base && holding && healthy(); }
+    // NX729J A17 marks both apps-smmu and dwc3 dma-coherent. The CPU
+    // alias of every page must additionally have default WB attributes.
+    bool coherent() const { return exclusive() && PAGE_SIZE == dma::kTableBytes; }
+    bool page(const void *p, dma::Page &out) {
+        return exclusive() && (data.page(p, out) || tables.page(p, out));
+    }
+    uint64_t root() const { return tables.physical; }
+    bool clean(void *p, unsigned length) {
+        if (!exclusive() || p != tables.bytes || length != dma::kTableBytes) return false;
+        for (unsigned off = 0; off < length; off += 64)
+            __asm__ volatile ("dc cvac, %0" :: "r"(tables.bytes + off) : "memory");
+        port.barrier();
+        return true;
+    }
+    bool readWord(unsigned off, uint32_t &word) {
+        if (!exclusive()) return false;
+        word = base[off / 4];
+        return true;
+    }
+    bool writeWord(unsigned off, uint32_t value) {
+        if (!exclusive()) return false;
+        base[off / 4] = value;
+        port.barrier();
+        return true;
+    }
+    void report(const dma::Selection &s, const dma::Isolation &i) {
+        mark(1, s.state); mark(2, i.state); mark(3, i.enabled);
+    }
+};
+
+using Bus = EarlyBus<Platform>;
+struct Controller final {
+    Platform hw{};
+    Bus bus{hw};
+    Owner<Bus> owner{bus};
+    Worker<Bus> worker{owner,501};
+    static void *operator new(size_t, void *where) noexcept { return where; }
+    void record() {
+        mark(5, int(owner.mapping())); mark(6, int(owner.phase()));
+    }
+    static void poll(void *ctx, wait_result_t) {
+        auto &c = *static_cast<Controller *>(ctx);
+        thread_set_thread_name(current_thread(), "nx_acm");
+        mark(0, 2);
+        const int result = c.worker.run();
+        c.record();
+        mark(0, -100 - result);
+        thread_terminate(current_thread());
+    }
+    void start(uintptr_t va) {
+        mark(0, -2);
+        if (!hw.prepare(va)) { bus.seal(); return; }
+        mark(0, -5);
+        const bool online = owner.start(hw.window(), Startup::WireDual);
+        bus.seal();
+        record();
+        if (online) {
+            thread_t thread = nullptr;
+            if (kernel_thread_start(poll, this, &thread) == KERN_SUCCESS) {
+                thread_deallocate(thread);
+                return;
+            }
+            mark(0, -6);
+        }
+        if (owner.phase() == Phase::Online || owner.phase() == Phase::Retained) owner.halt();
+        record();
+    }
+};
+} // namespace
+} // namespace nx_usb
+
+extern "C" void nx729j_begin_acm(uintptr_t base) {
+    using namespace nx_usb;
+    static unsigned attempted;
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("nx-acm", &mode, sizeof mode) || mode != 1 ||
+        __atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return;
+    mark(0, -1);
+    if (!requested()) return;
+    // No dynamic initializer, worker stack allocation or reclaim on DMA
+    // failure. This includes the two 32 KiB character device buffers.
+    alignas(Controller) static uint8_t storage[sizeof(Controller)];
+    (new (storage) Controller{})->start(base);
+}

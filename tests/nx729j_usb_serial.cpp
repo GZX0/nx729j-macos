@@ -45,7 +45,7 @@ static void stream() {
 }
 
 #if WITH_GADGET
-#include "NxUsbOwner.h"
+#include "NxUsbBus.h"
 using namespace nx_usb::dma;
 using namespace sm8750usb::dwc3;
 static uint8_t buffer[kBytes + kTableBytes];
@@ -202,6 +202,8 @@ struct DeviceBus : Board {
         assert(id == 23);
         return owned && voltage && fault != 2;
     }
+    bool dualPeripheralReady(uint64_t) { assert(false); return false; }
+    bool writeDualScratch(uint64_t, uint32_t) { assert(false); return false; }
     bool isolatedVm(uint64_t) { assert(false); return false; }
     bool hsPeripheralReady(uint64_t) { assert(false); return false; }
     Vbus physicalVbus(uint64_t) { assert(false); return Vbus::Unknown; }
@@ -398,6 +400,96 @@ struct WireBus : DeviceBus {
         if (fault == 12 && off == GEVNTSIZ) vbus = Vbus::Absent;
     }
 };
+// The production early bus, including its independent MMIO write filter.
+// Only the port registers, descriptor pages and kernel lock are simulated.
+struct KernelModel {
+    struct TestPort : WireBus {
+        uint32_t ss = 0;
+        explicit TestPort(unsigned i) : WireBus(i) {}
+        bool dualPeripheralReady() { return ready; }
+        Vbus physicalVbus() { return vbus; }
+        bool readPhysical(uint64_t pa, uint32_t &v) {
+            if (pa == gluePage+0x830) { v = ss; return true; }
+            return WireBus::readPhysical(pa,v);
+        }
+        bool writeDualScratch(uint64_t pa, uint32_t v) {
+            assert(!locked && changes < 4 && !reg(GEVNTCOUNT));
+            assert(pa == gluePage + (changes & 1 ? 0x830 : 0x810));
+            assert(reg(DSTS) & DSTS_DEVCTRLHLT);
+            if (changes & 1) ss = v;
+            else hs = v;
+            ++changes;
+            return fault != 31;
+        }
+        void wr(uint32_t off, uint32_t v) {
+            assert(!locked && tlb == 1 && !probes && wireRegs[0x804/4] == 0x80000040);
+            if (off == DCTL && (v & DCTL_RUN_STOP))
+                assert(changes == 2 && hs == 0x10100000 && ss == 0x1000000);
+            Board::wr(off,v);
+            if (off == DCTL && !(v & DCTL_RUN_STOP)) reg(DSTS) = 0xd24a74;
+        }
+    } port;
+    bool sealed = false;
+    explicit KernelModel(unsigned scenario) : port(scenario) {}
+    bool healthy() const { return port.owned; }
+    bool claim(Window a) { return !sealed && port.claimPeripheral(a); }
+    bool lock() { assert(!sealed); return port.lockStream(); }
+    void unlock() { assert(!sealed); port.unlockStream(); }
+    bool exclusive() { return port.locked && port.fault != 23; }
+    bool coherent() { return port.fault != 24; }
+    bool page(const void *p, Page &page) { return port.page(p,page); }
+    uint64_t root() { return port.fault == 25 ? 0xb0004000 : 0xb0000000; }
+    bool clean(void *p, unsigned n) { return port.cleanToPoC(p,n); }
+    void dropMapping() { assert(!sealed && !port.locked); sealed = true; }
+    void report(const Selection &, const Isolation &) {}
+    bool readWord(unsigned off, uint32_t &v) { assert(!sealed); return port.load32(off,v); }
+    bool writeWord(unsigned off, uint32_t v) { assert(!sealed); return port.store32(off,v); }
+};
+static void bootOwner() {
+    using Bus = EarlyBus<KernelModel>;
+    constexpr unsigned cases[] = {0, 3, 4, 5, 6, 7, 8, 16, 23, 24, 25, 31};
+    for (unsigned i : cases) {
+        KernelModel model(i);
+        auto &port = model.port;
+        Bus bus(model);
+        Owner<Bus> o(bus);
+        const bool ok = o.start(w,Startup::WireDual);
+        bus.seal();
+        assert(ok == !i && !port.locked && port.unlocks == port.locks);
+        assert(!bus.lockStream() && !bus.store32(0,0) && !o.start(w,Startup::WireDual));
+        assert(wireRegs[0x800/4] == 0x80000060 && wireRegs[0xc00/4] == 1);
+        if (i) {
+            assert(!port.starts);
+            if (i == 31) assert(o.sessionRetained());
+            else if (i == 25) assert(port.stores == 4 && !port.writes);
+            else assert(!port.stores && !port.writes);
+            continue;
+        }
+        assert(port.starts == 1 && port.changes == 2 && port.stores == 15);
+        port.event(1 | DEVT_RESET << 8);
+        port.event(1 | DEVT_CONNECT_DONE << 8);
+        assert(o.poll());
+        port.command(o, 0, 5, 1);
+        port.command(o, 0, 9, 1);
+        for (unsigned pass = 0; pass < 2; ++pass) {
+            port.command(o,0x21,0x22,1);
+            const auto id = o.pipe().acquire();
+            uint8_t packet[] = {0x53,0x53,0x48,0,0xff,13,10}, rx[sizeof packet];
+            assert(id && o.poll());
+            port.done(4,packet,sizeof packet);
+            assert(o.poll() && o.pipe().read(id,rx,sizeof rx) == sizeof rx && !memcmp(packet,rx,sizeof rx));
+            assert(o.pipe().write(id,rx,sizeof rx) == sizeof rx && o.poll());
+            port.done(5,packet,sizeof packet);
+            assert(o.poll());
+            port.command(o,0x21,0x22,0);
+            assert(!o.pipe().live(id));
+        }
+        port.vbus = Vbus::Absent;
+        assert(!o.poll() && o.phase() == Phase::Stopped && port.changes == 4);
+        assert(port.stops == 1 && port.hs == 0x10000000 && !port.ss);
+    }
+}
+
 static void wireOwner() {
     for (unsigned i = 0; i <= 17; ++i) {
         WireBus b(i);
@@ -576,5 +668,6 @@ int main() {
     terminal();
     owner();
     wireOwner();
+    bootOwner();
 #endif
 }

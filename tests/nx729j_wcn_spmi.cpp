@@ -2,6 +2,7 @@
 // In-memory arbiter and PMIC replies only. No SPMI write channel exists here.
 #include "NxWcnSpmi.h"
 #include "NxUsbSense.h"
+#include "NxUsbObserver.h"
 #include <assert.h>
 #include <string.h>
 
@@ -474,6 +475,8 @@ static void exercise() {
     obs[8 * ids[0] + 6] = 0x10;  // wrong type, EE0 APID
     obs[8 * ids[4] + 2] = 0;     // timeout, no later page may be touched
     nxObserveSpmi(true);
+    nx_usb::ObserverGuard retired;
+    assert(!retired.ready());
     assert(logs == 5 && releases == 3 && nx_wcn_spmi[0] == -3 && !nx_typec[0]);
     assert(nx_wcn_spmi[15] == (WrongType | Timeout << 12) && nx_wcn_spmi[16] == 1);
     assert(nx_wcn_spmi[17] == 0x1010 && nx_wcn_spmi[18] == 0x0404);

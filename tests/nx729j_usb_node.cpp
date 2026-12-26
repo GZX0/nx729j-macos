@@ -81,18 +81,23 @@ static int msleep(void *addr, IOLock *l, int options, const char *, void *) {
     return err;
 }
 
+struct tty;
+struct buf;
 struct cdevsw {
     int (*open)(dev_t, int, int, proc *);
     int (*close)(dev_t, int, int, proc *);
     int (*read)(dev_t, uio *, int);
     int (*write)(dev_t, uio *, int);
     int (*ioctl)(dev_t, u_long, caddr_t, int, proc *);
-    void *stop, *reset, *ttys;
+    int (*stop)(tty *, int);
+    int (*reset)(int);
+    tty **ttys;
     int (*select)(dev_t, int, void *, proc *);
-    void *mmap, *strat, *getc, *putc;
+    int (*mmap)();
+    void (*strat)(buf *);
+    int (*getc)(), (*putc)();
     int type;
 };
-static void *eno_stop, *eno_reset, *eno_mmap, *eno_strat, *eno_getc, *eno_putc;
 static dev_t dev;
 static const cdevsw *driver;
 static bool failAdd, failNode;
@@ -123,6 +128,7 @@ static void *devfs_make_node(dev_t d, int kind, uint32_t uid, uint32_t gid, int 
 #define NX_USB_NODE_HOST_TEST 1
 #include "NxUsbNode.cpp"
 
+#ifndef NX_USB_WORKER_HOST_TEST
 static nx_usb::Acm acm{};
 static unsigned kicks;
 static uint32_t front = 501;
@@ -155,7 +161,7 @@ static int interrupt() { return EINTR; }
 static uint8_t msg[] = {0xff, 0, 'S', 'S', 'H', 13, 10}, buffer[32768];
 
 static void registration() {
-    nx_usb::NodeBackend b{&acm, &lock, 501, &acm, isForeground, kick};
+    nx_usb::NodeBackend b{&acm, &lock, 501, &acm, isForeground, kick, [](void *) { return true; }};
     auto bad = b;
     bad.user = 0;
     assert(nx_usb::publishNode(bad) == EINVAL);
@@ -163,6 +169,9 @@ static void registration() {
     assert(nx_usb::publishNode(bad) == EINVAL);
     bad = b;
     bad.foregroundLocked = nullptr;
+    assert(nx_usb::publishNode(bad) == EINVAL);
+    bad = b;
+    bad.callerLocked = nullptr;
     assert(nx_usb::publishNode(bad) == EINVAL);
     failAdd = true;
     assert(nx_usb::publishNode(b) == ENXIO && !driver);
@@ -296,3 +305,4 @@ int main(int argc, char **) {
     }
     assert(!duringWait && !duringCopy && !lock.held && openFd() == ENXIO);
 }
+#endif

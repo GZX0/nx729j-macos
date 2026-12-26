@@ -50,6 +50,13 @@ struct Channel {
 };
 } // namespace sense_detail
 
+// Live worker only. An exclusive, stable APID assignment is a
+// prerequisite for reuse. Cache channel selection, never status.
+struct SenseChannels {
+    sense_detail::Channel revision{}, port{};
+    bool initialized = false;
+};
+
 // The caller serializes the observer and holds the mappings. The read
 // callback has br_read8 semantics (0 success, 1 timeout, other error).
 // state 2: two identical samples. -1 layout, -2 APID missing/ambiguous,
@@ -57,14 +64,22 @@ struct Channel {
 // owner bits 0 and 1 show whether EE0 owns the REVID and Type-C write
 // channels respectively. Reading does not require write ownership.
 template<class Read>
-[[nodiscard]] Sense sensePort(const br_arbiter &a, Read read) {
+[[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr) {
     using namespace sense_detail;
     Sense result{};
     result.state = -1;
     if (!layout(a)) return result;
     Channel rev{}, tc{};
     result.state = -2;
-    if (!rev.find(a, revision) || !tc.find(a, port) || rev.apid == tc.apid) return result;
+    const bool cached = channels && channels->initialized;
+    if (cached) {
+        rev = channels->revision;
+        tc = channels->port;
+        if (rev.apid < 0 || unsigned(rev.apid) >= count || tc.apid < 0 ||
+            unsigned(tc.apid) >= count || rev.apid == tc.apid ||
+            ((rev.map >> 8) & 0xfff) != revision || ((tc.map >> 8) & 0xfff) != port ||
+            !rev.valid(a) || !tc.valid(a)) return result;
+    } else if (!rev.find(a, revision) || !tc.find(a, port) || rev.apid == tc.apid) return result;
     result.owner = ((rev.owner & 7) == 0 ? 1u : 0u) | ((tc.owner & 7) == 0 ? 2u : 0u);
     result.state = -7;
     auto byte = [&](const Channel &channel, uint8_t offset, uint8_t &value) {
@@ -102,10 +117,13 @@ template<class Read>
     }
     // Recheck unique selection too. An additional competing APID can
     // appear without changing the previously selected APID's map word.
-    Channel revEnd{}, tcEnd{};
-    if (!revEnd.find(a, revision) || !tcEnd.find(a, port) ||
-        revEnd.apid != rev.apid || tcEnd.apid != tc.apid ||
-        !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+    if (!cached) {
+        Channel revEnd{}, tcEnd{};
+        if (!revEnd.find(a, revision) || !tcEnd.find(a, port) ||
+            revEnd.apid != rev.apid || tcEnd.apid != tc.apid ||
+            !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+        if (channels) *channels = {rev, tc, true};
+    }
     result.sink = sink;
     result.sm = sm;
     result.misc = misc;

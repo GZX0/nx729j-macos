@@ -611,6 +611,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
     if MACOS and stem in ('AdspProbe', 'BatteryProbe'):
         extra += ('-DNX729J_ADSP=1',)
+    if MACOS and stem == 'WifiProbe':
+        extra += ('-DNX729J_ACM=1',)
     if MACOS and stem in ('WifiProbe', 'BluetoothProbe'):
         extra += ('-DNX729J_WCN=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
@@ -788,6 +790,15 @@ if MACOS:
     run([sys.executable, DEVICE / 'scripts/nx729j-dwc3.py', USB / 'QcomDwc3.cpp', usb_source])
 compile_cpp(usb_source, USB_OUT / 'QcomDwc3.o', usb_flags)
 compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
+if MACOS:
+    import runpy
+    acm_headers = USB_OUT / 'acm'
+    acm_tool = DEVICE / 'scripts/nx729j-acm.py'
+    runpy.run_path(str(acm_tool))['build_headers'](acm_headers, os.environ.get('NX729J_ACM_SOURCE'))
+    for stem in ('NxUsbStart', 'NxUsbNode'):
+        obj = USB_OUT / (stem + '.o')
+        compile_cpp(KITS / (stem + '.cpp'), obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
+        input_objects.append(obj)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
 usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
@@ -1135,7 +1146,11 @@ if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxUsbHandoff.h',
-                                        'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h',
+                                        'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h',
+                                        'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
+                                        'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
+                                        'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
+                                        'NxWifiDma.h', 'NxTouchVote.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
@@ -1156,7 +1171,7 @@ sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
 if MACOS:
-    sources += [DEVICE / 'scripts/nx729j-dwc3.py', usb_source]
+    sources += [DEVICE / 'scripts/nx729j-dwc3.py', usb_source, acm_tool, *sorted(acm_headers.iterdir())]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 

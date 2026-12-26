@@ -27,6 +27,7 @@
 #include "NxUsbWire.h"
 #include "NxUsbSelect.h"
 #include "NxUsbSense.h"
+#include "NxUsbObserver.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
@@ -131,6 +132,9 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_
 #if defined(NX729J_WCN) && NX729J_WCN
 // NativeUfs calls once, during the known working Apps SMMU access
 // window. The mapping is borrowed only for this synchronous call.
+#if defined(NX729J_ACM)
+extern "C" void nx729j_begin_acm(uintptr_t);
+#endif
 static uint32_t nxEarlyScan;
 static nx_usb::dma::Selection nxEarlyUsb;
 extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
@@ -149,6 +153,11 @@ extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
         }
     }
     __atomic_store_n(&nxEarlyScan, 2u, __ATOMIC_RELEASE);
+#if defined(NX729J_ACM)
+    // The early sample conveys no ownership. The opt-in ACM path
+    // acquires its own lock and verifies every resource from scratch.
+    nx729j_begin_acm(base);
+#endif
 }
 #endif
 
@@ -1060,11 +1069,15 @@ void nxObserveSpmi(bool detailed) {
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     nx_wcn::Observation o{};
     int st = -1;
-    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
+    nx_usb::ObserverGuard guard;
+    if (guard.ready() && mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
         mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
         auto read = [&](int apid, uint8_t reg, uint8_t *value) {
-            return br_read8(observer.va, &arb, apid, reg, value);
+            if (!guard.ready()) return 1;
+            const int error = br_read8(observer.va, &arb, apid, reg, value);
+            if (error == 1) guard.poison();
+            return error;
         };
         auto log = [](unsigned page, int apid, unsigned error, const nx_wcn::Reading &r) {
             IOLog("NXWCN SPMI page=%03x apid=%d err=%u type=%04x raw=%08x mux=%02x/%02x\n",
@@ -2175,7 +2188,21 @@ extern "C" void sheng_charger_pmic_sample(void)
 {
     static const uint8_t pages[7] = {0x11, 0x26, 0x27, 0x28, 0x29, 0x2b, 0x2c};
     Pmic &p = gPmic;
+#if defined(NX729J_WCN) && NX729J_WCN
+    nx_usb::ObserverGuard guard;
+    if (!guard.ready()) return;
+#endif
     if (!pmicOpen(p)) return;
+    auto sampleByte = [&](int apid, uint8_t reg, uint8_t *v) {
+#if defined(NX729J_WCN) && NX729J_WCN
+        if (!guard.ready()) return 1;
+#endif
+        const int error = br_read8(p.obs.va, &p.arb, apid, reg, v);
+#if defined(NX729J_WCN) && NX729J_WCN
+        if (error == 1) guard.poison();
+#endif
+        return error;
+    };
     int owner = -1;
     uint32_t sid = native_charger_pmic[0];
     if (!sid) {
@@ -2190,13 +2217,13 @@ extern "C" void sheng_charger_pmic_sample(void)
         if (apid < 0) {out[0] = 0; continue;}
         static const uint8_t first[4] = {0x06, 0x0a, 0x40, 0x44};
         uint8_t type = 0xee, sub = 0xee;
-        br_read8(p.obs.va, &p.arb, apid, 0x04, &type); br_read8(p.obs.va, &p.arb, apid, 0x05, &sub);
+        sampleByte(apid, 0x04, &type); sampleByte(apid, 0x05, &sub);
         out[0] = (sid - 1) << 24 | (uint32_t)pages[k] << 16 | (uint32_t)type << 8 | sub;
         for (unsigned w = 0; w < 4; ++w) {
             uint32_t word = 0;
             for (unsigned i = 0; i < 4; ++i) {
                 uint8_t v = 0xee;
-                br_read8(p.obs.va, &p.arb, apid, (uint8_t)(first[w] + i), &v);
+                sampleByte(apid, (uint8_t)(first[w] + i), &v);
                 word |= (uint32_t)v << (8 * i);
             }
             out[1 + w] = word;
@@ -2206,8 +2233,8 @@ extern "C" void sheng_charger_pmic_sample(void)
     const int rtc = pmicApid(p, 0x061, &owner);
     if (rtc >= 0) {
         uint8_t control = 0, b[4] = {0, 0, 0, 0};
-        bool ok = !br_read8(p.obs.va, &p.arb, rtc, 0x46, &control);
-        for (unsigned i = 0; i < 4 && ok; ++i) ok = !br_read8(p.obs.va, &p.arb, rtc, (uint8_t)(0x48 + i), &b[i]);
+        bool ok = !sampleByte(rtc, 0x46, &control);
+        for (unsigned i = 0; i < 4 && ok; ++i) ok = !sampleByte(rtc, (uint8_t)(0x48 + i), &b[i]);
         if (ok) {
             native_pmic_rtc[1] = control;
             native_pmic_rtc[2] = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16 | (uint32_t)b[3] << 24;
@@ -2218,7 +2245,7 @@ extern "C" void sheng_charger_pmic_sample(void)
     if (sdam >= 0) {
         uint8_t o[4] = {0, 0, 0, 0};
         bool ok = true;
-        for (unsigned i = 0; i < 4 && ok; ++i) ok = !br_read8(p.obs.va, &p.arb, sdam, (uint8_t)(0xbc + i), &o[i]);
+        for (unsigned i = 0; i < 4 && ok; ++i) ok = !sampleByte(sdam, (uint8_t)(0xbc + i), &o[i]);
         if (ok) {
             native_pmic_rtc_offset[1] = (uint32_t)o[0] | (uint32_t)o[1] << 8 | (uint32_t)o[2] << 16 | (uint32_t)o[3] << 24;
             native_pmic_rtc_offset[2] = (uint32_t)owner;
