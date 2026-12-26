@@ -540,7 +540,8 @@ extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
 extern volatile int32_t nx_wcn_rails[6] __attribute__((weak_import));
 extern volatile int32_t nx_wcn_gcc[6] __attribute__((weak_import));
 extern volatile int32_t nx_wifi_amss_status __attribute__((weak_import));
-extern volatile int32_t nx_wcn_spmi[26] __attribute__((weak_import));
+extern volatile int32_t nx_wcn_spmi[32] __attribute__((weak_import));
+extern volatile int32_t nx_usb_wire[23] __attribute__((weak_import));
 extern volatile int32_t nx_usb_handoff[11] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
@@ -553,7 +554,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
   if (!&native_wifi_stats || !&nx_bt_uart_pins || !&nx_wcn_pins || !&native_adsp_stats ||
       !&native_data_persist_writes || !&native_data_persist_errors || !&native_ufs_block_failures)
     return ENOTSUP;
-  char text[1024];
+  char text[1536];
   uint32_t pins[11] = {0};
   int32_t gcc[6] = {-1, -1, -1, -1, -1, -1};
   const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
@@ -601,13 +602,13 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       w == 2 && &nx_wifi_amss_status ? __atomic_load_n(&nx_wifi_amss_status, __ATOMIC_ACQUIRE) : 0);
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
   size_t len = (size_t)n;
+  unsigned v[32] = {0};
   int pages = 0;
   if (w == 2 && &nx_wcn_spmi) {
     const int st = __atomic_load_n(&nx_wcn_spmi[0], __ATOMIC_ACQUIRE);
     if (st) {
-      unsigned v[26] = {0};
       if (st < 0 || st == 2)
-        for (unsigned i = 1; i < 26; ++i) v[i] = (unsigned)__atomic_load_n(&nx_wcn_spmi[i], __ATOMIC_RELAXED);
+        for (unsigned i = 1; i < 32; ++i) v[i] = (unsigned)__atomic_load_n(&nx_wcn_spmi[i], __ATOMIC_RELAXED);
       static const char spmi_fmt[] BDE_DC =
           "\nspmi st=%d ok=%x fail=%x en=%x reg=%x sel=%x/%x/%x/%x/%x/%x/%x/%x clk=%x/%x";
       const int more = snprintf(text + len, sizeof text - len, spmi_fmt, st, v[1], v[2], v[3], v[4],
@@ -637,6 +638,27 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
                                 u[5], u[6], u[7], u[8], u[9], u[10]);
       if (more < 0 || (size_t)more >= sizeof text - len) return EOVERFLOW;
       len += (size_t)more;
+      const int wire = &nx_usb_wire ? __atomic_load_n(&nx_usb_wire[0], __ATOMIC_ACQUIRE) : 0;
+      if (wire) {
+        unsigned a1[23];
+        for (unsigned i = 1; i < 23; ++i) a1[i] = (unsigned)__atomic_load_n(&nx_usb_wire[i], __ATOMIC_RELAXED);
+        if (v[26] != v[27]) {
+          static const char rail_fmt[] BDE_DC = "\ns4g first=%x second=%x checks=%u err=%u last=%x";
+          const int delta = snprintf(text + len, sizeof text - len, rail_fmt, v[26], v[27], v[28], v[29], v[30]);
+          if (delta < 0 || (size_t)delta >= sizeof text - len) return EOVERFLOW;
+          len += (size_t)delta;
+        }
+        static const char wire_fmt[] BDE_DC =
+            "\nwire st=%d aux=%x gsts=%x hw=%x/%x/%x evt=%x q=%x/%x/%x"
+            "\nfifo tx=%x/%x/%x rx=%x"
+            "\nsid st=%d cr=%x id=%x/%x/%x pick=%u/%u/%u match=%x/%x";
+        const int extra = snprintf(text + len, sizeof text - len, wire_fmt,
+            wire, v[31], a1[1], a1[2], a1[3], a1[4], a1[5], a1[6], a1[7], a1[8],
+            a1[9], a1[10], a1[11], a1[12], (int)a1[13], a1[14], a1[15], a1[16], a1[17],
+            a1[18], a1[19], a1[20], a1[21], a1[22]);
+        if (extra < 0 || (size_t)extra >= sizeof text - len) return EOVERFLOW;
+        len += (size_t)extra;
+      }
     }
   }
   return SYSCTL_OUT(req, text, len + 1);

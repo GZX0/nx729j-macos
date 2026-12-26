@@ -24,6 +24,9 @@
 #include "NxWcnRails.h"
 #include "NxWcnSpmi.h"
 #include "NxUsbHandoff.h"
+#include "NxUsbWire.h"
+#include "NxUsbSelect.h"
+#include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #endif
 #include <string.h>
@@ -63,10 +66,12 @@ extern "C" { volatile int32_t nx_wcn_gcc[6] = {-1, -1, -1, -1, -1, -1}; }
 extern "C" { volatile int32_t nx_wcn_rails[6] = {0, 0, 0, 0, 0, -1}; }
 extern "C" { volatile int32_t nx_wifi_amss_status; }
 // st, valid/failed/enabled/regulated masks, eight raw selectors, GPIO3 bytes
-// followed by per-page errors, APID ownership mask and TYPE:SUBTYPE.
-extern "C" { volatile int32_t nx_wcn_spmi[26]; }
+// followed by per-page errors, APID ownership mask, TYPE:SUBTYPE,
+// S4G disagreement, recheck summary and GPIO3 DTEST/drive bytes.
+extern "C" { volatile int32_t nx_wcn_spmi[32]; }
 // Final state, clock/reset masks, PIPE, ref and six DWC3 words. Zero until published.
 extern "C" { volatile int32_t nx_usb_handoff[11]; }
+extern "C" { volatile int32_t nx_usb_wire[23]; }
 #endif
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
@@ -1020,7 +1025,7 @@ extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t bo
 }
 // Only the dedicated SPMI profile issues observer read commands. Unlike
 // pmicOpen this never maps the PMIC write channels or changes gPmic.
-void nxObserveSpmi() {
+void nxObserveSpmi(bool detailed) {
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&nx_wcn_spmi[0], &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     Window core = {}, config = {}, observer = {};
@@ -1037,7 +1042,7 @@ void nxObserveSpmi() {
             IOLog("NXWCN SPMI page=%03x apid=%d err=%u type=%04x raw=%08x mux=%02x/%02x\n",
                   page, apid, error, unsigned(r.kind), r.raw(), unsigned(r.source), unsigned(r.pull));
         };
-        st = nx_wcn::observe(arb, read, log, o);
+        st = nx_wcn::observe(arb, read, log, o, detailed);
     }
     release(observer);
     release(config);
@@ -1046,19 +1051,43 @@ void nxObserveSpmi() {
         o.selector[0], o.selector[1], o.selector[2], o.selector[3], o.selector[4],
         o.selector[5], o.selector[6], o.selector[7], o.clock, o.clockMux, o.errors, o.owned,
         o.kinds[0], o.kinds[1], o.kinds[2], o.kinds[3], o.kinds[4],
-        o.kinds[5], o.kinds[6], o.kinds[7], o.kinds[8]};
+        o.kinds[5], o.kinds[6], o.kinds[7], o.kinds[8],
+        o.s4gFirst, o.s4gSecond, o.s4gChecks, o.s4gError, o.s4gLast, o.gpioAux};
     static_assert(sizeof result + sizeof(int32_t) == sizeof nx_wcn_spmi, "SPMI fields");
     for (unsigned i = 0; i < sizeof result / sizeof *result; ++i)
         __atomic_store_n(&nx_wcn_spmi[i + 1], int32_t(result[i]), __ATOMIC_RELAXED);
     __atomic_store_n(&nx_wcn_spmi[0], st, __ATOMIC_RELEASE);
 }
 
-// Observe the inherited device controller only in the Link menu entry.
+// Take a snapshot under the real shared lock. Do not install a stream,
+// clear faults or keep a reservation after releasing the lock.
+nx_usb::dma::Selection nxUsbSelection() {
+    nx_usb::dma::Selection s{};
+    s.state = -1;
+    Window mmu{};
+    constexpr uint32_t span = 0xd0000;
+    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return s;
+    if (mapWindow(mmu, 0x15000000, span, kIOMapInhibitCache | kIOMapReadOnly)) {
+        AppsSmmuLock guard;
+        if (guard.ready()) {
+            auto read = [&](uint32_t off, uint32_t &word) {
+                if ((off & 3) || off >= span) return false;
+                word = mmu.va[off / 4];
+                return true;
+            };
+            s = nx_usb::dma::selectStream(read);
+        }
+    }
+    release(mmu);
+    return s;
+}
+
+// Observe the inherited device controller only in Link and Wire.
 // Keep usb=0. No PHY bringup, event buffer inspection or endpoint writes.
-void nxObserveUsb() {
+void nxObserveUsb(bool wire) {
     static uint32_t started;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
-    Window gcc = {}, tcsr = {}, core = {};
+    Window gcc = {}, tcsr = {}, core = {}, glue = {};
     auto read = [&](uint64_t pa, uint32_t &word) -> bool {
         if (pa & 3u) return false;
         constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
@@ -1070,13 +1099,29 @@ void nxObserveUsb() {
             if (!tcsr.va && !mapWindow(tcsr, refs, 0x4000, ro)) return false;
             word = tcsr.va[(pa - refs) / 4];
         } else if (pa == dwc + 0x120 || pa == dwc + 0x110 || pa == dwc + 0x140 ||
-                   pa == dwc + 0x14c || pa == dwc + 0x704 || pa == dwc + 0x70c) {
+                   pa == dwc + 0x14c || pa == dwc + 0x704 || pa == dwc + 0x70c ||
+                   (wire && nx_usb::allowed(pa, dwc, nx_usb::fifoRegs))) {
             if (!core.va && !mapWindow(core, dwc, 0x4000, ro)) return false;
             word = core.va[(pa - dwc) / 4];
+        } else if (wire && nx_usb::allowed(pa, nx_usb::gluePage, nx_usb::glueRegs)) {
+            if (!glue.va && !mapWindow(glue, nx_usb::gluePage, 0x4000, ro)) return false;
+            word = glue.va[(pa - nx_usb::gluePage) / 4];
         } else return false;
         return true;
     };
     const auto o = nx_usb::sample(read);
+    if (wire) {
+        const auto w = nx_usb::inspect(o, read);
+        const auto s = w.state == 2 ? nxUsbSelection() : nx_usb::dma::Selection{};
+        const uint32_t words[] = {w.gsts, w.hw1, w.hw6, w.hw7, w.events, w.general, w.hs, w.ss,
+            w.tx0, w.tx1, w.tx2, w.rx, uint32_t(s.state), s.control, s.id0, s.id1, s.id2,
+            s.slot, s.bank, s.asid, s.smr, s.s2cr};
+        static_assert(sizeof words + sizeof(int32_t) == sizeof nx_usb_wire, "Wire fields");
+        for (unsigned i = 0; i < sizeof words / sizeof *words; ++i)
+            __atomic_store_n(&nx_usb_wire[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+        __atomic_store_n(&nx_usb_wire[0], w.state, __ATOMIC_RELEASE);
+    }
+    release(glue);
     release(core);
     release(tcsr);
     release(gcc);
@@ -1090,9 +1135,9 @@ void nxObserveUsb() {
 // Candidate-only boots do not need to keep 6 MiB wired after verification.
 void nxStageKiwi() {
     unsigned requested = 0;
-    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested < 1 || requested > 3) return;
-    if (requested >= 2) nxObserveSpmi();
-    if (requested == 3) nxObserveUsb();
+    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested < 1 || requested > 4) return;
+    if (requested >= 2) nxObserveSpmi(requested == 4);
+    if (requested >= 3) nxObserveUsb(requested == 4);
     uint8_t *blob = nullptr;
     size_t size = 0;
     int rc = ENXIO;

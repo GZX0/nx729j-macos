@@ -629,6 +629,14 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(link, spmi_menu.replace(b"macOS - NX729J SPMI", b"macOS - NX729J Link")
                                       .replace(b"nx-kiwi=2", b"nx-kiwi=3"))
         self.assertEqual(link.count(b"nx-kiwi=3"), 1)
+        with self.assertRaisesRegex(ValueError, "Wire requires Link"):
+            make(raw, None, False, False, nx_hardware=True, nx_preflight=True,
+                 nx_rails=True, nx_kiwi=True, nx_spmi=True, nx_wire=True, **opts)
+        wire = make(raw, None, False, False, nx_hardware=True, nx_preflight=True,
+                    nx_rails=True, nx_kiwi=True, nx_spmi=True, nx_link=True, nx_wire=True, **opts)
+        self.assertEqual(wire, link.replace(b"macOS - NX729J Link", b"macOS - NX729J Wire")
+                                   .replace(b"nx-kiwi=3", b"nx-kiwi=4"))
+        self.assertEqual(wire.count(b"nx-kiwi=4"), 1)
 
     def test_rm8_append_only_within_final_cluster(self):
         # Synthetic geometry and addon bytes. Override only the two input hashes.
@@ -726,6 +734,11 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         link = (b"_nx_usb_handoff", b"pages err=%x own=%x type=", b"usb st=%d off=%x reset=%x pipe=%x ref=%x")
         link_kernel = spmi_kernel + b"".join(k + b"\0" for k in link)
 
+        wire = (b"_nx_usb_wire", b"_sm8550_apps_smmu_lock", b"_sm8550_apps_smmu_unlock",
+                b"s4g first=%x second=%x checks=", b"wire st=%d aux=%x gsts=%x hw=",
+                b"fifo tx=%x/%x/%x rx=%x", b"sid st=%d cr=%x id=%x/%x/%x pick=")
+        wire_kernel = link_kernel + b"".join(k + b"\0" for k in wire)
+
         def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
             argv.extend(extra)
@@ -738,8 +751,8 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                                nx_plain_artwork, nx_preflight, nx_kiwi):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_kiwi, image in (kiwi_kernel, spmi_kernel, link_kernel))
-            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel, kiwi_kernel, spmi_kernel, link_kernel))
+            self.assertEqual(nx_kiwi, image in (kiwi_kernel, spmi_kernel, link_kernel, wire_kernel))
+            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel, kiwi_kernel, spmi_kernel, link_kernel, wire_kernel))
             self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel) or nx_preflight)
             self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
             if nx_plain_artwork:
@@ -773,6 +786,13 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-spmi", spmi_kernel)
         with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
             run("--pe-nx-link", link_kernel)
+        with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+            run("--pe-nx-wire", wire_kernel)
+        with self.assertRaisesRegex(ValueError, "Wire"):
+            run("--pe-nx-wire", link_kernel)
+        for marker in wire + link + spmi + kiwi + rails + checks + hardware_markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                run("--pe-nx-wire", wire_kernel.replace(marker, b"missing"))
         with self.assertRaisesRegex(ValueError, "Link"):
             run("--pe-nx-link", spmi_kernel)
         with self.assertRaisesRegex(ValueError, "Link"):

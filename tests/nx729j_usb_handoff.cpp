@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "NxUsbHandoff.h"
+#include "NxUsbWire.h"
+#include "NxUsbSelect.h"
 #include <assert.h>
 
 using namespace nx_usb;
@@ -61,14 +63,25 @@ using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapReadOnly = 4, kIOMapInhibitCache = 8;
 struct Window { volatile uint32_t *va; };
 static uint32_t gcc[nx_wcn::gccBytes / 4], refs[0x4000 / 4], dwc[0x4000 / 4];
-static unsigned scenario, maps, releases;
+static uint32_t scratch[0x4000 / 4], smmu[0xd0000 / 4];
+static unsigned scenario, maps, releases, acquired, dropped;
+static bool lock() { ++acquired; return scenario != 14; }
+static void unlock() { ++dropped; }
+static bool (*sm8550_apps_smmu_lock)() = lock;
+static void (*sm8550_apps_smmu_unlock)() = unlock;
+struct AppsSmmuLock {
+    bool locked = sm8550_apps_smmu_lock();
+    bool ready() const { return locked || !sm8550_apps_smmu_lock; }
+    ~AppsSmmuLock() { if (locked) sm8550_apps_smmu_unlock(); }
+};
 static bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags) {
     assert(!w.va && flags == (kIOMapInhibitCache | kIOMapReadOnly));
-    assert(!releases && maps < 3);
-    const uint64_t bases[] = {kGcc, 0x1fd4000, 0xa60c000};
-    uint32_t *const buffers[] = {gcc, refs, dwc};
-    assert(base == bases[maps] && size == (maps ? sizeof refs : sizeof gcc));
-    if (++maps == scenario) return false;
+    assert(!releases && maps < 5);
+    const uint64_t bases[] = {kGcc, 0x1fd4000, 0xa60c000, 0xa6f8000, 0x15000000};
+    uint32_t *const buffers[] = {gcc, refs, dwc, scratch, smmu};
+    assert(base == bases[maps] && size == (maps == 4 ? sizeof smmu : maps ? sizeof refs : sizeof gcc));
+    ++maps;
+    if ((maps <= 3 && maps == scenario) || (maps == 4 && scenario == 11) || (maps == 5 && scenario == 12)) return false;
     w.va = buffers[maps - 1];
     return true;
 }
@@ -87,8 +100,38 @@ static void worker() {
     if (scenario == 4) gcc[0x39068 / 4] = 0;
     if (scenario == 5) refs[0x1118 / 4] = 0;
     if (scenario == 6) dwc[0x704 / 4] = 0x80000000;
-    nxObserveUsb();
-    nxObserveUsb(); // latched once, including failures
+    if (scenario >= 7) {
+        dwc[0x120 / 4] = scenario == 10 ? 0x33310000 : 0x33313130;
+        dwc[0x140 / 4] = 0x4020400a;
+        dwc[0x14c / 4] = 0x10420086;
+        dwc[0x70c / 4] = scenario == 8 ? 0x400000 : 0xd2b8b4;
+        dwc[0x704 / 4] = scenario == 17 ? 0x80000000 : 0xf00000;
+        dwc[0x118 / 4] = scenario == 9;
+        for (unsigned i = 1; i < 9; ++i) dwc[fifoRegs[i] / 4] = i;
+        for (unsigned i = 0; i < 3; ++i) scratch[glueRegs[i] / 4] = i + 9;
+        if (scenario == 13) sm8550_apps_smmu_lock = nullptr;
+        if (scenario == 15) sm8550_apps_smmu_unlock = nullptr;
+        smmu[0] = 0x400; smmu[8] = 0x48000008; smmu[9] = 4; smmu[10] = 0x1022;
+        if (scenario == 16) smmu[0x800 / 4] = 0x80000040;
+        nxObserveUsb(true);
+        nxObserveUsb(false);
+        const int result[] = {2,-3,-3,-5,-1,2,2,2,2,2,-2};
+        const int sid[] = {2,0,0,0,0,-1,-1,-1,-1,-4,0};
+        assert(nx_usb_wire[0] == result[scenario - 7] && nx_usb_wire[13] == sid[scenario - 7]);
+        assert(nx_usb_handoff[0] == (scenario == 17 ? Active : Halted));
+        const unsigned want = scenario == 7 || scenario == 16 || scenario == 12 || scenario == 14 ? 5 :
+                              scenario == 11 || scenario == 13 || scenario == 15 ? 4 : 3;
+        assert(maps == want && releases == want - (scenario == 11 || scenario == 12));
+        assert(dropped == (scenario == 7 || scenario == 16) && acquired == dropped + (scenario == 14));
+        if (scenario == 7) {
+            const int32_t fields[] = {2,0,1,2,3,4,9,10,11,5,6,7,8,2,0x400,0x48000008,4,0x1022,0,1,1,0,0};
+            for (unsigned i = 0; i < 23; ++i) assert(nx_usb_wire[i] == fields[i]);
+        }
+        return;
+    }
+    nxObserveUsb(false);
+    nxObserveUsb(true); // latched once, including failures
+    assert(!nx_usb_wire[0]);
     if (scenario >= 1 && scenario <= 3) {
         assert(nx_usb_handoff[0] == ReadFailed && maps == scenario && releases == maps - 1);
     } else if (scenario == 4 || scenario == 5) {
@@ -105,8 +148,39 @@ static void worker() {
 
 int main(int argc, char **argv) {
     assert(argc == 2);
-    scenario = argv[1][0] - '0';
+    for (const char *p = argv[1]; *p; ++p) scenario = scenario * 10 + *p - '0';
     worker();
+    if (scenario == 7) {
+        unsigned calls = 0, failAt = 0, changeAt = 0;
+        const Report known{Halted,0xa00,0,7,3,0x33313130,0x102001,0x4020400a,0xf00000,0xd2b8b4,0x10420086};
+        auto read = [&](uint64_t pa, uint32_t &out) {
+            assert(!failAt || calls < failAt);
+            if (++calls == failAt) return false;
+            if (pa >= kGcc && pa < kGcc + sizeof gcc) out = gcc[(pa - kGcc) / 4];
+            else if (pa >= 0x1fd4000 && pa < 0x1fd8000) out = refs[(pa - 0x1fd4000) / 4];
+            else if (allowed(pa, gluePage, glueRegs)) out = scratch[(pa - gluePage) / 4];
+            else {
+                bool permitted = allowed(pa, dwcPage, fifoRegs);
+                for (auto &x : controller) if (pa == x.pa) permitted = true;
+                assert(permitted);
+                out = dwc[(pa - dwcPage) / 4];
+            }
+            if (calls == changeAt) out ^= 4;
+            return true;
+        };
+        dwc[0x110 / 4] = known.ctl;
+        assert(inspect(known, read).state == 2);
+        unsigned total = calls;
+        for (unsigned i = 1; i <= total; ++i) {
+            calls = 0; failAt = i;
+            assert(inspect(known, read).state == -1 && calls == i);
+        }
+        failAt = 0;
+        for (unsigned i = 1; i <= 12; ++i) {
+            calls = 0; changeAt = i + total / 2;
+            assert(inspect(known, read).state == -4);
+        }
+    }
     Trace good{};
     auto r = good.run();
     assert(r.state == Halted && good.regs == 12 && r.cap == 0x210005);

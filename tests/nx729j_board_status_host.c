@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[26], usb[11];
+    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[32], usb[11], wire[23];
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -28,6 +28,7 @@ static unsigned missing;
 #define nx_wifi_amss_status SAMPLE(12, amss)
 #define nx_wcn_spmi SAMPLE(13, spmi)
 #define nx_usb_handoff SAMPLE(14, usb)
+#define nx_usb_wire SAMPLE(15, wire)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -93,7 +94,7 @@ int main(void) {
     input.amss = 6008896;
     check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896", 0);
 #define KIWI BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896"
-    const int32_t spmi[26] = {1, 511, 0, 128, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x800001, 0x205,
+    const int32_t spmi[32] = {1, 511, 0, 128, 2, 1, 2, 3, 4, 5, 6, 7, 8, 0x800001, 0x205,
         0, 0x1d4, 0x301, 0x402, 0x303, 0x304, 0x305, 0x306, 0x407, 0x408, 0x1010};
     memcpy(input.spmi, spmi, sizeof spmi);
     check(KIWI "\nspmi st=1 ok=0 fail=0 en=0 reg=0 sel=0/0/0/0/0/0/0/0 clk=0/0", 0);
@@ -105,10 +106,30 @@ int main(void) {
     memcpy(input.usb, usb, sizeof usb);
     check(PAGES "\nusb st=1 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=80000000 status=0 cap=210005", 0);
     input.usb[0] = 2; input.usb[8] = 0; input.usb[9] = 0x400000;
-    check(PAGES "\nusb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=0 status=400000 cap=210005", 0);
+#define LINK PAGES "\nusb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=0 status=400000 cap=210005"
+    check(LINK, 0);
+    input.spmi[31] = 0x10003;
+    const int32_t wire[23] = {2, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -4, 0x400, 15, 16, 17,
+                              18, 19, 0, (int32_t)0x80000040, 19};
+    memcpy(input.wire, wire, sizeof wire);
+#define EXTRA "\nwire st=2 aux=10003 gsts=0 hw=2/3/4 evt=5 q=6/7/8" \
+              "\nfifo tx=9/a/b rx=c\nsid st=-4 cr=400 id=f/10/11 pick=18/19/0 match=80000040/13"
+    check(LINK EXTRA, 0);
+    input.spmi[26] = (int32_t)0x80800548; input.spmi[27] = (int32_t)0x81800548;
+    input.spmi[28] = 2; input.spmi[29] = 3;
+    check(LINK "\ns4g first=80800548 second=81800548 checks=2 err=3 last=0" EXTRA, 0);
+    input.spmi[29] = 0; input.spmi[30] = input.spmi[26];
+    check(LINK "\ns4g first=80800548 second=81800548 checks=2 err=0 last=80800548" EXTRA, 0);
+    missing = 15;
+    check(LINK, 0);
+    missing = 0;
+    input.wire[0] = 0;
+    check(LINK, 0);
+    input.wire[0] = 2;
     missing = 14;
     check(PAGES, 0);
     missing = 0;
+    input.wire[0] = 0;
     input.spmi[0] = -4; input.spmi[1] = 0x1ef; input.spmi[2] = 0x10; input.spmi[15] = 5 << 12;
     input.usb[0] = -2; input.usb[2] = 2; input.usb[4] = 0;
     input.usb[5] = input.usb[6] = input.usb[7] = input.usb[9] = input.usb[10] = 0;

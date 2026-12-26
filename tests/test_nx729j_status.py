@@ -25,12 +25,23 @@ CAPTURE = (b"kern.rm8: NX729J data writes=123 errors=0 read_errors=0\n"
            b"rails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1\n"
            b"gcc pcie=1/1 usb=2/2 reset=0 off=0 amss=6008896\n"
            b"spmi st=-4 ok=12d fail=d2 en=28 reg=28 sel=354/0/354/3c4/0/740/0/0 clk=800000/4\n")
-# Synthetic reports for the extended format.
 BASE = CAPTURE.split(b"spmi st=")[0]
+# Link hardware fields, with the same synthetic counters and no terminal prompt.
+LINK = (BASE + b"spmi st=-4 ok=1ef fail=10 en=ea reg=ea sel=354/708/354/3c4/0/740/380/4b0 clk=800000/4\n"
+        b"pages err=6000 own=100 type=1c11/4ae/1c11/1c11/1c11/1c11/4ad/4ad/1012\n"
+        b"usb st=2 off=a00 reset=0 pipe=7 ref=3 id=33313130 ctl=102001 hw=4020400a "
+        b"dev=f00000 status=d2b8b4 cap=10420086\n")
+# Synthetic reports for the extended format.
 SUCCESS = (BASE + b"spmi st=2 ok=1ff fail=0 en=3 reg=1 sel=354/708/0/0/0/0/0/0 clk=800001/205\n"
            b"pages err=0 own=102 type=301/407/1c03/2204/302/303/210a/401/1010\n")
 USB = (b"usb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 "
        b"dev=0 status=400000 cap=20e000\n")
+WIRE = b"wire st=2 aux=1a503 gsts=0 hw=0/1000000/400 evt=0 q=1/2/3\n"
+FIFO = b"fifo tx=8040/400020/600080 rx=140\n"
+SID = b"sid st=2 cr=400 id=48000040/20020020/1033 pick=0/2/3 match=0/20000\n"
+EXTRA = WIRE + FIFO + SID
+SKIPPED = (b"wire st=-5 aux=10000 gsts=0 hw=0/0/0 evt=0 q=0/0/0\n"
+           b"fifo tx=0/0/0 rx=0\nsid st=0 cr=0 id=0/0/0 pick=0/0/0 match=0/0\n")
 
 
 class BoardStatusReader(unittest.TestCase):
@@ -199,6 +210,114 @@ class BoardStatusReader(unittest.TestCase):
         for detail in ("EE0_APID", "page=1cf", "page=4c1", "page=4c3", "USB handoff"):
             self.assertNotIn(detail, text)
 
+    def test_link_hardware(self):
+        text = decode(LINK)
+        self.assertIn("SPMI partial", text)
+        self.assertIn("page=1cf en7=1 status7=1 selector=1800 type=0x04ae EE0_APID=0", text)
+        self.assertIn("page=6a4 unavailable (changed sample) type=0x1c11 EE0_APID=0", text)
+        self.assertIn("page=4c1 en7=1 status7=1 selector=896 type=0x04ad", text)
+        self.assertIn("page=4c3 en7=1 status7=1 selector=1200 type=0x04ad", text)
+        self.assertIn("route=mismatch enable=1 direction=0 vin=0 source=0 invert=0 pull=4", text)
+        self.assertIn("GHWPARAMS0 mode=2 dual-role (DRD)", text)
+        self.assertIn("Device mode RUN_STOP=0 DEVCTRLHLT=1", text)
+        self.assertIn("st=2 confirms controller halt only", text)
+        self.assertIn("endpoints IN=16 OUT=16 (includes EP0)", text)
+        self.assertIn("Single-port ACM endpoint counts sufficient", text)
+        self.assertNotIn("S4G first", text)
+
+    def test_s4g_changed_pair(self):
+        for second, change in ((b"81800354", "status"), (b"80000354", "enable"),
+                               (b"80800355", "selector"), (b"80800754", "selector"),
+                               (b"0", "status,enable,selector")):
+            row = b"s4g first=80800354 second=" + second + b" checks=2 err=0 last=80800355\n"
+            text = decode(LINK + row + EXTRA)
+            self.assertEqual(text, decode((LINK + row + EXTRA).replace(b"\n", b"\r\n")))
+            self.assertIn("page=6a4 unavailable (changed sample)", text)
+            self.assertIn(f"changed={change}\n", text)
+            self.assertIn("checks=2 err=0 matching pair last=0x80800355", text)
+            self.assertIn("Page remains unavailable. No voltage measurement", text)
+            self.assertNotIn("page=6a4 en7=", text)
+        raw = b"s4g first=1 second=0 checks=1 err=0 last=0\n"
+        self.assertIn("matching pair last=0x00000000", decode(LINK + raw + EXTRA))
+        self.assertIn("no recheck", decode(LINK + raw.replace(b"checks=1", b"checks=0") + EXTRA))
+        self.assertIn("err=6 changed sample", decode(LINK + raw.replace(b"err=0", b"err=6") + EXTRA))
+        denied = LINK.replace(b"pages err=6000", b"pages err=4000")
+        wrong = LINK.replace(b"pages err=6000", b"pages err=5000").replace(b"/1c11/1c11/4ad", b"/401/1c11/4ad")
+        timeout = (BASE + b"spmi st=-3 ok=f fail=10 en=a reg=a sel=354/708/354/3c4/0/0/0/0 clk=0/0\n"
+                   b"pages err=3000 own=0 type=1c11/4ae/1c11/1c11/1c11/0/0/0/0\n" + USB)
+        for frame, code, reason in ((timeout, 3, "observer timeout"), (denied, 4, "observer channel error"),
+                                    (wrong, 5, "wrong peripheral type")):
+            extension = SKIPPED.replace(b"aux=10000", b"aux=0") if code == 3 else EXTRA
+            text = decode(frame + raw.replace(b"err=0", f"err={code}".encode()) + extension)
+            self.assertIn(f"checks=1 err={code} {reason}", text)
+            self.assertNotIn("matching pair", text)
+
+    def test_bad_s4g(self):
+        row = b"s4g first=0 second=1 checks=1 err=0 last=2\n"
+        for old, new in ((b"first=0", b"first=1"), (b"second=1", b"second=100000000"),
+                         (b"checks=1", b"checks=3"), (b"checks=1", b"checks=0"), (b"checks=1", b"checks=-1"),
+                         (b"err=0", b"err=6"), (b"last=2", b"last=100000000"),
+                         (b"err=0 last=2", b"err=1 last=0"), (b"err=0 last=2", b"err=3 last=0"),
+                         (b"err=0 last=2", b"err=4 last=0"), (b"err=0 last=2", b"err=7 last=0")):
+            with self.subTest(bad=new), self.assertRaises(ValueError):
+                decode(LINK + row.replace(old, new) + EXTRA)
+        for bad in (LINK + row + row + EXTRA, SUCCESS + USB + row + SKIPPED, LINK.split(b"usb st=")[0] + row + EXTRA,
+                    LINK + b"s4g first=0 second=0 checks=0 err=0 last=0\n" + EXTRA, LINK + row + b"private",
+                    LINK + row, LINK + row + WIRE, LINK + row + WIRE + FIFO, LINK + EXTRA + row):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode(bad)
+
+    def test_wire_extension(self):
+        text = decode(LINK + EXTRA)
+        self.assertIn("USB wire stable samples", text)
+        self.assertIn("GPIO3 DTEST=0xa5 drive=0x03", text)
+        self.assertIn("QSCRATCH general=0x1 HS=0x2 SS=0x3", text)
+        self.assertIn("TX FIFO depths=64/32/128 words RAM=1024 words MDWIDTH=64 bits", text)
+        self.assertIn("USB SID 0x40 candidate found slot=0 bank=2 ASID=3. No reservation or DMA grant", text)
+        self.assertIn("RAM=256 words", decode(LINK + EXTRA.replace(b"hw=0/", b"hw=800000/")))
+        self.assertIn("unsupported core", decode(SUCCESS + USB + SKIPPED))
+        self.assertIn("controller halt unconfirmed", decode(
+            LINK.replace(b"usb st=2", b"usb st=1").replace(b"dev=f00000", b"dev=80000000")
+            + SKIPPED.replace(b"st=-5", b"st=-2")))
+        stopped = SKIPPED.replace(b"st=-5", b"st=-3")
+        self.assertIn("device idle unconfirmed", decode(LINK.replace(b"d2b8b4", b"52b8b4") + stopped))
+        self.assertIn("device idle unconfirmed", decode(LINK + stopped.replace(b"gsts=0", b"gsts=1")))
+        for stage, cause in ((-1, "mapping or read error"), (-4, "samples changed")):
+            text = decode(LINK + SKIPPED.replace(b"st=-5", f"st={stage}".encode()))
+            self.assertIn(cause, text)
+            self.assertIn("SID 0x40 not sampled", text)
+            self.assertNotIn("TX FIFO depths", text)
+
+    def test_sid_states(self):
+        empty = b"sid st=-1 cr=0 id=0/0/0 pick=0/0/0 match=0/0\n"
+        base = LINK + WIRE + FIFO
+        for stage, label in ((-1, "lock or mapping failure"), (-2, "read error"), (-3, "unsupported geometry")):
+            self.assertIn(label, decode(base + empty.replace(b"st=-1", f"st={stage}".encode())))
+        geometry = SID.split(b"pick=")[0]
+        for stage, label in ((-5, "no slot"), (-6, "no bank"), (-7, "no ASID")):
+            row = geometry.replace(b"st=2", f"st={stage}".encode()) + b"pick=0/0/0 match=0/0"
+            self.assertIn(label, decode(base + row))
+        taken = geometry.replace(b"st=2", b"st=-4")
+        self.assertIn("already matched slot=5", decode(base + taken + b"pick=5/4/0 match=80000040/4"))
+        self.assertIn("already matched slot=6", decode(base + taken + b"pick=6/0/0 match=80400000/10000"))
+        for bad in (b"pick=64/0/0 match=80000040/0", b"pick=5/3/0 match=80000040/4",
+                    b"pick=5/0/0 match=80000041/0", b"pick=5/0/0 match=40/0", b"pick=5/0/4 match=80000040/0"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode(base + taken + bad)
+
+    def test_reject_bad_wire_extension(self):
+        for extra in (WIRE, WIRE + FIFO, FIFO + WIRE + SID, EXTRA + b"private", EXTRA + SID, SKIPPED,
+                      WIRE + FIFO + SKIPPED.split(b"rx=0\n")[1], SKIPPED.split(b"sid st=")[0] + SID):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                decode(LINK + extra)
+        for old, new in ((b"wire st=2", b"wire st=0"), (b"aux=1a503", b"aux=0"), (b"aux=1a503", b"aux=20000"),
+                         (b"gsts=0", b"gsts=1"), (b"evt=0", b"evt=ffffffff"), (b"q=1/2/3", b"q=1/2"),
+                         (b"rx=140", b"rx=100000000"), (b"sid st=2", b"sid st=-8"), (b"cr=400", b"cr=0"),
+                         (b"1033", b"1036"), (b"pick=0", b"pick=64"), (b"pick=0/2", b"pick=0/1"),
+                         (b"pick=0/2", b"pick=0/31"), (b"0/2/3", b"0/2/256"), (b"match=0", b"match=1")):
+            with self.subTest(new=new), self.assertRaises(ValueError):
+                decode(LINK + EXTRA.replace(old, new))
+
     def test_pages(self):
         text = decode(SUCCESS)
         self.assertIn("page=1cf en7=1 status7=0 selector=1800 type=0x0407 EE0_APID=1", text)
@@ -246,6 +365,11 @@ class BoardStatusReader(unittest.TestCase):
         self.assertIn("Device mode RUN_STOP=0 DEVCTRLHLT=1", text)
         self.assertIn("endpoints IN=8 OUT=6 (includes EP0)", text)
         self.assertIn("USB ownership, DMA safety and enumeration are unverified", text)
+        self.assertIn("GHWPARAMS0 mode=0 device only", decode(SUCCESS + USB.replace(b"408002", b"408000")))
+        for count_in, count_out, fit in ((3, 3, "sufficient"), (2, 3, "insufficient"), (3, 2, "insufficient")):
+            cap = count_in << 18 | (count_in + count_out) << 12
+            row = USB.replace(b"20e000", f"{cap:x}".encode())
+            self.assertIn(f"Single-port ACM endpoint counts {fit}", decode(SUCCESS + row))
         for cap in (b"1", b"80400", b"441000", b"402000"):
             self.assertIn("endpoint counts unconfirmed", decode(SUCCESS + USB.replace(b"20e000", cap)))
         active = USB.replace(b"st=2", b"st=1")
@@ -256,6 +380,9 @@ class BoardStatusReader(unittest.TestCase):
         self.assertIn("clocks unavailable", text)
         self.assertIn("stopped=pipe resets=QMP AUX=1 COM_AUX=1 PIPE=0 mux=1", text)
         wrong = USB.replace(b"st=2", b"st=-5").replace(b"status=400000", b"status=0")
+        for mode, label in ((1, "host only"), (3, "reserved")):
+            row = wrong.replace(b"20e000", b"0").replace(b"408002", f"40800{mode}".encode())
+            self.assertIn(f"GHWPARAMS0 mode={mode} {label}", decode(SUCCESS + row))
         invalid = USB.replace(b"st=2", b"st=-4")
         bad_cap = invalid.replace(b"status=400000", b"status=0")
         unknown = unavailable.replace(b"st=-2 off=a80 reset=4 pipe=103 ref=0", b"st=-4 off=a00 reset=0 pipe=7 ref=3")

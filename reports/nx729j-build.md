@@ -229,15 +229,29 @@ SPMI 版第 2 项实测 `amss=6008896`，原厂 modem_a 无线固件已读出并
 
 [供电交叉检查](../package/NxWcnReadiness.h)在主机测试中将 SPMI 采样与独立的电源状态核对。EE0 所有权不能证明应用处理器的原始请求。L15B、S4G、L1E、L3E 均待核实，涉及 UFS 和 USB。原厂 S4G 请求为 1350 mV，主线 FT525 的 4 mV 档位对应 1352 mV。两者都不能直接当作本机原始选择值。原厂 [CNSS 电源处理](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/power.c#L475-L488) 解除的是消费者的请求，不能直接关闭共享供电。
 
-[51948070629](https://github.com/GZX0/nx729j-macos/actions/runs/51948070629) 使用 macos-15 ARM 构建 [df3cd88](https://github.com/GZX0/nx729j-macos/commit/df3cd880556b13399a97830c7a051f2d4a483ff5)。本机验证构建产物后合入 Adreno 固件，得到 71,274,496 字节的 Link 启动镜像。已独立解包核对 UEFI、DTB、ADT、FAT、原 Data 种子、完整内核、374 个附加文件和全部菜单参数。主机 158 项测试通过。尚未做 Link 真机验证。该镜像不包含后续独立开发的 USB 流映射，也不注册串口节点。
+[51948070629](https://github.com/GZX0/nx729j-macos/actions/runs/51948070629) 使用 macos-15 ARM 构建 [df3cd88](https://github.com/GZX0/nx729j-macos/commit/df3cd880556b13399a97830c7a051f2d4a483ff5)。本机验证构建产物后合入 Adreno 固件，得到 71,274,496 字节的 Link 启动镜像。已独立解包核对 UEFI、DTB、ADT、FAT、原 Data 种子、完整内核、374 个附加文件和全部菜单参数。主机 158 项测试通过。该镜像不包含后续独立开发的 USB 流映射，也不注册串口节点。
 
 此前 [51944068076](https://github.com/GZX0/nx729j-macos/actions/runs/51944068076) 因 ARM 构建机容量不足超时。[51945791251](https://github.com/GZX0/nx729j-macos/actions/runs/51945791251) 在 Intel 构建机上通过 Xcode 目标检查，但 Homebrew 未提供当时 LLVM、LLD 的 Intel macOS 预编译包，安装工具阶段已手动取消。尚未验证 Intel 交叉编译产物。
+
+Link 第 2 项已经在红魔 8 Pro 进入 macOS 桌面。原厂无线固件长度 6,008,896 字节，校验通过。PCIe0 和 PHY 仍为 1/1，下电。供电和时钟共九页，稳定读出八页，只有与 UFS VCCQ 共用的 S4G 两次读数不一致。S5G 和 S2G 仍未使能。L15B、L1E、L3E、S4E 和 S6G 的原始选择值依次为 1800、896、1200、964、1856。GPIO3 类型为 0x1012，归 EE0，仍配置为输入和下拉。仅凭这些值不能推断共享电源请求的归属。
+
+USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DWC_usb31 处于设备模式，已停机且空闲，输入和输出各有 16 个端点，含 EP0。单口 ACM 的端点数量够用。还没有证据表明 USB 已枚举、DMA 可用或有物理 VBUS。
+
+**Wire 版的第 2 项**
+
+`macOS - NX729J Wire` 使用 `nx-kiwi=4`，保持 `wifi=1 nx-rails=1 usb=0 adsp=0`。第 1、3 项保持原来配置。运行 `sysctl kern.rm8` 可一次取得两条路径的状态。只需最后从 `spmi` 到 `sid` 的几行，避免拍入其他窗口。新字段含义如下。
+
+- `s4g` 只在 S4G 初始同类型读数变化时出现。保留前两次的原始值，从高到低为状态、使能、选择值高字节及低字节。最多再读两对。总线超时即停止 SPMI 读取。后续一致仍保留首轮失败，不能把无效选择值解释成零伏。
+- `wire` 中的 `aux` 用第 16 位标记 GPIO3 双采样成功，低 16 位依次为 DTEST 和驱动配置。[设备状态检查](../package/NxUsbWire.h)只在已识别的 3.1 控制器已停机、空闲并具备所需端点时读取 GSTS、GHWPARAMS1/6/7、事件计数、三个 QSCRATCH 字段和 `fifo` 容量。重复读取并核对时钟。状态 2 仅表示两轮一致。内部会话标志无法证明线缆连接。
+- `sid` 只在 `wire st=2` 后检查，要求实际取得共享锁。[选择器](../package/NxUsbSelect.h)检查红魔 USB 流 0x40 是否已被精确匹配或掩码覆盖。状态 2 表示发现可供后续复核的槽、上下文和 ASID，−1 至 −7 依次表示锁或映射失败、读取失败、硬件布局不符、已有匹配、缺槽、缺上下文、缺 ASID。释放锁即放弃候选。没有预留资源、编程页表或改动现有路由。
+
+该配置不写 PMIC 配置、不启用射频、不启动 USB 串口，不会建立 SSH 连接。
 
 **Link 版的真机步骤**
 
 选择第 2 项 `macOS - NX729J Link`，进桌面后用 `sysctl kern.rm8` 读取最后四行 `gcc`、`spmi`、`pages`、`usb`。无需 sudo、重置 Data、切换 PE 或重新开启远程登录。第 1、3 项均关闭无线和 USB 探测。该版的第二项参数为 `wifi=1 nx-rails=1 nx-kiwi=3 usb=0 adsp=0`。只读硬件寄存器也可能触发总线异常。
 
-依据 [S23 同代 PMIC 读数](https://github.com/MahanYTT/s23-windows-11/blob/11249a83ab560a87d3260068455cb22ccbd30584/docs/archive/PCIE0_PROBE_AUDIT.md#L48-L60) 和 [一加项目的 LDO 选页](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3/UsbCold.h#L119-L135)，将 L15B/L1E/L3E 的候选改为 1cf/4c1/4c3。保留 S4G 6a4。新版 `pages` 的顺序为 `6a7 1cf 69e 4a4 6a4 6aa 4c1 4c3 0ba`。每页三位错误码从最低位开始排列，1 缺映射、2 映射重复、3 超时、4 通道错误、5 类型错误、6 读数变化。4 包括失败、拒绝、丢弃。另有 EE0 归属掩码和类型/子类型。`scripts/nx729j-status.py` 可解析旧报告和新版 10、11 行格式。
+依据 [S23 同代 PMIC 读数](https://github.com/MahanYTT/s23-windows-11/blob/11249a83ab560a87d3260068455cb22ccbd30584/docs/archive/PCIE0_PROBE_AUDIT.md#L48-L60) 和 [一加项目的 LDO 选页](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3/UsbCold.h#L119-L135)，将 L15B/L1E/L3E 的候选改为 1cf/4c1/4c3。保留 S4G 6a4。新版 `pages` 的顺序为 `6a7 1cf 69e 4a4 6a4 6aa 4c1 4c3 0ba`。每页三位错误码从最低位开始排列，1 缺映射、2 映射重复、3 超时、4 通道错误、5 类型错误、6 读数变化。4 包括失败、拒绝、丢弃。另有 EE0 归属掩码和类型/子类型。`scripts/nx729j-status.py` 可解析旧报告及 10、11、14、15 行格式。
 
 [USB 交接采样](../package/NxUsbHandoff.h)检查 GCC、复位、PIPE 和参考时钟，连续两次满足条件才映射 DWC3 核心。仅读身份和模式，确认设备模式后再读端点能力、设备控制和状态。状态 −1 至 −5 依次为读取失败、时钟或复位条件未满足、采样变化、核心或能力值异常、角色或软复位不符。1 表示未确认停机，2 表示已停机。末尾 `cap` 为 GHWPARAMS3，端点数含 EP0。状态 2 也不能单独证明可接管。
 

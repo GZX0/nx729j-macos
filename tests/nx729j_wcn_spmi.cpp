@@ -10,6 +10,7 @@ constexpr uint16_t ppids[] = {0x6a7, 0x1cf, 0x69e, 0x4a4, 0x6a4, 0x6aa, 0x4c1, 0
 constexpr int ids[] = {0, 44, 6, 508, 4, 103, 16, 66, 767};
 constexpr unsigned railRegs[] = {4, 5, 8, 0x46, 0x40, 0x41};
 constexpr unsigned pinRegs[] = {4, 5, 0x46, 0x40, 0x41, 0x42, 0x44};
+constexpr unsigned pinDetail[] = {4, 5, 0x46, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45};
 
 struct Arb {
     uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{};
@@ -21,6 +22,8 @@ struct Arb {
     unsigned injectPage = 9, injectRead = 0;
     int rc = 0;
     uint8_t flip = 0;
+    uint8_t s4gFlip[36]{};
+    bool detailed = false;
 
     void map(unsigned apid, unsigned ppid, unsigned ee) {
         // Unrelated bits in both registers must not affect matching.
@@ -52,20 +55,30 @@ struct Arb {
             assert(logs < 9 && id >= 0 && id < 768 && dst);
             assert(((core[0x2000 / 4 + id] >> 8) & 0xfff) == ppids[logs]);
             const unsigned n = calls[logs]++;
-            const unsigned width = logs == 8 ? 7 : 6;
-            assert(n < width * 2 && reg < sizeof regs[0]);
-            assert(reg == (logs == 8 ? pinRegs : railRegs)[n % width]);
+            const unsigned width = logs == 8 ? (detailed ? 9 : 7) : 6;
+            assert(n < (detailed && logs == 4 ? 36 : width * 2) && reg < sizeof regs[0]);
+            assert(reg == (logs == 8 ? (detailed ? pinDetail : pinRegs) : railRegs)[n % width]);
             *dst = regs[logs][reg];
+            if (logs == 4) *dst ^= s4gFlip[n];
             if (injectPage != logs || injectRead != n) return 0;
             *dst ^= flip;
             return rc;
         };
         auto log = [&](unsigned page, int id, unsigned err, const Reading &r) {
             assert(logs < 9 && page == ppids[logs]);
-            if (err) assert(!r.raw() && !r.pull && !r.source);
+            if (err) assert(!r.raw() && !r.pull && !r.source && !r.dtest && !r.drive);
             replies[logs++] = {id, err, r};
         };
-        const int status = observe(bus, read, log, out);
+        const int status = detailed ? observe(bus, read, log, out, true) : observe(bus, read, log, out);
+        if (!detailed || !(out.valid & 0x100)) assert(!out.gpioAux);
+        else assert(out.gpioAux == (0x10000u | uint32_t(regs[8][0x43]) << 8 | regs[8][0x45]));
+        if (!detailed || calls[4] <= 12) {
+            assert(!out.s4gFirst && !out.s4gSecond && !out.s4gChecks && !out.s4gError && !out.s4gLast);
+        } else {
+            assert(out.s4gFirst != out.s4gSecond && out.s4gChecks == (calls[4] - 1) / 12);
+            assert(out.failed & 0x10);
+            assert(!((out.valid | out.enabled | out.regulated) & 0x10) && !out.selector[4]);
+        }
         uint32_t selected = 0;
         for (unsigned i = 0; i < 9; ++i) {
             assert(out.kinds[i] == replies[i].sample.kind);
@@ -94,7 +107,8 @@ struct Arb {
             if (!(valid & (1u << n))) assert(!out.selector[n]);
         }
         if (!(valid & 0x100)) assert(!out.clock && !out.clockMux);
-        for (unsigned n = i + 1; n < 9; ++n) assert(calls[n] == (timeout ? 0u : n == 8 ? 14u : 12u));
+        for (unsigned n = i + 1; n < 9; ++n)
+            assert(calls[n] == (timeout ? 0u : n == 8 ? (detailed ? 18u : 14u) : 12u));
     }
 };
 
@@ -220,6 +234,123 @@ static void faults() {
     assert(partial.out.kinds[6] == 0x040b && partial.out.kinds[7] == 0x100b);
 }
 
+static void s4gDetail() {
+    // Replay the Link masks and types with synthetic bytes for the unknown
+    // S4G transition. Even a later equal, enabled pair cannot qualify S4G.
+    Arb link;
+    link.detailed = true;
+    constexpr uint16_t kind[] = {0x1c11, 0x4ae, 0x1c11, 0x1c11, 0x1c11, 0x1c11, 0x4ad, 0x4ad, 0x1012};
+    constexpr uint16_t sel[] = {0x354, 0x708, 0x354, 0x3c4, 0x321, 0x740, 0x380, 0x4b0};
+    link.map(ids[0], ppids[0], 1);
+    for (unsigned i = 0; i < 9; ++i) {
+        auto *r = link.regs[i];
+        r[4] = uint8_t(kind[i] >> 8); r[5] = uint8_t(kind[i]);
+        if (i == 8) break;
+        r[8] = r[0x46] = (0xfa & (1 << i)) ? 0x80 : 0;
+        r[0x40] = uint8_t(sel[i]); r[0x41] = uint8_t(sel[i] >> 8);
+    }
+    link.regs[8][0x40] = link.regs[8][0x44] = 0;
+    link.regs[8][0x42] = 4;
+    link.s4gFlip[8] = 0x80;
+    assert(link.run() == -4 && link.out.valid == 0x1ef && link.out.failed == 0x10);
+    assert(link.out.enabled == 0xea && link.out.regulated == 0xea && link.out.owned == 0x100);
+    assert(link.out.clock == 0x800000 && link.out.clockMux == 4 && link.out.errors == 0x6000);
+    for (unsigned i = 0; i < 8; ++i) assert(link.out.selector[i] == (i == 4 ? 0 : sel[i]));
+    assert(!memcmp(link.out.kinds, kind, sizeof kind));
+    assert(link.out.s4gFirst == 0x80800321 && link.out.s4gSecond == 0x00800321);
+    assert(link.calls[4] == 24 && !link.out.s4gError && link.out.s4gLast == 0x80800321);
+
+    Arb stable;
+    stable.detailed = true;
+    assert(stable.run() == 2 && stable.calls[4] == 12);
+    for (unsigned n = 6; n < 12; ++n) {
+        Arb a;
+        a.detailed = true;
+        a.s4gFlip[n] = n == 6 ? 0x1c ^ 3 : 1;
+        a.failed(4, Changed, n < 8 ? 8 : 24);
+        if (n < 8) continue;
+        constexpr unsigned shift[] = {24, 16, 0, 8};
+        assert(a.out.s4gFirst == 0x7f011584 && a.out.s4gSecond == (0x7f011584 ^ (1u << shift[n - 8])));
+        assert(!a.out.s4gError && a.out.s4gLast == a.out.s4gFirst);
+    }
+    Arb other;
+    other.detailed = true;
+    other.injectPage = 3; other.injectRead = 8; other.flip = 1;
+    other.failed(3, Changed, 12);
+
+    // Change both pairs differently. Preserve the original mismatch even
+    // if the third pair agrees on a new value or terminates on a fault.
+    auto prepare = [](Arb &a) {
+        a.detailed = true;
+        a.s4gFlip[10] = 0xff;
+        a.s4gFlip[21] = 1;
+    };
+    auto original = [](const Arb &a) {
+        assert(a.out.s4gFirst == 0x7f011584 && a.out.s4gSecond == 0x7f01157b);
+    };
+    Arb settled;
+    prepare(settled);
+    settled.s4gFlip[29] = settled.s4gFlip[35] = 0xff;
+    settled.failed(4, Changed, 36);
+    original(settled);
+    assert(!settled.out.s4gError && settled.out.s4gLast == 0x7f01ea84);
+    Arb changing;
+    prepare(changing);
+    changing.s4gFlip[35] = 1;
+    changing.failed(4, Changed, 36);
+    original(changing);
+    assert(changing.out.s4gError == Changed && !changing.out.s4gLast);
+
+    for (unsigned n = 12; n < 36; ++n) {
+        for (int rc = 1; rc <= 2; ++rc) {
+            Arb a;
+            prepare(a);
+            a.injectPage = 4; a.injectRead = n; a.rc = rc;
+            const unsigned err = rc == 1 ? Timeout : Denied;
+            a.failed(4, err, n + 1);
+            original(a);
+            assert(a.out.s4gError == err && !a.out.s4gLast);
+        }
+        if (n % 6) continue;
+        for (unsigned mode = 0; mode < 3; ++mode) {
+            Arb a;
+            prepare(a);
+            if (mode == 0) a.s4gFlip[n] = 0x1c ^ 4;
+            if (mode == 1) a.s4gFlip[n] = 0x1c ^ 3;
+            if (mode == 2) a.s4gFlip[n + 1] = 1;
+            const unsigned err = mode ? Changed : WrongType;
+            a.failed(4, err, n + 2);
+            original(a);
+            assert(a.out.s4gError == err && !a.out.s4gLast);
+        }
+    }
+}
+
+static void gpioDetail() {
+    Arb stable;
+    stable.detailed = true;
+    stable.regs[8][0x43] = 0x85;
+    stable.regs[8][0x45] = 0xca;
+    assert(stable.run() == 2 && stable.calls[8] == 18 && stable.out.gpioAux == 0x185ca);
+    assert(stable.out.clock == 0x800001 && stable.out.clockMux == 0x205);
+    Arb zeros;
+    zeros.detailed = true;
+    assert(zeros.run() == 2 && zeros.out.gpioAux == 0x10000);
+    for (unsigned n = 0; n < 18; ++n) {
+        for (int rc = 1; rc <= 2; ++rc) {
+            Arb a;
+            a.detailed = true;
+            a.injectPage = 8; a.injectRead = n; a.rc = rc;
+            a.failed(8, rc == 1 ? Timeout : Denied, n + 1);
+        }
+        if (n < 9) continue;
+        Arb a;
+        a.detailed = true;
+        a.injectPage = 8; a.injectRead = n; a.flip = 1;
+        a.failed(8, n == 9 ? WrongType : Changed, n <= 10 ? 11 : 18);
+    }
+}
+
 static void observerChannel() {
     // Last APID, with canaries around every observer register. The only
     // writable word is the observer command, never a PMIC data register.
@@ -242,7 +373,8 @@ static void observerChannel() {
 }
 
 // Run the actual WifiProbe.cpp entry point too. The only writable map is
-// the observer aperture. Give each APID a fixed synthetic one-byte reply.
+// the observer aperture. Give each APID a fixed synthetic one-byte reply
+// except when varying the S4G status byte to check the publication order.
 namespace worker {
 using IOOptionBits = unsigned;
 constexpr unsigned kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
@@ -266,10 +398,21 @@ static void release(Window &w) {
     w.va = nullptr;
 }
 static void IOLog(const char *, ...) { ++logs; }
+static bool varyStatus;
+static unsigned statusReads;
+static auto br_read8 = [](volatile uint32_t *base, const br_arbiter *arb, int id, uint8_t reg, uint8_t *value) {
+    const int rc = ::br_read8(base, arb, id, reg, value);
+    if (!rc && varyStatus && id == ids[4] && reg == 8) {
+        ++statusReads;
+        if (statusReads == 2) *value ^= 0x80;
+        if (statusReads > 2) *value ^= 0x40;
+    }
+    return rc;
+};
 #include "SpmiWorker.inc"
 
 static void exercise() {
-    static_assert(sizeof nx_wcn_spmi / sizeof *nx_wcn_spmi == 26, "SPMI publication layout");
+    static_assert(sizeof nx_wcn_spmi / sizeof *nx_wcn_spmi == 32, "SPMI publication layout");
     for (failAt = 0; failAt <= 3; ++failAt) {
         maps = releases = logs = 0;
         for (auto &v : nx_wcn_spmi) v = 0;
@@ -277,11 +420,11 @@ static void exercise() {
             obs[8 * ids[i] + 2] = 1;
             obs[8 * ids[i] + 6] = board.regs[i][4];
         }
-        nxObserveSpmi();
-        nxObserveSpmi();  // a published result is final, including failures
+        nxObserveSpmi(false);
+        nxObserveSpmi(true);  // a published result is final, including failures
         if (failAt) {
             assert(maps == failAt && releases == failAt - 1 && !logs && nx_wcn_spmi[0] == -1);
-            for (unsigned i = 1; i < 26; ++i) assert(!nx_wcn_spmi[i]);
+            for (unsigned i = 1; i < 32; ++i) assert(!nx_wcn_spmi[i]);
         } else {
             assert(maps == 3 && releases == 3 && logs == 9);
             assert(nx_wcn_spmi[0] == 2 && nx_wcn_spmi[1] == 0x1ff);
@@ -290,17 +433,35 @@ static void exercise() {
             assert(nx_wcn_spmi[13] == 0x101010 && nx_wcn_spmi[14] == 0x1010);
             assert(!nx_wcn_spmi[15] && nx_wcn_spmi[16] == 0x101);
             for (unsigned i = 0; i < 9; ++i) assert(nx_wcn_spmi[17 + i] == 0x101 * board.regs[i][4]);
+            for (unsigned i = 26; i < 32; ++i) assert(!nx_wcn_spmi[i]);
         }
     }
+    varyStatus = true;
+    for (unsigned detail = 0; detail < 2; ++detail) {
+        maps = releases = logs = failAt = statusReads = 0;
+        for (auto &v : nx_wcn_spmi) v = 0;
+        nxObserveSpmi(detail != 0);
+        assert(logs == 9 && releases == 3 && nx_wcn_spmi[0] == -4);
+        assert(nx_wcn_spmi[1] == 0x1ef && nx_wcn_spmi[2] == 0x10 && !nx_wcn_spmi[9]);
+        assert(nx_wcn_spmi[15] == 0x6000 && statusReads == (detail ? 4 : 2));
+        if (detail) {
+            assert(nx_wcn_spmi[26] == 0x1c1c1c1c && uint32_t(nx_wcn_spmi[27]) == 0x9c1c1c1c);
+            assert(nx_wcn_spmi[28] == 1 && !nx_wcn_spmi[29] && nx_wcn_spmi[30] == 0x5c1c1c1c);
+            assert(nx_wcn_spmi[31] == 0x11010);
+        } else {
+            for (unsigned i = 26; i < 32; ++i) assert(!nx_wcn_spmi[i]);
+        }
+    }
+    varyStatus = false;
     maps = releases = logs = failAt = 0;
     for (auto &v : nx_wcn_spmi) v = 0;
     obs[8 * ids[0] + 6] = 0x10;  // wrong type, EE0 APID
     obs[8 * ids[4] + 2] = 0;     // timeout, no later page may be touched
-    nxObserveSpmi();
+    nxObserveSpmi(true);
     assert(logs == 5 && releases == 3 && nx_wcn_spmi[0] == -3);
     assert(nx_wcn_spmi[15] == (WrongType | Timeout << 12) && nx_wcn_spmi[16] == 1);
     assert(nx_wcn_spmi[17] == 0x1010 && nx_wcn_spmi[18] == 0x0404);
-    for (unsigned i = 21; i < 26; ++i) assert(!nx_wcn_spmi[i]);
+    for (unsigned i = 21; i < 32; ++i) assert(!nx_wcn_spmi[i]);
 }
 } // namespace worker
 
@@ -310,6 +471,8 @@ int main() {
     valid();
     types();
     faults();
+    s4gDetail();
+    gpioDetail();
     observerChannel();
     worker::exercise();
     return 0;

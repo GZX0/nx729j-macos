@@ -7,7 +7,7 @@ import sys
 
 # BootDiagExport.c nx_board_status, AdspProbe.cpp survey and WifiProbe.cpp
 # nxWcnThread. Limit the read before decoding, including the sysctl prefix.
-LIMIT = 1024
+LIMIT = 1536
 DEC = r"(0|[1-9][0-9]{0,19})"
 INT = r"(0|-?[1-9][0-9]{0,9})"
 HEX = r"([0-9a-fA-F]{1,8})"
@@ -133,7 +133,31 @@ PAGE_ERRORS = ("", "missing APID", "ambiguous APID", "observer timeout",
                "observer channel error", "wrong peripheral type", "changed sample")
 
 
-def page_details(line, stage, ok, fail):
+def s4g_details(line, page_error, kind):
+    match = re.fullmatch(rf"s4g first={HEX} second={HEX} checks=([0-2]) err=([03456]) last={HEX}", line)
+    if not match:
+        raise ValueError("invalid S4G report")
+    first, second, last = (int(match[i], 16) for i in (1, 2, 5))
+    checks, error = int(match[3]), int(match[4])
+    # A later matching pair cannot replace the original Changed result.
+    # Timeout and channel errors retain the type from the first complete pair.
+    if (first == second or page_error != (error or 6)
+            or (not checks and error) or ((error or not checks) and last)
+            or (error in (3, 4) and not kind)):
+        raise ValueError("inconsistent S4G report")
+    fields = (("status", 0xff000000), ("enable", 0xff0000), ("selector", 0xffff))
+    changed = ",".join(name for name, mask in fields if (first ^ second) & mask)
+    if not checks:
+        result = "no recheck"
+    elif error:
+        result = PAGE_ERRORS[error]
+    else:
+        result = f"matching pair last=0x{last:08x}"
+    return (f"S4G first=0x{first:08x} second=0x{second:08x} changed={changed}\n"
+            f"S4G checks={checks} err={error} {result}. Page remains unavailable. No voltage measurement.")
+
+
+def page_details(line, stage, ok, fail, recheck=None):
     match = re.fullmatch(rf"pages err={HEX} own={HEX} type=" + "/".join([HEX] * len(PAGES)), line)
     if not match or stage == 1:
         raise ValueError("invalid SPMI pages report")
@@ -161,10 +185,12 @@ def page_details(line, stage, ok, fail):
             raise ValueError("inconsistent SPMI page")
         reason = f" ({PAGE_ERRORS[code]})" if code else ""
         details.append(f"{reason} type=0x{kind:04x} EE0_APID={owned >> i & 1}")
+        if PAGES[i] == "6a4" and recheck is not None:
+            details[-1] += "\n" + s4g_details(recheck, code, kind)
     return details
 
 
-def spmi(line, wcn_stage, pages=None):
+def spmi(line, wcn_stage, pages=None, recheck=None):
     form = (rf"spmi st={INT} ok={HEX} fail={HEX} en={HEX} reg={HEX} sel="
             + "/".join([HEX] * 8) + rf" clk={HEX}/{HEX}")
     match = re.fullmatch(form, line)
@@ -186,7 +212,7 @@ def spmi(line, wcn_stage, pages=None):
         raise ValueError("inconsistent SPMI fields")
     lines = [f"SPMI {states[stage]} (candidate pages only, AP votes unknown)"]
     ids = LEGACY_PAGES if pages is None else PAGES
-    details = [""] * len(ids) if pages is None else page_details(pages, stage, ok, fail)
+    details = [""] * len(ids) if pages is None else page_details(pages, stage, ok, fail, recheck)
     for i, (page, detail) in enumerate(zip(ids, details)):
         if ok & (1 << i):
             if i == 8:
@@ -203,10 +229,97 @@ def spmi(line, wcn_stage, pages=None):
                 lines.append(f"page={page} en7={en >> i & 1} status7={reg >> i & 1} selector={values[i]}{detail}")
         elif fail & (1 << i):
             lines.append(f"page={page} unavailable{detail}")
+    return "\n".join(lines), bool(ok & 0x100)
+
+
+def sid(line, inspected):
+    form = (rf"sid st={INT} cr={HEX} id={HEX}/{HEX}/{HEX} "
+            rf"pick={DEC}/{DEC}/{DEC} match={HEX}/{HEX}")
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid SID report")
+    stage = int(match[1])
+    cr, id0, id1, id2, smr, s2cr = (int(match[i], 16) for i in (2, 3, 4, 5, 9, 10))
+    slot, bank, asid = (int(match[i]) for i in (6, 7, 8))
+    states = {0: "not sampled", 2: "candidate found", -1: "lock or mapping failure", -2: "read error",
+              -3: "unsupported geometry", -4: "already matched", -5: "no slot", -6: "no bank", -7: "no ASID"}
+    if stage not in states or bool(stage) != inspected:
+        raise ValueError("invalid SID state")
+    # Mirror NxUsbSelect.h. A matching SMR owns the SID even for a
+    # bypass or fault route. No table or DMA addresses are exported.
+    slots, banks, s2 = id0 & 255, id1 & 255, id1 >> 16 & 255
+    pages = 1 << ((id1 >> 28 & 7) + 1)
+    geometry = ((cr & 0x409) == 0x400 and (id0 & 0x4c000100) == 0x48000000 and not id1 >> 31
+                and id2 & 0x1000 and (id2 & 15) < 6 and (id2 >> 4 & 15) < 6
+                and 0 < slots <= 128 and 3 <= banks <= 128 and s2 <= banks and pages + banks <= 0xd0)
+    if ((stage in (0, -1) and any((cr, id0, id1, id2))) or (stage == -3 and geometry)
+            or (stage in (2, -4, -5, -6, -7) and not geometry)):
+        raise ValueError("inconsistent SMMU geometry")
+    text = f"USB SID 0x40 {states[stage]}"
+    if stage == 2:
+        if (slot >= slots or not max(1, s2) <= bank < banks - 1 or not 1 <= asid <= 255
+                or smr or s2cr not in (0, 0x20000)):
+            raise ValueError("invalid SID candidate")
+        text += f" slot={slot} bank={bank} ASID={asid}. No reservation or DMA grant."
+    elif stage == -4:
+        cb = s2cr & 255
+        translated = not (s2cr & 0x30000) and cb < banks
+        if (slot >= slots or asid or not smr & 0x80000000 or (smr ^ 0x40) & 0x7fff & ~(smr >> 16)
+                or bank != (cb if translated else 0)):
+            raise ValueError("invalid SID match")
+        text += f" slot={slot} SMR=0x{smr:08x} S2CR=0x{s2cr:08x}"
+        if translated:
+            text += f" bank={bank}"
+    elif any((slot, bank, asid, smr, s2cr)):
+        raise ValueError("unexpected SID selection")
+    return text
+
+
+def wire(rows, gpio, usb_state, core, status, hw, fits):
+    form = (rf"wire st={INT} aux={HEX} gsts={HEX} hw={HEX}/{HEX}/{HEX} "
+            rf"evt={HEX} q={HEX}/{HEX}/{HEX}")
+    match = re.fullmatch(form, rows[0])
+    fifo = re.fullmatch(rf"fifo tx={HEX}/{HEX}/{HEX} rx={HEX}", rows[1])
+    if not match or not fifo:
+        raise ValueError("invalid wire or FIFO report")
+    stage = int(match[1])
+    aux, gsts, hw1, hw6, hw7, events, general, hs, ss = (int(v, 16) for v in match.groups()[1:])
+    tx0, tx1, tx2, rx = (int(v, 16) for v in fifo.groups())
+    states = {2: "stable samples", -1: "mapping or read error", -2: "controller halt unconfirmed",
+              -3: "device idle unconfirmed", -4: "samples changed", -5: "unsupported core or endpoints"}
+    if stage not in states or (aux >> 16 != 1 if gpio else aux != 0):
+        raise ValueError("invalid wire state or GPIO3 data")
+    # NxUsbWire.h accesses the second set of registers only for the
+    # observed USB 3.1 core, halted, with DSTS.COREIDLE set.
+    registers = (gsts, hw1, hw6, hw7, events, tx0, tx1, tx2, rx, general, hs, ss)
+    if usb_state != 2:
+        valid = stage == -2 and not any(registers)
+    elif core != 0x33313130 or not fits:
+        valid = stage == -5 and not any(registers)
+    elif not status & (1 << 23):
+        valid = stage == -3 and not any(registers)
+    elif stage == -3:
+        valid = gsts != 0xffffffff and gsts & 3 and not any(registers[1:])
+    else:
+        valid = stage == -1 or (stage in (2, -4) and not gsts & 3 and 0xffffffff not in registers)
+    if not valid:
+        raise ValueError("inconsistent wire sample")
+    lines = [f"USB wire {states[stage]} st={stage}"]
+    if aux:
+        lines.append(f"GPIO3 DTEST=0x{aux >> 8 & 255:02x} drive=0x{aux & 255:02x}")
+    if stage == 2:
+        # DWC_usb31 GTXFIFOSIZ bit 15 is TXFRAMNUM, not a depth bit.
+        depths = "/".join(str(tx & 0x7fff) for tx in (tx0, tx1, tx2))
+        ram = hw6 >> 16 if hw1 & (1 << 23) else hw7 & 0xffff
+        lines.append(f"GSTS=0x{gsts:x} GEVNTCOUNT=0x{events:x} QSCRATCH general=0x{general:x} "
+                     f"HS=0x{hs:x} SS=0x{ss:x}")
+        lines.append(f"TX FIFO depths={depths} words RAM={ram} words MDWIDTH={hw >> 8 & 255} bits "
+                     f"RX=0x{rx:x}. Inherited values only.")
+    lines.append(sid(rows[2], stage == 2))
     return "\n".join(lines)
 
 
-def usb(line):
+def usb(line, extension=(), gpio=False):
     # NxUsbHandoff.h samples the clocks independently of the GCC row.
     form = (rf"usb st={INT} off={HEX} reset={HEX} pipe={HEX} ref={HEX} id={HEX} "
             rf"ctl={HEX} hw={HEX} dev={HEX} status={HEX} cap={HEX}")
@@ -253,14 +366,27 @@ def usb(line):
     if sampled:
         lines.append(f"DWC3 id=0x{core:08x} ctl=0x{ctl:x} hw=0x{hw:x} dev=0x{dev:x} "
                      f"status=0x{status:x} cap=0x{cap:x}")
+        if hw not in (0, 0xffffffff):
+            # Linux drivers/usb/dwc3/core.h GHWPARAMS0_MODE describes the
+            # hardware configuration. GCTL separately selects the active role.
+            modes = ("device only", "host only", "dual-role (DRD)", "reserved")
+            lines.append(f"GHWPARAMS0 mode={hw & 3} {modes[hw & 3]}")
+    total, ep_in = cap >> 12 & 0x3f, cap >> 18 & 0x1f
+    ep_out = total - ep_in
+    fits = 3 <= ep_in <= 16 and 3 <= ep_out <= 16
     if state > 0:
         lines.append(f"Device mode RUN_STOP={run} DEVCTRLHLT={halt}")
-        total, ep_in = cap >> 12 & 0x3f, cap >> 18 & 0x1f
-        ep_out = total - ep_in
+        if state == 2:
+            lines.append("st=2 confirms controller halt only. ACM traffic remains untested.")
         if 1 <= ep_in <= 16 and 1 <= ep_out <= 16:
             lines.append(f"GHWPARAMS3 endpoints IN={ep_in} OUT={ep_out} (includes EP0)")
+            # NxUsbDma.h checks both directions through bulk endpoint 2.
+            fit = "sufficient" if fits else "insufficient"
+            lines.append(f"Single-port ACM endpoint counts {fit} (minimum IN=3 OUT=3). FIFO capacity unverified.")
         else:
             lines.append("GHWPARAMS3 endpoint counts unconfirmed")
+    if extension:
+        lines.append(wire(extension, gpio, state, core, status, hw, fits))
     lines.append("USB ownership, DMA safety and enumeration are unverified.")
     return "\n".join(lines)
 
@@ -269,8 +395,9 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if not len(ROWS) <= len(lines) <= len(ROWS) + 6:
-        raise ValueError("expected five to eleven lines")
+    extension = lines[len(ROWS) + 6:]
+    if len(lines) < len(ROWS) or len(extension) not in (0, 3, 4):
+        raise ValueError("incomplete or unexpected report")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -322,9 +449,11 @@ def decode(data):
             if not separator:
                 raise ValueError("missing Kiwi status")
             pages = lines[len(ROWS) + 4] if len(lines) >= len(ROWS) + 5 else None
-            report.append(spmi(lines[len(ROWS) + 3], w, pages))
-        if len(lines) == len(ROWS) + 6:
-            report.append(usb(lines[-1]))
+            recheck = extension.pop(0) if len(extension) == 4 else None
+            sample, gpio = spmi(lines[len(ROWS) + 3], w, pages, recheck)
+            report.append(sample)
+            if len(lines) >= len(ROWS) + 6:
+                report.append(usb(lines[len(ROWS) + 5], extension, gpio))
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")
