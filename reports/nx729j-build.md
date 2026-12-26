@@ -33,6 +33,9 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 | `--pe-nx-landscape ../a740_zap.mbn --nx-fullscreen` | macOS - large landscape | 用同一横屏内核，仅从 Apple 设备树移除屏幕开孔属性。三种模式共用该设备树。 |
 | `--pe-nx-hardware ../a740_zap.mbn` | macOS - large + HW check | 包含上述屏幕修改。仅第 2 项增加 ADSP 和 WCN 只读采样。第 1、3 项保留原横屏版的参数。 |
 | `--pe-nx-preflight ../a740_zap.mbn` | macOS - driver checks | [固件与账户联合检查](#固件与账户联合检查)。第 2 项放大横屏，只读检查固件布局和供电档位。三个启动项共用通用屏幕外形和手动诊断脚本。 |
+| `--pe-nx-rails ../a740_zap.mbn` | macOS - Wi-Fi rail check | 第 2 项在联合检查上增加命令数据库和 TCS0 采样。保留 `rm8`。 |
+| `--pe-nx-kiwi ../a740_zap.mbn` | macOS - NX729J Kiwi | 第 2 项从本机 modem_a 读取红魔 AMSS 候选文件，关闭 ADSP 和射频。随包附带手动运行的 `net`，见[无线与 SSH](#wcn7850-与远程调试)。 |
+| `--pe-nx-spmi ../a740_zap.mbn` | macOS - NX729J SPMI | 保留 Kiwi 版固件检查和 `net`。只在第 2 项通过 SPMI 观察通道读取供电和 GPIO3，未请求上电。 |
 | `--pe-nx-wcn ../a740_zap.mbn` | macOS - WCN state log | 将 `wifi=0` 改为 `wifi=1`，用 `log-wifi=1` 替换 GPU 统计。保持 `touch=0`，不连接无线网络。新旧内核的探测范围不同，见下文。 |
 
 ### 内置触摸
@@ -113,9 +116,13 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 固件与账户联合检查
 
-[51902027822](https://github.com/GZX0/nx729j-macos/actions/runs/51902027822) 加入 `adsp=3`。[51915412836](https://github.com/GZX0/nx729j-macos/actions/runs/51915412836) 还检查 UFS 分区界限、分配失败，并编入电池服务等待逻辑。后者为下一次实机检查准备，尚未在手机启动。
+[51902027822](https://github.com/GZX0/nx729j-macos/actions/runs/51902027822) 加入 `adsp=3`。[51915412836](https://github.com/GZX0/nx729j-macos/actions/runs/51915412836) 还检查 UFS 分区界限、分配失败，并编入电池服务等待逻辑。后者已从 `boot_a` 进入横屏桌面，机主确认顶部胶囊消失。保留 OLED、圆角和触摸映射，当前 [board.toml](../board.toml) 的 macOS 27.3 配置同时移除开孔属性并将屏幕外形子类型设为 0。
 
-按[图形启动](#红魔图形启动)的命令将最后一项改为 `--pe-nx-preflight ../a740_zap.mbn`。打包器要求内核含 NX729J 专用的预检函数、导出符号和报告格式。不要手动将其他内核改成 `adsp=3`，旧平板代码可能直接启动 DSP。保留开孔属性删除和通用外形，尚不确定顶部胶囊是否消失。
+这轮 Data 写入错误和 UFS 读取失败计数均为 0。固件布局检查通过，DTB 与 DSP 跨度为 12 和 66,048 KiB，LCX/LMX 档位索引为 7 和 4。TCS1 采样时空闲，未见命令或待处理中断。没有启动 DSP 或查询电池。无线相关九个时钟的关闭位均置位，WLAN_EN 为输入。旧版只读取 GDSCR 第 31 位，无法确认电源域切换结果。
+
+机主确认本轮仅登录和运行诊断。十分钟窗口中出现一次创建 AKS 验证器失败，不能归因于改密，也不能确定返回码。上游后来为[已有安装](https://github.com/UniXNU/UniXNU/commit/68ce043acc774480778e968da1fb05d04cf8dd6b)增加本地用户令牌策略迁移。这会改变账户行为。当前启动包没有导入这项迁移，也不改自动登录设置。
+
+按[图形启动](#红魔图形启动)的命令将最后一项改为 `--pe-nx-preflight ../a740_zap.mbn`。打包器要求内核含 NX729J 专用的预检函数、导出符号和报告格式。不要手动将其他内核改成 `adsp=3`，旧平板代码可能直接启动 DSP。
 
 两个构建的第 2 项均使用 `wifi=1 adsp=3 audio=0 cam=0`。第 1、3 项仍为 `wifi=0 adsp=0`。核对三个菜单的参数分别为 962、995、996 字节。两份本地镜像均通过逐簇内核对照。独立解包后还原菜单、Apple 设备树和附加文件，UEFI、DTB、Data 种子和其余 FAT 内容与已出图版相符。
 
@@ -125,16 +132,18 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 sh /var/ngpu/rm8
 ```
 
-[脚本](../scripts/nx729j-rm8.sh)作为第 374 个文件加入 NGPUADD2。打包器核对原文件、脚本和双份 FAT，仅使用原始末簇的 1,968 字节空闲空间，本次占用 1,064 字节。正常开机会通过现有附加包安装流程在 Data 放置 `/private/var/ngpu/rm8`，权限 0444。脚本不会随开机执行，不提示输入密码，不改账户，不写诊断文件，不访问网络。旧启动包不会主动删除这个文件。
+[脚本](../scripts/nx729j-rm8.sh)作为第 374 个文件加入 NGPUADD2。打包器核对原文件、脚本和双份 FAT，仅使用原始末簇的 1,968 字节空闲空间。51915412836 版占 1,064 字节，后续支持两分钟窗口的版本占 1,368 字节。正常开机会通过现有附加包安装流程在 Data 放置 `/private/var/ngpu/rm8`，权限 0444。脚本不会随开机执行，不提示输入密码，不改账户，不写诊断文件，不访问网络。旧启动包不会主动删除这个文件。
 
-报告前六行为硬件数字，可单独交给 `scripts/nx729j-status.py`。旧版五行格式仍可读。另有 `token` 和本机最近十分钟事件计数。系统可能过滤消息，窗口也可能包含其他账户或不同操作的事件。计数为零只说明没看到对应文字。若有一次正常的[系统设置改密](https://support.apple.com/guide/mac-help/mchlp1550/mac)失败，在十分钟内看一次结果即可。不要反复尝试，也不需要上传原始日志。
+仅把 `sysctl kern.rm8` 的五至九行数字交给 `scripts/nx729j-status.py`。账户脚本另行统计最近十分钟事件，新版可用 `sh /var/ngpu/rm8 2` 限制到两分钟，先统计再查令牌。系统可能过滤消息，窗口也可能包含其他操作。计数为零只说明没看到对应文字。无需反复改密或上传原始日志。
 
 | 字段 | 解读 |
 | --- | --- |
 | `fw st` | 0 未采样，1 进行中，2 布局与档位检查通过。−1 至 −5 依次是 DTB、DSP、命令数据库拷贝、LCX、LMX 首个失败项，`err` 为错误值。继承状态调查独立看 `adsp st`。 |
 | `dtb_kib dsp_kib lcx lmx` | 加载范围和最大供电档位索引。−1 未取得。A17 样本实际跨度 12 和 66,048 KiB。只检查分片首尾、头部、边界和重叠，不执行 PAS 认证、加载或供电。 |
 | `token` | 当前账户 Secure Token 状态。[Apple 说明](https://support.apple.com/guide/deployment/dep24dbdcf9e/web)涉及卷密钥，不能据此判定账户被停用或密码错误。 |
-| `policy_allow policy_reject od_fail` | 分别命中允许改密、策略拒绝、OpenDirectory 通用失败。未检查新旧密码内容。 |
+| `policy_allow policy_reject generic_fail` | 分别命中允许改密、策略拒绝、OpenDirectory 通用失败。最后一项旧名称为 `od_fail`。 |
+| `change change_fail verify verify_fail` | 分开统计密码修改与密码验证相关的日志行，无法直接换算成操作次数。 |
+| `unsupported not_ready permission unknown` | 只按验证器创建失败同行末尾的明确返回码分类。缺少明确码的记录归到未知。 |
 | `first_sep sep_fail verifier_fail unsupported` | [同版本 OPPO 报告](https://github.com/GuangYiDing/OPPO-Pad-Mini-macOS-Release/issues/97)显示策略通过后仍可能创建凭据失败。只有同一行同时出现创建 AKS 验证器失败和 `0xe00002c7` 才计入 `unsupported`。 |
 | `unlock_fail unlock_eilseq` | 与 APFSVolumeSetUnlockRecord 同行的失败或 EILSEQ 特征。参考[一加案例](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/272)。本机尚未证实。 |
 | `logs=unavailable` | 系统日志工具未成功完成，丢弃部分结果。不据此判断凭据状态。 |
@@ -159,6 +168,8 @@ sh /var/ngpu/rm8
 
 ### 电量与 USB 在线状态的只读探测
 
+新增的周期读数协议只在主机模拟环境验证。每轮依次读取电量、USB 在线、充电状态、电压、电流、温度，全部收到才发布结果。10 秒开启下一轮。断线、超时或数据过期立即撤回。真实启动菜单没有开启此模式。主动 ADSP 路径还增加了复位前检查，拒绝将加载过程中提前到达的 READY 或 HANDOVER 当成本轮成功。
+
 [2c7d6f2](https://github.com/GZX0/nx729j-macos/commit/2c7d6f2dc70542cf9486b390087b6273fac0dceb) 将一次性采样接到 [charger_pd 就绪检查](../package/NxBatterySession.h)。以下逻辑仅供后续主动测试内核使用。当前菜单不包含 `adsp=2 battery=1`，不会启动这条路径。
 
 参考 [Linux PMIC GLINK](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/pmic_glink.c) 和[一加 QRTR](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/power/Sm8750Power/Sm8750Qrtr.c)。红魔 A17 固件中 `msm/adsp/charger_pd` 对应实例 74。保留通道就绪回调前收到的 HELLO 和服务列表，断开时清理。若 ALS 或 TFTP 已占用回调则退出。只有服务 0x42 实例 0x4a01 的状态确认上线且 PMIC 通道可用后才发 GET。发现限时 15 秒，请求限时 2 秒，电量 30 秒后失效。协议没有查询事务号，超时后同一通道不重发。
@@ -179,7 +190,11 @@ sh /var/ngpu/rm8
 
 A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `bdwlan.eXX` 的内容各不相同。不能按文件名、尺寸、默认别名或 GPIO 状态推断本机板号。首次加载前仍需匹配控制器版本与板号。蓝牙和 Wi-Fi 共用部分电源，当前保持控制器关闭。
 
-[Hamilton 蓝牙](../package/NxBtFirmware.c)与 [Kiwi Wi-Fi](../package/NxWifiFirmware.c)新增独立选择和校验模块。蓝牙按版本响应与完整板号选择补丁和 NVM。Wi-Fi 先按 PCI 标识和硬件大版本选 AMSS，再按 WLFW 0x0024 响应校验芯片、系列、SoC 和板号。未识别型号、缺失板号、扩展板号截断或错误摘要均不允许回退到平板配置。控制器响应使用合成数据，实际硬件尚未读取，两模块未接入无线启动。
+[Hamilton 蓝牙](../package/NxBtFirmware.c)目前仅在开发机上按版本响应与完整板号选择补丁和 NVM。[Kiwi Wi-Fi](../package/NxWifiFirmware.c)已接入无线固件回调。控制器响应使用合成数据，实际硬件尚未读取。
+
+**红魔固件加载**分三个阶段。先由[只读 UFS 入口](../package/AdspFirmware.c)用独立分区和 FAT 缓存读取 `modem_a`，按 ELF 结构、长度和摘要校验本机固件。再由[加载器](../package/NxWifiLoader.h)按实际 PCI 标识及 TCSR 硬件版本决定能否向 MHI 提供 AMSS。最后由 [ath12k 的 QMI 接口](../scripts/build-ath12k-wifi.py)在收到 WLFW 0x0024 成功回复后检查芯片、系列、SoC 和完整板号，要求对应字段都存在。禁止使用缺省板号或读取平板的 board-2.bin。换板号、读错、校验失败均停止对应文件加载。
+
+比较自有安装包与 A17 时，平板 AMSS 为 6,090,816 字节，A17 为 6,008,896 字节。两份 M3/PHY 文件都是 299,660 字节但载荷不同。驱动使用 A17 的完整 `amss20.bin`、`phy_ucode20.elf`、`regdb.bin` 和对应的 `bdwlan.eXX`，按原长度交付给驱动。主机测试覆盖加载顺序、错误回复、缓存复用及拒绝平板回退。文件匹配仍需实机确认固件协议和射频校准兼容。
 
 可选的本地测试变量 `NX729J_ADSP_MODEM`、`NX729J_WIFI_IMAGE` 均指向自有的原始 A17 modem.img，`NX729J_BT_IMAGE` 指向 bluetooth.img。使用 C11、C++17 编译器及图形启动命令所需的 Python 包，在仓库根目录运行 `python -B -m unittest discover -s tests -p "test_nx729j*.py"`。实测校验了蓝牙补丁、45 个 NVM 路径与 Wi-Fi 的 AMSS、PHY、REGDB、54 份 BDF。请勿提交原厂镜像或私人日志。
 
@@ -194,7 +209,28 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 | S4G | 1300 | 1350 |
 | S6G | 1860 | 1900 |
 
-上表用来识别差异。原厂另有 PDC 动态请求，部分电源还供给 UFS、显示和 USB 的上游稳压器。直接套用静态值或在失败后关闭全部电源都有风险。安装包中有无线认证服务、amss、m3 和两份板级数据，但 [BDF 生成器](../scripts/sheng_wifi_bdf.py)为平板改写了条目。需确认本机板号、校准数据和共享电源管理后再验证射频。
+上表用来识别差异。原厂另有 PDC 动态请求。S4G 还为 UFS VCCQ 供电，L1E 和 L3E 涉及 UFS PHY，L15B 也用于 USB 中继和音频。NX729J 构建已拒绝调用旧平板的开关接口，避免出错时移除共享供电。原始附加包中的无线认证服务保留。[平板 BDF 生成器](../scripts/sheng_wifi_bdf.py)改写过的条目不能当作红魔校准数据。
+
+[供电控制原型](../package/NxWcnPower.h)使用模拟后端，依据 [Linux WCN7850 时序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/sequencing/pwrseq-qcom-wcn.c)和 [RPMh 驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom-rpmh-regulator.c)。在确认继承的共享电压和休眠时钟后，仅对已取得独占控制权、能精确恢复原请求的 S5G 和 S2G 发起请求。拉高 WLAN_EN 后至少等待 100 毫秒。超时或失去控制权时不继续写。仍需确认 PMIC 各页、处理器原始请求、PDC 仲裁及引脚控制，主机测试不证明实际供电已工作。
+
+[SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔原厂设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
+
+[启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。仅接受命令数据库中明确标为完整 VRM 的 S5G、S2G，拒绝只能开关的 XOB。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI 菜单不会触发这组事务。
+
+[PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径现在共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。UFS 需要在自身初始化时为流 0x1401 建立 96 至 128 MiB 的映射。现有菜单仍为 `wifi=1`，不会建立该映射或进入这两条路径。842c627 起，总线主控还要求 UFS 驱动的 ATOS 记录覆盖整个窗口，每个 4 KiB 页翻译成功，拒绝超时、缺页或地址错译。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
+
+[51927889133](https://github.com/GZX0/nx729j-macos/actions/runs/51927889133) 已编出 Kiwi 内核。本机解密结果与构建端摘要一致。将本机 GPU 固件合入后重打包，已独立比对引导固件、设备树、菜单、原有 Data 种子、内核和全部 374 个附加文件。尚未刷入真机。
+
+[51935616496](https://github.com/GZX0/nx729j-macos/actions/runs/51935616496) 使用 macos-15 在 [1a05c29](https://github.com/GZX0/nx729j-macos/commit/1a05c2931858dd578e054177297f051a3e8d3efc) 编出 SPMI 版。已在本机校验加密产物和原内核摘要，合入本机 GPU 固件，得到 71,274,496 字节的启动镜像。独立解包对照了整份内核、两个设备树、UEFI、Data 种子、FAT 和 374 个附加文件。菜单三个系统项的参数长度为 962、993、996 字节。主机端 138 项测试通过。尚无该镜像的手机实测。
+
+首次测试只需选第 2 项，进入桌面后在终端执行 `sysctl kern.rm8`，记录最后三行 `rails`、`gcc`、`spmi`。不要用 `net` 的屏幕照片代替硬件报告。检测不需要联网或 SSH，也不需要重置 Data。
+
+**菜单和状态字段**
+
+- `wifi=1 nx-rails=1` 读取命令数据库及 TCS0。第七行 `rails st=2` 只表明元数据齐全且 TCS0 当时空闲。三组完整掩码为 `3f 3f 7`。负数依次区分映射或分配失败、资源不完整、控制器忙或不支持。
+- 新内核第八行 `gcc` 按 [SM8550 GCC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/clk/qcom/gcc-sm8550.c) 的 CFG_GDSCR 完成位解码 PCIe0 和 USB 控制器及各自 PHY。0 未完成，1 下电完成，2 上电完成，3 冲突，−1 未测。时钟状态不能证明枚举成功。
+- 第 2 项 `macOS - NX729J Kiwi` 额外设置 `nx-kiwi=1` 并关闭 ADSP，避免同时读取 modem。只在内存中加载校验 AMSS 候选文件，随后释放缓冲区。第八行 `amss=6008896` 表示文件校验通过，0 表示未读取或尚未完成，负数为 errno 的相反数。此菜单不触发上电、DMA 或射频。第 1、3 项保持无线关闭。
+- `macOS - NX729J SPMI` 的 `nx-kiwi=2` 保留以上检查。可直接运行 `sysctl kern.rm8`。新增第九行 `spmi`，`st=2` 为全部候选页完成，`1` 为正在读取，`-1` 为映射失败，`-2` 为仲裁器布局不匹配，`-3` 为超时，`-4` 为部分失败。`ok/fail` 是有效和失败的掩码。`en/reg` 是前八页 0x46 和 0x08 的第 7 位。`sel` 按小端列出原始 0x40 和 0x41，`clk` 为 GPIO3 的使能及引脚配置。引脚配置无法确定时钟是否振荡。可用 `python scripts/nx729j-status.py` 离线解码这九行或旧格式报告。
 
 `--pe-nx-wcn` 的第 2 项固定使用 `wifi=1`。探测范围由内核决定，重打包旧内核不会改变其行为。
 
@@ -205,9 +241,43 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 菜单不提供 `wifi=2` 或更高等级。旧路径会改动共享电源、时钟、总线和 DMA 配置。新版探测线程只接受 1 档，其他驱动仍可能单独处理更高档参数。[ShengEthernet](../package/ShengEthernet.cpp) 在无线驱动接入之前会丢弃帧，即使 `en0` 报告链路已启用，也不能据此判断已联网。
 
-可用的 SSH 需要 macOS 获得可达地址、用户开启「系统设置 → 通用 → 共享 → 远程登录」并授权本机账户。仅在受信任的局域网中使用。SSH 可以在线查看服务、IORegistry 和用户态日志。内核集成在启动镜像中，修改后仍需重启。Linux PE 只能读取已保存的上一轮记录。
+通过局域网登录需要 macOS 获得可达地址、用户开启「系统设置 → 通用 → 共享 → 远程登录」并授权本机账户。仅在受信任的局域网中使用。SSH 可以在线查看服务、IORegistry 和用户态日志。内核集成在启动镜像中，修改后仍需重启。Linux PE 只能读取已保存的上一轮记录。
 
-在手机上的 macOS 已接入局域网、已验证主机密钥且已有密钥登录的情况下，可从电脑运行以下命令。将 `redmagic` 换成已有的 SSH 配置别名或主机名。
+Kiwi 和 SPMI 镜像的第 374 个附加文件是 [net](../scripts/nx729j-net.sh)，权限为 0444。51927889133 的 Kiwi 包占用末簇 1,200 字节，新增首次使用选项后占用 1,544 字节。此次包不更新旧 `rm8`。在受信任的局域网中，可在手机桌面执行 `sh /var/ngpu/net`，本地查看以太网类接口的私有 IPv4 地址、TCP 22 监听状态和 ED25519 主机指纹。脚本不打开远程登录，不请求密码。地址与指纹只在本机核对，无需上传。
+
+首次打开远程登录时，系统可能尚未生成 ED25519 主机密钥。[Apple 的 sshd-keygen-wrapper](https://github.com/apple-oss-distributions/OpenSSH/blob/f386b2e948280f6ecac875329c0b56020821d558/sshd-keygen-wrapper.8) 会在收到连接时检查并生成主机密钥。若新版工具提示 `sh /var/ngpu/net init`，可在手机上手动运行一次。只有本机 22 端口已经监听回环地址，且未读到主机指纹时，工具才向本机 127.0.0.1 发起一次握手。它不尝试登录，丢弃握手时收到的密钥，只从本地公钥文件读取指纹。普通 `net` 不发起连接。
+
+当以上条件满足时，手机会给出连接命令。在电脑的仓库根目录执行，把 USER 换为实际账户，地址和完整指纹以手机显示为准。工具只接受指定的单个内网 IPv4，核对指纹后使用临时 known_hosts 和系统 OpenSSH 交互登录。连接结束清除临时文件。不要通过聊天或命令行参数传递密码。
+
+```sh
+python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FINGERPRINT
+```
+
+#### USB 直连 SSH
+
+**手机当前仍为 `usb=0`，此功能尚不能在真机使用。** 手机端需要正常的 USB 设备模式、USBMux 枚举和远程登录。内核中有 AppleUSBXDCI 与 AppleUSBDeviceMux，尚未确认 macOS 设备端服务能发布 USBMux。平板 [QcomDwc3](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomDwc3.cpp#L256) 会操作 PS5169 对应的 GPIO7、28、29，红魔原厂树在这条 I²C 总线上没有该芯片，不能直接启用。红魔 [Linux PE](nx729j-pe.md) 的 USB2 还需要 QMP 提供 PIPE 时钟。
+
+842c627 起，macOS 构建先在输出目录生成 [NX729J 专用 QcomDwc3 源文件](../scripts/nx729j-dwc3.py)。核对锁定版摘要后移除平板的 PS5169、GPIO11 方向检测、主机角色切换和 DP 配置。保留 QMP，检查 PIPE 时钟、CFG_GDSCR 完成位和中继器的唯一 EE0 所有者，只允许 USB2 设备模式。该生成器不修改上游子模块。
+
+已移除平板对 UFS 共用电源的直接请求及 2 至 64 GiB 的整段 DMA 映射。构建 51933186608 发现未实现的弱导入在静态内核中仍会导致链接失败。现在由设备入口显式传入资源申请函数，尚未接入硬件时使用空指针，手改启动参数也会在第一次硬件访问前停于 −18。下一步要落实共享供电控制和 SID 0x40 的受限映射，再验证中继器调校与 USBMux 配置。需要单独验证主机测试时，初始化锁定的 QcomDwc3 子模块，或把环境变量 `NX729J_DWC3` 指向同版 QcomDwc3.cpp。
+
+待手机完成枚举后，Windows 上需运行 Apple Mobile Device 服务。只连接这一台 USBMux 设备。即使没有局域网，`sh /var/ngpu/net` 仍会先显示可用的 ED25519 指纹。在 Windows 的仓库目录执行以下命令，把占位符换成手机上的短用户名和完整指纹。
+
+```sh
+python scripts/nx729j-usb-ssh.py USER --fingerprint SHA256:FULL_FINGERPRINT
+```
+
+[直连工具](../scripts/nx729j-usb-ssh.py)通过 [USBMux 协议](https://github.com/libimobiledevice/libusbmuxd/blob/master/src/libusbmuxd.c)只查询本机 127.0.0.1 的 27015 端口。仅转发设备的 SSH 端口 22 到回环随机端口。只接受主机密钥核对和交互登录两次连接，每次重新核对 USB 设备。结束即关闭。工具不进行配对、不打开远程登录、不记录序列号或密码。已用模拟 USBMux 服务和真实 Windows OpenSSH 完成回环测试。Windows 本机的 Apple Mobile Device 服务也已成功响应 ListDevices，未发现 USB 设备。手机端出现 USB 连接命令仅表示 SSH 监听和主机指纹可用。
+
+若已用其他工具将手机的 SSH 端口转到本机回环端口 2222，则改用以下命令，端口按实际转发填写。
+
+```sh
+python scripts/nx729j-live.py --connect USER@127.0.0.1 --via-usbmux 2222 --fingerprint SHA256:FULL_FINGERPRINT
+```
+
+#### 在线状态摘要
+
+若已经在本机配置了可信主机密钥和密钥登录，可直接获取下列摘要。将 `redmagic` 换成已有的 SSH 配置别名或主机名。
 
 ```sh
 python scripts/nx729j-live.py --ssh unixnu@redmagic
