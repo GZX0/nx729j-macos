@@ -27,4 +27,39 @@ inline bool fits(const QcomMdtImage &image, Region region) {
     }
     return loaded;
 }
+
+// Additional checks for the split modem: files in the read-only preflight.
+// Zero-filled gaps are legal. Each nonempty piece must have a distinct
+// range in the joined file, including the header and the single hash piece.
+// Reading both ends checks accessibility, not the contents or signature.
+inline int inspect(const QcomMdtImage &image, Region region, QcomMdtRead read, void *context) {
+    if (!fits(image, region)) return QcomMdtOutside;
+    if (image.hash <= 0 || unsigned(image.hash) >= image.count || !image.segment[image.hash].file_size)
+        return QcomMdtNoHash;
+    if (!image.header_size || image.header_size > 65536 || image.segment[0].file_offset ||
+        image.segment[0].file_size != image.header_size || image.segment[0].load) return QcomMdtBadHeaders;
+    for (unsigned i = 0; i < image.count; ++i) {
+        const auto &a = image.segment[i];
+        if (((a.flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH) != (i == unsigned(image.hash)))
+            return QcomMdtBadHeaders;
+        if (a.file_size && (a.file_offset > image.file_size || a.file_size > image.file_size - a.file_offset ||
+                            a.file_size > region.size)) return QcomMdtOutside;
+        for (unsigned j = 0; j < i; ++j) {
+            const auto &b = image.segment[j];
+            if (a.file_size && b.file_size && a.file_offset < b.file_offset + b.file_size &&
+                b.file_offset < a.file_offset + a.file_size) return QcomMdtBadHeaders;
+            if (a.load && b.load && a.address < b.address + b.memory_size &&
+                b.address < a.address + a.memory_size) return QcomMdtBadHeaders;
+        }
+    }
+    for (unsigned i = 0; i < image.count; ++i) {
+        const auto &s = image.segment[i];
+        if (!s.file_size) continue;
+        uint8_t byte;
+        int rc = read(context, s.file_offset, &byte, 1);
+        if (!rc && s.file_size > 1) rc = read(context, s.file_offset + s.file_size - 1, &byte, 1);
+        if (rc) return rc;
+    }
+    return QcomMdtOk;
+}
 }  // namespace nx_adsp

@@ -2,6 +2,7 @@
 // The audio DSP (ADSP, LPASS) of the sheng board: boot argument adsp=1 surveys what the boot stages left (SMEM partition and items,
 // the DSP's SMP2P state, the AOSS mailbox and the RSC) and writes nothing; adsp=2 starts the DSP and brings up
 // GLINK so the battery manager (PMIC GLINK) and the audio services (GPR) can talk to it.
+// NX729J alone also accepts adsp=3 for the survey plus read-only firmware and cmd-db checks.
 //
 // Sheng devicetree facts (NX729J carveouts in NxAdspLayout.h): PAS id 1 for adsp.mbn in adspslpi 0x9ea00000 + 0x4680000 and id 36 for
 // adsp_dtb.mbn in q6-adsp-dtb 0x9e980000 + 0x80000; proxy power domains lcx and lmx (RPMh ARC lcx.lvl, lmx.lvl) and the AOSS load_state
@@ -51,6 +52,11 @@ extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // One read-only snapshot of TCS1. -1 unavailable, bits 0..2 idle, commands enabled, IRQ pending.
 extern "C" {int32_t nx_rsc_sample = -1;}
+// [0] 0 off, 1 running, 2 complete, or first failure (-1 DTB, -2 DSP,
+// -3 database copy, -4 LCX, -5 LMX). [1] first error. [2..3] page-rounded
+// image spans in KiB. [4..5] maximum ARC indices. -1 means unavailable.
+// The survey reports independently in native_adsp_stats, even on failure.
+extern "C" {int32_t nx_adsp_preflight[6] = {0, 0, -1, -1, -1, -1};}
 #endif
 
 namespace {
@@ -333,9 +339,9 @@ void nxSurvey() {
 void service(uint32_t bits);
 
 // ---- RPMh proxy votes ----
-bool readCmdDb(uint8_t *copy) {
+bool readCmdDb(uint8_t *copy, IOOptionBits options = kIOMapInhibitCache) {
     Window db = {};
-    if (!mapWindow(db, kCmdDb, kCmdDbSize)) return false;
+    if (!mapWindow(db, kCmdDb, kCmdDbSize, options)) return false;
     for (uint64_t i = 0; i < kCmdDbSize; i += 4) {const uint32_t w = rd(db, i); memcpy(copy + i, &w, 4);}
     unmap(db);
     return true;
@@ -874,11 +880,96 @@ bool startGlink() {
     return true;
 }
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// The modem: reader pins one FAT volume (modem_a, else modem_b), checks
+// every declared piece size and provides the joined image. No VFS fallback.
+// The time budget limits retries and new reads. An outstanding synchronous
+// UFS operation still has to return through the storage driver's timeout.
+struct NxRead { void *file; uint64_t deadline; };
+int nxReadByte(void *context, uint64_t offset, void *to, size_t length) {
+    const auto &r = *static_cast<const NxRead *>(context);
+    if (mach_absolute_time() >= r.deadline) return ETIMEDOUT;
+    return fileRead(r.file, offset, to, length);
+}
+int nxCheckImage(Image &image, const char *path, nx_adsp::Region region, uint64_t deadline, int32_t &kib) {
+    static const unsigned pauses[] = {250, 500, 1000, 2000, 4000, 4000};
+    for (unsigned attempt = 0;; ++attempt) {
+        if (mach_absolute_time() >= deadline) return ETIMEDOUT;
+        const int rc = openImage(image, path);
+        if (!rc) break;
+        if (rc != ENXIO || attempt == sizeof pauses / sizeof pauses[0]) return rc;
+        uint64_t wakeAt;
+        clock_interval_to_deadline(pauses[attempt], kMillisecondScale, &wakeAt);
+        if (wakeAt >= deadline) return ETIMEDOUT;
+        IOSleep(pauses[attempt]);
+    }
+    NxRead input = {image.file, deadline};
+    const int rc = nx_adsp::inspect(image.mdt, region, nxReadByte, &input);
+    release(image);
+    if (rc) return rc;
+    if (mach_absolute_time() >= deadline) return ETIMEDOUT;
+    kib = int32_t((qcom_mdt_span(&image.mdt) + 1023) / 1024);
+    return 0;
+}
+
+int nxCheckRail(const uint8_t *db, const char *name, QcomRpmhResource &rail, int32_t &index) {
+    const int rc = qcom_cmd_db_find(db, kCmdDbSize, name, &rail);
+    if (rc) return rc;
+    // Linux cmd_db_read_slave_id(), CMD_DB_HW_ARC.
+    if (((rail.address >> 16) & 7u) != 3u) return QcomRpmhCorrupt;
+    // The active path uses index 0 to release its vote. Require an off
+    // corner and at least one nonzero corner in nondecreasing order.
+    if (rail.level_count < 2 || rail.levels[0] != 0) return QcomRpmhNoLevel;
+    for (unsigned i = 1; i < rail.level_count; ++i)
+        if (!rail.levels[i] || rail.levels[i] < rail.levels[i - 1]) return QcomRpmhCorrupt;
+    uint32_t last = 0;
+    if (qcom_rpmh_level_index(&rail, UINT32_MAX, &last) || !last) return QcomRpmhNoLevel;
+    index = int32_t(last);
+    return 0;
+}
+
+void nxPreflight() {
+    int32_t result[6] = {2, 0, -1, -1, -1, -1};
+    auto record = [&](int failure, int rc) {
+        if (rc && result[0] == 2) { result[0] = failure; result[1] = rc; }
+    };
+    uint64_t deadline;
+    clock_interval_to_deadline(15000, kMillisecondScale, &deadline);
+    record(-1, nxCheckImage(gDtbImage, "modem:adsp_dtb", nx_adsp::dtb, deadline, result[2]));
+    record(-2, nxCheckImage(gAdspImage, "modem:adsp", nx_adsp::dsp, deadline, result[3]));
+    auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) record(-3, ENOMEM);
+    else {
+        if (!readCmdDb(db, kIOMapInhibitCache | kIOMapReadOnly)) record(-3, EIO);
+        else {
+            QcomRpmhResource lcx = {}, lmx = {};
+            record(-4, nxCheckRail(db, "lcx.lvl", lcx, result[4]));
+            record(-5, nxCheckRail(db, "lmx.lvl", lmx, result[5]));
+            if (result[4] >= 0 && result[5] >= 0 && lcx.address == lmx.address) {
+                result[4] = result[5] = -1;
+                record(-5, QcomRpmhCorrupt);
+            }
+        }
+        IOFreeData(db, kCmdDbSize);
+    }
+    for (unsigned i = 1; i < 6; ++i) __atomic_store_n(&nx_adsp_preflight[i], result[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&nx_adsp_preflight[0], result[0], __ATOMIC_RELEASE);
+    IOLog("NXADSP preflight st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d\n",
+          result[0], result[1], result[2], result[3], result[4], result[5]);
+}
+#endif
+
 void adspThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "adsp");
     unsigned mode = 0;
     PE_parse_boot_argn("adsp", &mode, sizeof mode);
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (mode == 3) {
+        __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
+        nxSurvey();
+        nxPreflight();
+        return;
+    }
     if (mode == 1) {nxSurvey(); return;}
     if (mode != 2) return;
 #endif
@@ -954,13 +1045,13 @@ extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (mode > 2) return;
+    if (mode > 3) return;
     const bool clients = mode == 2;
 #else
     const bool clients = true;
 #endif
     if (clients) gClientLock = IOLockAlloc();
-    if (gClientLock && mode >= 2) {
+    if (clients && gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
         // Sheng registers its full power source here. NX729J registers its
         // optional PMIC snapshot in startGlink before the first poll.

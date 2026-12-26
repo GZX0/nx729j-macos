@@ -42,11 +42,14 @@ class Adsp(unittest.TestCase):
             # synthetic mappings and the production SMEM/SMP2P parsers.
             parts = (block("int allocItem(", "void readCrashReason("),
                      block("int survey()", "void service(uint32_t bits);"),
+                     block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
+                     block("struct Image {", "// init_image with the metadata"),
+                     "#if NX729J_ADSP", block("struct NxRead {", "void adspThread("),
                      block("void adspThread(", "}  // namespace"),
                      source[source.index('extern "C" void sheng_adsp_probe('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
-            run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh"))
+            run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt"))
             run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
 
     def test_power(self):

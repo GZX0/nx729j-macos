@@ -126,6 +126,7 @@ static void verify(FatVolume &volume, const char *name, nx_adsp::Region region) 
     QcomMdtImage image = {};
     assert(!qcom_mdt_parse(&image, s.layout.size, readImage, &s));
     assert(nx_adsp::fits(image, region));
+    assert(!nx_adsp::inspect(image, region, readImage, &s));
     unsigned loads = 0;
     for (unsigned i = 0; i < image.count; ++i) loads += image.segment[i].load;
     printf("%s headers=%u loads=%u relocatable=%u span=0x%llx\n", name, image.count, loads,

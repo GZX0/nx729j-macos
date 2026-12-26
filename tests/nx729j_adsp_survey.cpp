@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Test the board survey with simulated device mappings. Nothing starts a DSP.
 #include <assert.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,9 +19,11 @@ QcomSmem gSmem;
 QcomSmemPartition gPart;
 int32_t native_adsp_stats[16];
 int32_t nx_rsc_sample = -1;
+int32_t nx_adsp_preflight[6] = {0, 0, -1, -1, -1, -1};
 void stage(int n) { native_adsp_stats[0] = n; }
 void fail(int n, int err) { stage(-n); native_adsp_stats[1] = err; }
 uint32_t smem[kSmemSize / 4], aoss[0x400 / 4], rsc[0x1000 / 4];
+alignas(uint32_t) uint8_t dbBytes[kCmdDbSize];
 unsigned mode, maps, releases, failAt, logs, threads, tcsReads;
 char logLine[160];
 
@@ -30,6 +33,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
+    else if (mode == 3 && base == 0x81c60000 && size == sizeof dbBytes) w.va = dbBytes;
     else abort();
     return true;
 }
@@ -41,7 +45,8 @@ uint32_t rd(const Window &w, uint64_t at) {
     if (&w == &gRsc && at) {
         assert(rsc[0] == 0x30000 && (at == 0xfc8 || at == 0xfcc || at == 0xd04));
         ++tcsReads;
-    } else assert((&w == &gRsc && !at) || (&w == &gAoss && at <= 0x2c && !(at & 3)));
+    } else if (w.va == dbBytes) assert(mode == 3 && !(at & 3) && at < sizeof dbBytes);
+    else assert((&w == &gRsc && !at) || (&w == &gAoss && at <= 0x2c && !(at & 3)));
     return *reinterpret_cast<volatile uint32_t *>(w.va + at);
 }
 #define IOLog(...) do { ++logs; snprintf(logLine, sizeof logLine, __VA_ARGS__); } while (0)
@@ -78,6 +83,54 @@ void service(unsigned) { abort(); }
 bool allowAlloc, locked;
 bool lockSmem() { assert(allowAlloc && !locked); return locked = true; }
 void unlockSmem() { assert(locked); locked = false; }
+
+// Only adsp=3 may open firmware and allocate a private CMD DB copy.
+uint8_t dtb[512], dsp[512];
+unsigned opens, closes, allocated, transient, endpoints;
+uint64_t now, delayOnRead;
+bool noMemory, missingDtb, failHash;
+constexpr int kMillisecondScale = 1000000;
+uint64_t mach_absolute_time() { return now; }
+void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = now + ms; }
+void IOSleep(unsigned ms) { assert(mode == 3); now += ms; assert(now <= 15000); }
+void *IOMallocData(size_t bytes) {
+    assert(mode == 3 && !allocated && bytes == kCmdDbSize);
+    if (noMemory) return nullptr;
+    ++allocated;
+    return malloc(bytes);
+}
+void IOFreeData(void *buf, size_t bytes) {
+    assert(allocated && bytes == kCmdDbSize);
+    --allocated;
+    free(buf);
+}
+struct IOBufferMemoryDescriptor { void release() { abort(); } };
+int sheng_fw_open(const char *path, void **out, uint64_t *size) {
+    assert(mode == 3 && nx_adsp_preflight[0] == 1 && opens == closes);
+    if (transient) { --transient; return ENXIO; }
+    if (!strcmp(path, "modem:adsp_dtb")) {
+        if (missingDtb) return ENOENT;
+        *out = dtb;
+    } else {
+        assert(!strcmp(path, "modem:adsp"));
+        *out = dsp;
+    }
+    ++opens;
+    *size = sizeof dsp;
+    return 0;
+}
+int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
+    assert(opens == closes + 1 && (handle == dtb || handle == dsp));
+    assert(at < sizeof dsp && size <= sizeof dsp - at);
+    if (size == 1) {
+        ++endpoints;
+        now += delayOnRead;
+        if (failHash && handle == dsp && at == 511) return EIO;
+    }
+    memcpy(to, static_cast<uint8_t *>(handle) + at, size);
+    return 0;
+}
+void sheng_fw_close(void *) { assert(opens == closes + 1); ++closes; }
 #include "NxSurvey.inc"
 
 constexpr unsigned toc = (kSmemSize - 4096) / 4;
@@ -108,10 +161,21 @@ void run(unsigned arg, unsigned failMap = 0) {
     memset(native_adsp_stats, 0, sizeof native_adsp_stats);
     mode = arg; failAt = failMap;
     maps = releases = logs = threads = tcsReads = 0;
+    opens = closes = endpoints = 0;
+    now = 0;
     sheng_adsp_probe();
     assert(!gSmemW.va && !gAoss.va && !gRsc.va && !gMutex.va && !gIpcc.va);
     assert(!gSmem.base && !gPart.size && !gClientLock);
     assert(!memcmp(before, smem, sizeof before));
+    assert(!allocated && opens == closes && !gDtbImage.file && !gAdspImage.file);
+    if (arg == 3) {
+        assert(threads == 1 && logs == 2 && strstr(logLine, "NXADSP preflight ") == logLine);
+        assert(maps == releases + (failMap ? 1 : 0));
+        sheng_adsp_probe();
+        assert(threads == 1 && logs == 2);
+        return;
+    }
+    assert(!opens && !nx_adsp_preflight[0]);
     if (arg != 1) { assert(!threads && !logs && !maps); return; }
     assert(threads == 1 && logs == 1 && strstr(logLine, "NXADSP survey ") == logLine);
     assert(maps == (failMap ? failMap : 3) && releases == maps - (failMap ? 1 : 0));
@@ -151,9 +215,119 @@ void inherited(uint16_t id, uint32_t bytes, unsigned padding, bool valid) {
     gSmem = {};
     gSmemW = {};
 }
+
+void put16(uint8_t *p, uint16_t n) { p[0] = uint8_t(n); p[1] = uint8_t(n >> 8); }
+void put32(uint8_t *p, uint32_t n) { put16(p, uint16_t(n)); put16(p + 2, uint16_t(n >> 16)); }
+constexpr unsigned load = 52 + 32, bss = load + 32, hash = bss + 32;
+void firmware(uint8_t *data, uint32_t base, bool relocatable) {
+    memset(data, 0, sizeof dsp);
+    memcpy(data, "\x7f" "ELF\x01\x01", 6);
+    put32(data + 28, 52); put16(data + 42, 32); put16(data + 44, 4);
+    put32(data + 52 + 16, 52 + 4 * 32);
+    put32(data + load, 1); put32(data + load + 4, 192); put32(data + load + 12, base);
+    put32(data + load + 16, 128); put32(data + load + 20, 8192);
+    if (relocatable) put32(data + load + 24, QCOM_MDT_RELOCATABLE);
+    put32(data + bss, 1); put32(data + bss + 12, base + 8192);
+    put32(data + bss + 20, relocatable ? 8192 : 4096);
+    put32(data + hash + 4, 448); put32(data + hash + 16, 64); put32(data + hash + 24, QCOM_MDT_TYPE_HASH);
+}
+constexpr unsigned lcx = 144, lmx = lcx + 24, levels = 144 + 128;
+void checkFixture() {
+    fixture();
+    rsc[0] = 0x30000;
+    rsc[0xfc8 / 4] = 1; rsc[0xfcc / 4] = 0; rsc[0xd04 / 4] = 0;
+    noMemory = missingDtb = failHash = false;
+    delayOnRead = transient = 0;
+    firmware(dtb, uint32_t(nx_adsp::dtb.base), false);
+    firmware(dsp, 0x20000000, true);
+    memset(dbBytes, 0, sizeof dbBytes);
+    put32(dbBytes, 1); put32(dbBytes + 4, QCOM_CMD_DB_MAGIC);
+    put16(dbBytes + 8, 3); put16(dbBytes + 12, 128); put16(dbBytes + 14, 2);
+    for (unsigned i = 0; i < 2; ++i) {
+        uint8_t *entry = dbBytes + lcx + i * 24;
+        memcpy(entry, i ? "lmx.lvl" : "lcx.lvl", 7);
+        put32(entry + 16, 0x30010 + 0x10 * i);
+        put16(entry + 20, 8); put16(entry + 22, uint16_t(i * 8));
+        for (unsigned j = 1; j < 3 + i; ++j) put16(dbBytes + levels + i * 8 + j * 2, uint16_t(j * 16));
+    }
+}
+void check(int state, int error, int dtbKib, int dspKib, int cx, int mx, unsigned failMap = 0) {
+    static uint8_t before[kCmdDbSize];
+    memcpy(before, dbBytes, sizeof before);
+    run(3, failMap);
+    const int32_t want[] = {state, error, dtbKib, dspKib, cx, mx};
+    assert(!memcmp(want, nx_adsp_preflight, sizeof want) && !memcmp(before, dbBytes, sizeof before));
+    if (!failMap || failMap == 4) assert(native_adsp_stats[0] == StSurveyed && nx_rsc_sample == 1);
+}
+void preflight() {
+    checkFixture();
+    transient = 2;
+    check(2, 0, 12, 16, 2, 3);
+    assert(now == 750 && opens == 2 && endpoints == 12);
+    assert(!strcmp(logLine, "NXADSP preflight st=2 err=0 dtb_kib=12 dsp_kib=16 lcx=2 lmx=3\n"));
+    check(2, 0, 12, 16, 2, 3, 1);
+    assert(native_adsp_stats[0] == -StMapped && nx_rsc_sample == -1);
+    check(-3, EIO, 12, 16, -1, -1, 4);
+    noMemory = true;
+    check(-3, ENOMEM, 12, 16, -1, -1);
+    checkFixture();
+    transient = 100;
+    check(-1, ENXIO, -1, -1, 2, 3);
+    assert(now < 15000 && !opens);
+    checkFixture();
+    delayOnRead = 15000;
+    check(-1, ETIMEDOUT, -1, -1, 2, 3);
+    assert(opens == 1 && endpoints == 1);
+    checkFixture();
+    missingDtb = true;
+    check(-1, ENOENT, -1, 16, 2, 3);
+    checkFixture();
+    failHash = true;
+    check(-2, EIO, 12, -1, 2, 3);
+    checkFixture();
+    dtb[0] = 0;
+    check(-1, 1000 - QcomMdtNotElf, -1, 16, 2, 3);
+    checkFixture();
+    put32(dtb + load + 12, uint32_t(nx_adsp::dtb.base) - 4);
+    check(-1, QcomMdtOutside, -1, 16, 2, 3);
+    checkFixture();
+    put32(dsp + bss + 20, uint32_t(nx_adsp::dsp.size) - 8191);
+    check(-2, QcomMdtOutside, 12, -1, 2, 3);
+    checkFixture();
+    put32(dsp + bss + 12, 0x20000001);
+    check(-2, QcomMdtBadHeaders, 12, -1, 2, 3);
+    checkFixture();
+    put32(dtb + hash + 4, 319);
+    check(-1, QcomMdtBadHeaders, -1, 16, 2, 3);
+    checkFixture();
+    put32(dtb + hash + 16, 65);
+    check(-1, QcomMdtOutside, -1, 16, 2, 3);
+    checkFixture();
+    put32(dtb + hash + 16, 0);
+    check(-1, QcomMdtNoHash, -1, 16, 2, 3);
+    checkFixture();
+    dbBytes[4] = 0;
+    check(-4, QcomRpmhNoDb, 12, 16, -1, -1);
+    checkFixture();
+    dbBytes[lmx] = 0;
+    check(-5, QcomRpmhMissing, 12, 16, 2, -1);
+    checkFixture();
+    put16(dbBytes + levels, 1);
+    check(-4, QcomRpmhNoLevel, 12, 16, -1, 3);
+    checkFixture();
+    put16(dbBytes + levels + 12, 2);
+    check(-5, QcomRpmhCorrupt, 12, 16, 2, -1);
+    checkFixture();
+    put32(dbBytes + lmx + 16, 0x30010);
+    check(-5, QcomRpmhCorrupt, 12, 16, -1, -1);
+    checkFixture();
+    put32(dbBytes + lcx + 16, 0x40010);
+    check(-4, QcomRpmhCorrupt, 12, 16, -1, 3);
+}
+
 int main() {
     fixture();
-    run(0); run(3); run(UINT32_MAX);
+    run(0); run(4); run(UINT32_MAX);
     rsc[0] = 0x30000;
     for (int mask = 0; mask < 8; ++mask) {
         rsc[0xfc8 / 4] = 0x80 | (mask & 1);
@@ -202,4 +376,5 @@ int main() {
     inherited(kItemGlinkRx, 32, 0, true);
     inherited(kItemGlinkRx, 24, 0, false);
     inherited(kItemGlinkRx, 4095, 0, false);
+    preflight();
 }
