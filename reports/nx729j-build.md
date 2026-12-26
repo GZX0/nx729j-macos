@@ -229,6 +229,10 @@ SPMI 版第 2 项实测 `amss=6008896`，原厂 modem_a 无线固件已读出并
 
 [供电交叉检查](../package/NxWcnReadiness.h)在主机测试中将 SPMI 采样与独立的电源状态核对。EE0 所有权不能证明应用处理器的原始请求。L15B、S4G、L1E、L3E 均待核实，涉及 UFS 和 USB。原厂 S4G 请求为 1350 mV，主线 FT525 的 4 mV 档位对应 1352 mV。两者都不能直接当作本机原始选择值。原厂 [CNSS 电源处理](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/power.c#L475-L488) 解除的是消费者的请求，不能直接关闭共享供电。
 
+[51948070629](https://github.com/GZX0/nx729j-macos/actions/runs/51948070629) 使用 macos-15 ARM 构建 [df3cd88](https://github.com/GZX0/nx729j-macos/commit/df3cd880556b13399a97830c7a051f2d4a483ff5)。本机验证构建产物后合入 Adreno 固件，得到 71,274,496 字节的 Link 启动镜像。已独立解包核对 UEFI、DTB、ADT、FAT、原 Data 种子、完整内核、374 个附加文件和全部菜单参数。主机 158 项测试通过。尚未做 Link 真机验证。该镜像不包含后续独立开发的 USB 流映射，也不注册串口节点。
+
+此前 [51944068076](https://github.com/GZX0/nx729j-macos/actions/runs/51944068076) 因 ARM 构建机容量不足超时。[51945791251](https://github.com/GZX0/nx729j-macos/actions/runs/51945791251) 在 Intel 构建机上通过 Xcode 目标检查，但 Homebrew 未提供当时 LLVM、LLD 的 Intel macOS 预编译包，安装工具阶段已手动取消。尚未验证 Intel 交叉编译产物。
+
 **Link 版的真机步骤**
 
 选择第 2 项 `macOS - NX729J Link`，进桌面后用 `sysctl kern.rm8` 读取最后四行 `gcc`、`spmi`、`pages`、`usb`。无需 sudo、重置 Data、切换 PE 或重新开启远程登录。第 1、3 项均关闭无线和 USB 探测。该版的第二项参数为 `wifi=1 nx-rails=1 nx-kiwi=3 usb=0 adsp=0`。只读硬件寄存器也可能触发总线异常。
