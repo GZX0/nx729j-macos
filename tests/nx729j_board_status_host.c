@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6], rails[6];
+    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss;
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -24,6 +24,8 @@ static unsigned missing;
 #define nx_rsc_sample SAMPLE(8, tcs)
 #define nx_adsp_preflight SAMPLE(9, fw)
 #define nx_wcn_rails SAMPLE(10, rails)
+#define nx_wcn_gcc SAMPLE(11, gcc)
+#define nx_wifi_amss_status SAMPLE(12, amss)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -60,6 +62,7 @@ int main(void) {
         .wifi = {[0] = 2, [3] = 0x80000000, [4] = 0x13c},
         .uart = {0x101, 0x10202, 0x20303, 0x30004},
         .wcn = {0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70},
+        .gcc = {-1, -1, -1, -1, -1, -1},
         .adsp = {2, -4, 99, 7, 12, 13, 14}, .tcs = 5, .writes = 123, .errors = 45, .failures = 67,
     };
     for (missing = 1; missing <= 7; ++missing) check(NULL, ENOTSUP);
@@ -70,18 +73,34 @@ int main(void) {
         "bt76-79 101 10202 20303 30004\n" \
         "wcn80-83 10 20 30 40  pcie94-96 50 60 70\n"
 #define INACTIVE "fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1"
-#define NO_RAILS "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1"
+#define NO_GCC "\ngcc pcie=-1/-1 usb=-1/-1 reset=-1 off=-1 amss=0"
+#define GCC_SAMPLE "\ngcc pcie=1/2 usb=0/3 reset=1 off=29 amss="
+#define GCC GCC_SAMPLE "0"
+#define NO_RAILS "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1" NO_GCC
     const char valid[] = BASE INACTIVE NO_RAILS;
     check(valid, 0);
     check(valid, ENOMEM);  // Forward SYSCTL_OUT failures to the reader.
+    const int32_t domains[6] = {1, 2, 0, 3, 1, 29};
+    memcpy(input.gcc, domains, sizeof domains);
+    // The pin/GCC snapshot may be complete while cmd-db is still pending.
+    check(BASE INACTIVE "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1" GCC, 0);
     input.rails[0] = 1; input.rails[2] = 63;
-    check(BASE INACTIVE "\nrails st=1 err=0 wcn=0 guard=0 pcie=0 tcs0=-1", 0);
+    check(BASE INACTIVE "\nrails st=1 err=0 wcn=0 guard=0 pcie=0 tcs0=-1" GCC, 0);
     input.rails[0] = 2; input.rails[3] = 63; input.rails[4] = 7; input.rails[5] = 1;
-    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1", 0);
+    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC, 0);
+    input.amss = 6008896;
+    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC_SAMPLE "6008896", 0);
+    missing = 12;
+    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" GCC, 0);
+    input.amss = 0;
+    missing = 11;
+    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" NO_GCC, 0);
+    missing = 0;
     input.rails[0] = -2; input.rails[1] = -3; input.rails[3] = 15;
-    check(BASE INACTIVE "\nrails st=-2 err=-3 wcn=3f guard=f pcie=7 tcs0=1", 0);
+    check(BASE INACTIVE "\nrails st=-2 err=-3 wcn=3f guard=f pcie=7 tcs0=1" GCC, 0);
     missing = 10;
-    check(valid, 0);
+    check(BASE INACTIVE "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1" GCC, 0);
+    for (unsigned i = 0; i < 6; ++i) input.gcc[i] = -1;
     missing = 0;
     input.rails[0] = 0;
     input.fw[0] = 1;
@@ -96,6 +115,7 @@ int main(void) {
     input.fw[0] = 0;
     input.adsp[0] = 0;
     missing = 8;
+    memcpy(input.gcc, domains, sizeof domains);  // Hidden unless the WCN snapshot is published.
     const int stages[] = {0, 1, 3, -1, -7, INT32_MIN, INT32_MAX};
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         input.wifi[0] = (uint32_t)stages[i];
@@ -114,13 +134,14 @@ int main(void) {
     memset(&input, 0xff, sizeof input);
     input.wifi[0] = 2;
     input.adsp[0] = input.adsp[1] = input.adsp[3] = INT32_MIN;
-    for (unsigned i = 0; i < 6; ++i) input.fw[i] = INT32_MIN;
+    for (unsigned i = 0; i < 6; ++i) input.fw[i] = input.gcc[i] = INT32_MIN;
     check("NX729J data writes=18446744073709551615 errors=18446744073709551615 read_errors=18446744073709551615\n"
           "adsp st=-2147483648 err=-2147483648 slave=-2147483648 items=ffffffff aoss=ffffffff rsc=ffffffff tcs=-1\n"
           "wcn st=2 gdsc=ffffffff off=ffffffff\n"
           "bt76-79 ffffffff ffffffff ffffffff ffffffff\n"
           "wcn80-83 ffffffff ffffffff ffffffff ffffffff  pcie94-96 ffffffff ffffffff ffffffff\n"
           "fw st=-2147483648 err=-2147483648 dtb_kib=-2147483648 dsp_kib=-2147483648 lcx=-2147483648 lmx=-2147483648\n"
-          "rails st=-1 err=-1 wcn=ffffffff guard=ffffffff pcie=ffffffff tcs0=-1", 0);
+          "rails st=-1 err=-1 wcn=ffffffff guard=ffffffff pcie=ffffffff tcs0=-1\n"
+          "gcc pcie=-2147483648/-2147483648 usb=-2147483648/-2147483648 reset=-2147483648 off=-2147483648 amss=-1", 0);
     return 0;
 }

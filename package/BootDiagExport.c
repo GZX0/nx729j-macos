@@ -538,6 +538,8 @@ extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint32_t nx_bt_uart_pins[4] __attribute__((weak_import));
 extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
 extern volatile int32_t nx_wcn_rails[6] __attribute__((weak_import));
+extern volatile int32_t nx_wcn_gcc[6] __attribute__((weak_import));
+extern volatile int32_t nx_wifi_amss_status __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
 extern int32_t nx_adsp_preflight[6] __attribute__((weak_import));
@@ -551,10 +553,15 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
     return ENOTSUP;
   char text[736];
   uint32_t pins[11] = {0};
+  int32_t gcc[6] = {-1, -1, -1, -1, -1, -1};
   const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
   if (w == 2) {
     for (unsigned i = 0; i < 4; ++i) pins[i] = nx_bt_uart_pins[i];
     for (unsigned i = 0; i < 7; ++i) pins[i + 4] = nx_wcn_pins[i];
+    // CFG_GDSCR completion bits are published with the pins. The older
+    // gdsc field alone cannot establish domain readiness on SM8550.
+    if (&nx_wcn_gcc)
+      for (unsigned i = 0; i < 6; ++i) gcc[i] = nx_wcn_gcc[i];
   }
   const volatile int32_t *a = native_adsp_stats;
   int32_t fw[6] = {0, 0, -1, -1, -1, -1};
@@ -578,7 +585,8 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       "bt76-79 %x %x %x %x\n"
       "wcn80-83 %x %x %x %x  pcie94-96 %x %x %x\n"
       "fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d\n"
-      "rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d";
+      "rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d\n"
+      "gcc pcie=%d/%d usb=%d/%d reset=%d off=%d amss=%d";
   const int n = snprintf(text, sizeof text, fmt,
       (unsigned long long)native_data_persist_writes, (unsigned long long)native_data_persist_errors,
       (unsigned long long)native_ufs_block_failures,
@@ -586,11 +594,13 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       w, w == 2 ? native_wifi_stats[3] : 0u, w == 2 ? native_wifi_stats[4] : 0u,
       pins[0], pins[1], pins[2], pins[3], pins[4], pins[5], pins[6], pins[7], pins[8], pins[9], pins[10],
       fw[0], fw[1], fw[2], fw[3], fw[4], fw[5],
-      rails[0], rails[1], (unsigned)rails[2], (unsigned)rails[3], (unsigned)rails[4], rails[5]);
+      rails[0], rails[1], (unsigned)rails[2], (unsigned)rails[3], (unsigned)rails[4], rails[5],
+      gcc[0], gcc[1], gcc[2], gcc[3], gcc[4], gcc[5],
+      w == 2 && &nx_wifi_amss_status ? __atomic_load_n(&nx_wifi_amss_status, __ATOMIC_ACQUIRE) : 0);
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
-static const char d_nx_board[] BDE_DC = "NX729J storage counters and inherited ADSP and WCN state";
+static const char d_nx_board[] BDE_DC = "NX729J storage counters and inherited ADSP, WCN and USB state";
 SYSCTL_PROC(_kern, OID_AUTO, rm8, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, nx_board_status, "A",
             d_nx_board);
 #endif

@@ -678,9 +678,14 @@ else:
 compile_c(board_dir / 'Wn8030Firmware.c', board_dir / 'Wn8030Firmware.o')
 board_objects.append(board_dir / 'Wn8030Firmware.o')
 # The audio DSP's firmware file reader goes through the VFS: BSD flags.
-compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json')
+compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMENT/kern_exec.o.json',
+          extra=('-DNX729J_WCN=1',) if MACOS else ())
 board_objects.append(board_dir / 'AdspFirmware.o')
-board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi'],
+if MACOS:
+    compile_c(KITS / 'NxWifiFirmware.c', board_dir / 'NxWifiFirmware.o', extra=('-Oz',))
+    board_objects.append(board_dir / 'NxWifiFirmware.o')
+board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi',
+                                                                *(['--nx729j'] if MACOS else [])],
                                                                     text=True).splitlines() if line.startswith('OBJ ')]
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH,
     board_dir / 'qca-bluetooth', '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
@@ -1125,6 +1130,7 @@ if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxBatteryRead.h', 'NxBatteryProbe.h',
+                                        'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',

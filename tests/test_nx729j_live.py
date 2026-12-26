@@ -1,5 +1,6 @@
 """Exercise the macOS shell probe with fixtures, without contacting a host."""
 from pathlib import Path
+import io
 import runpy
 import shutil
 import subprocess
@@ -12,6 +13,103 @@ SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/
 EXPECTED = (b"touch_mouse=1 touch_screen=0 hid_interface=1 hid_event_child=1\n"
             b"window_server=1 login_window=1 finder=0\n"
             b"en0=1 active=1 ipv4=0 ipv6=0\n")
+
+# Deliberately synthetic text. The tests never start network or SSH tools.
+ADDRESS = "192.168.1.23"
+TARGET = "local_test@" + ADDRESS
+PRINT = "SHA256:" + "x" * 43
+KEY = b"ssh-ed25519 " + b"A" * 68
+ROW = ADDRESS.encode() + b" " + KEY + b"\n"
+KEYGEN = ("256 " + PRINT + " nx729j (ED25519)\n").encode()
+
+
+class InteractiveLan(unittest.TestCase):
+    def test_only_explicit_lan_address_and_full_fingerprint(self):
+        with patch("subprocess.run") as run:
+            for target in ("", ADDRESS, "root@example.org", "unixnu@10.0.0.0/24",
+                           "-option@10.1.2.3", "test@127.0.0.1", "test@169.254.3.1",
+                           "test@8.8.8.8", "test@172.32.3.1", TARGET + ":22", TARGET + "\n"):
+                with self.subTest(target=target), self.assertRaises(ValueError):
+                    live["connect"](target, PRINT)
+            for value in ("", PRINT[:-1], PRINT + "=", PRINT + "\n", "MD5:" + "1" * 32):
+                with self.assertRaises(ValueError):
+                    live["connect"](TARGET, value)
+            with patch("sys.stderr", io.StringIO()):
+                for args in (["--connect", TARGET], ["--fingerprint", PRINT],
+                             ["--connect", TARGET, "--ssh", "alias", "--fingerprint", PRINT]):
+                    with self.assertRaises(SystemExit):
+                        live["main"](args)
+            run.assert_not_called()
+
+    def test_mismatch_never_opens_session(self):
+        for scan in (b"", ROW + ROW, b"@cert-authority " + ROW, ROW + b"extra",
+                     ROW.replace(ADDRESS.encode(), b"192.168.1.33"),
+                     ROW.replace(b"ssh-ed25519", b"ssh-rsa")):
+            with patch("subprocess.run") as run, self.assertRaises(ValueError):
+                run.return_value.stdout = scan
+                live["connect"](TARGET, PRINT)
+            self.assertEqual(run.call_count, 1)
+        with patch("subprocess.run") as run, patch("tempfile.TemporaryDirectory") as temp:
+            run.side_effect = [subprocess.CompletedProcess([], 0, ROW),
+                               subprocess.CompletedProcess([], 0, KEYGEN.replace(b"x", b"y"))]
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                live["connect"](TARGET, PRINT)
+            self.assertEqual(run.call_count, 2)
+            temp.assert_not_called()
+
+    def test_openssh_errors_stop_before_login(self):
+        for prefix in ([], [subprocess.CompletedProcess([], 0, ROW)]):
+            for error in (FileNotFoundError("private path"),
+                          subprocess.TimeoutExpired(["tool", TARGET], 5),
+                          subprocess.CalledProcessError(1, ["tool", TARGET])):
+                with patch("subprocess.run", side_effect=[*prefix, error]) as run, \
+                        patch("tempfile.TemporaryDirectory") as temp, \
+                        self.assertRaises(SystemExit) as err:
+                    live["main"](["--connect", TARGET, "--fingerprint", PRINT])
+                self.assertEqual(run.call_count, len(prefix) + 1)
+                temp.assert_not_called()
+                self.assertIn("OpenSSH failed", str(err.exception))
+                self.assertNotIn("private path", str(err.exception))
+                self.assertNotIn(TARGET, str(err.exception))
+
+    def test_session_has_one_private_temporary_host_file(self):
+        for fail in (True, False):
+            calls = []
+            saved = []
+
+            def simulate(args, **kwargs):
+                calls.append(args[0])
+                if args[0] == "ssh-keyscan":
+                    self.assertEqual(args[1:], ["-4", "-T", "5", "-t", "ed25519", ADDRESS])
+                    self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+                    return subprocess.CompletedProcess(args, 0, ROW)
+                if args[0] == "ssh-keygen":
+                    self.assertEqual(kwargs["input"], KEY + b" nx729j\n")
+                    return subprocess.CompletedProcess(args, 0, KEYGEN)
+                self.assertEqual(args[:3], ["ssh", "-F", "none"])
+                self.assertEqual(args[-1], TARGET)
+                self.assertEqual(set(kwargs), {"cwd"})
+                for flag in ("UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=none",
+                             "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
+                             "HostKeyAlgorithms=ssh-ed25519", "VerifyHostKeyDNS=no",
+                             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "-t"):
+                    self.assertIn(flag, args)
+                saved.append(Path(kwargs["cwd"]) / "known_hosts")
+                self.assertEqual(saved[0].read_bytes(), ROW)
+                if fail:
+                    raise OSError("private path")
+                return subprocess.CompletedProcess(args, 7)
+
+            with patch("subprocess.run", side_effect=simulate):
+                args = ["--connect", TARGET, "--fingerprint", PRINT]
+                if fail:
+                    with self.assertRaises(SystemExit) as err:
+                        live["main"](args)
+                    self.assertNotIn("private", str(err.exception))
+                else:
+                    self.assertEqual(live["main"](args), 7)
+            self.assertEqual(calls, ["ssh-keyscan", "ssh-keygen", "ssh"])
+            self.assertFalse(saved[0].parent.exists())
 
 
 class LiveProbe(unittest.TestCase):

@@ -3,8 +3,8 @@
 // - "modem:NAME": the device's own split image NAME.b00, NAME.b01, ... in /image of its firmware partition (modem_a, else modem_b), a
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
-// Plain reads on the caller's thread: the ADSP thread is the only caller and it runs no interrupt work, so a slow read only delays that
-// bring-up.
+// Plain reads on the caller's thread. Only the ADSP thread uses the cached
+// partition below. The optional NX729J Wi-Fi reader owns a separate mount.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -15,6 +15,11 @@
 #include <IOKit/IOLib.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
+#if defined(NX729J_WCN) && NX729J_WCN
+#include <sys/errno.h>
+#include <libkern/crypto/sha2.h>
+#include "NxWifiStorage.h"
+#endif
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length);
@@ -61,6 +66,104 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
     }
     return 0;
 }
+
+#if defined(NX729J_WCN) && NX729J_WCN
+// Each Wi-Fi request owns both caches, including the FAT sector cache.
+// Never borrow the ADSP mount, fall through to modem_b, or use VFS.
+struct nxWifiMount {
+    struct partition disk;
+    FatVolume volume;
+};
+struct nxWifiTarget {
+    uint32_t pci, tcsr;
+    const NxWifiCaps *caps;
+    NxWifiPart part;
+};
+
+static int wifiSha256(const uint8_t *input, size_t bytes, uint8_t digest[32])
+{
+    SHA256_CTX hash;
+    SHA256_Init(&hash);
+    SHA256_Update(&hash, input, bytes);
+    SHA256_Final(digest, &hash);
+    return 0;
+}
+
+static int wifiErrno(NxWifiResult result)
+{
+    switch (result) {
+    case NxWifiOk: return 0;
+    case NxWifiUnknownChip: return ENODEV;
+    case NxWifiUnknownBoard: return ENOENT;
+    case NxWifiReadError: return EIO;
+    case NxWifiBadSize:
+    case NxWifiBadElf: return EFTYPE;
+    case NxWifiBadDigest: return EAUTH;
+    default: return EINVAL;
+    }
+}
+
+static int readWifiFile(const struct nxWifiTarget *target, uint8_t **bytes, size_t *size)
+{
+    if (bytes) *bytes = NULL;
+    if (size) *size = 0;
+    if (!bytes || !size) return EINVAL;
+    size_t capacity = NX_WIFI_AMSS_BYTES;
+    if (target) {
+        NxWifiFile file;
+        const int rc = wifiErrno(nx_wifi_select(target->pci, target->tcsr, target->caps, target->part, &file));
+        if (rc) return rc;
+        capacity = file.bytes;
+    }
+    if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    if (!native_ufs_part_find("modem_a", &lun, &first, &blocks)) return ENXIO;
+    if (!blocks || blocks > UINT64_MAX / 4096 || first > UINT64_MAX - (blocks - 1)) return EFTYPE;
+
+    struct nxWifiMount *mount = IOMallocType(struct nxWifiMount);
+    if (!mount) return ENOMEM;
+    mount->disk.lun = lun;
+    mount->disk.first = first;
+    mount->disk.blocks = blocks;
+    mount->disk.cached = UINT64_MAX;
+    const int fat = fat_mount(&mount->volume, blocks * 4096, partitionRead, &mount->disk);
+    if (fat) {
+        IOFreeType(mount, struct nxWifiMount);
+        return fat == FatReadError ? EIO : EFTYPE;
+    }
+    uint8_t *buffer = IOMallocData(capacity);
+    if (!buffer) {IOFreeType(mount, struct nxWifiMount); return ENOMEM;}
+    size_t verified = 0;
+    const NxWifiResult result = target ?
+        nx_wifi_read(&mount->volume, target->pci, target->tcsr, target->caps, target->part,
+                     wifiSha256, buffer, capacity, &verified) :
+        nx_wifi_read_candidate(&mount->volume, wifiSha256, buffer, capacity, &verified);
+    IOFreeType(mount, struct nxWifiMount);
+    if (result != NxWifiOk || verified != capacity) {
+        IOFreeData(buffer, capacity);
+        return result != NxWifiOk ? wifiErrno(result) : EIO;
+    }
+    *bytes = buffer;
+    *size = verified;
+    return 0;
+}
+
+int nx_wifi_storage_read(uint32_t pci, uint32_t tcsr, const NxWifiCaps *caps,
+                         NxWifiPart part, uint8_t **bytes, size_t *size)
+{
+    // Keep the same target across selection and verification even if a
+    // blocking UFS read lets another thread update its own observation.
+    const NxWifiCaps copy = caps ? *caps : (NxWifiCaps){0};
+    const struct nxWifiTarget target = {pci, tcsr, caps ? &copy : NULL, part};
+    return readWifiFile(&target, bytes, size);
+}
+
+int nx_wifi_amss_stage(uint8_t **bytes, size_t *size)
+{
+    return readWifiFile(NULL, bytes, size);
+}
+#endif
 
 static int mountPartition(void)
 {

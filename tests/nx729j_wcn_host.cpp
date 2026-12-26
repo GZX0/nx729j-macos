@@ -21,7 +21,7 @@ static uint32_t gccRegs[0x80000 / 4], tlmmRegs[0x64000 / 4], rootRegs[0x3000 / 4
 static uint32_t savedGcc[0x80000 / 4], savedTlmm[0x64000 / 4];
 static unsigned stage, starts, maps, releases, failMap, macs, powers, lines;
 static bool present, failThread;
-static char logLines[4][128];
+static char logLines[5][128];
 static unsigned rails, railQueries, frees;
 static bool outOfMemory;
 static uint32_t cmdDb[0x20000 / 4], rsc[0x1000 / 4], dbCopy[0x20000 / 4];
@@ -70,7 +70,7 @@ void thread_set_thread_name(thread_t, const char *) {}
 void publishMac() { ++macs; }
 void bringUp(Window &, Window &) { ++powers; }
 void IOLog(const char *format, ...) {
-    assert(lines < 4);
+    assert(lines < sizeof logLines / sizeof logLines[0]);
     va_list args;
     va_start(args, format);
     int n = vsnprintf(logLines[lines], sizeof logLines[0], format, args);
@@ -107,6 +107,9 @@ void release(Window &w) {
     w = {};
 }
 
+#if NX729J_WCN
+static void nxStageKiwi() {}
+#endif
 #include "WcnProbe.inc"
 
 static void reset() {
@@ -115,6 +118,7 @@ static void reset() {
 #if NX729J_WCN
     for (auto &v : nx_bt_uart_pins) v = 0;
     for (auto &v : nx_wcn_pins) v = 0;
+    for (auto &v : nx_wcn_gcc) v = -1;
 #endif
     bt = {};
     rails = railQueries = frees = 0;
@@ -154,6 +158,9 @@ static void checkBluetooth() {
 }
 
 int main() {
+#if NX729J_WCN
+    for (auto v : nx_wcn_gcc) assert(v == -1);
+#endif
     checkBluetooth();
     reset();
     present = false;
@@ -176,12 +183,14 @@ int main() {
     assert((int32_t)native_wifi_stats[0] == -7 && !maps);
     for (unsigned failure = 1; failure <= 2; ++failure) {
         reset();
+        rails = 1;
         failMap = failure;
         sheng_wifi_probe();
         assert((int32_t)native_wifi_stats[0] == -1 && maps == failure && releases == maps && !lines);
         for (unsigned i = 1; i < 29; ++i) assert(!native_wifi_stats[i]);
 #if NX729J_WCN
         for (auto v : nx_bt_uart_pins) assert(!v);
+        for (auto v : nx_wcn_gcc) assert(v == -1);
 #endif
     }
     if (!NX729J_WCN) {
@@ -229,6 +238,7 @@ int main() {
         static_assert(sizeof nx_bt_uart_pins == sizeof expected);
         for (unsigned i = 0; i < 4; ++i) assert(nx_bt_uart_pins[i] == expected[i]);
         for (unsigned i = 0; i < 7; ++i) assert(nx_wcn_pins[i] == ((0x200 + i) | (io[i] << 16)));
+        for (auto v : nx_wcn_gcc) assert(v == -1);
 #endif
     }
 #if NX729J_WCN

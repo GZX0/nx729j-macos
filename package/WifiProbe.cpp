@@ -6,7 +6,8 @@
 // clock between Wi-Fi and Bluetooth; the PCIe NoC vote belongs to Wi-Fi.
 // The devicetree facts: the WCN7850 sits on PCIe0 (pcie@1c00000, qcom,pcie-sm8550, two lanes, device 17cb:1107 below the root port),
 // WLAN_EN is GPIO 80, BT_EN GPIO 81, SW_CTRL GPIO 82, PERST# GPIO 94 (active low), WAKE# GPIO 96.
-// gcc-sm8550.c: PCIe0 GDSC at 0x6b004 (bit 31 PWR_ON); clock votes in 0x52008 (slv_axi 0, mstr_axi 1, cfg_ahb 2, aux 3, pipe 4,
+// Legacy sheng reads GDSCR at 0x6b004. NX729J uses CFG_GDSCR at 0x6b008 for completion.
+// Clock votes in 0x52008 (slv_axi 0, mstr_axi 1, cfg_ahb 2, aux 3, pipe 4,
 // slv_q2a 5, cnoc_sf 6) and 0x52000 (aggre_noc 12, ddrss_sf 19, phy_rchng 22); each branch reports CLK_OFF in bit 31 of its halt
 // register. The controller's registers are read only when the GDSC is on and the cfg_ahb, aux, master and slave branches run: a read
 // of an unclocked block stalls the bus.
@@ -21,6 +22,7 @@
 #if defined(NX729J_WCN) && NX729J_WCN
 #include "NxWcnSnapshot.h"
 #include "NxWcnRails.h"
+#include "NxWifiLoader.h"
 #endif
 #include <string.h>
 #include "QcomRpmh.h"
@@ -51,9 +53,13 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" { volatile uint32_t nx_bt_uart_pins[4]; }
 // GPIO80..83, 94..96 in the same format, latched before stage 2.
 extern "C" { volatile uint32_t nx_wcn_pins[7]; }
+// nx-rails=1, published with the pins. PCIe0 / PHY, USB30 / PHY completion
+// pairs, USB30 reset and USB branch CLK_OFF mask. -1 when not sampled.
+extern "C" { volatile int32_t nx_wcn_gcc[6] = {-1, -1, -1, -1, -1, -1}; }
 // Opt-in cmd-db / TCS0 snapshot. Stage, first error, WCN/guard/PCIe masks,
 // TCS0 state. Stage 2 means resource metadata and idle sample only.
 extern "C" { volatile int32_t nx_wcn_rails[6] = {0, 0, 0, 0, 0, -1}; }
+extern "C" { volatile int32_t nx_wifi_amss_status; }
 #endif
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
@@ -978,7 +984,31 @@ uint64_t pDmaMap(void *p, size_t, int) {
 void pDmaSync(uint64_t, size_t, int) {}
 
 // Data-backed firmware files, each read once and kept for the boot.
+#if defined(NX729J_WCN) && NX729J_WCN
+nx_wifi::Loader nxLoader{};
+extern "C" void nx_wlan_target_begin(void) { nxLoader.beginRequest(); }
+extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t board, uint32_t soc) {
+    return nxLoader.accept({chip, family, board, soc}) ? 0 : -1;
+}
+// Candidate-only boots do not need to keep 6 MiB wired after verification.
+void nxStageKiwi() {
+    unsigned requested = 0;
+    if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested != 1) return;
+    uint8_t *blob = nullptr;
+    size_t size = 0;
+    int rc = ENXIO;
+    for (unsigned i = 0; i < 13; ++i) {
+        if (i) IOSleep(500);
+        rc = nx_wifi_amss_stage(&blob, &size);
+        if (rc != ENXIO) break;
+    }
+    if (blob) IOFreeData(blob, size);
+    IOLog("NXWCN AMSS err=%d bytes=%zu\n", rc, size);
+    __atomic_store_n(&nx_wifi_amss_status, rc ? -rc : int32_t(size), __ATOMIC_RELEASE);
+}
+#else
 struct FwCache {char name[24]; uint8_t *data; size_t size; bool tried;} gFw[8];
+#endif
 // The radio's address (wlan_mac.bin): this board's firmware reports none, so a locally administered address is made from /chosen/unique-chip-id,
 // the same on every boot of the same image.
 // The address itself: made from /chosen/unique-chip-id (FNV-1a, locally administered, unicast), the same at every boot.
@@ -1023,6 +1053,9 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
     const char *base = path;
     for (const char *c = path; *c; ++c) if (*c == '/') base = c + 1;
     if (!strcmp(base, "wlan_mac.bin")) return macFile(data, size);
+#if defined(NX729J_WCN) && NX729J_WCN
+    return nxLoader.get(base, data, size);
+#else
     char want[24]; strlcpy(want, base, sizeof want);
     uint32_t which = 1;
     PE_parse_boot_argn("wifi-fw", &which, sizeof which);
@@ -1039,6 +1072,7 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size) {
     if (!slot->data) return -1;
     *data = slot->data; *size = slot->size;
     return 0;
+#endif
 }
 
 // Configuration space of the endpoint: 32-bit accesses through the iATU window; offsets with bit 31 set are relative to the PCI Express capability.
@@ -1293,9 +1327,21 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     { uint32_t mrrs = 512; PE_parse_boot_argn("wifi-mrrs", &mrrs, sizeof mrrs); board.pci_mrrs = static_cast<uint16_t>(mrrs); }
     // the board's address window for the endpoint to reach sleep clock and sibling blocks is already set up by the earlier stages
     st[0] = 20;
+#if defined(NX729J_WCN) && NX729J_WCN
+    // Only after PCI enumeration and BAR0 setup. The version register is
+    // the one in ath12k wifi7/pci.c, not the host Snapdragon version.
+    if (barBytes < 0x100000 || gCfg[0] != 0x110717cb ||
+        !nxLoader.identify(gCfg[0], chipRead(m, 0x1b00000))) {
+        st[0] = (uint32_t)-13; return;
+    }
+#endif
     Fw firmware{};
     if (!findFirmware(firmware)) {
+#if defined(NX729J_WCN) && NX729J_WCN
+        native_wifi_logf(3, "wifi: NX729J modem AMSS unavailable");
+#else
         native_wifi_logf(3, "wifi: Data firmware unavailable at %s", SHENG_WIFI_FIRMWARE_ROOT);
+#endif
         st[0] = (uint32_t)-2; return;
     }
     const int control = controlStart();
@@ -1769,8 +1815,6 @@ void sampleGcc(const volatile uint32_t *gcc, uint32_t &gdsc, uint32_t &off) {
 
 #if defined(NX729J_WCN) && NX729J_WCN
 void nxWcnReadRails() {
-    unsigned requested = 0;
-    if (!PE_parse_boot_argn("nx-rails", &requested, sizeof requested) || requested != 1) return;
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&nx_wcn_rails[0], &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
     constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
@@ -1810,7 +1854,7 @@ void nxWcnThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx-wcn");
     Window gcc = {}, pins = {};
     constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
-    if (!mapWindow(gcc, kGcc, 0x80000, options) ||
+    if (!mapWindow(gcc, kGcc, nx_wcn::gccBytes, options) ||
         !mapWindow(pins, kTlmm + nx_wcn::offset, nx_wcn::span, options)) {
         release(pins);
         release(gcc);
@@ -1819,6 +1863,9 @@ void nxWcnThread(void *, wait_result_t) {
     }
     uint32_t gdsc, off;
     sampleGcc(gcc.va, gdsc, off);
+    unsigned requested = 0;
+    const bool rails = PE_parse_boot_argn("nx-rails", &requested, sizeof requested) && requested == 1;
+    if (rails) nx_wcn::sampleDomains(gcc.va, nx_wcn_gcc);
     const auto p = nx_wcn::sample(pins.va);
     release(pins);
     release(gcc);
@@ -1835,7 +1882,12 @@ void nxWcnThread(void *, wait_result_t) {
     IOLog("NXWCN uart14 cfg/io cts76=%03x/%x rts77=%03x/%x tx78=%03x/%x rx79=%03x/%x\n",
           p.uart[0].cfg, p.uart[0].io, p.uart[1].cfg, p.uart[1].io,
           p.uart[2].cfg, p.uart[2].io, p.uart[3].cfg, p.uart[3].io);
-    nxWcnReadRails();
+    if (rails) {
+        IOLog("NXWCN gcc pcie=%d/%d usb=%d/%d reset=%d off=%x\n",
+              nx_wcn_gcc[0], nx_wcn_gcc[1], nx_wcn_gcc[2], nx_wcn_gcc[3], nx_wcn_gcc[4], unsigned(nx_wcn_gcc[5]));
+        nxWcnReadRails();
+        nxStageKiwi();
+    }
 }
 #endif
 

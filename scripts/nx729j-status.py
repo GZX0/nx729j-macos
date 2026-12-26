@@ -25,8 +25,30 @@ FIRMWARE = rf"fw st={INT} err={INT} dtb_kib={INT} dsp_kib={INT} lcx={INT} lmx={I
 CHECKS = {0: "not sampled", 1: "running", 2: "checked", -1: "DTB", -2: "DSP",
           -3: "cmd-db copy", -4: "LCX", -5: "LMX"}
 RAILS = rf"rails st={INT} err={INT} wcn={HEX} guard={HEX} pcie={HEX} tcs0=(-1|[0-7])"
+GCC = rf"gcc pcie={INT}/{INT} usb={INT}/{INT} reset={INT} off={INT}"
+USB_CLOCKS = ("master", "cfg_noc", "aggre", "mock_utmi", "sleep")
 RESOURCES = (("smpg5", "ldob15", "smpg2", "smpe4", "smpg4", "smpg6"),
              ("ldoe1", "ldoe3", "ldog1", "ldog3", "ldod1", "ldob17"), ("cx.lvl", "mx.lvl", "SN7"))
+
+
+def gcc(line, wcn_stage):
+    match = re.fullmatch(GCC, line)
+    if not match:
+        raise ValueError("invalid GCC report")
+    *domains, reset, off = map(int, match.groups())
+    if domains == [-1] * 4 and reset == off == -1:
+        return "GCC completion bits and USB clocks not sampled"
+    # CFG_GDSCR bits 16:15. Neither flag or both flags are inconclusive.
+    states = ("unknown", "down", "up", "conflicting")
+    if (wcn_stage != 2 or any(not 0 <= d < len(states) for d in domains)
+            or reset not in (0, 1) or not 0 <= off < 1 << len(USB_CLOCKS)):
+        raise ValueError("invalid GCC fields")
+    labels = ("PCIe0", "PCIe0_PHY", "USB30", "USB3_PHY")
+    power = " ".join(f"{name}={states[d]}" for name, d in zip(labels, domains))
+    stopped = ", ".join(name for bit, name in enumerate(USB_CLOCKS) if off & (1 << bit))
+    return (f"CFG_GDSCR {power}\n"
+            f"USB30 reset={reset} clock_off_mask=0x{off:x} stopped={stopped or 'none'}\n"
+            "Clock and power flags alone cannot confirm a PCIe link or USB enumeration.")
 
 
 def rails(line):
@@ -108,8 +130,8 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if not len(ROWS) <= len(lines) <= len(ROWS) + 2:
-        raise ValueError("expected five to seven lines")
+    if not len(ROWS) <= len(lines) <= len(ROWS) + 3:
+        raise ValueError("expected five to eight lines")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -141,11 +163,23 @@ def decode(data):
         report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
     if len(lines) > len(ROWS):
         report.append(firmware(lines[len(ROWS)]))
-    if len(lines) == len(ROWS) + 2:
-        report.append(rails(lines[-1]))
+    if len(lines) >= len(ROWS) + 2:
+        report.append(rails(lines[len(ROWS) + 1]))
     report.append(f"WCN st={w} {WCN.get(w, 'unknown')}")
     if w == 2:
-        report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x}")
+        report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x} "
+                      "(legacy status bit cannot confirm power completion)")
+    if len(lines) == len(ROWS) + 3:
+        fields, separator, length = lines[-1].partition(" amss=")
+        report.append(gcc(fields, w))
+        if separator:
+            if not re.fullmatch(r"0|6008896|-[1-9][0-9]{0,2}", length) or (length != "0" and w != 2):
+                raise ValueError("invalid firmware size or error")
+            if length == "6008896":
+                report.append("Kiwi AMSS verified in modem_a. No transfer to the radio.")
+            elif length != "0":
+                report.append(f"Kiwi AMSS unavailable, errno={-int(length)}")
+    if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")
     return "\n".join(report)

@@ -39,4 +39,31 @@ inline Pins sample(const volatile uint32_t *base) {
             readPin<80>(base), readPin<81>(base), readPin<82>(base), readPin<83>(base),
             readPin<94>(base), readPin<95>(base), readPin<96>(base)};
 }
+
+// Linux v6.18.66 drivers/clk/qcom/{gcc-sm8550,gdsc}.c. All four domains
+// specify POLL_CFG_GDSCR. Preserve both completion bits, including the
+// indeterminate cases. The legacy PE record still contains raw GDSCR.
+constexpr unsigned gccBytes = 0x80000;
+template<unsigned Offset>
+inline uint32_t gccWord(const volatile uint32_t *gcc) {
+    static_assert(Offset < gccBytes && !(Offset & 3), "invalid NX729J GCC offset");
+    return gcc[Offset / 4];
+}
+
+// GCC only, even if the domains and clocks look live. These samples do
+// not establish ownership of a controller or the state of external rails.
+inline void sampleDomains(const volatile uint32_t *gcc, volatile int32_t (&out)[6]) {
+    // CFG_GDSCR[16:15] = POWER_UP_COMPLETE, POWER_DOWN_COMPLETE.
+    out[0] = (gccWord<0x6b008>(gcc) >> 15) & 3;  // PCIe0
+    out[1] = (gccWord<0x6c004>(gcc) >> 15) & 3;  // PCIe0 PHY
+    out[2] = (gccWord<0x39008>(gcc) >> 15) & 3;  // USB30 primary
+    out[3] = (gccWord<0x5001c>(gcc) >> 15) & 3;  // USB3 PHY
+    out[4] = gccWord<0x39000>(gcc) & 1;          // USB30 primary BCR
+    // CBCR.CLK_OFF, independent of the local enable bit on voted clocks.
+    out[5] = (gccWord<0x39018>(gcc) >> 31)       // master
+           | (gccWord<0x39088>(gcc) >> 31) << 1  // cfg_noc
+           | (gccWord<0x3908c>(gcc) >> 31) << 2  // aggre
+           | (gccWord<0x39028>(gcc) >> 31) << 3  // mock_utmi
+           | (gccWord<0x39024>(gcc) >> 31) << 4; // sleep
+}
 }  // namespace nx_wcn

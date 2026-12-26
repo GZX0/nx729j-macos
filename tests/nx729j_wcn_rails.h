@@ -62,17 +62,43 @@ static void sample(int st, int err, int wcn = 63, int guard = 63, int pcie = 7, 
     static uint32_t savedDb[sizeof cmdDb / 4], savedRsc[sizeof rsc / 4];
     memcpy(savedDb, cmdDb, sizeof cmdDb);
     memcpy(savedRsc, rsc, sizeof rsc);
+    memcpy(savedGcc, gccRegs, sizeof gccRegs);
     sheng_wifi_probe();
     assert(__atomic_load_n(&nx_wcn_rails[0], __ATOMIC_ACQUIRE) == st);
     assert(nx_wcn_rails[1] == err && nx_wcn_rails[2] == wcn && nx_wcn_rails[3] == guard);
     assert(nx_wcn_rails[4] == pcie && nx_wcn_rails[5] == tcs);
-    assert(lines == 4 && !strncmp(logLines[3], "NXWCN rails ", 12));
+    assert(lines == 5 && !strncmp(logLines[3], "NXWCN gcc ", 10) && !strncmp(logLines[4], "NXWCN rails ", 12));
     assert(!macs && !powers && native_wifi_stats[0] == 2);
+    for (auto v : nx_wcn_gcc) assert(v >= 0); // independent of later cmd-db / RSC failure
     assert(railQueries == 1 && allocations == 1 && frees == unsigned(!outOfMemory));
     assert(maps == (outOfMemory ? 3u : 4u) && releases == maps);
     assert(!memcmp(savedDb, cmdDb, sizeof cmdDb) && !memcmp(savedRsc, rsc, sizeof rsc));
+    assert(!memcmp(savedGcc, gccRegs, sizeof gccRegs) && !memcmp(savedTlmm, tlmmRegs, sizeof tlmmRegs));
     nxWcnReadRails();
-    assert(allocations == 1 && lines == 4); // snapshot is published only once
+    assert(allocations == 1 && lines == 5); // snapshot is published only once
+}
+
+static void checkDomains() {
+    const unsigned cfg[] = {0x6b008, 0x6c004, 0x39008, 0x5001c};
+    const unsigned cbcr[] = {0x39018, 0x39088, 0x3908c, 0x39028, 0x39024};
+    for (unsigned mask = 0; mask < 32; ++mask) {
+        fixture();
+        for (unsigned i = 0; i < 4; ++i) {
+            const unsigned pair = (mask + i) % 4;
+            // GDSCR.PWR_ON intentionally contradicts CFG_GDSCR.POWER_UP_COMPLETE.
+            gccRegs[(cfg[i] - 4) / 4] = (pair & 2) ? 0 : 0x80000000u;
+            gccRegs[cfg[i] / 4] = 0xfffe7fffu | (pair << 15);
+        }
+        gccRegs[0x39000 / 4] = 0xfffffffeu | (mask & 1);
+        for (unsigned i = 0; i < 5; ++i)
+            gccRegs[cbcr[i] / 4] = (mask & (1u << i)) ? 0xffffffffu : 0u;
+        sample(2, 0);
+        assert(__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE) == 2);
+        assert(native_wifi_stats[3] == gccRegs[0x6b004 / 4]); // preserve the PE format
+        for (unsigned i = 0; i < 4; ++i) assert(nx_wcn_gcc[i] == int((mask + i) % 4));
+        assert(nx_wcn_gcc[4] == int(mask & 1) && nx_wcn_gcc[5] == int(mask));
+    }
+    assert(!strcmp(logLines[3], "NXWCN gcc pcie=3/0 usb=1/2 reset=1 off=1f\n"));
 }
 
 static void checkRails() {
@@ -86,10 +112,13 @@ static void checkRails() {
     stage = 2;
     sheng_wifi_probe();
     assert(!starts && !maps && !allocations && !railQueries);
+    for (auto v : nx_wcn_gcc) assert(v == -1);
     fixture();
     rails = 2;
     sheng_wifi_probe();
     assert(starts == 1 && maps == 2 && !allocations && !nx_wcn_rails[0]);
+    for (auto v : nx_wcn_gcc) assert(v == -1);
+    checkDomains();
     fixture();
     sample(2, 0);
     fixture();

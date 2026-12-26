@@ -118,6 +118,8 @@ static const char *const board_hash[] = {
     [0x3c] = "435c44f27452bba7b05991bf0d1d630ceda1eff51fde74915552e9db77af9787",
 };
 static const char hex[] = "0123456789abcdef";
+static const NxWifiFile amss = {"image/kiwi/amss20.bin", NX_WIFI_AMSS_BYTES};
+static const char amss_hash[] = "4f09259944bb6cb41527a41a531bf69b43a7b271dc14d98e2a4208aa5d699117";
 
 static NxWifiResult resolve(uint32_t pci_id, uint32_t tcsr, const NxWifiCaps *caps,
                             NxWifiPart part, NxWifiFile *file, const char **hash) {
@@ -127,8 +129,8 @@ static NxWifiResult resolve(uint32_t pci_id, uint32_t tcsr, const NxWifiCaps *ca
     if (pci_id != 0x110717cb || ((tcsr >> 8) & 15) != 2) return NxWifiUnknownChip;
     if (part == NxWifiAmss) {
         if (caps) return NxWifiBadInput;
-        *file = (NxWifiFile){"image/kiwi/amss20.bin", 6008896};
-        *hash = "4f09259944bb6cb41527a41a531bf69b43a7b271dc14d98e2a4208aa5d699117";
+        *file = amss;
+        *hash = amss_hash;
         return NxWifiOk;
     }
     if (!caps || (part != NxWifiRegdb && part != NxWifiBdf && part != NxWifiPhy)) return NxWifiBadInput;
@@ -184,16 +186,12 @@ static int valid_elf(const uint8_t *p, size_t bytes, NxWifiPart part) {
     return 1;
 }
 
-NxWifiResult nx_wifi_read(FatVolume *volume, uint32_t pci_id, uint32_t tcsr,
-                          const NxWifiCaps *caps, NxWifiPart part, NxWifiSha256 sha256,
-                          uint8_t *scratch, size_t capacity, size_t *verified) {
+static NxWifiResult read_verified(FatVolume *volume, NxWifiFile file, const char *hash,
+                                  NxWifiPart part, NxWifiSha256 sha256, uint8_t *scratch,
+                                  size_t capacity, size_t *verified) {
     if (!verified) return NxWifiBadInput;
     *verified = 0;
     if (!volume || !sha256 || !scratch) return NxWifiBadInput;
-    NxWifiFile file;
-    const char *hash;
-    const NxWifiResult rc = resolve(pci_id, tcsr, caps, part, &file, &hash);
-    if (rc != NxWifiOk) return rc;
     if (capacity < file.bytes) return NxWifiBadSize;
     FatFile entry;
     if (fat_open(volume, file.path, &entry) || entry.directory) return NxWifiReadError;
@@ -208,4 +206,22 @@ NxWifiResult nx_wifi_read(FatVolume *volume, uint32_t pci_id, uint32_t tcsr,
     }
     *verified = file.bytes;
     return NxWifiOk;
+}
+
+NxWifiResult nx_wifi_read_candidate(FatVolume *volume, NxWifiSha256 sha256,
+                                    uint8_t *scratch, size_t capacity, size_t *verified) {
+    return read_verified(volume, amss, amss_hash, NxWifiAmss, sha256, scratch, capacity, verified);
+}
+
+NxWifiResult nx_wifi_read(FatVolume *volume, uint32_t pci_id, uint32_t tcsr,
+                          const NxWifiCaps *caps, NxWifiPart part, NxWifiSha256 sha256,
+                          uint8_t *scratch, size_t capacity, size_t *verified) {
+    if (!verified) return NxWifiBadInput;
+    *verified = 0;
+    if (!volume || !sha256 || !scratch) return NxWifiBadInput;
+    NxWifiFile file;
+    const char *hash;
+    const NxWifiResult rc = resolve(pci_id, tcsr, caps, part, &file, &hash);
+    if (rc != NxWifiOk) return rc;
+    return read_verified(volume, file, hash, part, sha256, scratch, capacity, verified);
 }

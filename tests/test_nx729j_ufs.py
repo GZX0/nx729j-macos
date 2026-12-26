@@ -604,6 +604,15 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(tomllib.loads(menu.decode()), expected)
         self.assertEqual(menu.count(b"nx-rails=1"), 1)
         self.assertEqual(len(large["args"].encode()), 994)
+        with self.assertRaisesRegex(ValueError, "wireless resources"):
+            make(raw, None, False, False, nx_hardware=True, nx_preflight=True, nx_kiwi=True, **opts)
+        large["title"] = "macOS - NX729J Kiwi"
+        large["args"] = large["args"].replace("log-wifi=1", "nx-kiwi=1").replace("adsp=3", "adsp=0")
+        menu = make(raw, None, False, False, nx_hardware=True, nx_preflight=True,
+                    nx_rails=True, nx_kiwi=True, **opts)
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        self.assertEqual(menu.count(b"nx-kiwi=1"), 1)
+        self.assertEqual(len(large["args"].encode()), 993)
 
     def test_rm8_append_only_within_final_cluster(self):
         # Synthetic geometry and addon bytes. Override only the two input hashes.
@@ -621,6 +630,16 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             put(fat)
         with patch.dict(put.__globals__, ADDON_SHA=hashlib.sha256(fat[base:base+size]).hexdigest(),
                         ADDON_DIR_SHA=hashlib.sha256(fat[slot-64:slot+32]).hexdigest()):
+            net = bytearray(before)
+            put(net, network=True)
+            n, mode, raw, packed, name = struct.unpack_from("<IIQQ8s", net, base+size)
+            self.assertEqual((n, mode, name), (4, 0o444, b"net" + bytes(5)))
+            pos = base+size+32
+            data = (ROOT / "scripts/nx729j-net.sh").read_text(encoding="ascii").encode()
+            self.assertEqual(len(data), raw)
+            self.assertEqual(zlib.decompress(net[pos:pos+packed]), data)
+            self.assertEqual(net[16384:1060864], before[16384:1060864])
+            self.assertFalse(any(net[pos+packed:base+6973*2048]))
             for offset in (11, 16384+24, 538624+6978*4, slot-5, slot+26, base+9,
                            base+size-1, base+size, base+2048*6973-1):
                 with self.subTest(offset=offset):
@@ -682,6 +701,10 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         rails = (b"nx-rails", b"_nx_wcn_rails", b"NXWCN rails st=",
                  b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")
         rails_kernel = preflight_kernel + b"".join(k + b"\0" for k in rails)
+        kiwi = (b"nx-kiwi", b"_nx_wifi_amss_status", b"_nx_wcn_gcc", b"_nx_wifi_amss_stage",
+                b"_nx_wifi_storage_read", b"_nx_wlan_target_accept", b"image/kiwi/amss20.bin",
+                b"NXWCN AMSS err=", b"gcc pcie=%d/%d usb=%d/%d reset=%d off=%d amss=%d")
+        kiwi_kernel = rails_kernel + b"".join(k + b"\0" for k in kiwi)
 
         def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -692,11 +715,12 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                 main()
 
         def stop_before_repack(payload, image, digest, *, keep_addon, zap, nx_landscape, nx_fullscreen,
-                               nx_plain_artwork, nx_preflight):
+                               nx_plain_artwork, nx_preflight, nx_kiwi):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel))
-            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel, preflight_kernel, rails_kernel))
+            self.assertEqual(nx_kiwi, image == kiwi_kernel)
+            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel, kiwi_kernel))
+            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel) or nx_preflight)
             self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
             if nx_plain_artwork:
                 raise RuntimeError("plain artwork selected")
@@ -723,6 +747,11 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             run("--pe-nx-preflight", hardware_kernel)
         with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
             run("--pe-nx-rails", rails_kernel)
+        with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+            run("--pe-nx-kiwi", kiwi_kernel)
+        for marker in kiwi + rails:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                run("--pe-nx-kiwi", kiwi_kernel.replace(marker, b"missing"))
         with self.assertRaisesRegex(ValueError, "wireless resource checks"):
             run("--pe-nx-rails", preflight_kernel)
         for marker in rails + checks + hardware_markers:

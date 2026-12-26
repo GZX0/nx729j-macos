@@ -26,6 +26,8 @@ class BoardStatusReader(unittest.TestCase):
         self.assertIn("ADSP st=2 survey err=0", report)
         self.assertIn("SMEM adsp=1 global=1 items=443,478,479,480 slave=unknown", report)
         self.assertIn("GDSC_PWR_ON=1 clock_off_mask=0x13c", report)
+        self.assertIn("legacy status bit cannot confirm power completion", report)
+        self.assertNotIn("CFG_GDSCR", report)
         for i, name in enumerate(("CTS", "RTS", "TX", "RX"), 76):
             self.assertIn(f"{i} {name} mux=1/UART14", report)
         self.assertIn("80 WLAN_EN mux=0/GPIO pull=1 drive=8mA oe=1 in=1 out=1", report)
@@ -109,6 +111,40 @@ class BoardStatusReader(unittest.TestCase):
             with self.subTest(bad=new), self.assertRaises(ValueError):
                 decode(base + active.replace(old, new))
         for bad in (FRAME + active, base + active + active, base + active + b"private"):
+            with self.assertRaises(ValueError):
+                decode(bad)
+
+    def test_gcc_snapshot(self):
+        fw = b"fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=7 lmx=4\n"
+        rails = b"rails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1\n"
+        base = FRAME + fw + rails
+        row = b"gcc pcie=1/2 usb=0/3 reset=1 off=29\n"
+        absent = b"gcc pcie=-1/-1 usb=-1/-1 reset=-1 off=-1\n"
+        self.assertNotIn("CFG_GDSCR", decode(base))
+        report = decode(base + row)
+        self.assertIn("Kiwi AMSS verified", decode(base + row.rstrip() + b" amss=6008896"))
+        self.assertIn("errno=5", decode(base + row.rstrip() + b" amss=-5"))
+        for bad in (b"6090816", b"-0", b"6008896 extra", b""):
+            with self.assertRaises(ValueError):
+                decode(base + row.rstrip() + b" amss=" + bad)
+        self.assertEqual(report, decode(b"kern.rm8: " + (base + row).replace(b"\n", b"\r\n")))
+        self.assertIn("TCS0 idle=1 enabled=0 pending=0", report)
+        self.assertIn("GDSC_PWR_ON=1", report)  # Can disagree with CFG_GDSCR.
+        self.assertIn("CFG_GDSCR PCIe0=down PCIe0_PHY=up USB30=unknown USB3_PHY=conflicting", report)
+        self.assertIn("reset=1 clock_off_mask=0x1d stopped=master, aggre, mock_utmi, sleep", report)
+        self.assertIn("cannot confirm a PCIe link or USB enumeration", report)
+        for prefix in (FRAME, DATA + EMPTY):
+            self.assertIn("USB clocks not sampled", decode(prefix + fw + rails + absent))
+        pending = b"rails st=1 err=0 wcn=0 guard=0 pcie=0 tcs0=-1\n"
+        sample = decode(FRAME + fw + pending + b"gcc pcie=0/1 usb=2/2 reset=0 off=0")
+        self.assertIn("USB30=up USB3_PHY=up", sample)
+        self.assertIn("reset=0 clock_off_mask=0x0 stopped=none", sample)
+        for old, new in ((b"1/2", b"4/2"), (b"0/3", b"0/-1"), (b"reset=1", b"reset=2"),
+                         (b"off=29", b"off=32"), (b"off=29", b"off=1d"), (b"off=29", b"off=-1")):
+            with self.subTest(bad=new), self.assertRaises(ValueError):
+                decode(base + row.replace(old, new))
+        for bad in (DATA + EMPTY + fw + rails + row, FRAME + fw + row, base + row + row,
+                    base + row + b"private", base + absent.replace(b"reset=-1", b"reset=0")):
             with self.assertRaises(ValueError):
                 decode(bad)
 

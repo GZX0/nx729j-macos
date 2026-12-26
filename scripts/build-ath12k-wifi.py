@@ -7,6 +7,55 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_target import TRIPLE
 
+
+def nx729j_qmi(source):
+    """Bind WLFW's decoded reply to the firmware callback before loading BDF.
+
+    Only generate a private copy of the pinned driver's qmi.c. Do not change
+    its source tree, other platforms, or the QMI message layout.
+    """
+    signature = "int ath12k_qmi_request_target_cap(struct ath12k_base *ab)\n{"
+    if source.count(signature) != 1:
+        raise ValueError("unexpected target capability function")
+    start = source.index(signature)
+    end = source.index("\n}", start)
+    body = source[start:end]
+    before = "\tret = qmi_txn_init("
+    after = "\tif (resp.chip_info_valid) {"
+    if (body.count(before) != 1 or body.count(after) != 1 or
+            not body.index(before) < body.index("qmi_txn_wait(") <
+            body.index("resp.resp.result != QMI_RESULT_SUCCESS_V01") < body.index(after)):
+        raise ValueError("unexpected target capability sequence")
+    body = body.replace(before, "\tnx_wlan_target_begin();\n" + before)
+    body = body.replace(after, """\
+	if (resp.resp.error || !resp.chip_info_valid || !resp.board_info_valid ||
+	    !resp.soc_info_valid ||
+	    nx_wlan_target_accept(resp.chip_info.chip_id, resp.chip_info.chip_family,
+	                          resp.board_info.board_id, resp.soc_info.soc_id)) {
+		ret = -EINVAL;
+		goto out;
+	}
+""" + after)
+    source = source[:start] + body + source[end:]
+    # The board returns complete ELF and regulatory files via API 1. A
+    # rejected BDF must never be substituted with a generic tablet payload.
+    for fn, file in (("fetch_bdf", "board.bin"), ("fetch_regdb", "regdb.bin")):
+        old = f"ret = ath12k_core_{fn}(ab, &bd);"
+        if source.count(old) != 1:
+            raise ValueError("missing NX729J firmware lookup")
+        source = source.replace(old, f'ret = ath12k_core_fetch_board_data_api_1(ab, &bd, "{file}");')
+    retry = '\t\tif (type == ATH12K_QMI_BDF_TYPE_ELF) {\n\t\t\tath12k_core_free_bdf(ab, &bd);'
+    if source.count(retry) != 1 or source.count("qmi fallback board.bin load") != 1:
+        raise ValueError("unexpected BDF fallback")
+    left = source.index(retry)
+    right = source.index('\t} else if (type == ATH12K_QMI_BDF_TYPE_ELF)', left)
+    if 'qmi fallback board.bin load' not in source[left:right] or right - left > 900:
+        raise ValueError("unexpected BDF fallback extent")
+    source = source[:left] + source[right:]
+    return ("extern void nx_wlan_target_begin(void);\n"
+            "extern int nx_wlan_target_accept(unsigned, unsigned, unsigned, unsigned);\n" + source)
+
+
 module = Path(sys.argv[1]).resolve()
 out = Path(sys.argv[2]).resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -39,6 +88,11 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     tree, _, name = line.partition(':') if ':' in line else ('', '', line)
     if tree == 'ath12k':
         src = module / 'out/ath12k-src' / name
+        if name == 'qmi.c' and sys.argv[3:] == ['--nx729j']:
+            generated = out / 'nx729j/qmi.c'
+            generated.parent.mkdir(exist_ok=True)
+            generated.write_text(nx729j_qmi(src.read_text()))
+            src = generated
     elif tree == 'mhi':
         src = module / 'out/mhi-src' / name
     elif tree == 'qmi':

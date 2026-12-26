@@ -6,7 +6,7 @@
 extern "C" {
 #endif
 
-/* Offline Kiwi mission-mode files. All identifiers are observations supplied
+/* Kiwi mission-mode files. All identifiers are observations supplied
  * by the caller. This code never accesses PCIe, starts MHI or sends QMI. */
 typedef struct {
     uint32_t chip, family, board, soc;
@@ -21,6 +21,11 @@ typedef struct {
     uint32_t bytes;
 } NxWifiFile;
 typedef int (*NxWifiSha256)(const uint8_t *input, size_t bytes, uint8_t digest[32]);
+#define NX_WIFI_AMSS_BYTES 6008896u
+/* This read can precede enumeration. It identifies a file only. The caller
+ * must validate the actual PCI ID and revision before releasing it to MHI. */
+NxWifiResult nx_wifi_read_candidate(FatVolume *volume, NxWifiSha256 sha256,
+                                    uint8_t *scratch, size_t capacity, size_t *verified);
 
 /* Caller verifies QRTR peer, service and session. Pass the complete QMI header
  * and payload, without QRTR padding, plus the expected request transaction.

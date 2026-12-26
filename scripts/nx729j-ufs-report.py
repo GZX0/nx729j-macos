@@ -20,6 +20,7 @@ ZAP_BYTES = 12088
 ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
 ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
 RM8_SHA = "5554ea05aac7d1a4ae8c8ec6707006cf7dbb6983f73534f62807fae5da7fe12b"
+NET_SHA = "9d1ee890d6df8908fc2675aaeab49ac4ea1c98a9269620db3816aa3a138995d6"
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "
@@ -90,7 +91,7 @@ def boot_args(raw):
     return " ".join(args)
 
 
-def append_rm8(fat):
+def append_rm8(fat, *, network=False):
     """Use only zero padding in the pinned addon's final cluster. No new FAT links."""
     entry, first, size, base = 1067136, 6, 14278736, 1069056
     clusters = (size + 2047) // 2048
@@ -109,11 +110,14 @@ def append_rm8(fat):
     for i, (link,) in enumerate(struct.iter_unpack("<I", table)):
         if first <= (link & 0x0fffffff) < first+clusters:
             require(first <= i < first+clusters-1, "cross-linked rm8 chain")
-    raw = Path(__file__).with_name("nx729j-rm8.sh").read_bytes().replace(b"\r\n", b"\n")
-    require(hashlib.sha256(raw).hexdigest() == RM8_SHA, "unexpected rm8 helper")
+    # Only one extra record fits in this cluster. Existing installed files
+    # outside this record are never removed or changed by this repacker.
+    name, digest = ("net", NET_SHA) if network else ("rm8", RM8_SHA)
+    raw = Path(__file__).with_name(f"nx729j-{name}.sh").read_bytes().replace(b"\r\n", b"\n")
+    require(hashlib.sha256(raw).hexdigest() == digest, f"unexpected {name} helper")
     data = zlib.compress(raw, 9)
     # NGPUADD2 names include the terminator. Mode has no execute or write bits.
-    record = struct.pack("<IIQQ8s", 4, 0o444, len(raw), len(data), b"rm8\0") + data + bytes(-len(data) % 8)
+    record = struct.pack("<IIQQ8s", 4, 0o444, len(raw), len(data), name.encode()) + data + bytes(-len(data) % 8)
     new = size + len(record)
     require(base + new <= end and not any(fat[base+size:end]) and zlib.decompress(data) == raw,
             "rm8 does not fit in unused addon space")
@@ -122,7 +126,7 @@ def append_rm8(fat):
     struct.pack_into("<I", fat, entry+28, new)
 
 
-def shim_prefix(payload, *, keep_addon=False, nx_preflight=False):
+def shim_prefix(payload, *, keep_addon=False, nx_preflight=False, nx_kiwi=False):
     """Validate the pinned FAT32 addon and optionally retain it alongside the APFS helper."""
     repack["check"]["check_chunks"](payload)
     fat = bytearray()
@@ -153,7 +157,7 @@ def shim_prefix(payload, *, keep_addon=False, nx_preflight=False):
     require(pos == size and len(records) == 1, "expected exactly one boot helper")
     if nx_preflight:
         require(keep_addon, "rm8 requires the original GPU addon")
-        append_rm8(fat)
+        append_rm8(fat, network=nx_kiwi)
         return bytes(fat)
     if keep_addon:
         # Original FAT, including both tables and the directory size, untouched.
@@ -300,11 +304,12 @@ def extend_landscape_menu(fat):
 
 
 def update_prefix(payload, kernel, digest, *, keep_addon=False, zap=None, nx_landscape=False, nx_fullscreen=False,
-                  nx_plain_artwork=False, nx_preflight=False):
+                  nx_plain_artwork=False, nx_preflight=False, nx_kiwi=False):
+    require(not nx_kiwi or nx_preflight, "Kiwi requires NX729J preflight")
     require(not nx_preflight or (nx_plain_artwork and keep_addon and zap), "incomplete preflight profile")
     require(not nx_plain_artwork or nx_fullscreen, "plain artwork requires the fullscreen ADT")
     require(not nx_fullscreen or nx_landscape, "fullscreen needs the NX729J landscape profile")
-    fat = bytearray(shim_prefix(payload, keep_addon=keep_addon, nx_preflight=nx_preflight))
+    fat = bytearray(shim_prefix(payload, keep_addon=keep_addon, nx_preflight=nx_preflight, nx_kiwi=nx_kiwi))
     for i in range(15, struct.unpack_from("<I", payload, 20)[0]):
         offset, size = struct.unpack_from("<II", payload, 24 + 8*i)
         fat.extend(repack["efi"].EfiDecompress(payload[offset:offset+size], size))
@@ -436,7 +441,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
-                 nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False):
+                 nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False):
+    require(not nx_kiwi or nx_rails, "Kiwi requires wireless resources")
     require(not nx_rails or nx_preflight, "wireless resources require preflight")
     require(not nx_preflight or nx_hardware, "preflight needs the hardware survey")
     require(not nx_hardware or nx_landscape, "hardware survey needs the NX729J landscape profile")
@@ -572,6 +578,11 @@ autoload=false
                     not any(t.startswith("nx-rails=") for t in tokens), "unexpected wireless resource baseline")
             tokens[tokens.index("log-audio=1")] = "nx-rails=1"
             label = "macOS - Wi-Fi rail check"
+            if nx_kiwi:
+                # Avoid concurrent modem reads while loading the radio image.
+                tokens[tokens.index("adsp=3")] = "adsp=0"
+                tokens[tokens.index("log-wifi=1")] = "nx-kiwi=1"
+                label = "macOS - NX729J Kiwi"
         entries[1] = (ident, label, " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
@@ -668,9 +679,13 @@ def main():
                             help="plain artwork, manual rm8 helper and read-only firmware checks in the large entry")
     comparison.add_argument("--pe-nx-rails", type=Path, metavar="MBN",
                             help="preflight plus read-only wireless supply metadata and TCS0 in the large entry")
+    comparison.add_argument("--pe-nx-kiwi", type=Path, metavar="MBN",
+                            help="load the A17 AMSS candidate locally, keep RF off, include the manual LAN helper")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_kiwi:
+        args.pe_nx_rails = args.pe_nx_kiwi
     if args.pe_nx_rails:
         args.pe_nx_preflight = args.pe_nx_rails
     if args.pe_nx_preflight:
@@ -731,7 +746,7 @@ def main():
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
                           nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
                           nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
-                          nx_rails=bool(args.pe_nx_rails))
+                          nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -780,6 +795,11 @@ def main():
         if args.pe_nx_landscape:
             require(b"NXLAND mode=" in kernel and b"_nx_legacy_landscape\0" in kernel,
                     "missing NX729J landscape display or touch support")
+        if args.pe_nx_kiwi:
+            require(all(k in kernel for k in (b"nx-kiwi\0", b"_nx_wifi_amss_status\0", b"_nx_wcn_gcc\0",
+                        b"_nx_wifi_amss_stage\0", b"_nx_wifi_storage_read\0", b"_nx_wlan_target_accept\0",
+                        b"image/kiwi/amss20.bin", b"NXWCN AMSS err=", b"gcc pcie=%d/%d usb=%d/%d reset=%d off=%d amss=%d")),
+                    "missing NX729J Kiwi loader")
         if args.pe_nx_rails:
             require(all(k in kernel for k in (b"nx-rails\0", b"_nx_wcn_rails\0", b"NXWCN rails st=",
                                                b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")),
@@ -807,7 +827,8 @@ def main():
         replacement = update_prefix(payload, kernel, args.kernel_sha256, keep_addon=args.pe_metal,
                                     zap=args.pe_nx_gpu.read_bytes() if args.pe_nx_gpu else None,
                                     nx_landscape=bool(args.pe_nx_landscape), nx_fullscreen=args.nx_fullscreen,
-                                    nx_plain_artwork=args.nx_plain_artwork, nx_preflight=bool(args.pe_nx_preflight))
+                                    nx_plain_artwork=args.nx_plain_artwork, nx_preflight=bool(args.pe_nx_preflight),
+                                    nx_kiwi=bool(args.pe_nx_kiwi))
     else:
         replacement = shim_prefix(payload) if shim else None
     result.extend(repack["patch_payload"](payload, menu_builder=builder, replace_prefix=replacement))
