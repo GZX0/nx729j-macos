@@ -5,19 +5,27 @@
 #include "NxUsbSerial.h"
 #include "NxUsbSelect.h"
 #include "NxUsbStream.h"
+#include "NxUsbSession.h"
+#include "NxSmmuIsolation.h"
 
 namespace nx_usb {
+// Requesting a software table walk alone must never authorize a session write.
+enum class Startup { Inherited, WireInherited, WireHighSpeed };
+
 // Bus supplies pinned memory, an exclusive peripheral lease, the shared
 // Apps SMMU lock and MMIO at the A17 offsets. The lease pins VBUS,
 // power, clocks, coherent mappings, role and PHY independently of the
 // QSCRATCH bits. It excludes other drivers and sleep for its lifetime.
+// isolatedVm is a lease guarantee: there are no locked translations or
+// possible global aliases from other VMID 0 contexts, and the selected
+// ASID remains exclusive. A snapshot of an unused bank is insufficient.
 // Failed or stopped instances retain any published resources until reboot.
 // Callers must serialize the worker and Acm, and keep both off the stack.
 template<class Bus>
 class Owner final {
     Bus &bus;
     uint64_t lease = 0;
-    bool attempted = false, locked_ = false;
+    bool attempted = false, locked_ = false, wireWalk = false;
     dma::Selection selected{};
     dma::Config plan{};
     dma::Stream<Owner> stream;
@@ -25,7 +33,22 @@ class Owner final {
     friend class Serial<Owner>;
     friend class dma::Stream<Owner>;
 
-    bool live() const { return lease && bus.peripheralHeld(lease); }
+    HsSession<Owner> session;
+    bool needsHs = false, permitHs = false;
+    friend class HsSession<Owner>;
+
+    bool live() const {
+        return lease && bus.peripheralHeld(lease) && (!wireWalk || bus.isolatedVm(lease));
+    }
+    bool peripheralHeld(uint64_t id) const { return id == lease && live(); }
+    bool hsPeripheralReady(uint64_t id) { return peripheralHeld(id) && bus.hsPeripheralReady(id); }
+    Vbus physicalVbus(uint64_t id) { return peripheralHeld(id) ? bus.physicalVbus(id) : Vbus::Unknown; }
+    bool readPhysical(uint64_t pa, uint32_t &word) {
+        return live() && bus.readPhysical(pa, word);
+    }
+    bool writeScratch(uint64_t pa, uint32_t word) {
+        return needsHs && wireWalk && !locked_ && live() && bus.writeScratch(pa, word);
+    }
     bool lockStream() {
         if (locked_ || !live() || !bus.lockStream()) return false;
         locked_ = true;
@@ -54,16 +77,19 @@ class Owner final {
         return locked_ && live() && bus.cleanToPoC(p, bytes);
     }
     void delayUs(unsigned us) { bus.udelay(us); }
-    bool usable(Report &r) {
+    bool usable(Report &r, bool first = false) {
         auto read = [&](uint64_t pa, uint32_t &value) {
             return live() && bus.readPhysical(pa, value);
         };
         r = sample(read);
         const Wire wire = inspect(r, read);
-        // Keep the inherited session. Never force a VBUS override. An
-        // actual connection must also be independently assured by Bus.
-        return auditFifos(r, wire) == FifoStatus::Ok && live() &&
-               (wire.hs & 0x10100000u) == 0x10100000u && (wire.ss & 0x1000000u);
+        if (auditFifos(r, wire) != FifoStatus::Ok || !live()) return false;
+        // Do not silently change session strategy across a reset.
+        const bool inherited = (wire.hs & 0x10100000u) == 0x10100000u && (wire.ss & 0x1000000u);
+        if (first) needsHs = !inherited;
+        if (!needsHs) return inherited;
+        return permitHs && wireWalk && wire.general == 4 && wire.hs == 0x10000000 && !wire.ss &&
+               session.eligible(lease);
     }
     bool same(uint32_t off, uint32_t val) {
         uint32_t word = 0;
@@ -78,7 +104,7 @@ class Owner final {
             !same(cb, c.sctlr) || !same(cb + 0x10, c.tcr2) || !same(cb + 0x30, c.tcr) ||
             !same(cb + 0x20, uint32_t(c.ttbr0)) || !same(cb + 0x24, uint32_t(c.ttbr0 >> 32)) ||
             !same(cb + 0x28, 0) || !same(cb + 0x2c, 0) || !same(cb + 0x38, c.mair) ||
-            !same(cb + 0x3c, 0) || !same(cb + 0x58, 0) || !same(cb + 0x8f0, 0) ||
+            !same(cb + 0x3c, 0) || !same(cb + 0x58, 0) || (!wireWalk && !same(cb + 0x8f0, 0)) ||
             !same(cb + 0x7f4, 0)) return false;
         for (unsigned i = 0; i < (selected.id0 & 255); ++i) {
             uint32_t match, route;
@@ -109,13 +135,14 @@ class Owner final {
     }
     bool beforeRun(const dma::Config &c) {
         using namespace sm8750usb::dwc3;
+        if (!revalidate(c) || !live() || rd(GEVNTADRLO) != dma::kIova || rd(GEVNTADRHI) ||
+            rd(GEVNTSIZ) != (GEVNTSIZ_INTMASK | sm8750usb::Layout::kEventBytes) ||
+            rd(GEVNTCOUNT) || rd(DALEPENA) != 3 || !live()) return false;
+        if (needsHs) return session.begin(lease);
         uint32_t hs, ss;
-        return revalidate(c) && live() && bus.readPhysical(gluePage + 0x810, hs) &&
-               bus.readPhysical(gluePage + 0x830, ss) && hs != UINT32_MAX && ss != UINT32_MAX &&
-               (hs & 0x10100000u) == 0x10100000u && (ss & 0x1000000u) &&
-               rd(GEVNTADRLO) == dma::kIova && rd(GEVNTADRHI) == 0 &&
-               rd(GEVNTSIZ) == (GEVNTSIZ_INTMASK | sm8750usb::Layout::kEventBytes) &&
-               !rd(GEVNTCOUNT) && rd(DALEPENA) == 3 && live();
+        return readPhysical(gluePage + 0x810, hs) && readPhysical(gluePage + 0x830, ss) &&
+               hs != UINT32_MAX && ss != UINT32_MAX && (hs & 0x10100000u) == 0x10100000u &&
+               (ss & 0x1000000u) && live();
     }
     uint32_t rd(uint32_t off) { return bus.rd(off); }
     void wr(uint32_t off, uint32_t value) { bus.wr(off, value); }
@@ -123,7 +150,7 @@ class Owner final {
     void udelay(unsigned us) { bus.udelay(us); }
     uint64_t nowUs() { return bus.nowUs(); }
 public:
-    explicit Owner(Bus &context) : bus(context), stream(*this) {}
+    explicit Owner(Bus &context) : bus(context), stream(*this), session(*this) {}
     Owner(const Owner &) = delete;
     Owner &operator=(const Owner &) = delete;
 
@@ -138,21 +165,42 @@ public:
         g = {r, lease, dma::kSid, selected.asid, selected.id2, true, true, bus.coherent(lease)};
         return g.coherent;
     }
-    bool start(dma::Window w) {
+    // Only a board-specific caller can request the alternative check.
+    // Even then an unknown implementation or a failed ATOS is terminal.
+    bool start(dma::Window w, Startup mode = Startup::Inherited) {
         if (attempted) return false;
         attempted = true;
         lease = bus.claimPeripheral(w);
         Report r{};
-        if (!live() || !usable(r) || !lockStream()) return false;
-        selected = dma::selectStream([&](uint32_t off, uint32_t &word) { return load32(off, word); });
-        const bool attached = selected.state == 2 &&
+        // The read-only scan precedes the choice of session path.
+        if (!live() || !lockStream()) return false;
+        auto read = [&](uint32_t off, uint32_t &word) { return load32(off, word); };
+        selected = dma::selectStream(read);
+        permitHs = mode == Startup::WireHighSpeed;
+        wireWalk = (permitHs || mode == Startup::WireInherited) &&
+                   dma::wireLayout(selected.control, selected.id0, selected.id1, selected.id2);
+        const bool attached = selected.state == 2 && (!(selected.id0 & (1u << 26)) || wireWalk) &&
+            live() && usable(r, true) && (!wireWalk || dma::verifyIsolation(bus, lease, read)) &&
             dma::build(*this, w, {1, false}, plan) == dma::Status::Ok &&
-            stream.attach({selected.slot, selected.bank}, w, plan);
+            stream.attach({selected.slot, selected.bank}, w, plan, wireWalk);
         unlockStream();
         return attached && serial.start(*this, w, plan);
     }
-    bool poll() { return serial.poll(); }
-    bool halt() { return serial.halt(); }
+    bool poll() {
+        if (serial.phase() != Phase::Online) return false;
+        if (needsHs && (!session.active() || !hsPeripheralReady(lease) ||
+                        physicalVbus(lease) != Vbus::Present)) {
+            halt();
+            return false;
+        }
+        return serial.poll();
+    }
+    bool halt() {
+        // No session change until the controller has stopped. Unknown
+        // cable state, a lost lease or a failed write cannot be retried.
+        return serial.halt() && !session.retained() && (!session.active() || session.restore(lease));
+    }
+    bool sessionRetained() const { return session.retained(); }
     Acm &pipe() { return serial.pipe(); }
     Phase phase() const { return serial.phase(); }
     dma::StreamState mapping() const { return stream.state(); }

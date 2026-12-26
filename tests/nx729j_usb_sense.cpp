@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "NxUsbSense.h"
+#include <assert.h>
+
+using namespace nx_usb;
+using P = PortSignal;
+
+// Synthetic APIDs and status bytes. No NX729J Type-C
+// dump is assumed here. The model only accepts the specific read order.
+struct Fixture {
+    uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{};
+    br_arbiter a{core, cnfg, 0};
+    uint8_t bytes[8]{0x51, 0x47, 2, 0xae, 0x29, 8, 0x23, 0x29};
+    int change = -1, error = 0, remap = 0, calls = 0;
+
+    uint32_t &page(int id) { return core[BR_APID_MAP / 4 + id]; }
+    Fixture() {
+        core[0] = 0x70000001;
+        core[BR_FEATURES / 4] = 768;
+        page(0) = 0x170100;
+        page(767) = 0x1072b00;
+    }
+    Sense sample() {
+        return sensePort(a, [&](int id, uint8_t offset, uint8_t *value) {
+            constexpr unsigned offsets[] = {4, 5, 4, 5, 0x0b, 6, 0x0a, 0x0b};
+            const int i = calls % 8;
+            assert(calls < 16 && id == (i < 2 ? 0 : 767) && offset == offsets[i]);
+            *value = bytes[i];
+            if (calls++ != change) return 0;
+            if (error) return error;
+            switch (remap) {
+                case 0: *value ^= 1; break;
+                case 1: page(id) ^= 1u << 24; break;
+                case 2: cnfg[id] ^= 1; break;
+                case 3: core[0] = 0; break;
+                case 4: page(103) = page(id); break;
+            }
+            return 0;
+        });
+    }
+    void reject(int state, int reads = -1) {
+        const auto s = sample();
+        assert(s.state == state && (reads < 0 || calls == reads));
+        assert(!s.sink && !s.sm && !s.misc && portSignal(s) == P::Unknown);
+    }
+};
+
+static void channels() {
+    for (int i = 0; i < 9; ++i) {
+        Fixture f;
+        switch (i) {
+            case 0: f.a.ee = 1; break;
+            case 1: f.a.core = nullptr; break;
+            case 2: f.a.cnfg = nullptr; break;
+            case 3: ++f.core[0]; break;
+            case 4: --f.core[BR_FEATURES / 4]; break;
+            case 5: f.page(0) = 0; break;
+            case 6: f.page(767) = 0x62b00; break;
+            case 7: f.page(1) = f.page(767); break; // multiple EE0 owners
+            case 8: f.page(1) = f.page(0); f.cnfg[0] = 3; f.cnfg[1] = 2; break;
+        }
+        f.reject(i < 5 ? -1 : -2, 0);
+    }
+    for (unsigned mask = 0; mask < 4; ++mask) {
+        Fixture f;
+        // Sole foreign APID or unique local owner among multiple APIDs.
+        if (mask & 1) { f.page(1) = f.page(0); f.cnfg[1] = 1; }
+        else f.cnfg[0] = 2;
+        if (mask & 2) { f.page(2) = f.page(767); f.cnfg[2] = 2; }
+        else f.cnfg[767] = 3;
+        const auto s = f.sample();
+        assert(f.calls == 16 && s.state == 2 && s.owner == mask);
+        assert(s.model == 0x5147 && s.kind == 0x02ae);
+        assert(s.sink == 8 && s.sm == 0x23 && s.misc == 0x29);
+        assert(portSignal(s) == P::Sink5V);
+    }
+}
+
+static void failures() {
+    for (int i = 0; i < 16; ++i) {
+        for (int rc = 1; rc <= 2; ++rc) {
+            Fixture f;
+            f.change = i;
+            f.error = rc;
+            f.reject(rc == 1 ? -3 : -4, i + 1);
+        }
+        for (int mutation = 0; mutation <= 4; ++mutation) {
+            Fixture f;
+            f.change = i;
+            f.remap = mutation;
+            if (!mutation && i < 2) f.reject(-5, 2);
+            else if (!mutation && i < 4) f.reject(-6, 4);
+            else f.reject(-7);
+        }
+    }
+    constexpr unsigned invalid[] = {0x0200, 0x02ff, 0x02ee, 0x02ac, 0x02ad, 0x02af, 0x0285, 0x10ae};
+    for (auto kind : invalid) {
+        Fixture f;
+        f.bytes[2] = kind >> 8;
+        f.bytes[3] = kind;
+        auto s = f.sample();
+        assert(f.calls == 4 && s.state == -6 && s.model == 0x5147 && s.kind == kind);
+        assert(portSignal(s) == P::Unknown);
+    }
+}
+
+static void signals() {
+    const Sense sink{2, 0x5147, 0x02ae, 0, 4, 0x20, 0x2b};
+    const Sense empty{2, 0x5147, 0x02ae, 3, 0, 0xc0, 0};
+    for (unsigned b = 0; b <= 256; ++b) {
+        auto x = sink, y = empty;
+        x.kind = y.kind = 0x0200 + b;
+        assert(portSignal(x) == (b == 0xae ? P::Sink5V : P::Unknown));
+        assert(portSignal(y) == (b == 0xae ? P::Safe0V : P::Unknown));
+        x = sink; y = empty;
+        x.misc = y.misc = b;
+        assert(portSignal(x) == (b == 0x29 || b == 0x2b ? P::Sink5V : P::Unknown));
+        assert(portSignal(y) == (b == 0 ? P::Safe0V : P::Unknown));
+        x = sink; y = empty;
+        x.sink = y.sink = b;
+        assert(portSignal(x) == (b == 2 || b == 4 || b == 8 ? P::Sink5V : P::Unknown));
+        assert(portSignal(y) == (b == 0 ? P::Safe0V : P::Unknown));
+        x = sink; y = empty;
+        x.sm = y.sm = b;
+        assert(portSignal(x) == (b >= 32 && b < 64 ? P::Sink5V : P::Unknown));
+        assert(portSignal(y) == (b >= 192 && b < 224 ? P::Safe0V : P::Unknown));
+    }
+    for (int i = -7; i <= 3; ++i) {
+        auto x = sink;
+        x.state = i;
+        assert(portSignal(x) == (i == 2 ? P::Sink5V : P::Unknown));
+    }
+    auto x = sink;
+    x.model = 0x5146;
+    assert(portSignal(x) == P::Unknown);
+    x = sink;
+    x.kind = 0x02ee;
+    assert(portSignal(x) == P::Unknown);
+    x = sink;
+    x.sm |= 0x100;
+    assert(portSignal(x) == P::Unknown);
+}
+
+int main() {
+    channels();
+    failures();
+    signals();
+    return 0;
+}

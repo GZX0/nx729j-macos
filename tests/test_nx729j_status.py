@@ -31,6 +31,13 @@ LINK = (BASE + b"spmi st=-4 ok=1ef fail=10 en=ea reg=ea sel=354/708/354/3c4/0/74
         b"pages err=6000 own=100 type=1c11/4ae/1c11/1c11/1c11/1c11/4ad/4ad/1012\n"
         b"usb st=2 off=a00 reset=0 pipe=7 ref=3 id=33313130 ctl=102001 hw=4020400a "
         b"dev=f00000 status=d2b8b4 cap=10420086\n")
+# Redacted terminal sample. No serial numbers, prompts, credentials or
+# account information. The counters in BASE are synthetic.
+WIRE_HW = (LINK.replace(b"d2b8b4", b"d24a74") +
+           b"s4g first=87800518 second=8f800518 checks=1 err=0 last=87800518\n"
+           b"wire st=2 aux=10001 gsts=7e800000 hw=1092486/1834003f/8a00d86 evt=0 q=4/10000000/0\n"
+           b"fifo tx=43/43030d/3500083 rx=313\n"
+           b"sid st=-3 cr=2c0406 id=4c017e69/60000046/5111 pick=0/0/0 match=0/0\n")
 # Synthetic reports for the extended format.
 SUCCESS = (BASE + b"spmi st=2 ok=1ff fail=0 en=3 reg=1 sel=354/708/0/0/0/0/0/0 clk=800001/205\n"
            b"pages err=0 own=102 type=301/407/1c03/2204/302/303/210a/401/1010\n")
@@ -45,6 +52,42 @@ SKIPPED = (b"wire st=-5 aux=10000 gsts=0 hw=0/0/0 evt=0 q=0/0/0\n"
 
 
 class BoardStatusReader(unittest.TestCase):
+    def test_port_sample(self):
+        port = b"port st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b\n"
+        self.assertIn("possible 5V sink", decode(WIRE_HW + port))
+        self.assertIn("No live VBUS", decode(WIRE_HW + port))
+        self.assertIn("possible disconnect", decode(WIRE_HW + port.replace(b"4 sm=20 misc=2b", b"0 sm=c0 misc=0")))
+        for a, b in ((b"misc=2b", b"misc=6b"), (b"sm=20", b"sm=40"), (b"sink=4", b"sink=c")):
+            self.assertIn("signal=unknown", decode(WIRE_HW + port.replace(a, b)))
+        for err in range(1, 8):
+            model = b"5147" if err == 6 else b"0"
+            row = b"port st=-%d model=%s kind=0 own=0 sink=0 sm=0 misc=0\n" % (err, model)
+            self.assertIn("signal=unknown", decode(WIRE_HW + row))
+        for bad in (port + port, port.replace(b"kind=2ae", b"kind=2af"), port.replace(b"own=1", b"own=4"),
+                    port.replace(b"st=2", b"st=-3"), port.replace(b"sm=20", b"sm=100"),
+                    port.replace(b"5147", b"5146"), port.rstrip() + b" unrelated"):
+            with self.assertRaises(ValueError):
+                decode(WIRE_HW + bad)
+        with self.assertRaises(ValueError):
+            decode(LINK + EXTRA + port)  # failed S4G with no successful recheck
+
+    def test_wire_device_report(self):
+        text = decode(WIRE_HW)
+        for fragment in ("status bit 3 changed, enable=0x80 selector=1304 unchanged", "Page remains unavailable",
+                         "GPIO3 DTEST off and drive match Wire", "sleep clock route=mismatch",
+                         "TX FIFO depths=67/781/131 words RAM=3462 words", "ACM FIFO fits only the pre-reset",
+                         "session bits incomplete", "USB SID 0x40 not scanned", "ATOSNS=1"):
+            self.assertIn(fragment, text)
+        self.assertNotIn("candidate found", text)
+        # Post-Wire scans on the very same implementation, synthetic result.
+        scanned = WIRE_HW.replace(b"sid st=-3", b"sid st=2").replace(b"pick=0/0/0", b"pick=1/2/3")
+        self.assertIn("candidate found", decode(scanned))
+        self.assertIn("already matched", decode(WIRE_HW.replace(b"sid st=-3", b"sid st=-4")
+                                                .replace(b"match=0/0", b"match=80000040/10000")))
+        for key in (b"2c0406", b"4c017e69", b"60000046", b"5111"):
+            with self.assertRaises(ValueError):
+                decode(scanned.replace(key, key[:-1] + b"0"))
+
     def test_device_fifo_replay(self):
         # Same split RAM fixture as nx729j_usb_fifo.cpp, with a mocked
         # candidate SID. The photo did not contain this extension.

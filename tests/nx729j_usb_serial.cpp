@@ -202,6 +202,10 @@ struct DeviceBus : Board {
         assert(id == 23);
         return owned && voltage && fault != 2;
     }
+    bool isolatedVm(uint64_t) { assert(false); return false; }
+    bool hsPeripheralReady(uint64_t) { assert(false); return false; }
+    Vbus physicalVbus(uint64_t) { assert(false); return Vbus::Unknown; }
+    bool writeScratch(uint64_t, uint32_t) { assert(false); return false; }
     bool coherent(uint64_t id) { assert(id == 23 && locked); return fault != 3; }
     bool lockStream() {
         assert(!locked);
@@ -303,6 +307,140 @@ static void owner() {
         b.voltage = false;
         unsigned writes = b.writes;
         assert(!o.poll() && !o.halt() && b.writes == writes && !o.pipe().live(id));
+    }
+}
+
+// Wire: the captured register geometry and FIFO layout, plus *synthetic*
+// slot usage, HS-only PHY, cable detector and ownership. No hardware IO.
+static uint32_t wireRegs[0xc6000/4];
+struct WireBus : DeviceBus {
+    bool isolated = true, ready = true;
+    Vbus vbus = Vbus::Present;
+    uint32_t hs = 0x10000000;
+    unsigned changes = 0, tlb = 0;
+    explicit WireBus(unsigned scenario) : DeviceBus(0) {
+        fault = scenario;
+        reg(GSTS) = 0x7e800000;
+        reg(DSTS) = 0xd24a74;
+        reg(GHWPARAMS1) = 0x1092486;
+        reg(0xc158) = 0x1834003f;
+        reg(GHWPARAMS7) = 0x8a00d86;
+        reg(GTXFIFOSIZ0) = 0x43;
+        reg(GTXFIFOSIZ0 + 4) = 0x43030d;
+        reg(GTXFIFOSIZ0 + 8) = 0x3500083;
+        reg(GRXFIFOSIZ0) = 0x313;
+        memset(wireRegs, 0, sizeof wireRegs);
+        wireRegs[0] = 0x2c0406;
+        wireRegs[8] = 0x4c017e69;
+        wireRegs[9] = 0x60000046;
+        wireRegs[10] = 0x5111;
+        wireRegs[0x800/4] = 0x80000060;
+        wireRegs[0xc00/4] = 1;
+        if (scenario == 2) isolated = false;
+        if (scenario == 3) ready = false;
+        if (scenario == 4) vbus = Vbus::Unknown;
+        if (scenario == 5) vbus = Vbus::Absent;
+        if (scenario == 6) wireRegs[0x808/4] = 0x803f0043;
+        if (scenario == 7) ++wireRegs[8];
+        if (scenario == 8) hs |= 1;
+        if (scenario == 16) { // unrouted but enabled legacy display context
+            wireRegs[0x80000/4] = 1;
+            wireRegs[0x1000/4] = 0x10000;
+            wireRegs[0x1800/4] = 1;
+        }
+    }
+    bool peripheralHeld(uint64_t id) { assert(id == 23); return owned && voltage; }
+    bool coherent(uint64_t id) { assert(id == 23 && locked); return true; }
+    bool lockStream() { ++locks; return Board::lockStream(); }
+    bool isolatedVm(uint64_t id) { assert(id == 23); return isolated; }
+    bool hsPeripheralReady(uint64_t id) { assert(id == 23 && isolated); return ready; }
+    Vbus physicalVbus(uint64_t id) { assert(id == 23 && isolated); return vbus; }
+    bool readPhysical(uint64_t pa, uint32_t &v) {
+        if (pa == gluePage + 0x808) v = 4;
+        else if (pa == gluePage + 0x810) v = hs;
+        else if (pa == gluePage + 0x830) v = 0;
+        else return DeviceBus::readPhysical(pa, v);
+        return true;
+    }
+    bool writeScratch(uint64_t pa, uint32_t word) {
+        assert(!locked && isolated && ready && pa == gluePage + 0x810 && changes < 2);
+        assert((reg(DSTS) & DSTS_DEVCTRLHLT) && reg(GEVNTADRLO) == kIova);
+        assert(word == (hs ^ 0x100000) && vbus != Vbus::Unknown);
+        if (!changes) assert(!starts && vbus == Vbus::Present && reg(DALEPENA) == 3);
+        else assert(starts == 1 && stops == 1);
+        hs = word;
+        ++changes;
+        return fault != 11;
+    }
+    bool load32(uint32_t off, uint32_t &word) {
+        assert(locked && off < sizeof wireRegs);
+        if (off >= 0x80000) assert((off & 4095) < 0x800 && (off & 4095) != 0x50);
+        word = wireRegs[off/4];
+        return true;
+    }
+    bool store32(uint32_t off, uint32_t word) {
+        assert(locked && clean && isolated && off < sizeof wireRegs && !writes);
+        if (off == 0x82618) { assert(!word); ++tlb; }
+        if (off >= 0x80000) assert(off >= 0x82000 && off < 0x82800);
+        wireRegs[off/4] = word;
+        ++stores;
+        return true;
+    }
+    bool load64(uint32_t, uint64_t &) { assert(false); return false; }
+    bool store64(uint32_t, uint64_t) { assert(false); return false; }
+    void wr(uint32_t off, uint32_t v) {
+        assert(!locked && isolated && tlb == 1 && !probes && wireRegs[0x804/4] == 0x80000040);
+        if (off == DCTL && (v & DCTL_RUN_STOP)) assert(changes == 1 && hs == 0x10100000);
+        Board::wr(off, v);
+        if (off == DCTL && !(v & DCTL_RUN_STOP)) reg(DSTS) = 0xd24a74;
+        if (fault == 9 && off == DCTL && (v & DCTL_CSFTRST)) reg(GRXFIFOSIZ0) = 1;
+        if (fault == 10 && off == GEVNTSIZ) reg(GEVNTADRHI) = 1;
+        if (fault == 12 && off == GEVNTSIZ) vbus = Vbus::Absent;
+    }
+};
+static void wireOwner() {
+    for (unsigned i = 0; i <= 17; ++i) {
+        WireBus b(i);
+        nx_usb::Owner<WireBus> o(b);
+        const bool start = !i || (i >= 13 && i <= 15);
+        const auto mode = i == 1 ? Startup::Inherited :
+                          i == 17 ? Startup::WireInherited : Startup::WireHighSpeed;
+        assert(o.start(w, mode) == start && b.starts == unsigned(start) && !b.probes);
+        assert(!b.locked && b.unlocks == b.locks && !o.start(w, Startup::WireHighSpeed));
+        assert(wireRegs[0x800/4] == 0x80000060 && wireRegs[0xc00/4] == 1);
+        if (!start) {
+            assert(!o.poll());
+            if (i <= 8 || i >= 16) assert(!b.stores && !b.writes && !b.changes);
+            else assert(b.stores == 15 && b.changes == unsigned(i == 11));
+            if (i == 11) assert(o.sessionRetained() && !o.halt() && b.changes == 1);
+            continue;
+        }
+        assert(b.changes == 1 && b.stores == 15 && wireRegs[0xc04/4] == 2);
+        b.event(1 | DEVT_RESET << 8);
+        b.event(1 | DEVT_CONNECT_DONE << 8);
+        assert(o.poll());
+        b.command(o, 0, 5, 1);
+        b.command(o, 0, 9, 1);
+        b.command(o, 0x21, 0x22, 1);
+        const uint64_t id = o.pipe().acquire();
+        assert(id && o.poll() && b.transfer[4]);
+        uint8_t packet[] = {0, 0xff, 13, 10}, rx[sizeof packet];
+        b.done(4, packet, sizeof packet);
+        assert(o.poll() && o.pipe().read(id, rx, sizeof rx) == sizeof rx);
+        assert(!memcmp(rx, packet, sizeof rx));
+        assert(o.pipe().write(id, rx, sizeof rx) == sizeof rx && o.poll());
+        b.done(5, packet, sizeof packet);
+        assert(o.poll());
+        if (i == 13) b.vbus = Vbus::Absent;
+        if (i == 14) b.vbus = Vbus::Unknown;
+        if (i == 15) b.isolated = false;
+        const unsigned before = b.writes;
+        if (!i) assert(o.halt());
+        else assert(!o.poll());
+        assert(!o.pipe().live(id) && !o.poll() && !o.halt() && b.starts == 1);
+        if (i == 15) assert(before == b.writes && !b.stops && b.changes == 1);
+        else if (i == 14) assert(o.sessionRetained() && b.changes == 1 && b.stops == 1);
+        else assert(!o.sessionRetained() && b.changes == 2 && b.hs == 0x10000000);
     }
 }
 
@@ -437,5 +575,6 @@ int main() {
     exercise();
     terminal();
     owner();
+    wireOwner();
 #endif
 }

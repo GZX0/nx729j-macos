@@ -63,7 +63,8 @@ using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapReadOnly = 4, kIOMapInhibitCache = 8;
 struct Window { volatile uint32_t *va; };
 static uint32_t gcc[nx_wcn::gccBytes / 4], refs[0x4000 / 4], dwc[0x4000 / 4];
-static uint32_t scratch[0x4000 / 4], smmu[0xd0000 / 4];
+static uint32_t scratch[0x4000 / 4];
+alignas(4096) static uint32_t smmu[0xd0000 / 4];
 static unsigned scenario, maps, releases, acquired, dropped;
 static bool lock() { ++acquired; return scenario != 14; }
 static void unlock() { ++dropped; }
@@ -76,12 +77,12 @@ struct AppsSmmuLock {
 };
 static bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags) {
     assert(!w.va && flags == (kIOMapInhibitCache | kIOMapReadOnly));
-    assert(!releases && maps < 5);
-    const uint64_t bases[] = {kGcc, 0x1fd4000, 0xa60c000, 0xa6f8000, 0x15000000};
-    uint32_t *const buffers[] = {gcc, refs, dwc, scratch, smmu};
-    assert(base == bases[maps] && size == (maps == 4 ? sizeof smmu : maps ? sizeof refs : sizeof gcc));
+    assert(!releases && maps < 4); // no later Apps SMMU mapping
+    const uint64_t bases[] = {kGcc, 0x1fd4000, 0xa60c000, 0xa6f8000};
+    uint32_t *const buffers[] = {gcc, refs, dwc, scratch};
+    assert(base == bases[maps] && size == (maps ? sizeof refs : sizeof gcc));
     ++maps;
-    if ((maps <= 3 && maps == scenario) || (maps == 4 && scenario == 11) || (maps == 5 && scenario == 12)) return false;
+    if ((maps <= 3 && maps == scenario) || (maps == 4 && scenario == 11)) return false;
     w.va = buffers[maps - 1];
     return true;
 }
@@ -113,16 +114,21 @@ static void worker() {
         if (scenario == 15) sm8550_apps_smmu_unlock = nullptr;
         smmu[0] = 0x400; smmu[8] = 0x48000008; smmu[9] = 4; smmu[10] = 0x1022;
         if (scenario == 16) smmu[0x800 / 4] = 0x80000040;
+        assert(nxUsbSelection().state == -1);
+        if (scenario != 12) {
+            nx729j_scan_usb_smmu(uintptr_t(smmu));
+            smmu[0x800 / 4] ^= 0x80000040; // never publish later changes
+            nx729j_scan_usb_smmu(uintptr_t(smmu));
+        }
         nxObserveUsb(true);
         nxObserveUsb(false);
         const int result[] = {2,-3,-3,-5,-1,2,2,2,2,2,-2};
         const int sid[] = {2,0,0,0,0,-1,-1,-1,-1,-4,0};
         assert(nx_usb_wire[0] == result[scenario - 7] && nx_usb_wire[13] == sid[scenario - 7]);
         assert(nx_usb_handoff[0] == (scenario == 17 ? Active : Halted));
-        const unsigned want = scenario == 7 || scenario == 16 || scenario == 12 || scenario == 14 ? 5 :
-                              scenario == 11 || scenario == 13 || scenario == 15 ? 4 : 3;
-        assert(maps == want && releases == want - (scenario == 11 || scenario == 12));
-        assert(dropped == (scenario == 7 || scenario == 16) && acquired == dropped + (scenario == 14));
+        const unsigned want = scenario == 8 || scenario == 9 || scenario == 10 || scenario == 17 ? 3 : 4;
+        assert(maps == want && releases == want - (scenario == 11));
+        assert(dropped == (scenario < 12 || scenario > 15) && acquired == dropped + (scenario == 14));
         if (scenario == 7) {
             const int32_t fields[] = {2,0,1,2,3,4,9,10,11,5,6,7,8,2,0x400,0x48000008,4,0x1022,0,1,1,0,0};
             for (unsigned i = 0; i < 23; ++i) assert(nx_usb_wire[i] == fields[i]);

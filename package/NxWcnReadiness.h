@@ -18,8 +18,26 @@ struct WlanReadiness {
     ClockRoute clockRoute = ClockRoute::Unknown;
     bool complete = false;             // all nine typed observations present
 
+    // Diagnostic matches only. Neither the failed S4G page nor a GPIO
+    // buffer setting can confirm a supply, ownership or a running clock.
+    bool s4gBit3At1304 = false;
+    bool gpioAuxKnown = false, dtestMatches = false, driveMatches = false;
+    bool gpioAuxMatches() const { return gpioAuxKnown && dtestMatches && driveMatches; }
+
     unsigned offCount() const { return (wlanOff & 1) + ((wlanOff >> 2) & 1); }
 };
+
+// Wire observed STATUS 0x87/0x8f at raw selector 0x0518 (1304), with
+// ENABLE 0x80. Do not assign electrical meaning to STATUS bit 3 or mask
+// it out of stability checks. A matching recheck never replaces Changed.
+inline bool wireS4gTransition(const Observation &o) {
+    constexpr uint32_t bit3 = 0x08000000u;
+    return (o.failed & 0x10) && !((o.valid | o.enabled | o.regulated) & 0x10) &&
+           !o.selector[4] && ((o.errors >> 12) & 7) == Changed && o.kinds[4] == 0x1c11 &&
+           (o.s4gFirst & ~bit3) == 0x87800518u && (o.s4gFirst ^ o.s4gSecond) == bit3 &&
+           (o.s4gChecks == 1 || o.s4gChecks == 2) && !o.s4gError &&
+           (o.s4gLast == o.s4gFirst || o.s4gLast == o.s4gSecond);
+}
 
 inline WlanReadiness spmiReadiness(int status, const Observation &o) {
     WlanReadiness r{};
@@ -59,7 +77,15 @@ inline WlanReadiness spmiReadiness(int status, const Observation &o) {
     r.unknown = 0xffu & (~usable | (o.enabled ^ o.regulated));
     r.sharedBlocked = WlanReadiness::shared & (r.unknown | ~o.enabled);
     r.wlanOff = WlanReadiness::dedicated & ~(r.unknown | o.enabled);
+    r.s4gBit3At1304 = wireS4gTransition(o);
     if (usable & (1u << gpio3)) {
+        // Wire GPIO3: LV VIN2, DTEST disabled, CMOS low drive. A17
+        // specifies the route and bias, leaving these two bytes inherited.
+        if (o.kinds[gpio3] == 0x1012 && (o.gpioAux >> 16) == 1) {
+            r.gpioAuxKnown = true;
+            r.dtestMatches = !(o.gpioAux & 0xff00);
+            r.driveMatches = (o.gpioAux & 0xff) == 1;
+        }
         // A17 alt_sleep_clk_default, PMK8550 GPIO3. Linux v6.18.66
         // drivers/pinctrl/qcom/pinctrl-spmi-gpio.c, LV/MV register layout.
         // 46[7] enabled, 41[2:0] VIN0, 40[1:0] output only.

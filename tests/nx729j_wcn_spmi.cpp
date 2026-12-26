@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // In-memory arbiter and PMIC replies only. No SPMI write channel exists here.
 #include "NxWcnSpmi.h"
+#include "NxUsbSense.h"
 #include <assert.h>
 #include <string.h>
 
@@ -235,12 +236,12 @@ static void faults() {
 }
 
 static void s4gDetail() {
-    // Replay the Link masks and types with synthetic bytes for the unknown
-    // S4G transition. Even a later equal, enabled pair cannot qualify S4G.
+    // Replay the Wire S4G and GPIO3 bytes. Only the published masks and
+    // selectors are known for the other rails, so model their status bits.
     Arb link;
     link.detailed = true;
     constexpr uint16_t kind[] = {0x1c11, 0x4ae, 0x1c11, 0x1c11, 0x1c11, 0x1c11, 0x4ad, 0x4ad, 0x1012};
-    constexpr uint16_t sel[] = {0x354, 0x708, 0x354, 0x3c4, 0x321, 0x740, 0x380, 0x4b0};
+    constexpr uint16_t sel[] = {0x354, 0x708, 0x354, 0x3c4, 0x518, 0x740, 0x380, 0x4b0};
     link.map(ids[0], ppids[0], 1);
     for (unsigned i = 0; i < 9; ++i) {
         auto *r = link.regs[i];
@@ -251,14 +252,18 @@ static void s4gDetail() {
     }
     link.regs[8][0x40] = link.regs[8][0x44] = 0;
     link.regs[8][0x42] = 4;
-    link.s4gFlip[8] = 0x80;
+    link.regs[8][0x45] = 1;
+    link.regs[4][8] = 0x87;
+    link.s4gFlip[8] = 0x08;
     assert(link.run() == -4 && link.out.valid == 0x1ef && link.out.failed == 0x10);
     assert(link.out.enabled == 0xea && link.out.regulated == 0xea && link.out.owned == 0x100);
     assert(link.out.clock == 0x800000 && link.out.clockMux == 4 && link.out.errors == 0x6000);
     for (unsigned i = 0; i < 8; ++i) assert(link.out.selector[i] == (i == 4 ? 0 : sel[i]));
     assert(!memcmp(link.out.kinds, kind, sizeof kind));
-    assert(link.out.s4gFirst == 0x80800321 && link.out.s4gSecond == 0x00800321);
-    assert(link.calls[4] == 24 && !link.out.s4gError && link.out.s4gLast == 0x80800321);
+    assert(link.out.gpioAux == 0x10001 && link.calls[8] == 18);
+    assert(link.out.s4gFirst == 0x87800518 && link.out.s4gSecond == 0x8f800518);
+    assert(link.calls[4] == 24 && link.out.s4gChecks == 1 && !link.out.s4gError);
+    assert(link.out.s4gLast == 0x87800518 && !link.out.selector[4]);
 
     Arb stable;
     stable.detailed = true;
@@ -401,6 +406,11 @@ static void IOLog(const char *, ...) { ++logs; }
 static bool varyStatus;
 static unsigned statusReads;
 static auto br_read8 = [](volatile uint32_t *base, const br_arbiter *arb, int id, uint8_t reg, uint8_t *value) {
+    if (id == 91 || id == 92) {
+        if (id == 91) *value = reg == 4 ? 0x51 : 0x47;
+        else *value = reg == 4 ? 2 : reg == 5 ? 0xae : reg == 6 ? 4 : reg == 10 ? 32 : 43;
+        return 0;
+    }
     const int rc = ::br_read8(base, arb, id, reg, value);
     if (!rc && varyStatus && id == ids[4] && reg == 8) {
         ++statusReads;
@@ -436,6 +446,9 @@ static void exercise() {
             for (unsigned i = 26; i < 32; ++i) assert(!nx_wcn_spmi[i]);
         }
     }
+    assert(!nx_typec[0]);
+    board.map(91, 0x701, 0);
+    board.map(92, 0x72b, 1);
     varyStatus = true;
     for (unsigned detail = 0; detail < 2; ++detail) {
         maps = releases = logs = failAt = statusReads = 0;
@@ -448,6 +461,9 @@ static void exercise() {
             assert(nx_wcn_spmi[26] == 0x1c1c1c1c && uint32_t(nx_wcn_spmi[27]) == 0x9c1c1c1c);
             assert(nx_wcn_spmi[28] == 1 && !nx_wcn_spmi[29] && nx_wcn_spmi[30] == 0x5c1c1c1c);
             assert(nx_wcn_spmi[31] == 0x11010);
+            assert(nx_typec[0] == 2 && nx_typec[1] == 0x5147 && nx_typec[2] == 0x2ae);
+            assert(nx_typec[3] == 1 && nx_typec[4] == 4 && nx_typec[5] == 32 && nx_typec[6] == 43);
+            for (auto &v : nx_typec) v = 0;
         } else {
             for (unsigned i = 26; i < 32; ++i) assert(!nx_wcn_spmi[i]);
         }
@@ -458,7 +474,7 @@ static void exercise() {
     obs[8 * ids[0] + 6] = 0x10;  // wrong type, EE0 APID
     obs[8 * ids[4] + 2] = 0;     // timeout, no later page may be touched
     nxObserveSpmi(true);
-    assert(logs == 5 && releases == 3 && nx_wcn_spmi[0] == -3);
+    assert(logs == 5 && releases == 3 && nx_wcn_spmi[0] == -3 && !nx_typec[0]);
     assert(nx_wcn_spmi[15] == (WrongType | Timeout << 12) && nx_wcn_spmi[16] == 1);
     assert(nx_wcn_spmi[17] == 0x1010 && nx_wcn_spmi[18] == 0x0404);
     for (unsigned i = 21; i < 32; ++i) assert(!nx_wcn_spmi[i]);

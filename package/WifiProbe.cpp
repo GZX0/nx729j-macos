@@ -26,8 +26,10 @@
 #include "NxUsbHandoff.h"
 #include "NxUsbWire.h"
 #include "NxUsbSelect.h"
+#include "NxUsbSense.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
+#include "NxWifiDma.h"
 #endif
 #include <string.h>
 #include "QcomRpmh.h"
@@ -69,6 +71,8 @@ extern "C" { volatile int32_t nx_wifi_amss_status; }
 // followed by per-page errors, APID ownership mask, TYPE:SUBTYPE,
 // S4G disagreement, recheck summary and GPIO3 DTEST/drive bytes.
 extern "C" { volatile int32_t nx_wcn_spmi[32]; }
+// One cached sample, explicitly separate from a live hardware VBUS grant.
+extern "C" { volatile int32_t nx_typec[7]; }
 // Final state, clock/reset masks, PIPE, ref and six DWC3 words. Zero until published.
 extern "C" { volatile int32_t nx_usb_handoff[11]; }
 extern "C" { volatile int32_t nx_usb_wire[23]; }
@@ -124,6 +128,30 @@ extern "C" void native_wifi_net_static_init(void) __asm__("__GLOBAL__sub_I_WifiN
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
 extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_import));
 #include "ShengPowerBus.h"
+#if defined(NX729J_WCN) && NX729J_WCN
+// NativeUfs calls once, during the known working Apps SMMU access
+// window. The mapping is borrowed only for this synchronous call.
+static uint32_t nxEarlyScan;
+static nx_usb::dma::Selection nxEarlyUsb;
+extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&nxEarlyScan, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return;
+    nxEarlyUsb.state = -1;
+    if (base && !(base & 4095) && sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock) {
+        AppsSmmuLock guard;
+        if (guard.ready()) {
+            nxEarlyUsb = nx_usb::dma::selectStream([&](uint32_t off, uint32_t &word) {
+                if ((off & 3) || off >= 0xd0000) return false;
+                word = reinterpret_cast<const volatile uint32_t *>(base)[off / 4];
+                return true;
+            });
+        }
+    }
+    __atomic_store_n(&nxEarlyScan, 2u, __ATOMIC_RELEASE);
+}
+#endif
+
 namespace {
 constexpr uint64_t kGcc = 0x100000, kTlmm = 0xf100000, kParf = 0x1c00000, kDbi = 0x60000000, kPhy = 0x1c06000, kTcsrClkref = 0x1fd5000;
 constexpr uint64_t kAtu = 0x60001000, kConfig = 0x60100000;
@@ -1043,6 +1071,16 @@ void nxObserveSpmi(bool detailed) {
                   page, apid, error, unsigned(r.kind), r.raw(), unsigned(r.source), unsigned(r.pull));
         };
         st = nx_wcn::observe(arb, read, log, o, detailed);
+        // Reuse only a healthy observer. A STATUS disagreement is not a
+        // channel error, but a failed S4G recheck must terminate sampling.
+        if (detailed && (st == 2 || (st == -4 && o.failed == 0x10 &&
+            o.errors == (nx_wcn::Changed << 12) && o.s4gChecks && !o.s4gError))) {
+            const auto port = nx_usb::sensePort(arb, read);
+            const uint32_t words[] = {port.model, port.kind, port.owner, port.sink, port.sm, port.misc};
+            for (unsigned i = 0; i < 6; ++i)
+                __atomic_store_n(&nx_typec[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+            __atomic_store_n(&nx_typec[0], port.state, __ATOMIC_RELEASE);
+        }
     }
     release(observer);
     release(config);
@@ -1059,26 +1097,12 @@ void nxObserveSpmi(bool detailed) {
     __atomic_store_n(&nx_wcn_spmi[0], st, __ATOMIC_RELEASE);
 }
 
-// Take a snapshot under the real shared lock. Do not install a stream,
-// clear faults or keep a reservation after releasing the lock.
+// Report only the startup observation. Never retry a blocked register
+// access from the desktop worker, even when the early hook was absent.
 nx_usb::dma::Selection nxUsbSelection() {
+    if (__atomic_load_n(&nxEarlyScan, __ATOMIC_ACQUIRE) == 2) return nxEarlyUsb;
     nx_usb::dma::Selection s{};
     s.state = -1;
-    Window mmu{};
-    constexpr uint32_t span = 0xd0000;
-    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return s;
-    if (mapWindow(mmu, 0x15000000, span, kIOMapInhibitCache | kIOMapReadOnly)) {
-        AppsSmmuLock guard;
-        if (guard.ready()) {
-            auto read = [&](uint32_t off, uint32_t &word) {
-                if ((off & 3) || off >= span) return false;
-                word = mmu.va[off / 4];
-                return true;
-            };
-            s = nx_usb::dma::selectStream(read);
-        }
-    }
-    release(mmu);
     return s;
 }
 
@@ -1777,13 +1801,14 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     if (c[0] != 0x110717cb || !nxLoader.identify(c[0], chipRead(m, 0x1b00000))) {
         native_wifi_mhi[0] = uint32_t(-13); release(bar); return;
     }
-    // NativeUfs publishes the stream even when its ATOS sweep failed.
-    // Require all 4 KiB IOVAs to translate to the expected physical pages.
-    if (&native_ufs_extra_stream == nullptr || !(native_ufs_extra_stream & (1u << 31)) ||
+    // A17 PCIe0 CNSS, RID 0x100 / SID 0x1401. Require an actually
+    // completed hardware sweep on the legacy route. Never synthesize
+    // successful ATOS counts from the CPU table readback.
+    if (&native_ufs_extra_stream == nullptr ||
+        !(__atomic_load_n(&native_ufs_extra_stream, __ATOMIC_ACQUIRE) & (1u << 31)) ||
         &native_ufs_extra_va == nullptr || !native_ufs_extra_va || &native_ufs_extra_bytes == nullptr ||
-        &native_ufs_extra_iova == nullptr || native_ufs_extra_iova != 0x10000000u ||
-        native_ufs_extra_bytes < (96u << 20) || native_ufs_extra_bytes > (128u << 20) ||
-        (native_ufs_extra_bytes & ((2u << 20) - 1)) || level5 < 3 || level5 > 5 ||
+        &native_ufs_extra_iova == nullptr || !nx_wifi::validWindow(native_ufs_extra_iova, native_ufs_extra_bytes) ||
+        level5 < 3 || level5 > 5 ||
         &native_ufs_extra_atos == nullptr || native_ufs_extra_atos[0] != native_ufs_extra_bytes / 4096 ||
         native_ufs_extra_atos[1] || native_ufs_extra_atos[2] || native_ufs_extra_atos[3]) {
         native_wifi_mhi[0] = uint32_t(-11); release(bar); return;

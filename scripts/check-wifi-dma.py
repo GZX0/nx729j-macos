@@ -3,19 +3,14 @@
 from pathlib import Path
 import hashlib
 import json
-import re
 import subprocess
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'package/WifiProbe.cpp').read_text()
 storage = (root / 'drivers/ShengUfs/NativeUfs.cpp').read_text()
-m_blocks = re.search(r'kExtraBlocks = (\d+), kBlock = 2U << 20', storage)
-if m_blocks:
-    blocks = int(m_blocks[1])
-else:
-    m_mib = re.search(r'uint32_t dmaMiB = (\d+);', storage)
-    assert m_mib, 'Could not determine default Wi-Fi DMA window size from NativeUfs.cpp'
-    blocks = (int(m_mib[1]) + 1) // 2
+# The macOS board patch removes ShengUfs' tablet extra-stream setup.
+# Exercise the smallest permitted private WCN7850 allocation.
+blocks = 96 // 2
 production = 'constexpr unsigned kArenaBlocks' + source.split('constexpr unsigned kArenaBlocks', 1)[1].split('uint64_t pNowNs()', 1)[0]
 out = root / 'build/wifi-dma'
 out.mkdir(exist_ok=True)
@@ -30,7 +25,7 @@ prefix = r'''
 #include <vector>
 static uint8_t *native_ufs_extra_va;
 static uint32_t native_ufs_extra_bytes;
-static uint64_t native_ufs_extra_iova = 0x10000000;
+static uint64_t native_ufs_extra_iova = 0xa0000000;
 static void *IOMallocData(size_t n) { return malloc(n); }
 static void pLog(int, const char *) {}
 '''

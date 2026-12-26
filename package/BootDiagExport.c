@@ -542,6 +542,7 @@ extern volatile int32_t nx_wcn_gcc[6] __attribute__((weak_import));
 extern volatile int32_t nx_wifi_amss_status __attribute__((weak_import));
 extern volatile int32_t nx_wcn_spmi[32] __attribute__((weak_import));
 extern volatile int32_t nx_usb_wire[23] __attribute__((weak_import));
+extern volatile int32_t nx_typec[7] __attribute__((weak_import));
 extern volatile int32_t nx_usb_handoff[11] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
@@ -658,6 +659,16 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
             a1[18], a1[19], a1[20], a1[21], a1[22]);
         if (extra < 0 || (size_t)extra >= sizeof text - len) return EOVERFLOW;
         len += (size_t)extra;
+        const int port = &nx_typec ? __atomic_load_n(&nx_typec[0], __ATOMIC_ACQUIRE) : 0;
+        if (port) {
+          unsigned c[6];
+          for (unsigned i = 0; i < 6; ++i) c[i] = (unsigned)__atomic_load_n(&nx_typec[i + 1], __ATOMIC_RELAXED);
+          static const char port_fmt[] BDE_DC = "\nport st=%d model=%x kind=%x own=%x sink=%x sm=%x misc=%x";
+          const int count = snprintf(text + len, sizeof text - len, port_fmt,
+                                     port, c[0], c[1], c[2], c[3], c[4], c[5]);
+          if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
+          len += (size_t)count;
+        }
       }
     }
   }

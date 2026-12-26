@@ -217,7 +217,7 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。原入口只查询 S5G、S2G，扩展入口加入 S6G、S4G 和 L1E。仅接受命令数据库中明确标为完整 VRM 的电源，拒绝只能开关的 XOB。扩展只影响读地址，供电写入白名单不变。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI、Link 和 Wire 菜单均不会触发这组事务。
 
-[PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径现在共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。UFS 需要在自身初始化时为流 0x1401 建立 96 至 128 MiB 的映射。现有菜单仍为 `wifi=1`，不会建立该映射或进入这两条路径。842c627 起，总线主控还要求 UFS 驱动的 ATOS 记录覆盖整个窗口，每个 4 KiB 页翻译成功，拒绝超时、缺页或地址错译。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
+[PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径现在共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。平板路径由 UFS 初始化无线流，842c627 起端点还要求每个 4 KiB 页均通过硬件翻译查询。Wire 真机不支持这项可选查询。[红魔补丁](../patches/nx729j-ufs.patch)已从 macOS 27 构建移除平板的临时无线直通和该查询，不触碰原有存储流。现有菜单仍为 `wifi=1`，不会启用端点。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
 
 [51927889133](https://github.com/GZX0/nx729j-macos/actions/runs/51927889133) 已编出 Kiwi 内核。本机解密结果与构建端摘要一致。将本机 GPU 固件合入后重打包，已独立比对引导固件、设备树、菜单、原有 Data 种子、内核和全部 374 个附加文件。尚未刷入真机。
 
@@ -243,7 +243,7 @@ USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DW
 
 **Wire 版的第 2 项**
 
-[51953318700](https://github.com/GZX0/nx729j-macos/actions/runs/51953318700) 在 macos-15 ARM 构建 [abfce96](https://github.com/GZX0/nx729j-macos/commit/abfce961172c994a0dc2e4636e59f6768905607c)。本机已校验加密产物，合入本机的 GPU 固件并生成 71,282,688 字节的启动镜像。独立解包确认引导固件、DTB、ADT、FAT、完整内核、Data 种子、374 个附加文件及三项启动参数，保留 Link 回退版本。尚未在真机验证 Wire。后续 [ccda8e3](https://github.com/GZX0/nx729j-macos/commit/ccda8e3f6de879067dd94a3a8c1c09d9f185edff) 和 [1200767](https://github.com/GZX0/nx729j-macos/commit/120076730aa7daac2415d6ac27532615b4700dfb) 的主机代码包含 USB 启动流程和五路 RPMh 读取原型，167 项测试通过。两项原型都未随该镜像启动。
+[51953318700](https://github.com/GZX0/nx729j-macos/actions/runs/51953318700) 在 macos-15 ARM 构建 [abfce96](https://github.com/GZX0/nx729j-macos/commit/abfce961172c994a0dc2e4636e59f6768905607c)。本机已校验加密产物，合入本机的 GPU 固件并生成 71,282,688 字节的启动镜像。独立解包确认引导固件、DTB、ADT、FAT、完整内核、Data 种子、374 个附加文件及三项启动参数，保留 Link 回退版本。这台红魔已用第 2 项进入桌面，实测结果见下文。后续 [ccda8e3](https://github.com/GZX0/nx729j-macos/commit/ccda8e3f6de879067dd94a3a8c1c09d9f185edff) 和 [1200767](https://github.com/GZX0/nx729j-macos/commit/120076730aa7daac2415d6ac27532615b4700dfb) 的主机代码包含 USB 启动流程和五路 RPMh 读取原型，167 项测试通过。两项原型都未随该镜像启动。
 
 `macOS - NX729J Wire` 使用 `nx-kiwi=4`，保持 `wifi=1 nx-rails=1 usb=0 adsp=0`。第 1、3 项保持原来配置。运行 `sysctl kern.rm8` 可一次取得两条路径的状态。只需最后从 `spmi` 到 `sid` 的几行，避免拍入其他窗口。新字段含义如下。
 
@@ -251,7 +251,24 @@ USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DW
 - `wire` 中的 `aux` 用第 16 位标记 GPIO3 双采样成功，低 16 位依次为 DTEST 和驱动配置。[设备状态检查](../package/NxUsbWire.h)只在已识别的 3.1 控制器已停机、空闲并具备所需端点时读取 GSTS、GHWPARAMS1/6/7、事件计数、三个 QSCRATCH 字段和 `fifo` 容量。重复读取并核对时钟。状态 2 仅表示两轮一致。内部会话标志无法证明线缆连接。
 - `sid` 只在 `wire st=2` 后检查，要求实际取得共享锁。[选择器](../package/NxUsbSelect.h)检查红魔 USB 流 0x40 是否已被精确匹配或掩码覆盖。状态 2 表示发现可供后续复核的槽、上下文和 ASID，−1 至 −7 依次表示锁或映射失败、读取失败、硬件布局不符、已有匹配、缺槽、缺上下文、缺 ASID。释放锁即放弃候选。没有预留资源、编程页表或改动现有路由。
 
-该配置不写 PMIC 配置、不启用射频、不启动 USB 串口，不会建立 SSH 连接。
+该配置不改 PMIC 设置，不启用射频或 USB 串口，无法建立 SSH 连接。
+
+#### Wire 真机结果
+
+- 本机固件读取和校验成功，尚未传给 WCN7850。PCIe0 和 PHY 的电源状态仍为 1/1，S5G 和 S2G 均未使能。GPIO3 的 DTEST 为 0，驱动配置为 1。实测 `800000/4` 是下拉输入，A17 要求 `800001/205` 的睡眠时钟输出。引脚使能不等于时钟已运行。
+- S4G 首次读到 `87800518`、`8f800518`，复核一次为 `87800518`。只有状态位 3 变化，使能值 0x80、状态位 7 和选择值 1304 保持一致。未确认该位含义，选择值并非电压测量结果。S4G 与 UFS VCCQ 共用，继续保留失败标志，不修改其电压。
+- USB 控制器已停机，事件计数为零。TX0/1/2 容量为 67/781/131 字，RX 为 787 字，独立 RAM 容量为 3462 和 2208 字。单口 ACM 的复位前容量检查通过。`QSCRATCH` 为 `4/10000000/0`，不能证明物理供电和数据连接。
+- 实测 `sid st=-3` 来自旧版对 `IDR0.ATOSNS=1` 的拒绝。旧版未扫描匹配组，无法判断 SID 0x40 是否可用。该实现仍支持一级翻译，有 105 个匹配槽和 70 个上下文。参见 [Arm IHI 0062D.c §4.1.1](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb#page=126) 和 [Linux arm-smmu](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/iommu/arm/arm-smmu/arm-smmu.c#L1393-L1397)。
+
+#### Wire 之后的代码，尚未刷入
+
+[红魔无线页表](../package/NxWifiDma.h)使用原厂 A17 的 `pcie@1c00000/pcie0_rp/cnss_pci0/cnss_pci_iommu_group0`。设备 01:00.0 对应流 0x1401，IOVA 池从 0xa0000000 开始，大小 256 MiB。测试窗口 96 至 128 MiB，L1 索引 2，L2 从 256 开始，2 MiB 块。只在主机内存中构建并核对全表和未用项。独立映射的发布还需要受控的 ASID、VMID 隔离、缓存一致性和实际传输验证。未用软件检查冒充硬件 ATOS 成功。
+
+[启动采样](../package/WifiProbe.cpp)对 `2c0406/4c017e69/60000046/5111` 允许只读查找，跳过不支持的 AT 寄存器。上游 [NativeUfs.cpp](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/NativeUfs.cpp#L1638-L1646) 记录过较晚读取流寄存器会卡死。新代码仅在 `wifi=1 nx-kiwi=4` 的早期交接中借用现有映射，取得共享锁后采样。稍后仅在控制器就绪时报告缓存结果，缺少锁或回调时不重试。实际使用前仍须重新核实独占权。
+
+同一模式下，若 SPMI 观察通道正常，会附加 `port` 行。[受电状态采样](../package/NxUsbSense.h)只接受 PM8550B 的 0x5147 和 Type-C 页 0x02ae，双读核对后才返回状态。参考 [Linux PM8550B](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/arch/arm64/boot/dts/qcom/pm8550b.dtsi#L35-L60) 和 [Type-C 驱动](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c#L376-L431)。未在本机验证型号读数和插拔行为。桌面命令读取开机快照，不提供实时 VBUS 证明。
+
+触摸的 L14B 启动请求会设置 TCS2 的等待掩码 7。公共收尾函数不清除此字段，可能阻止后续无线电源请求。[收尾原型](../package/NxTouchVote.h)仅在原持有者确认三条命令完成且仍独占时恢复其原零值。尚未接入触摸线程，无线驱动不能代其清理。
 
 **Link 版的真机步骤**
 
@@ -294,10 +311,11 @@ python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FI
 目标是 Windows 10 自带的 [Usbser.sys](https://learn.microsoft.com/windows-hardware/drivers/usbcon/usb-driver-installation-based-on-compatible-ids)。这条路线只需要普通数据线，不依赖 DHCP、USBMux 或 OTG。**Link 和 Wire 镜像均不启动串口，也不包含手机端转发程序。** 当前进展如下。
 
 - [构建脚本](../scripts/nx729j-acm.py)校验[一加 DWC3 源码](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/99d7077fe9ae0889d7c428395dc91a27b5b6fb83/drivers/soc/usb/Sm8750Dwc3)的五个可移植头文件、LICENSE 和 UPSTREAM。仅在新目录生成带许可的单端口副本，保留私测 VID/PID 1209:0001，使用固定通用串号 NX729JACM。不引入对方的电源、输入模拟、命令行或内存映射代码。复现时设置环境变量 `NX729J_ACM_SOURCE` 指向该版本的 Sm8750Dwc3 目录，执行 `python -B -m unittest discover -s tests -p 'test_nx729j_usb_serial.py'`。
-- [专用页表](../package/NxUsbDma.h)参考 [SM8550 QUP](https://github.com/UniXNU/UniXNU-sm8550-common/blob/507be685956d29a7e0f256f44547b732618c5375/kits/Sm8550Platform/Sm8550QupDma.c#L10-L83)。仅在 RAM 中为 SID 0x40 准备从 IOVA 0x90000000 开始的 32 个 4 KiB 页。主机测试逐页遍历 32 位地址空间，确认只覆盖 128 KiB 数据区。[USB 流映射](../package/NxUsbStream.h)在模拟控制器中核验独占保留、拒绝已有或掩码重叠的 SID、逐页检查 ATOS 翻译，最后发布一条 SID 匹配。47 个写入点分别注入故障，并测试 29 种状态异常。真机仍需接入资源所有者、缓存同步和 MMIO 后端。
+- [专用页表](../package/NxUsbDma.h)参考 [SM8550 QUP](https://github.com/UniXNU/UniXNU-sm8550-common/blob/507be685956d29a7e0f256f44547b732618c5375/kits/Sm8550Platform/Sm8550QupDma.c#L10-L83)。仅在 RAM 中为 SID 0x40 准备从 IOVA 0x90000000 开始的 32 个 4 KiB 页。主机测试逐页遍历 32 位地址空间，确认只覆盖 128 KiB 数据区。[USB 流映射](../package/NxUsbStream.h)在模拟控制器中核验独占保留、拒绝已有或掩码重叠的 SID、在支持 ATOS 的模型中逐页检查翻译后才发布匹配，覆盖 47 个写入故障点。Wire 模型另行验证控制寄存器、36 个物理子页和全部 2048 个表项，覆盖 15 个写入故障点，不读写 AT 寄存器。真机仍需接入资源所有者、缓存同步和 MMIO 后端。
 - [串口控制器](../package/NxUsbSerial.h)与[缓冲区](../package/NxUsbAcm.h)在模型中测试了设备模式、重置、双向收发和 DTR 断开。上一连接有待处理传输时，先结束传输再接受新连接。没有向串口暴露终端或调试命令。
 - [单口 ACM 资源检查](../package/NxUsbFifo.h)按 [Linux DWC3](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/usb/dwc3/gadget.c#L3312-L3396)和实测 64 位总线宽度，检查三个发送 FIFO 至少为 11、5、67 字，接收 FIFO 至少为 197 字。每字 8 字节。无论共用还是独立 RAM 都检查范围和重叠。离线解码器可以回放 Wire 报告。即便初次检查通过，软复位后仍需复核。
 - [单次 USB 启动流程](../package/NxUsbOwner.h)在主机模型中串联了硬件检查、独立页表、SID 选择、映射和串口启动。启用前检查现有会话配置、设备角色、事件缓冲区和端点。共享锁仅用于映射及复核，不跨越 USB 复位。拔线、角色改变、错误或枚举超时均停止转发，不自动重新接管。已交叉编译 ARM64 模板。实际接入 XNU 仍需绑定总线读写、独占资源、供电确认、物理内存和缓存属性、轮询任务及设备节点。这些代码未在 Wire 内核中启用。
+- [隔离检查](../package/NxSmmuIsolation.h)在新上下文启用前两次检查全部 70 个上下文，包含无路由的旧映射。未知的 VMID 0 活动映射会阻止接管。干净快照仍需配合平台独占与锁定项检查。[高速会话](../package/NxUsbSession.h)仅在显式选择、独立供电检测和高速通路确认后才可设置 HS 会话位。已在模型中模拟端口收发、断线后停机恢复和失去隔离时停止写入。没有在手机上设置这些位。
 - [手机端前台转发器](../scripts/nx729j-acm-relay.c)只连接本机 127.0.0.1:22，不启动服务。已交叉编译为 macOS ARM64。[设备节点原型](../package/NxUsbNode.cpp)使用 `/dev/nx729j-acm`，限指定的前台用户独占打开，跟随 DTR 会话切换。真实内核尚未注册该节点，回调只在模拟 XNU 接口下测试。[Windows 客户端](../scripts/nx729j-acm-ssh.py)限一个明确指定的 COM 口。串号只用来筛选，SSH 主机身份通过手机显示的 ED25519 指纹验证。已用真实 Windows OpenSSH、模拟串口、回环服务和临时测试密钥完成两次连接，覆盖主机指纹核对与登录。没有在红魔上完成 USB 枚举或 SSH 登录。
 
 #### USB 直连 SSH

@@ -65,7 +65,8 @@ static Selection probe(int expected, unsigned fail = 0) {
         const unsigned required[]{cbar(r.bank), cba2r(r.bank), cb(r.bank),
                                   cb(r.bank) + 0x58, cb(r.bank) + 0x8f0, cb(r.bank) + 0x7f4};
         for (unsigned off : required)
-            assert(touched(off) && !at(off));
+            if (off == cb(r.bank) + 0x8f0 && (at(0x20) & (1u << 26))) assert(!touched(off));
+            else assert(touched(off) && !at(off));
     } else if (expected != -4) {
         assert(!r.slot && !r.bank && !r.asid && !r.smr && !r.s2cr);
     }
@@ -91,6 +92,33 @@ static void geometry() {
     at(0x24) = 0x00020003; // only stage-2 banks and the reserved last bank
     probe(-6);
     assert(!touched(cb(0)) && !touched(cb(1)) && !touched(cb(2)));
+}
+
+static void wireCapture() {
+    reset();
+    // Only the four global registers are measured. Remaining registers
+    // simulate a free slot, an occupied bank and a masked conflict.
+    at(0) = 0x2c0406;
+    at(0x20) = 0x4c017e69;
+    at(0x24) = 0x60000046;
+    at(0x28) = 0x5111;
+    at(smr(0)) = 0x80000060;
+    at(s2cr(0)) = 1;
+    at(cb(2) + 0x8f0) = UINT32_MAX;
+    const auto r = probe(2);
+    assert(r.slot == 1 && r.bank == 2 && r.asid == 1 && touched(smr(104)));
+    for (unsigned i = 0; i < 70; ++i) assert(!touched(cb(i) + 0x8f0));
+    at(smr(104)) = 0x803f0041;
+    assert(probe(-4).slot == 104);
+    assert(!touched(cb(2)));
+    // No admission of adjacent ATOSNS implementations.
+    const unsigned offsets[] = {0, 0x20, 0x24, 0x28};
+    for (auto off : offsets) {
+        at(off) ^= 1;
+        probe(-3);
+        assert(reads == 4);
+        at(off) ^= 1;
+    }
 }
 
 static void aliases() {
@@ -193,6 +221,7 @@ static void exhaustion() {
 
 int main() {
     geometry();
+    wireCapture();
     aliases();
     banks();
     contexts();

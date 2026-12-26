@@ -19,7 +19,8 @@ class WcnSpmi(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             source = (ROOT / "package/WifiProbe.cpp").read_text(encoding="utf-8")
             constants = [line for line in source.splitlines() if line.startswith(
-                ("constexpr uint64_t kSpmiCore =", 'extern "C" { volatile int32_t nx_wcn_spmi['))]
+                ("constexpr uint64_t kSpmiCore =", 'extern "C" { volatile int32_t nx_wcn_spmi[',
+                 'extern "C" { volatile int32_t nx_typec['))]
             start = source.index("void nxObserveSpmi(bool detailed) {")
             end = source.index("\n}", start) + 2
             (Path(folder) / "SpmiWorker.inc").write_text(

@@ -149,6 +149,9 @@ def s4g_details(line, page_error, kind):
     changed = ",".join(name for name, mask in fields if (first ^ second) & mask)
     if changed == "status" and not (first ^ second) & 0x80000000:
         changed += "\nS4G status bit 7 unchanged"
+    if (kind == 0x1c11 and page_error == 6 and checks and not error and last in (first, second)
+            and {first, second} == {0x87800518, 0x8f800518}):
+        changed += "\nS4G status bit 3 changed, enable=0x80 selector=1304 unchanged (UFS shared)"
     if not checks:
         result = "no recheck"
     elif error:
@@ -251,13 +254,20 @@ def sid(line, inspected):
     # bypass or fault route. No table or DMA addresses are exported.
     slots, banks, s2 = id0 & 255, id1 & 255, id1 >> 16 & 255
     pages = 1 << ((id1 >> 28 & 7) + 1)
+    measured = (cr, id0, id1, id2) == (0x2c0406, 0x4c017e69, 0x60000046, 0x5111)
+    # Original Wire rejected this implementation before reading SMRs.
+    # Later images can scan it without using translation operations.
     geometry = ((cr & 0x409) == 0x400 and (id0 & 0x4c000100) == 0x48000000 and not id1 >> 31
                 and id2 & 0x1000 and (id2 & 15) < 6 and (id2 >> 4 & 15) < 6
                 and 0 < slots <= 128 and 3 <= banks <= 128 and s2 <= banks and pages + banks <= 0xd0)
     if ((stage in (0, -1) and any((cr, id0, id1, id2))) or (stage == -3 and geometry)
-            or (stage in (2, -4, -5, -6, -7) and not geometry)):
+            or (stage in (2, -4, -5, -6, -7) and not (geometry or measured))):
         raise ValueError("inconsistent SMMU geometry")
     text = f"USB SID 0x40 {states[stage]}"
+    if measured:
+        if stage == -3:
+            text = "USB SID 0x40 not scanned (original Wire capability check)"
+        text += " ATOSNS=1, no hardware translation query. Stage 1 present, 105 slots, 70 banks."
     if stage == 2:
         if (slot >= slots or not max(1, s2) <= bank < banks - 1 or not 1 <= asid <= 255
                 or smr or s2cr not in (0, 0x20000)):
@@ -338,6 +348,8 @@ def wire(rows, gpio, usb_state, core, status, hw, cap, fits):
     lines = [f"USB wire {states[stage]} st={stage}"]
     if aux:
         lines.append(f"GPIO3 DTEST=0x{aux >> 8 & 255:02x} drive=0x{aux & 255:02x}")
+        if aux == 0x10001:
+            lines.append("GPIO3 DTEST off and drive match Wire. This does not verify the clock.")
     if stage == 2:
         # DWC_usb31 GTXFIFOSIZ bit 15 is TXFRAMNUM, not a depth bit.
         depths = "/".join(str(tx & 0x7fff) for tx in (tx0, tx1, tx2))
@@ -428,10 +440,38 @@ def usb(line, extension=(), gpio=False):
     return "\n".join(lines)
 
 
+def typec(line):
+    form = rf"port st={INT} model={HEX} kind={HEX} own={HEX} sink={HEX} sm={HEX} misc={HEX}"
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid Type-C report")
+    stage = int(match[1])
+    model, kind, owner, sink, sm, misc = (int(v, 16) for v in match.groups()[1:])
+    states = {-1: "layout", -2: "APID", -3: "timeout", -4: "read error", -5: "model",
+              -6: "peripheral", -7: "unstable", 2: "stable"}
+    if (stage not in states or max(model, kind) > 0xffff or owner > 3 or max(sink, sm, misc) > 255
+            or (stage != 2 and any((sink, sm, misc))) or (stage in (-1, -2) and any((model, kind, owner)))
+            or (stage == -5 and (model == 0x5147 or kind)) or (kind and model != 0x5147)
+            or (stage == -6 and (model != 0x5147 or kind == 0x2ae))
+            or (stage == 2 and (model, kind) != (0x5147, 0x2ae))):
+        raise ValueError("inconsistent Type-C fields")
+    label = "unknown"
+    if stage == 2:
+        if misc in (0x29, 0x2b) and sm & 0xe0 == 0x20 and sink in (2, 4, 8):
+            label = "possible 5V sink"
+        elif not misc and not sink and sm & 0xe0 == 0xc0:
+            label = "possible disconnect"
+    return (f"Type-C {states[stage]} model={model:04x} kind={kind:04x} signal={label}. "
+            "Boot snapshot only. No live VBUS or data-role grant.")
+
+
 def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    port = None
+    if len(lines) >= len(ROWS) + 10 and lines[-1].startswith("port "):
+        port = typec(lines.pop())
     extension = lines[len(ROWS) + 6:]
     if len(lines) < len(ROWS) or len(extension) not in (0, 3, 4):
         raise ValueError("incomplete or unexpected report")
@@ -491,6 +531,12 @@ def decode(data):
             report.append(sample)
             if len(lines) >= len(ROWS) + 6:
                 report.append(usb(lines[len(ROWS) + 5], extension, gpio))
+                if port:
+                    prefix = lines[len(ROWS) + 3]
+                    if not (prefix.startswith("spmi st=2 ") or (
+                            prefix.startswith("spmi st=-4 ok=1ef fail=10 ") and recheck and " err=0 " in recheck)):
+                        raise ValueError("unexpected Type-C sample after a channel failure")
+                    report.append(port)
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     report.append("Snapshot only. Battery level, Bluetooth operation and Wi-Fi connectivity are unverified.")

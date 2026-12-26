@@ -28,9 +28,11 @@ template<class Read>
         return r;
     const unsigned slots = r.id0 & 255, banks = r.id1 & 255, s2 = (r.id1 >> 16) & 255;
     const unsigned pages = 1u << (((r.id1 >> 28) & 7) + 1);
-    // Enabled, unmatched streams fault, standard SMR validity, S1 and
-    // ATOS available, 4K registers and tables, supported IAS/OAS.
-    if ((r.control & 0x409) != 0x400 || (r.id0 & 0x4c000100) != 0x48000000 ||
+    // ARM IHI 0062D.c 4.1.1 and IDR0. ATOSNS only rules out the
+    // optional AT registers. Scanning the exact observed implementation
+    // is safe without them. This does not authorize stream publication.
+    const bool wire = wireLayout(r.control, r.id0, r.id1, r.id2);
+    if ((r.control & 0x409) != 0x400 || (!wire && (r.id0 & 0x4c000100) != 0x48000000) ||
         (r.id1 >> 31) || !(r.id2 & 0x1000) || (r.id2 & 15) >= 6 || ((r.id2 >> 4) & 15) >= 6 ||
         !slots || slots > 128 || banks < 3 || banks > 128 || s2 > banks ||
         (pages + banks) * 4096 > 0xd0000) {
@@ -83,15 +85,17 @@ template<class Read>
         if (!get(cb, word)) return r;
         usage[i] = word & 1 ? Enabled : Disabled;
         if (word) continue;
-        // CBAR, CBA2R, FSR, ATSR and TLBSTATUS must all be clean.
+        // Check CBAR, CBA2R, FSR, TLBSTATUS and ATSR where implemented.
         if (!get(0x1000 + 4 * i, word)) return r;
         if (word) continue;
         if (!get(0x1800 + 4 * i, word)) return r;
         if (word) continue;
         if (!get(cb + 0x58, word)) return r;
         if (word) continue;
-        if (!get(cb + 0x8f0, word)) return r;
-        if (word) continue;
+        if (!wire) {
+            if (!get(cb + 0x8f0, word)) return r;
+            if (word) continue;
+        }
         if (!get(cb + 0x7f4, word)) return r;
         if (word) continue;
         bank = i;

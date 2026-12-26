@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The probe and nx_wifi::Loader are real. All MMIO stays in these arrays.
 #include "NxWifiLoader.h"
+#include "NxWifiDma.h"
 #include <assert.h>
 
 constexpr uint32_t pci = 0x110717cb, tcsr = 0x40170200, MiB = 1u << 20;
@@ -99,7 +100,7 @@ static void reset(uint32_t stage = 5) {
     // The remaining fields are diagnostic PAR and physical addresses.
     atos[4] = atos[6] = 0x200000;
     atos[5] = atos[7] = 1;
-    iova = 0x10000000;
+    iova = 0xa0000000;
     vaSymbol = &va;
     streamSymbol = &stream;
     bytesSymbol = &bytes;
@@ -154,6 +155,8 @@ static void checkRejections() {
         reset(stage); stream = 1; rejectMapped();
         reset(stage); va = nullptr; rejectMapped();
         reset(stage); iova += 2 * MiB; rejectMapped();
+        reset(stage); iova = 0x10000000; rejectMapped(); // tablet
+        reset(stage); iova = 0x90000000; rejectMapped(); // USB
         reset(stage); streamSymbol = nullptr; rejectMapped();
         reset(stage); vaSymbol = nullptr; rejectMapped();
         reset(stage); iovaSymbol = nullptr; rejectMapped();

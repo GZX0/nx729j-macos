@@ -18,6 +18,12 @@ constexpr unsigned depth[] = {11, 5, 67, 197};
 constexpr Status tooSmall[] = {Status::Tx0, Status::Tx1, Status::Tx2, Status::Rx};
 
 static void gates() {
+    // Wire entry 2. Session bits are evaluated independently by the owner.
+    auto measured = link;
+    measured.status = 0xd24a74;
+    const Wire wire{2, 0x7e800000, 0x1092486, 0x1834003f, 0x8a00d86, 0, 4, 0x10000000, 0,
+                    0x43, 0x43030d, 0x3500083, 0x313};
+    assert(auditFifos(measured, wire) == Status::Ok);
     assert(auditFifos(link, split) == Status::Ok);
     assert(auditFifos(link, shared) == Status::Ok);
     for (unsigned bit = 0; bit < 32; ++bit) {

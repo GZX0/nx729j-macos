@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[32], usb[11], wire[23];
+    int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[32], usb[11], wire[23], port[7];
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -29,6 +29,7 @@ static unsigned missing;
 #define nx_wcn_spmi SAMPLE(13, spmi)
 #define nx_usb_handoff SAMPLE(14, usb)
 #define nx_usb_wire SAMPLE(15, wire)
+#define nx_typec SAMPLE(16, port)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -115,6 +116,13 @@ int main(void) {
 #define EXTRA "\nwire st=2 aux=10003 gsts=0 hw=2/3/4 evt=5 q=6/7/8" \
               "\nfifo tx=9/a/b rx=c\nsid st=-4 cr=400 id=f/10/11 pick=18/19/0 match=80000040/13"
     check(LINK EXTRA, 0);
+    const int32_t port[] = {2, 0x5147, 0x2ae, 1, 4, 0x20, 0x2b};
+    memcpy(input.port, port, sizeof port);
+    check(LINK EXTRA "\nport st=2 model=5147 kind=2ae own=1 sink=4 sm=20 misc=2b", 0);
+    missing = 16;
+    check(LINK EXTRA, 0);
+    missing = 0;
+    input.port[0] = 0;
     input.spmi[26] = (int32_t)0x80800548; input.spmi[27] = (int32_t)0x81800548;
     input.spmi[28] = 2; input.spmi[29] = 3;
     check(LINK "\ns4g first=80800548 second=81800548 checks=2 err=3 last=0" EXTRA, 0);

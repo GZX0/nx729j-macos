@@ -14,6 +14,13 @@ constexpr unsigned kPage = 4096, kBytes = 0x20000, kTableBytes = 0x4000;
 constexpr unsigned kLeaves = kBytes / kPage;
 static_assert(!(kIova & 0x1fffff) && kLeaves == 32, "one L3, 32 leaves");
 
+// The NX729J Wire capture. IDR0.ATOSNS means that the optional
+// address translation operations are absent. Stage-1 translation still
+// exists. Never substitute software for a failed hardware translation.
+constexpr bool wireLayout(uint32_t cr, uint32_t id0, uint32_t id1, uint32_t id2) {
+    return cr == 0x2c0406 && id0 == 0x4c017e69 && id1 == 0x60000046 && id2 == 0x5111;
+}
+
 struct Window {
     uint8_t *data;
     size_t bytes;

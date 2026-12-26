@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NX729J A17: SPMI bus 0, EE0, PM8550B at SID 7. Read only REVID
+// and the Type-C status page through an existing observer channel.
+// No charger, PHY, VBUS override, PD or port-mode commands.
+#pragma once
+#include "NxWcnSpmi.h"
+
+namespace nx_usb {
+struct Sense {
+    int32_t state;
+    uint32_t model, kind, owner, sink, sm, misc;
+};
+
+// Candidate indications for a diagnostic trace. Validate the exact
+// TYPE:SUBTYPE and plugged/unplugged behaviour on NX729J first. These
+// samples do not prove data role, a USB host, or an ongoing VBUS lease.
+enum class PortSignal { Unknown, Sink5V, Safe0V };
+
+namespace sense_detail {
+// Linux a79543c1 drivers/mfd/qcom-spmi-pmic.c:22-26 (REVID TYPE),
+// drivers/soc/qcom/socinfo.c:200 (PM8550B model 71), and
+// arch/arm64/boot/dts/qcom/pm8550b.dtsi:35-60 (Type-C @ 0x2b00).
+constexpr uint32_t model = 0x5147;
+constexpr unsigned revision = 0x701, port = 0x72b, count = 768;
+
+// mobstyle10-arch/BOOT.MXF.2.5.1@c60ac2f1da8da430f246da52f375e1d986e77349
+// QcomPkg/Library/PmicLib/pmic_devices/common/src/periph_bitmap.h:107
+// identifies PM8550B as Kohala. hw_module_type.h:37,134-141 identifies
+// its charger TYPE 2 and SCPQ_PK_TYPEC SUBTYPE 0xae. Reject other pages
+// before reading their status, even other charger subtypes.
+constexpr uint32_t typeC = 0x02ae;
+inline bool layout(const br_arbiter &a) {
+    return !a.ee && a.core && a.cnfg && a.core[0] == 0x70000001 &&
+           (a.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK) == count;
+}
+struct Channel {
+    int apid;
+    uint32_t map, owner;
+    bool valid(const br_arbiter &a) const {
+        return a.core[BR_APID_MAP / 4 + apid] == map && a.cnfg[BR_CNFG_OWNER / 4 + apid] == owner;
+    }
+    bool find(const br_arbiter &a, unsigned page) {
+        bool ours;
+        apid = nx_wcn::observerId(a, count, page, ours);
+        if (apid < 0) return false;
+        map = a.core[BR_APID_MAP / 4 + apid];
+        owner = a.cnfg[BR_CNFG_OWNER / 4 + apid];
+        return ((map >> 8) & 0xfff) == page && ((owner & 7) == a.ee) == ours;
+    }
+};
+} // namespace sense_detail
+
+// The caller serializes the observer and holds the mappings. The read
+// callback has br_read8 semantics (0 success, 1 timeout, other error).
+// state 2: two identical samples. -1 layout, -2 APID missing/ambiguous,
+// -3 timeout, -4 channel error, -5 model, -6 page type, -7 unstable.
+// owner bits 0 and 1 show whether EE0 owns the REVID and Type-C write
+// channels respectively. Reading does not require write ownership.
+template<class Read>
+[[nodiscard]] Sense sensePort(const br_arbiter &a, Read read) {
+    using namespace sense_detail;
+    Sense result{};
+    result.state = -1;
+    if (!layout(a)) return result;
+    Channel rev{}, tc{};
+    result.state = -2;
+    if (!rev.find(a, revision) || !tc.find(a, port) || rev.apid == tc.apid) return result;
+    result.owner = ((rev.owner & 7) == 0 ? 1u : 0u) | ((tc.owner & 7) == 0 ? 2u : 0u);
+    result.state = -7;
+    auto byte = [&](const Channel &channel, uint8_t offset, uint8_t &value) {
+        if (!layout(a) || !channel.valid(a)) return false;
+        const int error = read(channel.apid, offset, &value);
+        if (error) result.state = error == 1 ? -3 : -4;
+        return !error;
+    };
+    auto identity = [&](const Channel &channel, uint32_t &kind) {
+        uint8_t type = 0, subtype = 0;
+        if (!byte(channel, 4, type) || !byte(channel, 5, subtype)) return false;
+        kind = (uint32_t(type) << 8) | subtype;
+        return true;
+    };
+    uint8_t sink = 0, sm = 0, misc = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint32_t id, kind;
+        if (!identity(rev, id) || (pass && result.model != id)) return result;
+        result.model = id;
+        if (id != model) { result.state = -5; return result; }
+        if (!identity(tc, kind) || (pass && result.kind != kind)) return result;
+        result.kind = kind;
+        if (kind != typeC) { result.state = -6; return result; }
+        // Bracket the sink and voltage indications with the attach and
+        // role register. Stop on any change, never retry a failed IO.
+        uint8_t before = 0, after = 0, rp = 0, voltage = 0;
+        if (!byte(tc, 0x0b, before) || (pass && before != misc) ||
+            !byte(tc, 0x06, rp) || (pass && rp != sink) ||
+            !byte(tc, 0x0a, voltage) || (pass && voltage != sm) ||
+            !byte(tc, 0x0b, after) || before != after ||
+            !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+        sink = rp;
+        sm = voltage;
+        misc = after;
+    }
+    // Recheck unique selection too. An additional competing APID can
+    // appear without changing the previously selected APID's map word.
+    Channel revEnd{}, tcEnd{};
+    if (!revEnd.find(a, revision) || !tcEnd.find(a, port) ||
+        revEnd.apid != rev.apid || tcEnd.apid != tc.apid ||
+        !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+    result.sink = sink;
+    result.sm = sm;
+    result.misc = misc;
+    result.state = 2;
+    return result;
+}
+
+// Linux a79543c1 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
+// lines 24-59, 276-290, 376-431. Only an attached, debounced sink with
+// exactly one normal Rp, VBUS_DETECT and VSAFE5V is a positive sample.
+// Do not turn transition, source, error, accessory, wet or PD-high states
+// into a positive result or a confirmed disconnect.
+[[nodiscard]] inline PortSignal portSignal(const Sense &s) {
+    if (s.state != 2 || s.model != sense_detail::model || s.kind != sense_detail::typeC ||
+        s.sm > 255) return PortSignal::Unknown;
+    if ((s.misc == 0x29 || s.misc == 0x2b) && (s.sm & 0xe0) == 0x20 &&
+        (s.sink == 8 || s.sink == 4 || s.sink == 2)) return PortSignal::Sink5V;
+    if (!s.misc && !s.sink && (s.sm & 0xe0) == 0xc0) return PortSignal::Safe0V;
+    return PortSignal::Unknown;
+}
+} // namespace nx_usb

@@ -48,3 +48,160 @@
 +      return "NX729J UFS route changed before publication";
      write(0xc00 + 4 * p.slot, p.bank);
      if (read(0xc00 + 4 * p.slot) != p.bank) return "SMMU stream context readback";
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -48,2 +48,3 @@
+ #include "SmmuTakeover.h"
++extern "C" void nx729j_scan_usb_smmu (uintptr_t) __attribute__((weak_import));
+ #include "WriteBooster.h"
+@@ -105,9 +106,2 @@
+
+-// A context bank's output address size (TCR2 PASize) as the SMMU supports it: IDR2 OAS (bits 7:4), same encoding
+-// (0 32-bit, 1 36-bit, 2 40-bit, 3 42-bit, 4 44-bit, 5 48-bit), at most 48-bit (upstream ShengUfs PR #11).
+-static uint32_t smmuOutputSize (uintptr_t smmu)
+-{
+-  const uint32_t oas = (read32 (smmu, 0x28) >> 4) & 0xf;
+-  return oas < 5 ? oas : 5;
+-}
+ static void write32 (uintptr_t base, unsigned offset, uint32_t value)
+@@ -1639,131 +1633,11 @@
+   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+-  // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
+-  // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
+-  uint32_t wifi = 0;
+-  if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
+-    static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
+-    uint32_t extraReport[3] = { 0, 0, 0 };
+-    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20, 1);
+-    // The endpoint only produces 32-bit addresses and the memory here is above 4 GiB: give its context bank a stage 1 table (4 KiB granule,
+-    // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
+-    // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
+-    // The former 48 MiB window exhausted before HTC startup on WCN7850.
+-    // wifi-dma-mib=<48..128> sizes the WCN7850 SMMU DMA window in MiB (default 96; wifi-dma-mib=128 restores 128 MiB).
+-    constexpr uint32_t kExtraIova = 0x10000000U, kBlock = 2U << 20;
+-    uint32_t dmaMiB = 96;
+-    PE_parse_boot_argn ("wifi-dma-mib", &dmaMiB, sizeof (dmaMiB));
+-    if (dmaMiB < 48) dmaMiB = 48;
+-    if (dmaMiB > 128) dmaMiB = 128;
+-    const uint32_t kExtraBlocks = (dmaMiB + 1) / 2;
+-    uint64_t allocBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
+-    IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithOptions (
+-      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+-      static_cast<IOOptionBits> (kIOMemoryMapperNone), allocBytes, kBlock);
+-    if (buffer && (buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone) & (kBlock - 1)) != 0) {
+-      buffer->release ();
+-      allocBytes = static_cast<uint64_t> (kExtraBlocks + 1) * kBlock;
+-      buffer = IOBufferMemoryDescriptor::inTaskWithOptions (
+-        kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+-        static_cast<IOOptionBits> (kIOMemoryMapperNone), allocBytes, kBlock);
+-    }
+-    IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
+-      kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+-      static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (8192), PAGE_SIZE);
+-    // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
+-    // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
+-    // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
+-    // and verify unbroken physical contiguity across UPL boundaries.
+-    uint64_t rawBpa = 0;
+-    uint64_t totalContig = 0;
+-    if (buffer) {
+-      IOByteCount off = 0;
+-      while (off < allocBytes) {
+-        IOByteCount segLen = 0;
+-        const uint64_t segPa = buffer->getPhysicalSegment (off, &segLen, kIOMemoryMapperNone);
+-        if (segPa == 0 || segLen == 0) break;
+-        const uint64_t rem = allocBytes - off;
+-        const uint64_t step = (segLen > rem) ? rem : segLen;
+-        if (off == 0) {
+-          rawBpa = segPa;
+-        } else if (rawBpa > UINT64_MAX - totalContig || segPa != rawBpa + totalContig) {
+-          break;
+-        }
+-        totalContig += step;
+-        off += step;
+-      }
+-    }
+-    const uint64_t shift = (kBlock - (rawBpa & (kBlock - 1))) & (kBlock - 1);
+-    const uint64_t needBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
+-    if (buffer && tables && (extraReport[0] >> 16) != (report[0] >> 16) &&
+-        rawBpa != 0 && totalContig >= shift && (totalContig - shift) >= needBytes) {
+-      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + shift;
+-      uint64_t bpa = rawBpa + shift;
+-      bzero (buffer->getBytesNoCopy (), allocBytes);
+-      uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
+-      uint64_t *l2 = l1 + 512;
+-      bzero (l1, 8192);
+-      const uint64_t tablesPa = tables->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
+-      l1[0] = (tablesPa + 4096) | 3;
+-      uint32_t attr = 0;
+-      PE_parse_boot_argn ("wifi-attr", &attr, sizeof (attr));   // 1: normal non-cacheable, non-shareable memory for the endpoint's accesses
+-      const uint64_t share = attr == 1 ? 0 : (3ULL << 8);
+-      for (uint32_t i = 0; i < kExtraBlocks; ++i)
+-        l2[(kExtraIova >> 21) + i] = (bpa + i * kBlock) | (1ULL << 11) | (1ULL << 10) | share | (1ULL << 6) | 1;   // block, non-global, AF, inner shareable, readable and writable by unprivileged requesters, attribute index 0
+-      for (uint32_t off = 0; off < 8192; off += 64) __asm__ volatile ("dc civac, %0" :: "r" (reinterpret_cast<uint8_t *> (l1) + off) : "memory");
+-      __asm__ volatile ("dsb sy" ::: "memory");
+-      uintptr_t smmuBase = extraMap->getVirtualAddress ();
+-      unsigned pages = 1U << (((read32 (smmuBase, 0x24) >> 28) & 7) + 1);
+-      uintptr_t cb = smmuBase + (pages + (extraReport[0] >> 16)) * 4096;
+-      write32 (cb, 0x0, 0);                               // stage 1 off while the table is set
+-      write32 (cb, 0x20, static_cast<uint32_t> (tablesPa)); write32 (cb, 0x24, static_cast<uint32_t> (tablesPa >> 32));
+-      write32 (cb, 0x10, smmuOutputSize (smmuBase));      // TCR2: the SMMU's output size (IDR2 OAS)
+-      write32 (cb, 0x30, 32U | (1U << 23));               // T0SZ 32, non-cacheable walks, 4 KiB granule, no TTBR1
+-      write32 (cb, 0x38, attr == 1 ? 0x44 : 0xff);        // MAIR attribute 0: write-back (or non-cacheable)
+-      write32 (cb, 0x618, 0); write32 (cb, 0x7f0, 0);     // TLB invalidate all, sync
+-      __asm__ volatile ("dsb sy" ::: "memory");
+-      write32 (cb, 0x0, 1U | (1U << 5) | (1U << 6));      // SCTLR: M, CFRE, CFIE
+-      __asm__ volatile ("dsb sy; isb" ::: "memory");
+-      gExtraSmmu = smmuBase; gExtraCb = cb; gExtraBank = extraReport[0] >> 16;
+-      // Ask the context bank to translate every page of the window (stage 1, privileged read): count the pages that fault or land elsewhere than the table says.
+-      {
+-        uint32_t tested = 0, faults = 0, wrong = 0, first = 0;
+-        for (uint64_t iova = kExtraIova; iova < kExtraIova + static_cast<uint64_t> (kExtraBlocks) * kBlock; iova += 4096) {
+-          write32 (cb, 0x800, static_cast<uint32_t> (iova)); write32 (cb, 0x804, 0);
+-          uint32_t spin = 0;
+-          while ((read32 (cb, 0x8f0) & 1) && ++spin < 100000) { }
+-          if (spin >= 100000) { native_ufs_extra_atos[3] = 0xdead0000U | tested; break; }
+-          const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
+-          ++tested;
+-          if (tested == 1) { native_ufs_extra_atos[4] = parLo; native_ufs_extra_atos[5] = parHi; native_ufs_extra_atos[6] = static_cast<uint32_t> (bpa); native_ufs_extra_atos[7] = static_cast<uint32_t> (bpa >> 32); }
+-          if (parLo & 1) { if (!faults++) first = static_cast<uint32_t> (iova); continue; }
+-          const uint64_t pa = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
+-          if (pa != ((bpa + (iova - kExtraIova)) & ~0xfffULL)) { if (!wrong++ && !first) first = static_cast<uint32_t> (iova); }
+-        }
+-        native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
+-        if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
+-      }
+-      // SM8550 pcie@1c00000 is hardware dma-coherent and the stage 1 L2 table above maps the window write-back inner-shareable
+-      // (MAIR=0xff, SH=3) when wifi-attr!=1, matching the kernel's normal cached mapping (bva). Passing wifi-dma-wc=1 or wifi-attr=1
+-      // restores the write-combine non-cacheable second mapping after cleaning and invalidating the cached lines once.
+-      uint32_t dmaWc = 0;
+-      PE_parse_boot_argn ("wifi-dma-wc", &dmaWc, sizeof (dmaWc));
+-      if (attr == 1 || dmaWc != 0) {
+-        for (uint64_t off = 0; off < allocBytes; off += 64)
+-          __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
+-        __asm__ volatile ("dsb sy" ::: "memory");
+-        IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+-        native_ufs_extra_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (buffer->getBytesNoCopy ())) : bva;
+-        native_ufs_extra_uncached = wc != nullptr;
+-      } else {
+-        native_ufs_extra_va = bva;
+-        native_ufs_extra_uncached = 0;
+-      }
+-      native_ufs_extra_bytes = kExtraBlocks * kBlock - 0;
+-      native_ufs_extra_iova = kExtraIova;
+-    } else {
+-      if (buffer) buffer->release ();
+-      if (tables) tables->release ();
+-    }
+-    native_ufs_extra_stream = 0x80000000U | extraReport[0];
+-  }
++  // NX729J never installs a temporary bypass for the radio during
++  // storage startup. The board's Apps SMMU lacks ATOS. Keep the legacy
++  // extra-stream exports unready regardless of the wifi boot argument.
++  // Use the same early access window as UFS. A later thread may hang
++  // on the first stream match register. This scan cannot reserve a slot.
++  uint32_t wifi = 0, kiwi = 0;
++  if (nx729j_scan_usb_smmu && PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi == 1 &&
++      PE_parse_boot_argn ("nx-kiwi", &kiwi, sizeof (kiwi)) && kiwi == 4)
++    nx729j_scan_usb_smmu (gHost.smmu);
+   // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =

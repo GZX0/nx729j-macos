@@ -21,7 +21,10 @@ class UsbHandoff(unittest.TestCase):
             end = source.index("\n}", source.index("void nxObserveUsb(bool wire) {", start)) + 2
             fields = "\n".join(line for line in source.splitlines()
                                if line.startswith('extern "C" { volatile int32_t nx_usb_'))
-            (Path(folder) / "UsbWorker.inc").write_text(fields + "\n" + source[start:end], encoding="utf-8")
+            early = source.index("static uint32_t nxEarlyScan;")
+            hook = source[early:source.index("\n}", early) + 2]
+            (Path(folder) / "UsbWorker.inc").write_text(fields + "\n" + hook + "\n" + source[start:end],
+                                                       encoding="utf-8")
             exe = Path(folder) / ("handoff.exe" if os.name == "nt" else "handoff")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder, "-I", ROOT / "package",

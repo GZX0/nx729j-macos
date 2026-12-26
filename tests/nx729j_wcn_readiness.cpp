@@ -57,6 +57,63 @@ static void previousBoot() {
     assert(!corroboratesPower(-4, old, Board{}.s, decode));
 }
 
+static void wireBoot() {
+    Observation wire{};
+    wire.valid = 0x1ef; wire.failed = 0x10;
+    wire.enabled = wire.regulated = 0xea;
+    wire.errors = 0x6000; wire.owned = 0x100;
+    const uint16_t types[] = {0x1c11, 0x4ae, 0x1c11, 0x1c11, 0x1c11, 0x1c11, 0x4ad, 0x4ad, 0x1012};
+    const uint32_t sel[] = {0x354, 0x708, 0x354, 0x3c4, 0, 0x740, 0x380, 0x4b0};
+    memcpy(wire.kinds, types, sizeof types);
+    memcpy(wire.selector, sel, sizeof sel);
+    wire.s4gFirst = wire.s4gLast = 0x87800518;
+    wire.s4gSecond = 0x8f800518; wire.s4gChecks = 1;
+    wire.clock = 0x800000; wire.clockMux = 4; wire.gpioAux = 0x10001;
+    const auto r = spmiReadiness(-4, wire);
+    assert(r.s4gBit3At1304 && r.gpioAuxMatches());
+    assert(r.unknown == 0x10 && r.sharedBlocked == 0x10 && !r.complete && r.wlanOff == 5);
+    assert(r.clockEnabled && r.clockRoute == ClockRoute::Mismatch);
+    assert(!corroboratesPower(-4, wire, Board{}.s, decode));
+
+    auto o = wire;
+    o.clock = 0x800001; o.clockMux = 0x205;
+    // A matching clock route still cannot turn a failed S4G into a vote.
+    const auto routed = spmiReadiness(-4, o);
+    assert(routed.clockRoute == ClockRoute::Matched && routed.gpioAuxMatches());
+    assert(!routed.complete && routed.sharedBlocked == 0x10 && routed.s4gBit3At1304);
+    assert(!corroboratesPower(-4, o, Board{}.s, decode));
+
+    o = wire; o.s4gChecks = 2; o.s4gLast = o.s4gSecond;
+    assert(wireS4gTransition(o));
+    o.s4gFirst = wire.s4gSecond; o.s4gSecond = wire.s4gFirst;
+    assert(wireS4gTransition(o));
+    o = wire; o.s4gChecks = 0; assert(!wireS4gTransition(o));
+    o = wire; o.s4gChecks = 3; assert(!wireS4gTransition(o));
+    o = wire; o.s4gError = Changed; assert(!wireS4gTransition(o));
+    o = wire; o.kinds[4] ^= 1; assert(!wireS4gTransition(o));
+    o = wire; o.errors = Denied << 12; assert(!wireS4gTransition(o));
+    o = wire; o.failed = 0; assert(!wireS4gTransition(o));
+    o = wire; o.selector[4] = 1304; assert(!wireS4gTransition(o));
+    o = wire; o.kinds[gpio3] = 0x1013;
+    assert(!spmiReadiness(-4, o).gpioAuxKnown);
+    o = wire; o.gpioAux = 0;
+    assert(!spmiReadiness(-4, o).gpioAuxKnown);
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        const uint32_t flip = 1u << bit;
+        o = wire; o.s4gSecond ^= flip;
+        assert(!wireS4gTransition(o));
+        o = wire; o.s4gLast ^= flip;
+        assert(wireS4gTransition(o) == (bit == 27));
+        o = wire; o.s4gFirst ^= flip; o.s4gSecond ^= flip; o.s4gLast ^= flip;
+        assert(wireS4gTransition(o) == (bit == 27));
+        o = wire; o.gpioAux ^= flip;
+        const auto changed = spmiReadiness(-4, o);
+        assert(!changed.gpioAuxMatches() && changed.gpioAuxKnown == (bit < 16));
+        assert(changed.dtestMatches == (bit < 8) && changed.driveMatches == (bit >= 8 && bit < 16));
+        assert(changed.s4gBit3At1304 && !changed.complete && changed.sharedBlocked == 0x10);
+    }
+}
+
 static void clockRouting() {
     const auto s = Board{}.s;
     const auto good = sweep(s);
@@ -185,6 +242,7 @@ static void lifecycleWithObserver() {
 
 int main() {
     previousBoot();
+    wireBoot();
     clockRouting();
     failures();
     lifecycleWithObserver();
