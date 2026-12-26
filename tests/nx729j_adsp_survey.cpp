@@ -9,6 +9,8 @@
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
+#include "QcomQmp.h"
+#include "QcomScm.h"
 #include "NxSurveyConstants.inc"
 
 using IOOptionBits = unsigned;
@@ -33,7 +35,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
-    else if (mode == 3 && base == 0x81c60000 && size == sizeof dbBytes) w.va = dbBytes;
+    else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) w.va = dbBytes;
     else abort();
     return true;
 }
@@ -45,7 +47,7 @@ uint32_t rd(const Window &w, uint64_t at) {
     if (&w == &gRsc && at) {
         assert(rsc[0] == 0x30000 && (at == 0xfc8 || at == 0xfcc || at == 0xd04));
         ++tcsReads;
-    } else if (w.va == dbBytes) assert(mode == 3 && !(at & 3) && at < sizeof dbBytes);
+    } else if (w.va == dbBytes) assert((mode == 3 || mode == 2) && !(at & 3) && at < sizeof dbBytes);
     else assert((&w == &gRsc && !at) || (&w == &gAoss && at <= 0x2c && !(at & 3)));
     return *reinterpret_cast<volatile uint32_t *>(w.va + at);
 }
@@ -74,9 +76,31 @@ void *IOLockAlloc() { abort(); }
 void sheng_qrtr_start() { abort(); }
 void (*sheng_battery_probe)() = abort;
 QcomRscLayout gLayout;
+QcomRpmhResource gLcx, gLmx;
+bool nxBlocked() { return false; }
+bool nxDoorbellsAvailable() { return true; }
+void nxStop() { abort(); }
 unsigned gClientCount;
 struct Client { unsigned count; } gClients[1];
-bool start() { abort(); }
+struct Image;
+QcomSmp2p gP2p;
+QcomQmp gQmp;
+int gStopEntry;
+uint32_t gSlave;
+bool PE_parse_boot_argn(const char *arg, char *, size_t) { assert(!strcmp(arg, "adsp-fw")); return false; }
+void note(const char *, const char *) { abort(); }
+void kickSmp2p() { abort(); }
+void kickAop(void *) { abort(); }
+bool attachIrqs() { abort(); }
+int sendLoadState() { abort(); }
+int vote(uint32_t, uint32_t) { abort(); }
+int authenticateHeader(Image &, unsigned, uint64_t) { abort(); }
+int loadSegments(Image &, uint64_t, uint64_t) { abort(); }
+bool scm(unsigned, unsigned, unsigned, unsigned, unsigned) { abort(); }
+bool scmOk(bool) { abort(); }
+template<class F> bool waitUntil(uint32_t, F) { abort(); }
+void absolutetime_to_nanoseconds(uint64_t, uint64_t *) { abort(); }
+void readCrashReason() { abort(); }
 bool startGlink() { abort(); }
 bool nxBatteryTimed() { abort(); }
 unsigned waitEvents(unsigned) { abort(); }
@@ -85,7 +109,7 @@ bool allowAlloc, locked;
 bool lockSmem() { assert(allowAlloc && !locked); return locked = true; }
 void unlockSmem() { assert(locked); locked = false; }
 
-// Only adsp=3 may open firmware and allocate a private CMD DB copy.
+// adsp=3 opens one image at a time. The active preflight retains two.
 uint8_t dtb[512], dsp[512];
 unsigned opens, closes, allocated, transient, endpoints;
 uint64_t now, delayOnRead;
@@ -95,7 +119,7 @@ uint64_t mach_absolute_time() { return now; }
 void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = now + ms; }
 void IOSleep(unsigned ms) { assert(mode == 3); now += ms; assert(now <= 15000); }
 void *IOMallocData(size_t bytes) {
-    assert(mode == 3 && !allocated && bytes == kCmdDbSize);
+    assert((mode == 3 || mode == 2) && !allocated && bytes == kCmdDbSize);
     if (noMemory) return nullptr;
     ++allocated;
     return malloc(bytes);
@@ -105,9 +129,9 @@ void IOFreeData(void *buf, size_t bytes) {
     --allocated;
     free(buf);
 }
-struct IOBufferMemoryDescriptor { void release() { abort(); } };
+struct IOBufferMemoryDescriptor { void complete() { abort(); } void release() { abort(); } };
 int sheng_fw_open(const char *path, void **out, uint64_t *size) {
-    assert(mode == 3 && nx_adsp_preflight[0] == 1 && opens == closes);
+    assert((mode == 3 && nx_adsp_preflight[0] == 1 && opens == closes) || (mode == 2 && opens < 2 && !closes));
     if (transient) { --transient; return ENXIO; }
     if (!strcmp(path, "modem:adsp_dtb")) {
         if (missingDtb) return ENOENT;
@@ -121,7 +145,7 @@ int sheng_fw_open(const char *path, void **out, uint64_t *size) {
     return 0;
 }
 int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
-    assert(opens == closes + 1 && (handle == dtb || handle == dsp));
+    assert((mode == 2 ? opens > closes : opens == closes + 1) && (handle == dtb || handle == dsp));
     assert(at < sizeof dsp && size <= sizeof dsp - at);
     if (size == 1) {
         ++endpoints;
@@ -131,7 +155,7 @@ int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
     memcpy(to, static_cast<uint8_t *>(handle) + at, size);
     return 0;
 }
-void sheng_fw_close(void *) { assert(opens == closes + 1); ++closes; }
+void sheng_fw_close(void *) { assert(mode == 2 ? opens > closes : opens == closes + 1); ++closes; }
 #include "NxSurvey.inc"
 
 constexpr unsigned toc = (kSmemSize - 4096) / 4;
@@ -326,6 +350,53 @@ void preflight() {
     check(-4, QcomRpmhCorrupt, 12, 16, -1, 3);
 }
 
+void activeChecks() {
+    for (unsigned fault = 0; fault < 9; ++fault) {
+        checkFixture();
+        // A previous boot's successful report must never authorize writes.
+        check(2, 0, 12, 16, 2, 3);
+        mode = 2;
+        opens = closes = endpoints = maps = releases = 0;
+        gSmemW.va = reinterpret_cast<uint8_t *>(smem);
+        gAoss.va = reinterpret_cast<uint8_t *>(aoss);
+        gRsc.va = reinterpret_cast<uint8_t *>(rsc);
+        gSmem = {gSmemW.va, sizeof smem};
+        gLcx = {}; gLmx = {};
+        if (fault != 8) smem[part + 12 + 9] = 0; // slave-kernel
+        if (fault == 1) put32(dtb + hash + 4, 319);
+        if (fault == 2) put32(dsp + bss + 12, 0x20000001);
+        if (fault == 3) failHash = true;
+        if (fault == 4) put32(dbBytes + lmx + 16, 0x30010);
+        if (fault == 5) put16(dbBytes + levels + 12, 2);
+        if (fault == 6) put32(dbBytes + lcx + 16, 0x40010);
+        if (fault == 7) noMemory = true;
+        native_adsp_stats[3] = -1;
+        if (fault) {
+            // The actual start path must return before any SMEM write,
+            // interrupt setup, AOP message, proxy vote or PAS call.
+            assert(!start());
+        } else {
+            assert(!openImage(gDtbImage, "modem:adsp_dtb") && !openImage(gAdspImage, "modem:adsp"));
+            assert(nxPrepareStart() && nxCanLoad());
+            gSlave = kReady;
+            assert(!nxCanLoad() && native_adsp_stats[0] == -StSmp2p);
+            gSlave = 0;
+        }
+        assert(opens == 2 && !closes && gDtbImage.file == dtb && gAdspImage.file == dsp);
+        assert(!allocated && releases == maps && maps == (fault == 7 ? 0u : 1u));
+        if (!fault || fault == 8) {
+            assert(nx_adsp_preflight[0] == 2 && endpoints == 12);
+            assert(gLcx.address == 0x30010 && gLmx.address == 0x30020);
+            if (fault == 8) assert(native_adsp_stats[0] == -StFirmware && native_adsp_stats[1] == -114);
+        } else {
+            assert(nx_adsp_preflight[0] < 0 && !gLcx.address && !gLmx.address);
+            assert(native_adsp_stats[0] == (fault <= 3 ? -StFirmware : -StRails));
+        }
+        release(gDtbImage); release(gAdspImage);
+        assert(closes == opens);
+    }
+}
+
 int main() {
     fixture();
     run(0); run(4); run(UINT32_MAX);
@@ -378,4 +449,5 @@ int main() {
     inherited(kItemGlinkRx, 24, 0, false);
     inherited(kItemGlinkRx, 4095, 0, false);
     preflight();
+    activeChecks();
 }

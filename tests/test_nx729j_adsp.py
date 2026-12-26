@@ -59,11 +59,14 @@ class Adsp(unittest.TestCase):
                      block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
                      block("struct Image {", "// init_image with the metadata"),
                      "#if NX729J_ADSP", block("struct NxRead {", "void adspThread("),
+                     block("bool nxPrepareStart()", "// Stop only authenticated images"),
+                     block("int openPair(", "// ---- failure recovery"),
+                     block("bool loadFailed(", "bool startGlink()"),
                      block("void adspThread(", "}  // namespace"),
                      source[source.index('extern "C" void sheng_adsp_probe('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
-            run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt"))
+            run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt", "QcomQmp"))
             run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
 
     def test_power(self):
@@ -74,13 +77,15 @@ class Adsp(unittest.TestCase):
             return source[start:source.index(end, start)]
 
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
-            parts = (block("void rscIrq(", "// Waits for an event"),
+            parts = (block("// ---- interrupts: acknowledge", "// Waits for an event"),
                      "#if NX729J_ADSP", block("constexpr unsigned kNxTcs =", "// adsp=1 uses only inherited"), "#endif",
                      block("QcomRpmhResource gLcx,", "// ---- secure world calls ----"),
-                     block("bool attachIrqs()", "// NX729J reads both images"))
+                     block("// ---- events ----", "void applyClients();"),
+                     block("// ---- the bring-up ----", "// NX729J reads both images"),
+                     "#if NX729J_ADSP", block("// Stop only authenticated images", "bool start()"))
             (Path(folder) / "NxPower.inc").write_text("\n".join(parts), encoding="utf-8")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
-            run = self.compile_host(folder, ("QcomRpmh", "QcomQmp"))
+            run = self.compile_host(folder, ("QcomRpmh", "QcomQmp", "QcomSmp2p"))
             for board in (0, 1):
                 with self.subTest(nx729j=board):
                     run("nx729j_adsp_power", board, extra=("-Wno-unused-const-variable",))
@@ -88,7 +93,7 @@ class Adsp(unittest.TestCase):
     def test_carveouts_and_sources(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
         start = source.index("int openFirmware(")
-        end = source.index("void shutdownDsp(", start)
+        end = source.index("// ---- failure recovery ----", start)
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             (Path(folder) / "NxAdspSources.inc").write_text(source[start:end], encoding="utf-8")
             run = self.compile_host(folder, ("FatVolume", "QcomMdt"))

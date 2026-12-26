@@ -7,12 +7,13 @@
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
+#include "QcomSmp2p.h"
 #include "NxSurveyConstants.inc"
 
 constexpr unsigned irqEnable = 0xd00 / 4, irqStatus = 0xd04 / 4, irqClear = 0xd08 / 4;
 constexpr unsigned control = 0xfc4 / 4, status = 0xfc8 / 4, enable = 0xfcc / 4;
 constexpr unsigned cmd0 = 0xfe0 / 4, cmd1 = 0xff8 / 4, complete = 1u << 16;
-struct Window {} gRsc, gIpcc;
+struct Window {} gRsc, gIpcc, gSmemW, gAoss, gMutex;
 uint32_t rsc[0x1000 / 4], mailbox[0x400 / 4];
 QcomRscLayout gLayout;
 QcomQmp gQmp;
@@ -20,16 +21,28 @@ uint32_t gRscIrqBits;
 volatile uint32_t gPending, gRscDone;
 int32_t native_adsp_stats[16];
 unsigned writes, clears, enables, ipccError, rscError, attaches, kicks, waits;
+unsigned masked, ipccId, ipccClears, shutdowns, pasError, stopped[2], releases, smemReads;
+QcomSmp2p gP2p;
+uint32_t incoming[QCOM_SMP2P_ITEM_BYTES / 4], outgoing[QCOM_SMP2P_ITEM_BYTES / 4];
+bool gGlinkStarted;
+int nxCompleted, gSmem, gPart, gDtbImage, gAdspImage;
 bool ack;
 uint64_t now;
 enum Result { Success, LostIrq, Busy, Incomplete0, Incomplete1, Delayed } result;
 
 uint32_t rd(const Window &w, uint64_t at) {
+    if (&w == &gIpcc) { assert(at == QCOM_IPCC_RECV_ID); return ipccId; }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
     return rsc[at / 4];
 }
 void wr(const Window &w, uint64_t at, uint32_t value) {
     if (&w == &gIpcc) {
+        if (at == QCOM_IPCC_RECV_CLEAR) {
+            assert(value == ipccId);
+            ipccId = QCOM_IPCC_NONE;
+            ++ipccClears;
+            return;
+        }
         assert(at == QCOM_IPCC_RECV_ENABLE);
         ++enables;
         return;
@@ -52,7 +65,24 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
 }
 void wake(uint32_t events) { gPending |= events; }
 void fail(int stage, int rc) { native_adsp_stats[0] = -stage; native_adsp_stats[1] = rc; }
-void ipccIrq(void *) { abort(); }
+void readCrashReason() { ++smemReads; }
+void kickSmp2p() {}
+volatile uint8_t *item(uint16_t, uint32_t *) { abort(); }
+void release(int &) { ++releases; }
+void unmap(Window &) {}
+void IOLog(const char *, ...) {}
+bool scmOk(bool success) { return success; }
+bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) {
+    assert(command == QCOM_SCM_PAS_SHUTDOWN && args == 1 && !b && !c && shutdowns < 2 && !writes && !kicks);
+    stopped[shutdowns++] = pas;
+    return pas != pasError;
+}
+int maskSpi(uint32_t spi, bool mask) {
+    assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc));
+    masked |= spi == 32 + kSpiIpcc ? 1u : 2u;
+    return 0;
+}
+auto armcpu_spi_mask = maskSpi;
 int attach(uint32_t spi, bool, void (*)(void *), void *, uint32_t *, uint64_t *) {
     ++attaches;
     assert(spi == 32 + 229 || spi == 32 + 5);
@@ -91,7 +121,11 @@ void reset() {
     memset(native_adsp_stats, 0, sizeof native_adsp_stats);
     writes = clears = enables = ipccError = rscError = attaches = kicks = waits = 0;
     now = gPending = gRscDone = gRscIrqBits = 0;
-    gIrq = ack = false;
+    masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
+    ipccId = QCOM_IPCC_NONE;
+    nxCompleted = 0;
+    gIrq = ack = gHandedOver = gGlinkStarted = false;
+    gSlave = 0;
     result = Success;
     armcpu_spi_attach = attach;
     rsc[0] = 0x30000;
@@ -99,7 +133,9 @@ void reset() {
     rsc[irqStatus] = rsc[status] = 1;
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
-    nxVoteInFlight = false;
+    nxVoteInFlight = nxRscAttached = nxIpccAttached = false;
+    nxBlockedSpi = 0;
+    armcpu_spi_mask = maskSpi;
 #else
     gTcs = -1;
 #endif
@@ -107,6 +143,64 @@ void reset() {
     gQmp.box = 0x40;
     gQmp.state = QcomQmpOpen;
 }
+#if NX729J_ADSP
+void recovery() {
+    for (int last = StDoorbells; last <= StChannel; ++last) {
+        reset();
+        assert(attachIrqs());
+        nxCompleted = last;
+        fail(StReady, -60);
+        ack = true;
+        assert(!nxReleasePower());
+        assert(shutdowns == unsigned(last >= StStarted) + unsigned(last >= StDtb));
+        if (shutdowns == 2) assert(stopped[0] == kPasAdsp);
+        if (shutdowns) assert(stopped[shutdowns - 1] == kPasDtb);
+        assert(clears == unsigned(last >= StRails) && kicks == unsigned(last >= StLoadState));
+        if (kicks) assert(!strcmp(reinterpret_cast<char *>(mailbox + 17),
+                                 "{class: image, res: load_state, name: adsp, val: off}"));
+        assert(native_adsp_stats[0] == -StReady && native_adsp_stats[1] == -60);
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        reset();
+        nxCompleted = StGlink;
+        pasError = i ? kPasDtb : kPasAdsp;
+        assert(nxReleasePower() == (i ? -StDtb : -StStarted));
+        assert(shutdowns == i + 1 && !writes && !kicks);
+    }
+    reset();
+    nxCompleted = StStarted;
+    gHandedOver = ack = true;
+    assert(!nxReleasePower() && shutdowns == 2 && !writes && kicks == 1);
+    reset();
+    nxCompleted = StLoadState;
+    nxVoteInFlight = true;
+    assert(nxReleasePower() == -StRails && !writes && !kicks);
+    reset();
+    nxCompleted = StRails;
+    result = LostIrq;
+    assert(attachIrqs() && nxReleasePower() == -StRails && nxVoteInFlight && !clears && !kicks);
+    reset();
+    nxCompleted = StLoadState;
+    assert(nxReleasePower() == -StLoadState && kicks == 1 && gQmp.state == QcomQmpSending);
+    reset();
+    nxCompleted = StDoorbells;
+    assert(sendLoadState() == -60 && !nxReleasePower() && kicks == 1 && gQmp.state == QcomQmpSending);
+    reset();
+    assert(attachIrqs());
+    QcomSmp2p remote = {};
+    qcom_smp2p_init_out(&remote, incoming, 2, 0);
+    qcom_smp2p_init_out(&gP2p, outgoing, 0, 2);
+    gP2p.in = incoming;
+    assert(!qcom_smp2p_add_entry(&remote, "slave-kernel"));
+    assert(qcom_smp2p_update(&remote, 0, kFatal | kHandover, kFatal | kHandover));
+    nxCompleted = native_adsp_stats[0] = StChannel;
+    serviceSmp2p();
+    assert(native_adsp_stats[0] == -StReady && !writes && !gHandedOver && smemReads == 1);
+    ack = true;
+    nxStop();
+    assert(masked == 3 && releases == 2 && !gIrq && shutdowns == 2 && clears == 1 && kicks == 1);
+}
+#endif
 int main() {
     reset();
     ack = true;
@@ -115,6 +209,7 @@ int main() {
     assert(sendLoadState() == -60 && kicks == 1 && waits == 1);
 #if NX729J_ADSP
     assert(mailbox[16] == QCOM_QMP_MESSAGE && gQmp.state == QcomQmpSending);
+    assert(!strcmp(reinterpret_cast<char *>(mailbox + 17), "{class: image, res: load_state, name: adsp, val: on}"));
     assert(sendLoadState() == QcomQmpBusy && waits == 1 && kicks == 1);
     reset();
     mailbox[16] = 5;
@@ -125,18 +220,38 @@ int main() {
     armcpu_spi_attach = nullptr;
     assert(!attachIrqs() && native_adsp_stats[0] == -StDoorbells && !enables && !gIrq);
     reset();
+    armcpu_spi_mask = nullptr;
+    assert(!attachIrqs() && !attaches && !enables && !gIrq);
+    reset();
     ipccError = 31;
     assert(!attachIrqs() && !enables && !gIrq && attaches == 1 && native_adsp_stats[1] == 31);
     reset();
     rscError = 32;
     assert(!attachIrqs() && !enables && !gIrq && attaches == 2 && native_adsp_stats[1] == 32);
     assert(vote(5, 6) == -16 && !writes);
-    for (unsigned i = 0; i < 4; ++i) {
+    nxStop();
+    assert(masked == 1 && !writes && !kicks);
+    reset();
+    assert(attachIrqs());
+    rsc[irqStatus] |= 4;
+    rscIrq(nullptr);
+    assert(masked == 2 && nxBlocked() && !writes && !clears && rsc[irqStatus] == 5);
+    assert(vote(5, 6) == -16 && !writes);
+    reset();
+    assert(attachIrqs());
+    ipccId = qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);
+    ipccIrq(nullptr);
+    assert(!masked && ipccClears == 1 && (gPending & kEvSmp2p));
+    ipccId = 0x40002;
+    ipccIrq(nullptr);
+    assert(masked == 1 && nxBlocked() && ipccClears == 1 && ipccId == 0x40002);
+    for (unsigned i = 0; i < 5; ++i) {
         reset();
         if (i == 0) rsc[0] = 0x40000;
         if (i == 1) rsc[enable] = 8;
         if (i == 2) rsc[irqStatus] |= 2;
         if (i == 3) rsc[status] = 0;
+        if (i == 4) rsc[irqStatus] |= 4;
         assert(!attachIrqs() && !attaches && !enables && native_adsp_stats[0] == -StRails);
         gIrq = true;
         assert(vote(5, 6) == -16 && !writes);
@@ -167,6 +282,7 @@ int main() {
         const unsigned count = writes;
         assert(vote(0, 0) == -16 && writes == count && rsc[enable] == 3);
     }
+    recovery();
 #else
     assert(!mailbox[16] && gQmp.state == QcomQmpOpen);
     reset();

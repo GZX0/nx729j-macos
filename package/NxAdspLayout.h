@@ -28,7 +28,7 @@ inline bool fits(const QcomMdtImage &image, Region region) {
     return loaded;
 }
 
-// Additional checks for the split modem: files in the read-only preflight.
+// Shared checks for the split modem: files before any ADSP setup.
 // Zero-filled gaps are legal. Each nonempty piece must have a distinct
 // range in the joined file, including the header and the single hash piece.
 // Reading both ends checks accessibility, not the contents or signature.

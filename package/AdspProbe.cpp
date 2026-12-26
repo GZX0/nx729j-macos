@@ -44,6 +44,9 @@ void sheng_fw_close(void *handle);
 }
 
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+#if defined(NX729J_ADSP) && NX729J_ADSP
+extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+#endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
 // link bits << 8, [6] RSC DRV id, [7] adsp.mbn KiB, [8] ms from the start call to "ready", [9] GLINK messages in, [10] out, [11] channels
@@ -95,7 +98,14 @@ void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
 uint32_t rd(const Window &w, uint64_t at) {return *reinterpret_cast<volatile uint32_t *>(w.va + at);}
 void wr(const Window &w, uint64_t at, uint32_t value) {*reinterpret_cast<volatile uint32_t *>(w.va + at) = value; __asm__ volatile("dsb sy" ::: "memory");}
 void fail(int step, int error) {native_adsp_stats[1] = error; native_adsp_stats[0] = -step;}
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// The first error can occur after handover, including during a client poll.
+// Remember what was actually acquired independently of that error's stage.
+int nxCompleted;
+void stage(int value) {nxCompleted = value; native_adsp_stats[0] = value;}
+#else
 void stage(int value) {native_adsp_stats[0] = value;}
+#endif
 void note(const char *prefix, const char *text) {
     size_t at = 0;
     for (; prefix[at] && at < sizeof native_adsp_text - 1; ++at) native_adsp_text[at] = prefix[at];
@@ -151,15 +161,30 @@ void wake(uint32_t bits) {
 }
 
 // ---- interrupts: acknowledge, record, wake ----
+#if defined(NX729J_ADSP) && NX729J_ADSP
+bool nxIpccAttached, nxRscAttached;
+uint32_t nxBlockedSpi;
+// A foreign source on a level SPI would immediately retrigger. Quiesce
+// our GIC route, without consuming or masking the other client's request.
+void nxBlockSpi(uint32_t spi) {
+    (void)armcpu_spi_mask(32 + spi, true);
+    __atomic_store_n(&nxBlockedSpi, 32 + spi, __ATOMIC_RELEASE);
+    wake(kEvRsc);
+}
+bool nxBlocked() {return __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE) != 0;}
+#endif
 void ipccIrq(void *) {
     uint32_t bits = 0;
     for (unsigned n = 0; n < 32; ++n) {
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
-        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        else {nxBlockSpi(kSpiIpcc); break;}
+#endif
+        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -167,8 +192,9 @@ void ipccIrq(void *) {
 void rscIrq(void *) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const uint32_t mask = __atomic_load_n(&gRscIrqBits, __ATOMIC_ACQUIRE);
-    if (!mask) return;
-    const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & mask;
+    const uint32_t pending = rd(gRsc, kRscTcs + gLayout.irq_status) & rd(gRsc, kRscTcs);
+    if (pending & ~mask) nxBlockSpi(kSpiRsc);
+    const uint32_t status = pending & mask;
     if (!status) return;
     // Mask just this level interrupt. Only the thread may clear the request,
     // after checking the controller and both commands. This also covers a
@@ -314,6 +340,10 @@ int nxRscState(uint32_t version) {
     const bool pending = (rd(gRsc, kRscTcs + layout.irq_status) & kNxIrq) != 0;
     return int(idle) | (int(enabled) << 1) | (int(pending) << 2);
 }
+bool nxRscAvailable() {
+    return !nxBlocked() && nxRscState(rd(gRsc, 0)) == 1 &&
+           !(rd(gRsc, kRscTcs + gLayout.irq_status) & rd(gRsc, kRscTcs) & ~kNxIrq);
+}
 
 // adsp=1 uses only inherited state. Do not map the mutex, IPCC doorbells,
 // firmware or any writable region, and never copy a DSP crash string.
@@ -367,7 +397,7 @@ bool nxVoteDone() {
     return true;
 }
 int vote(uint32_t lcx, uint32_t lmx) {
-    if (!gIrq || nxVoteInFlight || nxRscState(rd(gRsc, 0)) != 1) return -16;
+    if (!gIrq || nxVoteInFlight || !nxRscAvailable()) return -16;
     const uint32_t addresses[] = {gLcx.address, gLmx.address}, values[] = {lcx, lmx};
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&gLayout, kNxTcs, addresses, values, 2, writes, 16);
@@ -483,6 +513,9 @@ Image gDtbImage, gAdspImage;
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sheng_fw_read(context, offset, to, length);}
 void release(Image &image) {
     if (image.file) sheng_fw_close(image.file);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (image.meta) image.meta->complete();
+#endif
     if (image.meta) image.meta->release();
     image.file = nullptr; image.meta = nullptr;
 }
@@ -498,11 +531,23 @@ int authenticateHeader(Image &image, uint32_t pas, uint64_t base) {
     const uint64_t bytes = qcom_mdt_metadata_size(&image.mdt);
     image.meta = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, (IOOptionBits)kIODirectionInOut | (IOOptionBits)kIOMemoryPhysicallyContiguous, bytes,
                                                                  0xfffffffffffff000ull);
-    if (!image.meta || image.meta->prepare() != kIOReturnSuccess) return -12;
+    if (!image.meta) return -12;
+    if (image.meta->prepare() != kIOReturnSuccess) {
+        image.meta->release();
+        image.meta = nullptr;
+        return -12;
+    }
     uint8_t *va = static_cast<uint8_t *>(image.meta->getBytesNoCopy());
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    IOByteCount length = 0;
+    const uint64_t phys = image.meta->getPhysicalSegment(0, &length, kIOMemoryMapperNone);
+    if (!va || !phys || (phys & 4095) || length < bytes) return -12;
+#endif
     if (qcom_mdt_metadata(&image.mdt, fileRead, image.file, va, bytes)) return -5;
     cleanToPoc(va, bytes);
+#if !defined(NX729J_ADSP) || !NX729J_ADSP
     const uint64_t phys = image.meta->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+#endif
     if (!scmOk(scm(QCOM_SCM_PAS_INIT_IMAGE, qcom_scm_args(2, QCOM_SCM_VAL, QCOM_SCM_RW, 0), pas, phys, 0))) return -1;
     if (image.mdt.relocatable &&
         !scmOk(scm(QCOM_SCM_PAS_MEM_SETUP, qcom_scm_args(3, 0, 0, 0), pas, base, qcom_mdt_span(&image.mdt))))
@@ -548,6 +593,12 @@ void serviceSmp2p() {
     gSlave = value;
     native_adsp_stats[3] = (int32_t)value;
     if ((changed & value & kFatal)) readCrashReason();
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (value & kFatal) {
+        if (native_adsp_stats[0] >= StStarted) fail(StReady, -5);
+        return;
+    }
+#endif
     if ((value & kHandover) && !gHandedOver) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
         if (native_adsp_stats[0] < StStarted) return;
@@ -592,6 +643,11 @@ void serviceGlink() {
 }
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // During rollback only the AOP mailbox may still need servicing.
+    if (native_adsp_stats[0] < 0) return;
+    if (nxBlocked()) {fail(StDoorbells, -16); return;}
+#endif
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (native_adsp_stats[0] < 0) return;
@@ -668,10 +724,16 @@ void pumpSends() {
 }
 
 // ---- the bring-up ----
+#if defined(NX729J_ADSP) && NX729J_ADSP
+bool nxDoorbellsAvailable() {
+    if (!armcpu_spi_attach || !armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
+    if (!nxRscAvailable()) {fail(StRails, -16); return false;}
+    return true;
+}
+#endif
 bool attachIrqs() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (!armcpu_spi_attach) {fail(StDoorbells, -19); return false;}
-    if (nxRscState(rd(gRsc, 0)) != 1) {fail(StRails, -16); return false;}
+    if (!nxDoorbellsAvailable()) return false;
 #else
     if (!armcpu_spi_attach) return false;
 #endif
@@ -682,6 +744,10 @@ bool attachIrqs() {
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    nxIpccAttached = true;
+    if (!nxDoorbellsAvailable()) return false;
+#endif
     rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr);
     if (rc) {
         native_adsp_stats[15] |= 0x80 << 16;
@@ -690,6 +756,10 @@ bool attachIrqs() {
         return false;
 #endif
     }
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    nxRscAttached = true;
+    if (nxBlocked()) {fail(StDoorbells, -16); return false;}
+#endif
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
@@ -698,8 +768,9 @@ bool attachIrqs() {
     return true;
 }
 
-int sendLoadState() {
-    const int sent = qcom_qmp_send(&gQmp, "{class: image, res: load_state, name: adsp, val: on}");
+int sendLoadState(bool enable = true) {
+    const int sent = qcom_qmp_send(&gQmp, enable ? "{class: image, res: load_state, name: adsp, val: on}"
+                                                : "{class: image, res: load_state, name: adsp, val: off}");
 #if defined(NX729J_ADSP) && NX729J_ADSP
     // Busy leaves the channel Open. That state alone is not an acknowledgement.
     if (sent != QcomQmpSending) return sent < 0 ? sent : -5;
@@ -755,9 +826,68 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
     }
 }
 
-void shutdownDsp(bool dtb, bool adsp) {
-    if (adsp) scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0);
-    if (dtb) scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0);
+// ---- failure recovery ----
+#if defined(NX729J_ADSP) && NX729J_ADSP
+bool nxPreflight(bool active);
+bool nxPrepareStart() {
+    __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
+    if (!nxPreflight(true)) return false;
+    // UFS readiness can take seconds. Refresh SMEM and the RSC immediately
+    // before taking the mutex or changing any inherited item.
+    if (const int rc = survey()) {fail(StSurveyed, rc); return false;}
+    __atomic_store_n(&nx_rsc_sample, nxRscState(uint32_t(native_adsp_stats[6])), __ATOMIC_RELEASE);
+    if ((native_adsp_stats[4] & 1) && native_adsp_stats[3] != 0) {fail(StFirmware, -114); return false;}
+    return nxDoorbellsAvailable();
+}
+bool nxCanLoad() {
+    if (nxBlocked()) {fail(StDoorbells, -16); return false;}
+    // A response from a DSP before we released its reset must not count as
+    // this boot's ready or handover.
+    if (gSlave) {fail(StSmp2p, -114); return false;}
+    return true;
+}
+
+// Stop only authenticated images, in reverse order. Do not drop power
+// from an image that failed to stop or reuse a timed-out TCS. A pending
+// load_state message is left intact, never abandoned or overwritten.
+int nxReleasePower() {
+    if (nxCompleted >= StStarted &&
+        !scmOk(scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) return -StStarted;
+    if (nxCompleted >= StDtb &&
+        !scmOk(scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0))) return -StDtb;
+    if (nxVoteInFlight || (nxCompleted >= StRails && !gHandedOver && vote(0, 0))) return -StRails;
+    if (nxCompleted >= StLoadState && sendLoadState(false)) return -StLoadState;
+    return 0;
+}
+void nxStop() {
+    gGlinkStarted = false;
+    const int rc = nxReleasePower();
+    // The platform registers handlers for the life of the kernel. Keep
+    // their MMIO alive for a racing dispatch even after masking the SPI.
+    if (nxRscAttached) (void)armcpu_spi_mask(32 + kSpiRsc, true);
+    else unmap(gRsc);
+    if (nxIpccAttached) (void)armcpu_spi_mask(32 + kSpiIpcc, true);
+    else unmap(gIpcc);
+    gIrq = false;
+    gSmem = {}; gPart = {};
+    unmap(gMutex); unmap(gAoss); unmap(gSmemW);
+    release(gDtbImage); release(gAdspImage);
+    IOLog("NXADSP exit stage=%d err=%d last=%d cleanup=%d spi=%u\n",
+          native_adsp_stats[0], native_adsp_stats[1], nxCompleted, rc,
+          __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE));
+}
+#endif
+
+bool loadFailed(int step, int rc) {
+    fail(step, rc);
+#if !defined(NX729J_ADSP) || !NX729J_ADSP
+    // Sheng's original cleanup. NX729J unwinds once at thread exit.
+    if (step >= StReady) scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0);
+    if (step >= StLoaded) scm(QCOM_SCM_PAS_SHUTDOWN, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0);
+    if (!gHandedOver) vote(0, 0);
+    release(gDtbImage); release(gAdspImage);
+#endif
+    return false;
 }
 
 bool start() {
@@ -772,13 +902,7 @@ bool start() {
     if (native_adsp_stats[3] > 0) {fail(StFirmware, -114); release(dtb); release(adsp); return false;}  // running already: left alone
 
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    const bool dtbFits = nx_adsp::fits(dtb.mdt, nx_adsp::dtb);
-    if (!dtbFits || !nx_adsp::fits(adsp.mdt, nx_adsp::dsp)) {
-        note("fw: ", dtbFits ? "adsp outside NX729J region" : "adsp_dtb outside NX729J region");
-        fail(StFirmware, QcomMdtOutside);
-        release(dtb); release(adsp);
-        return false;
-    }
+    if (!nxPrepareStart()) return false;
 #endif
 
     // Our SMP2P item, before the DSP starts (it looks for it at boot).
@@ -802,10 +926,17 @@ bool start() {
     for (int phase = 0; phase < 4 && qcom_qmp_step(&gQmp) > 0 && gQmp.state != QcomQmpOpen; ++phase)
         waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen || gQmp.state < 0;});
     native_adsp_stats[5] = (native_adsp_stats[5] & ~0xff) | (gQmp.state & 0xff);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxCanLoad()) return false;
+#endif
     if (gQmp.state != QcomQmpOpen) {fail(StLoadState, gQmp.state); release(dtb); release(adsp); return false;}
     if ((rc = sendLoadState())) {fail(StLoadState, rc); release(dtb); release(adsp); return false;}
     stage(StLoadState);
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxCanLoad()) return false;
+    const uint32_t lcx = uint32_t(nx_adsp_preflight[4]), lmx = uint32_t(nx_adsp_preflight[5]);
+#else
     // A copy of the command database, held only while the levels are looked up (a static copy would sit in the kernel's __DATA).
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
     uint8_t *const db = copy.bytes;
@@ -814,22 +945,29 @@ bool start() {
         qcom_rpmh_level_index(&gLcx, 0xffffffffu, &lcx) || qcom_rpmh_level_index(&gLmx, 0xffffffffu, &lmx)) {
         fail(StRails, -2); release(dtb); release(adsp); return false;
     }
+#endif
     if ((rc = vote(lcx, lmx))) {fail(StRails, rc); release(dtb); release(adsp); return false;}
     stage(StRails);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxCanLoad()) return false;
+#endif
 
     // The DSP's devicetree image first, as its own authenticated image, then the DSP image.
     if ((rc = authenticateHeader(dtb, kPasDtb, kDtbBase)) || (rc = loadSegments(dtb, kDtbBase, kDtbSize)) ||
         (rc = scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasDtb, 0, 0)) ? 0 : -3)) {
-        fail(StDtb, rc); vote(0, 0); release(dtb); release(adsp); return false;
+        return loadFailed(StDtb, rc);
     }
     stage(StDtb);
     if ((rc = authenticateHeader(adsp, kPasAdsp, kAdspBase)) || (rc = loadSegments(adsp, kAdspBase, kAdspSize))) {
-        fail(StLoaded, rc); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
+        return loadFailed(StLoaded, rc);
     }
     stage(StLoaded);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxCanLoad()) return false;
+#endif
     const uint64_t began = mach_absolute_time();
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
-        fail(StStarted, -3); shutdownDsp(true, false); vote(0, 0); release(dtb); release(adsp); return false;
+        return loadFailed(StStarted, -3);
     }
     stage(StStarted);
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -840,18 +978,15 @@ bool start() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_adsp_stats[8] = (int32_t)(ns / 1000000);
-    release(dtb);
-    release(adsp);  // the metadata may go once the images are authenticated
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (native_adsp_stats[0] < 0) return false;
 #endif
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
-        fail(StReady, ready ? -5 : -60);
-        shutdownDsp(true, true);
-        if (!gHandedOver) vote(0, 0);
-        return false;
+        return loadFailed(StReady, ready ? -5 : -60);
     }
+    release(dtb);
+    release(adsp);  // the metadata may go once the images are authenticated
     stage(StReady);
     return true;
 }
@@ -899,9 +1034,11 @@ int nxReadByte(void *context, uint64_t offset, void *to, size_t length) {
     if (mach_absolute_time() >= r.deadline) return ETIMEDOUT;
     return fileRead(r.file, offset, to, length);
 }
-int nxCheckImage(Image &image, const char *path, nx_adsp::Region region, uint64_t deadline, int32_t &kib) {
+int nxCheckImage(Image &image, const char *path, nx_adsp::Region region, uint64_t deadline, int32_t &kib, bool opened) {
     static const unsigned pauses[] = {250, 500, 1000, 2000, 4000, 4000};
-    for (unsigned attempt = 0;; ++attempt) {
+    // For adsp=2 the already parsed pair stays open until PAS is finished.
+    // adsp=3 retains its independent open/check/close for each image.
+    for (unsigned attempt = 0; !opened; ++attempt) {
         if (mach_absolute_time() >= deadline) return ETIMEDOUT;
         const int rc = openImage(image, path);
         if (!rc) break;
@@ -913,7 +1050,7 @@ int nxCheckImage(Image &image, const char *path, nx_adsp::Region region, uint64_
     }
     NxRead input = {image.file, deadline};
     const int rc = nx_adsp::inspect(image.mdt, region, nxReadByte, &input);
-    release(image);
+    if (!opened) release(image);
     if (rc) return rc;
     if (mach_absolute_time() >= deadline) return ETIMEDOUT;
     kib = int32_t((qcom_mdt_span(&image.mdt) + 1023) / 1024);
@@ -936,15 +1073,15 @@ int nxCheckRail(const uint8_t *db, const char *name, QcomRpmhResource &rail, int
     return 0;
 }
 
-void nxPreflight() {
+bool nxPreflight(bool active) {
     int32_t result[6] = {2, 0, -1, -1, -1, -1};
     auto record = [&](int failure, int rc) {
         if (rc && result[0] == 2) { result[0] = failure; result[1] = rc; }
     };
     uint64_t deadline;
     clock_interval_to_deadline(15000, kMillisecondScale, &deadline);
-    record(-1, nxCheckImage(gDtbImage, "modem:adsp_dtb", nx_adsp::dtb, deadline, result[2]));
-    record(-2, nxCheckImage(gAdspImage, "modem:adsp", nx_adsp::dsp, deadline, result[3]));
+    record(-1, nxCheckImage(gDtbImage, "modem:adsp_dtb", nx_adsp::dtb, deadline, result[2], active));
+    record(-2, nxCheckImage(gAdspImage, "modem:adsp", nx_adsp::dsp, deadline, result[3], active));
     auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
     if (!db) record(-3, ENOMEM);
     else {
@@ -957,6 +1094,7 @@ void nxPreflight() {
                 result[4] = result[5] = -1;
                 record(-5, QcomRpmhCorrupt);
             }
+            if (active && result[0] == 2) {gLcx = lcx; gLmx = lmx;}
         }
         IOFreeData(db, kCmdDbSize);
     }
@@ -964,6 +1102,8 @@ void nxPreflight() {
     __atomic_store_n(&nx_adsp_preflight[0], result[0], __ATOMIC_RELEASE);
     IOLog("NXADSP preflight st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d\n",
           result[0], result[1], result[2], result[3], result[4], result[5]);
+    if (active && result[0] != 2) fail(result[0] <= -3 ? StRails : StFirmware, result[1]);
+    return result[0] == 2;
 }
 #endif
 
@@ -975,11 +1115,14 @@ void adspThread(void *, wait_result_t) {
     if (mode == 3) {
         __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
         nxSurvey();
-        nxPreflight();
+        nxPreflight(false);
         return;
     }
     if (mode == 1) {nxSurvey(); return;}
     if (mode != 2) return;
+    // Every subsequent exit is a failure, including GLINK setup, an
+    // asynchronous fatal notification, or a failed proxy handover.
+    struct StopOnExit { ~StopOnExit() {nxStop();} } stopOnExit;
 #endif
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
