@@ -8,6 +8,7 @@ minutes without traffic in either direction.
 """
 import argparse
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 import re
 import runpy
@@ -167,12 +168,15 @@ def serve(user, fingerprint, port, connect):
 def main(argv=None):
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     cli.add_argument("user", help="macOS account short name")
+    cli.add_argument("--report", action="store_true", help="read and decode only kern.rm8, then disconnect")
     cli.add_argument("--port", action="append", required=True, metavar="COM7", help="one NX729J USB ACM port")
     cli.add_argument("--fingerprint", required=True, help="ED25519 fingerprint from sh /var/ngpu/net")
     args = cli.parse_args(argv)
     if len(args.port) != 1:
         cli.error("Specify --port exactly once.")
     connect = runpy.run_path(str(Path(__file__).with_name("nx729j-live.py")))["connect"]
+    if args.report:
+        connect = partial(connect, board_report=True)
     try:
         return serve(args.user, args.fingerprint, args.port[0], connect)
     except ValueError as exc:

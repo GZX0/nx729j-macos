@@ -5,6 +5,7 @@ import ipaddress
 from pathlib import Path
 import platform
 import re
+import runpy
 import subprocess
 import tempfile
 
@@ -114,8 +115,10 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
     return row + b"\n"
 
 
-def connect(target, fingerprint, via_usbmux=None):
-    """Run OpenSSH with the verified public host key scoped to this session."""
+def connect(target, fingerprint, via_usbmux=None, *, board_report=False):
+    """Pin one session to the verified key. A USB report requests a single fixed command."""
+    if board_report and via_usbmux is None:
+        raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
     with tempfile.TemporaryDirectory(prefix="nx729j-") as directory:
         known = Path(directory).resolve() / "known_hosts"
@@ -126,11 +129,26 @@ def connect(target, fingerprint, via_usbmux=None):
                    "StrictHostKeyChecking=yes", "HostKeyAlgorithms=ssh-ed25519",
                    "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ClearAllForwardings=yes",
                    "ForwardAgent=no", "ForwardX11=no", "ConnectTimeout=10")
-        args = ["ssh", "-F", "none", "-4", "-t"]
+        args = ["ssh", "-F", "none", "-4", "-T" if board_report else "-t"]
         if via_usbmux is not None:
             args.extend(["-p", str(via_usbmux), "-o", "NoHostAuthenticationForLocalhost=no"])
         for option in options:
             args.extend(["-o", option])
+        if board_report:
+            # No shell prompt, PTY, uploaded script or arbitrary command.
+            # Leave password prompts to the user's OpenSSH console. Never
+            # display raw SSH stdout, even on malformed login banners.
+            result = subprocess.run([*args, "-n", target, "/usr/sbin/sysctl -n kern.rm8"],
+                                    cwd=known.parent, stdout=subprocess.PIPE, timeout=90)
+            if result.returncode:
+                return result.returncode
+            decoder = runpy.run_path(str(Path(__file__).with_name("nx729j-status.py")))
+            try:
+                report = decoder["decode"](result.stdout)
+            except ValueError:
+                raise ValueError("Unexpected kern.rm8 reply. Raw output withheld.") from None
+            print(report)
+            return 0
         # OpenSSH owns the terminal, including authentication and all I/O.
         return subprocess.run([*args, target], cwd=known.parent).returncode
 

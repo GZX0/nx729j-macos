@@ -160,6 +160,31 @@ class AcmClient(unittest.TestCase):
         self.assertEqual(self.sessions, [self.cycle, self.cycle])
         self.assertEqual(self.ports.call_count, 5)
 
+    def test_report_runs_only_fixed_sysctl_and_never_prints_raw_stdout(self):
+        report = runpy.run_path(str(Path(__file__).with_name("test_nx729j_status.py")))["WIRE_HW"]
+        def simulate(args, **opts):
+            if args[0] == "ssh-keygen":
+                return subprocess.CompletedProcess(args, 0, f"256 {PRINT} nx729j (ED25519)\n".encode())
+            port = int(args[args.index("-p") + 1])
+            self.exchange(port)
+            if args[0] == "ssh-keyscan":
+                return subprocess.CompletedProcess(args, 0, f"[127.0.0.1]:{port} ".encode() + KEY + b"\n")
+            self.assertIn("StrictHostKeyChecking=yes", args)
+            self.assertEqual(args[-3:], ["-n", USER + "@127.0.0.1", "/usr/sbin/sysctl -n kern.rm8"])
+            self.assertIn("-T", args)
+            self.assertNotIn("-t", args)
+            self.assertEqual(opts["stdout"], subprocess.PIPE)
+            self.assertEqual(set(opts), {"timeout", "cwd", "stdout"})
+            return subprocess.CompletedProcess(args, 0, report)
+
+        with patch("subprocess.run", side_effect=simulate):
+            self.assertEqual(self.main(CLI + ["--report"]), 0)
+            self.assertIn("S4G status bit 3 changed", self.output.getvalue())
+            report = b"private-marker\n" + report
+            with self.assertRaisesRegex(SystemExit, "Raw output withheld"):
+                self.main(CLI + ["--report"])
+        self.assertEqual(self.sessions, [self.cycle] * 4)
+
     def test_invalid_arguments_never_enumerate(self):
         connect = Mock()
         for port in ("", "COM0", "COM07", "COM7\n", "COM\uff12", "COM7,COM8", r"\\.\COM7", "loop://", "TCP"):
