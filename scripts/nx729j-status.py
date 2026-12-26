@@ -460,12 +460,17 @@ def typec(line):
             or (stage == 2 and (model, kind) != (0x5147, 0x2ae))):
         raise ValueError("inconsistent Type-C fields")
     label = "unknown"
+    note = ""
     if stage == 2:
-        if misc in (0x29, 0x2b) and sm & 0xe0 == 0x20 and sink in (2, 4, 8):
+        if misc & 0x80:
+            note = " water-status bit set in generic PMIC layout"
+        if (misc & 0x20) and not (sm & 0x20):
+            label = "VBUS detected, VSAFE5V not asserted"
+        elif misc in (0x29, 0x2b) and sm & 0xe0 == 0x20 and sink in (2, 4, 8):
             label = "possible 5V sink"
         elif not misc and not sink and sm & 0xe0 == 0xc0:
             label = "possible disconnect"
-    return (f"Type-C {states[stage]} model={model:04x} kind={kind:04x} signal={label}. "
+    return (f"Type-C {states[stage]} model={model:04x} kind={kind:04x} signal={label}.{note} "
             "Boot snapshot only. No live VBUS or data-role grant.")
 
 

@@ -109,8 +109,13 @@ class BoardStatusReader(unittest.TestCase):
         self.assertIn("possible 5V sink", decode(WIRE_HW + port))
         self.assertIn("No live VBUS", decode(WIRE_HW + port))
         self.assertIn("possible disconnect", decode(WIRE_HW + port.replace(b"4 sm=20 misc=2b", b"0 sm=c0 misc=0")))
-        for a, b in ((b"misc=2b", b"misc=6b"), (b"sm=20", b"sm=40"), (b"sink=4", b"sink=c")):
-            self.assertIn("signal=unknown", decode(WIRE_HW + port.replace(a, b)))
+        blocked = port.replace(b"sink=4 sm=20 misc=2b", b"sink=2 sm=19 misc=a9")
+        blocked_text = decode(WIRE_HW + blocked)
+        self.assertIn("VBUS detected, VSAFE5V not asserted", blocked_text)
+        self.assertIn("water-status bit set", blocked_text)
+        self.assertIn("signal=unknown", decode(WIRE_HW + port.replace(b"misc=2b", b"misc=6b")))
+        self.assertIn("VBUS detected, VSAFE5V not asserted", decode(WIRE_HW + port.replace(b"sm=20", b"sm=40")))
+        self.assertIn("signal=unknown", decode(WIRE_HW + port.replace(b"sink=4", b"sink=c")))
         for err in range(1, 8):
             model = b"5147" if err == 6 else b"0"
             row = b"port st=-%d model=%s kind=0 own=0 sink=0 sm=0 misc=0\n" % (err, model)
