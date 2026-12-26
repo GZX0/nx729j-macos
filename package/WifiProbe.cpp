@@ -1691,11 +1691,15 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     if (c[0] != 0x110717cb || !nxLoader.identify(c[0], chipRead(m, 0x1b00000))) {
         native_wifi_mhi[0] = uint32_t(-13); release(bar); return;
     }
+    // NativeUfs publishes the stream even when its ATOS sweep failed.
+    // Require all 4 KiB IOVAs to translate to the expected physical pages.
     if (&native_ufs_extra_stream == nullptr || !(native_ufs_extra_stream & (1u << 31)) ||
         &native_ufs_extra_va == nullptr || !native_ufs_extra_va || &native_ufs_extra_bytes == nullptr ||
         &native_ufs_extra_iova == nullptr || native_ufs_extra_iova != 0x10000000u ||
         native_ufs_extra_bytes < (96u << 20) || native_ufs_extra_bytes > (128u << 20) ||
-        (native_ufs_extra_bytes & ((2u << 20) - 1)) || level5 < 3 || level5 > 5) {
+        (native_ufs_extra_bytes & ((2u << 20) - 1)) || level5 < 3 || level5 > 5 ||
+        &native_ufs_extra_atos == nullptr || native_ufs_extra_atos[0] != native_ufs_extra_bytes / 4096 ||
+        native_ufs_extra_atos[1] || native_ufs_extra_atos[2] || native_ufs_extra_atos[3]) {
         native_wifi_mhi[0] = uint32_t(-11); release(bar); return;
     }
     c[1] = (c[1] & 0xffffu) | 6u;

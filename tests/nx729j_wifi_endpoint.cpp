@@ -17,12 +17,15 @@ struct Window { volatile uint32_t *va; };
 // Model optional weak imports separately from the values they expose.
 static uint8_t buffer, *va;
 static uint32_t stream, bytes, iova;
+static uint32_t atos[8];
 static uint8_t **vaSymbol;
 static volatile uint32_t *streamSymbol, *bytesSymbol, *iovaSymbol;
+static volatile uint32_t (*atosSymbol)[8];
 #define native_ufs_extra_va (*vaSymbol)
 #define native_ufs_extra_stream (*streamSymbol)
 #define native_ufs_extra_bytes (*bytesSymbol)
 #define native_ufs_extra_iova (*iovaSymbol)
+#define native_ufs_extra_atos (*atosSymbol)
 
 static void IODelay(unsigned) { assert(false); }
 static uint32_t readBarMask(volatile uint32_t *c) {
@@ -91,11 +94,17 @@ static void reset(uint32_t stage = 5) {
     stream = 1u << 31;
     va = &buffer;
     bytes = 96 * MiB;
+    atos[0] = bytes / 4096;
+    atos[1] = atos[2] = atos[3] = 0;
+    // The remaining fields are diagnostic PAR and physical addresses.
+    atos[4] = atos[6] = 0x200000;
+    atos[5] = atos[7] = 1;
     iova = 0x10000000;
     vaSymbol = &va;
     streamSymbol = &stream;
     bytesSymbol = &bytes;
     iovaSymbol = &iova;
+    atosSymbol = &atos;
     maps = releases = reads = stackCalls = mhiCalls = mappedBytes = 0;
     failMap = lostDevice = false;
     mmio[0x28 / 4] = 0x100;
@@ -149,9 +158,15 @@ static void checkRejections() {
         reset(stage); vaSymbol = nullptr; rejectMapped();
         reset(stage); iovaSymbol = nullptr; rejectMapped();
         reset(stage); bytesSymbol = nullptr; rejectMapped();
+        reset(stage); atosSymbol = nullptr; rejectMapped();
+        reset(stage); --atos[0]; rejectMapped();
+        reset(stage); ++atos[0]; rejectMapped();
+        reset(stage); atos[1] = 1; rejectMapped(); // fault
+        reset(stage); atos[2] = 1; rejectMapped(); // wrong physical page
+        reset(stage); atos[3] = 0xdead0000; rejectMapped(); // timed out
         const uint32_t badSizes[] = {0, 94 * MiB, 97 * MiB, 128 * MiB - 1, 130 * MiB};
         for (auto bad : badSizes) {
-            reset(stage); bytes = bad; rejectMapped();
+            reset(stage); bytes = bad; atos[0] = bad / 4096; rejectMapped();
         }
     }
     reset(2); rejectMapped();
@@ -163,6 +178,7 @@ int main() {
     for (unsigned stage = 3; stage <= 5; ++stage) {
         reset(stage);
         bytes = stage == 3 ? 96 * MiB : stage == 4 ? 112 * MiB : 128 * MiB;
+        atos[0] = bytes / 4096;
         endpointProbe(atu, cfg, dbi);
         assert(atu[0x204 / 4] == (1u << 31) && dbi[8] == 0x63f06030);
         assert(cfg[4] == 0x60400004 && !cfg[5] && mappedBytes == 2 * MiB);

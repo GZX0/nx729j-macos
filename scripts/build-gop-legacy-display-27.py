@@ -781,7 +781,12 @@ for i in range(xhci_abi.get('base_slots', 168), len(xhci_slots)):
 xhci_header += f'}};\nstatic_assert(sizeof(AppleUSBXHCI)=={xhci_abi["instance_size"]},"Original controller instance size");\n'
 (USB_OUT / 'OriginalUsbXhciABI.h').write_text(xhci_header)
 usb_flags = ('-I', str(USB_OUT), '-I', str(USB), '-I', str(KITS))
-compile_cpp(USB / 'QcomDwc3.cpp', USB_OUT / 'QcomDwc3.o', usb_flags)
+usb_source = USB / 'QcomDwc3.cpp'
+if MACOS:
+    # Preserve the TU basename used by __GLOBAL__sub_I_QcomDwc3.cpp.
+    usb_source = USB_OUT / 'QcomDwc3.cpp'
+    run([sys.executable, DEVICE / 'scripts/nx729j-dwc3.py', USB / 'QcomDwc3.cpp', usb_source])
+compile_cpp(usb_source, USB_OUT / 'QcomDwc3.o', usb_flags)
 compile_cpp(KITS / 'UsbProbe.cpp', USB_OUT / 'UsbProbe.o', usb_flags)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
@@ -1148,6 +1153,8 @@ sources += [DEVICE / 'scripts' / name for name in ('prepare-sheng-stock-audio.py
 sources += [Path(item['path']) for item in stock_report['inputs']]
 if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
+if MACOS:
+    sources += [DEVICE / 'scripts/nx729j-dwc3.py', usb_source]
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 

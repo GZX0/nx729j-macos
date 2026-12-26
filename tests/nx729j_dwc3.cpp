@@ -1,0 +1,91 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Run the generated functions on inert register arrays. No I/O.
+#include <assert.h>
+#include <stdint.h>
+
+struct Map {void release() {}};
+struct Region {Map *map; volatile uint32_t *va;};
+static Map mapped;
+static uint32_t gcc[0x60000/4], coreRegs[0x3000/4], owners[768], scratch[1024], controller[1024];
+static Region gGcc, gTcsrMap, gPhy, gScratch;
+constexpr uint64_t kGcc=1, kTcsr=2, kPhy=3, kQscratch=0x4800, kAppleWindow=5;
+static int state, mappings, writes, qmp;
+static bool claimed, pipe;
+static bool (*nx_usb_claim_resources)();
+static uint32_t native_usb_stats[54];
+static void stage(int x) {state=x;}
+static bool mapRegion(Region &r, uint64_t base, uint64_t) {
+    ++mappings;
+    r = {&mapped, base == kGcc ? gcc : base == 0xc400000 ? coreRegs :
+         base == 0xc42d000 ? owners : base == kAppleWindow ? controller : scratch};
+    return true;
+}
+static bool sm8550_gcc_update32(volatile uint32_t *reg, uint32_t mask, uint32_t bits) {
+    *reg = (*reg & ~mask) | bits;
+    return true;
+}
+static bool waitBits(volatile uint32_t *reg, unsigned mask, unsigned bits, int) {
+    return (*reg & mask) == bits;
+}
+static bool clocksAndResets() {return true;}
+static void phyInit() {}
+static bool qmpInit(bool reverse) {assert(!reverse); ++qmp; return pipe;}
+static void IOSleep(int) {}
+static void IODelay(int) {}
+struct Spmi {volatile uint32_t *core, *cnfg, *obs, *chn; uint64_t a,b; int apid;};
+constexpr int kQcomRepeaterEnable=0x46, kQcomRepeaterEnableBit=128, kQcomRepeaterStatus=8,
+              kQcomRepeaterOk=128, kQcomRepeaterForceEn5=0xe8, kQcomRepeaterForceVal5=0xed;
+static const struct {int offset,value;} kQcomRepeaterTune[] = {{0x51,8}};
+static bool spmiWrite(const Spmi &s, int, int) {assert(s.apid == 22); ++writes; return true;}
+static bool spmiRead(const Spmi &s, int, uint8_t *status) {assert(s.apid == 22); *status=128; return true;}
+enum {kRoleNone,kRoleDevice,kRoleHost,kUcsiPartnerUfp,kUcsiPartnerCableUfp,kUcsiPartnerDfp};
+static int gVbusOn, gRoleLock=1, gRoleWanted;
+static struct {bool status_valid,connected,usb; int partner;} gUcsi;
+static void IOLockLock(int) {}
+static void IOLockUnlock(int) {}
+static void IOLockWakeup(int,int*,bool) {}
+#include "Controller.inc"
+
+int main() {
+    assert(!bringUp() && state == -18 && mappings == 0);
+    nx_usb_claim_resources=[](){return claimed;};
+    assert(!bringUp() && state == -18 && mappings == 0);
+    claimed=true;
+    gcc[0x50018/4]=gcc[0x39004/4]=1u << 31; // stale legacy GDSCR
+    assert(!bringUp() && state == -3);
+    gcc[0x5001c/4]=3u << 15;
+    assert(!bringUp() && state == -3);
+    gcc[0x5001c/4]=gcc[0x39008/4]=2u << 15;
+    coreRegs[0]=0x70000001;
+    coreRegs[1]=768;
+    assert(!bringUp() && state == -6 && !writes);
+    coreRegs[0x2000/4+11]=0x7fd00;
+    owners[11]=1;
+    assert(!bringUp() && state == -6 && !writes);
+    coreRegs[0x2000/4+22]=0x7fd00;
+    owners[11]=0;
+    assert(!bringUp() && state == -6 && !writes);
+    owners[11]=1;
+    coreRegs[1]=767;
+    assert(!bringUp() && state == -6 && !writes);
+    coreRegs[1]=768;
+    assert(!bringUp() && state == -7 && writes && qmp == 1);
+    pipe=true;
+    assert(!bringUp() && state == -9);
+    controller[0x120/4]=0x33310000;
+    assert(bringUp() && state == 9);
+    wantRole(kRoleHost);
+    assert(gRoleWanted == kRoleNone);
+    gVbusOn=1;
+    cableChanged();
+    assert(gRoleWanted == kRoleDevice);
+    gUcsi={true,true,true,kUcsiPartnerUfp};
+    cableChanged();
+    assert(gRoleWanted == kRoleNone);
+    gUcsi.partner=kUcsiPartnerDfp;
+    cableChanged();
+    assert(gRoleWanted == kRoleDevice);
+    gUcsi.connected=false;
+    cableChanged();
+    assert(gRoleWanted == kRoleNone);
+}
