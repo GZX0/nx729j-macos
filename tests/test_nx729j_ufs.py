@@ -595,6 +595,15 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         self.assertEqual(tomllib.loads(menu.decode()), expected)
         self.assertEqual(menu.count(b"adsp=3"), 1)
         self.assertNotIn(b"data-reset", menu)
+        with self.assertRaisesRegex(ValueError, "require preflight"):
+            make(raw, None, False, False, nx_hardware=True, nx_rails=True, **opts)
+        large["title"] = "macOS - Wi-Fi rail check"
+        large["args"] = large["args"].replace("log-audio=1", "nx-rails=1")
+        menu = make(raw, None, False, False, nx_hardware=True, nx_preflight=True, nx_rails=True, **opts)
+        self.assertEqual(len(menu), 3840)
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
+        self.assertEqual(menu.count(b"nx-rails=1"), 1)
+        self.assertEqual(len(large["args"].encode()), 994)
 
     def test_rm8_append_only_within_final_cluster(self):
         # Synthetic geometry and addon bytes. Override only the two input hashes.
@@ -670,6 +679,9 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         checks = (b"NXADSP preflight st=", b"_nx_adsp_preflight", b"_nx_rsc_sample",
                   b"fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d")
         preflight_kernel = hardware_kernel + b"".join(k + b"\0" for k in checks)
+        rails = (b"nx-rails", b"_nx_wcn_rails", b"NXWCN rails st=",
+                 b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")
+        rails_kernel = preflight_kernel + b"".join(k + b"\0" for k in rails)
 
         def run(option, image, *extra):
             argv = ["report", "source", "output", "--watchdog", "kernel", "--kernel-sha256", "digest", option, "zap"]
@@ -683,8 +695,8 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                                nx_plain_artwork, nx_preflight):
             self.assertTrue(keep_addon)
             self.assertEqual(zap, b"mbn")
-            self.assertEqual(nx_preflight, image == preflight_kernel)
-            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel, preflight_kernel))
+            self.assertEqual(nx_preflight, image in (preflight_kernel, rails_kernel))
+            self.assertEqual(nx_landscape, image in (landscape_kernel, hardware_kernel, preflight_kernel, rails_kernel))
             self.assertEqual(nx_fullscreen, image == hardware_kernel or nx_plain_artwork)
             if nx_plain_artwork:
                 raise RuntimeError("plain artwork selected")
@@ -709,6 +721,13 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
                 run("--pe-nx-preflight", preflight_kernel.replace(marker, b"missing"))
         with self.assertRaisesRegex(ValueError, "read-only preflight"):
             run("--pe-nx-preflight", hardware_kernel)
+        with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
+            run("--pe-nx-rails", rails_kernel)
+        with self.assertRaisesRegex(ValueError, "wireless resource checks"):
+            run("--pe-nx-rails", preflight_kernel)
+        for marker in rails + checks + hardware_markers:
+            with self.subTest(missing=marker), self.assertRaises(ValueError):
+                run("--pe-nx-rails", rails_kernel.replace(marker, b"missing"))
         for option, image in (("--pe-nx-landscape", landscape_kernel), ("--pe-nx-hardware", hardware_kernel)):
             with self.assertRaisesRegex(RuntimeError, "plain artwork selected"):
                 run(option, image, "--nx-plain-artwork")

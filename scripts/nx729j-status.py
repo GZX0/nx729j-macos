@@ -24,6 +24,38 @@ WCN = {-7: "thread failed", -1: "mapping failed", 0: "not sampled", 1: "mapped",
 FIRMWARE = rf"fw st={INT} err={INT} dtb_kib={INT} dsp_kib={INT} lcx={INT} lmx={INT}"
 CHECKS = {0: "not sampled", 1: "running", 2: "checked", -1: "DTB", -2: "DSP",
           -3: "cmd-db copy", -4: "LCX", -5: "LMX"}
+RAILS = rf"rails st={INT} err={INT} wcn={HEX} guard={HEX} pcie={HEX} tcs0=(-1|[0-7])"
+RESOURCES = (("smpg5", "ldob15", "smpg2", "smpe4", "smpg4", "smpg6"),
+             ("ldoe1", "ldoe3", "ldog1", "ldog3", "ldod1", "ldob17"), ("cx.lvl", "mx.lvl", "SN7"))
+
+
+def rails(line):
+    match = re.fullmatch(RAILS, line)
+    if not match:
+        raise ValueError("invalid rail report")
+    st, err, wcn, guard, pcie, tcs = match.groups()
+    stage, error, tcs = int(st), int(err), int(tcs)
+    masks = tuple(int(x, 16) for x in (wcn, guard, pcie))
+    states = {0: "not sampled", 1: "running", 2: "checked", -1: "map or allocation failed",
+              -2: "resource check failed", -3: "RSC or TCS0 unavailable"}
+    if (stage not in states or not -(1 << 31) <= error <= 0 or (stage < 0) != (error != 0) or
+            any(bits >> len(names) for bits, names in zip(masks, RESOURCES))):
+        raise ValueError("invalid rail fields")
+    if stage in (0, 1):
+        if any(masks) or tcs != -1:
+            raise ValueError("unfinished rail results")
+        return "Wireless resources " + states[stage]
+    if stage == 2 and (tcs != 1 or masks != (63, 63, 7)):
+        raise ValueError("incomplete rail check")
+    result = [f"Wireless resources {states[stage]} err={error}"]
+    if stage != -1:
+        missing = [name for mask, names in zip(masks, RESOURCES)
+                   for i, name in enumerate(names) if not mask & (1 << i)]
+        result.append("Unconfirmed resources: " + (", ".join(missing) if missing else "none"))
+    if tcs >= 0:
+        result.append(f"TCS0 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
+    result.append("Resource names and controller state only. No voltage, ownership or link measurement.")
+    return "\n".join(result)
 
 
 def firmware(line):
@@ -76,8 +108,8 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
-    if len(lines) not in (len(ROWS), len(ROWS) + 1):
-        raise ValueError("expected five or six lines")
+    if not len(ROWS) <= len(lines) <= len(ROWS) + 2:
+        raise ValueError("expected five to seven lines")
     values = []
     for pattern, line in zip(ROWS, lines):
         match = re.fullmatch(pattern, line)
@@ -108,7 +140,9 @@ def decode(data):
             raise ValueError("unexpected TCS sample")
         report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
     if len(lines) > len(ROWS):
-        report.append(firmware(lines[-1]))
+        report.append(firmware(lines[len(ROWS)]))
+    if len(lines) == len(ROWS) + 2:
+        report.append(rails(lines[-1]))
     report.append(f"WCN st={w} {WCN.get(w, 'unknown')}")
     if w == 2:
         report.append(f"PCIe0 GDSC_PWR_ON={gdsc >> 31} clock_off_mask=0x{off:x}")

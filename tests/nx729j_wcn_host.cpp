@@ -7,6 +7,7 @@
 #include <string.h>
 #if NX729J_WCN
 #include "NxWcnSnapshot.h"
+#include "NxWcnRails.h"
 #endif
 
 using IOOptionBits = unsigned;
@@ -20,18 +21,33 @@ static uint32_t gccRegs[0x80000 / 4], tlmmRegs[0x64000 / 4], rootRegs[0x3000 / 4
 static uint32_t savedGcc[0x80000 / 4], savedTlmm[0x64000 / 4];
 static unsigned stage, starts, maps, releases, failMap, macs, powers, lines;
 static bool present, failThread;
-static char logLines[3][128];
+static char logLines[4][128];
+static unsigned rails, railQueries, frees;
+static bool outOfMemory;
+static uint32_t cmdDb[0x20000 / 4], rsc[0x1000 / 4], dbCopy[0x20000 / 4];
 static unsigned allocations, logQueries, btWorkers, watchers;
 static volatile uint64_t native_bluetooth_stats[32];
 struct { uint32_t started; unsigned log; } bt;
 char *native_bluetooth_boot_text;
 bool address() { ++macs; return true; }
-void *IOMallocData(size_t) { ++allocations; return nullptr; }
+void *IOMallocData(size_t n) {
+    ++allocations;
+    return rails == 1 && n == sizeof dbCopy && !outOfMemory ? dbCopy : nullptr;
+}
+void IOFreeData(void *p, size_t n) {
+    assert(p == dbCopy && n == sizeof dbCopy);
+    ++frees;
+}
 void worker(void *, wait_result_t) { ++btWorkers; }
 void processWatch(void *, wait_result_t) { ++watchers; }
 
 bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
     assert(length == sizeof *value);
+    if (!strcmp(arg, "nx-rails")) {
+        ++railQueries;
+        *value = rails;
+        return rails != 0;
+    }
     if (!strcmp(arg, "log-bluetooth")) {
         ++logQueries;
         *value = 2;
@@ -54,7 +70,7 @@ void thread_set_thread_name(thread_t, const char *) {}
 void publishMac() { ++macs; }
 void bringUp(Window &, Window &) { ++powers; }
 void IOLog(const char *format, ...) {
-    assert(lines < 3);
+    assert(lines < 4);
     va_list args;
     va_start(args, format);
     int n = vsnprintf(logLines[lines], sizeof logLines[0], format, args);
@@ -68,13 +84,17 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits opts = kIOM
     w.map = true;  // A failed mapping can still own a reference.
     if (NX729J_WCN) {
         assert(opts == (kIOMapReadOnly | kIOMapInhibitCache));
-        assert(maps <= 2);
+        assert(maps <= (rails == 1 ? 4u : 2u));
         if (maps == 1) assert(base == 0x100000 && size == sizeof gccRegs);
-        else assert(base == 0xf14c000 && size == 0x18000);
+        else if (maps == 2) assert(base == 0xf14c000 && size == 0x18000);
+        else if (base == 0x81c60000) assert(maps == 3 && !outOfMemory && size == sizeof cmdDb);
+        else assert(base == 0x17a20000 && maps == (outOfMemory ? 3u : 4u) && size == sizeof rsc);
     } else assert(opts == kIOMapInhibitCache);
     if (maps == failMap) return false;
     if (base == 0x100000) w.va = gccRegs;
     else if (base == 0xf14c000) w.va = tlmmRegs + 0x4c000 / 4;
+    else if (base == 0x81c60000) w.va = cmdDb;
+    else if (base == 0x17a20000) w.va = rsc;
     else if (base == 0xf100000) w.va = tlmmRegs;
     else {
         assert(base == 0x1c00000 || base == 0x60000000);
@@ -97,12 +117,18 @@ static void reset() {
     for (auto &v : nx_wcn_pins) v = 0;
 #endif
     bt = {};
+    rails = railQueries = frees = 0;
+    outOfMemory = false;
     allocations = logQueries = btWorkers = watchers = 0;
     starts = maps = releases = failMap = macs = powers = lines = 0;
     present = true;
     failThread = false;
     stage = 1;
 }
+
+#if NX729J_WCN
+#include "nx729j_wcn_rails.h"
+#endif
 
 static void checkBluetooth() {
     const unsigned args[] = {0, 1, 2, UINT32_MAX};
@@ -188,6 +214,7 @@ int main() {
         sheng_wifi_probe();
         sheng_wifi_probe();
         assert(starts == 1 && maps == 2 && releases == maps && !macs && !powers);
+        assert(!allocations && !frees);
         assert(!memcmp(savedGcc, gccRegs, sizeof savedGcc) && !memcmp(savedTlmm, tlmmRegs, sizeof savedTlmm));
         assert(native_wifi_stats[0] == 2 && native_wifi_stats[1] == 0x52 && native_wifi_stats[2] == 0x11223344);
         assert(native_wifi_stats[3] == (powered << 31) && native_wifi_stats[4] == (powered ? 0u : 0x204u));
@@ -204,4 +231,7 @@ int main() {
         for (unsigned i = 0; i < 7; ++i) assert(nx_wcn_pins[i] == ((0x200 + i) | (io[i] << 16)));
 #endif
     }
+#if NX729J_WCN
+    checkRails();
+#endif
 }

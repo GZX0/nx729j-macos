@@ -537,6 +537,7 @@ extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 // numeric samples. No device I/O, user records, network IDs or log data.
 extern volatile uint32_t nx_bt_uart_pins[4] __attribute__((weak_import));
 extern volatile uint32_t nx_wcn_pins[7] __attribute__((weak_import));
+extern volatile int32_t nx_wcn_rails[6] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
 extern int32_t nx_adsp_preflight[6] __attribute__((weak_import));
@@ -548,7 +549,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
   if (!&native_wifi_stats || !&nx_bt_uart_pins || !&nx_wcn_pins || !&native_adsp_stats ||
       !&native_data_persist_writes || !&native_data_persist_errors || !&native_ufs_block_failures)
     return ENOTSUP;
-  char text[640];
+  char text[736];
   uint32_t pins[11] = {0};
   const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
   if (w == 2) {
@@ -563,6 +564,12 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
     if (fw[0] < 0 || fw[0] == 2)
       for (unsigned i = 1; i < 6; ++i) fw[i] = __atomic_load_n(&nx_adsp_preflight[i], __ATOMIC_RELAXED);
   }
+  int32_t rails[6] = {0, 0, 0, 0, 0, -1};
+  if (&nx_wcn_rails) {
+    rails[0] = __atomic_load_n(&nx_wcn_rails[0], __ATOMIC_ACQUIRE);
+    if (rails[0] < 0 || rails[0] == 2)
+      for (unsigned i = 1; i < 6; ++i) rails[i] = __atomic_load_n(&nx_wcn_rails[i], __ATOMIC_RELAXED);
+  }
   const int tcs = &nx_rsc_sample ? __atomic_load_n(&nx_rsc_sample, __ATOMIC_ACQUIRE) : -1;
   static const char fmt[] BDE_DC =
       "NX729J data writes=%llu errors=%llu read_errors=%llu\n"
@@ -570,14 +577,16 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       "wcn st=%d gdsc=%x off=%x\n"
       "bt76-79 %x %x %x %x\n"
       "wcn80-83 %x %x %x %x  pcie94-96 %x %x %x\n"
-      "fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d";
+      "fw st=%d err=%d dtb_kib=%d dsp_kib=%d lcx=%d lmx=%d\n"
+      "rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d";
   const int n = snprintf(text, sizeof text, fmt,
       (unsigned long long)native_data_persist_writes, (unsigned long long)native_data_persist_errors,
       (unsigned long long)native_ufs_block_failures,
       a[0], a[1], a[0] ? a[3] : -1, (unsigned)a[4], (unsigned)a[5], (unsigned)a[6], tcs,
       w, w == 2 ? native_wifi_stats[3] : 0u, w == 2 ? native_wifi_stats[4] : 0u,
       pins[0], pins[1], pins[2], pins[3], pins[4], pins[5], pins[6], pins[7], pins[8], pins[9], pins[10],
-      fw[0], fw[1], fw[2], fw[3], fw[4], fw[5]);
+      fw[0], fw[1], fw[2], fw[3], fw[4], fw[5],
+      rails[0], rails[1], (unsigned)rails[2], (unsigned)rails[3], (unsigned)rails[4], rails[5]);
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }

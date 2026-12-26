@@ -19,7 +19,7 @@ NX729J_ZAP = "3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125"
 ZAP_BYTES = 12088
 ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
 ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
-RM8_SHA = "16ebb7f861c6c9d8ecb1bce8f2c2a37b74990a7604b4d9cb0af6004c066d2340"
+RM8_SHA = "5554ea05aac7d1a4ae8c8ec6707006cf7dbb6983f73534f62807fae5da7fe12b"
 REPORTS = ((11, "UFS root check"), (12, "UFS media list"), (7, "SMMU info"))
 BASE = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
         "native-source-storage=1 native-ufs-root=1 native-ufs-diagnostics=1 "
@@ -436,7 +436,8 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  pe_log=False, burst=False, single=False, wait=False, panel=False, no_display=False,
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
-                 nx_landscape=False, nx_hardware=False, nx_preflight=False):
+                 nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False):
+    require(not nx_rails or nx_preflight, "wireless resources require preflight")
     require(not nx_preflight or nx_hardware, "preflight needs the hardware survey")
     require(not nx_hardware or nx_landscape, "hardware survey needs the NX729J landscape profile")
     require(not nx_landscape or nx_fence, "landscape needs the NX729J GPU wait profile")
@@ -563,7 +564,15 @@ autoload=false
         require(len(entries) == 3 and (ident, label) == ("record", "macOS - large + HW check") and
                 tokens.count("adsp=1") == 1, "wrong preflight entry")
         tokens[tokens.index("adsp=1")] = "adsp=3"
-        entries[1] = (ident, "macOS - driver checks", " ".join(tokens))
+        label = "macOS - driver checks"
+        if nx_rails:
+            # Stay within DarwinBoot's argument budget. Firmware status is
+            # still visible in kern.rm8 even without its audio slot group.
+            require({"wifi=1", "log-wifi=1", "log-audio=1", "adsp=3", "audio=0"} <= set(tokens) and
+                    not any(t.startswith("nx-rails=") for t in tokens), "unexpected wireless resource baseline")
+            tokens[tokens.index("log-audio=1")] = "nx-rails=1"
+            label = "macOS - Wi-Fi rail check"
+        entries[1] = (ident, label, " ".join(tokens))
     for ident, label, cmd in entries:
         keys = [a.partition("=")[0] for a in cmd.split()]
         require(len(cmd.encode()) <= 1000 and len(keys) == len(set(keys)), "bad kernel arguments")
@@ -657,9 +666,13 @@ def main():
                             help="fullscreen landscape with read-only WCN/ADSP samples in the large entry only")
     comparison.add_argument("--pe-nx-preflight", type=Path, metavar="MBN",
                             help="plain artwork, manual rm8 helper and read-only firmware checks in the large entry")
+    comparison.add_argument("--pe-nx-rails", type=Path, metavar="MBN",
+                            help="preflight plus read-only wireless supply metadata and TCS0 in the large entry")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
                             help="NX729J GPU and inherited WCN clock/pin state only, no radio power-up or join")
     args = parser.parse_args()
+    if args.pe_nx_rails:
+        args.pe_nx_preflight = args.pe_nx_rails
     if args.pe_nx_preflight:
         args.pe_nx_hardware = args.pe_nx_preflight
         args.nx_plain_artwork = True
@@ -717,7 +730,8 @@ def main():
                           nx_gpu=bool(args.pe_nx_gpu), nx_touch=bool(args.pe_nx_touch), nx_wcn=bool(args.pe_nx_wcn),
                           nx_screen=bool(args.pe_nx_screen), nx_keys=bool(args.pe_nx_keys),
                           nx_fence=bool(args.pe_nx_fence), nx_landscape=bool(args.pe_nx_landscape),
-                          nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight))
+                          nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
+                          nx_rails=bool(args.pe_nx_rails))
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -766,6 +780,10 @@ def main():
         if args.pe_nx_landscape:
             require(b"NXLAND mode=" in kernel and b"_nx_legacy_landscape\0" in kernel,
                     "missing NX729J landscape display or touch support")
+        if args.pe_nx_rails:
+            require(all(k in kernel for k in (b"nx-rails\0", b"_nx_wcn_rails\0", b"NXWCN rails st=",
+                                               b"rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d")),
+                    "missing NX729J wireless resource checks")
         if args.pe_nx_preflight:
             # Generic sheng treats values >= 2 as a request to start the DSP.
             require(all(k in kernel for k in (b"NXADSP preflight st=", b"_nx_adsp_preflight\0", b"_nx_rsc_sample\0",

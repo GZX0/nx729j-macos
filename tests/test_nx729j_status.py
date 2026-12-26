@@ -92,6 +92,26 @@ class BoardStatusReader(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(frame + b"fw st=2 err=0 dtb_kib=12 dsp_kib=1 lcx=6 lmx=7 private\n")
 
+    def test_rail_samples(self):
+        base = FRAME + b"fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=7 lmx=4\n"
+        active = b"rails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1\n"
+        report = decode(base + active)
+        self.assertIn("Unconfirmed resources: none", report)
+        self.assertIn("TCS0 idle=1 enabled=0 pending=0", report)
+        self.assertIn("LCX=7 LMX=4", report)
+        failed = b"rails st=-2 err=-3 wcn=2f guard=3d pcie=3 tcs0=1\n"
+        self.assertIn("Unconfirmed resources: smpg4, ldoe3, SN7", decode(base + failed))
+        self.assertIn("running", decode(base + b"rails st=1 err=0 wcn=0 guard=0 pcie=0 tcs0=-1"))
+        self.assertIn("pending=1", decode(base + b"rails st=-3 err=-16 wcn=3f guard=3f pcie=7 tcs0=5"))
+        for old, new in ((b"st=2", b"st=-1"), (b"st=2", b"st=1"), (b"st=2", b"st=3"),
+                         (b"err=0", b"err=-12"), (b"wcn=3f", b"wcn=ff"),
+                         (b"guard=3f", b"guard=0"), (b"pcie=7", b"pcie=8"), (b"tcs0=1", b"tcs0=3")):
+            with self.subTest(bad=new), self.assertRaises(ValueError):
+                decode(base + active.replace(old, new))
+        for bad in (FRAME + active, base + active + active, base + active + b"private"):
+            with self.assertRaises(ValueError):
+                decode(bad)
+
     def test_cli(self):
         def invoke(*args, data=b""):
             return subprocess.run([sys.executable, "-B", SCRIPT, *args], input=data, capture_output=True, timeout=10)

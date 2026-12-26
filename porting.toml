@@ -22,7 +22,14 @@ next_action = ["Compare the effective status output whenever a profile, source o
 [[area.evidence]]
 kind = "source"
 reference = "board.toml"
-result = "NX729J macOS removes the inherited partially-occluded-display property. The original OLED and rounded-display properties remain."
+result = "NX729J macOS removes partially-occluded-display and sets artwork-device-subtype to 0. OLED and rounded-display properties remain."
+
+[[area.evidence]]
+kind = "device"
+reference = "reports/nx729j-build.md"
+revision = "2c7d6f2dc70542cf9486b390087b6273fac0dceb"
+command = "sh /var/ngpu/rm8"
+result = "The landscape desktop on the 51915412836 repack no longer showed the central black capsule. ADSP firmware preflight passed. PCIe0 was off at sampling time."
 
 [[area.evidence]]
 kind = "source"

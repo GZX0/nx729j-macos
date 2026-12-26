@@ -20,6 +20,7 @@
 #include "WifiPcieTables.h"
 #if defined(NX729J_WCN) && NX729J_WCN
 #include "NxWcnSnapshot.h"
+#include "NxWcnRails.h"
 #endif
 #include <string.h>
 #include "QcomRpmh.h"
@@ -50,6 +51,9 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...);
 extern "C" { volatile uint32_t nx_bt_uart_pins[4]; }
 // GPIO80..83, 94..96 in the same format, latched before stage 2.
 extern "C" { volatile uint32_t nx_wcn_pins[7]; }
+// Opt-in cmd-db / TCS0 snapshot. Stage, first error, WCN/guard/PCIe masks,
+// TCS0 state. Stage 2 means resource metadata and idle sample only.
+extern "C" { volatile int32_t nx_wcn_rails[6] = {0, 0, 0, 0, 0, -1}; }
 #endif
 
 // [0] stage (1 mapped, 2 clocks read, 3 controller read; negative: the step that failed), [1] vote 0x52008, [2] vote 0x52000,
@@ -415,6 +419,11 @@ IOLock *wcnLock() {
 }
 extern "C" int sheng_wcn_power_get(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
+#if defined(NX729J_WCN) && NX729J_WCN
+    // The old rollback would remove the UFS VCCQ parent and USB repeater
+    // supply even if the first owner failed before making a single vote.
+    return ENOTSUP;
+#endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
     const unsigned bit = 1u << radio;
@@ -431,6 +440,9 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
 }
 extern "C" int sheng_wcn_power_put(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
+#if defined(NX729J_WCN) && NX729J_WCN
+    return ENOTSUP;
+#endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
     const unsigned bit = 1u << radio;
@@ -1756,6 +1768,44 @@ void sampleGcc(const volatile uint32_t *gcc, uint32_t &gdsc, uint32_t &off) {
 }
 
 #if defined(NX729J_WCN) && NX729J_WCN
+void nxWcnReadRails() {
+    unsigned requested = 0;
+    if (!PE_parse_boot_argn("nx-rails", &requested, sizeof requested) || requested != 1) return;
+    int32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&nx_wcn_rails[0], &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+    constexpr IOOptionBits options = kIOMapInhibitCache | kIOMapReadOnly;
+    int32_t result[6] = {2, 0, 0, 0, 0, -1};
+    auto record = [&](int stage, int error) {
+        if (error && result[0] == 2) {result[0] = stage; result[1] = error;}
+    };
+    auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+    if (!db) record(-1, -12);
+    else {
+        Window source = {};
+        const bool mapped = mapWindow(source, kCmdDb, kCmdDbSize, options);
+        if (mapped) {
+            for (uint64_t i = 0; i < kCmdDbSize; i += 4) {
+                const uint32_t word = source.va[i / 4];
+                memcpy(db + i, &word, 4);
+            }
+        }
+        release(source);
+        if (mapped) record(-2, nx_wcn::checkDatabase(db, kCmdDbSize, result + 2));
+        else record(-1, -5);
+        IOFreeData(db, kCmdDbSize);
+    }
+    Window rsc = {};
+    if (mapWindow(rsc, kRscDrv, 0x1000, options)) {
+        result[5] = nx_wcn::tcs0(rsc.va, kRscTcs);
+        if (result[5] != 1) record(-3, result[5] < 0 ? -95 : -16);
+    } else record(-1, -5);
+    release(rsc);
+    for (unsigned i = 1; i < 6; ++i) __atomic_store_n(&nx_wcn_rails[i], result[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&nx_wcn_rails[0], result[0], __ATOMIC_RELEASE);
+    IOLog("NXWCN rails st=%d err=%d wcn=%x guard=%x pcie=%x tcs0=%d\n",
+          result[0], result[1], unsigned(result[2]), unsigned(result[3]), unsigned(result[4]), result[5]);
+}
+
 void nxWcnThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx-wcn");
     Window gcc = {}, pins = {};
@@ -1785,6 +1835,7 @@ void nxWcnThread(void *, wait_result_t) {
     IOLog("NXWCN uart14 cfg/io cts76=%03x/%x rts77=%03x/%x tx78=%03x/%x rx79=%03x/%x\n",
           p.uart[0].cfg, p.uart[0].io, p.uart[1].cfg, p.uart[1].io,
           p.uart[2].cfg, p.uart[2].io, p.uart[3].cfg, p.uart[3].io);
+    nxWcnReadRails();
 }
 #endif
 

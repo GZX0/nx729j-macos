@@ -8,7 +8,7 @@
 
 static struct samples {
     uint32_t wifi[29], uart[4], wcn[7];
-    int32_t adsp[16], tcs, fw[6];
+    int32_t adsp[16], tcs, fw[6], rails[6];
     uint64_t writes, errors, failures;
 } input;
 static unsigned missing;
@@ -23,6 +23,7 @@ static unsigned missing;
 #define native_ufs_block_failures SAMPLE(7, failures)
 #define nx_rsc_sample SAMPLE(8, tcs)
 #define nx_adsp_preflight SAMPLE(9, fw)
+#define nx_wcn_rails SAMPLE(10, rails)
 
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
@@ -68,16 +69,28 @@ int main(void) {
         "wcn st=2 gdsc=80000000 off=13c\n" \
         "bt76-79 101 10202 20303 30004\n" \
         "wcn80-83 10 20 30 40  pcie94-96 50 60 70\n"
-    const char valid[] = BASE "fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1";
+#define INACTIVE "fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1"
+#define NO_RAILS "\nrails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1"
+    const char valid[] = BASE INACTIVE NO_RAILS;
     check(valid, 0);
     check(valid, ENOMEM);  // Forward SYSCTL_OUT failures to the reader.
+    input.rails[0] = 1; input.rails[2] = 63;
+    check(BASE INACTIVE "\nrails st=1 err=0 wcn=0 guard=0 pcie=0 tcs0=-1", 0);
+    input.rails[0] = 2; input.rails[3] = 63; input.rails[4] = 7; input.rails[5] = 1;
+    check(BASE INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1", 0);
+    input.rails[0] = -2; input.rails[1] = -3; input.rails[3] = 15;
+    check(BASE INACTIVE "\nrails st=-2 err=-3 wcn=3f guard=f pcie=7 tcs0=1", 0);
+    missing = 10;
+    check(valid, 0);
+    missing = 0;
+    input.rails[0] = 0;
     input.fw[0] = 1;
     input.fw[2] = 12;
-    check(BASE "fw st=1 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1", 0);
+    check(BASE "fw st=1 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1" NO_RAILS, 0);
     input.fw[0] = 2; input.fw[3] = 66048; input.fw[4] = 6; input.fw[5] = 7;
-    check(BASE "fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=6 lmx=7", 0);
+    check(BASE "fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=6 lmx=7" NO_RAILS, 0);
     input.fw[0] = -2; input.fw[1] = -12; input.fw[3] = -1;
-    check(BASE "fw st=-2 err=-12 dtb_kib=12 dsp_kib=-1 lcx=6 lmx=7", 0);
+    check(BASE "fw st=-2 err=-12 dtb_kib=12 dsp_kib=-1 lcx=6 lmx=7" NO_RAILS, 0);
     missing = 9;
     check(valid, 0);
     input.fw[0] = 0;
@@ -86,14 +99,14 @@ int main(void) {
     const int stages[] = {0, 1, 3, -1, -7, INT32_MIN, INT32_MAX};
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         input.wifi[0] = (uint32_t)stages[i];
-        char expected[320];
+        char expected[384];
         int n = snprintf(expected, sizeof expected,
             "NX729J data writes=123 errors=45 read_errors=67\n"
             "adsp st=0 err=-4 slave=-1 items=c aoss=d rsc=e tcs=-1\n"
             "wcn st=%d gdsc=0 off=0\n"
             "bt76-79 0 0 0 0\n"
             "wcn80-83 0 0 0 0  pcie94-96 0 0 0\n"
-            "fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1", stages[i]);
+            INACTIVE NO_RAILS, stages[i]);
         assert(n > 0 && (size_t)n < sizeof expected);
         check(expected, 0);
     }
@@ -107,6 +120,7 @@ int main(void) {
           "wcn st=2 gdsc=ffffffff off=ffffffff\n"
           "bt76-79 ffffffff ffffffff ffffffff ffffffff\n"
           "wcn80-83 ffffffff ffffffff ffffffff ffffffff  pcie94-96 ffffffff ffffffff ffffffff\n"
-          "fw st=-2147483648 err=-2147483648 dtb_kib=-2147483648 dsp_kib=-2147483648 lcx=-2147483648 lmx=-2147483648", 0);
+          "fw st=-2147483648 err=-2147483648 dtb_kib=-2147483648 dsp_kib=-2147483648 lcx=-2147483648 lmx=-2147483648\n"
+          "rails st=-1 err=-1 wcn=ffffffff guard=ffffffff pcie=ffffffff tcs0=-1", 0);
     return 0;
 }

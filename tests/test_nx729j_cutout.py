@@ -4,6 +4,7 @@ import mmap
 from pathlib import Path
 import runpy
 import struct
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -54,6 +55,18 @@ def layout(fat, tree):
 
 
 class CameraCutout(unittest.TestCase):
+    def test_macos_board_uses_confirmed_display_profile(self):
+        root = Path(__file__).resolve().parents[1]
+        board = tomllib.loads((root / "board.toml").read_text(encoding="utf-8"))
+        profile = board["os_overrides"]["macos-27.3-26C5035r"]
+        self.assertIn("adt.product.u32.partially-occluded-display", profile["remove"])
+        override = profile["adt"]["product"]["u32"]
+        self.assertEqual(override["artwork-device-subtype"], 0)
+        self.assertIs(type(override["artwork-device-subtype"]), int)
+        for name in ("partially-occluded-display", "oled-display", "has-round-cornered-mac-display"):
+            self.assertNotIn(name, override)
+        self.assertNotIn("artwork-device-subtype", board["adt"]["product"]["u32"])
+
     def setUp(self):
         flags = (OLED, ROUND, CUTOUT)
         fill = SIZE - len(synthetic_tree(flags))
