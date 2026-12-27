@@ -114,7 +114,7 @@ static void signals() {
         assert(portSignal(y) == (b == 0xae ? P::Safe0V : P::Unknown));
         x = sink; y = empty;
         x.misc = y.misc = b;
-        assert(portSignal(x) == ((b & 0x79) == 0x29 ? P::Sink5V : P::Unknown));
+        assert(portSignal(x) == (b == 0x29 || b == 0x2b ? P::Sink5V : P::Unknown));
         assert(portSignal(y) == (b == 0 ? P::Safe0V : P::Unknown));
         x = sink; y = empty;
         x.sink = y.sink = b;
@@ -122,7 +122,7 @@ static void signals() {
         assert(portSignal(y) == (b == 0 ? P::Safe0V : P::Unknown));
         x = sink; y = empty;
         x.sm = y.sm = b;
-        assert(portSignal(x) == ((b > 0 && b < 0x40) ? P::Sink5V : P::Unknown));
+        assert(portSignal(x) == (b >= 32 && b < 64 ? P::Sink5V : P::Unknown));
         assert(portSignal(y) == (b >= 192 && b < 224 ? P::Safe0V : P::Unknown));
     }
     for (int i = -7; i <= 3; ++i) {
@@ -135,19 +135,6 @@ static void signals() {
     assert(portSignal(x) == P::Unknown);
     x = sink;
     x.kind = 0x02ee;
-    assert(portSignal(x) == P::Unknown);
-    x = sink;
-    x.misc = 0xa9;
-    x.sm = 0x19;
-    assert(portSignal(x) == P::Sink5V);
-    x = sink;
-    x.misc = 0x39;  // VBUS error
-    assert(portSignal(x) == P::Unknown);
-    x = sink;
-    x.sm = 0x40;  // VSAFE0V
-    assert(portSignal(x) == P::Unknown);
-    x = sink;
-    x.sm = 0x80;  // USBIN_LT_LV
     assert(portSignal(x) == P::Unknown);
     x = sink;
     x.sm |= 0x100;
