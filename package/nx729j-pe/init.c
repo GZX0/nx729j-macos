@@ -271,15 +271,28 @@ static int gadget(void) {
     mkdir(G "/configs/c.1", 0700);
     mkdir(G "/functions/acm.usb0", 0700);
     mkdir(G "/functions/ecm.usb0", 0700);
+    mkdir(G "/functions/rndis.usb0", 0700);
+    mkdir(G "/os_desc", 0700);
+    mkdir(G "/os_desc/0x409", 0700);
+    mkdir(G "/functions/rndis.usb0/os_desc", 0700);
+    mkdir(G "/functions/rndis.usb0/os_desc/interface.rndis", 0700);
     if (put(G "/idVendor", "0x1d6b") || put(G "/idProduct", "0x0104") ||
         put(G "/bDeviceClass", "0xef") || put(G "/bDeviceSubClass", "2") ||
         put(G "/bDeviceProtocol", "1") ||
         put(G "/strings/0x409/product", "NX729J Linux PE") ||
         put(G "/strings/0x409/serialnumber", "NX729JPE") ||
         put(G "/functions/ecm.usb0/host_addr", "02:4e:58:50:45:01") ||
-        put(G "/functions/ecm.usb0/dev_addr", "02:4e:58:50:45:02")) return -1;
+        put(G "/functions/ecm.usb0/dev_addr", "02:4e:58:50:45:02") ||
+        put(G "/functions/rndis.usb0/host_addr", "02:4e:58:50:45:01") ||
+        put(G "/functions/rndis.usb0/dev_addr", "02:4e:58:50:45:02") ||
+        put(G "/os_desc/use", "1") || put(G "/os_desc/b_vendor_code", "0xcd") ||
+        put(G "/os_desc/qw_sign", "MSFT100") ||
+        put(G "/functions/rndis.usb0/os_desc/interface.rndis/compatible_id", "RNDIS") ||
+        put(G "/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id", "5162001")) return -1;
     if (symlink(G "/functions/acm.usb0", G "/configs/c.1/acm.usb0") && errno != EEXIST) return -1;
     if (symlink(G "/functions/ecm.usb0", G "/configs/c.1/ecm.usb0") && errno != EEXIST) return -1;
+    if (symlink(G "/functions/rndis.usb0", G "/configs/c.1/rndis.usb0") && errno != EEXIST) return -1;
+    if (symlink(G "/configs/c.1", G "/os_desc/0x409/c.1") && errno != EEXIST) return -1;
     DIR *d = opendir("/sys/class/udc");
     if (!d) return -1;
     int r = -1;
