@@ -488,8 +488,12 @@ class ShengWifiInterface : public IOEthernetInterface {
         }
         IOLog("ShengEthernet: AirPort ifnet filter attached to %s\n", getName());
         if (IOService *controller = getProvider()) {
-            char ifname[16];
-            snprintf(ifname, sizeof ifname, "%s%u", getNamePrefix(), getUnitNumber());
+            // Derive the name from the actual ifnet. IOService::getName() and
+            // the reserved IONetworkInterface unit are registry hints, while
+            // CoreWiFi's lookup key is the BSD name attached to this ifnet.
+            char ifname[16] = {};
+            snprintf(ifname, sizeof ifname, "%s%u", ifnet_name(ifp),
+                     static_cast<unsigned>(ifnet_unit(ifp)));
             controller->setProperty("IOInterfaceName", ifname);
             controller->setProperty("IOInterfaceNamePrefix", getNamePrefix());
             controller->setProperty("IO80211InterfaceRole", "Infrastructure");
@@ -598,12 +602,15 @@ public:
         }
         return result;
     }
-    void free() override {
+    void stop(IOService *provider) override {
         if (airportFilter) {
             interface_filter_t filter = airportFilter;
             airportFilter = nullptr;
             iflt_detach(filter);
         }
+        IOEthernetInterface::stop(provider);
+    }
+    void free() override {
         IOEthernetInterface::free();
     }
 };
