@@ -644,6 +644,12 @@ bool ShengEthernet::start(IOService *provider)
         interface->setProperty("IOClassNameOverride", "IO80211P2PInterface");
         interface->setProperty("IO80211VirtualInterfaceRole", "AirLink");
     } else {
+        // The controller override makes the hardware-port list say Wi-Fi,
+        // while networksetup's AirPort power path classifies the interface
+        // object itself.  Mark the normal interface as IO80211 too, so the
+        // Wi-Fi service is not treated as an Ethernet-only service whose
+        // radio is permanently disabled.
+        interface->setProperty("IOClassNameOverride", "IO80211Interface");
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
