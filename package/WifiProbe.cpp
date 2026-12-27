@@ -143,6 +143,7 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_
 // window. The mapping is borrowed only for this synchronous call.
 #if defined(NX729J_ACM)
 extern "C" void nx729j_begin_acm(uintptr_t);
+extern "C" void nx729j_usb_readonly_preflight(void);
 static void nx729j_acm_late(void *context, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx_acm_late");
     // Let DarwinBoot finish display handoff and let launchd establish the
@@ -150,6 +151,14 @@ static void nx729j_acm_late(void *context, wait_result_t) {
     // retained by NativeUfs for the life of this boot.
     IOSleep(30000);
     nx729j_begin_acm(reinterpret_cast<uintptr_t>(context));
+    thread_terminate(current_thread());
+}
+static void nx729j_usb_preflight_late(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nx_usb_preflight");
+    // Keep the probe after DarwinBoot's display handoff.  It maps only
+    // read-only GCC/TCSR/DWC3 windows and never owns SMMU or DWC3 state.
+    IOSleep(30000);
+    nx729j_usb_readonly_preflight();
     thread_terminate(current_thread());
 }
 #endif
@@ -160,7 +169,12 @@ extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
     if (!__atomic_compare_exchange_n(&nxEarlyScan, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return;
     nxEarlyUsb.state = -1;
-    if (base && !(base & 4095) && sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock) {
+    unsigned preflight = 0;
+    const bool readonly_preflight = PE_parse_boot_argn("nx-acm-preflight", &preflight, sizeof preflight) &&
+                                    preflight == 1;
+    // The HS preflight intentionally avoids even the inherited SMMU scan.
+    // A normal ACM boot keeps the historical read-only selection below.
+    if (!readonly_preflight && base && !(base & 4095) && sm8550_apps_smmu_lock && sm8550_apps_smmu_unlock) {
         AppsSmmuLock guard;
         if (guard.ready()) {
             nxEarlyUsb = nx_usb::dma::selectStream([&](uint32_t off, uint32_t &word) {
@@ -175,15 +189,24 @@ extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
     // The early sample conveys no ownership. Defer all DWC3/SMMU work until
     // after display handoff. Starting a controller during UFS publication
     // can starve the GOP transition even when the later checks reject VBUS.
-    unsigned early = 0;
-    if (PE_parse_boot_argn("nx-acm-early", &early, sizeof early) && early == 1) {
-        nx729j_begin_acm(base);
-    } else {
-        static unsigned scheduled;
-        if (!__atomic_exchange_n(&scheduled, 1u, __ATOMIC_ACQ_REL)) {
+    if (readonly_preflight) {
+        static unsigned preflight_scheduled;
+        if (!__atomic_exchange_n(&preflight_scheduled, 1u, __ATOMIC_ACQ_REL)) {
             thread_t thread = nullptr;
-            if (kernel_thread_start(nx729j_acm_late, reinterpret_cast<void *>(base), &thread) == KERN_SUCCESS)
+            if (kernel_thread_start(nx729j_usb_preflight_late, nullptr, &thread) == KERN_SUCCESS)
                 thread_deallocate(thread);
+        }
+    } else {
+        unsigned early = 0;
+        if (PE_parse_boot_argn("nx-acm-early", &early, sizeof early) && early == 1) {
+            nx729j_begin_acm(base);
+        } else {
+            static unsigned scheduled;
+            if (!__atomic_exchange_n(&scheduled, 1u, __ATOMIC_ACQ_REL)) {
+                thread_t thread = nullptr;
+                if (kernel_thread_start(nx729j_acm_late, reinterpret_cast<void *>(base), &thread) == KERN_SUCCESS)
+                    thread_deallocate(thread);
+            }
         }
     }
 #endif

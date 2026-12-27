@@ -87,6 +87,18 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
             self.assertTrue({"data-persist=0", "native-ufs-probe=13",
                              f"native-ufs-stats-delay={delay}"} <= args)
 
+    def test_usb_hs_preflight_menu_is_read_only(self):
+        result = self.tools["console_menu"](self.raw, None, False, False,
+                                             nx_usb_preflight=True)
+        entries = tomllib.loads(result.decode())["entry"]
+        self.assertEqual(entries[0]["title"], "macOS - USB HS preflight")
+        args = set(entries[0]["args"].split())
+        self.assertTrue({"nx-acm-preflight=1", "nx-kiwi=0", "wifi=0", "usb=0",
+                         "native-ufs-root=1", "data-persist=2"} <= args)
+        self.assertFalse(any(a.startswith(("nx-acm=", "nx-acm-early=", "nx-rails="))
+                             for a in args))
+        self.assertEqual(entries[-1]["action"], "shutdown")
+
     def test_short_fat_extent(self):
         with self.assertRaisesRegex(ValueError, "menu needs"):
             self.tools["console_menu"](self.raw.rstrip(), None, False, False)

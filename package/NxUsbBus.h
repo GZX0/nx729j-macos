@@ -31,6 +31,41 @@ bool acmProfile(Parse read) {
     return true;
 }
 
+// Linux v6.18's NX729J minimal device tree selects
+// `dr_mode = "peripheral"` and `maximum-speed = "high-speed"` while
+// deleting `usb-role-switch`.  This profile is the corresponding read-only
+// kernel probe.  It deliberately does not request an Apps-SMMU stream, a
+// DWC3 RUN_STOP transition, or the SuperSpeed glue path.  The probe only
+// samples the inherited controller through nxObserveUsb(false), then leaves
+// the firmware's state untouched.
+template<class Parse>
+bool usbPreflightProfile(Parse read) {
+    struct Arg { const char *name; unsigned value; };
+    constexpr Arg required[] = {
+        {"nx-acm-preflight",1}, {"wifi",0}, {"nx-kiwi",0}, {"nx-panel",2},
+        {"native-ufs-root",1}, {"data-persist",2}, {"native-ufs-coherent",0},
+        {"dpu-scanout",0}, {"sheng-video",0}, {"usb",0},
+        {"platform-sleep",0}, {"adsp",0}, {"audio",0}, {"cam",0},
+        {"board-clock",0}, {"cpufreq",0}
+    };
+    for (const auto &a : required) {
+        unsigned v = 0;
+        if (!read(a.name, v) || a.value != v) return false;
+    }
+    // A preflight must never fall through to the DMA ACM owner.  Treat an
+    // absent nx-acm switch as the normal case and reject an explicit enable.
+    unsigned acm = 0;
+    if (read("nx-acm", acm) && acm) return false;
+    constexpr const char *excluded[] = {"nx-rails", "data-reset", "dpu", "bluetooth",
+                                        "fingerprint", "keyboard", "native-ufs-probe",
+                                        "awdl", "battery", "nx-rsc-owner", "nx-acm-early"};
+    for (auto key : excluded) {
+        unsigned v = 0;
+        if (read(key, v) && v) return false;
+    }
+    return true;
+}
+
 // Platform supplies the exclusive, single-attempt A17 boot handoff, two
 // pinned descriptors, strict identity checks and the APPS lock. Only
 // the addresses selected here can make it to an MMIO write.

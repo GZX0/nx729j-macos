@@ -313,6 +313,14 @@ python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FI
 
 #### USB 串口与 SSH
 
+##### Linux v6.18 高速设备模式预检
+
+Linux v6.18 的 [NX729J 最小设备树](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/qcom/sm8550-nubia-nx729j-min.dts) 对 `usb_1` 删除 `usb-role-switch`，固定 `dr_mode = "peripheral"` 并设置 `maximum-speed = "high-speed"`，只保留 `usb_1_hsphy` 的 EUSB2 中继器。对应的 [DWC3 Qualcomm glue](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/dwc3/dwc3-qcom.c) 先准备时钟和 USB2 PHY，再由 DWC3 核心发布设备角色。这个证据支持先做只读预检，不能证明当前固件可以安全取得 DMA 或启动控制器。
+
+源码新增 `nx-acm-preflight=1` 入口。它在显示交接后延迟 30 秒调用 `nxObserveUsb(false)`，只读 GCC、TCSR 和 DWC3 身份/空闲状态，禁止 SuperSpeed glue 读取、Apps-SMMU 租约、端点命令和 `DCTL.RUN_STOP` 写入。预检使用 `usbPreflightProfile`，要求 `wifi=0`、`nx-kiwi=0`、`usb=0`、`native-ufs-root=1` 和现有 Data 保留参数，并拒绝同时启用 `nx-acm`。菜单生成器可用 `--pe-nx-acm-preflight` 生成第 1 项 `macOS - USB HS preflight`，第 2 项保留文字控制台。报告仍通过 `sysctl kern.rm8` 的 `usb st=...` 行读取。
+
+该模式不能枚举串口，也不会修改 USB 状态。只有预检确认 USB2 核心处于设备模式且停机，后续才适合单独评估 HS-only ACM。它不会替代当前 `macOS - USB serial` 实验项。
+
 [51967209616](https://github.com/GZX0/nx729j-macos/actions/runs/51967209616) 已在 macOS 15 完成 XNU 编译，源码 [06628c3](https://github.com/GZX0/nx729j-macos/commit/06628c3a405cae3c9d2e04cc2242ddd69fde434b)。本地重打包通过解包比对。相对实测 Wire 版，仅内核、第二项菜单和 net 文件内容变化，保留原始固件、设备树、Data 种子、Adreno 740 固件和其余附加文件。镜像绑定当前安装，不应跨设备刷写。Windows 的 `--report` 来自 [b3d230e](https://github.com/GZX0/nx729j-macos/commit/b3d230eb2042d3efce4cad6328bf8bb556ec39b6)，可用于该镜像。后续无线采样 [593d7c3](https://github.com/GZX0/nx729j-macos/commit/593d7c32bd657f6648a804c1091299f5d7ef621c) 仅在主机及交叉编译环境中验证。分支共通过 190 项本地测试。
 
 **实验入口为第 2 项 `macOS - USB serial`。** 请连接可信的 Windows 电脑，使用能传数据的 USB 线，开机前接好。第 1、3 项保留原有启动参数。保留系统卷、Data 和已安装账户，不初始化。该模式不启用无线、OTG 或 USB 网络。驱动失败可能卡住或黑屏，先保留可进桌面的 Wire 镜像。

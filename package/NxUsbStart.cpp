@@ -14,6 +14,10 @@
 
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
+// Implemented by WifiProbe.cpp.  The preflight wrapper calls the existing
+// read-only DWC3 handoff sampler with wire=false, so it never maps SMMU or
+// SuperSpeed glue registers and never emits a controller write.
+extern void nxObserveUsb(bool wire);
 // No PAs, serial data, account names or host identifiers in the report.
 extern "C" { volatile int32_t nx_acm_status[7]; }
 extern "C" volatile int32_t nx_typec[7];
@@ -196,4 +200,18 @@ extern "C" void nx729j_begin_acm(uintptr_t base) {
     // failure. This includes the two 32 KiB character device buffers.
     alignas(Controller) static uint8_t storage[sizeof(Controller)];
     (new (storage) Controller{})->start(base);
+}
+
+extern "C" void nx729j_usb_readonly_preflight(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("nx-acm-preflight", &mode, sizeof mode) || mode != 1)
+        return;
+    if (!nx_usb::usbPreflightProfile([](const char *key, unsigned &n) {
+            return PE_parse_boot_argn(key, &n, sizeof n);
+        })) return;
+    // This uses only NxUsbHandoff::sample through nxObserveUsb(false).  The
+    // Linux v6.18 minimal DTS selects high-speed peripheral mode, so no
+    // SuperSpeed pair transition, Apps-SMMU lease, or DCTL RUN_STOP write is
+    // appropriate for this first hardware check.
+    nxObserveUsb(false);
 }

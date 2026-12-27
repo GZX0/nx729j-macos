@@ -442,8 +442,10 @@ def console_menu(raw, title, direct, manual, *, install=False, trace=False, shim
                  no_camera=False, timesync=False, metal=False, one_ring=False, cpu_tables=False, nx_gpu=False,
                  nx_touch=False, nx_wcn=False, nx_screen=False, nx_keys=False, nx_fence=False,
                  nx_landscape=False, nx_hardware=False, nx_preflight=False, nx_rails=False, nx_kiwi=False,
-                 nx_spmi=False, nx_link=False, nx_wire=False, nx_acm=False):
+                 nx_spmi=False, nx_link=False, nx_wire=False, nx_acm=False,
+                 nx_usb_preflight=False):
     require(not nx_acm or nx_wire, "USB ACM requires Wire")
+    require(not (nx_acm and nx_usb_preflight), "USB ACM and HS preflight are mutually exclusive")
     require(not nx_wire or nx_link, "Wire requires Link")
     require(not nx_link or nx_spmi, "Link requires SPMI")
     require(not nx_spmi or nx_kiwi, "SPMI requires Kiwi")
@@ -569,6 +571,23 @@ autoload=false
         for delay in (3, 12):
             entries.append((f"stats{delay}", f"UFS stop {delay}s",
                             f"{BASE} {LIMITS} native-ufs-probe=13 native-ufs-stats-delay={delay}"))
+    if nx_usb_preflight:
+        # Linux v6.18's NX729J minimal DTS uses a fixed peripheral role and
+        # maximum-speed = "high-speed".  Keep this entry read-only.  It is
+        # deliberately separate from nx-acm=1, which owns SMMU/DWC3 DMA.
+        tokens = boot.split()
+        for i, token in enumerate(tokens):
+            if token.startswith("nx-kiwi="):
+                tokens[i] = "nx-kiwi=0"
+        if not any(t.startswith("nx-kiwi=") for t in tokens):
+            tokens.append("nx-kiwi=0")
+        # DarwinBoot has a 1000-byte argument budget.  These optional
+        # diagnostics are unrelated to a read-only USB handoff and are the
+        # first three removed when the existing profile is near that limit.
+        tokens = [t for t in tokens if t not in {"ci-mps=0", "als=0", "gpu-dcvs=0"}]
+        tokens.append("nx-acm-preflight=1")
+        entries = [("xnu", "macOS - USB HS preflight", " ".join(tokens)),
+                   ("text", "macOS - text console", boot)]
     if nx_preflight:
         ident, label, cmd = entries[1]
         tokens = cmd.split()
@@ -703,6 +722,8 @@ def main():
                             help="SPMI plus a read-only USB handoff sample, no controller activation or RF")
     comparison.add_argument("--pe-nx-acm", type=Path, metavar="MBN",
                             help="opt in to the NX729J device-only USB serial port on the large entry")
+    comparison.add_argument("--pe-nx-acm-preflight", action="store_true",
+                            help="add a delayed read-only USB high-speed peripheral preflight entry")
     comparison.add_argument("--pe-nx-wire", type=Path, metavar="MBN",
                             help="Link plus S4G, GPIO3, USB FIFOs and SID 0x40 checks without enabling DMA or RF")
     comparison.add_argument("--pe-nx-wcn", type=Path, metavar="MBN",
@@ -767,7 +788,7 @@ def main():
     result = bytearray(arm[:prefix])
     builder = menu
     shim = args.shim_only or args.snapshot or args.timing or args.window
-    if args.console or args.install or args.trace or shim:
+    if args.console or args.install or args.trace or shim or args.pe_nx_acm_preflight:
         builder = partial(console_menu, install=args.install, trace=args.trace,
                           shim=shim, snapshot=args.snapshot, timing=args.timing, window=args.window,
                           watchdog=bool(args.watchdog), irq=args.irq, progress=args.progress, pe_log=args.pe_log,
@@ -780,7 +801,8 @@ def main():
                           nx_hardware=bool(args.pe_nx_hardware), nx_preflight=bool(args.pe_nx_preflight),
                           nx_rails=bool(args.pe_nx_rails), nx_kiwi=bool(args.pe_nx_kiwi),
                           nx_spmi=bool(args.pe_nx_spmi), nx_link=bool(args.pe_nx_link),
-                          nx_wire=bool(args.pe_nx_wire), nx_acm=bool(args.pe_nx_acm))
+                          nx_wire=bool(args.pe_nx_wire), nx_acm=bool(args.pe_nx_acm),
+                          nx_usb_preflight=args.pe_nx_acm_preflight)
     payload = arm[prefix:]
     if args.watchdog:
         kernel = args.watchdog.read_bytes()
@@ -847,6 +869,10 @@ def main():
                                                b"_nx_acm_status\0", b"acm st=%d sid=%d iso=",
                                                b"_nx729j_scan_usb_smmu\0", b"nx_acm\0", b"NX729JACM")),
                     "missing NX729J USB serial implementation")
+        if args.pe_nx_acm_preflight:
+            require(all(k in kernel for k in (b"nx-acm-preflight\0", b"_nx729j_usb_readonly_preflight\0",
+                                               b"nxObserveUsb")),
+                    "missing NX729J USB HS preflight implementation")
         if args.pe_nx_wire:
             require(all(k in kernel for k in (b"_nx_usb_wire\0", b"_sm8550_apps_smmu_lock\0",
                                                b"_sm8550_apps_smmu_unlock\0", b"s4g first=%x second=%x checks=",
