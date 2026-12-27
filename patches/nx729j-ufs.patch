@@ -50,11 +50,12 @@
      if (read(0xc00 + 4 * p.slot) != p.bank) return "SMMU stream context readback";
 --- a/NativeUfs.cpp
 +++ b/NativeUfs.cpp
-@@ -48,2 +48,3 @@
+@@ -48,2 +48,4 @@
  #include "SmmuTakeover.h"
 +extern "C" void nx729j_scan_usb_smmu (uintptr_t) __attribute__((weak_import));
++extern "C" void nx729j_wifi_smmu (uintptr_t) __attribute__((weak_import));
  #include "WriteBooster.h"
-@@ -105,9 +106,2 @@
+@@ -105,9 +107,2 @@
 
 -// A context bank's output address size (TCR2 PASize) as the SMMU supports it: IDR2 OAS (bits 7:4), same encoding
 -// (0 32-bit, 1 36-bit, 2 40-bit, 3 42-bit, 4 44-bit, 5 48-bit), at most 48-bit (upstream ShengUfs PR #11).
@@ -64,7 +65,7 @@
 -  return oas < 5 ? oas : 5;
 -}
  static void write32 (uintptr_t base, unsigned offset, uint32_t value)
-@@ -1639,131 +1633,11 @@
+@@ -1639,131 +1634,14 @@
    gHost.smmu = gHost.smmuMap->getVirtualAddress ();
 -  // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
 -  // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
@@ -198,10 +199,13 @@
 +  // NX729J never installs a temporary bypass for the radio during
 +  // storage startup. The board's Apps SMMU lacks ATOS. Keep the legacy
 +  // extra-stream exports unready regardless of the wifi boot argument.
-+  // Use the same early access window as UFS. A later thread may hang
-+  // on the first stream match register. This scan cannot reserve a slot.
++  // Only the dedicated early callback can configure an independent
++  // translated stream. A later SMR access from the worker may hang.
 +  uint32_t wifi = 0, kiwi = 0;
-+  if (nx729j_scan_usb_smmu && PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi == 1 &&
++  PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi));
++  if (wifi == 5 && nx729j_wifi_smmu)
++    nx729j_wifi_smmu (gHost.smmu);
++  if (wifi == 1 && nx729j_scan_usb_smmu &&
 +      PE_parse_boot_argn ("nx-kiwi", &kiwi, sizeof (kiwi)) && kiwi == 4)
 +    nx729j_scan_usb_smmu (gHost.smmu);
    // The display's streams (dpu=2 or more, or dpu-scanout), read here for the same reason: what the boot loader left for 0x1c00 and 0x1c02 (`iommus =

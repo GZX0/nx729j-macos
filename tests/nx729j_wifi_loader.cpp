@@ -8,6 +8,7 @@ static unsigned sleeps;
 static void IOSleep(unsigned milliseconds) { assert(milliseconds == 500); ++sleeps; }
 static int macFile(const uint8_t **, size_t *) { return -1; }
 static void IOLog(const char *, ...) {}
+static void native_wifi_logf(int, const char *, ...) {}
 #include "Callbacks.inc"
 extern "C" int request(unsigned fault, const NxWifiCaps *caps);
 extern "C" int fetch(int board, int transfer_error);

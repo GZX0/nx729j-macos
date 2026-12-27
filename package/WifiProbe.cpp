@@ -33,6 +33,11 @@
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
+#include "NxWifiStream.h"
+#include <vm/memory_types.h>
+extern "C" unsigned int pmap_cache_attributes(unsigned int);
+extern "C" vm_offset_t ml_vtophys(vm_offset_t);
+extern "C" { volatile int32_t nx_wifi_dma_status; }
 uint32_t nx_usb::ObserverGuard::state = 0;
 #endif
 #include <string.h>
@@ -243,6 +248,12 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIO
 }
 void release(Window &w) {if (w.map) w.map->release(); w = {};}
 
+#if defined(NX729J_WCN) && NX729J_WCN
+} // namespace
+#include "NxWifiAttach.inc"
+namespace {
+#endif
+
 // TLMM pin config: pull in bits 0-1 (1 down, 3 up), function in 2-5, drive (mA / 2 - 1) in 6-8, output enable bit 9; io bit 1 drives
 void setPin(volatile uint32_t *tlmm, unsigned pin, uint32_t config, int level) {
     if (level >= 0) tlmm[(pin * 0x1000 + 4) / 4] = level ? 2u : 0u;
@@ -446,7 +457,25 @@ int powerRails(bool shared, bool pcie, bool on = true) {
     native_wifi_stats[21] = r[0];
     // the done interrupt of the active TCSs stays enabled, as the RSC driver leaves it: the latch in the status register needs it.
     // [26] the DRV's TCS configuration register (TCS count per DRV, commands per TCS), [27] the interrupt enable register afterwards, [28] the DRV id
+#if defined(NX729J_WCN) && NX729J_WCN
+    // Goodix polls TCS2 with its IRQ masked. Never unmask it (or
+    // acknowledge its IRQ) while enabling the TCS0 completion latch.
+    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) {release(rsc); return -4;}
+    {
+        AppsSmmuLock owner;
+        if (!owner.ready() || !(r[(kRscTcs + layout.status) / 4] & 1u) ||
+            r[(kRscTcs + layout.cmd_enable) / 4] || (r[(kRscTcs + layout.irq_status) / 4] & 1u)) {
+            release(rsc); return -4;
+        }
+        const uint32_t mask = r[kRscTcs / 4];
+        if (mask & ~7u) {release(rsc); return -4;}
+        if (!(mask & 1u)) r[kRscTcs / 4] = mask | 1u;
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (r[kRscTcs / 4] != (mask | 1u)) {release(rsc); return -4;}
+    }
+#else
     r[kRscTcs / 4] = 7u;
+#endif
     __asm__ volatile("dsb sy" ::: "memory");
     native_wifi_stats[26] = r[0x0c / 4];
     native_wifi_stats[27] = r[kRscTcs / 4];
@@ -810,10 +839,20 @@ void endpointLinkSetup(uint64_t sinkAddress) {
 constexpr unsigned kArenaBlocks = 32768;
 struct Arena {uint8_t *va; uint64_t iova; size_t bytes; struct Block {uint32_t off, size; bool used;} *blocks; unsigned count; size_t used, peak; unsigned failures;} gArena;
 bool arenaInit() {
-    if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || !native_ufs_extra_bytes) return false;
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (nx_wcn_dma::requested()) {
+        if (!nx_wcn_dma::ready()) return false;
+        gArena.va = nx_wcn_dma::data.va;
+        gArena.iova = nx_wifi::dmaBase;
+        gArena.bytes = nx_wcn_dma::bytes;
+    } else
+#endif
+    {
+        if (&native_ufs_extra_va == nullptr || !native_ufs_extra_va || !native_ufs_extra_bytes) return false;
+        gArena.va = native_ufs_extra_va; gArena.iova = native_ufs_extra_iova; gArena.bytes = native_ufs_extra_bytes;
+    }
     if (!gArena.blocks) gArena.blocks = static_cast<Arena::Block *>(IOMallocData(kArenaBlocks * sizeof(Arena::Block)));
     if (!gArena.blocks) return false;
-    gArena.va = native_ufs_extra_va; gArena.iova = native_ufs_extra_iova; gArena.bytes = native_ufs_extra_bytes;
     gArena.blocks[0] = {4096, (uint32_t)(gArena.bytes - 4096), false}; gArena.count = 1;   // the first page is the interrupt sink
     gArena.used = gArena.peak = 4096; gArena.failures = 0;
     bzero(gArena.va, gArena.bytes);
@@ -1122,9 +1161,10 @@ void hFree(void *q) {
 }
 void *pDmaAlloc(size_t n, uint64_t *bus) {return arenaAlloc(n, bus);}
 void pDmaFree(size_t, void *p, uint64_t) {arenaFree(p);}
-uint64_t pDmaMap(void *p, size_t, int) {
-    if ((uint8_t *)p < gArena.va || (uint8_t *)p >= gArena.va + gArena.bytes) return 0;
-    return gArena.iova + ((uint8_t *)p - gArena.va);
+uint64_t pDmaMap(void *p, size_t length, int) {
+    const uintptr_t off = uintptr_t(p) - uintptr_t(gArena.va);
+    if (!gArena.va || off >= gArena.bytes || length > gArena.bytes - off) return 0;
+    return gArena.iova + off;
 }
 void pDmaSync(uint64_t, size_t, int) {}
 
@@ -1136,6 +1176,8 @@ extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t bo
     const bool accepted = nxLoader.accept({chip, family, board, soc});
     IOLog("NXWCN target chip=%x family=%x board=%x soc=%x matched=%u\n",
           chip, family, board, soc, unsigned(accepted));
+    native_wifi_logf(accepted ? 6 : 3, "NXWCN chip=%x family=%x board=%x soc=%x matched=%u",
+                     chip, family, board, soc, unsigned(accepted));
     return accepted ? 0 : -1;
 }
 // Only the dedicated SPMI profile issues observer read commands. Unlike
@@ -1572,7 +1614,7 @@ int controlStart() {
 void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     volatile uint32_t *st = native_wifi_mhi;
     if (!arenaInit()) {st[0] = (uint32_t)-11; return;}
-    pLog(6, native_ufs_extra_uncached ? "wifi: DMA window mapped uncached" : "wifi: DMA window mapped cached (no second mapping)");
+    pLog(6, &native_ufs_extra_uncached && native_ufs_extra_uncached ? "wifi: DMA window mapped uncached" : "wifi: DMA window mapped cached (no second mapping)");
     uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics);
     // log-wifi=1: what reading the window costs the CPU next to ordinary memory. Every received frame is read out of the window once
     // (the copy into the stack's buffer), and the driver reads its descriptors and headers there.
@@ -1904,10 +1946,14 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
     if (c[0] != 0x110717cb || !nxLoader.identify(c[0], chipRead(m, 0x1b00000))) {
         native_wifi_mhi[0] = uint32_t(-13); release(bar); return;
     }
-    // A17 PCIe0 CNSS, RID 0x100 / SID 0x1401. Require an actually
-    // completed hardware sweep on the legacy route. Never synthesize
-    // successful ATOS counts from the CPU table readback.
-    if (&native_ufs_extra_stream == nullptr ||
+    // The dedicated NX729J route cannot fall back to a legacy buffer,
+    // and is only for the ath12k arena. The legacy route still requires
+    // a successful hardware sweep. Never synthesize ATOS counts.
+    if (nx_wcn_dma::requested()) {
+        if (level5 != 5 || !nx_wcn_dma::ready()) {
+            native_wifi_mhi[0] = uint32_t(-11); release(bar); return;
+        }
+    } else if (&native_ufs_extra_stream == nullptr ||
         !(__atomic_load_n(&native_ufs_extra_stream, __ATOMIC_ACQUIRE) & (1u << 31)) ||
         &native_ufs_extra_va == nullptr || !native_ufs_extra_va || &native_ufs_extra_bytes == nullptr ||
         &native_ufs_extra_iova == nullptr || !nx_wifi::validWindow(native_ufs_extra_iova, native_ufs_extra_bytes) ||
@@ -1916,6 +1962,7 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
         native_ufs_extra_atos[1] || native_ufs_extra_atos[2] || native_ufs_extra_atos[3]) {
         native_wifi_mhi[0] = uint32_t(-11); release(bar); return;
     }
+    if (c[0] != 0x110717cb || (c[1] & 6) != 2) {ep[0] = uint32_t(-5); release(bar); return;}
     c[1] = (c[1] & 0xffffu) | 6u;
     if ((c[1] & 6) != 6) {ep[0] = uint32_t(-5); release(bar); return;}
     ep[3] = c[1];
@@ -2070,6 +2117,12 @@ void bringUp(Window &gcc, Window &tlmm) {
         f[(0x2000 + 4 * hash) / 4] = 0x100u << 16 | 1u << 8;   // requester 0 hashes to entry 0 with offset 0: the zeroed word already says that
         __asm__ volatile("dsb sy" ::: "memory");
         native_wifi_pon[10] = hash | f[0x2c00 / 4] << 8 | (f[(0x2000 + 4 * hash) / 4] != 0) << 31;   // hash, bypass register, entry written
+#if defined(NX729J_WCN) && NX729J_WCN
+        if ((f[0x2c00 / 4] & 1) || f[(0x2000 + 4 * hash) / 4] != ((0x100u << 16) | (1u << 8))) {
+            native_wifi_stats[0] = uint32_t(-19);
+            release(dbi); release(parf); return;
+        }
+#endif
     }
 
     // qcom_pcie_post_init_2_7_0 and the root port's bus numbers and command (dw_pcie_setup_rc)
@@ -2250,6 +2303,22 @@ void nxWcnThread(void *, wait_result_t) {
 
 [[maybe_unused]] void wifiThread(void *arg, wait_result_t) {
     thread_set_thread_name(current_thread(), "wifi");
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (nx_wcn_dma::requested()) {
+        // The display worker can run before native storage. Do not power
+        // PCIe while the synchronous handoff is checking the idle domains.
+        for (unsigned i = 0; i < 300; ++i) {
+            const int state = __atomic_load_n(&nx_wifi_dma_status, __ATOMIC_ACQUIRE);
+            if (state < 0 || state == 2) break;
+            IOSleep(50);
+        }
+        if (!nx_wcn_dma::ready()) {
+            native_wifi_mhi[0] = uint32_t(-11);
+            native_wifi_stats[0] = uint32_t(-20);
+            return;
+        }
+    }
+#endif
     publishMac();
     Window gcc = {}, tlmm = {}, parf = {}, dbi = {};
     if (!mapWindow(gcc, kGcc, 0x80000) || !mapWindow(tlmm, kTlmm, 0x60000)) {native_wifi_stats[0] = -1; release(gcc); release(tlmm); return;}

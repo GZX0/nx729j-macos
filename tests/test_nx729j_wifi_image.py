@@ -1,0 +1,60 @@
+"""Wi-Fi boot image repacking tests using synthetic files only."""
+from pathlib import Path
+import runpy
+import struct
+import tempfile
+import tomllib
+import unittest
+
+
+pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-wifi-image.py"))
+
+
+class WifiImage(unittest.TestCase):
+    def test_reject_unrecognized_base(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            source, target = root / "wrong.img", root / "out.img"
+            source.write_bytes(bytes(4096))
+            with self.assertRaisesRegex(ValueError, "unexpected build"):
+                pack["build"](source, root / "kernel.out", target)
+            self.assertFalse(target.exists())
+
+    def test_cycle_crosslink_bounds_and_length(self):
+        end = pack["END"]
+        for bad, count in [([3, 2], 2), ([end, 2], 1), ([3, end, 3], 2), ([5], 1),
+                           ([0], 1), ([3, end], 1), ([end], 2)]:
+            with self.assertRaises(ValueError):
+                pack["chain"]([end, end, *bad], 2, count * 2048)
+
+    def test_fragmented_resize_and_fsinfo(self):
+        offset, end, kernel = pack["offset"], pack["END"], pack["KERNEL"]
+        links = [end, end, end, end, end, end, 8, end, end, 0, end, 0]
+        raw = bytearray(offset(len(links)))
+        pos, name = kernel
+        raw[pos:pos + len(name)] = name
+        struct.pack_into("<HI", raw, pos + 26, 6, 4096)
+        raw[offset(7):offset(8)] = b"X" * 2048
+        for data, cells, free in [(b"Y" * 8000, [6, 8, 9, 11], 0), (b"Z" * 20, [6], 3)]:
+            old, _ = pack["read_file"](raw, links, kernel)
+            pack["replace_file"](raw, links, kernel, old, data)
+            self.assertEqual(pack["read_file"](raw, links, kernel), (cells, data))
+            self.assertEqual(raw[offset(7):offset(8)], b"X" * 2048)
+            for table in pack["FAT"]:
+                self.assertEqual(struct.unpack_from("<12I", raw, table), tuple(links))
+            self.assertEqual(struct.unpack_from("<II", raw, 1000), (free, 8 if free else 0xffffffff))
+        self.assertFalse(any(raw[offset(8):offset(10)]))
+
+    def test_record_only(self):
+        header = '[boot]\ntimeout=-1\nfallback_timeout=120\ndefault="shutdown"\n'
+        entry = ('[[entry]]\nid="{0}"\ntitle="{0}"\ntype="xnu"\npath="Payloads/kernel.macho"\n'
+                 'initrd="Payloads/scratch-data.img"\nargs="data-persist=2 wifi={1}"\n')
+        raw = (header + entry.format("xnu", "0") + entry.format("record", "5 nx-wcn-power=1")
+               + entry.format("native", "0") + '[[entry]]\nid="shutdown"\naction="shutdown"\n')
+        expected = tomllib.loads(raw)
+        expected["entry"][1].update(title="macOS - WCN7850",
+                                    args="data-persist=2 wifi=5 nx-wcn-power=1 sheng-video=0 nx-dma=1 log-wifi=1")
+        self.assertEqual(tomllib.loads(pack["edit_menu"](raw.encode()).decode()), expected)
+        for bad in ("wifi=1", "wifi=5 wifi=5", "wifi=5 data-reset=1", "wifi=5 " + "x" * 999):
+            with self.assertRaises(ValueError):
+                pack["edit_menu"](raw.replace("wifi=5", bad).encode())

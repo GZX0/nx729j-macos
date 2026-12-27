@@ -721,6 +721,35 @@ SYSCTL_PROC(_kern, OID_AUTO, rm8, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 
 #endif
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile int32_t nx_wifi_dma_status __attribute__((weak_import));
+extern volatile uint32_t native_wifi_ep[16] __attribute__((weak_import));
+extern volatile uint32_t native_wifi_pmic[24 + 2 * 2 * 112] __attribute__((weak_import));
+// Short, read-only status for the on-screen keyboard. No live bus reads,
+// physical addresses, account details or wireless network identifiers.
+static int nx_wcn_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&nx_wifi_dma_status || !&native_wifi_stats || !&native_wifi_ep ||
+      !&native_wifi_mhi || !&native_wifi_pmic || !&nw_wifi_stats) return ENOTSUP;
+  char text[320];
+  static const char fmt[] BDE_DC =
+      "dma=%d st=%d ep=%08x bar=%d mhi=%d nw=%u err=%d scans=%u bss=%u frames=%u\n"
+      "clk=%x rails=%x rsc=%d gpio3=%x enabled=%x";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  const int n = snprintf(text, sizeof text, fmt, __atomic_load_n(&nx_wifi_dma_status, __ATOMIC_ACQUIRE),
+      (int)native_wifi_stats[0], native_wifi_stats[15], (int)native_wifi_ep[0], (int)native_wifi_mhi[0],
+      nw_wifi_stats.stage, nw_wifi_stats.last_err, nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
+      nw_wifi_stats.frames, native_wifi_stats[11], native_wifi_stats[20], (int)native_wifi_stats[21],
+      native_wifi_pmic[10], native_wifi_pmic[22] & 63);
+#pragma clang diagnostic pop
+  if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_wcn[] BDE_DC = "NX729J Wi-Fi startup state";
+SYSCTL_PROC(_kern, OID_AUTO, wcn, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_wcn_status, "A", d_wcn);
+#endif
 extern char native_wifi_note[128][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
 extern volatile uint32_t native_wifi_text_n __attribute__((weak_import));

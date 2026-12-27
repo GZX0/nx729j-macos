@@ -13,6 +13,11 @@ static uint32_t atu[0x400 / 4], cfg[16], dbi[16], mmio[0x20000 / 4];
 static uint32_t mask, version, level, mappedBytes;
 static unsigned maps, releases, reads, stackCalls, mhiCalls;
 static bool failMap, lostDevice;
+namespace nx_wcn_dma {
+static bool enabled, verified;
+static bool requested() { return enabled; }
+static bool ready() { return verified; }
+}
 struct Window { volatile uint32_t *va; };
 
 // Model optional weak imports separately from the values they expose.
@@ -77,6 +82,7 @@ static void mhiBring(volatile uint32_t *m, uint64_t size) {
 #include "Endpoint.inc"
 
 static void reset(uint32_t stage = 5) {
+    nx_wcn_dma::enabled = nx_wcn_dma::verified = false;
     memset(atu, 0, sizeof atu);
     memset(dbi, 0, sizeof dbi);
     memset(native_wifi_stats, 0, sizeof native_wifi_stats);
@@ -178,6 +184,19 @@ static void checkRejections() {
 
 int main() {
     checkRejections();
+    for (unsigned stage = 3; stage <= 5; ++stage) {
+        reset(stage);
+        nx_wcn_dma::enabled = true;
+        nx_wcn_dma::verified = stage != 5;
+        rejectMapped(); // no fallback to the legacy sweep
+    }
+    reset();
+    nx_wcn_dma::enabled = nx_wcn_dma::verified = true;
+    atosSymbol = nullptr;
+    streamSymbol = nullptr;
+    vaSymbol = nullptr;
+    endpointProbe(atu, cfg, dbi);
+    assert(stackCalls == 1 && !mhiCalls && releases == 1);
     for (unsigned stage = 3; stage <= 5; ++stage) {
         reset(stage);
         bytes = stage == 3 ? 96 * MiB : stage == 4 ? 112 * MiB : 128 * MiB;

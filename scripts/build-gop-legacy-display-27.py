@@ -1150,7 +1150,7 @@ if MACOS:
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
-                                        'NxWifiDma.h', 'NxTouchVote.h',
+                                        'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',

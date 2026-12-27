@@ -1,0 +1,239 @@
+#!/usr/bin/env python3
+"""Build a private WCN7850 boot_a image from the known-good Wi-Fi 5 desktop.
+
+Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
+Requires uefi_firmware. No USB access or changes to the source image.
+"""
+import argparse
+import gzip
+import hashlib
+from pathlib import Path
+import runpy
+import struct
+import tomllib
+import zlib
+
+ufs = runpy.run_path(str(Path(__file__).with_name("nx729j-ufs-report.py")))
+repack = ufs["repack"]
+check, efi, require = repack["check"], repack["efi"], repack["require"]
+BASE_SHA = "cd537fcb007da22cfff9a48652fa619ac5880606555afdeb81661b2b41fed4ab"
+OLD_KERNEL_SHA = "c6aed5847da732818473a09395689f836689bf6e6d5471247076e017dc9b96ca"
+KERNEL = (1067616, b"KERNEL~1MAC ")
+MENU = (1065120, b"UNIXNU~1TOM ")
+FAT = (16384, 538624)
+DATA = 1060864
+CLUSTER = 2048
+COUNT = 2 + ((256 << 20) - DATA) // CLUSTER
+END = 0x0fffffff
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def tables(raw):
+    require(len(raw) == 256 << 20 and struct.unpack_from("<HBHB", raw, 11) == (512, 4, 32, 2)
+            and struct.unpack_from("<II", raw, 32) == (524288, 1020), "unexpected FAT32 geometry")
+    require(raw[FAT[0]:FAT[1]] == raw[FAT[1]:DATA], "FAT copies differ")
+    links = list(struct.unpack_from(f"<{COUNT}I", raw, FAT[0]))
+    require(raw[512:516] == b"RRaA" and raw[996:1000] == b"rrAa"
+            and struct.unpack_from("<I", raw, 1000)[0] == links[2:].count(0), "bad FAT32 FSInfo")
+    return links
+
+
+def chain(links, first, size):
+    cells = []
+    seen = set()
+    c = first
+    while c < 0x0ffffff8:
+        require(2 <= c < len(links) and c not in seen, "invalid FAT chain or loop")
+        seen.add(c)
+        cells.append(c)
+        c = links[c] & END
+    require(cells and len(cells) == (size + CLUSTER - 1) // CLUSTER, "wrong FAT chain length")
+    for i, link in enumerate(links):
+        if link & END in seen:
+            require(i in seen and (link & END) != first, "cross-linked FAT chain")
+    return cells
+
+
+def offset(c):
+    return DATA + (c - 2) * CLUSTER
+
+
+def read_file(raw, links, entry):
+    pos, name = entry
+    require(raw[pos:pos + 12] == name, "wrong FAT directory entry")
+    hi, lo, size = struct.unpack_from("<H4xHI", raw, pos + 20)
+    cells = chain(links, hi << 16 | lo, size)
+    content = bytearray()
+    for c in cells:
+        start = offset(c)
+        content.extend(raw[start:start + CLUSTER])
+    del content[size:]
+    return cells, content
+
+
+def replace_file(raw, links, entry, cells, content):
+    needed = (len(content) + CLUSTER - 1) // CLUSTER
+    require(needed > 0, "empty replacement")
+    tail = cells[needed:]
+    new = cells[:needed]
+    if needed > len(cells):
+        # Only use free, unreferenced clusters. The root policies and menu
+        # immediately after the first kernel extent must remain untouched.
+        targets = {link & END for link in links}
+        for c in range(2, len(links)):
+            if links[c] == 0 and c not in targets:
+                new.append(c)
+                if len(new) == needed:
+                    break
+        require(len(new) == needed, "no free space for kernel")
+    for c in tail:
+        links[c] = 0
+        raw[offset(c):offset(c) + CLUSTER] = bytes(CLUSTER)
+    for i, c in enumerate(new):
+        links[c] = new[i + 1] if i + 1 < needed else END
+        data = content[i * CLUSTER:(i + 1) * CLUSTER]
+        raw[offset(c):offset(c) + CLUSTER] = data.ljust(CLUSTER, b"\0")
+    struct.pack_into("<I", raw, entry[0] + 28, len(content))
+    for table in FAT:
+        struct.pack_into(f"<{len(links)}I", raw, table, *links)
+    free = links[2:].count(0)
+    struct.pack_into("<II", raw, 1000, free, links.index(0, 2) if free else 0xffffffff)
+
+
+def edit_menu(source):
+    text = source.decode("ascii")
+    cfg = tomllib.loads(text)
+    entries = cfg["entry"]
+    require(cfg["boot"] == {"timeout": -1, "fallback_timeout": 120, "default": "shutdown"}
+            and [e["id"] for e in entries] == ["xnu", "record", "native", "shutdown"]
+            and entries[-1].get("action") == "shutdown", "unexpected boot menu")
+    record = entries[1]
+    for e in entries[:3]:
+        args = e["args"].split()
+        require(e["type"] == "xnu" and e["path"] == "Payloads/kernel.macho"
+                and e["initrd"] == "Payloads/scratch-data.img"
+                and "data-persist=2" in args and "data-reset" not in e["args"]
+                and len({a.split("=")[0] for a in args}) == len(args), "unsafe XNU entry")
+        if e is record:
+            require("wifi=5" in args and "nx-wcn-power=1" in args and "nx-dma=" not in e["args"]
+                    and "log-wifi=" not in e["args"], "expected Wi-Fi power entry")
+        else:
+            require("wifi=0" in args and "nx-wcn-power=" not in e["args"], "unsafe fallback entry")
+    # BacklightProbe requires explicit backlight=1. Keep board-clock=0
+    # (built-in default 7) and exclude the VPU as a second SMMU writer.
+    args = record["args"].split()
+    require(not any(a.startswith("sheng-video=") for a in args), "duplicate video policy")
+    if "backlight=0" in args:
+        args.remove("backlight=0")
+    new_args = " ".join(args) + " sheng-video=0 nx-dma=1 log-wifi=1"
+    for key, value in (("title", "macOS - WCN7850"), ("args", new_args)):
+        field = f'{key}="{record[key]}"'
+        require(text.count(field) == 1, "ambiguous menu field")
+        text = text.replace(field, f'{key}="{value}"')
+        record[key] = value
+    require(tomllib.loads(text) == cfg and all(len(e["args"]) <= 1000 for e in entries[:3])
+            and len(text) <= 2 * CLUSTER, "menu changed unexpectedly or exceeds limits")
+    return text.encode("ascii")
+
+
+def prepare_kernel(raw, old, kernel, test_only):
+    require(sha(old) == OLD_KERNEL_SHA, "wrong original kernel")
+    uid = ufs["seed_identity"](raw[15802368:15802368 + 21774496]).encode()
+    require(kernel[:16] == old[:16] and abs(len(kernel) - len(old)) <= 4 << 20
+            and kernel.count(uid) == 1 and all(s in kernel for s in (
+                b"NX729J UFS route changed before handoff", b"org.unixnu.nx729j.airport",
+                b"unixnu_wifi_diag\0", b"nx-wcn-power\0")), "incompatible kernel or Data identity")
+    require(test_only or b"nx-dma\0" in kernel, "kernel lacks nx-dma switch")
+    # Stock Actions output contains the tablet ZAP. Reuse the complete
+    # board-signed A740 image from the bootable phone kernel.
+    zap = bytes(old[15556608:15556608 + ufs["ZAP_BYTES"]])
+    require(sha(zap) == ufs["NX729J_ZAP"], "wrong source GPU firmware")
+    if zap not in kernel:
+        kernel = ufs["with_nx729j_zap"](kernel, zap)
+    require(kernel.count(zap) == 1, "missing or ambiguous NX729J GPU firmware")
+    return kernel
+
+
+def unpack(payload):
+    require(check["check_chunks"](payload) == 256 << 20, "wrong FAT length")
+    raw = bytearray()
+    for i in range(256):
+        off, n = struct.unpack_from("<II", payload, 24 + 8 * i)
+        raw.extend(efi.EfiDecompress(payload[off:off + n], n))
+    return raw
+
+
+def encode(header, prefix, dtb, raw):
+    payload = bytearray(struct.pack("<8sQII", b"UNXNFAT1", len(raw), 1 << 20, 256) + bytes(8 * 256))
+    for i in range(256):
+        block = bytes(raw[i << 20:(i + 1) << 20])
+        chunk = efi.EfiCompress(block, len(block))
+        struct.pack_into("<II", payload, 24 + 8 * i, len(payload), len(chunk))
+        payload.extend(chunk)
+        payload.extend(bytes(-len(payload) % 8))
+    payload.extend(bytes(-len(payload) % 4096))
+    arm = bytearray(prefix)
+    arm.extend(payload)
+    struct.pack_into("<Q", arm, 16, len(arm))
+    transport = gzip.compress(arm, compresslevel=9, mtime=0) + dtb
+    image = bytearray(header)
+    struct.pack_into("<I", image, 8, len(transport))
+    # v4 has no v0 SHA-1 id. Remove that stale field from empty cmdline
+    # padding and restore the declared signature padding as in the UFS packer.
+    require(header[44] == 0 and struct.unpack_from("<I", header, 1580)[0] == 4096,
+            "unexpected boot header")
+    image[576:608] = bytes(32)
+    image.extend(transport)
+    image.extend(bytes(-len(transport) % 4096 + 4096))
+    check["inspect"](image)
+    return image
+
+
+def build(source, kernel_file, output, test_only=False):
+    require(not output.exists(), "refusing to overwrite an existing image")
+    require(not test_only or output.name == "rep-test-only.img", "test images require rep-test-only.img")
+    header, arm, dtb = repack["read_image"](source, BASE_SHA)
+    prefix = arm[:repack["PREFIX"]]
+    raw = unpack(arm[len(prefix):])
+    del arm
+    links = tables(raw)
+    kc, old = read_file(raw, links, KERNEL)
+    mc, menu = read_file(raw, links, MENU)
+    menu = edit_menu(menu)
+    kernel = kernel_file.read_bytes()
+    print("source kernel SHA256", sha(kernel))
+    kernel = prepare_kernel(raw, old, kernel, test_only)
+    del old
+    replace_file(raw, links, KERNEL, kc, kernel)
+    replace_file(raw, links, MENU, mc, menu)
+    image = encode(header, prefix, dtb, raw)
+    expected = sha(raw)
+    del raw
+    stream = zlib.decompressobj(31)
+    arm = stream.decompress(image[4096:4096 + struct.unpack_from("<I", image, 8)[0]])
+    require(stream.eof and stream.unused_data == dtb and arm[:16] == prefix[:16]
+            and arm[24:len(prefix)] == prefix[24:], "BootShim, UEFI or DTB changed")
+    raw = unpack(arm[len(prefix):])
+    require(sha(raw) == expected, "EFI round trip failed")
+    links = tables(raw)
+    new, recovered = read_file(raw, links, KERNEL)
+    require(sha(recovered) == sha(kernel) and read_file(raw, links, MENU) == (mc, menu),
+            "kernel or menu FAT readback failed")
+    with output.open("xb") as f:
+        f.write(image)
+    require(sha(output.read_bytes()) == sha(image), "output file mismatch")
+    print("kernel FAT readback SHA256", sha(recovered), "clusters", len(kc), "->", len(new))
+    print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:3]])
+    print("TEST ONLY" if test_only else "WCN7850", output, len(image), "SHA256", sha(image))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ("source", "kernel", "output"):
+        parser.add_argument(name, type=Path)
+    parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
+    args = parser.parse_args()
+    build(args.source, args.kernel, args.output, args.test_only)

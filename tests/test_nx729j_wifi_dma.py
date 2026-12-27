@@ -27,9 +27,14 @@ class WifiDma(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             self.run_model(Path(tmp), ROOT / "tests/nx729j_wifi_dma.cpp")
 
+    def test_routes(self):
+        for part in ("select", "stream"):
+            with self.subTest(part=part), tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+                self.run_model(Path(tmp), ROOT / f"tests/nx729j_wifi_{part}.cpp")
+
     @unittest.skipUnless((UFS / "NativeUfs.cpp").is_file(), "set NX729J_UFS_SOURCE to pinned ShengUfs")
     def test_storage_hook(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             folder = Path(tmp).resolve()
             src = folder / "drivers/ShengUfs"
             src.mkdir(parents=True)
@@ -74,6 +79,7 @@ static bool PE_parse_boot_argn(const char *key, uint32_t *value, unsigned bytes)
 }
 static void scan(uintptr_t address) { assert(address == gHost.smmu); ++calls; }
 static void (*nx729j_scan_usb_smmu)(uintptr_t);
+static void (*nx729j_wifi_smmu)(uintptr_t);
 static void early() {
 """ + hook + """
 }
@@ -84,6 +90,11 @@ int main() {
             nx729j_scan_usb_smmu = nullptr; early(); assert(!calls);
             nx729j_scan_usb_smmu = scan; early();
             assert(calls == unsigned(stage == 1 && mode == 4));
+            nx729j_scan_usb_smmu = nullptr;
+            calls = 0;
+            nx729j_wifi_smmu = scan; early();
+            assert(calls == unsigned(stage == 5));
+            nx729j_wifi_smmu = nullptr;
         }
     }
 }

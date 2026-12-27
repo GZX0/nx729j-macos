@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "NxWifiStream.h"
+#include <assert.h>
+#include <string.h>
+
+namespace {
+constexpr unsigned cb = 0x81000;
+constexpr nx_wifi::DmaLayout window{0x101040000, 0x182000000, 96u << 20};
+uint64_t tables[1024];
+uint32_t regs[0xd0000 / 4];
+struct Io {
+    unsigned stores = 0, reject = 0, delays = 0;
+    bool on = false, corrupt = false, alias = false, maskVmid = false, stall = false;
+    bool idle() const { return !on; }
+    bool read(unsigned off, uint32_t &out) {
+        assert(!(off & 3) && off < sizeof regs);
+        if (off >= 0x80000) assert((off & 4095) < 0x800 && (off & 4095) != 0x50);
+        out = regs[off/4];
+        return true;
+    }
+    bool write(unsigned off, uint32_t value) {
+        assert(off == 0x800 || off == 0xc00 || off == 0x1804 || off == 0x1004 ||
+               (off >= cb && off <= cb + 0x7f0));
+        if (++stores == reject) return false;
+        if (off == 0x1004 && maskVmid) value &= ~255u;
+        if (off == cb + 0x7f0 && stall) regs[(cb+0x7f4)/4] = 1;
+        if (off == 0xc00 && alias) regs[0x810/4] = 0x80011400;
+        if (off == 0x800) {
+            assert(value == 0x80001401 && regs[0xc00/4] == 1);
+            assert(regs[cb/4] == 0xc01027 && !regs[(cb+0x7f4)/4]);
+            if (corrupt) tables[7] = 3;
+        }
+        regs[off/4] = value;
+        return true;
+    }
+    bool clean() { return true; }
+    void delay() { ++delays; }
+};
+int run(Io &io, bool &retain) {
+    memset(regs, 0, sizeof regs);
+    regs[0] = 0x2c0406;
+    regs[0x20/4] = 0x4c017e69;
+    regs[0x24/4] = 0x60000046;
+    regs[0x28/4] = 0x5111;
+    regs[0x808/4] = 0x80000060;
+    regs[0xc08/4] = 68;
+    regs[0x1000/4+68] = 0x10000;
+    regs[0x1800/4+68] = 1;
+    assert(window.build(tables));
+    nx_wifi::Selection pick{};
+    retain = false;
+    const int rc = nx_wifi::attach(io, window, tables, pick, retain);
+    assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
+    assert(retain == (io.stores != 0));
+    if (rc == 2) assert(pick.bank == 1 && pick.slot == 0 && pick.vmid && pick.asid);
+    return rc;
+}
+}
+int main() {
+    bool retained = false;
+    Io good;
+    assert(run(good, retained) == 2 && retained && regs[0x800/4] == 0x80001401);
+    for (unsigned i = 1; i <= good.stores; ++i) {
+        Io bad;
+        bad.reject = i;
+        assert(run(bad, retained) < 0 && retained && !regs[0x800/4] && bad.stores == i);
+    }
+    Io live;
+    live.on = true;
+    assert(run(live, retained) == -11 && !retained);
+    Io changed;
+    changed.corrupt = true;
+    assert(run(changed, retained) == -20 && retained);
+    Io alias;
+    alias.alias = true;
+    assert(run(alias, retained) == -19 && !regs[0x800/4]);
+    Io masked;
+    masked.maskVmid = true;
+    assert(run(masked, retained) == -15 && !regs[0x800/4]);
+    Io timeout;
+    timeout.stall = true;
+    assert(run(timeout, retained) == -17 && timeout.delays == 1000 && !regs[0x800/4]);
+}
