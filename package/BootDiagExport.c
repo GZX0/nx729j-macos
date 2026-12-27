@@ -608,6 +608,9 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
   size_t len = (size_t)n;
   unsigned v[32] = {0};
   int pages = 0;
+  unsigned usb_preflight = 0;
+  const int want_usb_preflight = PE_parse_boot_argn("nx-acm-preflight", &usb_preflight, sizeof usb_preflight) &&
+                                 usb_preflight == 1;
   if (w == 2 && &nx_wcn_spmi) {
     const int st = __atomic_load_n(&nx_wcn_spmi[0], __ATOMIC_ACQUIRE);
     if (st) {
@@ -631,7 +634,7 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
     }
   }
   int have_wire = 0;
-  if (pages && &nx_usb_handoff) {
+  if ((pages || want_usb_preflight) && &nx_usb_handoff) {
     // 1 is a final USB state too. The worker publishes 0 until all words are ready.
     const int st = __atomic_load_n(&nx_usb_handoff[0], __ATOMIC_ACQUIRE);
     if (st) {
