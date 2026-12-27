@@ -211,7 +211,7 @@ static int samples(int fd, enum sample_kind kind) {
         if (!line || sscanf(buf, "#slot %*9u t=%9us", &t) != 1 || t < prev || t > uptime) return -1;
         *line++ = 0;
         char expected[96];
-        snprintf(expected, sizeof expected, "#slot %u t=%us tag=%s", i, t, tag);
+        snprintf(expected, sizeof expected, "#slot %u t=%us tag=%.31s", i, t, tag);
         if (strcmp(buf, expected) ||
             sscanf(line, "[timebase] frequency=%9u physical=%18llu", &hz, &ticks) != 2 ||
             !hz || ticks < boot || (ticks - boot) / hz < t || (ticks - boot) / hz > t + 1u) return -1;
