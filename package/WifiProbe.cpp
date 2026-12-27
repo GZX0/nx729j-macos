@@ -143,6 +143,15 @@ extern "C" void sheng_wifi_awdl_start(const uint8_t mac[6]) __attribute__((weak_
 // window. The mapping is borrowed only for this synchronous call.
 #if defined(NX729J_ACM)
 extern "C" void nx729j_begin_acm(uintptr_t);
+static void nx729j_acm_late(void *context, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nx_acm_late");
+    // Let DarwinBoot finish display handoff and let launchd establish the
+    // console before touching the DWC3/SMMU windows. The SMMU mapping is
+    // retained by NativeUfs for the life of this boot.
+    IOSleep(30000);
+    nx729j_begin_acm(reinterpret_cast<uintptr_t>(context));
+    thread_terminate(current_thread());
+}
 #endif
 static uint32_t nxEarlyScan;
 static nx_usb::dma::Selection nxEarlyUsb;
@@ -163,9 +172,20 @@ extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {
     }
     __atomic_store_n(&nxEarlyScan, 2u, __ATOMIC_RELEASE);
 #if defined(NX729J_ACM)
-    // The early sample conveys no ownership. The opt-in ACM path
-    // acquires its own lock and verifies every resource from scratch.
-    nx729j_begin_acm(base);
+    // The early sample conveys no ownership. Defer all DWC3/SMMU work until
+    // after display handoff. Starting a controller during UFS publication
+    // can starve the GOP transition even when the later checks reject VBUS.
+    unsigned early = 0;
+    if (PE_parse_boot_argn("nx-acm-early", &early, sizeof early) && early == 1) {
+        nx729j_begin_acm(base);
+    } else {
+        static unsigned scheduled;
+        if (!__atomic_exchange_n(&scheduled, 1u, __ATOMIC_ACQ_REL)) {
+            thread_t thread = nullptr;
+            if (kernel_thread_start(nx729j_acm_late, reinterpret_cast<void *>(base), &thread) == KERN_SUCCESS)
+                thread_deallocate(thread);
+        }
+    }
 #endif
 }
 #endif
