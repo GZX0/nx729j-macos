@@ -22,7 +22,7 @@ cmd="rdinit=/init console=tty0 loglevel=7 panic=0 clk_ignore_unused pd_ignore_un
 # contains no modules. The controller needs the PIPE clock even at USB2 speed.
 "${cfg[@]}" -e BLK_DEV_INITRD --set-str INITRAMFS_SOURCE "$out/init.list" -e INITRAMFS_FORCE \
     --set-str CMDLINE "$cmd" -e CMDLINE_FORCE \
-    -e DEVTMPFS -e USB_CONFIGFS -e USB_CONFIGFS_ACM -e USB_CONFIGFS_ECM -e USB_CONFIGFS_RNDIS -e USB_DWC3 -e USB_DWC3_GADGET -e USB_DWC3_QCOM \
+    -e DEVTMPFS -e USB_CONFIGFS -e USB_CONFIGFS_ACM -e USB_CONFIGFS_ECM -e USB_CONFIGFS_RNDIS -e USB_DWC3 -d USB_DWC3_HOST -d USB_DWC3_DUAL_ROLE -e USB_DWC3_GADGET -e USB_DWC3_QCOM \
     -e SCSI_UFS_QCOM -e BLK_DEV_SD -e EFI_PARTITION -e NVMEM_REBOOT_MODE \
     -d DRM -e TYPEC -e PHY_SNPS_EUSB2 -e PHY_QCOM_EUSB2_REPEATER -e PHY_QCOM_QMP_COMBO -e PHY_QCOM_QMP_UFS \
     -d DEBUG_INFO_BTF -e DEBUG_INFO_NONE -d LOCALVERSION_AUTO

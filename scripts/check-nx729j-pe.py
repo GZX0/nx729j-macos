@@ -61,6 +61,8 @@ def check(folder):
                    "USB_DWC3_QCOM", "PHY_SNPS_EUSB2", "PHY_QCOM_EUSB2_REPEATER", "PHY_QCOM_QMP_COMBO",
                    "PHY_QCOM_QMP_UFS", "FB_SIMPLE"):
         require(f"CONFIG_{option}=y" in lines, f"missing built-in CONFIG_{option}")
+    require("# CONFIG_USB_DWC3_DUAL_ROLE is not set" in lines,
+            "PE must use DWC3 gadget-only mode")
     require(any(s.startswith('CONFIG_CMDLINE="rdinit=/init ') for s in lines), "unexpected init path")
     require(any(s.startswith('CONFIG_INITRAMFS_SOURCE="') and s.endswith('/out/init.list"') for s in lines),
             "unexpected ramdisk source")
