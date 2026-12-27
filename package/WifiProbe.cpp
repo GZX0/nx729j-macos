@@ -1211,7 +1211,7 @@ nx_usb::dma::Selection nxUsbSelection() {
 
 // Observe the inherited device controller only in Link and Wire.
 // Keep usb=0. No PHY bringup, event buffer inspection or endpoint writes.
-void nxObserveUsb(bool wire) {
+void nxObserveUsbImpl(bool wire) {
     static uint32_t started;
     if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return;
     Window gcc = {}, tcsr = {}, core = {}, glue = {};
@@ -1264,7 +1264,7 @@ void nxStageKiwi() {
     unsigned requested = 0;
     if (!PE_parse_boot_argn("nx-kiwi", &requested, sizeof requested) || requested < 1 || requested > 4) return;
     if (requested >= 2) nxObserveSpmi(requested == 4);
-    if (requested >= 3) nxObserveUsb(requested == 4);
+    if (requested >= 3) nxObserveUsbImpl(requested == 4);
     uint8_t *blob = nullptr;
     size_t size = 0;
     int rc = ENXIO;
@@ -2268,6 +2268,11 @@ void nxWcnThread(void *, wait_result_t) {
     release(dbi); release(parf); release(tlmm); release(gcc);
 }
 }  // namespace
+
+// NxUsbStart.cpp is a separate translation unit and calls the read-only USB
+// sampler during its preflight.  Keep the hardware implementation private,
+// but export the C++ linkage wrapper that the caller declares.
+void nxObserveUsb(bool wire) { nxObserveUsbImpl(wire); }
 
 // A cached Data firmware file by name, for the board's own test hooks.
 extern "C" int sheng_wifi_file(const char *name, const uint8_t **data, size_t *size) {return pFwGet(name, data, size);}
