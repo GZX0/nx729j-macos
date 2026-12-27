@@ -55,7 +55,11 @@ def check_stage(folder, headers):
                 "missing or ambiguous " + arg)
     require(not any(a.startswith(("autoreset=", "data-reset=", "native-ufs-probe=")) for a in args)
             and "confirm_args" not in entry, "unsafe normal entry")
-    install = config["entry"][1]
+    # The menu generator may prepend recovery or diagnostic entries before the
+    # destructive initializer.  Locate it by its stable id instead of relying
+    # on a positional index.
+    install = next((item for item in config["entry"] if item.get("id") == "install"), None)
+    require(install is not None, "expected a separate, confirmed Data initialization entry")
     require(install["id"] == "install" and install["type"] == entry["type"] == "xnu"
             and all(install[k] == entry[k] for k in ("path", "initrd", "args"))
             and install.get("confirm") and len(install["confirm_titles"]) == 1
