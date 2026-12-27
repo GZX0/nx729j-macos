@@ -544,7 +544,13 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
     }
     if (!error && powerRails(!gWcnOwners, radio == SHENG_WCN_WLAN)) error = EIO;
     if (!error) gWcnOwners |= bit;
-    else if (!gWcnOwners) (void)powerRails(true, false, false);
+    else if (!gWcnOwners && !nxWcnPowerExperimentEnabled()) {
+        // The production path can undo a failed vote.  The NX729J experiment
+        // deliberately holds any partial rail state until reboot because
+        // several of these rails are shared with UFS/USB and a blind rollback
+        // would be more dangerous than leaving the diagnostic vote in place.
+        (void)powerRails(true, false, false);
+    }
     IOLockUnlock(lock); return error;
 }
 extern "C" int sheng_wcn_power_put(unsigned radio) {
@@ -558,7 +564,7 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
     const unsigned bit = 1u << radio;
     int error = 0;
     if ((gWcnOwners & bit) && !(gWcnOwners & ~bit)) {
-        if (powerRails(true, false, false)) error = EIO;
+        if (!nxWcnPowerExperimentEnabled() && powerRails(true, false, false)) error = EIO;
     }
     if (!error) gWcnOwners &= ~bit;
     IOLockUnlock(lock); return error;
@@ -1940,14 +1946,15 @@ void bringUp(Window &gcc, Window &tlmm) {
     if (gPmic.obs.va) {pmicSurvey(true); pmicFind1800(gPmic, native_wifi_ldo + 12);}
     if (rails) {native_wifi_stats[0] = -9; return;}
     IOSleep(5);
-    // PERST# held low, CLKREQ# to its PCIe function, then WLAN_EN high and the WCN7850 power-up delay (pwrseq-qcom-wcn.c: 50 ms)
+    // PERST# held low, CLKREQ# to its PCIe function, then WLAN_EN high and
+    // the WCN7850 power-up delay from pwrseq-qcom-wcn.c (100 ms).
     setPin(t, kPerst, 1u | 1u << 9, 0);
     setPin(t, kClkReq, 3u | 1u << 2, -1);
     // the chip may still run what an earlier start left: WLAN_EN goes low first so that it starts from nothing
     setPin(t, kWlanEn, 1u | 3u << 6 | 1u << 9, 0);
     IOSleep(150);
     setPin(t, kWlanEn, 1u | 3u << 6 | 1u << 9, 1);
-    IOSleep(60);
+    IOSleep(100);
     native_wifi_stats[10] = pinWord(t);
     // what the pin registers hold now (a write TZ or the hypervisor drops reads back as written-nothing)
     native_wifi_stats[17] = (t[kWlanEn * 0x1000 / 4] & 0xffff) | t[(kWlanEn * 0x1000 + 4) / 4] << 16;
@@ -2281,7 +2288,10 @@ extern "C" void sheng_wifi_probe(void) {
         else native_wifi_stats[0] = -7;
         return;
     }
-    if (stage != 2 || !nxWcnPowerExperimentEnabled()) return;
+    // Stages 2-5 are the write-capable path.  Stage 2 stops after PCIe/link
+    // bring-up, stage 3 loads AMSS without ringing the mission doorbell,
+    // stage 4 starts the firmware, and stage 5 starts Ath12k and networking.
+    if (stage < 2 || stage > 5 || !nxWcnPowerExperimentEnabled()) return;
     auto worker = wifiThread;
 #else
     auto worker = wifiThread;

@@ -193,10 +193,17 @@ int main() {
         for (stage = 2; stage <= 6; ++stage) sheng_wifi_probe();
         stage = UINT32_MAX;
         sheng_wifi_probe();
+        for (stage = 2; stage <= 5; ++stage) {
+            reset();
+            powerExperiment = true;
+            sheng_wifi_probe();
+            assert(starts == 1 && powers == 1);
+        }
+        reset();
         powerExperiment = true;
-        stage = 2;
+        stage = 6;
         sheng_wifi_probe();
-        assert(starts == 1 && powers == 1);
+        assert(!starts && !powers);
         reset();
     }
     assert(!starts && !maps && !lines && !native_wifi_stats[0]);
