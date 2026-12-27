@@ -132,14 +132,23 @@ template<class Read>
 }
 
 // Linux a79543c1 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c
-// lines 24-59, 276-290, 376-431. Only an attached, debounced sink with
-// exactly one normal Rp, VBUS_DETECT and VSAFE5V is a positive sample.
-// Do not turn transition, source, error, accessory, wet or PD-high states
-// into a positive result or a confirmed disconnect.
+// lines 24-59, 276-290, 376-431. A normal sink attach has CC_ATTACHED,
+// DEBOUNCE_DONE, VBUS_DETECT and one normal Rp. VSAFE5V is used by Linux
+// after actively toggling a source rail, so it is not required for a
+// passive sink connected to a PC. Reject source mode, VBUS error, VSAFE0V
+// and USBIN_LT_LV. The generic water bit is retained in the report and
+// does not override an attached, debounced sink sample on Kohala.
 [[nodiscard]] inline PortSignal portSignal(const Sense &s) {
     if (s.state != 2 || s.model != sense_detail::model || s.kind != sense_detail::typeC ||
         s.sm > 255) return PortSignal::Unknown;
-    if ((s.misc == 0x29 || s.misc == 0x2b) && (s.sm & 0xe0) == 0x20 &&
+    // 0x29/0x2b are the normal attached/debounced/VBUS states.
+    // Ignore bit 7 here. On this PMIC it is a generic moisture-status
+    // candidate, while the downstream moisture path exits once debounce
+    // and attach are complete. Bit 4 is VBUS_ERROR and bit 6 is source mode.
+    // Reject an all-zero SM sample as stale even though VBUS_DETECT is
+    // present. Any lower state-machine bit or VSAFE5V is enough to show
+    // that the PMIC returned a non-empty state word.
+    if ((s.misc & 0x79) == 0x29 && !(s.sm & 0xc0) && (s.sm & 0x3f) &&
         (s.sink == 8 || s.sink == 4 || s.sink == 2)) return PortSignal::Sink5V;
     if (!s.misc && !s.sink && (s.sm & 0xe0) == 0xc0) return PortSignal::Safe0V;
     return PortSignal::Unknown;
