@@ -1280,6 +1280,22 @@ void autoJoin(void *, wait_result_t) {
 
 }  // namespace
 
+// Called by ShengEthernet after the BSD interface filter is installed and the
+// IO80211 controller is published.  AirPort expects these initial notifications
+// after discovery, otherwise it retains an all-services-disabled state from the
+// early Ethernet-only publication.
+extern "C" void sheng_wifi_net_post_initial_events(void) {
+  static bool posted = false;
+  if (posted) return;
+  posted = true;
+  post_event(kEvPowerChanged, nullptr, 0);
+  post_link(false);
+  post_event(kEvSsidChanged, nullptr, 0);
+  bssid_changed_event bssid{};
+  bssid.reason = kBssidChangeLinkDown;
+  post_event(kEvBssidChanged, &bssid, sizeof bssid);
+}
+
 // Rows for the board log (none before the network side started): what the receive path handed to the stack, the sizes of its
 // batches and, with log-wifi=1, where its time on the WiFi thread went and in which order TCP segments arrived (note_order).
 extern "C" unsigned sheng_wifi_rx_rows(char rows[][120], unsigned max) {

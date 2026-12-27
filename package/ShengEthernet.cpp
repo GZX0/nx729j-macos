@@ -28,6 +28,9 @@
 #include <sys/errno.h>
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
+#include <net/kpi_interfacefilter.h>
+#include <net/if_types.h>
+#include <net/net_kev.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -61,6 +64,11 @@ static int (*volatile gAwdlRequest)(unsigned long, void *);
 static int (*volatile gAwdlKernelRequest)(unsigned long, void *, void *, uint32_t);
 static volatile bool gAwdlLink;
 static volatile bool gAwdlEnabled;
+
+// WifiNet.cpp publishes the first Apple80211 power/link notifications only
+// after its BSD filter is installed.  Keeping this as a tiny boundary avoids
+// duplicating the 27.3 event payload layouts in the Ethernet front end.
+extern "C" void sheng_wifi_net_post_initial_events(void);
 
 #define SHENG_SIOCSA80211 0x802869c8UL   // _IOW('i', 200, struct apple80211req)
 #define SHENG_SIOCGA80211 0xc02869c9UL   // _IOWR('i', 201, struct apple80211req)
@@ -438,8 +446,61 @@ OSDefineMetaClassAndStructors(ShengWifiUserClient, IOUserClient)
 
 class ShengWifiInterface : public IOEthernetInterface {
     OSDeclareDefaultStructors(ShengWifiInterface)
+    interface_filter_t airportFilter = nullptr;
+
+    static errno_t airportFilterIoctl(void *cookie, ifnet_t, protocol_family_t,
+                                      unsigned long cmd, void *arg) {
+        auto *self = static_cast<ShengWifiInterface *>(cookie);
+        if (!self || !arg) return EOPNOTSUPP;
+        if (cmd != SHENG_SIOCSA80211 && cmd != SHENG_SIOCGA80211) return EOPNOTSUPP;
+        int (*request)(unsigned long, void *) = self->isAwdl ? gAwdlRequest : gWifiRequest;
+        return request ? request(cmd, arg) : ENXIO;
+    }
+    static void airportFilterEvent(void *, ifnet_t, protocol_family_t, const struct kev_msg *) {
+        // The Wi-Fi module posts its Apple80211 state events explicitly.  This
+        // callback deliberately observes only the filter lifecycle.
+    }
+    static void airportFilterDetached(void *cookie, ifnet_t) {
+        auto *self = static_cast<ShengWifiInterface *>(cookie);
+        if (!self) return;
+        self->airportFilter = nullptr;
+        self->release();
+    }
+    void attachAirportFilter(ifnet_t ifp) {
+        // Do not publish the controller until WifiNet has installed its
+        // Apple80211 request handler.  During IONetworkingFamily startup the
+        // ifnet can exist a little earlier than that callback.
+        if (isAwdl || airportFilter || !ifp || !gWifiRequest) return;
+        iff_filter filter = {};
+        filter.iff_cookie = this;
+        filter.iff_name = "org.unixnu.nx729j.airport";
+        filter.iff_protocol = 0;
+        filter.iff_event = &ShengWifiInterface::airportFilterEvent;
+        filter.iff_ioctl = &ShengWifiInterface::airportFilterIoctl;
+        filter.iff_detached = &ShengWifiInterface::airportFilterDetached;
+        retain();
+        const errno_t error = iflt_attach(ifp, &filter, &airportFilter);
+        if (error) {
+            airportFilter = nullptr;
+            release();
+            IOLog("ShengEthernet: iflt_attach(%s) failed %d\n", getName(), error);
+            return;
+        }
+        IOLog("ShengEthernet: AirPort ifnet filter attached to %s\n", getName());
+        if (IOService *controller = getProvider()) {
+            char ifname[16];
+            snprintf(ifname, sizeof ifname, "%s%u", getNamePrefix(), getUnitNumber());
+            controller->setProperty("IOInterfaceName", ifname);
+            controller->setProperty("IOInterfaceNamePrefix", getNamePrefix());
+            controller->setProperty("IO80211InterfaceRole", "Infrastructure");
+            controller->registerService();
+            sheng_wifi_net_post_initial_events();
+        }
+    }
+
 public:
     bool isAwdl = false;
+    bool attachAirportFilterIfReady() { return attachAirportFilter(getIfnet()), airportFilter != nullptr; }
     const char *getNamePrefix() const override { return isAwdl ? "awdl" : "en"; }
     // The interface's ioctls arrive here (IONetworkInterface's if_ioctl: arg0 the ifnet, arg1 the request). Before the module
     // attached there is no radio to ask: ENXIO, as for a device that is not there.
@@ -504,6 +565,19 @@ public:
             char name[16];
             snprintf(name, sizeof name, "%s%u", getNamePrefix(), getUnitNumber());
             setProperty("IOInterfaceName", name);
+            setProperty("IOInterfaceNamePrefix", getNamePrefix());
+            setProperty("BSD Name", name);
+            if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(IFT_ETHER), 32)) {
+                setProperty("IOInterfaceType", n); n->release();
+            }
+            if (OSNumber *n = OSNumber::withNumber(static_cast<unsigned long long>(getUnitNumber()), 32)) {
+                setProperty("IOInterfaceUnit", n); n->release();
+            }
+            setProperty("IOBuiltin", true);
+            if (!isAwdl) {
+                setProperty("IOPrimaryInterface", true);
+                setProperty("IO80211InterfaceRole", "Infrastructure");
+            }
             if (isAwdl) {
                 constexpr uint32_t kAwdlEflags =
                     kShengIfefLocalnetPrivate | kShengIfefIpv6Nd6Alt |
@@ -520,8 +594,17 @@ public:
                     }
                 }
             }
+            if (!isAwdl) attachAirportFilter(getIfnet());
         }
         return result;
+    }
+    void free() override {
+        if (airportFilter) {
+            interface_filter_t filter = airportFilter;
+            airportFilter = nullptr;
+            iflt_detach(filter);
+        }
+        IOEthernetInterface::free();
     }
 };
 
@@ -529,7 +612,7 @@ OSDefineMetaClassAndStructors(ShengWifiInterface, IOEthernetInterface)
 
 class ShengEthernet : public IOEthernetController {
     OSDeclareDefaultStructors(ShengEthernet)
-    IOEthernetInterface *interface = nullptr;
+    ShengWifiInterface *interface = nullptr;
     const IONetworkMedium *medium = nullptr;
     uint8_t address[6] = {};
 public:
@@ -546,6 +629,9 @@ public:
             if (!made->init(this)) OSSafeReleaseNULL(made);
         }
         return made;
+    }
+    bool attachAirportFilterIfReady() {
+        return interface && interface->attachAirportFilterIfReady();
     }
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
         if (!out) return kIOReturnBadArgument;
@@ -637,6 +723,10 @@ bool ShengEthernet::start(IOService *provider)
     OSSafeReleaseNULL(auto1g);
     OSSafeReleaseNULL(media);
     if (!ok || !medium || !setSelectedMedium(medium)) return false;
+    if (OSData *mac = OSData::withBytes(address, sizeof address)) {
+        setProperty("IOMACAddress", mac);
+        mac->release();
+    }
     setProperty("IOBuiltin", true);
     setProperty("IOClassNameOverride", "IO80211Controller");
     if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&interface), false)) return false;
@@ -650,6 +740,7 @@ bool ShengEthernet::start(IOService *provider)
         // Wi-Fi service is not treated as an Ethernet-only service whose
         // radio is permanently disabled.
         interface->setProperty("IOClassNameOverride", "IO80211Interface");
+        interface->setProperty("IOPrimaryInterface", true);
         interface->setProperty("IO80211InterfaceRole", "Infrastructure");
     }
     // The daemons whose profiles allow the original Wi-Fi/P2P user clients and that open this one.
@@ -681,7 +772,15 @@ void worker(void *, wait_result_t)
     if (!controller || !controller->init(nullptr) || !parent) sheng_ethernet_state = -4;
     else if (!(attached = controller->attach(parent))) sheng_ethernet_state = -5;
     else if (!controller->start(parent)) sheng_ethernet_state = -6;
-    else {controller->registerService(); controller->retain(); gController = controller; sheng_ethernet_state = 1;}
+    else {
+        // Keep the controller out of the IO80211 matching plane until the
+        // BSD ifnet exists and the Apple80211 filter is installed.  Publishing
+        // it earlier makes airportd cache en0 as an Ethernet-only service and
+        // leaves every AirPort network service disabled.
+        controller->retain();
+        gController = controller;
+        sheng_ethernet_state = 1;
+    }
     if (sheng_ethernet_state != 1) {
         if (attached) controller->detach(parent);
         IOLog("ShengEthernet: not started (%d)\n", sheng_ethernet_state);
@@ -720,6 +819,10 @@ extern "C" bool sheng_ethernet_wifi_attach(int (*output)(mbuf_t), int (*request)
     gWifiRequest = request;
     gWifiKernelRequest = kernelRequest;
     gWifiOutput = output;
+    // The BSD interface may have been created before WifiNet supplied its
+    // Apple80211 handler.  Install the filter now that requests are live, then
+    // publish the controller and emit the initial AirPort state.
+    controller->attachAirportFilterIfReady();
     if (controller->enabled) controller->link(false);
     return true;
 }
