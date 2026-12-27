@@ -524,12 +524,14 @@ IOLock *wcnLock() {
     }
     return candidate;
 }
+static bool nxWcnPowerExperimentEnabled();
 extern "C" int sheng_wcn_power_get(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
 #if defined(NX729J_WCN) && NX729J_WCN
     // The old rollback would remove the UFS VCCQ parent and USB repeater
     // supply even if the first owner failed before making a single vote.
-    return ENOTSUP;
+    // Keep writes behind the explicit nx-wcn-power=1 experiment gate.
+    if (!nxWcnPowerExperimentEnabled()) return ENOTSUP;
 #endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
@@ -548,7 +550,8 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
 extern "C" int sheng_wcn_power_put(unsigned radio) {
     if (radio > SHENG_WCN_BLUETOOTH) return EINVAL;
 #if defined(NX729J_WCN) && NX729J_WCN
-    return ENOTSUP;
+    // See sheng_wcn_power_get(): normal NX729J images never own the rails.
+    if (!nxWcnPowerExperimentEnabled()) return ENOTSUP;
 #endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
@@ -563,6 +566,23 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
 extern "C" unsigned sheng_wcn_power_owners(void) {
     IOLock *lock = wcnLock(); if (!lock) return 0;
     IOLockLock(lock); unsigned owners = gWcnOwners; IOLockUnlock(lock); return owners;
+}
+
+/*
+ * NX729J keeps the WCN7850 write path disabled by default.  The Linux
+ * pwrseq recipe is a useful reference, but this board still has an
+ * unresolved seventh vddio1p2 input and the sleep-clock/PDC ownership has
+ * only been sampled read-only.  A diagnostic image may opt in explicitly
+ * with nx-wcn-power=1.  This gate is deliberately independent of wifi=1,
+ * which remains the harmless observer used by normal desktop images.
+ */
+static bool nxWcnPowerExperimentEnabled() {
+#if defined(NX729J_WCN) && NX729J_WCN
+    unsigned enabled = 0;
+    return PE_parse_boot_argn("nx-wcn-power", &enabled, sizeof enabled) && enabled == 1;
+#else
+    return false;
+#endif
 }
 
 // The MEM window of pcie@1c00000: CPU and PCI addresses are the same, 0x60300000 for 0x3d00000 bytes (sm8550.dtsi ranges).
@@ -2249,8 +2269,20 @@ extern "C" void sheng_wifi_probe(void) {
     unsigned stage = 0;
     if (!PE_parse_boot_argn("wifi", &stage, sizeof stage) || stage < 1 || native_wifi_stats[0]) return;
 #if defined(NX729J_WCN) && NX729J_WCN
-    if (stage != 1) return;
-    auto worker = nxWcnThread;
+    /* wifi=1 is the read-only board observer.  A write-capable PCIe/MHI
+     * bring-up is only reachable from an explicitly marked diagnostic
+     * image.  This keeps ordinary desktop boots from touching shared PMIC,
+     * GPIO or PCIe state while allowing a controlled Linux-aligned test.
+     */
+    if (stage == 1) {
+        auto worker = nxWcnThread;
+        thread_t thread = nullptr;
+        if (kernel_thread_start(worker, reinterpret_cast<void *>(uintptr_t(stage)), &thread) == KERN_SUCCESS) thread_deallocate(thread);
+        else native_wifi_stats[0] = -7;
+        return;
+    }
+    if (stage != 2 || !nxWcnPowerExperimentEnabled()) return;
+    auto worker = wifiThread;
 #else
     auto worker = wifiThread;
 #endif

@@ -31,6 +31,7 @@ static volatile uint32_t native_wifi_stats[29];
 static uint32_t gccRegs[0x80000 / 4], tlmmRegs[0x64000 / 4], rootRegs[0x3000 / 4];
 static uint32_t savedGcc[0x80000 / 4], savedTlmm[0x64000 / 4];
 static unsigned stage, starts, maps, releases, failMap, macs, powers, lines;
+static bool powerExperiment;
 static bool present, failThread;
 static char logLines[5][128];
 static unsigned rails, railQueries, frees;
@@ -50,6 +51,7 @@ void IOFreeData(void *p, size_t n) {
     ++frees;
 }
 void worker(void *, wait_result_t) { ++btWorkers; }
+void wifiThread(void *, wait_result_t) { ++powers; }
 void processWatch(void *, wait_result_t) { ++watchers; }
 
 bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
@@ -63,6 +65,7 @@ bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
     if (!strcmp(arg, "nx-kiwi")) { *value = wireProfile; return wireProfile != 0; }
     if (!strcmp(arg, "adsp")) { *value = 0; return true; }
     if (!strcmp(arg, "nx-acm")) return false;
+    if (!strcmp(arg, "nx-wcn-power")) { *value = powerExperiment ? 1u : 0u; return powerExperiment; }
 #endif
     if (!strcmp(arg, "log-bluetooth")) {
         ++logQueries;
@@ -145,6 +148,7 @@ static void reset() {
     present = true;
     failThread = false;
     stage = 1;
+    powerExperiment = false;
 }
 
 #if NX729J_WCN
@@ -189,6 +193,11 @@ int main() {
         for (stage = 2; stage <= 6; ++stage) sheng_wifi_probe();
         stage = UINT32_MAX;
         sheng_wifi_probe();
+        powerExperiment = true;
+        stage = 2;
+        sheng_wifi_probe();
+        assert(starts == 1 && powers == 1);
+        reset();
     }
     assert(!starts && !maps && !lines && !native_wifi_stats[0]);
 #if NX729J_WCN
