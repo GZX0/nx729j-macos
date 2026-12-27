@@ -56,7 +56,7 @@ def check(folder):
     for filename, blob in (("nx729j-pe.img", img), ("pe.config", cfg)):
         require(f"{hashlib.sha256(blob).hexdigest()}  {filename}" in sums, f"digest mismatch for {filename}")
     lines = cfg.decode().splitlines()
-    for option in ("INITRAMFS_FORCE", "DEVTMPFS", "USB_CONFIGFS_ACM", "USB_DWC3", "SCSI_UFS_QCOM",
+    for option in ("INITRAMFS_FORCE", "DEVTMPFS", "USB_CONFIGFS_ACM", "USB_DWC3", "USB_DWC3_GADGET", "SCSI_UFS_QCOM",
                    "BLK_DEV_SD", "EFI_PARTITION", "CMDLINE_FORCE", "NVMEM_REBOOT_MODE", "NVMEM_SPMI_SDAM",
                    "USB_DWC3_QCOM", "PHY_SNPS_EUSB2", "PHY_QCOM_EUSB2_REPEATER", "PHY_QCOM_QMP_COMBO",
                    "PHY_QCOM_QMP_UFS", "FB_SIMPLE"):
