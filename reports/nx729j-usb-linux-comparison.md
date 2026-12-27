@@ -33,6 +33,8 @@ Linux 的 VBUS override 写入顺序是 SuperSpeed QSCRATCH 的 lane-present，�
 
 已在 Linux PE 中加入一次性 USB 网卡诊断通道。它保留 ACM，同时创建 RNDIS 和 ECM，设备地址固定为 `172.16.42.1/24`，TCP 端口 `2222` 只接受 `status`、`window`、`messages`、`slots`、`wcn`、`touch`、`fastboot` 等只读命令。这样可以在 Linux 成功启动后从 Windows 读取日志，不需要重复编译 macOS 内核。Windows 优先使用 RNDIS 网卡，Linux 主机可使用 ECM。
 
+真机结果需要单独记录：PE Actions `52084630906` 的镜像只写入 `boot_a` 后，手机没有画面，Windows 也没有出现 RNDIS、ECM 或 ACM 设备。手机仍可手动回到 fastboot，随后已恢复原来可进入 macOS 的 `boot_a`。这说明 Linux PE 在此机上同样没有完成 UDC/eUSB2 链路，不能把“Linux PE 能启动”当作 USB 硬件已经工作，也不能直接提供 SSH。
+
 ## 后续实现顺序
 
 1. 先验证 Linux PE 的 UDC、RNDIS/ECM 和固定地址，建立稳定日志链路
