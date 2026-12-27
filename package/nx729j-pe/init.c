@@ -20,6 +20,10 @@
 #include <sys/utsname.h>
 #include <termios.h>
 #include <unistd.h>
+#include <arpa/inet.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #endif
 
 #define G "/sys/kernel/config/usb_gadget/nx"
@@ -266,12 +270,16 @@ static int gadget(void) {
     mkdir(G "/strings/0x409", 0700);
     mkdir(G "/configs/c.1", 0700);
     mkdir(G "/functions/acm.usb0", 0700);
+    mkdir(G "/functions/ecm.usb0", 0700);
     if (put(G "/idVendor", "0x1d6b") || put(G "/idProduct", "0x0104") ||
         put(G "/bDeviceClass", "0xef") || put(G "/bDeviceSubClass", "2") ||
         put(G "/bDeviceProtocol", "1") ||
         put(G "/strings/0x409/product", "NX729J Linux PE") ||
-        put(G "/strings/0x409/serialnumber", "NX729JPE")) return -1;
+        put(G "/strings/0x409/serialnumber", "NX729JPE") ||
+        put(G "/functions/ecm.usb0/host_addr", "02:4e:58:50:45:01") ||
+        put(G "/functions/ecm.usb0/dev_addr", "02:4e:58:50:45:02")) return -1;
     if (symlink(G "/functions/acm.usb0", G "/configs/c.1/acm.usb0") && errno != EEXIST) return -1;
+    if (symlink(G "/functions/ecm.usb0", G "/configs/c.1/ecm.usb0") && errno != EEXIST) return -1;
     DIR *d = opendir("/sys/class/udc");
     if (!d) return -1;
     int r = -1;
@@ -287,6 +295,68 @@ static int gadget(void) {
     closedir(d);
     errno = error;
     return r;
+}
+
+// The PE has no writable root, DHCP client or shell. Configure one fixed
+// USB-ECM address and expose a tiny read-only command socket so the host can
+// query the same reports without relying on the ACM driver.
+static int usb_net_up(void) {
+    for (unsigned i = 0; i < 20; ++i) {
+        if (if_nametoindex("usb0")) break;
+        usleep(100000);
+    }
+    if (!if_nametoindex("usb0")) return -1;
+    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return -1;
+    struct ifreq req;
+    memset(&req, 0, sizeof req);
+    snprintf(req.ifr_name, sizeof req.ifr_name, "%s", "usb0");
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(0xac102a01u); // 172.16.42.1
+    memcpy(&req.ifr_addr, &addr, sizeof addr);
+    if (ioctl(fd, SIOCSIFADDR, &req)) { close(fd); return -1; }
+    addr.sin_addr.s_addr = htonl(0xffffff00u); // /24
+    memcpy(&req.ifr_netmask, &addr, sizeof addr);
+    if (ioctl(fd, SIOCSIFNETMASK, &req) || ioctl(fd, SIOCGIFFLAGS, &req)) {
+        close(fd); return -1;
+    }
+    req.ifr_flags = (short)(req.ifr_flags | IFF_UP | IFF_RUNNING);
+    const int error = ioctl(fd, SIOCSIFFLAGS, &req);
+    close(fd);
+    return error;
+}
+
+static void request(int tty, const char *line);
+
+static void net_server(void) {
+    const int server = socket(AF_INET, SOCK_STREAM, 0);
+    if (server < 0) _exit(0);
+    int yes = 1;
+    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(2222);
+    addr.sin_addr.s_addr = htonl(0xac102a01u);
+    if (bind(server, (struct sockaddr *)&addr, sizeof addr) || listen(server, 1)) _exit(0);
+    for (;;) {
+        const int client = accept(server, NULL, NULL);
+        if (client < 0) continue;
+        dprintf(client, "NXPE command socket\ncommands: status window messages slots wcn touch fastboot\n");
+        char line[32];
+        size_t n = 0;
+        char c;
+        while (read(client, &c, 1) == 1) {
+            if (c == '\n') {
+                if (n < sizeof line) { line[n] = 0; request(client, line); }
+                n = 0;
+            } else if (c >= 32 && c < 127 && n < sizeof line) line[n++] = c;
+            else if (c != '\r') n = sizeof line;
+        }
+        close(client);
+    }
 }
 
 static int userdata(void) {
@@ -394,6 +464,12 @@ int main(void) {
         sleep(1);
     }
     dprintf(console, "NX729J Linux PE: USB ready\n");
+    if (!usb_net_up()) {
+        dprintf(console, "NXPE ECM 172.16.42.1:2222\n");
+        if (!fork()) net_server();
+    } else {
+        dprintf(console, "NXPE ECM unavailable\n");
+    }
     for (;;) {
         int tty = open("/dev/ttyGS0", O_RDWR | O_NOCTTY);
         if (tty < 0) { sleep(1); continue; }
