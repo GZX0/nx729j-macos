@@ -66,15 +66,15 @@ struct Bus {
 } // namespace nx_panel
 
 extern "C" int nx_panel_status(char *out, unsigned capacity) {
-    using namespace nx_panel;
     if (!out || capacity<512) return 0;
-    Claim lock;
+    nx_panel::Claim lock;
     if (!lock.held) return snprintf(out,capacity,"panel busy");
-    Bus bus;
-    Sample s;
-    if (profile()) {
-        s.gate=Gate::Mapping;
-        if (bus.open()) sample(bus,s);
+    const auto &state=nx_panel::session;
+    nx_panel::Bus bus;
+    nx_panel::Sample s;
+    if (nx_panel::profile()) {
+        s.gate=nx_panel::Gate::Mapping;
+        if (bus.open()) nx_panel::sample(bus,s);
     }
     const char *const gates[]={"profile","map","gcc","power","branch","version",
                               "mode","owner","fault","busy","ready"};
@@ -83,19 +83,19 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
         "gcc=%x power=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
         "version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
         "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x",
-        gates[static_cast<unsigned>(s.gate)],unsigned(session.stopped),session.last,
-        session.base,session.current,session.packets,session.writes,session.response,session.count,
+        gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
+        state.base,state.current,state.packets,state.writes,state.response,state.count,
         s.gcc,s.power,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl,s.status,
         s.irq,s.trigger,s.dma,s.length,s.tpg,s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes);
     return n>0 && unsigned(n)<capacity ? n : 0;
 }
 
 extern "C" int nx_panel_step(int direction) {
-    using namespace nx_panel;
     if (direction < -1 || direction > 1) return EINVAL;
-    Claim lock;
+    nx_panel::Claim lock;
     if (!lock.held) return EBUSY;
-    Bus bus;
-    session.last=!profile() ? ENOTSUP : !bus.open() ? ENOMEM : session.step(bus,direction);
-    return session.last;
+    nx_panel::Bus bus;
+    auto &state=nx_panel::session;
+    state.last=!nx_panel::profile() ? ENOTSUP : !bus.open() ? ENOMEM : state.step(bus,direction);
+    return state.last;
 }
