@@ -109,7 +109,7 @@ def replace_file(raw, links, entry, cells, content):
                 new.append(c)
                 if len(new) == needed:
                     break
-        require(len(new) == needed, "no free space for kernel")
+        require(len(new) == needed, "no free space for FAT replacement")
     for c in tail:
         links[c] = 0
         raw[offset(c):offset(c) + CLUSTER] = bytes(CLUSTER)
@@ -122,6 +122,7 @@ def replace_file(raw, links, entry, cells, content):
         struct.pack_into(f"<{len(links)}I", raw, table, *links)
     free = links[2:].count(0)
     struct.pack_into("<II", raw, 1000, free, links.index(0, 2) if free else 0xffffffff)
+    return new
 
 
 def wifi_revision(kernel):
@@ -136,7 +137,8 @@ def wifi_revision(kernel):
     require(kernel.find(fmt, end) < 0, "ambiguous WCN7850 SMMU report")
     r3 = b" ctl=%08x/%08x fsr=%08x"
     r4 = r3 + b" tcr2=%08x\nqmi=%08x/%08x/%08x/%08x match=%d owner=%d"
-    for revision, suffix in ((2, b""), (3, r3), (4, r4)):
+    r5 = r4 + b" cap=%x/%04x fw=%u/%d src=%u sub=%08x"
+    for revision, suffix in ((2, b""), (3, r3), (4, r4), (5, r5)):
         if kernel.startswith(suffix + b"\0", end):
             return revision
     raise ValueError("unknown WCN7850 SMMU report")
@@ -155,6 +157,7 @@ def edit_menu(source, *, revision=1):
         require(e["type"] == "xnu" and e["path"] == "Payloads/kernel.macho"
                 and e["initrd"] == "Payloads/scratch-data.img"
                 and "data-persist=2" in args and "data-reset" not in e["args"]
+                and all(a.partition("=")[0] != "nx-lfw" for a in args)
                 and len({a.split("=")[0] for a in args}) == len(args), "unsafe XNU entry")
         if e is record:
             require("wifi=5" in args and "nx-wcn-power=1" in args and "nx-dma=" not in e["args"]
@@ -178,15 +181,25 @@ def edit_menu(source, *, revision=1):
     for key in ("usb", "nx-acm", "nx-kiwi", "adsp", "bluetooth", "dpu-scanout",
                 "platform-sleep", "cam", "cpufreq"):
         require(key not in keys or key + "=0" in tokens, f"conflicting WCN7850 switch: {key}")
-    require(revision in (1, 2, 3, 4), "unknown WCN7850 revision")
+    require(revision in (1, 2, 3, 4, 5), "unknown WCN7850 revision")
     title = "macOS - WCN7850" if revision == 1 else f"macOS - WCN7850 R{revision}"
     for key, value in (("title", title), ("args", new_args)):
         field = f'{key}="{record[key]}"'
         require(text.count(field) == 1, "ambiguous menu field")
         text = text.replace(field, f'{key}="{value}"')
         record[key] = value
-    require(tomllib.loads(text) == cfg and all(len(e["args"]) <= 1000 for e in entries[:3])
-            and len(text) <= 2 * CLUSTER, "menu changed unexpectedly or exceeds limits")
+    if revision == 5:
+        # Keep both Wi-Fi-off display choices. UniXNU reads the full file by
+        # size, so the extra firmware choice can occupy a third FAT cluster.
+        linux = dict(id="linuxfw", title="macOS - R5 Linux Wi-Fi", type=record["type"],
+                     path=record["path"], initrd=record["initrd"], args=new_args + " nx-lfw=1")
+        before, marker, shutdown = text.rpartition("[[entry]]")
+        require(marker and before.endswith("\n"), "missing shutdown entry")
+        text = before + marker + "\n" + "".join(f'{k}="{v}"\n' for k, v in linux.items()) + marker + shutdown
+        entries.insert(-1, linux)
+    require(tomllib.loads(text) == cfg and all(len(e["args"]) <= 1000 for e in entries[:-1])
+            and len(text) <= (3 if revision == 5 else 2) * CLUSTER,
+            "menu changed unexpectedly or exceeds limits")
     return text.encode("ascii")
 
 
@@ -259,13 +272,15 @@ def build(source, kernel_file, output, test_only=False):
     tree = add_wlan(tree)
     mc, menu = read_file(raw, links, MENU)
     kernel = kernel_file.read_bytes()
-    menu = edit_menu(menu, revision=wifi_revision(kernel))
+    revision = wifi_revision(kernel)
+    require(revision != 5 or b"nx-lfw\0" in kernel, "missing Linux firmware selector")
+    menu = edit_menu(menu, revision=revision)
     print("source kernel SHA256", sha(kernel))
     kernel = prepare_kernel(raw, old, kernel, test_only)
     del old
     replace_file(raw, links, KERNEL, kc, kernel)
     replace_file(raw, links, ADT, ac, tree)
-    replace_file(raw, links, MENU, mc, menu)
+    mc = replace_file(raw, links, MENU, mc, menu)
     image = encode(header, prefix, dtb, raw)
     expected = sha(raw)
     del raw
@@ -285,7 +300,7 @@ def build(source, kernel_file, output, test_only=False):
     require(sha(output.read_bytes()) == sha(image), "output file mismatch")
     print("kernel FAT readback SHA256", sha(recovered), "clusters", len(kc), "->", len(new))
     print("WLAN ADT SHA256", sha(tree), "clusters", len(ac))
-    print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:3]])
+    print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:-1]])
     print("TEST ONLY" if test_only else "WCN7850", output, len(image), "SHA256", sha(image))
 
 

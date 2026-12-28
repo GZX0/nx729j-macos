@@ -102,7 +102,8 @@ class WifiStorage(unittest.TestCase):
         self.check(stream, errno.EINVAL, AMSS, Caps(), lookups=0)
         self.check(stream, errno.ENODEV, AMSS, pci=0, lookups=0)
         self.check(stream, errno.ENODEV, AMSS, tcsr=0, lookups=0)
-        self.check(stream, errno.ENOENT, BDF, Caps(2, 4, 0xff, TCSR), lookups=0)
+        for bid in (5, 0x1ff, 0xffffffff):
+            self.check(stream, errno.ENOENT, BDF, Caps(2, 4, bid, TCSR), lookups=0)
         self.check(stream, errno.EINVAL, REGDB, lookups=0)
         for failure in (3, 4, 5):
             self.check(stream, errno.ENXIO, fault=failure, lookups=int(failure == 3))
@@ -132,6 +133,12 @@ class WifiStorage(unittest.TestCase):
             volume = FW["INV"]["FirmwareVolume"](stream)
             files = {name: (cluster, size) for name, directory, cluster, size in volume.directory("image", "kiwi")
                      if not directory}
+            cluster, size = files["bdwlan.elf"]
+            default = Caps(2, 4, 0xff, TCSR)
+            start = volume.data_start + (cluster - 2) * volume.cluster_size
+            self.check(stream, self.api.storage_type_error(), BDF, default, flip=start)
+            self.check(stream, self.api.storage_auth_error(), BDF, default, flip=start + 1024)
+            self.check(stream, 0, BDF, default, expected_hash=(size, volume.digest(cluster, size, None)))
             for part, name in ((AMSS, "amss20.bin"), (REGDB, "regdb.bin"), (BDF, "bdwlan.e01"),
                                (PHY, "phy_ucode20.elf")):
                 cluster, size = files[name]

@@ -14,12 +14,14 @@ static uint32_t le32(const uint8_t *p) {
     return le16(p) | ((uint32_t)le16(p + 2) << 16);
 }
 
-NxWifiResult nx_wifi_caps(const uint8_t *message, size_t bytes, uint16_t transaction, NxWifiCaps *caps) {
-    if (!caps) return NxWifiBadInput;
-    *caps = (NxWifiCaps){0};
+/* The Linux decoder handles the other capabilities. Before allowing an
+ * omitted identity field, check the actual response envelope and each
+ * identity TLV. A zero-initialised C struct cannot prove success. */
+static NxWifiResult parse_caps(const uint8_t *message, size_t bytes, uint16_t transaction,
+                               NxWifiCaps *caps, unsigned *mask) {
     if (!message || bytes < 7 || message[0] != 2 || le16(message + 1) != transaction ||
         le16(message + 3) != 0x0024 || le16(message + 5) != bytes - 7) return NxWifiBadReply;
-    NxWifiCaps target = {0};
+    NxWifiCaps target = {.board = 0xff};
     unsigned seen = 0;
     for (size_t at = 7; at < bytes;) {
         if (bytes - at < 3) return NxWifiBadReply;
@@ -30,7 +32,8 @@ NxWifiResult nx_wifi_caps(const uint8_t *message, size_t bytes, uint16_t transac
         const uint8_t *value = message + at;
         switch (tag) {
         case 0x02: /* common status and error */
-            if ((seen & 1) || n != 4 || le32(value)) return NxWifiBadReply;
+            /* WLFW uses result for success. error is meaningful on failure. */
+            if ((seen & 1) || n != 4 || le16(value)) return NxWifiBadReply;
             seen |= 1;
             break;
         case 0x10:
@@ -50,11 +53,36 @@ NxWifiResult nx_wifi_caps(const uint8_t *message, size_t bytes, uint16_t transac
             seen |= 8;
             break;
         default:
+            if (tag < 0x10) return NxWifiBadReply;
             break; /* Do not copy or expose any other capabilities. */
         }
         at += n;
     }
-    if (seen != 15) return NxWifiBadReply;
+    if (!(seen & 1)) return NxWifiBadReply;
+    *caps = target;
+    *mask = seen >> 1;
+    return NxWifiOk;
+}
+
+int nx_wifi_cap_fields(const void *message, size_t bytes, unsigned transaction, unsigned fields[4]) {
+    NxWifiCaps caps;
+    unsigned mask;
+    if (!fields || transaction > 0xffff ||
+        parse_caps(message, bytes, (uint16_t)transaction, &caps, &mask) != NxWifiOk) return -1;
+    fields[0] = caps.chip;
+    fields[1] = caps.family;
+    fields[2] = caps.board;
+    fields[3] = caps.soc;
+    return (int)mask;
+}
+
+NxWifiResult nx_wifi_caps(const uint8_t *message, size_t bytes, uint16_t transaction, NxWifiCaps *caps) {
+    if (!caps) return NxWifiBadInput;
+    *caps = (NxWifiCaps){0};
+    NxWifiCaps target;
+    unsigned mask;
+    if (parse_caps(message, bytes, transaction, &target, &mask) != NxWifiOk ||
+        (mask & 5) != 5) return NxWifiBadReply;
     *caps = target;
     return NxWifiOk;
 }
@@ -139,12 +167,16 @@ static NxWifiResult resolve(uint32_t pci_id, uint32_t tcsr, const NxWifiCaps *ca
      * chip & 0x10 would require bdwlang, which the A17 kiwi directory lacks. */
     if (caps->chip != 2 || caps->family != 4 || caps->soc != 0x40170200) return NxWifiUnknownChip;
     const uint32_t id = caps->board;
-    /* 0xff is generic. Larger IDs need bdwlanHH.eLL. Neither is mapped to
-     * a low-byte alias. There are also holes in the single-byte inventory. */
-    if (id >= sizeof board_hash / sizeof board_hash[0] || !board_hash[id]) return NxWifiUnknownBoard;
+    /* CNSS2 qmi.c selects bdwlan.elf only for the full default ID. Never
+     * retry a missing or rejected numbered file with the default file. */
+    if (id != 0xff && (id >= sizeof board_hash / sizeof board_hash[0] || !board_hash[id]))
+        return NxWifiUnknownBoard;
     if (part == NxWifiRegdb) {
         *file = (NxWifiFile){"image/kiwi/regdb.bin", 24278};
         *hash = "b7988e3e1c33b1866f6288dd82a9f828fb9fa327407479c43080007cd4730288";
+    } else if (part == NxWifiBdf && id == 0xff) {
+        *file = (NxWifiFile){"image/kiwi/bdwlan.elf", 88704};
+        *hash = "455fe7ba35276756cfd146c79d0fe9a0f2e31831da0e80bfc3fd9730e4a24122";
     } else if (part == NxWifiBdf) {
         *file = (NxWifiFile){"image/kiwi/bdwlan.e", 88792};
         const size_t n = sizeof("image/kiwi/bdwlan.e") - 1;

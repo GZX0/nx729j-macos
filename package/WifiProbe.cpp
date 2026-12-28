@@ -643,19 +643,21 @@ int pFwGet(const char *path, const uint8_t **data, size_t *size);
 struct Fw {const uint8_t *image; uint32_t amssSize;};
 bool findFirmware(Fw &f) {
 #if defined(NX729J_WCN) && NX729J_WCN
-    // Same six-second retry budget as the A17 candidate check. Only a
-    // not-yet-available UFS partition can benefit from waiting here.
+    // A17 waits for UFS. The separate linux-firmware set must wait for
+    // the Data addon to finish installing before its first VFS read.
+    extern nx_wifi::Loader nxLoader;
+    const bool addon = nxLoader.linuxFw;
     f = {};
     for (unsigned attempt = 0; ; ++attempt) {
         const uint8_t *image = nullptr;
         size_t size = 0;
         const int rc = pFwGet("amss.bin", &image, &size);
         if (!rc) {
-            if (!image || size != NX_WIFI_AMSS_BYTES) return false;
+            if (!image || size != (addon ? 6090816u : NX_WIFI_AMSS_BYTES)) return false;
             f = {image, static_cast<uint32_t>(size)};
             return true;
         }
-        if (rc != -ENXIO || attempt == 12) return false;
+        if (rc != (addon ? -EAGAIN : -ENXIO) || attempt == (addon ? 239u : 12u)) return false;
         IOSleep(500);
     }
 #else
@@ -1171,15 +1173,28 @@ void pDmaSync(uint64_t, size_t, int) {}
 // Data-backed firmware files, each read once and kept for the boot.
 #if defined(NX729J_WCN) && NX729J_WCN
 nx_wifi::Loader nxLoader{};
-// First completed capability reply on the single Wi-Fi worker. Never
+// First decoded capability reply on the single Wi-Fi worker. Never
 // overwrite a published tuple, even on a later firmware restart.
-extern "C" { uint32_t nx_wifi_qmi[4]; int32_t nx_wifi_match = -1, nx_wifi_owner = -1; }
+extern "C" {
+uint32_t nx_wifi_qmi[6], nx_wifi_fw, nx_wifi_sub, nx_wifi_src;
+int32_t nx_wifi_match = -1, nx_wifi_owner = -1;
+}
+extern "C" void nx_wlan_step(unsigned step, int rc) {
+    const unsigned error = rc < -32768 || rc > 32767 ? 0x8000u : (uint16_t)rc;
+    __atomic_store_n(&nx_wifi_fw, (step << 16) | error, __ATOMIC_RELEASE);
+}
 extern "C" void nx_wlan_target_begin(void) { nxLoader.beginRequest(); }
-extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t board, uint32_t soc) {
-    const bool accepted = nxLoader.accept({chip, family, board, soc});
+extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t board, uint32_t soc,
+                                      uint32_t flags, uint32_t error) {
+    // Follow WLFW's board default, never alias a supplied, unknown board.
+    // For an omitted SoC use only the same endpoint's observed TCSR.
+    if (!(flags & 2)) board = 0xff;
+    if (!(flags & 4)) soc = nxLoader.tcsr;
+    const bool accepted = (flags & 1) && nxLoader.accept({chip, family, board, soc});
     if (__atomic_load_n(&nx_wifi_match, __ATOMIC_RELAXED) == -1) {
         nx_wifi_qmi[0] = chip; nx_wifi_qmi[1] = family;
         nx_wifi_qmi[2] = board; nx_wifi_qmi[3] = soc;
+        nx_wifi_qmi[4] = flags; nx_wifi_qmi[5] = error;
         __atomic_store_n(&nx_wifi_match, accepted ? 1 : 0, __ATOMIC_RELEASE);
     }
     IOLog("NXWCN target chip=%x family=%x board=%x soc=%x matched=%u\n",
@@ -1652,7 +1667,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     Fw firmware{};
     if (!findFirmware(firmware)) {
 #if defined(NX729J_WCN) && NX729J_WCN
-        native_wifi_logf(3, "wifi: NX729J modem AMSS unavailable");
+        native_wifi_logf(3, "wifi: NX729J AMSS unavailable src=%u", unsigned(nxLoader.linuxFw));
 #else
         native_wifi_logf(3, "wifi: Data firmware unavailable at %s", SHENG_WIFI_FIRMWARE_ROOT);
 #endif
@@ -1956,7 +1971,13 @@ void endpointProbe(volatile uint32_t *a, volatile uint32_t *c, volatile uint32_t
 #if defined(NX729J_WCN) && NX729J_WCN
     // Both standalone MHI and ath12k request AMSS. Neither should
     // consume a candidate before the WCN7850 has identified itself.
-    if (c[0] != 0x110717cb || !nxLoader.identify(c[0], chipRead(m, 0x1b00000))) {
+    uint32_t linuxFw = 0;
+    PE_parse_boot_argn("nx-lfw", &linuxFw, sizeof linuxFw);
+    const uint32_t subsystem = c[0x2c / 4];
+    __atomic_store_n(&nx_wifi_sub, subsystem, __ATOMIC_RELEASE);
+    __atomic_store_n(&nx_wifi_src, unsigned(linuxFw == 1), __ATOMIC_RELEASE);
+    if (c[0] != 0x110717cb || linuxFw > 1 || (linuxFw && level5 != 5) ||
+        !nxLoader.identify(c[0], chipRead(m, 0x1b00000), subsystem, linuxFw == 1)) {
         native_wifi_mhi[0] = uint32_t(-13); release(bar); return;
     }
     // The dedicated NX729J route cannot fall back to a legacy buffer,

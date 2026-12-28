@@ -12,6 +12,7 @@ static void native_wifi_logf(int, const char *, ...) {}
 #include "Callbacks.inc"
 extern "C" int request(unsigned fault, const NxWifiCaps *caps);
 extern "C" int fetch(int board, int transfer_error);
+extern "C" void test_rx(void);
 
 constexpr uint32_t pci = 0x110717cb, tcsr = 0x40170200;
 constexpr NxWifiCaps target{2, 4, 0x0a, tcsr};
@@ -25,6 +26,20 @@ static uint8_t *buffers[] = {payload, payload + 6008896, payload + 6008896 + 242
 static unsigned calls, reads[4], lookups;
 static unsigned unavailable;
 static int storageError;
+static unsigned linuxReads;
+extern "C" int nx_wifi_linux_read(const char *name, uint8_t **bytes, size_t *size) {
+    static const size_t lengths[] = {6090816, 24310, 88760, 299660};
+    if (unavailable) { --unavailable; return EAGAIN; }
+    for (unsigned i = 0; i < 4; ++i) if (!strcmp(name, names[i])) {
+        assert(!(linuxReads & (1u << i)));
+        linuxReads |= 1u << i;
+        *bytes = payload;
+        *size = lengths[i];
+        return 0;
+    }
+    assert(false);
+    return ENOENT;
+}
 
 extern "C" int nx_wifi_storage_read(uint32_t id, uint32_t version, const NxWifiCaps *caps,
                                     NxWifiPart part, uint8_t **bytes, size_t *size) {
@@ -128,8 +143,54 @@ static void readiness() {
     reads[0] = calls = sleeps = 0;
 }
 
+static void profiles() {
+    const NxWifiCaps def{2, 4, 0xff, tcsr};
+    const bool profilesToTest[] = {false, true};
+    for (bool addon : profilesToTest) {
+        nxLoader = {};
+        nx_wifi_match = -1;
+        assert(nxLoader.identify(pci, tcsr, pci, addon));
+        if (addon) {
+            unavailable = 2;
+            Fw fw{};
+            assert(findFirmware(fw) && sleeps == 2 && fw.amssSize == 6090816);
+        } else nxLoader.files[0] = {payload, sizes[0]};
+        assert(request(6, &target) == 0); // omitted board => default, not 0x0a
+        assert(nx_wifi_match == 1 && nx_wifi_qmi[4] == 5 && nx_wifi_qmi[2] == 0xff);
+        assert(nxLoader.target.board == 0xff && nxLoader.ready);
+        assert(request(5, &def) != 0); // chip information is required
+        blocked();
+        assert(request(4, &def) == 0); // success takes precedence over error
+        assert(request(7, &def) == 0 && nxLoader.target.soc == tcsr);
+        if (addon) {
+            for (unsigned i = 1; i < 4; ++i) assert(lookup(names[i]) == 0);
+            assert(linuxReads == 15);
+        }
+        assert(request(0, &target) != 0); // no cross-board cache
+        assert(!nxLoader.identify(pci, tcsr, pci, !addon));
+        denied("amss.bin");
+        blocked();
+    }
+    nxLoader = {};
+    assert(nxLoader.identify(pci, tcsr + 1));
+    nxLoader.files[0] = {payload, sizes[0]};
+    assert(request(7, &def) != 0); // unrecognised TCSR cannot fill in a missing SoC
+    nxLoader = {};
+    assert(nxLoader.identify(pci, tcsr, pci, true));
+    nxLoader.files[0] = {payload, 6090816};
+    assert(request(0, &target) != 0); // no matching Linux file for a numbered board
+    assert(!calls);
+    nxLoader = {};
+    nx_wifi_match = -1;
+    sleeps = lookups = 0;
+}
+
 int main() {
+    test_rx();
+    nx_wlan_step(3, -110);
+    assert(nx_wifi_fw >> 16 == 3 && int16_t(nx_wifi_fw) == -110);
     readiness();
+    profiles();
     assert(nx_wifi_match == -1 && nx_wifi_owner == -1);
     for (const auto name : names) denied(name);
     assert(!nxLoader.identify(pci ^ 1, tcsr));
@@ -144,7 +205,7 @@ int main() {
     load(0);
     blocked();
     const NxWifiCaps unsupported[] = {{3, 4, 10, tcsr}, {2, 5, 10, tcsr}, {2, 4, 10, tcsr + 1},
-                                      {2, 4, 0, tcsr}, {2, 4, 5, tcsr}, {2, 4, 0xff, tcsr},
+                                      {2, 4, 0, tcsr}, {2, 4, 5, tcsr}, {2, 4, 0x1ff, tcsr},
                                       {2, 4, 0x10a, tcsr}};
     for (const auto &cap : unsupported) {
         assert(request(0, &cap) != 0);
@@ -171,6 +232,10 @@ int main() {
 
     // A failed transaction must revoke access even with all four files cached.
     for (unsigned fault = 1; fault <= 7; ++fault) {
+        if (fault == 4 || fault == 7) {
+            assert(request(fault, &target) == 0);
+            continue;
+        }
         assert(request(fault, &target) != 0);
         blocked();
         cached(0);

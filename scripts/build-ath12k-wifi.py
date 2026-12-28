@@ -28,10 +28,10 @@ def nx729j_qmi(source):
         raise ValueError("unexpected target capability sequence")
     body = body.replace(before, "\tnx_wlan_target_begin();\n" + before)
     body = body.replace(after, """\
-	if (resp.resp.error || !resp.chip_info_valid || !resp.board_info_valid ||
-	    !resp.soc_info_valid ||
-	    nx_wlan_target_accept(resp.chip_info.chip_id, resp.chip_info.chip_family,
-	                          resp.board_info.board_id, resp.soc_info.soc_id)) {
+	if (nx_wlan_target_accept(resp.chip_info.chip_id, resp.chip_info.chip_family,
+	                          resp.board_info.board_id, resp.soc_info.soc_id,
+	                          !!resp.chip_info_valid | (!!resp.board_info_valid << 1) |
+	                          (!!resp.soc_info_valid << 2), resp.resp.error)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -53,7 +53,62 @@ def nx729j_qmi(source):
         raise ValueError("unexpected BDF fallback extent")
     source = source[:left] + source[right:]
     return ("extern void nx_wlan_target_begin(void);\n"
-            "extern int nx_wlan_target_accept(unsigned, unsigned, unsigned, unsigned);\n" + source)
+            "extern int nx_wlan_target_accept(unsigned, unsigned, unsigned, unsigned, unsigned, unsigned);\n" + source)
+
+
+def nx729j_qmi_interface(source):
+    """Check the matching target transaction before using optional fields."""
+    old = "ret = qmi_decode_message(buf, len, txn->ei, txn->dest);"
+    if source.count(old) != 1:
+        raise ValueError("unexpected Linux QMI response dispatch")
+    return ("struct qmi_txn;\nextern int nx_qmi_reply(struct qmi_txn *, const void *, unsigned long);\n"
+            + source.replace(old, "ret = nx_qmi_reply(txn, buf, len);"))
+
+
+def nx729j_qmi_runtime(source):
+    """Preserve the Linux decoder and firmware lifecycle, including non-CAP transactions."""
+    # The transport looks up the outstanding transaction first. Check the
+    # actual header and TLV bounds before interpreting an omitted board as 255.
+    source += """
+extern int nx_wifi_cap_fields(const void *, unsigned long, unsigned, unsigned *);
+int nx_qmi_reply(struct qmi_txn *txn, const void *buf, unsigned long len)
+{
+	struct qmi_wlanfw_cap_resp_msg_v01 *r = txn->dest;
+	unsigned fields[4];
+	int mask, ret;
+
+	if (txn->ei != qmi_wlanfw_cap_resp_msg_v01_ei)
+		return qmi_decode_message(buf, len, txn->ei, txn->dest);
+	mask = nx_wifi_cap_fields(buf, len, txn->id, fields);
+	if (mask < 0)
+		return -EINVAL;
+	ret = qmi_decode_message(buf, len, txn->ei, txn->dest);
+	if (ret < 0)
+		return ret;
+	if (mask != (!!r->chip_info_valid | (!!r->board_info_valid << 1) |
+	             (!!r->soc_info_valid << 2)) ||
+	    ((mask & 1) && (fields[0] != r->chip_info.chip_id ||
+	                   fields[1] != r->chip_info.chip_family)) ||
+	    ((mask & 2) && fields[2] != r->board_info.board_id) ||
+	    ((mask & 4) && fields[3] != r->soc_info.soc_id))
+		return -EINVAL;
+	return ret;
+}
+"""
+    # The synchronous PCI probe returns before these async operations run.
+    # Publish the current operation and its Linux errno in the same word.
+    for stage, call in ((1, "ath12k_qmi_request_target_cap(ab)"),
+                        (2, "ath12k_qmi_load_bdf_qmi(ab, ATH12K_QMI_BDF_TYPE_REGDB)"),
+                        (3, "ath12k_qmi_load_bdf_qmi(ab, ATH12K_QMI_BDF_TYPE_ELF)"),
+                        (4, "ath12k_qmi_wlanfw_m3_info_send(ab)"),
+                        (6, "ath12k_core_qmi_firmware_ready(ab)")):
+        line = "ret = " + call + ";"
+        if source.count(line) != 1:
+            raise ValueError("unexpected QMI stage: " + call)
+        indent = "\t\t\t" if stage == 6 else "\t"
+        source = source.replace(line, (f"nx_wlan_step({stage}, 0);\n{indent}{line}\n"
+                                      f"{indent}nx_wlan_step(ret < 0 ? {stage} : {stage+1}, ret < 0 ? ret : 0);"))
+    return "extern void nx_wlan_step(unsigned, int);\n" + source
 
 
 module = Path(sys.argv[1]).resolve()
@@ -91,12 +146,17 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
         if name == 'qmi.c' and sys.argv[3:] == ['--nx729j']:
             generated = out / 'nx729j/qmi.c'
             generated.parent.mkdir(exist_ok=True)
-            generated.write_text(nx729j_qmi(src.read_text()))
+            generated.write_text(nx729j_qmi_runtime(nx729j_qmi(src.read_text())))
             src = generated
     elif tree == 'mhi':
         src = module / 'out/mhi-src' / name
     elif tree == 'qmi':
         src = module / 'out/os-src' / name
+        if name == 'qmi_interface.c' and sys.argv[3:] == ['--nx729j']:
+            generated = out / 'nx729j/qmi_interface.c'
+            generated.parent.mkdir(exist_ok=True)
+            generated.write_text(nx729j_qmi_interface(src.read_text()))
+            src = generated
     elif tree in ('mac80211', 'cfg80211', 'crypto'):
         src = module / 'out' / tree / name
     elif tree == 'generated':

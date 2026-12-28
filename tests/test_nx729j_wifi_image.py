@@ -18,12 +18,16 @@ class WifiImage(unittest.TestCase):
         r2 = fmt + b"\0"
         r3 = fmt + b" ctl=%08x/%08x fsr=%08x\0"
         r4 = r3[:-1] + b" tcr2=%08x\nqmi=%08x/%08x/%08x/%08x match=%d owner=%d\0"
+        r5 = r4[:-1] + b" cap=%x/%04x fw=%u/%d src=%u sub=%08x\0"
         revision = pack["wifi_revision"]
         self.assertEqual(revision(b"old"), 1)
         self.assertEqual(revision(marker + r2), 2)
         self.assertEqual(revision(r3 + marker), 3)
         self.assertEqual(revision(marker + r4), 4)
-        for partial in (marker, r2, r3, r4, marker + fmt, marker + r2 + r3, marker + r3[:-1],
+        self.assertEqual(revision(marker + r5), 5)
+        for partial in (marker, r2, r3, r4, r5, marker + fmt, marker + r2 + r3, marker + r3[:-1],
+                        marker + r5[:-1], marker + r5.replace(b" fw=%u/%d", b""),
+                        marker + r5.replace(b" sub=%08x", b" sub=%x"), marker + r4 + r5,
                         marker + r3 + r4, marker + r4[:-1], marker + r4[:-1] + b"\n\0",
                         marker + r4.replace(b" tcr2=%08x", b""), marker + r4.split(b"\n")[0] + b"\0",
                         marker + r4.replace(b" owner=%d", b""), marker + r4.replace(b"match=%d", b"match=%u"),
@@ -79,7 +83,7 @@ class WifiImage(unittest.TestCase):
         raw[offset(7):offset(8)] = b"X" * 2048
         for data, cells, free in [(b"Y" * 8000, [6, 8, 9, 11], 0), (b"Z" * 20, [6], 3)]:
             old, _ = pack["read_file"](raw, links, kernel)
-            pack["replace_file"](raw, links, kernel, old, data)
+            self.assertEqual(pack["replace_file"](raw, links, kernel, old, data), cells)
             self.assertEqual(pack["read_file"](raw, links, kernel), (cells, data))
             self.assertEqual(raw[offset(7):offset(8)], b"X" * 2048)
             for table in pack["FAT"]:
@@ -87,7 +91,7 @@ class WifiImage(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<II", raw, 1000), (free, 8 if free else 0xffffffff))
         self.assertFalse(any(raw[offset(8):offset(10)]))
 
-    def test_record_only(self):
+    def test_firmware_choices(self):
         header = '[boot]\ntimeout=-1\nfallback_timeout=120\ndefault="shutdown"\n'
         entry = ('[[entry]]\nid="{0}"\ntitle="{0}"\ntype="xnu"\npath="Payloads/kernel.macho"\n'
                  'initrd="Payloads/scratch-data.img"\nargs="data-persist=2 wifi={1}"\n')
@@ -102,8 +106,24 @@ class WifiImage(unittest.TestCase):
             expected["entry"][1]["title"] = f"macOS - WCN7850 R{revision}"
             menu = pack["edit_menu"](raw.encode(), revision=revision)
             self.assertEqual(tomllib.loads(menu.decode()), expected)
+        record = expected["entry"][1]
+        record["title"] = "macOS - WCN7850 R5"
+        expected["entry"].insert(3, dict(record, id="linuxfw", title="macOS - R5 Linux Wi-Fi",
+                                         args=record["args"] + " nx-lfw=1"))
+        menu = pack["edit_menu"](raw.encode(), revision=5)
+        self.assertEqual(tomllib.loads(menu.decode()), expected)
         with self.assertRaises(ValueError):
-            pack["edit_menu"](raw.encode(), revision=5)
+            pack["edit_menu"](raw.encode(), revision=6)
+        for key in ("wifi=0", "wifi=5"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                pack["edit_menu"](raw.replace(key, key + " nx-lfw=1").encode(), revision=5)
+        # Only the extra choice exceeds the boot-argument budget here.
+        boundary = raw.replace("wifi=5", "wifi=5 " + "x" * (999 - len(record["args"])))
+        pack["edit_menu"](boundary.encode(), revision=4)
+        with self.assertRaises(ValueError):
+            pack["edit_menu"](boundary.encode(), revision=5)
+        with self.assertRaises(ValueError):
+            pack["edit_menu"](b"#" + b"x" * 6144 + b"\n" + raw.encode(), revision=5)
         for bad in ("wifi=1", "wifi=5 wifi=5", "wifi=5 data-reset=1", "wifi=5 " + "x" * 999):
             with self.assertRaises(ValueError):
                 pack["edit_menu"](raw.replace("wifi=5", bad).encode())

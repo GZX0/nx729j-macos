@@ -686,6 +686,9 @@ board_objects.append(board_dir / 'AdspFirmware.o')
 if MACOS:
     compile_c(KITS / 'NxWifiFirmware.c', board_dir / 'NxWifiFirmware.o', extra=('-Oz',))
     board_objects.append(board_dir / 'NxWifiFirmware.o')
+    compile_c(KITS / 'NxWifiLinux.c', board_dir / 'NxWifiLinux.o', 'bsd/DEVELOPMENT/kern_exec.o.json',
+              extra=('-DNX729J_WCN=1', '-Oz'))
+    board_objects.append(board_dir / 'NxWifiLinux.o')
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-ath12k-wifi.py', WIFI, board_dir / 'ath12k-wifi',
                                                                 *(['--nx729j'] if MACOS else [])],
                                                                     text=True).splitlines() if line.startswith('OBJ ')]
@@ -1152,7 +1155,7 @@ if MACOS:
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h',
-                                        'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h',
+                                        'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',

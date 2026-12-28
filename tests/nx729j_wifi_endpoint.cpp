@@ -11,6 +11,7 @@ static uint32_t gBar0, native_wifi_stats[29], native_wifi_ep[16], native_wifi_mh
 static nx_wifi::Loader nxLoader;
 static uint32_t atu[0x400 / 4], cfg[16], dbi[16], mmio[0x20000 / 4];
 static uint32_t mask, version, level, mappedBytes;
+static uint32_t nx_wifi_src, nx_wifi_sub, useLinux;
 static unsigned maps, releases, reads, stackCalls, mhiCalls;
 static bool failMap, lostDevice;
 namespace nx_wcn_dma {
@@ -54,6 +55,11 @@ static void release(Window &bar) {
     bar = {};
 }
 static bool PE_parse_boot_argn(const char *arg, uint32_t *value, size_t size) {
+    if (!strcmp(arg, "nx-lfw")) {
+        assert(!(cfg[1] & 4) && size == sizeof(useLinux));
+        *value = useLinux;
+        return true;
+    }
     assert(!strcmp(arg, "wifi") && size == sizeof(level) && !(cfg[1] & 4));
     *value = level;
     return true;
@@ -91,6 +97,8 @@ static void reset(uint32_t stage = 5) {
     gCfg = gDbi = nullptr;
     gBar0 = 0;
     nxLoader = {};
+    useLinux = nx_wifi_src = nx_wifi_sub = 0;
+    cfg[0x2c / 4] = pci;
     cfg[0] = pci;
     cfg[1] = 0xf0000000 | command; // status bits must not be written back
     cfg[4] = savedBar;
@@ -184,6 +192,12 @@ static void checkRejections() {
 
 int main() {
     checkRejections();
+    reset(); useLinux = 1;
+    endpointProbe(atu, cfg, dbi);
+    assert(stackCalls == 1 && nxLoader.linuxFw && nx_wifi_src == 1 && nx_wifi_sub == pci);
+    reset(); useLinux = 1; cfg[0x2c / 4] ^= 1; rejectMapped(-13);
+    reset(); useLinux = 2; rejectMapped(-13);
+    reset(4); useLinux = 1; rejectMapped(-13);
     for (unsigned stage = 3; stage <= 5; ++stage) {
         reset(stage);
         nx_wcn_dma::enabled = true;

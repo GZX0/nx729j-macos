@@ -18,6 +18,10 @@ int nx_wifi_storage_read(uint32_t pci, uint32_t tcsr, const NxWifiCaps *caps,
  * separately verifies the live PCI ID and TCSR revision. */
 int nx_wifi_amss_stage(uint8_t **bytes, size_t *size);
 
+/* Separate pinned linux-firmware profile in the Data addon. Same ownership
+ * and errno conventions as nx_wifi_storage_read. Caller checks identity. */
+int nx_wifi_linux_read(const char *name, uint8_t **data, size_t *size);
+
 #ifdef __cplusplus
 }
 #endif

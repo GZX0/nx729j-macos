@@ -31,9 +31,13 @@ NxWifiResult nx_wifi_read_candidate(FatVolume *volume, NxWifiSha256 sha256,
  * and payload, without QRTR padding, plus the expected request transaction.
  * A decoded reply is not a supported target until nx_wifi_select succeeds. */
 NxWifiResult nx_wifi_caps(const uint8_t *message, size_t bytes, uint16_t transaction, NxWifiCaps *caps);
+/* The ath12k adapter compares these fields with Linux's decoded response.
+ * Returns -1 for malformed/failed responses or chip/board/SoC bits 1/2/4.
+ * Only the runtime adapter can supply a missing SoC from the PCIe TCSR. */
+int nx_wifi_cap_fields(const void *message, size_t bytes, unsigned transaction, unsigned fields[4]);
 /* pci_id is PCI config dword 0 and tcsr is the raw TCSR_SOC_HW_VERSION.
  * AMSS precedes QMI and requires caps=NULL. All later files require the
- * target's complete WLFW capabilities, including an exact board ID. */
+ * an identified target. WLFW's default board ID is 0xff. */
 NxWifiResult nx_wifi_select(uint32_t pci_id, uint32_t tcsr, const NxWifiCaps *caps,
                             NxWifiPart part, NxWifiFile *file);
 /* Caller supplies the modem FatVolume, SHA-256 (zero on success), and scratch.

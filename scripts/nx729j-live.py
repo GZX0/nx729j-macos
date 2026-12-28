@@ -58,7 +58,8 @@ WIFI_FIELDS = re.compile(
     rb"fail=(?P<fail>[0-9a-f]{1,5}) diff=[0-9a-f]{1,8} skip=[0-9a-f]{1,8}"
     rb"(?: ctl=[0-9a-f]{8}/[0-9a-f]{8} fsr=[0-9a-f]{8}"
     rb"(?: tcr2=[0-9a-f]{8}\nqmi=[0-9a-f]{8}(?:/[0-9a-f]{8}){3} "
-    rb"match=(?:-1|[01]) owner=(?:-1|[01]))?)?)?\n?")
+    rb"match=(?:-1|[01]) owner=(?:-1|[01])"
+    rb"(?: cap=[0-7]/[0-9a-f]{4} fw=[0-7]/(?P<fwrc>0|-[1-9][0-9]{0,4}) src=[01] sub=[0-9a-f]{8})?)?)?)?\n?")
 
 
 def wifi_report(data):
@@ -66,6 +67,8 @@ def wifi_report(data):
     message = "Unexpected kern.wcn reply. Raw output withheld."
     match = WIFI_FIELDS.fullmatch(data)
     if not match:
+        raise ValueError(message)
+    if match["fwrc"] is not None and int(match["fwrc"]) < -32768:
         raise ValueError(message)
     if match["pick"] is not None:
         slot, bank, asid, vmid = map(int, match["pick"].split(b"/"))

@@ -108,8 +108,18 @@ class WifiFirmware(unittest.TestCase):
             self.choose(part, None, INPUT)
             for raw in (message(chip=0x12), message(family=5), message(soc=0x40210200)):
                 self.choose(part, self.parse(raw), CHIP)
-            for bid in (0, 5, 6, 0x37, 0xff, 0x101, 0x10001, 0xffffffff):
+            for bid in (0, 5, 6, 0x37, 0xfe, 0x101, 0x1ff, 0x10001, 0xffffffff):
                 self.choose(part, self.parse(message(board=bid)), BOARD)
+
+    def test_default_board_selection(self):
+        caps = Caps(2, 4, 0xff, TCSR)
+        file = self.choose(BDF, caps)
+        self.assertEqual((file.path, file.bytes), (b"image/kiwi/bdwlan.elf", 88704))
+        self.assertEqual(self.choose(REGDB, caps).path, b"image/kiwi/regdb.bin")
+        self.assertEqual(self.choose(PHY, caps).path, b"image/kiwi/phy_ucode20.elf")
+        self.choose(BDF, Caps(0x12, 4, 0xff, TCSR), CHIP)
+        self.verify(synthetic("bdwlan.e01", bytes(88792)), BDF, caps, READ)
+        self.verify(synthetic("bdwlan.elf", bytes(88792)), BDF, caps, SIZE)
 
     def test_malformed_qmi(self):
         raw = message()
@@ -120,11 +130,33 @@ class WifiFirmware(unittest.TestCase):
             changed[i] ^= 1
             self.parse(bytes(changed), REPLY)
         for tag in (2, 0x10, 0x11, 0x12):
-            self.parse(message(drop=tag), REPLY)
+            if tag != 0x11:
+                self.parse(message(drop=tag), REPLY)
             self.parse(message(extra=bytes([tag, 4, 0, 1, 0, 0, 0])), REPLY)
-        for reply in (message(status=1), message(status=0x10000), message(extra=b"\x14\x08"),
+        for reply in (message(status=1), message(status=0x10001), message(extra=b"\x03\x00\x00"),
+                      message(extra=b"\x14\x08"),
                       message(extra=b"\x14\xff\xff"), raw + b"!"):
             self.parse(reply, REPLY)
+
+    def test_kiwi_capability_envelope(self):
+        # Match the observed length, without assuming any unobserved payload.
+        partial = message(drop=0x11, status=0x10000)
+        extra = bytes(686 - len(partial) - 3)
+        raw = message(drop=0x11, status=0x10000, extra=struct.pack("<BH", 0x37, len(extra)) + extra)
+        self.assertEqual(len(raw), 686)
+        self.assertEqual(self.parse(raw).board, 0xff)
+        self.assertEqual(self.choose(BDF, self.parse(raw)).path, b"image/kiwi/bdwlan.elf")
+        self.parse(raw[:-1], REPLY)
+        fields = (c.c_uint * 4)()
+        check = self.api.nx_wifi_cap_fields
+        check.argtypes = [c.c_char_p, c.c_size_t, c.c_uint, c.POINTER(c.c_uint)]
+        self.assertEqual(check(raw, len(raw), 0x1234, fields), 5)
+        self.assertEqual(list(fields), [2, 4, 255, TCSR])
+        for txn in (0x1235, 0x11234):
+            self.assertEqual(check(raw, len(raw), txn, fields), -1)
+        for tag, mask in ((0x10, 6), (0x12, 3), (None, 7), (2, -1)):
+            data = message(drop=tag)
+            self.assertEqual(check(data, len(data), 0x1234, fields), mask)
 
     def verify(self, source, part, caps, expected, capacity=None):
         @READ_FAT
@@ -177,7 +209,9 @@ class WifiFirmware(unittest.TestCase):
                 self.verify(stream, part, self.parse(message()), OK)
             for bid in range(256):
                 caps = self.parse(message(board=bid))
-                if bid in ids:
+                if bid == 0xff:
+                    self.verify(stream, BDF, caps, OK)
+                elif bid in ids:
                     with self.subTest(board=bid):
                         self.assertEqual(self.choose(BDF, caps).path, f"image/kiwi/bdwlan.e{bid:02x}".encode())
                         self.verify(stream, BDF, caps, OK)

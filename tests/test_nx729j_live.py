@@ -54,6 +54,17 @@ class WifiProbe(unittest.TestCase):
                 for reply in (report, report + b"\n"):
                     self.assertEqual(live["wifi_report"](reply), report.decode())
 
+    def test_r5_fw_status(self):
+        suffix = b" cap=5/0000 fw=3/-110 src=1 sub=110717cb"
+        for good in (suffix, suffix.replace(b"3/-110", b"7/0"), suffix.replace(b"src=1", b"src=0")):
+            data = WIFI + SMMU_R4 + good
+            self.assertEqual(live["wifi_report"](data + b"\n"), data.decode())
+        for old, new in ((b"cap=5", b"cap=8"), (b"/0000", b"/FF00"), (b"fw=3", b"fw=8"),
+                         (b"-110", b"-32769"), (b"-110", b"1"), (b"src=1", b"src=2"),
+                         (b"110717cb", b""), (b"110717cb", b"110717cb private")):
+            with self.assertRaises(ValueError):
+                live["wifi_report"](WIFI + SMMU_R4 + suffix.replace(old, new))
+
     def test_smmu_bad_ranges_format_or_extra_output(self):
         invalid = [SMMU.replace(b"104/60/255/255", pick) for pick in
                    (b"105/60/255/255", b"104/61/255/255", b"104/60/256/255",
