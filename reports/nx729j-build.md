@@ -114,6 +114,30 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 ### 账户与 Data
 
+**R5 实测更新。** 机主授权在已登录的原账户上手动应用兼容策略。此前该账户没有 Secure Token，也没有停用后续申请的标记。应用后读回标记，系统 `passwd` 返回成功，使用新密码在不同连接中通过 SSH 登录。用系统工具同步已有自动登录配置，核实目标仍为当前账户、凭据文件已更新且权限为 0600、`autoLoginUserScreenLocked` 为 0。未重启，开机效果与钥匙串仍待验证。其他账户未更改，未验证系统设置中的图形改密。
+
+[单账户工具](../scripts/nx729j-account.sh)参考 [UniXNU 已有账户迁移](https://github.com/UniXNU/UniXNU/commit/68ce043acc774480778e968da1fb05d04cf8dd6b)。不随开机执行，不创建用户，不设置密码。只适用于未管理、FileVault 已关闭、系统报告 Secure Token 为 DISABLED 的本机控制台账户。脚本验证登录身份、账户记录、存储健康状态及令牌状态。遇到未知格式或不一致时拒绝操作。该策略阻止此账户后续申请 Secure Token，可能影响将来启用 FileVault。请保留旧密码，钥匙串可能仍需它。
+
+以账户本人身份在手机的终端运行 `sh ~/rm8pw check`，其中 `~/rm8pw` 是手动复制到个人目录的脚本（LF 换行，权限 0600）。`eligible` 表示满足先决条件。只有本人明确同意变更后才运行 `sh ~/rm8pw apply`，按系统提示确认。返回 `verified` 或 `present` 时无需重复应用。独立的 `passwd` 命令负责实际改密。使用核验过主机指纹的交互式 SSH 会话时，两个脚本参数分别为 `ssh-check` 与 `ssh-apply`，仍要求与本机控制台为同一账户。不要在命令行或日志中写密码。
+
+#### R5 锁屏面板测试
+
+开机自动登录、熄屏后要求密码和修改账户密码需要分开验证。R5 上 `sysadminctl -screenLock status` 仍显示立即要求密码。保存关闭选项返回 `MKBDeviceSetGracePeriod error -1`。在图形会话中能通知 SessionAgent，但 AppleKeyStore 连接失败。复现系统设置空白页时，`LockScreen.appex` 在请求 `aks_get_configuration` 失败后退出，早前同扩展的故障记录为 SIGTRAP。
+
+R5 第 2 项的实际参数含 `aks=1`，缺少 [KeyStoreProbe.cpp](../package/KeyStoreProbe.cpp) 注册服务所需的 `offline-key-events=1`。真机 `kern.unixnu_aks_diag` 报 `enabled=1 stage=0 opens=0 calls=0`。当前 [AppleKeyStoreState](https://github.com/UniXNU/AppleKeyStoreState/blob/f08daaacce161c5eb462c5fc29fc3aded248e1a9/NativeKeyStoreEvents.cpp) 含读取配置的 selector 31，默认宽限期为零。尚未确认支持写入设置的 selector 30 或重启后保留设置。其他板型的存储回调不能单独证明此驱动支持写入。
+
+使用原始私有 R5 镜像运行以下命令。省略输出路径时仅在内存验证。工具拒绝覆盖已有文件。
+
+```sh
+python scripts/nx729j-aks-menu.py wifi-wcn7850.img wifi-wcn7850-keyStore-ssh.img
+```
+
+此镜像仅在原菜单关机项前插入第 5 项 `macOS - KeyStore SSH`，保留前四项和默认关机，沿用 R5 内核、固件及 Data 种子。第 5 项基于第 2 项，在 `dpu-scanout=0` 时省略两个闲置参数，加入服务注册开关。菜单占 5782 字节，该项参数 987 字节。它与电池测试菜单分别打包，不能按另一镜像的编号操作。
+
+真机待测。先确认桌面与 SSH，再用 `sysctl -n kern.unixnu_aks_diag | head -2` 查看注册阶段与调用计数。预期 `stage=3`，打开锁屏页后复核 selector 31。单独测试设置能否保存、回读、实际唤醒及重启持久性。不要仅凭开机自动登录或页面恢复就认定已关闭唤醒密码。如登录异常，回到原第 2 项，避免操作重设密码或重建 Data。切回旧项不会回滚账户、钥匙串或其他持久数据。
+
+#### 早期故障记录
+
 现有账户能登录，终端在确认新密码后报 `passwd: general failure`，新建用户也无法正常登录。两个账户的 Secure Token 状态均报 DISABLED。此结果仅反映查询时的状态，不能确定改密时的令牌申请结果。[Apple 的 passwd](https://github.com/apple-oss-distributions/system_cmds/blob/408bba7453608006b89772db185defbac8fe2fd0/passwd/pam_passwd.c#L44-L73)调用 PAM，[OpenDirectory 模块](https://github.com/apple-oss-distributions/pam_modules/blob/a8705983365bdb9b5c6c1ff5fd55c321dc01deec/modules/pam_opendirectory/pam_opendirectory.m#L382-L411)可能返回 PAM_ABORT，对应 [general failure](https://github.com/apple-oss-distributions/OpenPAM/blob/4109ed3e83de0ff27e0e5b8a2be9cf911ffda483/openpam/lib/pam_strerror.c#L154-L155)。该描述不足以判断具体原因。[UniXNU 账户问题记录](https://github.com/UniXNU/UniXNU/pull/429)包含相同症状。保留现有账户和钥匙串。这里的内核更新不改认证配置、不重置密码，也不重新生成 Data。
 
 ### 固件与账户联合检查

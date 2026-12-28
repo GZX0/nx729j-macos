@@ -18,7 +18,7 @@
 
 小米发布说明提到预置账户及软件密钥袋。其 v1.0.0 推荐的[核心版本](https://github.com/UniXNU/UniXNU/tree/24d4779e28a6536f18d42bdcb1ea5ce8f5a09009)和[红魔当前核心](https://github.com/UniXNU/UniXNU/tree/0531d414fd04dcf60a3019e6e247547c8b33a326)都引用同一版 AppleKeyStoreState（`f08daaacce`），生成 Data 的 `scripts/make-macos-data-seed.py` 文件对象也相同（`4fa17ead20`）。两者的构建参数及现有账户状态可以不同。小米默认登录流程不能证明这台手机可以改密。
 
-原账户可登录。改密返回 general failure，新用户无法登录。两个账户都未持有 Secure Token。上游[账户管理提案](https://github.com/UniXNU/UniXNU/pull/429)和[每用户密钥袋提案](https://github.com/UniXNU/AppleKeyStoreState/pull/11)仍有系统设置方面的限制。保留可登录账户，用[手动诊断](nx729j-build.md#固件与账户联合检查)区分策略拒绝、创建凭据失败和 APFS 解锁记录错误。
+原账户最初改密返回 general failure。仅在当前账户手动应用[兼容策略](nx729j-build.md#账户与-data)后，已用 `passwd` 成功改密并以新密码登录 SSH。未处理其他账户。上游[账户管理提案](https://github.com/UniXNU/UniXNU/pull/429)和[每用户密钥袋提案](https://github.com/UniXNU/AppleKeyStoreState/pull/11)仍有系统设置方面的限制。[R5 锁屏面板测试](nx729j-build.md#r5-锁屏面板测试)单独检查 AppleKeyStore 注册和配置读写。
 
 ## 红魔主线 Linux 的参考范围
 
