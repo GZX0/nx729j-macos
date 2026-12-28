@@ -41,6 +41,19 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_cli_passes_native_hidpi_and_keeps_original_default(self):
+        main = pack["main"]
+        for native in (False, True):
+            with self.subTest(native=native), patch.dict(main.__globals__) as globals_:
+                calls = []
+                globals_["build"] = lambda *a, **kw: calls.append((a, kw))
+                argv = ["r5.img", "xnu", "out.img", "--battery", "online", "--ssh-on-boot",
+                        "--keystore", "--kernel-sha256", "a" * 64]
+                main(argv + (["--native-hidpi"] if native else []))
+                self.assertEqual(calls, [((Path("r5.img"), Path("xnu"), Path("out.img"), False),
+                                          dict(battery="online", keystore=True, ssh_on_boot=True,
+                                               kernel_sha256="a" * 64, native_hidpi=native))])
+
     def test_native_hidpi_only_changes_display_and_networked_1x_fallback(self):
         raw = r5_source_menu()
         r5 = pack["edit_menu"](raw, revision=5)

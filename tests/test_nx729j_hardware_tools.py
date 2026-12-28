@@ -1,6 +1,7 @@
 """Exercise the user tools without a phone and without privileged writes."""
 from pathlib import Path
 import os
+import plistlib
 import shutil
 import subprocess
 import unittest
@@ -11,6 +12,26 @@ NODE = os.environ.get("NODE") or shutil.which("node")
 
 
 class Controls(unittest.TestCase):
+    @unittest.skipUnless(SHELL, "requires sh")
+    def test_login_scale_follows_only_unambiguous_native_menu_entries(self):
+        source = (ROOT / "scripts/nx729j-login-scale.sh").read_text(encoding="utf8")
+        subprocess.run([SHELL, "-n"], input=source, text=True, check=True)
+        job = plistlib.loads(source.split("<<'PLIST'\n", 1)[1].split("\nPLIST", 1)[0].encode())
+        self.assertEqual(job["LimitLoadToSessionType"], "Aqua")
+        self.assertTrue(job["RunAtLoad"])
+        self.assertNotIn("KeepAlive", job)
+        self.assertEqual(job["Label"], "local.nx729j.scale")
+        guard = source.split("uid=$(id -u)", 1)[0]
+        base = "-v nx-touch=2 nx-panel=4 offline-legacy-unit-scale="
+        for args, expected in [(base + "1", "1x"), (base + "2 wifi=5", "2x"), ("", ""),
+                               (base + "2 nx-panel=3", ""), (base + "2 offline-legacy-unit-scale=1", ""),
+                               (base.replace("panel=4", "panel=2") + "2", ""), (base + "20", "")]:
+            with self.subTest(args=args):
+                result = subprocess.run([SHELL, "-c", guard + 'select_scale "$1"', "test", args],
+                                        capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if expected else 1, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     @unittest.skipUnless(NODE, "node for the mode selection algorithm")
     def test_display_modes(self):
         js = (ROOT / "scripts/nx729j-display.js").read_text(encoding="utf8")

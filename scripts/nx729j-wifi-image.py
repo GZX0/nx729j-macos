@@ -586,7 +586,7 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
     print("TEST ONLY" if test_only else "WCN7850", output or "In-memory only", len(image), "SHA256", sha(image))
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "kernel"):
         parser.add_argument(name, type=Path)
@@ -601,6 +601,11 @@ if __name__ == "__main__":
     parser.add_argument("--battery", choices=BATTERY_MODES,
                         help="add one optional battery entry. sample/publish disable Wi-Fi. "
                              "online keeps Wi-Fi for a manual request over SSH")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
-          ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256)
+          ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256,
+          native_hidpi=args.native_hidpi)
+
+
+if __name__ == "__main__":
+    main()
