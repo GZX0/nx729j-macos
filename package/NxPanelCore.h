@@ -39,9 +39,15 @@ struct Sample {
              tpg=0, ack=0, timeout=0, fifo=0, phy=0, clock=0, pll=0, lanes=0;
 };
 inline bool running(uint32_t v) { return (v & 0x80000001u)==1; }
+// SM8550 gcc-kalama.c gcc_disp_ahb_clk: enable bit 0, HWCG bit 1.
+// clk-branch.c skips the halt check while HWCG is active. On NX729J this
+// reads 0x80000003 even with an active desktop. No clock writes here.
+inline bool gccAhbAvailable(uint32_t v) {
+    return v!=UINT32_MAX && (running(v) || (v&3u)==3u);
+}
 template<class Bus> bool clocks(Bus &io, Sample &s) {
     s.gate=Gate::Gcc;
-    if (!running(s.gcc=io.gcc())) return false;
+    if (!gccAhbAvailable(s.gcc=io.gcc())) return false;
     s.gate=Gate::Power;
     s.power=io.cc(0x9000);
     if (s.power==UINT32_MAX || !(s.power & 0x80000000u)) return false;

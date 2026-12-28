@@ -89,8 +89,25 @@ int main() {
         f.ccFault=g;
         assert(p.step(f,0)==ENOTSUP && !f.reads && !f.changes);
     }
-    Model off; off.gccValue=0x80000001;
-    assert(!sample(off,snap) && !off.ccReads && !off.reads && !off.changes);
+    const uint32_t disabled[]={0,2,0x80000000,0x80000001,0x80000002,UINT32_MAX};
+    for (auto value:disabled) {
+        Model off; off.gccValue=value;
+        assert(!sample(off,snap) && snap.gate==Gate::Gcc && !off.ccReads && !off.reads && !off.changes);
+    }
+    const uint32_t enabled[]={3,0x80000003,0x88000003};
+    for (auto value:enabled) {
+        Model hw; hw.gccValue=value;
+        assert(sample(hw,snap) && snap.gate==Gate::Ready && hw.ccReads && hw.reads && !hw.changes);
+        for (auto g:gates) {
+            Model f; Session p;
+            f.gccValue=value; f.ccFault=g;
+            assert(p.step(f,0)==ENOTSUP && !f.reads && !f.changes);
+        }
+        Session lost; hw.gateAfterTrigger=true;
+        assert(lost.step(hw,0)==EIO && lost.stopped && !lost.writes);
+    }
+    // Other DISPCC branches do not share the GCC hardware gating rule.
+    assert(!running(0x80000003));
     struct Fault { Reg reg; uint32_t value; };
     const Fault bad[]={{regVersion,0},{regCtrl,0x1f7},{regTrig,0},{regDma,0x80000000},
         {regTpg,1},{regIrq,2},{regIrq,error},{regStatus,4},{regFifo,0x400},{regPhy,1},

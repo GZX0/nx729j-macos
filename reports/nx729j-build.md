@@ -4,7 +4,7 @@
 
 原 R5 的第 2 项在手机上报告 `/chosen/display-scale=2`。CoreGraphics 返回 1760×792 像素、1760×792 点，AppKit 的 backingScaleFactor 为 1。仅凭启动参数无法确认实际缩放。新菜单将所有横屏项改成 2480×1116，按 [RM692H0 的 157×71 mm 面板尺寸](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0005-drm-panel-rm692e5-add-nx729j-rm692h0-support.patch#L394-L395)发布约 400 DPI。触控沿用原来的坐标轴和归一化范围。新参数须在真机复核。
 
-以原版 R5 私有启动包和与本机 Data 匹配的[新内核](https://github.com/GZX0/nx729j-macos/actions/runs/52267489696)为输入。脚本拒绝覆盖已有镜像。不要对 SSH 测试版或其他变体重复打包。
+以原版 R5 私有启动包和与本机 Data 匹配的[新内核](https://github.com/GZX0/nx729j-macos/actions/runs/52270139568)为输入。本次内核构建对应提交 `0ed6a84`，在 macOS 15 上完成。请使用本页配套的最新打包脚本，旧版命令行会漏传 `--native-hidpi`。脚本拒绝覆盖已有镜像。不要对 SSH 测试版或其他变体重复打包。
 
 ```sh
 python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho nx729j-native.img \
@@ -24,6 +24,20 @@ python scripts/check-nx729j-boot.py nx729j-native.img
 
 以下命令在手机的终端或已验证的 SSH 会话中执行。先用登录用户运行 `osascript -l JavaScript scripts/nx729j-display.js status`。2× 应报告 `points=1240x558 pixels=2480x1116 scale=2`。1× 的两组尺寸都是 2480×1116。将 `status` 改为 `2x` 或 `1x` 只请求已有的同刷新率模式。脚本拒绝多屏、重复匹配和缺少原生回退模式的设备，未安装显示器覆盖文件。切换后需再次查状态，检查四角点按和键盘。系统列出的额定刷新率不能证明面板实际帧率。
 
+### 账户登录时选择原生缩放
+
+本次实机选择第 2 项后，Wi-Fi 和 SSH 可访问。首次查询为 2480×1116 像素、2480×1116 点、1×，系统同时提供原生的 1× 和 2×。通过 CoreGraphics 切到 2× 后实测为 2480×1116 像素、1240×558 点。已确认文字大小和触控位置合适。
+
+如需自动选择缩放，将 [登录脚本](../scripts/nx729j-login-scale.sh) 和 [显示脚本](../scripts/nx729j-display.js) 放在同一目录。以已登录图形桌面的用户执行，勿用 sudo。
+
+```sh
+sh nx729j-login-scale.sh install
+launchctl print "gui/$(id -u)/local.nx729j.scale"
+osascript -l JavaScript nx729j-display.js status
+```
+
+当前用户的 LaunchAgent 在图形登录时运行一次，退出码 0 表示已完成或当前启动项不匹配。原生横屏要求 `nx-panel=4 nx-touch=2`，根据 `offline-legacy-unit-scale` 选择 2× 或 1×，不会修改竖屏和旧的低分辨率启动项。安装后首次运行已退出 0，回读为 2×。下一次完整登录仍需复核。移除命令为 `sh "$HOME/Library/Application Support/NX729J/Scale/login.sh" remove`，不会重设当前桌面的显示模式。
+
 ### 硬件测试
 
 [硬件脚本](../scripts/nx729j-hardware.sh)每次只发起一个动作。例子为 `sudo sh scripts/nx729j-hardware.sh panel`。系统不会在开机或枚举 sysctl 时自动调亮。
@@ -40,6 +54,10 @@ python scripts/check-nx729j-boot.py nx729j-native.img
 首测先读 `panel`。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一级再恢复。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
 
 USB 查询不启动 DWC3，不改端口角色或供电。没有 UCSI 消息时数据角色显示 `unknown`。DP 的 active/inactive 表示本地驱动状态。不要由此推断已经支持 Hub、外接显示或 PD 充电。
+
+构建 52270139568 的实机记录为 `attached=yes cc=cc2 power=sink vbus=present data=unknown dp=inactive`。亮屏时多次采样均为 `gate=gcc gcc=80000003 packets=0 writes=0`。该内核在读 DISPCC 前返回，从未发出调光命令。
+
+后续源代码按 SM8550 的 [gcc_disp_ahb_clk](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/clk/qcom/gcc-kalama.c#L1909-L1922) 和 [clk_branch_wait](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/clk/qcom/clk-branch.c#L99-L104) 单独识别 GCC 的使能位和硬件自动门控位。两位均开启时，空闲时钟可能报告停钟。保留电源域、DISPCC 各分支和 DSI 寄存器的独立检查，全 1 读数仍拒绝。此项只通过了主机模型测试，尚未编入上述内核。
 
 ### GPU 旋转实验
 
