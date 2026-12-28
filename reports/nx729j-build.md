@@ -188,6 +188,12 @@ sh /var/ngpu/rm8
 
 #### 2026-12-28 · 独立 DMA 与 AirPort
 
+实机运行 [R2](https://github.com/GZX0/nx729j-macos/actions/runs/52197611058) 后可以进入桌面。新一轮读到 `cr=002e0406 id=4c017e69/60000046/00005111`，已通过硬件识别，但 `dma=-6 st=-20 skip=4`。R2 对未路由的可选上下文要求整个 SCTLR 为零。根据这次的返回路径，候选的翻译位 M 已关闭，SCTLR 仍有其他位置位。这个版本没有读取这些候选的 FSR、TLBSTATUS 和 TTBR 低字，不能据此判断它们可用。
+
+**[WCN7850 R3](https://github.com/GZX0/nx729j-macos/actions/runs/52217772617)** 使用 [6db2488](https://github.com/GZX0/nx729j-macos/commit/6db2488c0d67579e600f9da27f97f26ae53d35ed)。按 [Arm IHI 0062D.c，页 16-300、316–320](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb)，候选需关闭翻译、故障报告和故障中断。四次扫描与写入前复查原控制字，同时排除已有路由、非空页表、忙碌和故障状态。FSR[10:9] 为只读格式，启用 VA64 后允许无故障的 `0x400` 或零。SCTLR 启用时允许硬件将 SHCFG 整个字段或 ASIDPNE 提示读回为零，仍要求专用 ASID 和 VMID，发布过程中每次复查的控制字必须完全相同。
+
+R3 在第三行追加 `ctl=初始值/启用读回值 fsr=最近读数`，均为十六进制。若未选中，初始值来自最后检查的可选上下文。未读到的字段显示零。第三行只用交接时保存的数据，不会在桌面阶段再次访问 SMMU。R3 的 `skip=4` 表示 M、CFIE 或 CFRE 仍有置位，`skip=40` 表示格式位之外的 FSR 非零。两项可与其他跳过原因叠加。
+
 **WCN7850 R2** 使用 [0b7b549](https://github.com/GZX0/nx729j-macos/commit/0b7b5493df558ae39c4b8681a4c5e39520d788bf) 的内核。在上一版 [c264ba2](https://github.com/GZX0/nx729j-macos/actions/runs/52192384075) 中，实机已进入桌面，`kern.wcn` 为 `dma=-3 st=-20 ep=00000000 bar=0 mhi=-11 nw=0`。这是第一次读取 CR0、IDR0、IDR1 和 IDR2 后拒绝配置，当时未记录具体原始值。无线工作线程因此提前返回，尚未请求供电，`ep=0` 不代表无线芯片消失。
 
 R2 根据 [Arm IHI 0062D.c §9.6.3，页 9-197](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb) 修改识别条件。CR0.MemAttr[19:16] 复位值不确定，且仅在 MTCFG=1 时用于旁路。要求 MTCFG=0，忽略这四位的跨启动差异，保留 CR0 其余 28 位和三个 ID 寄存器的精确检查。只要同一次交接中完整 CR0 发生变化，就停止发布。尚无法从上一版照片判断实际差异是否仅在该字段。另按手册页 16-333 为禁止遍历的 TTBR1 选用有效的 4 KiB TG1 编码，继续检查写入和读回。
@@ -214,7 +220,7 @@ R2 的 `sysctl kern.wcn` 第三行只读启动时缓存。字段 `cr`、`id` 为
 | `nw=4` | 主线接口就绪。若 `scans=0`，用 `sysctl -n kern.unixnu_wifi_log \| grep 'control owner' \| tail -1` 核对认证服务是否持有控制会话。完整无线日志可能含网络名称，无需公开。 |
 | `bss>0` | 已发现网络。首次关联优先使用 WPA2-Personal。实际加入网络和取得地址后，在本机运行 `sh /var/ngpu/net` 检查局域网地址和 SSH 监听。 |
 
-取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的状态，兼容两行及 R2 的三行格式。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
+取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的状态，兼容两行及 R2、R3 的三行格式。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
 
 #### 早期探测和固件清单
 
