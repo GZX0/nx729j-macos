@@ -1,5 +1,57 @@
 # NX729J 构建与诊断
 
+## 原生横屏、硬件亮度与 Type-C
+
+原 R5 的第 2 项在手机上报告 `/chosen/display-scale=2`。CoreGraphics 返回 1760×792 像素、1760×792 点，AppKit 的 backingScaleFactor 为 1。仅凭启动参数无法确认实际缩放。新菜单将所有横屏项改成 2480×1116，按 [RM692H0 的 157×71 mm 面板尺寸](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0005-drm-panel-rm692e5-add-nx729j-rm692h0-support.patch#L394-L395)发布约 400 DPI。触控沿用原来的坐标轴和归一化范围。新参数须在真机复核。
+
+以原版 R5 私有启动包和与本机 Data 匹配的[新内核](https://github.com/GZX0/nx729j-macos/actions/runs/52267489696)为输入。脚本拒绝覆盖已有镜像。不要对 SSH 测试版或其他变体重复打包。
+
+```sh
+python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho nx729j-native.img \
+  --kernel-sha256 "$KERNEL_SHA256" --battery online --keystore --ssh-on-boot --native-hidpi
+python scripts/check-nx729j-boot.py nx729j-native.img
+```
+
+| 项目 | 用途 |
+| --- | --- |
+| 1 | 保留竖屏对照 |
+| 2 | 日常联网，原生横屏，请求 2×，SSH 自启 |
+| 3 | 同一横屏和联网配置，请求 1× |
+| 4 | 备用 Linux 无线固件 |
+| 5 | 原生 2×，SSH 自启，电池需手动采样 |
+| 6 | 原生 2×，SSH 自启，额外开启 AppleKeyStore 注册测试 |
+| 7 | 关机，默认项 |
+
+以下命令在手机的终端或已验证的 SSH 会话中执行。先用登录用户运行 `osascript -l JavaScript scripts/nx729j-display.js status`。2× 应报告 `points=1240x558 pixels=2480x1116 scale=2`。1× 的两组尺寸都是 2480×1116。将 `status` 改为 `2x` 或 `1x` 只请求已有的同刷新率模式。脚本拒绝多屏、重复匹配和缺少原生回退模式的设备，未安装显示器覆盖文件。切换后需再次查状态，检查四角点按和键盘。系统列出的额定刷新率不能证明面板实际帧率。
+
+### 硬件测试
+
+[硬件脚本](../scripts/nx729j-hardware.sh)每次只发起一个动作。例子为 `sudo sh scripts/nx729j-hardware.sh panel`。系统不会在开机或枚举 sysctl 时自动调亮。
+
+| 动作 | 行为 |
+| --- | --- |
+| `cached` | 只看最近的缓存，无需 sudo |
+| `panel` | 只读 DSI0、时钟和电源域状态，不发包 |
+| `capture` | 屏幕亮起并确认门控就绪后，选页并连续两次读回亮度，禁止写入固定默认值 |
+| `down` 或 `up` | 仅基准有效才可按 32 个硬件码小步调节，限基准上下 128 码，并回读确认 |
+| `restore` | 回到本轮保存的亮度，核对读回值 |
+| `port` | 单次读 PM8550B 的 CC 方向、插拔和 VBUS 检测，并附上可用的 UCSI 和 DP 状态 |
+
+首测先读 `panel`。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一级再恢复。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
+
+USB 查询不启动 DWC3，不改端口角色或供电。没有 UCSI 消息时数据角色显示 `unknown`。DP 的 active/inactive 表示本地驱动状态。不要由此推断已经支持 Hub、外接显示或 PD 充电。
+
+### GPU 旋转实验
+
+此镜像沿用 Adreno 渲染和 CPU 横屏复制。独立的 [GPU 验证代码](../package/nx729j-rotation/)使用固定版本的 AdrenoMetal 和 GopFramebuffer，在电脑上对比 AIR 计算与现有旋转结果。
+
+```sh
+python package/nx729j-rotation/check_rotation.py --adreno /path/to/AdrenoMetal --half-codes /path/to/GopFramebuffer
+python package/nx729j-rotation/stage_presenter.py /path/to/AdrenoMetal /path/to/new-scratch-dir
+```
+
+使用 AdrenoMetal `a28c12ee`、GopFramebuffer `53f49cd5` 和 llvmlite。准备脚本只输出独立用户态源文件，保留原来的两个入口，并加入 BGRA 和 RGBA16F 旋转。正式接入前仍需验证 Metal 编译、内核和用户态协商、源帧同步、超时后回退及面板实测，单独设置 `fb-gpu=1` 无法完成这些步骤。
+
 ## 红魔图形启动
 
 在 12 GB / 256 GB 的 NX729J 上，[横屏版](#横屏与直触对照)已进入 macOS 桌面。最初验证登录窗口的是第 2 项 **macOS - NX729J GPU log**。以下步骤只更新已有安装的启动包，保留系统卷、Data 和 UEFI。首次安装或其他卷布局不适用。

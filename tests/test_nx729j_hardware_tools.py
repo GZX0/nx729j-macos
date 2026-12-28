@@ -1,0 +1,72 @@
+"""Exercise the user tools without a phone and without privileged writes."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
+NODE = os.environ.get("NODE") or shutil.which("node")
+
+
+class Controls(unittest.TestCase):
+    @unittest.skipUnless(NODE, "node for the mode selection algorithm")
+    def test_display_modes(self):
+        js = (ROOT / "scripts/nx729j-display.js").read_text(encoding="utf8")
+        subprocess.run([NODE, "-e", js + """
+const assert = require('node:assert/strict');
+const old = [[1760,792,1760,792,120],[880,396,1760,792,120],[1240,558,1240,558,120]];
+const choices = [...old,[1240,558,2480,1116,120],[2480,1116,2480,1116,120]];
+assert.equal(chooseNative(old,1,120), -1);
+assert.equal(chooseNative(old,2,120), -1);
+assert.equal(chooseNative(choices,2,120), 3);
+assert.equal(chooseNative(choices,1,120), 4);
+assert.equal(chooseNative(choices,2,60), -1);
+assert.throws(()=>chooseNative([...choices, choices[3]],2,120));
+"""], check=True)
+
+    @unittest.skipUnless(SHELL, "requires sh")
+    def test_manual_sampling(self):
+        tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
+        fixture = """
+id() { echo 0; }
+uname() { echo Darwin; }
+sysctl() {
+    case "$2" in
+        kern.nxprobe=1|kern.nxprobe=2) ;;
+        kern.nxtypec) echo 'typec st=2' ;;
+        kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=5 writes=$writes rx=22/4 gcc=1" ;;
+        kern.nxbright=*)
+            echo "$2" >&2
+            case "$2" in
+                *=0) if [ "$base" = 0 ]; then base=1023; fi; level=$base ;;
+                *=-1) level=$((level-32)); writes=1 ;;
+                *=1) level=$((level+32)); writes=1 ;;
+            esac
+            if [ "$bad" = 1 ]; then level=996; fi ;;
+        *) exit 90 ;;
+    esac
+}
+writes=0
+"""
+        def check(action, expect, command="", base=1023, level=1023, gate="ready", bad=0):
+            r = subprocess.run([SHELL, "-c", fixture + tool, "test", action],
+                               env=dict(os.environ, base=str(base), level=str(level), gate=gate, bad=str(bad)),
+                               capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
+            self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
+                             ["kern.nxbright=" + command] if command else [])
+        for action in ("port", "panel", "cached"):
+            check(action, 0)
+        check("capture", 0, "0", base=0, level=0)
+        check("capture", 1)
+        check("restore", 0, "0", level=991)
+        check("up", 0, "1")
+        check("down", 0, "-1")
+        check("down", 1, "-1", bad=1)
+        check("down", 1, gate="busy")
+        check("down", 1, base=64, level=64)
+        check("up", 1, base=2047, level=2047)
+        check("up", 1, base=0, level=0)
+        check("up", 1, level=1151)
