@@ -111,7 +111,122 @@ class WifiProbe(unittest.TestCase):
             self.assertEqual(out.getvalue(), WIFI.decode())
 
 
+class WifiLinkProbe(unittest.TestCase):
+    raw = (b"30742 6 wifi: 12 MSIs so far, vectors seen 000000a4\n"
+           b"30742 6 wifi: DMA used 30295168 peak 30295296 total 100663296 failures 0\n"
+           b"30742 6 wifi: link freq 5180 rssi -61 tx 866.7 Mbps flags 1a mcs 9 nss 2 bw-code 3 gi 0\n"
+           b"30742 6 wifi: worker rounds 553 active-permille 17 max-step-us 70 yields 8\n"
+           b"30743 6 wifi: worker cpu-ms 23 step-ms 21 frames 17 interrupts 11\n")
+    wire = (b"1 30742 12 000000a4\n"
+            b"2 30742 30295168 30295296 100663296 0\n"
+            b"3 30742 5180 -61 866.7 1a 9 2 3 0\n"
+            b"4 30742 553 17 70 8\n"
+            b"5 30743 23 21 17 11\n")
+    report = ("ms=30742 msis=12 vectors=000000a4\n"
+              "ms=30742 dma_used=30295168 dma_peak=30295296 dma_total=100663296 dma_failures=0\n"
+              "ms=30742 freq_mhz=5180 rssi_dbm=-61 tx_mbps=866.7 flags=1a mcs=9 nss=2 bw_code=3 gi=0\n"
+              "ms=30742 rounds=553 active_permille=17 max_step_us=70 yields=8\n"
+              "ms=30743 cpu_ms=23 step_ms=21 frames=17 interrupts=11")
+
+    @unittest.skipUnless(SHELL, "POSIX shell needed for command fixture")
+    def test_phone_filter_keeps_two_intervals_and_no_identifiers(self):
+        # Replace sysctl with stdin. Exercise the exact awk command locally.
+        query = live["WIFI_LINK_QUERY"].replace("/usr/sbin/sysctl -n kern.unixnu_wifi_log", "cat")
+        other = (b"30742 6 wifi: connecting to ab:cd:ef:00:12:34\n"
+                 b"30742 6 wifi: control owner 52345 opens 1 closes 0 last 8 status 0\n"
+                 b"30742 6 wifi: link freq 5180 ssid=private\n"
+                 b"30742 6 wifi: worker cpu-ms 22 step-ms 31 frames 0 interrupts 0 private\n")
+        # Both newer intervals lack some rows. A time gap alone must start
+        # a new one even if the next row's kind is numerically higher.
+        partial = self.raw.splitlines(keepends=True)
+        for data, expected in (
+                (self.raw, self.wire),
+                (self.raw.replace(b"3074", b"74") + other + self.raw + other + self.raw.replace(b"3074", b"6074"),
+                 self.wire + self.wire.replace(b"3074", b"6074")),
+                (self.raw.replace(b"3074", b"74") + partial[0] + other + partial[-1].replace(b"3074", b"6074"),
+                 b"1 30742 12 000000a4\n5 60743 23 21 17 11\n")):
+            result = subprocess.check_output([SHELL, "-c", query], input=data)
+            self.assertEqual(result, expected)
+            self.assertTrue(live["wifi_link_report"](result))
+        result = subprocess.run([SHELL, "-c", query], input=other, stdout=subprocess.PIPE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+
+    def test_only_numeric_values_two_intervals_and_no_extra_output(self):
+        decode = live["wifi_link_report"]
+        for wire in (self.wire, self.wire.rstrip(b"\n")):
+            self.assertEqual(decode(wire), self.report)
+        invalid = [b"", b"\xff", b"private\n" + self.wire, self.wire + b"\n",
+                   self.wire + b"private", self.wire * 3, b"0 7 2\n", b"1 1 1 00000004 7\n"]
+        invalid.extend(self.wire.replace(old, new) for old, new in (
+            (b"30742", b"4294967296"), (b"000000a4", b"000000aZ"), (b"-61", b"-129"),
+            (b"866.7", b"866.77"), (b"866.7", b"429496729.6"), (b"1a ", b"aa:bb:cc "),
+            (b"9 2 3 0", b"9 256 3 0"), (b"553 17", b"553 1001"), (b" 11\n", b" -1\n"),
+            (b" 553 ", b" 18446744073709551616 "), (b" 70 ", b" 70\t")))
+        for reply in invalid:
+            with self.subTest(reply=reply), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                decode(reply)
+
+    def test_key_and_pinned_sessions_use_same_fixed_filter(self):
+        query = live["WIFI_LINK_QUERY"]
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.return_value.stdout = self.wire
+            live["main"](["--ssh", "redmagic", "--wifi-link"])
+            self.assertEqual(run.call_args.kwargs["input"], (query + "\n").encode("ascii"))
+            self.assertIn("BatchMode=yes", run.call_args.args[0])
+            self.assertIn("ConnectTimeout=30", run.call_args.args[0])
+            self.assertEqual(run.call_args.kwargs["timeout"], 90)
+            self.assertEqual(out.getvalue(), self.report + "\n")
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.side_effect = [subprocess.CompletedProcess([], 0, x) for x in (ROW, KEYGEN, self.wire)]
+            self.assertEqual(live["main"](["--connect", TARGET, "--fingerprint", PRINT, "--wifi-link"]), 0)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[-3:], ["-n", TARGET, query])
+            self.assertIn("-T", cmd)
+            self.assertIn("StrictHostKeyChecking=yes", cmd)
+            self.assertEqual(run.call_args.kwargs["timeout"], 120)
+            self.assertEqual(out.getvalue(), self.report + "\n")
+
+    def test_unexpected_reply_prints_nothing(self):
+        for options, prefix in ((["--ssh", "alias"], []), (["--connect", TARGET, "--fingerprint", PRINT], [ROW, KEYGEN])):
+            with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+                run.side_effect = [subprocess.CompletedProcess([], 0, x) for x in (*prefix, self.wire + b"private")]
+                with self.assertRaises(SystemExit) as err:
+                    live["main"]([*options, "--wifi-link"])
+                self.assertNotIn("private", str(err.exception))
+                self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                self.assertEqual(out.getvalue(), "")
+
+    def test_report_modes_are_mutually_exclusive(self):
+        with patch("subprocess.run") as run, patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                live["main"](["--ssh", "alias", "--wifi", "--wifi-link"])
+            with self.assertRaises(ValueError):
+                live["collect"]("alias", wifi=True, wifi_link=True)
+            for flags in ({"wifi": True}, {"board_report": True}):
+                with self.assertRaises(ValueError):
+                    live["connect"](TARGET, PRINT, wifi_link=True, **flags)
+            run.assert_not_called()
+
+
 class InteractiveLan(unittest.TestCase):
+    def test_keyscan_comment_and_windows_retry_still_pin_the_host(self):
+        banner = f"# {ADDRESS}:22 SSH-2.0-OpenSSH_10.5\n".encode()
+        negotiation = subprocess.CalledProcessError(
+            1, ["ssh-keyscan"], stderr=b"choose_kex: unsupported KEX method example")
+        with patch("sys.platform", "win32"), patch.object(Path, "is_file", return_value=True), \
+                patch("subprocess.run") as run:
+            run.side_effect = [negotiation, subprocess.CompletedProcess([], 0, banner + ROW),
+                               subprocess.CompletedProcess([], 0, KEYGEN)]
+            self.assertEqual(live["verified_host_line"](TARGET, PRINT), ROW)
+            self.assertEqual(run.call_args_list[1].args[0][0], str(live["_GIT_KEYSCAN"]))
+            self.assertEqual(run.call_args_list[2].kwargs["input"], KEY + b" nx729j\n")
+        for bad in (banner + banner, banner.replace(b":22", b":2222"), b"# ignored\n"):
+            with patch("subprocess.run") as run, self.assertRaises(ValueError):
+                run.return_value.stdout = bad + ROW
+                live["verified_host_line"](TARGET, PRINT)
+            self.assertEqual(run.call_count, 1)
+
     def test_only_explicit_lan_address_and_full_fingerprint(self):
         with patch("subprocess.run") as run:
             for target in ("", ADDRESS, "root@example.org", "unixnu@10.0.0.0/24",
@@ -168,7 +283,8 @@ class InteractiveLan(unittest.TestCase):
             def simulate(args, **kwargs):
                 calls.append(args[0])
                 if args[0] == "ssh-keyscan":
-                    self.assertEqual(args[1:], ["-4", "-T", "5", "-t", "ed25519", ADDRESS])
+                    self.assertEqual(args[1:], ["-4", "-T", "30", "-t", "ed25519", ADDRESS])
+                    self.assertEqual(kwargs["timeout"], 35)
                     self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
                     return subprocess.CompletedProcess(args, 0, ROW)
                 if args[0] == "ssh-keygen":
@@ -180,7 +296,7 @@ class InteractiveLan(unittest.TestCase):
                 for flag in ("UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=none",
                              "StrictHostKeyChecking=yes", "UpdateHostKeys=no",
                              "HostKeyAlgorithms=ssh-ed25519", "VerifyHostKeyDNS=no",
-                             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "-t"):
+                             "ForwardAgent=no", "ForwardX11=no", "ClearAllForwardings=yes", "ConnectTimeout=30", "-t"):
                     self.assertIn(flag, args)
                 saved.append(Path(kwargs["cwd"]) / "known_hosts")
                 self.assertEqual(saved[0].read_bytes(), ROW)
@@ -245,6 +361,7 @@ class ForwardedUsbMux(unittest.TestCase):
             calls.append(args[0])
             if args[0] == "ssh-keyscan":
                 self.assertEqual(args[1:], ["-4", "-T", "5", "-t", "ed25519", "-p", "2222", "127.0.0.1"])
+                self.assertEqual(kwargs["timeout"], 10)
                 return subprocess.CompletedProcess(args, 0, self.row)
             if args[0] == "ssh-keygen":
                 self.assertEqual(kwargs["input"], KEY + b" nx729j\n")
@@ -256,7 +373,8 @@ class ForwardedUsbMux(unittest.TestCase):
             self.assertEqual(set(kwargs), {"cwd"})
             for flag in ("UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=none",
                          "NoHostAuthenticationForLocalhost=no", "StrictHostKeyChecking=yes",
-                         "UpdateHostKeys=no", "ClearAllForwardings=yes", "HostKeyAlgorithms=ssh-ed25519"):
+                         "UpdateHostKeys=no", "ClearAllForwardings=yes", "HostKeyAlgorithms=ssh-ed25519",
+                         "ConnectTimeout=10"):
                 self.assertIn(flag, args)
             files.append(Path(kwargs["cwd"]) / "known_hosts")
             self.assertEqual(files[-1].read_bytes(), self.row)

@@ -3,10 +3,10 @@
 import argparse
 import ipaddress
 from pathlib import Path
-import platform
 import re
 import runpy
 import subprocess
+import sys
 import tempfile
 
 
@@ -47,6 +47,93 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
           ("en0", "active", "ipv4", "ipv6"))
 
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
+# WifiProbe.cpp emits these rows in order every 30 s, suppressing repeats.
+# Only pass selected numbers to SSH. Other lines can include peer addresses,
+# network names and control session identifiers. Keep the last two intervals
+# even when the first or last row of an interval was suppressed.
+WIFI_LINK_QUERY = r"""/usr/sbin/sysctl -n kern.unixnu_wifi_log 2>/dev/null | LC_ALL=C /usr/bin/awk '
+function keep(kind, values) {
+    if (!last || kind <= last || $1 < start || $1 - start >= 15000) {
+        older = latest
+        latest = ""
+        start = $1 + 0
+    }
+    last = kind
+    latest = latest kind " " $1 " " values "\n"
+}
+/^[0-9]+ 6 wifi: [0-9]+ MSIs so far, vectors seen [0-9a-f]+$/ {
+    keep(1, $4 " " $10); next
+}
+/^[0-9]+ 6 wifi: DMA used [0-9]+ peak [0-9]+ total [0-9]+ failures [0-9]+$/ {
+    keep(2, $6 " " $8 " " $10 " " $12); next
+}
+/^[0-9]+ 6 wifi: link freq [0-9]+ rssi -?[0-9]+ tx [0-9]+[.][0-9] Mbps flags [0-9a-f]+ mcs [0-9]+ nss [0-9]+ bw-code [0-9]+ gi [0-9]+$/ {
+    keep(3, $6 " " $8 " " $10 " " $13 " " $15 " " $17 " " $19 " " $21); next
+}
+/^[0-9]+ 6 wifi: worker rounds [0-9]+ active-permille [0-9]+ max-step-us [0-9]+ yields [0-9]+$/ {
+    keep(4, $6 " " $8 " " $10 " " $12); next
+}
+/^[0-9]+ 6 wifi: worker cpu-ms [0-9]+ step-ms [0-9]+ frames [0-9]+ interrupts [0-9]+$/ {
+    keep(5, $6 " " $8 " " $10 " " $12); next
+}
+END {
+    if (!last) exit 2
+    printf "%s%s", older, latest
+}'"""
+
+LINK_ROWS = {
+    "1": ("ms", "msis", "vectors"),
+    "2": ("ms", "dma_used", "dma_peak", "dma_total", "dma_failures"),
+    "3": ("ms", "freq_mhz", "rssi_dbm", "tx_mbps", "flags", "mcs", "nss", "bw_code", "gi"),
+    "4": ("ms", "rounds", "active_permille", "max_step_us", "yields"),
+    "5": ("ms", "cpu_ms", "step_ms", "frames", "interrupts"),
+}
+
+
+def _link_value(name, value):
+    if name == "vectors":
+        return re.fullmatch(r"[0-9a-f]{8}", value)
+    if name == "flags":
+        return re.fullmatch(r"[0-9a-f]{1,8}", value)
+    if name == "rssi_dbm":
+        return re.fullmatch(r"-?[0-9]{1,3}", value) and -128 <= int(value) <= 127
+    if name == "tx_mbps":
+        return re.fullmatch(r"[0-9]{1,9}\.[0-9]", value) and int(value.replace(".", "")) < 1 << 32
+    if not re.fullmatch(r"[0-9]{1,20}", value):
+        return False
+    if name == "active_permille":
+        return int(value) <= 1000
+    if name in ("mcs", "nss", "bw_code", "gi"):
+        return int(value) < 256
+    if name in ("rounds", "max_step_us", "yields", "cpu_ms", "step_ms"):
+        return int(value) < 1 << 64
+    return int(value) < 1 << 32
+
+
+def wifi_link_report(data):
+    """Validate the entire numeric reply before releasing any fields."""
+    message = "Unexpected Wi-Fi link report. Raw output withheld."
+    if not data or len(data) > 1120 or not data.isascii():
+        raise ValueError(message)
+    result = []
+    last, start, groups = "", 0, 0
+    for line in data.decode("ascii").removesuffix("\n").split("\n"):
+        kind, *values = line.split(" ")
+        names = LINK_ROWS.get(kind)
+        if not names or len(values) != len(names) or not all(
+                _link_value(name, value) for name, value in zip(names, values)):
+            raise ValueError(message)
+        ms = int(values[0])
+        if not last or kind <= last or ms < start or ms - start >= 15000:
+            groups += 1
+            start = ms
+        if groups > 2:
+            raise ValueError(message)
+        last = kind
+        result.append(" ".join(f"{name}={value}" for name, value in zip(names, values)))
+    return "\n".join(result)
+
+
 WIFI_FIELDS = re.compile(
     rb"dma=-?[0-9]{1,10} st=-?[0-9]{1,10} ep=[0-9a-f]{8} bar=-?[0-9]{1,10} "
     rb"mhi=-?[0-9]{1,10} nw=[0-9]{1,10} err=-?[0-9]{1,10} "
@@ -85,20 +172,25 @@ def wifi_report(data):
 
 def command(host):
     if not host:
-        if platform.system() != "Darwin":
+        if sys.platform != "darwin":
             raise ValueError("provide --ssh with an existing macOS SSH destination")
         return ["/bin/sh", "-s"]
     if not re.fullmatch(r"(?:[a-zA-Z0-9_][\w.-]*@)?[a-zA-Z0-9][a-zA-Z0-9.-]*", host, re.ASCII):
         raise ValueError("use a host name, SSH alias or user@host")
     return ["ssh", "-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
             "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ForwardX11=no",
-            "-o", "ConnectTimeout=10", host, "/bin/sh -s"]
+            "-o", "ConnectTimeout=30", host, "/bin/sh -s"]
 
 
-def collect(host=None, *, wifi=False):
-    probe = WIFI_QUERY + "\n" if wifi else PROBE
+def collect(host=None, *, wifi=False, wifi_link=False):
+    if wifi and wifi_link:
+        raise ValueError("Request one report per connection.")
+    probe = WIFI_LINK_QUERY + "\n" if wifi_link else WIFI_QUERY + "\n" if wifi else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
-                          check=True, timeout=30)
+                          stderr=subprocess.DEVNULL if wifi_link else None,
+                          check=True, timeout=90 if host else 30)
+    if wifi_link:
+        return wifi_link_report(proc.stdout)
     if wifi:
         return wifi_report(proc.stdout)
     lines = proc.stdout.decode("ascii").splitlines()
@@ -110,6 +202,7 @@ def collect(host=None, *, wifi=False):
 
 
 _LAN = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+_GIT_KEYSCAN = Path("C:/Program Files/Git/usr/bin/ssh-keyscan.exe")
 
 
 def verified_host_line(target, fingerprint, via_usbmux=None):
@@ -140,10 +233,31 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
         raise ValueError("Copy the full SHA256 fingerprint shown by sh /var/ngpu/net.")
     # Never pass scan output directly to a known_hosts parser. Only one public
     # key for this exact address may be presented to ssh-keygen, with no options.
-    result = subprocess.run(["ssh-keyscan", "-4", "-T", "5", "-t", "ed25519", *port_args, host],
-                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                            timeout=10, check=True)
+    # A slow direct Wi-Fi connection can take several 4 s round trips to
+    # exchange host keys. Retain the short limits for local USB forwards.
+    scan_timeout = 5 if via_usbmux is not None else 30
+    args = ["-4", "-T", str(scan_timeout), "-t", "ed25519", *port_args, host]
+    def scan(binary):
+        return subprocess.run([binary, *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=scan_timeout + 5, check=True)
+    try:
+        result = scan("ssh-keyscan")
+    except subprocess.CalledProcessError as exc:
+        # Win32-OpenSSH 9.5 keyscan can fail during negotiation with macOS
+        # 27. Only retry this tool error on LAN. The same pin is mandatory.
+        if (via_usbmux is not None or sys.platform != "win32" or
+                b"choose_kex: unsupported KEX method " not in (exc.stderr or b"") or
+                not _GIT_KEYSCAN.is_file()):
+            raise
+        result = scan(str(_GIT_KEYSCAN))
     row = result.stdout.strip()
+    # OpenSSH 10 emits its server identification comment on stdout. Strip
+    # at most one matching comment. Never copy that text to known_hosts.
+    header, _, rest = row.partition(b"\n")
+    if re.fullmatch(rb"# " + re.escape(host.encode()) + rb":" +
+                    (b"22" if via_usbmux is None else port.encode()) +
+                    rb" SSH-2\.0-[ -~]{1,246}\r?", header):
+        row = rest
     if not re.fullmatch(re.escape(host_field.encode()) + rb" ssh-ed25519 [A-Za-z0-9+/]{68}", row):
         raise ValueError("Expected one ED25519 host key from the specified address.")
     result = subprocess.run(["ssh-keygen", "-E", "sha256", "-lf", "-"],
@@ -154,9 +268,9 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
     return row + b"\n"
 
 
-def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False):
+def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False):
     """Pin one session to the verified key. Reports request one fixed command."""
-    if board_report and wifi:
+    if sum((board_report, wifi, wifi_link)) > 1:
         raise ValueError("Request one report per connection.")
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
@@ -169,23 +283,27 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
         options = ("UserKnownHostsFile=known_hosts", "GlobalKnownHostsFile=none",
                    "StrictHostKeyChecking=yes", "HostKeyAlgorithms=ssh-ed25519",
                    "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ClearAllForwardings=yes",
-                   "ForwardAgent=no", "ForwardX11=no", "ConnectTimeout=10")
-        args = ["ssh", "-F", "none", "-4", "-T" if board_report or wifi else "-t"]
+                   "ForwardAgent=no", "ForwardX11=no",
+                   "ConnectTimeout=10" if via_usbmux is not None else "ConnectTimeout=30")
+        report_only = board_report or wifi or wifi_link
+        args = ["ssh", "-F", "none", "-4", "-T" if report_only else "-t"]
         if via_usbmux is not None:
             args.extend(["-p", str(via_usbmux), "-o", "NoHostAuthenticationForLocalhost=no"])
         for option in options:
             args.extend(["-o", option])
-        if board_report or wifi:
+        if report_only:
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            query = WIFI_QUERY if wifi else "/usr/sbin/sysctl -n kern.rm8"
+            query = WIFI_LINK_QUERY if wifi_link else WIFI_QUERY if wifi else "/usr/sbin/sysctl -n kern.rm8"
+            quiet = {"stderr": subprocess.DEVNULL} if wifi_link else {}
             result = subprocess.run([*args, "-n", target, query],
-                                    cwd=known.parent, stdout=subprocess.PIPE, timeout=90)
+                                    cwd=known.parent, stdout=subprocess.PIPE,
+                                    timeout=90 if via_usbmux is not None else 120, **quiet)
             if result.returncode:
                 return result.returncode
-            if wifi:
-                print(wifi_report(result.stdout))
+            if wifi or wifi_link:
+                print(wifi_link_report(result.stdout) if wifi_link else wifi_report(result.stdout))
                 return 0
             decoder = runpy.run_path(str(Path(__file__).with_name("nx729j-status.py")))
             try:
@@ -207,8 +325,11 @@ def main(argv=None):
                         help="use an existing 127.0.0.1 forward (port 1-65535 except 22) with --connect USER@127.0.0.1. "
                              "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
-    parser.add_argument("--wifi", action="store_true",
+    report = parser.add_mutually_exclusive_group()
+    report.add_argument("--wifi", action="store_true",
                         help="only read WCN7850 counters (kern.wcn) and exit, without opening a shell prompt")
+    report.add_argument("--wifi-link", action="store_true",
+                        help="read up to two recent numeric link, DMA, interrupt and worker samples")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
@@ -216,14 +337,14 @@ def main(argv=None):
         parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
     if args.connect is not None:
         try:
-            return connect(args.connect, args.fingerprint, args.via_usbmux, wifi=args.wifi)
+            return connect(args.connect, args.fingerprint, args.via_usbmux, wifi=args.wifi, wifi_link=args.wifi_link)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             link = "USBMux forward" if args.via_usbmux is not None else "LAN"
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
-        print(collect(args.ssh, wifi=args.wifi))
+        print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 
