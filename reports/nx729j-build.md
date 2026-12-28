@@ -6,11 +6,33 @@
 
 ```sh
 python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho nx729j-macos.img \
-  --kernel-sha256 "$KERNEL_SHA256" --native-hidpi --ssh-on-boot --battery online --simple-menu
+  --kernel-sha256 "$KERNEL_SHA256" --native-hidpi --ssh-on-boot --simple-menu
 python scripts/check-nx729j-boot.py nx729j-macos.img
 ```
 
-唯一的系统项采用 2480×1116 横屏、2× 缩放请求、直触、实体按键、WCN7850 和 SSH 自启。配合下文登录脚本选择实际 2× 模式。带 `--battery online` 时复用原来第 5 项的参数，DSP 和电池发布都要单独手动启动。省略这组选项可生成不启用 DSP 的回退包，菜单完全相同。两种组合都不启用独立 KeyStore 试验或 USB 控制器。菜单变化只需要重新打包，内核可以复用。下文涉及多项编号的说明仅适用于旧版完整测试菜单。
+唯一的系统项采用 2480×1116 横屏、2× 缩放请求、直触、实体按键、WCN7850 和 SSH 自启。配合下文登录脚本选择实际 2× 模式。日常镜像保持 `adsp=0`，不启用独立 KeyStore 试验和 USB 控制器。菜单变化只需要重新打包。下文涉及多项编号的说明仅适用于旧版完整测试菜单。
+
+### 两项菜单实测与无线回退
+
+2026-12-28 在本机使用[构建 52270139568](https://github.com/GZX0/nx729j-macos/actions/runs/52270139568)和上面的日常参数。已验证仅第 1 项 macOS 和第 2 项 Power off，进入首项后桌面自动连接 2.4 GHz 热点，SSH 可直接登录。关机项未测。启动后未手动改动缩放或共享。
+
+| 检查 | 真机结果 |
+| --- | --- |
+| 无线与网关 | `dma=2 st=17 ep=110717cb bar=4 mhi=21 err=0`。10 次探测均收到回复，平均 47.7 ms，最高 189.9 ms。短测仍有波动。 |
+| 显示与触摸 | 登录代理运行一次并成功退出。CoreGraphics 返回 2480×1116 像素、1240×558 点、2×。触摸阶段 11，坏帧 0。 |
+| 存储与电量 | Data 读写错误均为 0。电池通路未启动，未发布 IOPMPowerSource。 |
+
+[构建 52280173873](https://github.com/GZX0/nx729j-macos/actions/runs/52280173873)附加 `--battery online` 时，首次进桌面后有一次卡死，原因未确认。重启后无线显示 `dma=-22 st=-20 ep=00000000 mhi=-11`，扫描数为零。核对该内核与镜像的参数，发现[内置默认值](../package/BootWatchdogPolicy.c)包含 `gpu-pool=0`，旧版[联网电池配置](../package/NxAdspOnline.h)拒绝该键的任何值。[无线初始化](../package/NxWifiAttach.inc)在分配 DMA 内存前就返回了 -22。未启动 ADSP，未采集电量。
+
+联网电池实验使用 `--battery online`，打包时需有 `nx-online-v2:gpu-pool` 标记。新版验收顺序为先复测 Wi-Fi 与 SSH，再确认 `kern.nxbat_start` 可供请求，之后核实电源和带宽条件。此标记只确认参数检查已更新，不能证明 DSP 或电池可用。DSP 和电池发布均需单独手动启动。保留日常镜像以便回退。
+
+### 电源键与显示器唤醒
+
+在两项菜单日常版，系统设为闲置 10 分钟关闭显示器、关闭系统休眠。通过 SSH 读取 `sysctl -n kern.nxinput`，看到 `display off` 从 0 变为 1、`blank` 从 0 变为 1，期间 `reports` 一直是 2。SSH 保持连接。这能确认系统已提交空白帧，面板实际供电和电源键动作要另测。
+
+后续源码追加 `power down=… up=… wake_requests=…`。前两项是去抖后的电源键状态变化次数，采样丢失时也可能产生保护性松开。第三项表示向 macOS 请求点亮显示器的次数。只有显示驱动报告关闭、系统处于运行状态且能取得电源管理服务时才会请求。唤醒按键保持到松开，避免刚点亮就向系统再发一次电源事件。亮屏时沿用原有 HID 报告，不延长按键，不开启平台休眠。
+
+复测时对照按键前后的计数。亮屏短按检查按下和松开是否各加一，单独记录系统行为。闲置熄屏后再按一次，检查请求是否加一，`display off` 是否回到 0，画面、触摸和 SSH 是否恢复。音量键及辅助键盘组合操作不应改变电源键计数。以上新代码尚未在手机验证。
 
 ### 硬件控制版本
 
@@ -39,6 +61,8 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 在旧内核上，手机直连电脑时识别出 CC2、受电角色和 VBUS。macOS 上述三类 USB 计数均为 0。GT9916R 直触服务 1 个，IOHIDInterface 3 个。没有 IOPMPowerSource、环境光传感器或蓝牙 UART 传输服务。系统显示了 IOBluetoothHCIController 类，尚不能证明控制器已加载固件。
 
 ## 原生横屏、硬件亮度与 Type-C
+
+以下多项菜单仅用于回顾早期试验。日常使用按[两项菜单](#日常镜像的两项菜单)打包。
 
 原 R5 的第 2 项在手机上报告 `/chosen/display-scale=2`。CoreGraphics 返回 1760×792 像素、1760×792 点，AppKit 的 backingScaleFactor 为 1。仅凭启动参数无法确认实际缩放。新菜单将所有横屏项改成 2480×1116，按 [RM692H0 的 157×71 mm 面板尺寸](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0005-drm-panel-rm692e5-add-nx729j-rm692h0-support.patch#L394-L395)发布约 400 DPI。触控沿用原来的坐标轴和归一化范围。新参数须在真机复核。
 
