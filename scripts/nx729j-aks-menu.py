@@ -20,7 +20,7 @@ CLUSTER = wifi["CLUSTER"]
 MENU = wifi["MENU"]
 
 
-def edit_menu(source):
+def edit_menu(source, *, ssh_on_boot=False):
     # Pin the entire file, including all fallback and account policy tokens.
     require(sha(source) == MENU_SHA, "unexpected R5 menu")
     cfg = tomllib.loads(source.decode("ascii"))
@@ -47,21 +47,28 @@ def edit_menu(source):
     require(tomllib.loads(result.decode("ascii")) == cfg and len(entries) == 6
             and all(len(e["args"]) <= 1000 for e in entries[:-1])
             and len(result) <= 3 * CLUSTER, "unexpected menu content or length")
-    return result
+    return wifi["ssh_menu"](result) if ssh_on_boot else result
 
 
-def update_fat(raw):
+def write_menu(raw, cells, payload):
+    # Entry 2 starts before the final cluster. Follow the original FAT
+    # chain, including its non-contiguous last cluster. Never resize it.
+    require(len(cells) == 3 and len(set(cells)) == 3 and 2 * CLUSTER < len(payload) <= 3 * CLUSTER,
+            "unexpected menu extent")
+    for i, cell in enumerate(cells):
+        start = wifi["offset"](cell)
+        raw[start:start + CLUSTER] = payload[i * CLUSTER:(i + 1) * CLUSTER].ljust(CLUSTER, b"\0")
+    struct.pack_into("<I", raw, MENU[0] + 28, len(payload))
+
+
+def update_fat(raw, *, ssh_on_boot=False):
     links = wifi["tables"](raw)
     cells, old = wifi["read_file"](raw, links, MENU)
-    new = edit_menu(old)
-    # Only the last, non-contiguous cluster grows. Keep both FATs, FSInfo,
-    # previous clusters, and even unused cluster padding exactly as received.
-    skip = 2 * CLUSTER
-    require(len(cells) == 3 and old[:skip] == new[:skip], "unexpected menu extent")
+    new = edit_menu(old, ssh_on_boot=ssh_on_boot)
+    require(len(cells) == 3, "unexpected menu extent")
     start = wifi["offset"](cells[-1])
-    require(not any(raw[start + len(old) - skip:start + CLUSTER]), "nonzero menu slack")
-    raw[start:start + len(new) - skip] = new[skip:]
-    struct.pack_into("<I", raw, MENU[0] + 28, len(new))
+    require(not any(raw[start + len(old) - 2 * CLUSTER:start + CLUSTER]), "nonzero menu slack")
+    write_menu(raw, cells, new)
     return cells, old, new
 
 
@@ -71,12 +78,12 @@ def verify_fat(raw, original_sha, cells, old, new):
     # Undo exactly the permitted edits in the decoded copy to check every
     # other byte, including the kernel, Data seed and all directory metadata.
     start = wifi["offset"](cells[-1])
-    raw[start:start + len(new) - 2 * CLUSTER] = old[2 * CLUSTER:] + bytes(len(new) - len(old))
-    struct.pack_into("<I", raw, MENU[0] + 28, len(old))
+    require(not any(raw[start + len(new) - 2 * CLUSTER:start + CLUSTER]), "modified menu slack")
+    write_menu(raw, cells, old)
     require(sha(raw) == original_sha, "non-menu FAT bytes changed")
 
 
-def build(source, output=None):
+def build(source, output=None, *, ssh_on_boot=False):
     require(output is None or not output.exists(), "refusing to overwrite an existing file")
     require(source.stat().st_size <= wifi["check"]["BOOT_LIMIT"], "oversize boot image")
     header, arm, dtb = wifi["repack"]["read_image"](source, R5_SHA)
@@ -84,7 +91,11 @@ def build(source, output=None):
     raw = wifi["unpack"](arm[len(prefix):])
     del arm
     original_sha = sha(raw)
-    cells, old, new = update_fat(raw)
+    if ssh_on_boot:
+        _, kernel = wifi["read_file"](raw, wifi["tables"](raw), wifi["KERNEL"])
+        wifi["check_ssh_kernel"](kernel)
+        del kernel
+    cells, old, new = update_fat(raw, ssh_on_boot=ssh_on_boot)
     image = wifi["encode"](header, prefix, dtb, raw)
     del raw
     # Recompression can change only the two transport lengths outside the
@@ -110,5 +121,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("output", type=Path, nargs="?", help="new image path (omit to verify in memory)")
+    parser.add_argument("--ssh-on-boot", action="store_true",
+                        help="enable macOS Remote Login on every boot of entries 2 and 5")
     options = parser.parse_args()
-    build(options.source, options.output)
+    build(options.source, options.output, ssh_on_boot=options.ssh_on_boot)

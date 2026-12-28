@@ -8,7 +8,7 @@
 
 **[R5 第 2 项](reports/nx729j-build.md#wcn7850-与远程调试)已在真机连上 2.4 GHz 热点，取得 DHCP 地址并完成 SSH 登录。** 有过数秒延迟和丢包，尚未验证长期稳定性、5 GHz 关联或 AWDL。第 4 项使用另一套无线固件，未实测。第 1、3 项关闭无线。上述横屏版和早期 USB 版的菜单编号仅适用于各自镜像。
 
-现有 R5 支持从电脑[在线读取无线状态](scripts/nx729j-live.py)。后续源码提供[保留 Wi-Fi 的手动电池测试项](reports/nx729j-build.md#独立电池测试项)，可在 SSH 登录后启动采样，掉线时可尝试在下次联网启动读取上轮记录。此项与输入计数尚未刷入真机，Wi-Fi 与 DSP 能否同时稳定工作仍待验证。参见[与小米 Pad 6S Pro 和红魔主线 Linux 的对照](reports/nx729j-comparison.md)。
+现有 R5 支持从电脑[在线读取无线状态](scripts/nx729j-live.py)。打包时可选[开机启用 SSH](reports/nx729j-build.md#r5-开机启用-ssh)，该设置待真机重启验证。后续源码提供[保留 Wi-Fi 的手动电池测试项](reports/nx729j-build.md#独立电池测试项)，可在 SSH 登录后启动采样，掉线时可尝试在下次联网启动读取上轮记录。此项与输入计数尚未刷入真机，Wi-Fi 与 DSP 能否同时稳定工作仍待验证。参见[与小米 Pad 6S Pro 和红魔主线 Linux 的对照](reports/nx729j-comparison.md)。
 
 本次使用配套的 UFS 安装、原有 Data、单 GPU 队列及机主本地提供的红魔 A740 签名固件。见[复现图形启动](reports/nx729j-build.md#红魔图形启动)和[对照记录](reports/nx729j-pe.md#红魔图形启动实测)。普通 Actions 菜单和早期诊断镜像不包含这套组合。请勿混用其他设备或安装的镜像。
 

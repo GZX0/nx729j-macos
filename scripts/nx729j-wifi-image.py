@@ -193,7 +193,64 @@ def battery_entry(record, mode):
     return dict(record, id="battery", title=f"Battery {mode} - Wi-Fi off", args=" ".join(args))
 
 
-def edit_menu(source, *, revision=1, battery=None):
+def check_ssh_kernel(kernel):
+    # A mismatched build could ignore enable-jobs or consume fb-bgra again.
+    require(all(marker in kernel for marker in (
+        b"_sheng_boot_watchdog_policy\0", b"enable-jobs\0",
+        b"/private/var/db/com.apple.xpc.launchd/disabled.plist\0")) and b"fb-bgra" not in kernel,
+        "incompatible SSH boot policy or framebuffer arguments")
+
+
+def ssh_menu(source):
+    """Opt in on the R5 desktop and its online test, never on fallback entries."""
+    cfg = tomllib.loads(source.decode("ascii"))
+    entries = cfg["entry"]
+    ids = [e["id"] for e in entries]
+    require(ids[:4] == ["xnu", "record", "native", "linuxfw"] and
+            ids[4:] in (["shutdown"], ["keystore", "shutdown"], ["battery", "shutdown"]) and
+            cfg["boot"]["default"] == "shutdown" and entries[-1].get("action") == "shutdown",
+            "SSH requires an R5 menu")
+    text = source.decode("ascii")
+    for e in entries[:-1]:
+        tokens = e["args"].split()
+        keys = [a.partition("=")[0] for a in tokens]
+        require(len(keys) == len(set(keys)) and
+                not {"enable-jobs", "disable-jobs", "data-reset", "setup", "autoreset"}.intersection(keys),
+                "conflicting boot policy")
+        if e["id"] not in ("record", "keystore", "battery"):
+            continue
+        if e["id"] == "battery" and "wifi=0" in tokens:
+            require("nx-co" not in keys, "unexpected offline battery settings")
+            continue
+        required = {"wifi=5", "ethernet=1", "nx-dma=1", "nx-wcn-power=1", "native-ufs-root=1",
+                    "data-persist=2", "nx-touch=2", "nx-panel=3", "fb-gpu=0", "dpu-scanout=0",
+                    "fb-half=0", "fb-bgra=1", "uefi-watchdog=1", "nx-wdt=1", "log=1"}
+        if e["id"] == "record":
+            required.update(("dpu-ubwc=0", "dpu-vblank=0"))
+        if e["id"] == "battery":
+            required.update(("nx-co=1", "battery=2", "log-audio=1"))
+        if e["id"] == "keystore":
+            required.add("offline-key-events=1")
+        require(required <= set(tokens) and "nx-lfw" not in keys, "unexpected R5 SSH profile")
+        # No DPU scanout; vblank defaults off. GopFramebuffer 53f49cd uses
+        # linear half-float for both 0 and default 1. Keep the explicit fb-gpu=0
+        # required for the landscape display and touch mapping.
+        omit = {"dpu-ubwc=0", "dpu-vblank=0", "fb-half=0", "fb-bgra=1"}
+        tokens = [a for a in tokens if a not in omit] + ["enable-jobs=com.openssh.sshd"]
+        changes = {"args": " ".join(tokens)}
+        if e["id"] == "record":
+            changes["title"] = "macOS - WCN7850 R5 SSH"
+        for key, value in changes.items():
+            field = f'{key}="{e[key]}"'
+            require(text.count(field) == 1, "ambiguous SSH menu field")
+            text = text.replace(field, f'{key}="{value}"')
+            e[key] = value
+    require(tomllib.loads(text) == cfg and len(text) <= 3 * CLUSTER and
+            all(len(e["args"]) <= 1000 for e in entries[:-1]), "SSH menu exceeds limits")
+    return text.encode("ascii")
+
+
+def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False):
     text = source.decode("ascii")
     cfg = tomllib.loads(text)
     entries = cfg["entry"]
@@ -254,7 +311,9 @@ def edit_menu(source, *, revision=1, battery=None):
     require(tomllib.loads(text) == cfg and all(len(e["args"]) <= 1000 for e in entries[:-1])
             and len(text) <= (3 if revision == 5 else 2) * CLUSTER,
             "menu changed unexpectedly or exceeds limits")
-    return text.encode("ascii")
+    require(not ssh_on_boot or revision == 5, "SSH requires R5")
+    menu = text.encode("ascii")
+    return ssh_menu(menu) if ssh_on_boot else menu
 
 
 def prepare_kernel(raw, old, kernel, test_only):
@@ -313,7 +372,7 @@ def encode(header, prefix, dtb, raw):
     return image
 
 
-def build(source, kernel_file, output, test_only=False, *, battery=None):
+def build(source, kernel_file, output, test_only=False, *, battery=None, ssh_on_boot=False):
     require(not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output.name == "rep-test-only.img", "test images require rep-test-only.img")
     header, arm, dtb = repack["read_image"](source, BASE_SHA)
@@ -331,7 +390,10 @@ def build(source, kernel_file, output, test_only=False, *, battery=None):
     if battery is not None:
         require(not test_only, "battery mode requires the full kernel checks")
         check_battery_kernel(kernel, battery)
-    menu = edit_menu(menu, revision=revision, battery=battery)
+    if ssh_on_boot:
+        require(not test_only, "SSH requires the full kernel checks")
+        check_ssh_kernel(kernel)
+    menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot)
     print("source kernel SHA256", sha(kernel))
     kernel = prepare_kernel(raw, old, kernel, test_only)
     del old
@@ -366,8 +428,11 @@ if __name__ == "__main__":
     for name in ("source", "kernel", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
+    parser.add_argument("--ssh-on-boot", action="store_true",
+                        help="enable macOS Remote Login on the R5 desktop and online battery entry")
     parser.add_argument("--battery", choices=BATTERY_MODES,
                         help="add one optional battery entry. sample/publish disable Wi-Fi. "
                              "online keeps Wi-Fi for a manual request over SSH")
     args = parser.parse_args()
-    build(args.source, args.kernel, args.output, args.test_only, battery=args.battery)
+    build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
+          ssh_on_boot=args.ssh_on_boot)

@@ -120,6 +120,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 以账户本人身份在手机的终端运行 `sh ~/rm8pw check`，其中 `~/rm8pw` 是手动复制到个人目录的脚本（LF 换行，权限 0600）。`eligible` 表示满足先决条件。只有本人明确同意变更后才运行 `sh ~/rm8pw apply`，按系统提示确认。返回 `verified` 或 `present` 时无需重复应用。独立的 `passwd` 命令负责实际改密。使用核验过主机指纹的交互式 SSH 会话时，两个脚本参数分别为 `ssh-check` 与 `ssh-apply`，仍要求与本机控制台为同一账户。不要在命令行或日志中写密码。
 
+在 R5 原账户上打开“用户与群组”后，设置扩展在第 4 秒和第 9 秒均仍在运行。可在当前用户右侧点 ⓘ，选“更改密码”。未在该界面提交第二次密码修改。若再次改密，新的登录凭据也会影响 SSH。应另开会话验证，检查自动登录和钥匙串能否使用。
+
 #### R5 锁屏面板测试
 
 开机自动登录、熄屏后要求密码和修改账户密码需要分开验证。R5 上 `sysadminctl -screenLock status` 仍显示立即要求密码。保存关闭选项返回 `MKBDeviceSetGracePeriod error -1`。在图形会话中能通知 SessionAgent，但 AppleKeyStore 连接失败。复现系统设置空白页时，`LockScreen.appex` 在请求 `aks_get_configuration` 失败后退出，早前同扩展的故障记录为 SIGTRAP。
@@ -135,6 +137,28 @@ python scripts/nx729j-aks-menu.py wifi-wcn7850.img wifi-wcn7850-keyStore-ssh.img
 此镜像仅在原菜单关机项前插入第 5 项 `macOS - KeyStore SSH`，保留前四项和默认关机，沿用 R5 内核、固件及 Data 种子。第 5 项基于第 2 项，在 `dpu-scanout=0` 时省略两个闲置参数，加入服务注册开关。菜单占 5782 字节，该项参数 987 字节。它与电池测试菜单分别打包，不能按另一镜像的编号操作。
 
 真机待测。先确认桌面与 SSH，再用 `sysctl -n kern.unixnu_aks_diag | head -2` 查看注册阶段与调用计数。预期 `stage=3`，打开锁屏页后复核 selector 31。单独测试设置能否保存、回读、实际唤醒及重启持久性。不要仅凭开机自动登录或页面恢复就认定已关闭唤醒密码。如登录异常，回到原第 2 项，避免操作重设密码或重建 Data。切回旧项不会回滚账户、钥匙串或其他持久数据。
+
+#### R5 开机启用 SSH
+
+原 R5 在本次手动开启远程登录后可从 SSH 登录，TCP 22 同时监听 IPv4 和 IPv6。`launchctl print-disabled system` 显示 SSH 已启用，磁盘覆盖值为 `false`，系统自带 `ssh.plist` 的 Disabled 默认值为 `true`。[启动策略](../package/BootWatchdogPolicy.c)在 Data 挂载后、launchd 启动前重写 `disabled.plist`。原菜单没有保留 SSH 的启用值，因此本次连接正常也无法保证重启后继续监听。
+
+需要每次启动都启用远程登录时，可以在打包时显式选择 `--ssh-on-boot`。下列命令从未改动的 R5 镜像生成一个独立的测试镜像，无需编译内核。
+
+```sh
+python scripts/nx729j-aks-menu.py wifi-wcn7850.img wifi-wcn7850-keystore-autossh.img --ssh-on-boot
+```
+
+| 选项 | SSH 自启策略 | AppleKeyStore 注册开关 |
+| --- | --- | --- |
+| 第 2 项 `macOS - WCN7850 R5 SSH` | 启用 | 保持原 R5 行为 |
+| 第 5 项 `macOS - KeyStore SSH` | 启用 | 增加 `offline-key-events=1` |
+| 第 1、3、4 项及关机 | 原样保留 | 原样保留 |
+
+第 2 和第 5 项使用 `enable-jobs=com.openssh.sshd`。保留 `fb-gpu=0`、触控、无线日志和看门狗。禁用直接扫描输出后，省略两个闲置的 DPU 参数。[锁定的 GopFramebuffer](https://github.com/UniXNU/GopFramebuffer/blob/53f49cd506aa8e07adcfda22a620a2c70671e5b6/NativeLegacyDisplay.cpp#L409)在省略 `fb-half=0` 时仍选择线性模式。镜像打包前检查内核没有读取 `fb-bgra` 的标记。新菜单为 5780 字节，第 2 和第 5 项参数分别为 975、996 字节。两次模拟启动的策略文件均只含一项 `com.openssh.sshd=false`，即禁用标志为假。尚待真机重启验证。
+
+后续用 `nx729j-wifi-image.py` 构建 R5 时也可添加此选项。它只对第 2 项和可选的联网电池项生效，不改变备用固件和离线测试项。未加该选项时延续原行为。使用自启项时，在共享设置中关闭远程登录只对本次运行有效，下次选择该项会再次开启。仅在可信网络测试，避免使用弱口令。此选项不会新增用户、写入 SSH 密钥或配置热点。
+
+实机验证时等 Wi-Fi 重连并获取地址，再由电脑用已核对的主机指纹打开新的 SSH 连接。可在连接中用 `launchctl print-disabled system | grep com.openssh.sshd` 查看启用状态。macOS 可以按连接请求启动服务，不要求一直有空闲的 sshd 进程。
 
 #### 早期故障记录
 

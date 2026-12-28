@@ -111,6 +111,22 @@ int main(void){
  /* Explicit enable-jobs overrides a default disabled job without duplicate keys. */
  reset();strcpy(jobs,"com.apple.CSCSupportd");strcpy(enable_arg,"com.apple.ReportMemoryException,com.openssh.sshd");
  assert(!run()&&!strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><false/>"));
+ /* NX729J R5: only the opt-in SSH profile adds an enabled override. Compare
+    the entire file on first boot and when disabled.migrated already exists. */
+ reset();enabled=1;strcpy(jobs,"com.apple.ReportMemoryException");
+ assert(!run()&&!strstr((char*)written_data,"com.openssh.sshd"));
+ char expected[1024];
+ int length=snprintf(expected,sizeof(expected),"%s"
+     "<key>com.apple.watchdogd</key><true/>"
+     "<key>com.apple.ReportMemoryException</key><true/>"
+     "<key>com.openssh.sshd</key><false/>%s",policy_head,policy_tail);
+ assert(length>0&&(size_t)length<sizeof(expected));
+ for(int boot=0;boot<2;++boot) {
+  reset();enabled=1;strcpy(jobs,"com.apple.ReportMemoryException");strcpy(enable_arg,"com.openssh.sshd");
+  marker_exists=boot;md_error=boot?EEXIST:0;
+  assert(!run()&&!sheng_watchdog_policy_status&&!unlinks&&opens==2&&closes==2-boot);
+  assert(written_size==(size_t)length&&!memcmp(written_data,expected,written_size));
+ }
  /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */
  reset();lite_arg=2;
  for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}

@@ -40,6 +40,47 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_ssh_does_not_spread_to_other_profiles(self):
+        raw = r5_source_menu()
+        for mode in (None, "online", "sample", "publish"):
+            original = pack["edit_menu"](raw, revision=5, battery=mode)
+            self.assertNotIn(b"enable-jobs", original)
+            b = pack["edit_menu"](raw, revision=5, battery=mode, ssh_on_boot=True)
+            before, after = [tomllib.loads(v.decode())["entry"] for v in (original, b)]
+            for left, right in zip(before, after):
+                if left["id"] == "record" or (left["id"] == "battery" and mode == "online"):
+                    self.assertLessEqual(len(right["args"]), 1000)
+                    self.assertEqual(right["args"].split().count("enable-jobs=com.openssh.sshd"), 1)
+                    self.assertIn("wifi=5", right["args"].split())
+                    self.assertIn("fb-gpu=0", right["args"].split())
+                else:
+                    self.assertEqual(left, right)
+            if mode == "online":
+                self.assertEqual(len(after[4]["args"]), 1000)
+                self.assertIn("nx-co=1", after[4]["args"].split())
+                self.assertIn("log-audio=1", after[4]["args"].split())
+
+    def test_ssh_fails_closed(self):
+        raw = r5_source_menu()
+        with self.assertRaises(ValueError):
+            pack["edit_menu"](raw, revision=4, ssh_on_boot=True)
+        base = pack["edit_menu"](raw, revision=5, battery="online")
+        for token in (b"enable-jobs=other", b"disable-jobs=com.openssh.sshd", b"setup=1",
+                      b"data-reset=1", b"extra=1"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                pack["ssh_menu"](base.replace(b"nx-co=1", b"nx-co=1 " + token))
+        for token in (b"fb-half=0", b"fb-bgra=1", b"fb-gpu=0", b"nx-touch=2", b"uefi-watchdog=1"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                pack["ssh_menu"](base.replace(token, b""))
+        markers = [b"enable-jobs\0", b"_sheng_boot_watchdog_policy\0",
+                   b"/private/var/db/com.apple.xpc.launchd/disabled.plist\0"]
+        check = pack["check_ssh_kernel"]
+        kernel = b"".join(markers)
+        check(kernel)
+        for bad in [kernel + b"fb-bgra\0"] + [kernel.replace(m, b"") for m in markers]:
+            with self.assertRaises(ValueError):
+                check(bad)
+
     def test_online_battery_menu_preserves_real_r5_layout(self):
         raw = r5_source_menu()
         normal = pack["edit_menu"](raw, revision=5)

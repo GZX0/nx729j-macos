@@ -15,6 +15,29 @@ R5 = wifi["edit_menu"](fixture(), revision=5)
 
 
 class KeyStoreMenu(unittest.TestCase):
+    def test_ssh_is_opt_in_only_on_r5_and_keystore(self):
+        previous = aks["edit_menu"](R5)
+        self.assertNotIn(b"enable-jobs", previous)
+        ssh = aks["edit_menu"](R5, ssh_on_boot=True)
+        self.assertEqual(len(ssh), 5780)
+        old, new = (tomllib.loads(v.decode()) for v in (previous, ssh))
+        self.assertEqual(new["boot"], old["boot"])
+        self.assertEqual(new["kits"], old["kits"])
+        self.assertEqual([len(e["args"]) for e in new["entry"][:-1]], [962, 975, 996, 999, 996])
+        self.assertEqual(ssh.count(b"enable-jobs=com.openssh.sshd"), 2)
+        for ix, (before, after) in enumerate(zip(old["entry"], new["entry"])):
+            if ix not in (1, 4):
+                self.assertEqual(after, before)
+                continue
+            args = [a for a in before["args"].split()
+                    if a not in ("fb-half=0", "fb-bgra=1", "dpu-ubwc=0", "dpu-vblank=0")]
+            title = "macOS - WCN7850 R5 SSH" if ix == 1 else before["title"]
+            self.assertEqual(after, dict(before, title=title, args=" ".join(args + ["enable-jobs=com.openssh.sshd"])))
+        self.assertEqual(new["entry"][1]["args"],
+                         new["entry"][4]["args"].replace(" offline-key-events=1", ""))
+        with self.assertRaises(ValueError):
+            wifi["ssh_menu"](ssh)
+
     def test_only_fifth_item_added(self):
         new = aks["edit_menu"](R5)
         before, after = (tomllib.loads(m.decode()) for m in (R5, new))
@@ -76,6 +99,17 @@ class KeyStoreMenu(unittest.TestCase):
             self.assertEqual(raw[pos + 32:offset(9)], original[pos + 32:offset(9)])
             self.assertEqual(raw[offset(10):], original[offset(10):])
             for index in (0, pos + 14, offset(8), offset(9) + 100, offset(10) - 1):
+                corrupt = raw.copy()
+                corrupt[index] ^= 1
+                with self.subTest(index=index), self.assertRaises(ValueError):
+                    aks["verify_fat"](corrupt, digest, *edits)
+            aks["verify_fat"](raw, digest, *edits)
+            self.assertEqual(raw, original)
+            edits = aks["update_fat"](raw, ssh_on_boot=True)
+            self.assertEqual(edits, (cells, R5, aks["edit_menu"](R5, ssh_on_boot=True)))
+            self.assertNotEqual(raw[offset(5):offset(7)], original[offset(5):offset(7)])
+            self.assertEqual(raw[offset(7):offset(9)], original[offset(7):offset(9)])
+            for index in (offset(5), offset(6), offset(8), offset(9), offset(10) - 1):
                 corrupt = raw.copy()
                 corrupt[index] ^= 1
                 with self.subTest(index=index), self.assertRaises(ValueError):
