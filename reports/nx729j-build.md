@@ -188,6 +188,12 @@ sh /var/ngpu/rm8
 
 #### 2026-12-28 · 独立 DMA 与 AirPort
 
+**WCN7850 R2** 使用 [0b7b549](https://github.com/GZX0/nx729j-macos/commit/0b7b5493df558ae39c4b8681a4c5e39520d788bf) 的内核。在上一版 [c264ba2](https://github.com/GZX0/nx729j-macos/actions/runs/52192384075) 中，实机已进入桌面，`kern.wcn` 为 `dma=-3 st=-20 ep=00000000 bar=0 mhi=-11 nw=0`。这是第一次读取 CR0、IDR0、IDR1 和 IDR2 后拒绝配置，当时未记录具体原始值。无线工作线程因此提前返回，尚未请求供电，`ep=0` 不代表无线芯片消失。
+
+R2 根据 [Arm IHI 0062D.c §9.6.3，页 9-197](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb) 修改识别条件。CR0.MemAttr[19:16] 复位值不确定，且仅在 MTCFG=1 时用于旁路。要求 MTCFG=0，忽略这四位的跨启动差异，保留 CR0 其余 28 位和三个 ID 寄存器的精确检查。只要同一次交接中完整 CR0 发生变化，就停止发布。尚无法从上一版照片判断实际差异是否仅在该字段。另按手册页 16-333 为禁止遍历的 TTBR1 选用有效的 4 KiB TG1 编码，继续检查写入和读回。
+
+R2 的 `sysctl kern.wcn` 第三行只读启动时缓存。字段 `cr`、`id` 为该次检查读到的 CR0 和三个 ID。`pick` 依次为匹配槽、上下文、ASID 和 VMID。`fail` 是已记录的失败寄存器偏移，`diff` 是读回值与预期值的按位异或，页表基址差异被隐藏。两者为零也可能是一般性检查拒绝。`skip` 按位累计跳过候选的原因，位 0–8 对应未清空的 SMR、S2CR、SCTLR、CBAR、CBA2R、TTBR 高字、FSR、TLBSTATUS、TTBR 低字。它只记录候选筛选过程，非零不代表启动失败。
+
 在已出桌面的 `wifi5-io80211-power.img` 上，选择第 2 项 Link 后实测 `st=17 ep=110717cb mhi=-11 nw_st=0 scans=0`。此处已经完成 PCIe 配置读取和芯片版本检查。旧版在打开总线主控前因无线 DMA 窗口未就绪而退出。原来的 `en0` 也承担 TimeSync，单凭接口存在无法判断 Wi-Fi 是否可用。
 
 从内核 `c264ba2` 开始，第 2 项 **macOS - WCN7850** 用 `wifi=5 nx-wcn-power=1 nx-dma=1 sheng-video=0 log-wifi=1` 启动。第 1、3 项仍使用 `wifi=0`。三个启动项共用 Apple 设备树，按 [本机 DTS](../dts/nx729j.dts) 增加 `/arm-io/wlan`。只有无线工作线程负责填入地址，节点本身没有寄存器或电源操作。保留横屏、全面屏、触摸和原 Data。
@@ -208,7 +214,7 @@ sh /var/ngpu/rm8
 | `nw=4` | 主线接口就绪。若 `scans=0`，用 `sysctl -n kern.unixnu_wifi_log \| grep 'control owner' \| tail -1` 核对认证服务是否持有控制会话。完整无线日志可能含网络名称，无需公开。 |
 | `bss>0` | 已发现网络。首次关联优先使用 WPA2-Personal。实际加入网络和取得地址后，在本机运行 `sh /var/ngpu/net` 检查局域网地址和 SSH 监听。 |
 
-取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的两行状态。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
+取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的状态，兼容两行及 R2 的三行格式。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
 
 #### 早期探测和固件清单
 

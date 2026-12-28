@@ -12,6 +12,15 @@ pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-
 
 
 class WifiImage(unittest.TestCase):
+    def test_report_version(self):
+        marker = b"_nx_wifi_dma_diag\0"
+        fmt = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"
+        self.assertFalse(pack["has_smmu_report"](b"old"))
+        self.assertTrue(pack["has_smmu_report"](marker + fmt))
+        for partial in (marker, fmt):
+            with self.assertRaises(ValueError):
+                pack["has_smmu_report"](partial)
+
     def test_wlan_adt(self):
         edit = pack["add_wlan"]
         fixture = bytearray(18984)
@@ -79,6 +88,8 @@ class WifiImage(unittest.TestCase):
         expected["entry"][1].update(title="macOS - WCN7850",
                                     args=f"data-persist=2 wifi={power} sheng-video=0 nx-dma=1 log-wifi=1")
         self.assertEqual(tomllib.loads(pack["edit_menu"](raw.encode()).decode()), expected)
+        expected["entry"][1]["title"] = "macOS - WCN7850 R2"
+        self.assertEqual(tomllib.loads(pack["edit_menu"](raw.encode(), smmu_report=True).decode()), expected)
         for bad in ("wifi=1", "wifi=5 wifi=5", "wifi=5 data-reset=1", "wifi=5 " + "x" * 999):
             with self.assertRaises(ValueError):
                 pack["edit_menu"](raw.replace("wifi=5", bad).encode())
