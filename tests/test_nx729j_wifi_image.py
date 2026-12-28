@@ -397,8 +397,13 @@ class WifiImage(unittest.TestCase):
                    b"_nx_adsp_preflight", b"_nx_battery_prev_text", b"nxprevbat"]
         kernel = b"\0".join(markers) + b"\0"
         check = pack["check_battery_kernel"]
-        extra = [b"_nx_wifi_adsp_claim", b"_nx_battery_request", b"nxbat_start", b"nx-co"]
+        extra = [b"_nx_wifi_adsp_claim", b"_nx_battery_request", b"nxbat_start", b"nx-co",
+                 b"nx-online-v2:gpu-pool"]
         online = kernel + b"\0".join(extra) + b"\0"
+        legacy = kernel + b"\0".join(extra[:-1]) + b"\0"
+        check(legacy)
+        with self.assertRaisesRegex(ValueError, "online GPU pool policy"):
+            check(legacy, "online")
         check(kernel)
         with self.assertRaises(ValueError):
             check(kernel, "online")

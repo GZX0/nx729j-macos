@@ -72,9 +72,32 @@ const char *badKey;
 unsigned badValue, touchAt;
 bool touchSeen;
 bool nx_touch_supply_ready() { return touchSeen; }
-bool menuArg(const char *key, unsigned *out) {
 #include "OnlineArgs.inc"
-    return false;
+static const char *builtinArgs = PE_builtin_boot_args;
+static const char *poolOverride;
+static const char *lookup(const char *args, const char *key) {
+    const size_t n = strlen(key);
+    while (*args) {
+        if (!strncmp(args, key, n) && args[n] == '=') return args + n + 1;
+        args += strcspn(args, " \t");
+        args += strspn(args, " \t");
+    }
+    return nullptr;
+}
+static const char *effectiveArg(const char *key) {
+    if (poolOverride && !strcmp(key, "gpu-pool")) return poolOverride;
+    const char *value = lookup(menuArgs, key);
+    return value ? value : lookup(builtinArgs, key);
+}
+static bool PE_parse_boot_arg_str(const char *key, char *buf, size_t bytes) {
+    assert(online && !strcmp(key, "gpu-pool") && bytes >= 3);
+    const char *value = effectiveArg(key);
+    if (!value) return false;
+    size_t n = strcspn(value, " \t");
+    if (n >= bytes) n = bytes - 1;
+    memcpy(buf, value, n);
+    buf[n] = 0;
+    return true;
 }
 bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     assert(size == sizeof mode);
@@ -83,8 +106,11 @@ bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     else if (badKey && !strcmp(name, badKey)) {
         if (badValue == UINT32_MAX) return false;
         *value = badValue;
-    } else if (online) return menuArg(name, value);
-    else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
+    } else if (online) {
+        const char *raw = effectiveArg(name);
+        if (!raw) return false;
+        *value = unsigned(strtoul(raw, nullptr, 0));
+    } else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
     else *value = 0;
     return true;
 }
@@ -522,6 +548,24 @@ static void onlineProfile() {
     assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
     assert(nx_battery_request(2) == -EINVAL);
     online = true;
+    const char *pool = lookup(builtinArgs, "gpu-pool"), *clock = lookup(builtinArgs, "board-clock");
+    assert(!lookup(menuArgs, "gpu-pool") && pool && !strncmp(pool, "0 ", 2));
+    assert(clock && !strncmp(clock, "7 ", 2) && !strncmp(effectiveArg("board-clock"), "0 ", 2));
+    builtinArgs = "";
+    run(2);
+    assert(native_adsp_stats[0] == -StDoorbells && !nx_battery_request(0));
+    builtinArgs = PE_builtin_boot_args;
+    const char *badPools[] = {"1", "2", "", "-", "-1", "-0", "0x", "0x0", "0x1", "00",
+                              "0oops", "4294967296", "0x100000000"};
+    for (const char *raw : badPools) {
+        poolOverride = raw;
+        run(2);
+        assert(native_adsp_stats[0] == -StDoorbells && !nx_battery_request(0) && !claims);
+    }
+    poolOverride = nullptr;
+    badKey = "nx-batt-ps"; badValue = 0;
+    run(2);
+    assert(native_adsp_stats[0] == -StDoorbells && !nx_battery_request(0));
     const char *keys[] = {"wifi", "nx-co", "battery", "nx-touch", "log-audio", "ethernet",
                           "native-ufs-coherent", "cpufreq-boost", "nx-dma", "nx-wcn-power",
                           "nx-batt-ps", "nx-acm-preflight", "nx-lfw", "bluetooth", "data-reset"};

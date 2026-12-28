@@ -87,6 +87,11 @@ class Adsp(unittest.TestCase):
             # Feed the actual online entry to the C++ admission checks. No image,
             # firmware file, account data or live network is needed.
             fixture = runpy.run_path(str(ROOT / "tests/test_nx729j_wifi_image.py"))
+            # The kernel checks the menu first, then its compiled-in defaults.
+            # Compile the production declaration, including the macOS branch.
+            policy = (PACKAGE / "BootWatchdogPolicy.c").read_text(encoding="utf-8")
+            begin = policy.index("char PE_builtin_boot_args[]")
+            builtin = policy[begin:policy.index(";\n", begin) + 1]
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt", "QcomQmp"))
             r5 = fixture["pack"]["edit_menu"](fixture["r5_source_menu"](), revision=5)
@@ -108,13 +113,13 @@ class Adsp(unittest.TestCase):
                     self.assertIn("nx-panel=4" if native else "nx-panel=3", args)
                     self.assertIn("adsp=0", entries[1]["args"].split())
                     self.assertNotIn("nx-batt-ps=1", args)
-                    rows = []
-                    for token in args:
-                        key, _, value = token.partition("=")
-                        if value.isdecimal():
-                            rows.append(f'if (!strcmp(key, "{key}")) {{ *out = {value}; return true; }}')
-                    (Path(folder) / "OnlineArgs.inc").write_text("\n".join(rows), encoding="ascii")
+                    self.assertFalse(any(arg.startswith("gpu-pool=") for arg in args))
+                    (Path(folder) / "OnlineArgs.inc").write_text(
+                        f"#define XNU_TARGET_OS_OSX 1\n{builtin}\n#undef XNU_TARGET_OS_OSX\n"
+                        f'static const char menuArgs[] = R"nx({online_args})nx";\n', encoding="ascii")
                     run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
+                    exe = Path(folder) / ("nx729j_adsp_survey.exe" if os.name == "nt" else "nx729j_adsp_survey")
+                    self.assertIn(b"nx-online-v2:gpu-pool\0", exe.read_bytes())
 
     def test_power(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")

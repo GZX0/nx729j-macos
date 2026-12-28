@@ -3,7 +3,8 @@
 
 Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
    or: python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho out.img
-       --battery online --ssh-on-boot --native-hidpi --simple-menu
+       --ssh-on-boot --native-hidpi --simple-menu
+Add --battery online only for the separate manual DSP experiment.
 Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
 """
@@ -180,6 +181,10 @@ def check_battery_kernel(kernel, mode="sample"):
     if mode == "online":
         online = (b"_nx_wifi_adsp_claim\0", b"_nx_battery_request\0", b"nxbat_start\0", b"nx-co\0")
         require(all(s in kernel for s in online), "kernel lacks manual NX729J Wi-Fi and battery support")
+        # Earlier kernels reject their own built-in gpu-pool=0 before Wi-Fi
+        # can start. A compact menu would leave no networked fallback entry.
+        require(b"nx-online-v2:gpu-pool\0" in kernel,
+                "kernel lacks the online GPU pool policy fix. Omit --battery online for normal Wi-Fi")
 
 
 def battery_entry(record, mode):
@@ -634,7 +639,7 @@ def main(argv=None):
                         help="enable Remote Login on the R5 desktop, online battery and KeyStore entries")
     parser.add_argument("--battery", choices=BATTERY_MODES,
                         help="add one optional battery entry. sample/publish disable Wi-Fi. "
-                             "online keeps Wi-Fi for a manual request over SSH")
+                             "online is experimental and requires the updated Wi-Fi/ADSP policy")
     args = parser.parse_args(argv)
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
           ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256,

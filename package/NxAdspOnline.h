@@ -24,11 +24,19 @@ inline bool allowed() {
     if (!PE_parse_boot_argn("nx-panel", &v, sizeof v) || (v != 3 && v != 4)) return false;
     for (const auto &arg : exact)
         if (!PE_parse_boot_argn(arg.name, &v, sizeof v) || v != arg.required) return false;
+    // XNU falls back to BootWatchdogPolicy.c's built-in gpu-pool=0.
+    // Require the literal disabled value. A 32-bit numeric lookup can
+    // truncate a larger value to zero. Keep the versioned key in the image
+    // so the packer can distinguish kernels that reject their own default.
+    static constexpr char policy[] __attribute__((used)) = "nx-online-v2:gpu-pool";
+    char pool[3] = {}; // retain a second character to reject longer values
+    if (!PE_parse_boot_arg_str(policy + sizeof("nx-online-v2:") - 1, pool, sizeof pool) ||
+        pool[0] != '0' || pool[1]) return false;
     // No publisher, alternate firmware, installer or other RSC clients.
     constexpr const char *absent[] = {
         "nx-batt-ps", "adsp-fw", "nx-lfw", "nx-kiwi", "nx-rails", "nx-acm", "nx-acm-preflight",
         "bluetooth", "nx-rsc-owner", "fingerprint", "keyboard", "backlight",
-        "gpu-pool", "dp", "data-reset", "autoreset", "native-ufs-probe"
+        "dp", "data-reset", "autoreset", "native-ufs-probe"
     };
     for (const char *key : absent)
         if (PE_parse_boot_argn(key, &v, sizeof v)) return false;

@@ -29,6 +29,13 @@ static bool PE_parse_boot_argn(const char *key, unsigned *value, size_t bytes) {
     }
     return false;
 }
+static bool PE_parse_boot_arg_str(const char *key, char *value, size_t bytes) {
+    assert(!strcmp(key, "gpu-pool") && bytes >= 3);
+    if (omit && !strcmp(key, omit)) return false;
+    value[0] = conflict && !strcmp(key, conflict) ? '1' : '0';
+    value[1] = 0;
+    return true;
+}
 #include "NxAdspOnline.h"
 
 using IOLock = int;
@@ -128,12 +135,12 @@ int main(int argc, char **argv) {
     check(-EAGAIN);
     touch = true;
     const char *required[] = {"nx-co", "wifi", "nx-dma", "nx-wcn-power", "ethernet", "nx-touch", "nx-panel", "cpufreq",
-                              "audio", "usb", "cam", "sheng-video", "platform-sleep", "dpu-scanout", "board-clock"};
+                              "audio", "usb", "cam", "sheng-video", "platform-sleep", "dpu-scanout", "board-clock", "gpu-pool"};
     for (auto key : required) { omit = key; check(-EINVAL); }
     omit = nullptr;
     const char *blocked[] = {"bluetooth", "nx-rsc-owner", "nx-kiwi", "nx-rails", "nx-acm", "nx-lfw", "keyboard",
                              "fingerprint", "wifi", "cpufreq", "audio", "usb", "cam", "sheng-video", "platform-sleep",
-                             "adsp", "battery", "als", "nx-batt-ps", "data-reset"};
+                             "adsp", "battery", "als", "nx-batt-ps", "data-reset", "gpu-pool"};
     for (auto key : blocked) { conflict = key; check(-EINVAL); }
     conflict = nullptr;
     dma = false; check(-EAGAIN); dma = true;

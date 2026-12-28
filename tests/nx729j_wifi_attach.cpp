@@ -83,6 +83,8 @@ struct IOBufferMemoryDescriptor {
         return base + off + (fault == split && off >= (64u<<20) ? PAGE_SIZE : 0);
     }
 };
+// This fixture exercises the standalone Wi-Fi profile, never online ADSP.
+static bool PE_parse_boot_arg_str(const char *, char *, size_t) { assert(false); return false; }
 #define PE_parse_boot_argn parse
 #define bzero zero_range
 #include "NxWifiAttach.inc"
