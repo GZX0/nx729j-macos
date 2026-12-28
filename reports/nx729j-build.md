@@ -186,6 +186,30 @@ sh /var/ngpu/rm8
 
 ### WCN7850 与远程调试
 
+#### 2026-12-28 · 独立 DMA 与 AirPort
+
+在已出桌面的 `wifi5-io80211-power.img` 上，选择第 2 项 Link 后实测 `st=17 ep=110717cb mhi=-11 nw_st=0 scans=0`。此处已经完成 PCIe 配置读取和芯片版本检查。旧版在打开总线主控前因无线 DMA 窗口未就绪而退出。原来的 `en0` 也承担 TimeSync，单凭接口存在无法判断 Wi-Fi 是否可用。
+
+从内核 `c264ba2` 开始，第 2 项 **macOS - WCN7850** 用 `wifi=5 nx-wcn-power=1 nx-dma=1 sheng-video=0 log-wifi=1` 启动。第 1、3 项仍使用 `wifi=0`。三个启动项共用 Apple 设备树，按 [本机 DTS](../dts/nx729j.dts) 增加 `/arm-io/wlan`。只有无线工作线程负责填入地址，节点本身没有寄存器或电源操作。保留横屏、全面屏、触摸和原 Data。
+
+[本机重打包](../scripts/nx729j-wifi-image.py) 仅接受固定摘要的私有基线和与该安装匹配的内核。它校验原 GPU 固件、设备树、菜单参数、两份 FAT、FSInfo 和重压缩结果。使用 `python scripts/nx729j-wifi-image.py wifi5-io80211-power.img nx729j.macho wifi-wcn7850.img`，再用 `python scripts/check-nx729j-boot.py wifi-wcn7850.img` 检查传输镜像。请勿分发带本机标识的镜像。
+
+[早期回调](../package/NxWifiAttach.inc) 仅在 NativeUfs 交接时借用 Apps SMMU 寄存器映射，在 PCIe 域下电期间为 SID 0x1401 分配 96 MiB 连续内存。[选择器](../package/NxWifiSelect.h) 排除冲突路由、保留上下文和使用中的标签。[发布流程](../package/NxWifiStream.h) 先核对页表、未映射区、上下文读回和失效同步，最后才发布流。不会将软件读回计作 ATOS 成功。驱动还需通过实际传输验证。
+
+进桌面约一分钟后，先看菜单是否列出附近热点。需要定位时只读运行 `sysctl kern.wcn`。以下状态按阶段解读。
+
+| 观察结果 | 判断与下一步 |
+| --- | --- |
+| `dma=0` 或持续为 `1` | 检查菜单参数、早期回调或准备超时。 |
+| `st=-20 mhi=-11` | 驱动未取得可用映射。看 `dma` 的负值，-4 为 SID 重叠，-6 为无可用上下文，-11 为 PCIe 状态或页表检查失败，-15 为 CBAR/CBA2R 读回失败，-22 为参数冲突，-23/-24 为缓冲区或页表内存检查失败，-27 为未取得锁。 |
+| `dma=2` | 已发布独立翻译配置。后续若 `st=-9` 检查电源请求，`st=-16` 检查链路训练，`st=-19` 检查请求者到 SID 的映射。 |
+| `st=17 ep=110717cb bar=4` | 已进入无线协议栈。检查 `mhi`，-2 表示未取得 AMSS，20 表示启动中，21 表示 PCI 驱动入口返回成功。 |
+| `nw=2` 长时间未变 | 检查固件与板号匹配，可运行 `sysctl -n kern.unixnu_wifi_log \| grep 'NXWCN chip='`。 |
+| `nw=4` | 主线接口就绪。若 `scans=0`，用 `sysctl -n kern.unixnu_wifi_log \| grep 'control owner' \| tail -1` 核对认证服务是否持有控制会话。完整无线日志可能含网络名称，无需公开。 |
+| `bss>0` | 已发现网络。首次关联优先使用 WPA2-Personal。实际加入网络和取得地址后，在本机运行 `sh /var/ngpu/net` 检查局域网地址和 SSH 监听。 |
+
+#### 早期探测和固件清单
+
 在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该逻辑不影响内核 FAT 读取器。
 
 A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `bdwlan.eXX` 的内容各不相同。不能按文件名、尺寸、默认别名或 GPIO 状态推断本机板号。首次加载前仍需匹配控制器版本与板号。蓝牙和 Wi-Fi 共用部分电源，当前保持控制器关闭。
@@ -217,7 +241,7 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。原入口只查询 S5G、S2G，扩展入口加入 S6G、S4G 和 L1E。仅接受命令数据库中明确标为完整 VRM 的电源，拒绝只能开关的 XOB。扩展只影响读地址，供电写入白名单不变。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI、Link 和 Wire 菜单均不会触发这组事务。
 
-[PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径现在共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。平板路径由 UFS 初始化无线流，842c627 起端点还要求每个 4 KiB 页均通过硬件翻译查询。Wire 真机不支持这项可选查询。[红魔补丁](../patches/nx729j-ufs.patch)已从 macOS 27 构建移除平板的临时无线直通和该查询，不触碰原有存储流。现有菜单仍为 `wifi=1`，不会启用端点。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
+[PCIe 端点](../package/WifiProbe.cpp)的独立 MHI 与 ath12k 路径共用芯片和 TCSR 检查。只有 `17cb:1107`、HW major 2、正确 BAR 和独立 DMA 窗口通过检查后，才允许端点发起总线事务。平板路径由 UFS 初始化无线流，842c627 起端点还要求每个 4 KiB 页均通过硬件翻译查询。Wire 真机不支持这项可选查询。[红魔补丁](../patches/nx729j-ufs.patch)已从 macOS 27 构建移除平板的临时无线直通和该查询，不触碰原有存储流。早期 Wire 菜单使用 `wifi=1`，不会启用端点。主机测试使用模拟 PCI 配置空间。正式固件回调只在 UFS 尚未就绪时等待，最多重试 12 次，每次间隔 500 毫秒。
 
 [51927889133](https://github.com/GZX0/nx729j-macos/actions/runs/51927889133) 已编出 Kiwi 内核。本机解密结果与构建端摘要一致。将本机 GPU 固件合入后重打包，已独立比对引导固件、设备树、菜单、原有 Data 种子、内核和全部 374 个附加文件。尚未刷入真机。
 

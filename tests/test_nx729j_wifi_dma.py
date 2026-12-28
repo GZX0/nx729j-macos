@@ -32,6 +32,20 @@ class WifiDma(unittest.TestCase):
             with self.subTest(part=part), tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
                 self.run_model(Path(tmp), ROOT / f"tests/nx729j_wifi_{part}.cpp")
 
+    def test_early_attach(self):
+        # Execute the real allocation, guard and publication code. Replace
+        # only the two AArch64 operations in this host-only translation unit.
+        source = (ROOT / "package/NxWifiAttach.inc").read_text(encoding="utf-8")
+        source = source.replace('__asm__ volatile ("dsb sy" ::: "memory");', 'barrier();')
+        source = source.replace('__asm__ volatile ("dc cvac, %0" :: "r"(table.va + off) : "memory");',
+                                'cache_line(table.va + off);')
+        self.assertNotIn("__asm__", source)
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+            path = Path(tmp) / "attach.cpp"
+            model = (ROOT / "tests/nx729j_wifi_attach.cpp").read_text(encoding="utf-8")
+            path.write_text(model.replace('#include "NxWifiAttach.inc"', source), encoding="utf-8")
+            self.run_model(Path(tmp), path)
+
     def test_apple80211_single_dispatch(self):
         source = (ROOT / "package/ShengEthernet.cpp").read_text(encoding="utf-8")
         start = source.index("static errno_t airportFilterIoctl(")

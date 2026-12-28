@@ -19,6 +19,9 @@ check, efi, require = repack["check"], repack["efi"], repack["require"]
 BASE_SHA = "cd537fcb007da22cfff9a48652fa619ac5880606555afdeb81661b2b41fed4ab"
 OLD_KERNEL_SHA = "c6aed5847da732818473a09395689f836689bf6e6d5471247076e017dc9b96ca"
 KERNEL = (1067616, b"KERNEL~1MAC ")
+ADT = (1067552, b"KERNEL~1ADT ")
+BASE_ADT_SHA = "fdbfda22981459c191ac2a92cc625569c2528dd7c57d9df96bd18c71b46543b8"
+WLAN_ADT_SHA = "d49e80bdcc4c5390d231c65a0c50af9fb28a31acbc1cd1822e45e31e886334fd"
 MENU = (1065120, b"UNIXNU~1TOM ")
 FAT = (16384, 538624)
 DATA = 1060864
@@ -29,6 +32,24 @@ END = 0x0fffffff
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def add_wlan(tree):
+    """Add the DTS wlan child to the pinned full-screen Apple tree only."""
+    require(len(tree) == 18984 and sha(tree) == BASE_ADT_SHA, "unexpected NX729J device tree")
+    # Offsets are for this exact input hash. Insert after the third arm-io
+    # child. Neither an MMIO region nor a MAC address belongs in this node.
+    parent, end = 15844, 16732
+    require(struct.unpack_from("<II", tree, parent) == (5, 3) and
+            tree[parent+44:parent+51] == b"arm-io\0", "unexpected arm-io parent")
+    child = bytearray(struct.pack("<II", 2, 0))
+    for key, data in ((b"name", b"wlan\0"), (b"compatible", b"qcom,wcn7850\0")):
+        child.extend(struct.pack("<32sI", key, len(data)) + data + bytes(-len(data) % 4))
+    result = bytearray(tree)
+    struct.pack_into("<I", result, parent + 4, 4)
+    result[end:end] = child
+    require(len(result) == 19088 and sha(result) == WLAN_ADT_SHA, "unexpected WLAN device tree")
+    return result
 
 
 def tables(raw):
@@ -129,6 +150,16 @@ def edit_menu(source):
     if "backlight=0" in args:
         args.remove("backlight=0")
     new_args = " ".join(args) + " sheng-video=0 nx-dma=1 log-wifi=1"
+    # Match nx_wcn_dma::prepare before spending time packing a boot that
+    # would be rejected with dma=-22. Do not silently override another device.
+    tokens = new_args.split()
+    keys = [t.partition("=")[0] for t in tokens]
+    require(len(keys) == len(set(keys)) and
+            {"native-ufs-coherent=0", "ethernet=1", "gpu-addon=1"} <= set(tokens),
+            "missing or conflicting WCN7850 prerequisites")
+    for key in ("usb", "nx-acm", "nx-kiwi", "adsp", "bluetooth", "dpu-scanout",
+                "platform-sleep", "cam", "cpufreq"):
+        require(key not in keys or key + "=0" in tokens, f"conflicting WCN7850 switch: {key}")
     for key, value in (("title", "macOS - WCN7850"), ("args", new_args)):
         field = f'{key}="{record[key]}"'
         require(text.count(field) == 1, "ambiguous menu field")
@@ -146,7 +177,10 @@ def prepare_kernel(raw, old, kernel, test_only):
             and kernel.count(uid) == 1 and all(s in kernel for s in (
                 b"NX729J UFS route changed before handoff", b"org.unixnu.nx729j.airport",
                 b"unixnu_wifi_diag\0", b"nx-wcn-power\0")), "incompatible kernel or Data identity")
-    require(test_only or b"nx-dma\0" in kernel, "kernel lacks nx-dma switch")
+    require(test_only or all(marker in kernel for marker in (
+        b"nx-dma\0", b"NX729J Wi-Fi startup state\0", b"_nx729j_wifi_smmu\0",
+        b"NXWCN chip=%x family=%x board=%x soc=%x matched=%u")),
+        "kernel lacks NX729J DMA or Wi-Fi status support")
     # Stock Actions output contains the tablet ZAP. Reuse the complete
     # board-signed A740 image from the bootable phone kernel.
     zap = bytes(old[15556608:15556608 + ufs["ZAP_BYTES"]])
@@ -201,6 +235,8 @@ def build(source, kernel_file, output, test_only=False):
     del arm
     links = tables(raw)
     kc, old = read_file(raw, links, KERNEL)
+    ac, tree = read_file(raw, links, ADT)
+    tree = add_wlan(tree)
     mc, menu = read_file(raw, links, MENU)
     menu = edit_menu(menu)
     kernel = kernel_file.read_bytes()
@@ -208,6 +244,7 @@ def build(source, kernel_file, output, test_only=False):
     kernel = prepare_kernel(raw, old, kernel, test_only)
     del old
     replace_file(raw, links, KERNEL, kc, kernel)
+    replace_file(raw, links, ADT, ac, tree)
     replace_file(raw, links, MENU, mc, menu)
     image = encode(header, prefix, dtb, raw)
     expected = sha(raw)
@@ -222,10 +259,12 @@ def build(source, kernel_file, output, test_only=False):
     new, recovered = read_file(raw, links, KERNEL)
     require(sha(recovered) == sha(kernel) and read_file(raw, links, MENU) == (mc, menu),
             "kernel or menu FAT readback failed")
+    require(read_file(raw, links, ADT) == (ac, tree), "WLAN ADT readback failed")
     with output.open("xb") as f:
         f.write(image)
     require(sha(output.read_bytes()) == sha(image), "output file mismatch")
     print("kernel FAT readback SHA256", sha(recovered), "clusters", len(kc), "->", len(new))
+    print("WLAN ADT SHA256", sha(tree), "clusters", len(ac))
     print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:3]])
     print("TEST ONLY" if test_only else "WCN7850", output, len(image), "SHA256", sha(image))
 

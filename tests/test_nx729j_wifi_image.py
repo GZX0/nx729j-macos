@@ -5,12 +5,35 @@ import struct
 import tempfile
 import tomllib
 import unittest
+from unittest.mock import patch
 
 
 pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-wifi-image.py"))
 
 
 class WifiImage(unittest.TestCase):
+    def test_wlan_adt(self):
+        edit = pack["add_wlan"]
+        fixture = bytearray(18984)
+        struct.pack_into("<II", fixture, 15844, 5, 3)
+        fixture[15888:15895] = b"arm-io\0"
+        fixture[16732:16740] = b"nextnode"
+        expected = bytearray(fixture)
+        struct.pack_into("<I", expected, 15848, 4)
+        expected[16732:16732] = (struct.pack("<II32sI8s", 2, 0, b"name", 5, b"wlan") +
+                                  struct.pack("<32sI16s", b"compatible", 13, b"qcom,wcn7850"))
+        with self.assertRaises(ValueError):
+            edit(fixture)
+        with patch.dict(edit.__globals__, BASE_ADT_SHA=pack["sha"](fixture),
+                        WLAN_ADT_SHA=pack["sha"](expected)):
+            self.assertEqual(edit(fixture), expected)
+            self.assertEqual(len(fixture), 18984)
+            with self.assertRaises(ValueError):
+                edit(expected)
+            fixture[0] ^= 1
+            with self.assertRaises(ValueError):
+                edit(fixture)
+
     def test_reject_unrecognized_base(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -49,12 +72,19 @@ class WifiImage(unittest.TestCase):
         header = '[boot]\ntimeout=-1\nfallback_timeout=120\ndefault="shutdown"\n'
         entry = ('[[entry]]\nid="{0}"\ntitle="{0}"\ntype="xnu"\npath="Payloads/kernel.macho"\n'
                  'initrd="Payloads/scratch-data.img"\nargs="data-persist=2 wifi={1}"\n')
-        raw = (header + entry.format("xnu", "0") + entry.format("record", "5 nx-wcn-power=1")
+        power = "5 nx-wcn-power=1 native-ufs-coherent=0 ethernet=1 gpu-addon=1 usb=0"
+        raw = (header + entry.format("xnu", "0") + entry.format("record", power)
                + entry.format("native", "0") + '[[entry]]\nid="shutdown"\naction="shutdown"\n')
         expected = tomllib.loads(raw)
         expected["entry"][1].update(title="macOS - WCN7850",
-                                    args="data-persist=2 wifi=5 nx-wcn-power=1 sheng-video=0 nx-dma=1 log-wifi=1")
+                                    args=f"data-persist=2 wifi={power} sheng-video=0 nx-dma=1 log-wifi=1")
         self.assertEqual(tomllib.loads(pack["edit_menu"](raw.encode()).decode()), expected)
         for bad in ("wifi=1", "wifi=5 wifi=5", "wifi=5 data-reset=1", "wifi=5 " + "x" * 999):
             with self.assertRaises(ValueError):
                 pack["edit_menu"](raw.replace("wifi=5", bad).encode())
+        for key in ("usb=0", "ethernet=1", "gpu-addon=1", "native-ufs-coherent=0"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                pack["edit_menu"](raw.replace(key, key[:-1] + str(1 - int(key[-1]))).encode())
+        for switch in ("nx-kiwi=4", "nx-acm=1", "adsp=3", "cam=1", "cpufreq=1", "bluetooth"):
+            with self.subTest(switch=switch), self.assertRaises(ValueError):
+                pack["edit_menu"](raw.replace("usb=0", switch).encode())
