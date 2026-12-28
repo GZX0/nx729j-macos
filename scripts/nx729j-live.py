@@ -46,6 +46,28 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
           ("window_server", "login_window", "finder"),
           ("en0", "active", "ipv4", "ipv6"))
 
+WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
+WIFI_FIELDS = re.compile(
+    rb"dma=-?[0-9]{1,10} st=-?[0-9]{1,10} ep=[0-9a-f]{8} bar=-?[0-9]{1,10} "
+    rb"mhi=-?[0-9]{1,10} nw=[0-9]{1,10} err=-?[0-9]{1,10} "
+    rb"scans=[0-9]{1,10} bss=[0-9]{1,10} frames=[0-9]{1,10}\n"
+    rb"clk=[0-9a-f]{1,8} rails=[0-9a-f]{1,8} rsc=-?[0-9]{1,10} "
+    rb"gpio3=[0-9a-f]{1,8} enabled=[0-3]?[0-9a-f]\n?")
+
+
+def wifi_report(data):
+    """Only release the two numeric lines from BootDiagExport.c, never driver logs."""
+    message = "Unexpected kern.wcn reply. Raw output withheld."
+    if not WIFI_FIELDS.fullmatch(data):
+        raise ValueError(message)
+    text = data.decode("ascii").rstrip("\n")
+    fields = dict(pair.split("=") for pair in text.split())
+    if any(not -(1 << 31) <= int(fields[k]) < 1 << 31 for k in ("dma", "st", "bar", "mhi", "err", "rsc")):
+        raise ValueError(message)
+    if any(int(fields[k]) >= 1 << 32 for k in ("nw", "scans", "bss", "frames")):
+        raise ValueError(message)
+    return text
+
 
 def command(host):
     if not host:
@@ -59,9 +81,12 @@ def command(host):
             "-o", "ConnectTimeout=10", host, "/bin/sh -s"]
 
 
-def collect(host=None):
-    proc = subprocess.run(command(host), input=PROBE.encode("ascii"), stdout=subprocess.PIPE,
+def collect(host=None, *, wifi=False):
+    probe = WIFI_QUERY + "\n" if wifi else PROBE
+    proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
                           check=True, timeout=30)
+    if wifi:
+        return wifi_report(proc.stdout)
     lines = proc.stdout.decode("ascii").splitlines()
     if len(lines) != len(FIELDS) or not all(
             re.fullmatch(" ".join(field + r"=[0-9]{1,6}" for field in fields), line)
@@ -115,8 +140,10 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
     return row + b"\n"
 
 
-def connect(target, fingerprint, via_usbmux=None, *, board_report=False):
-    """Pin one session to the verified key. A USB report requests a single fixed command."""
+def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False):
+    """Pin one session to the verified key. Reports request one fixed command."""
+    if board_report and wifi:
+        raise ValueError("Request one report per connection.")
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
@@ -129,19 +156,23 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False):
                    "StrictHostKeyChecking=yes", "HostKeyAlgorithms=ssh-ed25519",
                    "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ClearAllForwardings=yes",
                    "ForwardAgent=no", "ForwardX11=no", "ConnectTimeout=10")
-        args = ["ssh", "-F", "none", "-4", "-T" if board_report else "-t"]
+        args = ["ssh", "-F", "none", "-4", "-T" if board_report or wifi else "-t"]
         if via_usbmux is not None:
             args.extend(["-p", str(via_usbmux), "-o", "NoHostAuthenticationForLocalhost=no"])
         for option in options:
             args.extend(["-o", option])
-        if board_report:
+        if board_report or wifi:
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            result = subprocess.run([*args, "-n", target, "/usr/sbin/sysctl -n kern.rm8"],
+            query = WIFI_QUERY if wifi else "/usr/sbin/sysctl -n kern.rm8"
+            result = subprocess.run([*args, "-n", target, query],
                                     cwd=known.parent, stdout=subprocess.PIPE, timeout=90)
             if result.returncode:
                 return result.returncode
+            if wifi:
+                print(wifi_report(result.stdout))
+                return 0
             decoder = runpy.run_path(str(Path(__file__).with_name("nx729j-status.py")))
             try:
                 report = decoder["decode"](result.stdout)
@@ -162,6 +193,8 @@ def main(argv=None):
                         help="use an existing 127.0.0.1 forward (port 1-65535 except 22) with --connect USER@127.0.0.1. "
                              "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
+    parser.add_argument("--wifi", action="store_true",
+                        help="only read WCN7850 counters (kern.wcn) and exit, without opening a shell prompt")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
@@ -169,14 +202,14 @@ def main(argv=None):
         parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
     if args.connect is not None:
         try:
-            return connect(args.connect, args.fingerprint, args.via_usbmux)
+            return connect(args.connect, args.fingerprint, args.via_usbmux, wifi=args.wifi)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             link = "USBMux forward" if args.via_usbmux is not None else "LAN"
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
-        print(collect(args.ssh))
+        print(collect(args.ssh, wifi=args.wifi))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 

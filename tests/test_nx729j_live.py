@@ -21,6 +21,38 @@ PRINT = "SHA256:" + "x" * 43
 KEY = b"ssh-ed25519 " + b"A" * 68
 ROW = ADDRESS.encode() + b" " + KEY + b"\n"
 KEYGEN = ("256 " + PRINT + " nx729j (ED25519)\n").encode()
+WIFI = (b"dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=2 bss=5 frames=1700\n"
+        b"clk=0 rails=3f rsc=123456 gpio3=0 enabled=3f\n")
+
+
+class WifiProbe(unittest.TestCase):
+    def test_only_fixed_status_fields(self):
+        self.assertEqual(live["wifi_report"](WIFI), WIFI.decode().rstrip())
+        failed = WIFI.replace(b"dma=2 st=17", b"dma=-23 st=-20").replace(b"mhi=21", b"mhi=-11")
+        self.assertEqual(live["wifi_report"](failed), failed.decode().rstrip())
+        for bad in (WIFI + b"private", b"banner\n" + WIFI, WIFI.replace(b"bss=5", b"bss=-1"),
+                    WIFI.replace(b"2 st=", b"2147483648 st="), WIFI.replace(b"3f\n", b"40\n"),
+                    WIFI.replace(b"frames=1700", b"frames=4294967296"), b"\xff", b""):
+            with self.assertRaisesRegex(ValueError, "^Unexpected kern.wcn reply. Raw output withheld.$"):
+                live["wifi_report"](bad)
+
+    def test_key_session(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = WIFI
+            self.assertEqual(live["collect"]("redmagic", wifi=True), WIFI.decode().rstrip())
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.wcn\n")
+            self.assertIn("BatchMode=yes", run.call_args.args[0])
+            self.assertIn("StrictHostKeyChecking=yes", run.call_args.args[0])
+
+    def test_fingerprint_session(self):
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.side_effect = [subprocess.CompletedProcess([], 0, x) for x in (ROW, KEYGEN, WIFI)]
+            self.assertEqual(live["main"](["--connect", TARGET, "--fingerprint", PRINT, "--wifi"]), 0)
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[-3:], ["-n", TARGET, "/usr/sbin/sysctl -n kern.wcn"])
+            self.assertIn("-T", cmd)
+            self.assertIn("StrictHostKeyChecking=yes", cmd)
+            self.assertEqual(out.getvalue(), WIFI.decode())
 
 
 class InteractiveLan(unittest.TestCase):

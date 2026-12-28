@@ -208,6 +208,8 @@ sh /var/ngpu/rm8
 | `nw=4` | 主线接口就绪。若 `scans=0`，用 `sysctl -n kern.unixnu_wifi_log \| grep 'control owner' \| tail -1` 核对认证服务是否持有控制会话。完整无线日志可能含网络名称，无需公开。 |
 | `bss>0` | 已发现网络。首次关联优先使用 WPA2-Personal。实际加入网络和取得地址后，在本机运行 `sh /var/ngpu/net` 检查局域网地址和 SSH 监听。 |
 
+取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的两行状态。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
+
 #### 早期探测和固件清单
 
 在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该逻辑不影响内核 FAT 读取器。
