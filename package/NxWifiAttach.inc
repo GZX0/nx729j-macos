@@ -2,7 +2,7 @@
 // Included by WifiProbe.cpp on NX729J. The Apps SMMU is borrowed from
 // NativeUfs only while its early callback is on the stack. Never access
 // the SMMU's stream registers from the later PCIe or network worker.
-extern "C" { uint32_t nx_wifi_dma_diag[14]; }
+extern "C" { uint32_t nx_wifi_dma_diag[15]; }
 namespace nx_wcn_dma {
 constexpr unsigned bytes = 96u << 20;
 struct Memory {
@@ -57,7 +57,9 @@ struct Io {
         value = base[off / 4];
         return true;
     }
-    bool write(unsigned off, uint32_t value) {
+    // Keep one variable-value store for trapped Qualcomm SMMU MMIO,
+    // including zero writes to the context TLB maintenance registers.
+    __attribute__((noinline)) bool write(unsigned off, uint32_t value) {
         if (off < 0x800 || (off & 3) || off >= 0xd0000 || !idle()) return false;
         base[off / 4] = value;
         __asm__ volatile ("dsb sy" ::: "memory");
@@ -104,7 +106,8 @@ static int prepare(uintptr_t base, bool &retain) {
             // the final snapshot even on failure. No subsequent MMIO needed.
             const uint32_t values[] = {report.control, report.id0, report.id1, report.id2,
                 selection.slot, selection.bank, selection.asid, selection.vmid,
-                report.fail, report.diff, report.skip, report.initialCtl, report.liveCtl, report.fsr};
+                report.fail, report.diff, report.skip, report.initialCtl, report.liveCtl, report.fsr,
+                report.tcr2};
             static_assert(sizeof values == sizeof nx_wifi_dma_diag);
             for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) nx_wifi_dma_diag[i] = values[i];
         }

@@ -1171,9 +1171,17 @@ void pDmaSync(uint64_t, size_t, int) {}
 // Data-backed firmware files, each read once and kept for the boot.
 #if defined(NX729J_WCN) && NX729J_WCN
 nx_wifi::Loader nxLoader{};
+// First completed capability reply on the single Wi-Fi worker. Never
+// overwrite a published tuple, even on a later firmware restart.
+extern "C" { uint32_t nx_wifi_qmi[4]; int32_t nx_wifi_match = -1, nx_wifi_owner = -1; }
 extern "C" void nx_wlan_target_begin(void) { nxLoader.beginRequest(); }
 extern "C" int nx_wlan_target_accept(uint32_t chip, uint32_t family, uint32_t board, uint32_t soc) {
     const bool accepted = nxLoader.accept({chip, family, board, soc});
+    if (__atomic_load_n(&nx_wifi_match, __ATOMIC_RELAXED) == -1) {
+        nx_wifi_qmi[0] = chip; nx_wifi_qmi[1] = family;
+        nx_wifi_qmi[2] = board; nx_wifi_qmi[3] = soc;
+        __atomic_store_n(&nx_wifi_match, accepted ? 1 : 0, __ATOMIC_RELEASE);
+    }
     IOLog("NXWCN target chip=%x family=%x board=%x soc=%x matched=%u\n",
           chip, family, board, soc, unsigned(accepted));
     native_wifi_logf(accepted ? 6 : 3, "NXWCN chip=%x family=%x board=%x soc=%x matched=%u",
@@ -1708,6 +1716,11 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             native_wifi_logf(6, "wifi: %u MSIs so far, vectors seen %08x", gMsiCount, gMsiBits);
             native_wifi_logf(6, "wifi: DMA used %zu peak %zu total %zu failures %u", gArena.used, gArena.peak, gArena.bytes, gArena.failures);
             nw_control_stats cs{}; nw_wifi_control_stats_get(&cs);
+#if defined(NX729J_WCN) && NX729J_WCN
+            // Publish presence only, never a session ID. Updated at most
+            // once per 30 seconds by the existing diagnostics loop.
+            __atomic_store_n(&nx_wifi_owner, cs.active_session ? 1 : 0, __ATOMIC_RELEASE);
+#endif
             native_wifi_logf(6, "wifi: control owner %llu opens %llu closes %llu last %u status %u", cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);
             char link[128]; nw_wifi_link_state(link, sizeof(link));
             if (link[0]) native_wifi_logf(6, "wifi: link %s", link);

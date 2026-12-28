@@ -56,11 +56,13 @@ WIFI_FIELDS = re.compile(
     rb"(?:\nsmmu cr=[0-9a-f]{8} id=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} "
     rb"pick=(?P<pick>[0-9]{1,3}/[0-9]{1,2}/[0-9]{1,3}/[0-9]{1,3}) "
     rb"fail=(?P<fail>[0-9a-f]{1,5}) diff=[0-9a-f]{1,8} skip=[0-9a-f]{1,8}"
-    rb"(?: ctl=[0-9a-f]{8}/[0-9a-f]{8} fsr=[0-9a-f]{8})?)?\n?")
+    rb"(?: ctl=[0-9a-f]{8}/[0-9a-f]{8} fsr=[0-9a-f]{8}"
+    rb"(?: tcr2=[0-9a-f]{8}\nqmi=[0-9a-f]{8}(?:/[0-9a-f]{8}){3} "
+    rb"match=(?:-1|[01]) owner=(?:-1|[01]))?)?)?\n?")
 
 
 def wifi_report(data):
-    """Release only the numeric status lines and optional SMMU snapshot."""
+    """Release only numeric status fields and optional SMMU and QMI snapshots."""
     message = "Unexpected kern.wcn reply. Raw output withheld."
     match = WIFI_FIELDS.fullmatch(data)
     if not match:

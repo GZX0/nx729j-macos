@@ -125,8 +125,8 @@ def replace_file(raw, links, entry, cells, content):
 
 
 def wifi_revision(kernel):
-    # R3 extends R2 in place. Check the end of the format string so that
-    # a truncated or unknown revision cannot silently get the R2 title.
+    # Each revision extends the preceding format in place. Match the whole
+    # suffix through the NUL so a partial report never gets an older title.
     fmt = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"
     pos = kernel.find(fmt)
     require((pos >= 0) == (b"_nx_wifi_dma_diag\0" in kernel), "incomplete WCN7850 SMMU report")
@@ -134,10 +134,12 @@ def wifi_revision(kernel):
         return 1
     end = pos + len(fmt)
     require(kernel.find(fmt, end) < 0, "ambiguous WCN7850 SMMU report")
-    if kernel.startswith(b"\0", end):
-        return 2
-    require(kernel.startswith(b" ctl=%08x/%08x fsr=%08x\0", end), "unknown WCN7850 SMMU report")
-    return 3
+    r3 = b" ctl=%08x/%08x fsr=%08x"
+    r4 = r3 + b" tcr2=%08x\nqmi=%08x/%08x/%08x/%08x match=%d owner=%d"
+    for revision, suffix in ((2, b""), (3, r3), (4, r4)):
+        if kernel.startswith(suffix + b"\0", end):
+            return revision
+    raise ValueError("unknown WCN7850 SMMU report")
 
 
 def edit_menu(source, *, revision=1):
@@ -176,7 +178,7 @@ def edit_menu(source, *, revision=1):
     for key in ("usb", "nx-acm", "nx-kiwi", "adsp", "bluetooth", "dpu-scanout",
                 "platform-sleep", "cam", "cpufreq"):
         require(key not in keys or key + "=0" in tokens, f"conflicting WCN7850 switch: {key}")
-    require(revision in (1, 2, 3), "unknown WCN7850 revision")
+    require(revision in (1, 2, 3, 4), "unknown WCN7850 revision")
     title = "macOS - WCN7850" if revision == 1 else f"macOS - WCN7850 R{revision}"
     for key, value in (("title", title), ("args", new_args)):
         field = f'{key}="{record[key]}"'

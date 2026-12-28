@@ -12,7 +12,9 @@ struct Io {
     unsigned stores = 0, reject = 0, delays = 0;
     bool on = false, corrupt = false, alias = false, maskVmid = false, stall = false;
     bool drift = false, wrongBase = false, driftCtl = false, driftLive = false;
-    bool va64 = false;
+    bool va64 = false, stuckCtl = false;
+    uint32_t tcr2Delta = 0;
+    unsigned tcr2Reads = 0, driftAt = 0;
     uint32_t enabled = 0xc01027, afterSync = 0, beforeRoute = 0, afterRoute = 0;
     uint32_t cr = 0x2c0406;
     nx_wifi::Report report{};
@@ -21,17 +23,26 @@ struct Io {
         assert(!(off & 3) && off < sizeof regs);
         if (off >= 0x80000) assert((off & 4095) < 0x800 && (off & 4095) != 0x50);
         out = regs[off/4];
+        if (off == cb + 0x10 && ++tcr2Reads == driftAt) out ^= 0x60;
         return true;
     }
     bool write(unsigned off, uint32_t value) {
         assert(off == 0x800 || off == 0xc00 || off == 0x1804 || off == 0x1004 ||
                (off >= cb && off <= cb + 0x7f0));
         if (++stores == reject) return false;
-        if (off == cb) {
+        if (off == cb + 0x10) {
+            assert(value == 0x38001);
+            value ^= tcr2Delta;
+        }
+        if (stores == 1) {
+            assert(off == cb && !value && !regs[0x1804/4] && !regs[0x1004/4]);
+            if (stuckCtl) value = regs[cb/4];
+        } else if (off == cb) {
             assert(value == 0xc01027);
             value = enabled;
         }
         if (va64 && off == 0x1804) {
+            assert(!regs[cb/4]);
             regs[(cb+0x58)/4] = 0x400;
             regs[cb/4] |= 6;
         }
@@ -72,7 +83,7 @@ int run(Io &io, bool &retain) {
     regs[0x1000/4+68] = 0x10000;
     regs[0x1800/4+68] = 1;
     if (io.va64) {
-        regs[cb/4] = 0xc01000;
+        regs[cb/4] = 0x2792e310;
         regs[(cb+0x58)/4] = 0x200;
     }
     assert(window.build(tables));
@@ -126,13 +137,17 @@ int main() {
     Io dormantDrift;
     dormantDrift.driftCtl = true;
     assert(run(dormantDrift, retained) == -14 && !dormantDrift.stores);
+    Io stale;
+    stale.va64 = stale.stuckCtl = true;
+    assert(run(stale, retained) == -15 && retained && stale.stores == 1 &&
+           stale.report.fail == cb && stale.report.diff == 0x2792e310 && !regs[0x800/4]);
     const uint32_t goodCtl[] = {0xc01027, 0xc00027, 0x1027, 0x27};
     for (auto ctl : goodCtl) {
         Io formatted;
         formatted.va64 = true;
         formatted.enabled = ctl;
         assert(run(formatted, retained) == 2 && formatted.report.fsr == 0x400);
-        assert(formatted.report.initialCtl == 0xc01000 && formatted.report.liveCtl == ctl);
+        assert(formatted.report.initialCtl == 0x2792e310 && formatted.report.liveCtl == ctl);
     }
     const uint32_t badCtl[] = {0, 0x26, 0x7, 0x67, 0x400027, 0x800027, UINT32_MAX};
     for (auto ctl : badCtl) {
@@ -155,4 +170,34 @@ int main() {
     Io multi;
     multi.afterRoute = 0x80000400;
     assert(run(multi, retained) == -20 && retained);
+
+    // The R3 capture stopped at TCR2. Model both known stable values,
+    // including the later, independent SCTLR and FSR readback variants.
+    for (unsigned mode = 0; mode < 2; ++mode) {
+        Io phone;
+        phone.va64 = true;
+        phone.enabled = 0x27;
+        phone.tcr2Delta = mode ? 0x60 : 0;
+        assert(run(phone, retained) == 2 && retained && phone.tcr2Reads == 5);
+        assert(phone.report.tcr2 == (mode ? 0x38061u : 0x38001u));
+        assert(!phone.report.fail && !phone.report.diff);
+        for (unsigned n = 2; n <= 5; ++n) {
+            Io flaky;
+            flaky.tcr2Delta = phone.tcr2Delta;
+            flaky.driftAt = n;
+            const int rc = run(flaky, retained);
+            assert(rc == (n <= 3 ? -18 : n == 4 ? -19 : -20) && retained);
+            assert(flaky.report.fail == cb + 0x10 && flaky.report.diff == 0x60);
+            assert(flaky.report.tcr2 == phone.report.tcr2);
+            if (n < 5) assert(!regs[0x800/4]);
+            if (n == 2) assert(!regs[cb/4]);
+        }
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            Io bad;
+            bad.tcr2Delta = phone.tcr2Delta ^ (1u << bit);
+            assert(run(bad, retained) == -16 && retained && !regs[0x800/4]);
+            assert(bad.report.fail == cb + 0x10 && bad.report.diff == bad.tcr2Delta);
+            assert(!regs[cb/4] && !regs[(cb+0x30)/4] && !regs[0xc00/4]);
+        }
+    }
 }

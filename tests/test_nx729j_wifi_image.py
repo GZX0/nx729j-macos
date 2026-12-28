@@ -17,11 +17,16 @@ class WifiImage(unittest.TestCase):
         fmt = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"
         r2 = fmt + b"\0"
         r3 = fmt + b" ctl=%08x/%08x fsr=%08x\0"
+        r4 = r3[:-1] + b" tcr2=%08x\nqmi=%08x/%08x/%08x/%08x match=%d owner=%d\0"
         revision = pack["wifi_revision"]
         self.assertEqual(revision(b"old"), 1)
         self.assertEqual(revision(marker + r2), 2)
         self.assertEqual(revision(r3 + marker), 3)
-        for partial in (marker, r2, r3, marker + fmt, marker + r2 + r3, marker + r3[:-1],
+        self.assertEqual(revision(marker + r4), 4)
+        for partial in (marker, r2, r3, r4, marker + fmt, marker + r2 + r3, marker + r3[:-1],
+                        marker + r3 + r4, marker + r4[:-1], marker + r4[:-1] + b"\n\0",
+                        marker + r4.replace(b" tcr2=%08x", b""), marker + r4.split(b"\n")[0] + b"\0",
+                        marker + r4.replace(b" owner=%d", b""), marker + r4.replace(b"match=%d", b"match=%u"),
                         marker + fmt + b" ctl=%08x\0", marker + r3[:-1] + b" extra\0"):
             with self.subTest(partial=partial), self.assertRaises(ValueError):
                 revision(partial)
@@ -93,12 +98,12 @@ class WifiImage(unittest.TestCase):
         expected["entry"][1].update(title="macOS - WCN7850",
                                     args=f"data-persist=2 wifi={power} sheng-video=0 nx-dma=1 log-wifi=1")
         self.assertEqual(tomllib.loads(pack["edit_menu"](raw.encode()).decode()), expected)
-        for revision in (2, 3):
+        for revision in (2, 3, 4):
             expected["entry"][1]["title"] = f"macOS - WCN7850 R{revision}"
             menu = pack["edit_menu"](raw.encode(), revision=revision)
             self.assertEqual(tomllib.loads(menu.decode()), expected)
         with self.assertRaises(ValueError):
-            pack["edit_menu"](raw.encode(), revision=4)
+            pack["edit_menu"](raw.encode(), revision=5)
         for bad in ("wifi=1", "wifi=5 wifi=5", "wifi=5 data-reset=1", "wifi=5 " + "x" * 999):
             with self.assertRaises(ValueError):
                 pack["edit_menu"](raw.replace("wifi=5", bad).encode())

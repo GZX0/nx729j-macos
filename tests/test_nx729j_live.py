@@ -26,6 +26,8 @@ WIFI = (b"dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=2 bss=5 frames=1
 SMMU = (b"smmu cr=002c0406 id=4c017e69/60000046/00005111 "
         b"pick=104/60/255/255 fail=c5fff diff=ffffffff skip=ffffffff\n")
 SMMU_R3 = SMMU.rstrip(b"\n") + b" ctl=00000002/00c01027 fsr=00000400\n"
+SMMU_R4 = (SMMU_R3.rstrip(b"\n") + b" tcr2=00038061\n"
+           b"qmi=00000002/00000004/0000001a/40170200 match=1 owner=0")
 
 
 class WifiProbe(unittest.TestCase):
@@ -45,6 +47,13 @@ class WifiProbe(unittest.TestCase):
             for reply in (WIFI + line, WIFI + line.rstrip(b"\n")):
                 self.assertEqual(live["wifi_report"](reply), reply.decode().rstrip())
 
+    def test_r4_qmi_snapshot(self):
+        for match in (b"-1", b"0", b"1"):
+            for owner in (b"-1", b"0", b"1"):
+                report = WIFI + SMMU_R4.replace(b"match=1 owner=0", b"match=" + match + b" owner=" + owner)
+                for reply in (report, report + b"\n"):
+                    self.assertEqual(live["wifi_report"](reply), report.decode())
+
     def test_smmu_bad_ranges_format_or_extra_output(self):
         invalid = [SMMU.replace(b"104/60/255/255", pick) for pick in
                    (b"105/60/255/255", b"104/61/255/255", b"104/60/256/255",
@@ -60,6 +69,13 @@ class WifiProbe(unittest.TestCase):
             (b" fsr=00000400", b""), (b"fsr=0", b"fsr=00"), (b" ctl=", b"\nctl="),
             (b"\n", b" extra=0\n")))
         invalid.append(b"ctl=00000002/00c01027 fsr=00000400\n")
+        invalid.extend(SMMU_R4.replace(old, new) for old, new in (
+            (b" tcr2=00038061", b""), (b"00038061", b"38061"), (b"\nqmi=", b" qmi="),
+            (b"qmi=00000002/", b"qmi="), (b"qmi=", b"qmi=00000000/"), (b"1a/", b"1A/"),
+            (b"40170200", b"401702000"), (b"match=1", b"match=-2"), (b"match=1", b"match=01"),
+            (b"owner=0", b"owner=-0"), (b"owner=0", b"owner=2"), (b" owner=0", b"")))
+        invalid.extend((SMMU_R4.split(b"\n")[0], SMMU_R4.split(b"\n")[1], SMMU_R4 + b"\n\n",
+                        SMMU_R4 + b"\nssid=private", SMMU_R4 + b" extra=0"))
         for line in invalid:
             with self.subTest(line=line), self.assertRaisesRegex(
                     ValueError, "^Unexpected kern.wcn reply. Raw output withheld.$"):

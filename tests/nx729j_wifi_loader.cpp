@@ -130,6 +130,7 @@ static void readiness() {
 
 int main() {
     readiness();
+    assert(nx_wifi_match == -1 && nx_wifi_owner == -1);
     for (const auto name : names) denied(name);
     assert(!nxLoader.identify(pci ^ 1, tcsr));
     denied("amss.bin");
@@ -137,6 +138,8 @@ int main() {
     denied("amss.bin");
     assert(nxLoader.identify(pci, tcsr));
     assert(request(0, &target) != 0); // No verified AMSS yet.
+    assert(nx_wifi_match == 0 && nx_wifi_qmi[0] == target.chip && nx_wifi_qmi[1] == target.family &&
+           nx_wifi_qmi[2] == target.board && nx_wifi_qmi[3] == target.soc);
     blocked();
     load(0);
     blocked();
@@ -147,7 +150,9 @@ int main() {
         assert(request(0, &cap) != 0);
         blocked();
     }
-    assert(!nxLoader.bound && request(0, &target) == 0);
+    assert(nx_wifi_match == 0 && nx_wifi_qmi[2] == target.board); // first reply retained
+    nx_wifi_match = -1; // fresh diagnostics for a supported first reply
+    assert(!nxLoader.bound && request(0, &target) == 0 && nx_wifi_match == 1);
     load(1);
     load(2);
     load(3);

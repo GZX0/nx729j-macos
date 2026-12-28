@@ -36,7 +36,20 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
     // IHI 0062D.c pp. 16-333/334. EPD1 disables upper walks. Encode a
     // valid 4 KiB TG1 (10) and T1SZ=32 instead of the reserved TG1=00.
     constexpr uint32_t sctlr = 0xc01027, tcr = 0x80a03020, mair = 0xff;
-    uint32_t liveCtl = 0;
+    uint32_t liveCtl = 0, liveTcr2 = 0;
+    auto setTcr2 = [&]() {
+        if (!io.idle() || !io.write(cb + 0x10, dmaTcr2) || !read(cb + 0x10, liveTcr2)) return false;
+        if (report) report->tcr2 = liveTcr2;
+        // NX729J bank 6 returned 0x38061 after writing 0x38001. As on
+        // piano, TBI1/TBI0 can both read as one. IHI 0062D.c §16.5.39:
+        // these only affect translation requests with full 64-bit tagged
+        // addresses. This SMMU has UBS=1, SEP=7 and 32-bit endpoint IOVAs.
+        // Do not mask reads on subsequent checks or accept a partial pair.
+        static_assert(dmaTcr2 == 0x38001 && dmaBase + dmaPool > dmaBase);
+        if (liveTcr2 == dmaTcr2 || liveTcr2 == 0x38061) return true;
+        if (report) report->mismatch(cb + 0x10, liveTcr2 ^ dmaTcr2);
+        return false;
+    };
     auto noFault = [&](bool va64) {
         uint32_t fsr;
         if (!read(cb + 0x58, fsr)) return false;
@@ -63,7 +76,7 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
     auto audit = [&](unsigned phase) {
         return io.idle() && exclusive(read, pick, phase, report) &&
             same(attr2, 1) && same(attr, cbar) && same(cb, liveCtl) &&
-            same(cb + 0x10, dmaTcr2) && same(cb + 0x30, tcr) &&
+            same(cb + 0x10, liveTcr2) && same(cb + 0x30, tcr) &&
             same(cb + 0x20, low) && same(cb + 0x24, high) &&
             same(cb + 0x28, 0) && same(cb + 0x2c, 0) &&
             same(cb + 0x38, mair) && same(cb + 0x3c, 0) &&
@@ -78,8 +91,11 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
         !io.idle() || !same(cb, pick.initialCtl) || !noFault(false) ||
         !same(cb + 0x7f4, 0)) return -14;
     retain = true;
-    if (!put(attr2, 1) || !put(attr, cbar)) return -15;
-    if (!put(cb + 0x10, dmaTcr2) || !put(cb + 0x30, tcr) ||
+    // Bank 6 had E=1 and random disabled attributes on the phone.
+    // Follow configureUfsSmmu: clear the unused bank before switching
+    // formats, only after the last unchanged and fault-free check.
+    if (!put(cb, 0) || !put(attr2, 1) || !put(attr, cbar)) return -15;
+    if (!setTcr2() || !put(cb + 0x30, tcr) ||
         !put(cb + 0x20, low) || !put(cb + 0x24, high) ||
         !put(cb + 0x28, 0) || !put(cb + 0x2c, 0) ||
         !put(cb + 0x38, mair) || !put(cb + 0x3c, 0)) return -16;
@@ -97,11 +113,11 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
     // p. 16-320). Until our explicit enable, M must still be clear.
     uint32_t pending;
     if (!read(cb, pending)) return -18;
-    if ((pending ^ pick.initialCtl) & ~6u) {
-        if (report) report->mismatch(cb, pending ^ pick.initialCtl);
+    if (pending & ~6u) {
+        if (report) report->mismatch(cb, pending);
         return -18;
     }
-    if (!noFault(true) || !enable() || !audit(0)) return -18;
+    if (!same(cb + 0x10, liveTcr2) || !noFault(true) || !enable() || !audit(0)) return -18;
     if (!same(smr, 0) || !put(s2cr, b) || !audit(1)) return -19;
     if (!same(smr, 0) || !put(smr, 0x80000000u | dmaSid) || !audit(2)) return -20;
     return 2;

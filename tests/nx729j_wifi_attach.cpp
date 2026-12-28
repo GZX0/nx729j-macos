@@ -116,7 +116,7 @@ static void check(Fault f, int status) {
     assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
     if (status == 2) {
         assert(nx_wifi_dma_diag[11] == 0x1006 && nx_wifi_dma_diag[12] == 0xc01027 &&
-               nx_wifi_dma_diag[13] == 0x400);
+               nx_wifi_dma_diag[13] == 0x400 && nx_wifi_dma_diag[14] == 0x38001);
         assert(nx_wcn_dma::ready() && allocated == 2 && !freed && !completed);
         assert(regs[0x800/4] == 0x80001401 && cleaned == PAGE_SIZE/64 && barriers > 1);
         assert(nx_wcn_dma::data.pa == 0x180200000 && nx_wcn_dma::table.pa == root);

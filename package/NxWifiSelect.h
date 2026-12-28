@@ -14,7 +14,7 @@ struct Selection {
 
 // One synchronous handoff. Do not retain pointers, TTBRs or physical addresses.
 struct Report {
-    uint32_t control, id0, id1, id2, fail, diff, skip, initialCtl, liveCtl, fsr;
+    uint32_t control, id0, id1, id2, fail, diff, skip, initialCtl, liveCtl, fsr, tcr2;
     void mismatch(uint32_t off, uint32_t delta) {
         // Never export even partial TTBR values. A register index suffices.
         const auto field = off & 4095u;

@@ -723,7 +723,10 @@ extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
 extern struct {uint32_t stage, scans, frames, beacons, bss_seen; int last_err;} nw_wifi_stats __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern volatile int32_t nx_wifi_dma_status __attribute__((weak_import));
-extern uint32_t nx_wifi_dma_diag[14] __attribute__((weak_import));
+extern uint32_t nx_wifi_dma_diag[15] __attribute__((weak_import));
+extern uint32_t nx_wifi_qmi[4] __attribute__((weak_import));
+extern int32_t nx_wifi_match __attribute__((weak_import));
+extern int32_t nx_wifi_owner __attribute__((weak_import));
 extern volatile uint32_t native_wifi_ep[16] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_pmic[24 + 2 * 2 * 112] __attribute__((weak_import));
 // Short, read-only status for the on-screen keyboard. No live bus reads,
@@ -734,13 +737,17 @@ static int nx_wcn_status SYSCTL_HANDLER_ARGS {
       !&native_wifi_mhi || !&native_wifi_pmic || !&nw_wifi_stats) return ENOTSUP;
   char text[512];
   const int dma = __atomic_load_n(&nx_wifi_dma_status, __ATOMIC_ACQUIRE);
-  const uint32_t empty[14] = {0};
+  const uint32_t empty[15] = {0};
   const uint32_t *s = (dma < 0 || dma == 2) && &nx_wifi_dma_diag ? nx_wifi_dma_diag : empty;
+  const int matched = &nx_wifi_match ? __atomic_load_n(&nx_wifi_match, __ATOMIC_ACQUIRE) : -1;
+  const uint32_t *q = matched >= 0 && &nx_wifi_qmi ? nx_wifi_qmi : empty;
+  const int owner = &nx_wifi_owner ? __atomic_load_n(&nx_wifi_owner, __ATOMIC_ACQUIRE) : -1;
   static const char fmt[] BDE_DC =
       "dma=%d st=%d ep=%08x bar=%d mhi=%d nw=%u err=%d scans=%u bss=%u frames=%u\n"
       "clk=%x rails=%x rsc=%d gpio3=%x enabled=%x\n"
       "smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"
-      " ctl=%08x/%08x fsr=%08x";
+      " ctl=%08x/%08x fsr=%08x tcr2=%08x\n"
+      "qmi=%08x/%08x/%08x/%08x match=%d owner=%d";
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
   const int n = snprintf(text, sizeof text, fmt, dma,
@@ -748,7 +755,8 @@ static int nx_wcn_status SYSCTL_HANDLER_ARGS {
       nw_wifi_stats.stage, nw_wifi_stats.last_err, nw_wifi_stats.scans, nw_wifi_stats.bss_seen,
       nw_wifi_stats.frames, native_wifi_stats[11], native_wifi_stats[20], (int)native_wifi_stats[21],
       native_wifi_pmic[10], native_wifi_pmic[22] & 63,
-      s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13]);
+      s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9], s[10], s[11], s[12], s[13],
+      s[14], q[0], q[1], q[2], q[3], matched, owner);
 #pragma clang diagnostic pop
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
