@@ -1152,7 +1152,7 @@ sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
 if MACOS:
-    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
+    sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',

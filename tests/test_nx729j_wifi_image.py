@@ -11,7 +11,73 @@ from unittest.mock import patch
 pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-wifi-image.py"))
 
 
+def r5_source_menu():
+    """Reproduce the pinned base menu without a boot image or any Data files."""
+    args = ("-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
+            "native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 "
+            "offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 "
+            "offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 "
+            "offline-legacy-phase=4 aks=1 aks-sls=3 aks-data-identity=2 aks-keybag=1 "
+            "nx-touch=2 buttons=2 data-persist=2 backlight=0 cpufreq=0 dpu-scanout=0 "
+            "dpu-ubwc=0 dpu-vblank=0 no-lc=1 vsync=120 vsync-fixed=1 adsp=0 audio=0 "
+            "apfs-boot-shim=1 fb-half=0 gpu-power=9 gpu-metal=1 fb-gpu=0 fb-bgra=1 "
+            "gpu-addon=1 timebase-hz=24000000 uefi-watchdog=1 vm_compression_limit=163840 "
+            "smp=1 usb=0 ethernet=1 log=1 native-ufs-coherent=0 native-ufs-wb=0 vc-text=1 "
+            "board-clock=0 platform-sleep=0 cpufreq-boost=0 thermal=0 thermal-level=0 "
+            "boot-payload-release=0 data-fua=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 memory-outside=0 "
+            "nx-wdt=1 nx-run=2 gpu-preempt=0 nx-panel=3 cam=0")
+    record = args + " wifi=5 nx-wcn-power=1"
+    off = args.replace("audio=0", "audio=0 wifi=0").replace("smp=1", "ci-mps=0 smp=1")
+    portrait = off.replace("log=1", "log=0").replace("nx-run=2", "nx-run=1").replace("nx-panel=3", "nx-panel=2")
+    native = off.replace("nx-panel=3", "log-gpu=1 log-display=1 log-sys=1 nx-panel=4")
+    header = 'version = 1\n[boot]\ntimeout = -1\nfallback_timeout=120\ndefault = "shutdown"\n[kits]\nautoload=false\n'
+    entry = ('[[entry]]\nid="{}"\ntitle="{}"\ntype="xnu"\npath="Payloads/kernel.macho"\n'
+             'initrd="Payloads/scratch-data.img"\nargs="{}"\n')
+    shutdown = '[[entry]]\nid = "shutdown"\ntitle = "Power off"\ntype = "action"\naction = "shutdown"\n'
+    return (header + entry.format("xnu", "macOS - portrait", portrait)
+            + entry.format("record", "macOS - NX729J Link", record)
+            + entry.format("native", "macOS - native landscape", native) + shutdown).encode()
+
+
 class WifiImage(unittest.TestCase):
+    def test_online_battery_menu_preserves_real_r5_layout(self):
+        raw = r5_source_menu()
+        normal = pack["edit_menu"](raw, revision=5)
+        self.assertEqual(pack["sha"](normal), "1c4370141f86f2646784bf5fc74a5e437a0eebe10f2fe8dd23f7c8fd87ac5745")
+        self.assertEqual(len(normal), 4659)
+        online = pack["edit_menu"](raw, revision=5, battery="online")
+        self.assertTrue(online.startswith(normal[:normal.rindex(b"[[entry]]")]))
+        self.assertLessEqual(len(online), 3 * pack["CLUSTER"])
+        cfg = tomllib.loads(online.decode())
+        self.assertEqual([len(e["args"]) for e in cfg["entry"][:-1]], [962, 990, 996, 999, 991])
+        test = cfg["entry"].pop(4)
+        self.assertEqual(cfg, tomllib.loads(normal.decode()))
+        self.assertEqual(cfg["boot"]["default"], "shutdown")
+        self.assertNotIn(b"nx-co", normal)
+        record = cfg["entry"][1]
+        expected = (record["args"].replace(" dpu-ubwc=0 dpu-vblank=0", "").replace("adsp=0", "adsp=2")
+                    .removesuffix(" log-wifi=1") + " battery=2 als=0 nx-co=1 log-audio=1")
+        self.assertEqual(test, dict(record, id="battery", title="Battery SSH - manual", args=expected))
+        self.assertNotIn("nx-batt-ps", test["args"])
+        for mode in ("sample", "publish"):
+            isolated = pack["edit_menu"](raw, revision=5, battery=mode)
+            self.assertNotIn(b"nx-co", isolated)
+            self.assertNotIn(b"Battery SSH", isolated)
+
+    def test_online_battery_rejects_conflicts(self):
+        raw = r5_source_menu()
+        for token in (b"nx-co=1", b"nx-co=0", b"nx-batt-ps=1", b"battery=2", b"nx-rsc-owner=1",
+                      b"adsp-fw=bad", b"als=0", b"nx-acm-preflight=1", b"log-audio=0", b"nx-lfw=1"):
+            with self.subTest(token=token), self.assertRaisesRegex(ValueError, "unsafe XNU entry|battery profile"):
+                pack["edit_menu"](raw.replace(b"wifi=5", b"wifi=5 " + token), revision=5, battery="online")
+        for key in (b"dpu-ubwc", b"dpu-vblank", b"dpu-scanout", b"cam", b"usb", b"adsp", b"audio"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                pack["edit_menu"](raw.replace(key + b"=0", key + b"=1"), revision=5, battery="online")
+        with self.assertRaises(ValueError):
+            pack["edit_menu"](raw.replace(b"wifi=0", b"wifi=0 nx-co=1", 1), revision=5)
+        with self.assertRaises(ValueError):
+            pack["edit_menu"](raw, revision=4, battery="online")
+
     def test_isolated_battery_entry(self):
         common = ("data-persist=2 wifi=0 nx-touch=2 buttons=2 native-ufs-root=1 native-ufs-coherent=0 "
                   "memory-outside=0 board-clock=0 usb=0 adsp=0 audio=0 cam=0 cpufreq=0 platform-sleep=0 "
@@ -54,12 +120,23 @@ class WifiImage(unittest.TestCase):
         markers = [b"_nx_battery_copy", b"_nx_battery_text", b"_nx_battery_channel_registered",
                    b"_nx_power_source_start", b"_nx_touch_supply_ready", b"nx-batt-ps", b"NxPowerSource",
                    b"nxbat", b"NX729J requires modem:", b"NXADSP preflight st=", b"NXBAT registered=",
-                   b"_nx_adsp_preflight"]
+                   b"_nx_adsp_preflight", b"_nx_battery_prev_text", b"nxprevbat"]
         kernel = b"\0".join(markers) + b"\0"
-        pack["check_battery_kernel"](kernel)
-        for marker in markers:
+        check = pack["check_battery_kernel"]
+        extra = [b"_nx_wifi_adsp_claim", b"_nx_battery_request", b"nxbat_start", b"nx-co"]
+        online = kernel + b"\0".join(extra) + b"\0"
+        check(kernel)
+        with self.assertRaises(ValueError):
+            check(kernel, "online")
+        for mode in ("sample", "publish", "online"):
+            candidate = online if mode == "online" else kernel
+            check(candidate, mode)
+            for marker in markers:
+                with self.subTest(mode=mode, marker=marker), self.assertRaises(ValueError):
+                    check(candidate.replace(marker + b"\0", b"x\0"), mode)
+        for marker in extra + [b"_nx_battery_prev_text", b"nxprevbat"]:
             with self.subTest(marker=marker), self.assertRaises(ValueError):
-                pack["check_battery_kernel"](kernel.replace(marker, b"x"))
+                check(online.replace(marker + b"\0", marker + b"_old\0"), "online")
 
     def test_report_version(self):
         marker = b"_nx_wifi_dma_diag\0"

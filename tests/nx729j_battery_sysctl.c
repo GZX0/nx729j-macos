@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: MIT
+// Exercise BootDiagExport.c without a PMIC, Wi-Fi, or an XNU SDK.
+#include <assert.h>
+#include <errno.h>
+#include <limits.h>
+#include <stddef.h>
+#include <string.h>
+
+struct sysctl_req {
+    const void *newptr;
+    size_t newlen;
+    int copy_error, old_value;
+};
+static unsigned uid;
+static unsigned kauth_cred_get(void) { return uid; }
+static unsigned kauth_cred_getuid(unsigned cred) { return cred; }
+
+static struct {
+    int state, result, queries, starts, copies;
+} command;
+static int request(int start) {
+    if (!start) {
+        ++command.queries;
+        return command.state;
+    }
+    assert(start == 1 && !uid);
+    ++command.starts;
+    return command.result;
+}
+static int sysctl_handle_int(void *oidp, int *value, int arg, struct sysctl_req *req) {
+    ++command.copies;
+    req->old_value = *value;
+    if (req->copy_error) return req->copy_error;
+    if (req->newptr) {
+        assert(!uid && req->newlen == sizeof *value);
+        memcpy(value, req->newptr, sizeof *value);
+    }
+    return 0;
+}
+
+enum { CAP = 16384 };
+static struct previous {
+    int fail_alloc, length, allocs, frees, reads, outputs;
+    unsigned char buffer[CAP + 2];
+} prev;
+static void *IOMallocData(size_t size) {
+    assert(size == CAP && !prev.allocs);
+    ++prev.allocs;
+    memset(prev.buffer, 0xa5, sizeof prev.buffer);
+    return prev.fail_alloc ? NULL : prev.buffer + 1;
+}
+static void IOFreeData(void *ptr, size_t size) {
+    assert(ptr == prev.buffer + 1 && size == CAP && prev.allocs && !prev.frees);
+    assert(prev.buffer[0] == 0xa5 && prev.buffer[CAP + 1] == 0xa5);
+    ++prev.frees;
+}
+static int previous_text(char *out, size_t size) {
+    assert((void *)out == prev.buffer + 1 && size == CAP && !prev.frees);
+    ++prev.reads;
+    // Leave the buffer unterminated so the handler must append the NUL.
+    if (prev.length > 0 && prev.length < CAP) memset(out, '7', (size_t)prev.length);
+    return prev.length;
+}
+static int capture(struct sysctl_req *req, const char *out, size_t size) {
+    assert(!req->newptr && !prev.frees && prev.length > 0 && prev.length < CAP);
+    assert(size == (size_t)prev.length + 1 && out[size - 1] == '\0');
+    for (size_t i = 0; i < size - 1; ++i) assert(out[i] == '7');
+    ++prev.outputs;
+    return req->copy_error;
+}
+
+static int (*nx_battery_request)(int);
+static int (*nx_battery_prev_text)(char *, size_t);
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
+#define SYSCTL_OUT capture
+#define BDE_DC
+enum { CTLTYPE_INT = 1, CTLTYPE_STRING = 2, CTLFLAG_RD = 4, CTLFLAG_WR = 8,
+       CTLFLAG_RW = 12, CTLFLAG_LOCKED = 16 };
+struct registration {
+    const char *parent, *format, *description;
+    int flags;
+    int (*handler) SYSCTL_HANDLER_ARGS;
+};
+#define SYSCTL_PROC(parent, oid, key, flags, ptr, arg, fn, fmt, desc) \
+    static const struct registration key = {#parent, fmt, desc, flags, fn}
+#include "BatterySysctl.inc"
+
+static int run(const struct registration *reg, struct sysctl_req *req) {
+    assert(!strcmp(reg->parent, "_kern") && *reg->description);
+    return reg->handler(NULL, NULL, 0, req);
+}
+
+static void test_start(void) {
+    assert(nxbat_start.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxbat_start.format, "I"));
+    struct sysctl_req read = {0};
+    assert(run(&nxbat_start, &read) == ENOTSUP);
+    nx_battery_request = request;
+    uid = 501;
+    for (int state = 0; state <= 4; ++state) {
+        command.state = state;
+        assert(run(&nxbat_start, &read) == 0 && read.old_value == state);
+    }
+    assert(command.queries == 5 && command.copies == 5 && !command.starts);
+
+    int value = 1;
+    struct sysctl_req write = {.newptr = &value, .newlen = sizeof value};
+    assert(run(&nxbat_start, &write) == EPERM);
+    assert(command.queries == 5 && command.copies == 5);
+    uid = 0;
+    command.state = 1;
+    const size_t invalid_sizes[] = {0, 1, sizeof value - 1, sizeof value + 1, (size_t)-1};
+    for (size_t i = 0; i < sizeof invalid_sizes / sizeof *invalid_sizes; ++i) {
+        write.newlen = invalid_sizes[i];
+        assert(run(&nxbat_start, &write) == EINVAL);
+    }
+    assert(command.copies == 5);
+    write.newlen = sizeof value;
+    write.copy_error = EFAULT;
+    assert(run(&nxbat_start, &write) == EFAULT);
+    write.copy_error = 0;
+    const int invalid[] = {INT_MIN, -1, 0, 2, 3, 4, INT_MAX};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        value = invalid[i];
+        assert(run(&nxbat_start, &write) == EINVAL);
+    }
+    assert(!command.starts);
+    value = 1;
+    const int results[] = {-EAGAIN, -EALREADY, -ENOTSUP, -EINVAL, EBUSY, 0};
+    for (size_t i = 0; i < sizeof results / sizeof *results; ++i) {
+        command.result = results[i];
+        assert(run(&nxbat_start, &write) == (results[i] < 0 ? -results[i] : results[i]));
+        assert(write.old_value == 1 && command.starts == (int)i + 1);
+    }
+}
+
+static void check_previous(int length, int copy_error, int expected) {
+    struct sysctl_req read = {.copy_error = copy_error};
+    prev = (struct previous){.length = length};
+    assert(run(&nxprevbat, &read) == expected);
+    assert(prev.allocs == 1 && prev.reads == 1 && prev.frees == 1);
+    assert(prev.outputs == (length > 0 && length < CAP));
+}
+
+static void test_previous(void) {
+    assert(nxprevbat.flags == (CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED));
+    assert(!strcmp(nxprevbat.format, "A"));
+    nx_battery_request = NULL;
+    struct sysctl_req read = {0};
+    assert(run(&nxprevbat, &read) == ENOTSUP);
+    nx_battery_prev_text = previous_text;
+    struct sysctl_req write = {.newptr = "1", .newlen = 2};
+    uid = 0;
+    assert(run(&nxprevbat, &write) == EPERM);
+    uid = 501;
+    assert(run(&nxprevbat, &write) == EPERM);
+    assert(!prev.allocs && !prev.reads && !prev.outputs);
+    prev.fail_alloc = 1;
+    assert(run(&nxprevbat, &read) == ENOMEM);
+    assert(prev.allocs == 1 && !prev.reads && !prev.outputs && !prev.frees);
+    check_previous(-1, 0, EOVERFLOW);
+    check_previous(0, 0, ENOENT);
+    check_previous(CAP, 0, EOVERFLOW);
+    check_previous(INT_MAX, 0, EOVERFLOW);
+    check_previous(1, 0, 0);
+    check_previous(CAP - 1, 0, 0);
+    check_previous(20, EFAULT, EFAULT);
+}
+
+int main(void) {
+    test_start();
+    test_previous();
+    return 0;
+}

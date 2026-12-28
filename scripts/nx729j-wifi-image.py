@@ -28,6 +28,7 @@ DATA = 1060864
 CLUSTER = 2048
 COUNT = 2 + ((256 << 20) - DATA) // CLUSTER
 END = 0x0fffffff
+BATTERY_MODES = ("sample", "publish", "online")
 
 
 def sha(data):
@@ -144,32 +145,47 @@ def wifi_revision(kernel):
     raise ValueError("unknown WCN7850 SMMU report")
 
 
-def check_battery_kernel(kernel):
+def check_battery_kernel(kernel, mode="sample"):
     # The R5 radio ABI also exists on kernels that start the DSP but do
     # not handle battery=2. Do not offer an active entry on those builds.
+    require(mode in BATTERY_MODES, "unknown battery mode")
     required = (b"_nx_battery_copy\0", b"_nx_battery_text\0", b"_nx_battery_channel_registered\0",
                 b"_nx_power_source_start\0", b"_nx_touch_supply_ready\0", b"nx-batt-ps\0",
-                b"NxPowerSource\0", b"nxbat\0", b"NX729J requires modem:\0",
+                b"NxPowerSource\0", b"nxbat\0", b"_nx_battery_prev_text\0", b"nxprevbat\0",
+                b"NX729J requires modem:\0",
                 b"NXADSP preflight st=", b"NXBAT registered=", b"_nx_adsp_preflight\0")
-    require(all(s in kernel for s in required), "kernel lacks isolated NX729J battery support")
+    require(all(s in kernel for s in required), "kernel lacks NX729J battery support")
+    if mode == "online":
+        online = (b"_nx_wifi_adsp_claim\0", b"_nx_battery_request\0", b"nxbat_start\0", b"nx-co\0")
+        require(all(s in kernel for s in online), "kernel lacks manual NX729J Wi-Fi and battery support")
 
 
 def battery_entry(record, mode):
-    """Keep the working large landscape profile and its log, with the radio off."""
-    require(mode in ("sample", "publish"), "unknown battery mode")
+    """Derive one opt-in test from the working large landscape profile."""
+    require(mode in BATTERY_MODES, "unknown battery mode")
     args = record["args"].split()
     needed = {"log=1", "nx-panel=3", "nx-touch=2", "buttons=2", "data-persist=2",
               "native-ufs-root=1", "native-ufs-coherent=0", "memory-outside=0", "board-clock=0",
               "usb=0", "adsp=0", "audio=0", "cam=0", "cpufreq=0", "platform-sleep=0",
               "dpu-scanout=0", "sheng-video=0", "ethernet=1", "wifi=5", "nx-wcn-power=1",
               "nx-dma=1", "log-wifi=1"}
-    forbidden = {"nx-lfw", "nx-acm", "nx-kiwi", "nx-rails", "nx-rsc-owner", "battery", "als",
+    forbidden = {"nx-lfw", "nx-acm", "nx-kiwi", "nx-rails", "nx-rsc-owner", "battery", "als", "nx-co",
                  "nx-batt-ps", "adsp-fw", "log-audio", "bluetooth", "keyboard", "fingerprint",
                  "backlight", "gpu-pool", "dp"}
-    require(needed <= set(args) and forbidden.isdisjoint(t.partition("=")[0] for t in args),
+    if mode == "online":
+        needed.update(("dpu-ubwc=0", "dpu-vblank=0"))
+        forbidden.add("nx-acm-preflight")
+    keys = [t.partition("=")[0] for t in args]
+    require(needed <= set(args) and forbidden.isdisjoint(keys) and len(keys) == len(set(keys)),
             "incompatible NX729J battery profile")
-    args = [t for t in args if t not in ("wifi=5", "nx-wcn-power=1", "nx-dma=1", "log-wifi=1")]
     args[args.index("adsp=0")] = "adsp=2"
+    if mode == "online":
+        # dpu-scanout=0 skips UBWC setup. Standby defaults to vblank off.
+        # Keep all radio prerequisites and leave the power source unpublished.
+        args = [t for t in args if t not in ("dpu-ubwc=0", "dpu-vblank=0", "log-wifi=1")]
+        args += ["battery=2", "als=0", "nx-co=1", "log-audio=1"]
+        return dict(record, id="battery", title="Battery SSH - manual", args=" ".join(args))
+    args = [t for t in args if t not in ("wifi=5", "nx-wcn-power=1", "nx-dma=1", "log-wifi=1")]
     args[args.index("ethernet=1")] = "ethernet=0"
     args += ["wifi=0", "als=0", "battery=2", "log-audio=1"]
     if mode == "publish":
@@ -190,7 +206,7 @@ def edit_menu(source, *, revision=1, battery=None):
         require(e["type"] == "xnu" and e["path"] == "Payloads/kernel.macho"
                 and e["initrd"] == "Payloads/scratch-data.img"
                 and "data-persist=2" in args and "data-reset" not in e["args"]
-                and all(a.partition("=")[0] != "nx-lfw" for a in args)
+                and all(a.partition("=")[0] not in ("nx-lfw", "nx-co") for a in args)
                 and len({a.split("=")[0] for a in args}) == len(args), "unsafe XNU entry")
         if e is record:
             require("wifi=5" in args and "nx-wcn-power=1" in args and "nx-dma=" not in e["args"]
@@ -314,7 +330,7 @@ def build(source, kernel_file, output, test_only=False, *, battery=None):
     require(revision != 5 or b"nx-lfw\0" in kernel, "missing Linux firmware selector")
     if battery is not None:
         require(not test_only, "battery mode requires the full kernel checks")
-        check_battery_kernel(kernel)
+        check_battery_kernel(kernel, battery)
     menu = edit_menu(menu, revision=revision, battery=battery)
     print("source kernel SHA256", sha(kernel))
     kernel = prepare_kernel(raw, old, kernel, test_only)
@@ -350,7 +366,8 @@ if __name__ == "__main__":
     for name in ("source", "kernel", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
-    parser.add_argument("--battery", choices=("sample", "publish"),
-                        help="add a separate Wi-Fi-off ADSP test, disabled by default")
+    parser.add_argument("--battery", choices=BATTERY_MODES,
+                        help="add one optional battery entry. sample/publish disable Wi-Fi. "
+                             "online keeps Wi-Fi for a manual request over SSH")
     args = parser.parse_args()
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery)

@@ -572,7 +572,8 @@ def decode(data):
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
     drv = drv2_status(lines.pop()) if lines[-1].startswith("drv2 ") else None
     vset = s4g_vset(lines.pop()) if lines and lines[-1].startswith("vset ") else None
-    if (drv or vset) and (len(lines) < len(ROWS) + 9 or not any(row.startswith("wire st=") for row in lines)):
+    handoff = drv and not vset and len(lines) == len(ROWS) + 3 and lines[2] == "wcn st=17 gdsc=0 off=0"
+    if (drv or vset) and not handoff and (len(lines) < len(ROWS) + 9 or not any(row.startswith("wire st=") for row in lines)):
         raise ValueError("missing Wire report")
     acm = None
     if lines[-1].startswith("acm "):
@@ -655,6 +656,8 @@ def decode(data):
                         report.append(vset)
                 if drv:
                     report.append(drv)
+    if handoff:
+        report.append("First online battery handoff check. " + drv)
     if w == 2:
         report.extend(pin(*desc, word) for desc, word in zip(PINS, pins))
     if acm:

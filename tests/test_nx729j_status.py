@@ -79,6 +79,16 @@ class BoardStatusReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(invalid)
 
+    def test_first_online_handoff_snapshot(self):
+        suffix = (b"fw st=0 err=0 dtb_kib=-1 dsp_kib=-1 lcx=-1 lmx=-1\n"
+                  b"rails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1\n"
+                  b"gcc pcie=-1/-1 usb=-1/-1 reset=-1 off=-1 amss=0\n"
+                  b"drv2 st=-9 issues=5 off=ffffffff cfg=80008000 irq=1/0 wait=1/0/7 ver=30000\n")
+        sample = DATA + EMPTY.replace(b"st=0", b"st=17") + suffix
+        self.assertIn("First online battery handoff check. DRV2 WAIT set", decode(sample))
+        with self.assertRaises(ValueError):
+            decode(DATA + EMPTY + suffix)
+
     def test_wire_vset_and_drv2(self):
         v = b"vset st=-10 kind=1c11 req=1304 applied=1304 status=87878f87 en=80\n"
         d = b"drv2 st=-6 issues=104 off=ffffffff cfg=80008000 irq=1/6 wait=0/0/7 ver=30000\n"

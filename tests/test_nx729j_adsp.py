@@ -1,9 +1,11 @@
 """ADSP range and firmware source checks. NX729J_ADSP_MODEM optionally names a local raw modem.img."""
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tempfile
+import tomllib
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,8 +65,19 @@ class Adsp(unittest.TestCase):
                      block("int openPair(", "// ---- failure recovery"),
                      block("bool loadFailed(", "bool startGlink()"),
                      block("void adspThread(", "}  // namespace"),
-                     source[source.index('extern "C" void sheng_adsp_probe('):])
+                     source[source.index('static int launchAdsp('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
+            # Feed the real fifth entry to the C++ admission checks. No image,
+            # firmware file, account data or live network is needed.
+            fixture = runpy.run_path(str(ROOT / "tests/test_nx729j_wifi_image.py"))
+            menu = fixture["pack"]["edit_menu"](fixture["r5_source_menu"](), revision=5, battery="online")
+            args = tomllib.loads(menu.decode())["entry"][4]["args"].split()
+            rows = []
+            for token in args:
+                key, _, value = token.partition("=")
+                if value.isdecimal():
+                    rows.append(f'if (!strcmp(key, "{key}")) {{ *out = {value}; return true; }}')
+            (Path(folder) / "OnlineArgs.inc").write_text("\n".join(rows), encoding="ascii")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt", "QcomQmp"))
             run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))

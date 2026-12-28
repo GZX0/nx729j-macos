@@ -24,11 +24,13 @@
 #include <pexpert/pexpert.h>
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
+#include "NxAdspOnline.h"
 #include "NxBatterySession.h"
 #include "NxBatteryState.h"
 extern "C" QcomQrtr *sheng_qrtr_handle(void);
 extern "C" void nx_battery_channel_registered(void);
 extern "C" bool nx_touch_supply_ready(void);
+extern "C" int nx_wifi_adsp_claim(void);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -1156,8 +1158,8 @@ bool nxPreflight(bool active) {
     return result[0] == 2;
 }
 
-// Only one active profile for the phone. In particular, TCS0 and TCS1
-// share IRQ_ENABLE and SPI 5. The two drivers cannot own them together.
+// Automatic ADSP startup is isolated. WLAN's TCS0 and LPASS TCS1
+// share IRQ_ENABLE. The online path below requires a separate handoff.
 bool nxAdspIsolated() {
     unsigned value = 0;
     constexpr const char *disabled[] = {"wifi", "audio", "usb", "als", "sheng-video", "cam",
@@ -1295,16 +1297,7 @@ extern "C" int nx_battery_text(char *buf, size_t bytes) {
 }
 #endif
 
-extern "C" void sheng_adsp_probe(void) {
-    unsigned mode = 0;
-    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
-#if defined(NX729J_ADSP) && NX729J_ADSP
-    if (mode > 3) return;
-    const bool clients = mode == 2;
-    if (clients && !nxAdspIsolated()) {fail(StDoorbells, -22); return;}
-#else
-    const bool clients = true;
-#endif
+static int launchAdsp(unsigned mode, bool clients) {
     if (clients) gClientLock = IOLockAlloc();
     if (clients && gClientLock && mode >= 2) {
         sheng_qrtr_start();  // the router link registers before the DSP can open it
@@ -1313,6 +1306,56 @@ extern "C" void sheng_adsp_probe(void) {
         if (sheng_battery_probe) sheng_battery_probe();
     }
     thread_t thread = nullptr;
-    if ((clients && !gClientLock) || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {fail(StMapped, -7); return;}
+    if ((clients && !gClientLock) || kernel_thread_start(adspThread, nullptr, &thread) != KERN_SUCCESS) {
+        fail(StMapped, -7);
+        return -ENOMEM;
+    }
     thread_deallocate(thread);
+    return 0;
+}
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Reads only observe a cached gate. The privileged write is accepted once,
+// and only after the explicit online menu entry armed it. A refused claim
+// does not touch the DSP. A successful claim lasts until reboot even if
+// creating the ADSP thread fails.
+static unsigned nxOnlineState;
+extern "C" int nx_battery_request(int start) {
+    if (!start) return int(__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE));
+    if (start != 1) return -EINVAL;
+    unsigned armed = 1;
+    if (!__atomic_compare_exchange_n(&nxOnlineState, &armed, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return armed ? -EALREADY : -ENOTSUP;
+    if (!nx_online::allowed() || native_adsp_stats[0]) {
+        __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
+        return -EINVAL;
+    }
+    const int claim = nx_touch_supply_ready() ? nx_wifi_adsp_claim() : -EAGAIN;
+    if (claim) {
+        __atomic_store_n(&nxOnlineState, claim == -EALREADY ? 4u : 1u, __ATOMIC_RELEASE);
+        return claim;
+    }
+    const int rc = launchAdsp(2, true);
+    __atomic_store_n(&nxOnlineState, rc ? 4u : 3u, __ATOMIC_RELEASE);
+    return rc;
+}
+#endif
+
+extern "C" void sheng_adsp_probe(void) {
+    unsigned mode = 0;
+    if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (mode > 3) return;
+    const bool clients = mode == 2;
+    if (clients && nx_online::selected()) {
+        if (!nx_online::allowed()) {fail(StDoorbells, -22); return;}
+        unsigned off = 0;
+        (void)__atomic_compare_exchange_n(&nxOnlineState, &off, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        return;
+    }
+    if (clients && !nxAdspIsolated()) {fail(StDoorbells, -22); return;}
+#else
+    const bool clients = true;
+#endif
+    (void)launchAdsp(mode, clients);
 }

@@ -56,8 +56,12 @@ uint32_t rd(const Window &w, uint64_t at) {
 using thread_t = void *;
 using wait_result_t = int;
 constexpr int KERN_SUCCESS = 0;
+static bool online, rejectThread;
+static unsigned claims, routers;
+static int claimResult;
 int kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *) {
     ++threads;
+    if (online) return rejectThread ? -1 : KERN_SUCCESS; // no live hardware
     fn(arg, 0);
     return KERN_SUCCESS;
 }
@@ -68,6 +72,10 @@ const char *badKey;
 unsigned badValue, touchAt;
 bool touchSeen;
 bool nx_touch_supply_ready() { return touchSeen; }
+bool menuArg(const char *key, unsigned *out) {
+#include "OnlineArgs.inc"
+    return false;
+}
 bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     assert(size == sizeof mode);
     if (!strcmp(name, "adsp")) *value = mode;
@@ -75,16 +83,24 @@ bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     else if (badKey && !strcmp(name, badKey)) {
         if (badValue == UINT32_MAX) return false;
         *value = badValue;
-    } else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
+    } else if (online) return menuArg(name, value);
+    else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
     else *value = 0;
     return true;
+}
+#include "NxAdspOnline.h"
+extern "C" int nx_battery_request(int);
+extern "C" int nx_wifi_adsp_claim() {
+    assert(online && nx_battery_request(0) == 2 && nx_battery_request(1) == -EALREADY);
+    ++claims;
+    return claimResult;
 }
 
 // All of these are forbidden on the observational path.
 void *gClientLock;
-void *IOLockAlloc() { abort(); }
-void sheng_qrtr_start() { abort(); }
-void (*sheng_battery_probe)() = abort;
+void *IOLockAlloc() { assert(online && claims && !claimResult); return &claims; }
+void sheng_qrtr_start() { assert(online && gClientLock); ++routers; }
+void (*sheng_battery_probe)() = [] { assert(online && routers); };
 QcomRscLayout gLayout;
 QcomRpmhResource gLcx, gLmx;
 bool nxBlocked() { return false; }
@@ -502,9 +518,48 @@ void activeProfile() {
     assert(nxWaitForTouch() && now == 2100);
 }
 
+static void onlineProfile() {
+    assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
+    assert(nx_battery_request(2) == -EINVAL);
+    online = true;
+    const char *keys[] = {"wifi", "nx-co", "battery", "nx-touch", "log-audio", "ethernet",
+                          "native-ufs-coherent", "cpufreq-boost", "nx-dma", "nx-wcn-power",
+                          "nx-batt-ps", "nx-acm-preflight", "nx-lfw", "bluetooth", "data-reset"};
+    for (const char *key : keys) {
+        badKey = key;
+        badValue = 99;
+        run(2);
+        assert(native_adsp_stats[0] == -StDoorbells && nx_battery_request(1) == -ENOTSUP);
+    }
+    badKey = nullptr;
+    run(2);
+    assert(nx_battery_request(0) == 1 && !claims && !routers);
+    touchSeen = false;
+    assert(nx_battery_request(1) == -EAGAIN && !claims);
+    touchSeen = true;
+    claimResult = -EBUSY;
+    assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
+    assert(nx_battery_request(0) == 1);
+    claimResult = 0;
+    assert(!nx_battery_request(1) && nx_battery_request(0) == 3);
+    sheng_adsp_probe();
+    assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 2 && routers == 1);
+    // A failed launch following a successful handoff is terminal too.
+    nxOnlineState = 0;
+    gClientLock = nullptr;
+    rejectThread = true;
+    run(2);
+    assert(nx_battery_request(1) == -ENOMEM && nx_battery_request(0) == 4);
+    assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 3);
+    online = rejectThread = false;
+    gClientLock = nullptr;
+    nxOnlineState = 0;
+}
+
 int main() {
     fixture();
     activeProfile();
+    onlineProfile();
     run(0); run(4); run(UINT32_MAX);
     rsc[0] = 0x30000;
     for (int mask = 0; mask < 8; ++mask) {

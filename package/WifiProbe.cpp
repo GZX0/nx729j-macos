@@ -35,6 +35,11 @@
 #include "NxWifiDma.h"
 #include "NxWifiStream.h"
 #include <vm/memory_types.h>
+#include <sys/socket.h>
+#include <net/if.h>
+#include <net/kpi_interface.h>
+extern "C" ifnet_t sheng_ethernet_ifnet(void);
+extern "C" bool nx_touch_supply_ready(void);
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
 extern "C" { volatile int32_t nx_wifi_dma_status; }
@@ -84,7 +89,8 @@ extern "C" { volatile int32_t nx_wcn_spmi[32]; }
 // changes the shared UFS/WLAN voltage. State published last.
 extern "C" { volatile int32_t nx_wcn_vset[6]; }
 // DRV2 primary state, concurrent issues, failing offset, config,
-// IRQ_ENABLE, IRQ_STATUS, WAIT0/1/2 and version. Wire profile only.
+// IRQ_ENABLE, IRQ_STATUS, WAIT0/1/2 and version. Wire profile or the
+// first online handoff snapshot. The boot profiles are mutually exclusive.
 extern "C" { volatile int32_t nx_wcn_drv2[10]; }
 // One cached sample, explicitly separate from a live hardware VBUS grant.
 extern "C" { volatile int32_t nx_typec[7]; }
@@ -543,6 +549,11 @@ int powerRails(bool shared, bool pcie, bool on = true) {
 // own enable pin without changing the shared supplies underneath Wi-Fi.
 IOLock *gWcnLock;
 unsigned gWcnOwners;
+#if defined(NX729J_WCN) && NX729J_WCN
+// Protected by gWcnLock. A successful handoff keeps WLAN's votes and
+// forbids all further radio power transactions until the next boot.
+bool nxWcnSealed;
+#endif
 IOLock *wcnLock() {
     IOLock *lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
     if (lock) return lock;
@@ -564,6 +575,9 @@ extern "C" int sheng_wcn_power_get(unsigned radio) {
 #endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (nxWcnSealed) {IOLockUnlock(lock); return EBUSY;}
+#endif
     const unsigned bit = 1u << radio;
     if (gWcnOwners & bit) {IOLockUnlock(lock); return 0;}
     int error = 0;
@@ -590,6 +604,9 @@ extern "C" int sheng_wcn_power_put(unsigned radio) {
 #endif
     IOLock *lock = wcnLock(); if (!lock) return ENOMEM;
     IOLockLock(lock);
+#if defined(NX729J_WCN) && NX729J_WCN
+    if (nxWcnSealed) {IOLockUnlock(lock); return EBUSY;}
+#endif
     const unsigned bit = 1u << radio;
     int error = 0;
     if ((gWcnOwners & bit) && !(gWcnOwners & ~bit)) {
@@ -1634,6 +1651,9 @@ int controlStart() {
     return 0;
 }
 
+#if defined(NX729J_WCN) && NX729J_WCN
+unsigned nxWcnStackStarted;
+#endif
 void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
     volatile uint32_t *st = native_wifi_mhi;
     if (!arenaInit()) {st[0] = (uint32_t)-11; return;}
@@ -1715,7 +1735,15 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
         const uint64_t stepNs = pNowNs() - began;
         activeNs += stepNs; rounds++;
         if (stepNs > longestStep) longestStep = stepNs;
-        if (!netDone && nw_wifi_stats.stage >= 4) {netDone = true; netStart();}
+        if (!netDone && nw_wifi_stats.stage >= 4) {
+            netDone = true;
+            netStart();
+#if defined(NX729J_WCN) && NX729J_WCN
+            // Publish the completed PCIe/MHI startup only. en0 can be
+            // named and connected much later, so check it at claim time.
+            if (!r) __atomic_store_n(&nxWcnStackStarted, 1u, __ATOMIC_RELEASE);
+#endif
+        }
         if (!busy) {
             if (gMsiAttached) {const unsigned wait = nw_wifi_wait_ms(1000); if (wait) msiWait(wait);}
             else IOSleep(1);
@@ -2231,6 +2259,15 @@ void sampleGcc(const volatile uint32_t *gcc, uint32_t &gdsc, uint32_t &off) {
 }
 
 #if defined(NX729J_WCN) && NX729J_WCN
+static void nxWcnDrv2Report(nx_wcn::Drv2State state, const nx_wcn::Drv2Snapshot &d, uint32_t failure) {
+    const uint32_t words[] = {d.issues, failure, d.config, d.irqEnable, d.irqStatus,
+                              d.tcs[0].wait, d.tcs[1].wait, d.tcs[2].wait, d.version};
+    static_assert(sizeof words + sizeof(int32_t) == sizeof nx_wcn_drv2);
+    for (unsigned i = 0; i < sizeof words / sizeof *words; ++i)
+        __atomic_store_n(&nx_wcn_drv2[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
+    __atomic_store_n(&nx_wcn_drv2[0], int32_t(state), __ATOMIC_RELEASE);
+}
+
 void nxWcnReadRails() {
     int32_t expected = 0;
     if (!__atomic_compare_exchange_n(&nx_wcn_rails[0], &expected, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
@@ -2278,12 +2315,7 @@ void nxWcnReadRails() {
                     }, d, &failure);
                 }
             }
-            const uint32_t words[] = {d.issues, failure, d.config, d.irqEnable, d.irqStatus,
-                                      d.tcs[0].wait, d.tcs[1].wait, d.tcs[2].wait, d.version};
-            static_assert(sizeof words + sizeof(int32_t) == sizeof nx_wcn_drv2);
-            for (unsigned i = 0; i < sizeof words / sizeof *words; ++i)
-                __atomic_store_n(&nx_wcn_drv2[i + 1], int32_t(words[i]), __ATOMIC_RELAXED);
-            __atomic_store_n(&nx_wcn_drv2[0], int32_t(state), __ATOMIC_RELEASE);
+            nxWcnDrv2Report(state, d, failure);
         }
         if (result[5] != 1) record(-3, result[5] < 0 ? -95 : -16);
     } else record(-1, -5);
@@ -2371,6 +2403,66 @@ void nxWcnThread(void *, wait_result_t) {
     release(dbi); release(parf); release(tlmm); release(gcc);
 }
 }  // namespace
+
+#if defined(NX729J_WCN) && NX729J_WCN
+// Caller holds gWcnLock. Take the same lock order as powerRails. R5 and
+// Goodix leave their wait masks programmed after disabling the commands.
+// Do not clear a mask, acknowledge a pending IRQ or touch a power vote.
+static int nxWcnSeal(const volatile uint32_t *rsc) {
+    if (nxWcnSealed) return -EALREADY;
+    if (gWcnOwners != (1u << SHENG_WCN_WLAN)) return -EBUSY;
+    AppsSmmuLock owner;
+    if (!owner.ready()) return -EBUSY;
+    nx_wcn::Drv2Snapshot d{};
+    uint32_t failure = UINT32_MAX;
+    const auto state = nx_wcn::observeDrv2([&](uint32_t off, uint32_t &v) {
+        if ((off & 3) || off >= 0x2000) return false;
+        v = rsc[off / 4];
+        return true;
+    }, d, &failure);
+    // The boot-time Wire observer never runs on wifi=5. Keep the first
+    // report immutable even when a later claim checks the hardware again.
+    if (!__atomic_load_n(&nx_wcn_drv2[0], __ATOMIC_ACQUIRE))
+        nxWcnDrv2Report(state, d, failure);
+    if ((state != nx_wcn::Drv2State::Idle && state != nx_wcn::Drv2State::Wait) ||
+        (d.issues & ~nx_wcn::Drv2Snapshot::WaitMask) ||
+        d.version != native_wifi_stats[21] || d.config != native_wifi_stats[26] ||
+        d.irqEnable != native_wifi_stats[27] || d.tcs[1].wait ||
+        (d.tcs[0].wait && d.tcs[0].wait != 1) ||
+        (d.tcs[2].wait && d.tcs[2].wait != 7)) return -EBUSY;
+    nxWcnSealed = true;
+    return 0;
+}
+
+// Thread context only. The Wi-Fi data path continues over PCIe MSI 141.
+// All failures before sealing are retryable without any register writes.
+extern "C" int nx_wifi_adsp_claim(void) {
+    if (!nx_online::allowed()) return -EINVAL;
+    if (!__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_touch_supply_ready() ||
+        !nx_wcn_dma::ready() || native_wifi_stats[0] != 17 || native_wifi_stats[15] != 0x110717cb ||
+        native_wifi_stats[20] != 0x3f || !(native_wifi_pon[9] & (1u << 31)) ||
+        native_wifi_ep[0] != 4 || native_wifi_mhi[0] != 21) return -EAGAIN;
+    struct nw_wifi_status status{};
+    nw_wifi_status_get(&status);
+    if (status.state != NW_STA_UP || status.result != NW_RES_OK) return -EAGAIN;
+    ifnet_t ifp = sheng_ethernet_ifnet();
+    const char *name = ifp ? ifnet_name(ifp) : nullptr;
+    if (!name || strcmp(name, "en") || ifnet_unit(ifp) != 0 || !(ifnet_flags(ifp) & IFF_UP)) return -EAGAIN;
+    if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return -ENXIO;
+    IOLock *lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -EAGAIN;
+    Window rsc{};
+    if (!mapWindow(rsc, kRscDrv, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
+        release(rsc);
+        return -ENXIO;
+    }
+    IOLockLock(lock);
+    const int rc = nxWcnSeal(rsc.va);
+    IOLockUnlock(lock);
+    release(rsc);
+    return rc;
+}
+#endif
 
 // NxUsbStart.cpp is a separate translation unit and calls the read-only USB
 // sampler during its preflight.  Keep the hardware implementation private,

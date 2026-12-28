@@ -708,6 +708,10 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
       len += (size_t)count;
     }
+  }
+  // On the manual PMIC profile the first RSC inspection happens long
+  // after PCIe training and never involves the USB observer.
+  if ((have_wire || w == 17) && !acm) {
     const int drv = &nx_wcn_drv2 ? __atomic_load_n(&nx_wcn_drv2[0], __ATOMIC_ACQUIRE) : 0;
     if (drv) {
       unsigned d[9];
@@ -886,6 +890,49 @@ static int unixnu_require_root(const struct sysctl_req *req) {
   if (!req->newptr) return 0;
   return kauth_cred_getuid(kauth_cred_get()) == 0 ? 0 : EPERM;
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern int nx_battery_request(int) __attribute__((weak_import));
+extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
+static int nx_battery_start SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!nx_battery_request) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  int value = nx_battery_request(0);
+  if (req->newptr && req->newlen != sizeof value) return EINVAL;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 1) return EINVAL;
+  const int rc = nx_battery_request(1);
+  return rc < 0 ? -rc : rc;
+}
+static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off, 1 armed, 2 claiming, 3 launched, 4 blocked)";
+SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_start, "I", d_nx_bat_start);
+
+// Never export an unfiltered log or allocate a large buffer on the kernel stack.
+static int nx_battery_prev SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!nx_battery_prev_text) return ENOTSUP;
+  if (req->newptr) return EPERM;
+  const size_t cap = 16384;
+  char *text = IOMallocData(cap);
+  if (!text) return ENOMEM;
+  const int n = nx_battery_prev_text(text, cap);
+  int result = ENOENT;
+  if (n < 0 || (size_t)n >= cap) result = EOVERFLOW;
+  else if (n) {
+    text[n] = 0;
+    result = SYSCTL_OUT(req, text, (size_t)n + 1);
+  }
+  IOFreeData(text, cap);
+  return result;
+}
+static const char d_nx_prev_bat[] BDE_DC = "Previous NX729J battery test, numeric records only";
+SYSCTL_PROC(_kern, OID_AUTO, nxprevbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_prev, "A", d_nx_prev_bat);
+#endif
 
 static int unixnu_power_mode SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

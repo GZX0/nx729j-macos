@@ -3,6 +3,7 @@
 // NativeUfs only while its early callback is on the stack. Never access
 // the SMMU's stream registers from the later PCIe or network worker.
 extern "C" { uint32_t nx_wifi_dma_diag[15]; }
+#include "NxAdspOnline.h"
 namespace nx_wcn_dma {
 constexpr unsigned bytes = 96u << 20;
 struct Memory {
@@ -85,7 +86,10 @@ static int prepare(uintptr_t base, bool &retain) {
         !PE_parse_boot_argn("nx-wcn-power", &v, sizeof v) || v != 1 ||
         !PE_parse_boot_argn("native-ufs-coherent", &v, sizeof v) || v ||
         !PE_parse_boot_argn("sheng-video", &v, sizeof v) || v) return -22;
-    const char *const exclude[] = {"usb", "nx-acm", "nx-kiwi", "adsp", "bluetooth",
+    if (nx_online::selected()) {
+        if (!nx_online::allowed()) return -22;
+    } else if (PE_parse_boot_argn("adsp", &v, sizeof v) && v) return -22;
+    const char *const exclude[] = {"usb", "nx-acm", "nx-kiwi", "bluetooth",
                                    "dpu-scanout", "platform-sleep", "cam", "cpufreq"};
     for (const auto key : exclude) if (PE_parse_boot_argn(key, &v, sizeof v) && v) return -22;
     if (!data.allocate(bytes, nx_wifi::dmaBlock)) return -23;

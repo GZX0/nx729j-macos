@@ -232,10 +232,10 @@ int main(void) {
     input.adsp[0] = 0;
     missing = 8;
     memcpy(input.gcc, domains, sizeof domains);  // Hidden unless the WCN snapshot is published.
-    const int stages[] = {0, 1, 3, -1, -7, INT32_MIN, INT32_MAX};
+    const int stages[] = {0, 1, 3, 17, -1, -7, INT32_MIN, INT32_MAX};
     for (unsigned i = 0; i < sizeof stages / sizeof stages[0]; ++i) {
         input.wifi[0] = (uint32_t)stages[i];
-        char expected[384];
+        char expected[512];
         int n = snprintf(expected, sizeof expected,
             "NX729J data writes=123 errors=45 read_errors=67\n"
             "adsp st=0 err=-4 slave=-1 items=c aoss=d rsc=e tcs=-1\n"
@@ -245,6 +245,13 @@ int main(void) {
             INACTIVE NO_RAILS, stages[i]);
         assert(n > 0 && (size_t)n < sizeof expected);
         check(expected, 0);
+        memcpy(drv2, rsc, sizeof rsc);
+        if (stages[i] == 17) {
+            assert((size_t)n + sizeof DRV2 <= sizeof expected);
+            memcpy(expected + n, DRV2, sizeof DRV2);
+        }
+        check(expected, 0);
+        drv2[0] = 0;
     }
     missing = 0;
     memset(&input, 0xff, sizeof input);

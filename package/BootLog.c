@@ -19,6 +19,7 @@
 #include <kern/clock.h>
 #include <mach/mach_time.h>
 #include <machine/machine_routines.h>
+#include <stdint.h>
 #include <string.h>
 #include <stdarg.h>
 extern int vsnprintf(char *, size_t, const char *, va_list);
@@ -789,6 +790,28 @@ static void prof_sort(uint64_t *v, size_t n) {
 }
 
 static uint32_t log_gpu_on, log_display_on;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Keep the NX729J sampler separate from the tablet's [battery] counters.
+// This is a cached read even when ADSP never started or its channel failed.
+extern int nx_battery_text(char *, size_t) __attribute__((weak_import));
+static int log_nxbat_on;
+enum {NxBatRow = 256};
+static const char nx_bat_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+    "[adsp nxbat] boot=%016llx seq=%u t=%u st=%d err=%d qrtr=%d %s";
+static size_t nx_bat_append(char *out, size_t at, size_t cap, uint32_t slot, unsigned now) {
+  const struct boot_log_header *h = boot_log_live;
+  if (!log_nxbat_on || !h || !nx_battery_text) return at;
+  char sample[192], row[NxBatRow];
+  const int n = nx_battery_text(sample, sizeof sample);
+  if (n <= 0 || (size_t)n >= sizeof sample || sample[n]) return at;
+  const int len = snprintf(row, sizeof row, nx_bat_fmt, (unsigned long long)h->boot_id, slot, now,
+                           &native_adsp_stats ? native_adsp_stats[0] : 0,
+                           &native_adsp_stats ? native_adsp_stats[1] : 0,
+                           &native_qrtr_stats ? native_qrtr_stats[0] : 0, sample);
+  if (len <= 0 || (size_t)len >= sizeof row || at + (size_t)len + 1 >= cap) return at;
+  return put(out, at, cap, row, sizeof row);
+}
+#endif
 // diag=1 (the writer sets these once): the slot's head line names it and the diagnostic export's time.
 static uint32_t log_diag_on, log_diag_export_at;
 // Where the writer's round is: the step (set before every call that leaves this file, so a round that never ends names the call it is
@@ -810,6 +833,10 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   const int n = snprintf(head, sizeof head, "#slot %u t=%us tag=%s", slot, now, boot_log_tag);
   if (log_diag_on && n > 0 && (size_t)n < sizeof head) snprintf(head + n, sizeof head - (size_t)n, " diag=1 export-at=%us", log_diag_export_at);
   at = put(out, at, cap, head, sizeof head);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  // Always the second line, before any variable-length diagnostics.
+  at = nx_bat_append(out, at, cap, slot, now);
+#endif
   {
     uint64_t frequency, virtual_counter, second = 0;
     __asm__ volatile("mrs %0,cntfrq_el0\n\tmrs %1,cntvct_el0" : "=r"(frequency), "=r"(virtual_counter));
@@ -2978,6 +3005,12 @@ static void log_groups_read(void) {
   for (unsigned g = 0; g < LogGroups; ++g) {uint32_t v = 0; if (PE_parse_boot_argn(log_group_arg[g], &v, sizeof v) && v == 1) log_group_on |= 1u << g;}
   log_gpu_on = !!(log_group_on & (1u << LogGpu));
   log_display_on = !!(log_group_on & (1u << LogDisplay));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  // boot_log_tick already requires log=1. Do not depend on the ADSP mode.
+  unsigned battery = 0;
+  log_nxbat_on = (log_group_on & (1u << LogAudio)) &&
+                 PE_parse_boot_argn("battery", &battery, sizeof battery) && battery == 2;
+#endif
 }
 // Drops, in place, the sections of the groups that are off; returns the new length.
 static size_t log_groups_filter(char *text, size_t length) {
@@ -3104,6 +3137,97 @@ static uint8_t *prev_log_copy(uint64_t first, uint64_t blocks, int (*read)(uint6
 // End of the previous run's log.
 uint8_t *volatile boot_log_prev;         // the copy, for kern.unixnu_prev_log (BootDiagExport.c); NULL when nothing was kept
 volatile uint32_t boot_log_prev_bytes;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Only accept canonical decimal fields. The first out-of-range digit ends
+// parsing, so even a slot with no terminator cannot run past its first block.
+static int nx_bat_field(const char **cursor, const char *key, int64_t lo, int64_t hi, int64_t *value) {
+  const char *p = *cursor;
+  while (*key) if (*p++ != *key++) return 0;
+  const int negative = *p == '-';
+  if (negative) ++p;
+  if (*p < '0' || *p > '9' || (*p == '0' && (negative || (p[1] >= '0' && p[1] <= '9')))) return 0;
+  int64_t n = 0;
+  do {
+    n = n * 10 + (*p++ - '0');
+    if (n > 0xffffffffLL) return 0;
+  } while (*p >= '0' && *p <= '9');
+  if (negative) n = -n;
+  if (n < lo || n > hi) return 0;
+  *cursor = p;
+  if (value) *value = n;
+  return 1;
+}
+
+// Slot tails can contain text from a previous trip around the ring. Check
+// the slot header, then only its immediate successor, never search the slot.
+static size_t nx_bat_row(const char *slot, const struct boot_log_header *h, uint32_t seq, const char **row) {
+  const char *p = slot;
+  int64_t t, percent, usb, details;
+  if (!nx_bat_field(&p, "#slot ", seq, seq, NULL) || !nx_bat_field(&p, " t=", 0, h->uptime_s, &t) ||
+      strncmp(p, "s tag=", 6)) return 0;
+  while (p < slot + 128 && *p && *p != '\n') ++p;
+  if (p == slot + 128 || *p++ != '\n') return 0;
+  *row = p;
+  char id[48];
+  const int n = snprintf(id, sizeof id, "[adsp nxbat] boot=%016llx", (unsigned long long)h->boot_id);
+  if (n <= 0 || (size_t)n >= sizeof id || memcmp(p, id, (size_t)n)) return 0;
+  p += n;
+  if (!nx_bat_field(&p, " seq=", seq, seq, NULL) || !nx_bat_field(&p, " t=", t, t, NULL) ||
+      !nx_bat_field(&p, " st=", INT32_MIN, INT32_MAX, NULL) ||
+      !nx_bat_field(&p, " err=", INT32_MIN, INT32_MAX, NULL) ||
+      !nx_bat_field(&p, " qrtr=", INT32_MIN, INT32_MAX, NULL) ||
+      !nx_bat_field(&p, " phase=", 0, 11, NULL) || !nx_bat_field(&p, " percent=", -1, 100, &percent) ||
+      !nx_bat_field(&p, " usb=", -1, 1, &usb) || !nx_bat_field(&p, " details=", 0, 1, &details)) return 0;
+  if (details && (percent < 0 || usb < 0 || !nx_bat_field(&p, " status=", 0, 4, NULL) ||
+                  !nx_bat_field(&p, " uv=", 1, INT32_MAX, NULL) ||
+                  !nx_bat_field(&p, " ua=", INT32_MIN + 1, INT32_MAX, NULL) ||
+                  !nx_bat_field(&p, " decic=", INT32_MIN + 1, INT32_MAX, NULL))) return 0;
+  return *p == '\n' && p - *row < NxBatRow ? (size_t)(p - *row) : 0;
+}
+
+// Read only the immutable copy already published by writer(). No hardware,
+// raw log, free-form tag, message ring or file data passes to the caller.
+// Returns bytes excluding NUL, 0 for no matching run, -1 for a short buffer.
+int nx_battery_prev_text(char *out, size_t bytes);
+int nx_battery_prev_text(char *out, size_t bytes) {
+  _Static_assert(PrevSlots * NxBatRow <= 16384, "nxprevbat output budget");
+  if (!out || !bytes) return -1;
+  out[0] = 0;
+  const uint8_t *blob = __atomic_load_n(&boot_log_prev, __ATOMIC_ACQUIRE);
+  if (!blob) return 0;
+  const size_t size = boot_log_prev_bytes;
+  if (size < PrevPrefix + LogSlotFirst * LogBlock) return 0;
+  const struct prev_log_prefix *p = (const struct prev_log_prefix *)blob;
+  const struct boot_log_header *h = (const struct boot_log_header *)(blob + PrevPrefix);
+  if (memcmp(p->magic, "SHPREV01", 8) || p->version != 1 || p->window_blocks <= LogSlotFirst ||
+      p->extent[0][0] || p->extent[0][1] != LogSlotFirst || memcmp(h->magic, "SHLOG001", 8) ||
+      h->version != 5 || h->header_bytes != sizeof *h || !h->boot_id || h->first_lba != boot_log_first_lba ||
+      h->window_blocks != p->window_blocks || h->slot_first != LogSlotFirst || h->slot_blocks != LogSlotBlocks ||
+      !h->slot_count || h->slot_count != (h->window_blocks - LogSlotFirst) / LogSlotBlocks || !h->slots_written) return 0;
+  uint32_t keep = h->slots_written < PrevSlots ? h->slots_written : PrevSlots;
+  if (keep > h->slot_count) keep = h->slot_count;
+  const uint32_t tail = (h->window_blocks - LogSlotFirst) % LogSlotBlocks;
+  if (p->extents != 1 + keep + !!tail ||
+      size != PrevPrefix + (LogSlotFirst + keep * LogSlotBlocks + tail) * LogBlock ||
+      (tail && (p->extent[keep + 1][0] != h->window_blocks - tail || p->extent[keep + 1][1] != tail))) return 0;
+  size_t used = 0;
+  const char *slot = (const char *)blob + PrevPrefix + LogSlotFirst * LogBlock;
+  for (uint32_t i = 0; i < keep; ++i, slot += LogSlotBlocks * LogBlock) {
+    const uint32_t seq = h->slots_written - keep + i;
+    if (p->extent[i + 1][0] != LogSlotFirst + (seq % h->slot_count) * LogSlotBlocks ||
+        p->extent[i + 1][1] != LogSlotBlocks) {out[0] = 0; return 0;}
+    const char *row = NULL;
+    const size_t len = nx_bat_row(slot, h, seq, &row);
+    if (!len) continue;
+    if (used + !!used + len >= bytes) {out[0] = 0; return -1;}
+    if (used) out[used++] = '\n';
+    memcpy(out + used, row, len);
+    used += len;
+  }
+  out[used] = 0;
+  return (int)used;
+}
+#endif
 static uint64_t prev_first_lba;
 static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_part_read(0, prev_first_lba + rel, n, dst);}
 static void *prev_alloc(size_t n) {return IOMallocAligned(n, LogBlock);}
