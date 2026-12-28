@@ -17,20 +17,36 @@ class UsbHandoff(unittest.TestCase):
         compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             source = (ROOT / "package/WifiProbe.cpp").read_text(encoding="utf-8")
-            start = source.index("nx_usb::dma::Selection nxUsbSelection() {")
-            end = source.index("\n}", source.index("void nxObserveUsb(bool wire) {", start)) + 2
+            usb = (ROOT / "package/NxUsbStart.cpp").read_text(encoding="utf-8")
+            bus = (ROOT / "package/NxUsbBus.h").read_text(encoding="utf-8")
+
+            def function(text, signature):
+                # Top-level functions here close in column zero, except for
+                # the one-line C++ wrapper exported to NxUsbStart.cpp.
+                start = text.index(signature)
+                line = text[start:text.index("\n", start)]
+                if line.rstrip().endswith("}"):
+                    return line
+                return text[start:text.index("\n}", start) + 2]
+
             fields = "\n".join(line for line in source.splitlines()
                                if line.startswith('extern "C" { volatile int32_t nx_usb_'))
-            early = source.index("static uint32_t nxEarlyScan;")
-            hook = source[early:source.index("\n}", early) + 2]
-            (Path(folder) / "UsbWorker.inc").write_text(fields + "\n" + hook + "\n" + source[start:end],
-                                                       encoding="utf-8")
+            early = source.index('#if defined(NX729J_ACM)\nextern "C" void nx729j_begin_acm')
+            hook = 'extern "C" void nx729j_scan_usb_smmu(uintptr_t base) {'
+            parts = [fields, source[early:source.index(hook, early)], function(source, hook),
+                     "namespace {", function(source, "nx_usb::dma::Selection nxUsbSelection() {"),
+                     function(source, "void nxObserveUsbImpl(bool wire) {"), "}",
+                     function(source, "void nxObserveUsb(bool wire) {"),
+                     "namespace nx_usb {",
+                     function(bus, "template<class Parse>\nbool usbPreflightProfile(Parse read) {"), "}",
+                     function(usb, 'extern "C" void nx729j_usb_readonly_preflight(void) {')]
+            (Path(folder) / "UsbWorker.inc").write_text("\n".join(parts), encoding="utf-8")
             exe = Path(folder) / ("handoff.exe" if os.name == "nt" else "handoff")
-            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
+            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG", "-DNX729J_ACM=1",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder, "-I", ROOT / "package",
                             ROOT / "tests/nx729j_usb_handoff.cpp", "-o", exe],
                            cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
-            for scenario in range(18):
+            for scenario in range(22):
                 with self.subTest(scenario=scenario):
                     subprocess.run([exe, str(scenario)], check=True, cwd=folder, timeout=10)
 

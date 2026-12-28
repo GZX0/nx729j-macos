@@ -13,6 +13,24 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 storage = runpy.run_path(str(ROOT / "scripts/check-nx729j-storage.py"))
 
+# nx729j-ufs-report.py accepts only the boot image from run 51297977621.
+# Its first entry predates the WCN power experiment in board.toml. Exercise
+# the actual input (including the flags boot_args must remove or override).
+UFS_ARGS = (
+    "-v serial=3 debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 "
+    "native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 "
+    "offline-mobile-graphics-client=1 offline-legacy-register=1 offline-legacy-gop=1 "
+    "offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 "
+    "offline-legacy-transfer=1 offline-legacy-phase=4 offline-key-events=1 aks=1 aks-sls=3 "
+    "aks-data-identity=2 aks-keybag=1 offline-hid-input=1 offline-hid-home=1 touch=0 "
+    "touch-hid=0 touch-split=0 buttons=0 keyboard=1 log=1 smp=1 armcpu-spi-ipi=1 "
+    "armcpu-self-ipi=1 data-persist=2 backlight=0 cpufreq=0 dpu-scanout=0 dpu-ubwc=0 "
+    "dpu-vblank=0 no-lc=1 vsync=120 vsync-fixed=1 usb=1 adsp=0 audio=0 wifi=0 "
+    "apfs-boot-shim=1 ethernet=1 bluetooth=0 awdl=0 als=0 fb-half=0 gpu-power=0 "
+    "gpu-metal=0 fb-gpu=0 fb-bgra=1 gpu-dcvs=0 gpu-addon=1 timebase-hz=24000000 "
+    "ca-triple-buffer=1 uefi-watchdog=1 vm_compression_limit=163840 ci-mps=0 fingerprint=0"
+)
+
 
 def board():
     return tomllib.loads((ROOT / "board.toml").read_text())
@@ -54,13 +72,12 @@ class Menus(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tools = runpy.run_path(str(ROOT / "scripts/nx729j-ufs-report.py"))
-        cls.payload = board()["os_overrides"][storage["PROFILE"]]["payload"]
         cls.raw = ('''[[entry]]
 id = "xnu"
 title = "macOS 27.3 - UFS"
 path = "Payloads/kernel.macho"
 initrd = "Payloads/scratch-data.img"
-args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
+args = "''' + UFS_ARGS + '"').encode().ljust(2552)
 
     def entries(self, builder):
         result = self.tools[builder](self.raw, None, False, False)
@@ -95,7 +112,7 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
         args = set(entries[0]["args"].split())
         self.assertTrue({"nx-acm-preflight=1", "nx-kiwi=0", "wifi=0", "usb=0",
                          "native-ufs-root=1", "data-persist=2"} <= args)
-        self.assertFalse(any(a.startswith(("nx-acm=", "nx-acm-early=", "nx-rails="))
+        self.assertFalse(any(a.startswith(("nx-acm=", "nx-acm-early=", "nx-rails=", "nx-wcn-power="))
                              for a in args))
         self.assertEqual(entries[-1]["action"], "shutdown")
 
@@ -106,7 +123,11 @@ args = "''' + " ".join(cls.payload["kernel_args"]) + '"').encode().ljust(2552)
     def test_install_confirms_only_second_entry(self):
         result = self.tools["console_menu"](self.raw, None, False, False, install=True)
         normal, install, power = tomllib.loads(result.decode())["entry"]
-        self.assertEqual(normal["args"].split(), self.payload["kernel_args"])
+        # Exact 981-byte normal arguments shared by the verified console and
+        # install images. The reset switch must remain outside this string.
+        self.assertEqual(hashlib.sha256(normal["args"].encode()).hexdigest(),
+                         "ebe8b57a0c101696996211e5e574fccf209b24350cf46f4fd2eac40f419ebabc")
+        self.assertTrue({"wifi=0", "adsp=0", "usb=0", "data-persist=2", "log=0"} <= set(normal["args"].split()))
         self.assertEqual(normal["args"], install["args"])
         self.assertNotIn("confirm_args", normal)
         self.assertEqual(result.count(b"data-reset"), 1)

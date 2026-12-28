@@ -321,10 +321,9 @@ ramdisk_max_bytes = 199229440
   "buttons=0", "data-persist=2", "backlight=0",
   "cpufreq=0", "dpu-scanout=0", "dpu-ubwc=0", "dpu-vblank=0", "no-lc=1",
   "vsync=120", "vsync-fixed=1", "adsp=0", "audio=0",
-  # First pass is the link-only NX729J WCN experiment.  It enables the
-  # six known rails and PCIe endpoint, but stops before MHI/Ath12k firmware.
-  # nx-wcn-power is a separate gate so ordinary images remain read-only.
-  "wifi=2", "nx-wcn-power=1", "apfs-boot-shim=1", "bluetooth=0", "awdl=0",
+  # The install menu needs 13 bytes free for its confirmed Data action.
+  # Only the separate, manually selected WCN desktop entries power the radio.
+  "wifi=0", "apfs-boot-shim=1", "bluetooth=0", "awdl=0",
   "als=0", "fb-half=0", "gpu-power=0", "gpu-metal=0", "fb-gpu=0",
   "fb-bgra=1", "gpu-dcvs=0", "gpu-addon=1", "timebase-hz=24000000",
   "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=0",

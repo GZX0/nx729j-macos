@@ -49,11 +49,13 @@ def check_stage(folder, headers):
     require(config["boot"]["timeout"] == -1 and entry["id"] == "xnu" and
             entry["initrd"] == "Payloads/scratch-data.img", "wrong UFS menu")
     for arg in ("native-source-storage=1", "native-ufs-root=1", "data-persist=2",
-                "log=0", "dpu-scanout=0", "backlight=0", "touch=0", "smp=0", "usb=0",
+                "log=0", "dpu-scanout=0", "backlight=0", "touch=0", "smp=0", "usb=0", "wifi=0",
                 "vc-text=1", "native-ufs-coherent=0", "native-ufs-wb=0", "board-clock=0"):
         require([a for a in args if a.partition("=")[0] == arg.partition("=")[0]] == [arg],
                 "missing or ambiguous " + arg)
-    require(not any(a.startswith(("autoreset=", "data-reset=", "native-ufs-probe=")) for a in args)
+    require(not any(a.partition("=")[0] in {"autoreset", "data-reset", "native-ufs-probe", "nx-wcn-power",
+                                             "nx-dma", "nx-kiwi", "nx-rails", "nx-lfw"} or a.startswith("wifi-")
+                    for a in args)
             and "confirm_args" not in entry, "unsafe normal entry")
     # The menu generator may prepend recovery or diagnostic entries before the
     # destructive initializer.  Locate it by its stable id instead of relying

@@ -3,6 +3,7 @@
 #include "NxUsbWire.h"
 #include "NxUsbSelect.h"
 #include <assert.h>
+#include <string.h>
 
 using namespace nx_usb;
 
@@ -90,7 +91,75 @@ static void release(Window &w) {
     if (w.va) ++releases;
     w = {};
 }
+
+// The UFS callback is synchronous. Hold the requested continuation until the
+// test explicitly lets it run, so an early mapping or owner call is visible.
+constexpr unsigned preflight = 18, conflictingOwner = 19, failedStart = 20, conflictingWifi = 21;
+static bool PE_parse_boot_argn(const char *key, unsigned *value, unsigned size) {
+    assert(size == sizeof *value);
+    if (scenario < preflight) return false;
+    struct Arg { const char *key; unsigned value; };
+    const Arg args[] = {
+        {"nx-acm-preflight", 1}, {"wifi", scenario == conflictingWifi ? 5u : 0u},
+        {"nx-kiwi", 0}, {"nx-panel", 2}, {"native-ufs-root", 1}, {"data-persist", 2},
+        {"native-ufs-coherent", 0}, {"dpu-scanout", 0}, {"sheng-video", 0}, {"usb", 0},
+        {"platform-sleep", 0}, {"adsp", 0}, {"audio", 0}, {"cam", 0}, {"board-clock", 0}, {"cpufreq", 0}
+    };
+    for (auto a : args) if (!strcmp(key, a.key)) { *value = a.value; return true; }
+    if (scenario == conflictingOwner && (!strcmp(key, "nx-acm") || !strcmp(key, "nx-acm-early"))) {
+        *value = 1;
+        return true;
+    }
+    return false;
+}
+using thread_t = void *;
+using wait_result_t = int;
+constexpr int KERN_SUCCESS = 0;
+static void (*deferred)(void *, wait_result_t);
+static void *context;
+static unsigned starts, deallocations, sleeps, exits;
+static thread_t current_thread() { return &starts; }
+static int kernel_thread_start(void (*run)(void *, wait_result_t), void *arg, thread_t *thread) {
+    assert(++starts == 1 && !maps && !deferred);
+    if (scenario == failedStart) return -1;
+    deferred = run;
+    context = arg;
+    *thread = current_thread();
+    return KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { assert(t == current_thread() && ++deallocations == 1); }
+static void thread_set_thread_name(thread_t t, const char *) { assert(t == current_thread()); }
+static void IOSleep(unsigned ms) { assert(ms == 30000 && ++sleeps == 1 && !maps); }
+static void thread_terminate(thread_t t) { assert(t == current_thread() && ++exits == 1); }
+extern "C" void nx729j_begin_acm(uintptr_t) { assert(false); } // no DMA owner in a preflight
 #include "UsbWorker.inc"
+
+static void checkPreflight() {
+    // Supply a valid, aligned mapping with available locks, not a null base
+    // which would also skip the normal scan.
+    nx729j_scan_usb_smmu(uintptr_t(smmu));
+    nx729j_scan_usb_smmu(uintptr_t(smmu));
+    assert(nxUsbSelection().state == -1 && !acquired && !dropped);
+    assert(starts == 1 && !maps && !releases && !sleeps && !exits);
+    if (scenario == failedStart) {
+        assert(!deferred && !deallocations);
+    } else {
+        assert(deferred == nx729j_usb_preflight_late && !context && deallocations == 1);
+        deferred(context, 0);
+        assert(sleeps == 1 && exits == 1);
+    }
+    if (scenario == preflight) {
+        assert(maps == 3 && releases == 3 && nx_usb_handoff[0] == Halted);
+        assert(nx_usb_handoff[5] == 0x33310000 && nx_usb_handoff[10] == 0x210005);
+        nxObserveUsb(true); // a later request must not upgrade to Wire
+        assert(maps == 3 && releases == 3);
+    } else {
+        assert(!maps && !releases);
+        for (auto field : nx_usb_handoff) assert(!field);
+    }
+    for (auto field : nx_usb_wire) assert(!field);
+    assert(!acquired && !dropped);
+}
 
 static void worker() {
     for (const auto &x : clocks) {
@@ -98,6 +167,7 @@ static void worker() {
         else refs[(x.pa - 0x1fd4000) / 4] = x.value;
     }
     for (const auto &x : controller) dwc[(x.pa - 0xa60c000) / 4] = x.value;
+    if (scenario >= preflight) { checkPreflight(); return; }
     if (scenario == 4) gcc[0x39068 / 4] = 0;
     if (scenario == 5) refs[0x1118 / 4] = 0;
     if (scenario == 6) dwc[0x704 / 4] = 0x80000000;
@@ -117,6 +187,7 @@ static void worker() {
         assert(nxUsbSelection().state == -1);
         if (scenario != 12) {
             nx729j_scan_usb_smmu(uintptr_t(smmu));
+            assert(deferred == nx729j_acm_late && context == smmu && starts == 1 && deallocations == 1);
             smmu[0x800 / 4] ^= 0x80000040; // never publish later changes
             nx729j_scan_usb_smmu(uintptr_t(smmu));
         }
