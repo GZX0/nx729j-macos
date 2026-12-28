@@ -64,9 +64,19 @@ int kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *) {
 void thread_deallocate(thread_t) {}
 thread_t current_thread() { return nullptr; }
 void thread_set_thread_name(thread_t, const char *) {}
+const char *badKey;
+unsigned badValue, touchAt;
+bool touchSeen;
+bool nx_touch_supply_ready() { return touchSeen; }
 bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
-    assert(!strcmp(name, "adsp") && size == sizeof mode);
-    *value = mode;
+    assert(size == sizeof mode);
+    if (!strcmp(name, "adsp")) *value = mode;
+    else if (mode != 2) abort();
+    else if (badKey && !strcmp(name, badKey)) {
+        if (badValue == UINT32_MAX) return false;
+        *value = badValue;
+    } else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
+    else *value = 0;
     return true;
 }
 
@@ -131,7 +141,12 @@ bool noMemory, missingDtb, failHash;
 constexpr int kMillisecondScale = 1000000;
 uint64_t mach_absolute_time() { return now; }
 void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = now + ms; }
-void IOSleep(unsigned ms) { assert(mode == 3); now += ms; assert(now <= 15000); }
+void IOSleep(unsigned ms) {
+    assert(mode == 3 || (mode == 2 && ms == 100));
+    now += ms;
+    assert(now <= 15000);
+    if (mode == 2 && now >= touchAt) touchSeen = true;
+}
 void *IOMallocData(size_t bytes) {
     assert((mode == 3 || mode == 2) && !allocated && bytes == kCmdDbSize);
     if (noMemory) return nullptr;
@@ -460,8 +475,36 @@ void delayedDoorbells() {
     }
 }
 
+void activeProfile() {
+    mode = 2;
+    assert(nxAdspIsolated());
+    const char *keys[] = {"wifi", "nx-dma", "nx-wcn-power", "nx-acm", "nx-rails", "als",
+                "audio", "cam", "usb", "cpufreq", "memory-outside", "bluetooth", "sheng-video",
+                "nx-rsc-owner", "nx-touch", "keyboard", "gpu-pool", "platform-sleep"};
+    for (const char *key : keys) {
+        badKey = key;
+        badValue = 1;
+        assert(!nxAdspIsolated());
+    }
+    badKey = "battery"; badValue = 1;
+    assert(nxAdspIsolated());
+    badValue = 3;
+    assert(!nxAdspIsolated());
+    badKey = "sheng-video"; badValue = UINT32_MAX;
+    run(2);
+    assert(native_adsp_stats[0] == -StDoorbells && native_adsp_stats[1] == -22);
+    badKey = nullptr;
+    touchAt = 16000;
+    adspThread(nullptr, 0);
+    assert(!maps && now == 15000 && native_adsp_stats[1] == -60);
+    now = 0;
+    touchAt = 2100;
+    assert(nxWaitForTouch() && now == 2100);
+}
+
 int main() {
     fixture();
+    activeProfile();
     run(0); run(4); run(UINT32_MAX);
     rsc[0] = 0x30000;
     for (int mask = 0; mask < 8; ++mask) {

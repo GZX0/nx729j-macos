@@ -533,6 +533,21 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// The NX729J sampler, never the tablet charger. Read from a cached value
+// and expose absence explicitly even when the driver is built but off.
+extern int nx_battery_text(char *, size_t) __attribute__((weak_import));
+static int nx_battery_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!nx_battery_text) return ENOTSUP;
+  char text[192];
+  int n = nx_battery_text(text, sizeof text);
+  if (n <= 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_battery[] BDE_DC = "NX729J cached PMIC battery status without charger control";
+SYSCTL_PROC(_kern, OID_AUTO, nxbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_status, "A", d_nx_battery);
+
 // Read with "sysctl kern.rm8" from the on-screen keyboard. Only latched
 // numeric samples. No device I/O, user records, network IDs or log data.
 extern volatile uint32_t nx_bt_uart_pins[4] __attribute__((weak_import));
@@ -1549,6 +1564,51 @@ extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_im
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern volatile uint32_t nx_touch_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
+extern volatile int native_legacy_transfer_status __attribute__((weak_import));
+
+// Sample software counters independently. Never poll hardware or expose contact
+// coordinates, button masks, HID payloads or display addresses here.
+static int nx_input_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&nx_touch_stats || !&native_buttons_stats || !&native_hid_input_events ||
+      !&native_legacy_panel_off || !&native_legacy_swapstat ||
+      !&native_legacy_transfer_calls || !&native_legacy_transfer_status) return ENOTSUP;
+
+  // Contact frames can repeat across one gesture. Key samples are successful
+  // polls and reports count HID attempts. Panel off is the driver state.
+  static const char fmt[] BDE_DC =
+    "touch step=%u err=%d hid=%d frames=%u bad=%u contact_frames=%u sent=%u reads=%u\n"
+    "keys st=%d samples=%u reports=%u readerr=%u err=%d\n"
+    "display off=%u validated=%u copy=%u blank=%u retired=%u transfers=%u err=%d";
+  char text[512];
+#define NX_INPUT_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  const int n = snprintf(text, sizeof text, fmt,
+    NX_INPUT_READ(nx_touch_stats[0]), (int32_t)NX_INPUT_READ(nx_touch_stats[1]),
+    (int32_t)NX_INPUT_READ(nx_touch_stats[2]), NX_INPUT_READ(nx_touch_stats[3]),
+    NX_INPUT_READ(nx_touch_stats[4]), NX_INPUT_READ(nx_touch_stats[5]),
+    NX_INPUT_READ(nx_touch_stats[6]), NX_INPUT_READ(nx_touch_stats[7]),
+    NX_INPUT_READ(native_buttons_stats[0]), (uint32_t)NX_INPUT_READ(native_buttons_stats[2]),
+    NX_INPUT_READ(native_hid_input_events[5]), (uint32_t)NX_INPUT_READ(native_buttons_stats[6]),
+    NX_INPUT_READ(native_buttons_stats[8]), NX_INPUT_READ(native_legacy_panel_off),
+    NX_INPUT_READ(native_legacy_swapstat[0]), NX_INPUT_READ(native_legacy_swapstat[7]),
+    NX_INPUT_READ(native_legacy_swapstat[8]), NX_INPUT_READ(native_legacy_swapstat[11]),
+    NX_INPUT_READ(native_legacy_transfer_calls), NX_INPUT_READ(native_legacy_transfer_status));
+#pragma clang diagnostic pop
+#undef NX_INPUT_READ
+  if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nxinput[] BDE_DC = "NX729J touch, key and display counters";
+SYSCTL_PROC(_kern, OID_AUTO, nxinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_input_status, "A", d_nxinput);
+#endif
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
 // Read with `sysctl -n kern.unixnu_disp_diag` and `sysctl -b kern.unixnu_p1disp01 > p1disp01.bin`.

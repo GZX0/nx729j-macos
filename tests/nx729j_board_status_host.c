@@ -35,6 +35,15 @@ static int32_t acm_state[7], vset[6], drv2[10];
 #define nx_wcn_drv2 (*(missing == 19 ? NULL : &drv2))
 #define nx_acm_status (*(missing == 17 ? NULL : &acm_state))
 
+static int preflight = -1;  // absent unless a test supplies a boot argument
+static int PE_parse_boot_argn(const char *name, void *value, size_t size) {
+    assert(!strcmp(name, "nx-acm-preflight") && value && size == sizeof(unsigned));
+    if (preflight < 0) return 0;
+    const unsigned arg = (unsigned)preflight;
+    memcpy(value, &arg, size);
+    return 1;
+}
+
 struct request { const char *expected; unsigned calls; int error; };
 static int capture(struct request *req, const char *text, size_t length) {
     assert(req->expected && !req->calls++);
@@ -75,8 +84,9 @@ int main(void) {
     };
     for (missing = 1; missing <= 7; ++missing) check(NULL, ENOTSUP);
     missing = 0;
-#define BASE "NX729J data writes=123 errors=45 read_errors=67\n" \
-        "adsp st=2 err=-4 slave=7 items=c aoss=d rsc=e tcs=5\n" \
+#define HEADER "NX729J data writes=123 errors=45 read_errors=67\n" \
+        "adsp st=2 err=-4 slave=7 items=c aoss=d rsc=e tcs=5\n"
+#define BASE HEADER \
         "wcn st=2 gdsc=80000000 off=13c\n" \
         "bt76-79 101 10202 20303 30004\n" \
         "wcn80-83 10 20 30 40  pcie94-96 50 60 70\n"
@@ -122,15 +132,36 @@ int main(void) {
     memcpy(input.usb, usb, sizeof usb);
     check(PAGES "\nusb st=1 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=80000000 status=0 cap=210005", 0);
     input.usb[0] = 2; input.usb[8] = 0; input.usb[9] = 0x400000;
-#define LINK PAGES "\nusb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=0 status=400000 cap=210005"
+#define USB "\nusb st=2 off=a00 reset=0 pipe=7 ref=3 id=33310000 ctl=2000 hw=408002 dev=0 status=400000 cap=210005"
+#define LINK PAGES USB
     check(LINK, 0);
     input.spmi[31] = 0x10003;
     const int32_t wire[23] = {2, 0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, -4, 0x400, 15, 16, 17,
                               18, 19, 0, (int32_t)0x80000040, 19};
     memcpy(input.wire, wire, sizeof wire);
-#define EXTRA "\nwire st=2 aux=10003 gsts=0 hw=2/3/4 evt=5 q=6/7/8" \
+#define WIRE(aux) "\nwire st=2 aux=" aux " gsts=0 hw=2/3/4 evt=5 q=6/7/8" \
               "\nfifo tx=9/a/b rx=c\nsid st=-4 cr=400 id=f/10/11 pick=18/19/0 match=80000040/13"
+#define EXTRA WIRE("10003")
     check(LINK EXTRA, 0);
+    // A preflight boot explicitly disables Wi-Fi. Only mode 1 may reveal USB
+    // samples without WCN pages. Do not reuse the latched SPMI aux word.
+#define QUIET HEADER "wcn st=0 gdsc=0 off=0\nbt76-79 0 0 0 0\nwcn80-83 0 0 0 0  pcie94-96 0 0 0\n" \
+        INACTIVE "\nrails st=2 err=0 wcn=3f guard=3f pcie=7 tcs0=1" NO_GCC
+    input.wifi[0] = 0;
+    check(QUIET, 0);
+    preflight = 0;
+    check(QUIET, 0);
+    preflight = 2;
+    check(QUIET, 0);
+    preflight = 1;
+    check(QUIET USB WIRE("0"), 0);
+    missing = 15;
+    check(QUIET USB, 0);
+    missing = 14;
+    check(QUIET, 0);
+    missing = 0;
+    preflight = -1;
+    input.wifi[0] = 2;
     const int32_t s4[] = {-10, 0x1c11, 1304, 1304, (int32_t)0x87878f87, 128};
     const int32_t rsc[] = {-6, 0x104, -1, (int32_t)0x80008000, 1, 6, 0, 0, 7, 0x30000};
 #define VSET "\nvset st=-10 kind=1c11 req=1304 applied=1304 status=87878f87 en=80"

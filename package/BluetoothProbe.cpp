@@ -22,7 +22,12 @@
 #include "SmmuBypass.h"
 #include "AppsSmmuLock.h"
 #include "WcnPower.h"
+#if defined(NX729J_WCN) && NX729J_WCN
+#include "NxBtSession.h"
+#include "NxBtStorage.h"
+#else
 #include "BluetoothFirmware.h"
+#endif
 #include "BluetoothHciTrace.h"
 
 extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
@@ -77,6 +82,17 @@ struct Bluetooth {
 } bt;
 constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
 constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
+// TLMM bits 0..1 are the pull, 2..5 the mux, drive 0 is 2 mA. The
+// NX729J vendor_boot UART14 default state doubles as RX sleep pinctrl.
+// qup2_se6 is function 1 on all four pins in pinctrl-sm8550.c.
+constexpr uint32_t uartPinConfig(unsigned gpio, bool active) {
+#if defined(NX729J_WCN) && NX729J_WCN
+    const unsigned pull = gpio == 76 ? 0u : gpio == 77 ? 1u : gpio == 78 ? 3u : active ? 0u : 1u;
+#else
+    const unsigned pull = gpio >= 78 ? 3u : 1u;
+#endif
+    return (active ? 1u << 2 : 0u) | pull;
+}
 constexpr uint32_t kDmaBytes=32768;
 bool map(Region &r,uint64_t base,size_t bytes) {
     if(r.va)return true;
@@ -136,7 +152,7 @@ void rxIrq(void *) {
     native_bluetooth_ibs[7]=native_bluetooth_ibs[7]+1;
     __atomic_store_n(&bt.rx_wake,1u,__ATOMIC_RELEASE);wake(nullptr);
 }
-void disarmRxWake(){bt.tlmm.va[(kRx*4096+8)/4]&=~1u;bt.tlmm.va[(kRx*4096+12)/4]=0;pin(kRx,3u|(1u<<2));}
+void disarmRxWake(){bt.tlmm.va[(kRx*4096+8)/4]&=~1u;bt.tlmm.va[(kRx*4096+12)/4]=0;pin(kRx,uartPinConfig(kRx,true));}
 bool serialClock(bool enabled) {
     if(!sm8550_geni_uart14_vote(bt.gcc.va+0x52010/4,enabled))return false;
     if(!enabled){bt.clocked=false;return true;}
@@ -219,7 +235,7 @@ int clockVote(void *,bool enabled) {
     int e=quiesce();if(e)return e;
     if(sequence!=bt.rx_sequence || qbt_transport_tx_pending()) {qbt_geni_resume(&bt.geni);return -EBUSY;}
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
-    r[2]=0;r[3]=0;pin(kRx,3u);
+    r[2]=0;r[3]=0;pin(kRx,uartPinConfig(kRx,false));
     r[2]=(3u<<5)|(2u<<2)|(1u<<4)|1u;barrier();
     if(!(r[1]&1) || (r[3]&1)) {disarmRxWake();qbt_geni_resume(&bt.geni);return -EBUSY;}
     /* Leave RTS ready so the controller can send its IBS wake indication. */
@@ -238,10 +254,48 @@ int setRate(void *,uint32_t baud) {
 }
 void *allocate(void *,size_t n){return IOMallocData(n);}
 void release(void *,void *p,size_t n){IOFreeData(p,n);}
+#if defined(NX729J_WCN) && NX729J_WCN
+// One synchronous QBT executor. Retain the backing store even on a failed
+// boot if the caller has not yet returned the firmware buffer.
+struct {
+    nx_bt::Session session;
+    NxBtStorage storage;
+    bool closing;
+} nxFirmware{};
+bool finishFirmware() {
+    const bool complete = nxFirmware.session.end();
+    nxFirmware.closing = !nxFirmware.session.idle();
+    if (!nxFirmware.closing) nx_bt_storage_close(&nxFirmware.storage);
+    return complete;
+}
+int firmware(void *, const char *name, const uint8_t **data, size_t *size) {
+    return nx_bt::Session::get(&nxFirmware.session, name, data, size);
+}
+void firmwarePut(void *, const uint8_t *data, size_t size) {
+    nx_bt::Session::put(&nxFirmware.session, data, size);
+    if (nxFirmware.closing) (void)finishFirmware();
+}
+int bootWithFirmware(qbt *core, const uint8_t address[6]) {
+    if (!nxFirmware.session.idle()) return -EBUSY;
+    auto &s = nxFirmware.storage;
+    const int opened = nx_bt_storage_open(&s);
+    if (opened || !nxFirmware.session.begin(core, s.volume, s.hash, s.scratch, s.capacity)) {
+        nx_bt_storage_close(&s);
+        return opened ? -opened : -EINVAL;
+    }
+    const int result = qbt_boot(core, 3200000, address);
+    const bool complete = finishFirmware();
+    if (nxFirmware.session.failure() != NxBtOk)
+        printf("[bluetooth firmware] part=%u result=%d\n",
+               nxFirmware.session.failurePart(), int(nxFirmware.session.failure()));
+    return result ? result : (complete ? 0 : -EIO);
+}
+#else
 int firmware(void *,const char *name,const uint8_t **data,size_t *size) {
     uint8_t *bytes=nullptr;int e=sheng_bt_firmware_read(name,&bytes,size);*data=bytes;return -e;
 }
 void firmwarePut(void *,const uint8_t *data,size_t size){sheng_bt_firmware_release(const_cast<uint8_t *>(data),size);}
+#endif
 void log(void *,int level,const char *line){if(level<=3 || bt.log)printf("[bluetooth] %s\n",line);}
 bool address() {
     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
@@ -372,8 +426,11 @@ int powerOn() {
     bt.powered=true;bt.gated=true;
     native_bluetooth_stats[14]=3;
     /* The controller leaves reset with RTS low: UART function only after it has settled. */
-    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,gpio>=78?3u:1u);
-    pin(kSwCtrl,1u);pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
+    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,uartPinConfig(gpio,false));
+#if !defined(NX729J_WCN) || !NX729J_WCN
+    pin(kSwCtrl,1u);
+#endif
+    pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     if(!sm8550_gcc_update32(bt.gcc.va+0x52018/4,0,1u))return -EIO;
     for(unsigned i=0;i<1000 && !(grd(nullptr,0)&(1u<<31));i++)IODelay(1);
     if(!(grd(nullptr,0)&(1u<<31)) || !serialClock(true))return -EIO;
@@ -388,7 +445,7 @@ int powerOn() {
     if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}
     if(bt.log>=2){e=loopbackCheck();if(e)return e;}
     pin(kBtEnable,kBtEnableCfg,1);IOSleep(60);
-    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,(1u<<2)|(gpio>=78?3u:1u));
+    for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,uartPinConfig(gpio,true));
     disarmRxWake();
     e=qbt_geni_start(&bt.geni);if(e)return e;
     native_bluetooth_stats[14]=6;
@@ -399,7 +456,12 @@ int powerOn() {
         native_bluetooth_boot_state[0]=linePins();
         native_bluetooth_boot_state[1]=__atomic_load_n(&native_bluetooth_boot_rx_length,__ATOMIC_ACQUIRE);
     }
-    e=qbt_boot(bt.core,3200000,bt.address);bt.initializing=false;
+#if defined(NX729J_WCN) && NX729J_WCN
+    e=bootWithFirmware(bt.core, bt.address);
+#else
+    e=qbt_boot(bt.core,3200000,bt.address);
+#endif
+    bt.initializing=false;
     if(bt.log>=2) {
         static const uint32_t regs[]={0x40,0x610,0x640,0xc40,0xd40,0x800,0xd54};
         native_bluetooth_boot_state[2]=linePins();
@@ -422,6 +484,13 @@ int powerOff() {
     irqMask(nullptr,true);disarmRxWake();pin(kBtEnable,kBtEnableCfg,0);IOSleep(100);
     int retired=bt.clocked?stopEngine():0;if(!e)e=retired;
     if(!retired)bt.gated=serialClock(false);
+#if defined(NX729J_WCN) && NX729J_WCN
+    // vendor_boot shutdown pinctrl returns all UART lines to their
+    // default state. Do not switch the pads under active DMA.
+    if(!retired && bt.gated) {
+        for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,uartPinConfig(gpio,false));
+    } else if(!e)e=-EIO;
+#endif
     bt.powered=false;__atomic_store_n(&bt.rx_wake,0u,__ATOMIC_RELEASE);
     int released=sheng_wcn_power_put(SHENG_WCN_BLUETOOTH);if(!e)e=-released;
     return e;

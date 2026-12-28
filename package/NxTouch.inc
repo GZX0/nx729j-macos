@@ -25,6 +25,10 @@ static void error(int value) {
 // verified cleanup. Errors are terminal. Never use this as another driver's
 // lock: future writers must serialize under the same APPS lock themselves.
 static int rscState;
+// The ordinary GT9916R path votes once and never writes DRV2 again.
+// Publish completion only after analogSupply released its lock and the
+// controller answered. No new register accesses or changes to the vote.
+static unsigned supplyReady;
 static void publishRsc(int result) {
     __atomic_store_n(&rscState, result, __ATOMIC_RELEASE);
     IOLog("NXTOUCH RSC owner=%d\n", result);
@@ -214,6 +218,7 @@ static void run(void *arg, wait_result_t) {
     if (!power(*s)) { error(-5); return; }
     uint32_t event = 0;
     if (!identify(*s, event)) { error(-19); return; }
+    __atomic_store_n(&supplyReady, 1u, __ATOMIC_RELEASE);
     step(screen ? nx_screen_stage() : 9);
     IOLog("NXTOUCH GT9916R ready clock=%llu\n", (unsigned long long)s->actualHz);
     unsigned invalid = 0, idle = 0, empty = 0;
@@ -271,6 +276,10 @@ static void run(void *arg, wait_result_t) {
 
 extern "C" int nx_touch_rsc_status(void) {
     return __atomic_load_n(&nxtouch::rscState, __ATOMIC_ACQUIRE);
+}
+
+extern "C" bool nx_touch_supply_ready(void) {
+    return __atomic_load_n(&nxtouch::supplyReady, __ATOMIC_ACQUIRE) != 0;
 }
 
 extern "C" void nx_touch_begin(int hid, unsigned mode) {

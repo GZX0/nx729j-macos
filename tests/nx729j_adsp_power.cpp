@@ -101,6 +101,10 @@ template<class F> bool waitUntil(uint32_t ms, F done) {
     if (ack) mailbox[gQmp.box / 4] = 0;
     return done();
 }
+#if NX729J_ADSP
+static unsigned batteryStops;
+void nxBatteryStopped() { ++batteryStops; }
+#endif
 #include "NxPower.inc"
 
 uint32_t waitEvents(uint32_t ms) {
@@ -197,7 +201,9 @@ void recovery() {
     serviceSmp2p();
     assert(native_adsp_stats[0] == -StReady && !writes && !gHandedOver && smemReads == 1);
     ack = true;
+    const unsigned before = batteryStops;
     nxStop();
+    assert(batteryStops == before + 1);
     assert(masked == 3 && releases == 2 && !gIrq && shutdowns == 2 && clears == 1 && kicks == 1);
 }
 #endif

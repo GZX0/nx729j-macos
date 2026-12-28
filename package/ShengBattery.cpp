@@ -997,6 +997,11 @@ public:
 };
 OSDefineMetaClassAndStructors(ShengBattery, IOPMPowerSource)
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Share the late metaclass registration, never the Sheng protocol or work loop.
+#include "NxPowerSource.inc"
+#endif
+
 // Called by BatteryProbe.cpp once this file's classes are registered.
 extern "C" void sheng_battery_start(void) {
     ShengBattery *battery = OSTypeAlloc(ShengBattery);

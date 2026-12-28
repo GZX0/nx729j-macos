@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "NxWifiStorage.h"
+#include "NxBtStorage.h"
 #ifndef EFTYPE
 #define EFTYPE 79
 #endif
@@ -16,6 +17,7 @@ typedef int (*DiskRead)(uint64_t offset, void *out, size_t bytes);
 static DiskRead disk;
 static NxWifiSha256 hash;
 static unsigned allocs, live, fault, lookups;
+static int bluetooth;
 static uint64_t base, blocks;
 static void *allocate(size_t bytes) {
     if (++allocs == fault) return NULL;
@@ -46,7 +48,7 @@ static void SHA256_Final(uint8_t digest[32], SHA256_CTX *ctx) {
     assert(!hash(ctx->data, ctx->length, digest));
 }
 static int find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *count) {
-    assert(!strcmp(name, "modem_a") && !lookups);
+    assert(!strcmp(name, bluetooth ? "bluetooth_a" : "modem_a") && !lookups);
     ++lookups;
     *lun = 2; *first = base; *count = blocks;
     return fault != 3;
@@ -64,6 +66,7 @@ static struct partition adspDisk;
 static FatVolume adspVolume;
 void storage_configure(uint64_t first, uint64_t count, unsigned failure, DiskRead read, NxWifiSha256 digest) {
     assert(!live);
+    bluetooth = 0;
     allocs = lookups = 0;
     fault = failure;
     base = first; blocks = count; disk = read; hash = digest;
@@ -80,3 +83,25 @@ unsigned storage_finish(uint8_t *out, size_t bytes) {
 }
 int storage_type_error(void) { return EFTYPE; }
 int storage_auth_error(void) { return EAUTH; }
+
+int storage_bluetooth(void) {
+    bluetooth = 1;
+    NxBtStorage volume = {0};
+    assert(nx_bt_storage_open(NULL) == EINVAL);
+    int rc = nx_bt_storage_open(&volume);
+    if (!rc) {
+        assert(volume.mount && volume.volume && volume.volume != gVolume && volume.volume->context != gPart);
+        assert(volume.scratch && volume.capacity >= 220428 && volume.hash);
+        assert(nx_bt_storage_open(&volume) == EINVAL);
+        const NxBtVersion version = {0x19, 0x40170200, 0x0200, 0};
+        size_t n = 0;
+        if (nx_bt_read(volume.volume, &version, NxBtPatch, 0, volume.hash, volume.scratch,
+                       volume.capacity, &n) || n != 220428 ||
+            nx_bt_read(volume.volume, &version, NxBtNvm, 0x104, volume.hash, volume.scratch,
+                       volume.capacity, &n) || n != 9153) rc = EIO;
+        nx_bt_storage_close(&volume);
+    }
+    assert(!volume.volume && !volume.mount && !volume.scratch && !volume.capacity && !volume.hash);
+    nx_bt_storage_close(&volume);
+    return rc;
+}

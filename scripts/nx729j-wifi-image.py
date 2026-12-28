@@ -144,7 +144,40 @@ def wifi_revision(kernel):
     raise ValueError("unknown WCN7850 SMMU report")
 
 
-def edit_menu(source, *, revision=1):
+def check_battery_kernel(kernel):
+    # The R5 radio ABI also exists on kernels that start the DSP but do
+    # not handle battery=2. Do not offer an active entry on those builds.
+    required = (b"_nx_battery_copy\0", b"_nx_battery_text\0", b"_nx_battery_channel_registered\0",
+                b"_nx_power_source_start\0", b"_nx_touch_supply_ready\0", b"nx-batt-ps\0",
+                b"NxPowerSource\0", b"nxbat\0", b"NX729J requires modem:\0",
+                b"NXADSP preflight st=", b"NXBAT registered=", b"_nx_adsp_preflight\0")
+    require(all(s in kernel for s in required), "kernel lacks isolated NX729J battery support")
+
+
+def battery_entry(record, mode):
+    """Keep the working large landscape profile and its log, with the radio off."""
+    require(mode in ("sample", "publish"), "unknown battery mode")
+    args = record["args"].split()
+    needed = {"log=1", "nx-panel=3", "nx-touch=2", "buttons=2", "data-persist=2",
+              "native-ufs-root=1", "native-ufs-coherent=0", "memory-outside=0", "board-clock=0",
+              "usb=0", "adsp=0", "audio=0", "cam=0", "cpufreq=0", "platform-sleep=0",
+              "dpu-scanout=0", "sheng-video=0", "ethernet=1", "wifi=5", "nx-wcn-power=1",
+              "nx-dma=1", "log-wifi=1"}
+    forbidden = {"nx-lfw", "nx-acm", "nx-kiwi", "nx-rails", "nx-rsc-owner", "battery", "als",
+                 "nx-batt-ps", "adsp-fw", "log-audio", "bluetooth", "keyboard", "fingerprint",
+                 "backlight", "gpu-pool", "dp"}
+    require(needed <= set(args) and forbidden.isdisjoint(t.partition("=")[0] for t in args),
+            "incompatible NX729J battery profile")
+    args = [t for t in args if t not in ("wifi=5", "nx-wcn-power=1", "nx-dma=1", "log-wifi=1")]
+    args[args.index("adsp=0")] = "adsp=2"
+    args[args.index("ethernet=1")] = "ethernet=0"
+    args += ["wifi=0", "als=0", "battery=2", "log-audio=1"]
+    if mode == "publish":
+        args.append("nx-batt-ps=1")
+    return dict(record, id="battery", title=f"Battery {mode} - Wi-Fi off", args=" ".join(args))
+
+
+def edit_menu(source, *, revision=1, battery=None):
     text = source.decode("ascii")
     cfg = tomllib.loads(text)
     entries = cfg["entry"]
@@ -182,6 +215,7 @@ def edit_menu(source, *, revision=1):
                 "platform-sleep", "cam", "cpufreq"):
         require(key not in keys or key + "=0" in tokens, f"conflicting WCN7850 switch: {key}")
     require(revision in (1, 2, 3, 4, 5), "unknown WCN7850 revision")
+    require(battery is None or revision == 5, "battery entry requires the R5 layout")
     title = "macOS - WCN7850" if revision == 1 else f"macOS - WCN7850 R{revision}"
     for key, value in (("title", title), ("args", new_args)):
         field = f'{key}="{record[key]}"'
@@ -193,10 +227,14 @@ def edit_menu(source, *, revision=1):
         # size, so the extra firmware choice can occupy a third FAT cluster.
         linux = dict(id="linuxfw", title="macOS - R5 Linux Wi-Fi", type=record["type"],
                      path=record["path"], initrd=record["initrd"], args=new_args + " nx-lfw=1")
-        before, marker, shutdown = text.rpartition("[[entry]]")
-        require(marker and before.endswith("\n"), "missing shutdown entry")
-        text = before + marker + "\n" + "".join(f'{k}="{v}"\n' for k, v in linux.items()) + marker + shutdown
-        entries.insert(-1, linux)
+        extra = [linux]
+        if battery is not None:
+            extra.append(battery_entry(record, battery))
+        for item in extra:
+            before, marker, shutdown = text.rpartition("[[entry]]")
+            require(marker and before.endswith("\n"), "missing shutdown entry")
+            text = before + marker + "\n" + "".join(f'{k}="{v}"\n' for k, v in item.items()) + marker + shutdown
+            entries.insert(-1, item)
     require(tomllib.loads(text) == cfg and all(len(e["args"]) <= 1000 for e in entries[:-1])
             and len(text) <= (3 if revision == 5 else 2) * CLUSTER,
             "menu changed unexpectedly or exceeds limits")
@@ -259,7 +297,7 @@ def encode(header, prefix, dtb, raw):
     return image
 
 
-def build(source, kernel_file, output, test_only=False):
+def build(source, kernel_file, output, test_only=False, *, battery=None):
     require(not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output.name == "rep-test-only.img", "test images require rep-test-only.img")
     header, arm, dtb = repack["read_image"](source, BASE_SHA)
@@ -274,7 +312,10 @@ def build(source, kernel_file, output, test_only=False):
     kernel = kernel_file.read_bytes()
     revision = wifi_revision(kernel)
     require(revision != 5 or b"nx-lfw\0" in kernel, "missing Linux firmware selector")
-    menu = edit_menu(menu, revision=revision)
+    if battery is not None:
+        require(not test_only, "battery mode requires the full kernel checks")
+        check_battery_kernel(kernel)
+    menu = edit_menu(menu, revision=revision, battery=battery)
     print("source kernel SHA256", sha(kernel))
     kernel = prepare_kernel(raw, old, kernel, test_only)
     del old
@@ -309,5 +350,7 @@ if __name__ == "__main__":
     for name in ("source", "kernel", "output"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
+    parser.add_argument("--battery", choices=("sample", "publish"),
+                        help="add a separate Wi-Fi-off ADSP test, disabled by default")
     args = parser.parse_args()
-    build(args.source, args.kernel, args.output, args.test_only)
+    build(args.source, args.kernel, args.output, args.test_only, battery=args.battery)

@@ -12,6 +12,55 @@ pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-
 
 
 class WifiImage(unittest.TestCase):
+    def test_isolated_battery_entry(self):
+        common = ("data-persist=2 wifi=0 nx-touch=2 buttons=2 native-ufs-root=1 native-ufs-coherent=0 "
+                  "memory-outside=0 board-clock=0 usb=0 adsp=0 audio=0 cam=0 cpufreq=0 platform-sleep=0 "
+                  "dpu-scanout=0 ethernet=1 gpu-addon=1 log=1 nx-panel=3")
+        record = common.replace("wifi=0", "wifi=5 nx-wcn-power=1")
+        header = '[boot]\ntimeout=-1\nfallback_timeout=120\ndefault="shutdown"\n'
+        entry = ('[[entry]]\nid="{0}"\ntitle="{0}"\ntype="xnu"\npath="Payloads/kernel.macho"\n'
+                 'initrd="Payloads/scratch-data.img"\nargs="{1}"\n')
+        raw = (header + entry.format("xnu", common) + entry.format("record", record)
+               + entry.format("native", common) + '[[entry]]\nid="shutdown"\naction="shutdown"\n')
+
+        def profile(src=raw, mode=None, revision=5):
+            return tomllib.loads(pack["edit_menu"](src.encode(), revision=revision, battery=mode).decode())
+        normal = profile()
+        for mode in ("sample", "publish"):
+            cfg = profile(mode=mode)
+            test = cfg["entry"].pop(4)
+            self.assertEqual(cfg, normal)
+            self.assertEqual(test["id"], "battery")
+            tokens = test["args"].split()
+            self.assertTrue({"wifi=0", "adsp=2", "audio=0", "als=0", "sheng-video=0", "usb=0",
+                             "nx-touch=2", "battery=2", "log-audio=1", "ethernet=0", "data-persist=2"} <= set(tokens))
+            self.assertEqual("nx-batt-ps=1" in tokens, mode == "publish")
+            keys = [a.partition("=")[0] for a in tokens]
+            self.assertEqual(len(keys), len(set(keys)))
+            self.assertFalse({"nx-dma", "nx-wcn-power", "nx-lfw", "log-wifi", "data-reset"} & set(keys))
+        for conflict in ("nx-rsc-owner=1", "adsp-fw=bad", "nx-rails=1", "battery=1", "nx-batt-ps=1",
+                         "bluetooth=1", "als=1", "keyboard=1", "gpu-pool=1", "dp=1", "log-audio=0"):
+            with self.subTest(conflict=conflict), self.assertRaises(ValueError):
+                profile(raw.replace("wifi=5", "wifi=5 " + conflict), "publish")
+        for key in ("adsp=0", "memory-outside=0", "audio=0", "nx-touch=2", "cam=0", "cpufreq=0"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                profile(raw.replace(key, ""), "sample")
+        with self.assertRaises(ValueError):
+            profile(mode="sample", revision=4)
+        with self.assertRaises(ValueError):
+            profile(mode="other")
+
+    def test_reject_partial_battery_kernel(self):
+        markers = [b"_nx_battery_copy", b"_nx_battery_text", b"_nx_battery_channel_registered",
+                   b"_nx_power_source_start", b"_nx_touch_supply_ready", b"nx-batt-ps", b"NxPowerSource",
+                   b"nxbat", b"NX729J requires modem:", b"NXADSP preflight st=", b"NXBAT registered=",
+                   b"_nx_adsp_preflight"]
+        kernel = b"\0".join(markers) + b"\0"
+        pack["check_battery_kernel"](kernel)
+        for marker in markers:
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                pack["check_battery_kernel"](kernel.replace(marker, b"x"))
+
     def test_report_version(self):
         marker = b"_nx_wifi_dma_diag\0"
         fmt = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"

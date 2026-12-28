@@ -7,7 +7,11 @@
 #include <IOKit/IORegistryEntry.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
+#include <stdint.h>
 #include <string.h>
+#if defined(NX729J_ADSP) && NX729J_ADSP
+#include "NxAdspLayout.h"
+#endif
 
 extern "C" IOReturn native_adreno_pool_add(uint64_t physical, uint64_t bytes) __attribute__((weak));   // Adreno740 NativeAdrenoPool.cpp
 // For the boot log: [0] runs in the table, [1] runs the driver took, [2] KiB the driver took, [3] the last refusal.
@@ -20,6 +24,11 @@ extern "C" {volatile uint32_t native_gpu_pool_board[4];}
 // implementation specific error"), so these parts of the runs never reach the driver.
 static const struct {uint64_t base, end;} kStockReserved[] = {
     {0x8a800000ull, 0x9b000000ull},   // mpss
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // The GPU pool is registered before ADSP startup. Keep both firmware
+    // regions out even if DarwinBoot reports the encompassing run as free.
+    {nx_adsp::dtb.base, nx_adsp::dsp.base + nx_adsp::dsp.size},
+#endif
     {0xd4d00000ull, 0xd8000000ull},   // mpss_dsm
     {0xd8000000ull, 0xe3940000ull},   // tz reserved, xbl_sc, cpucp, qtee, ta, tz tags
     {0xe6720000ull, 0xf3800000ull},   // after the hardware fence buffer: run73 faulted on its first page (0xe6720000) in the pool's fill
@@ -69,7 +78,7 @@ extern "C" void sheng_gpu_pool_probe(void)
             uint64_t base = 0, size = 0;
             memcpy(&base, bytes + i, 8);
             memcpy(&size, bytes + i + 8, 8);
-            if (!size) continue;
+            if (!size || size > UINT64_MAX - base) continue;
             IOReturn last = kIOReturnSuccess;
             addRun(base, base + size, &last);
         }

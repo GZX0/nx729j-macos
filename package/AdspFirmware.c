@@ -4,7 +4,7 @@
 //   FAT volume read in place through the UFS driver (read only; nothing is installed and the boot image does not grow);
 // - any other path: a file on a mounted volume (such as adsp.mbn installed by the owner below /private/var/firmware), read through VFS.
 // Plain reads on the caller's thread. Only the ADSP thread uses the cached
-// partition below. The optional NX729J Wi-Fi reader owns a separate mount.
+// partition below. Each NX729J radio reader owns a separate mount.
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <sys/proc.h>
@@ -19,6 +19,7 @@
 #include <sys/errno.h>
 #include <libkern/crypto/sha2.h>
 #include "NxWifiStorage.h"
+#include "NxBtStorage.h"
 #endif
 
 int sheng_fw_open(const char *path, void **handle, uint64_t *size);
@@ -68,9 +69,9 @@ static int partitionRead(void *context, uint64_t offset, void *to, size_t length
 }
 
 #if defined(NX729J_WCN) && NX729J_WCN
-// Each Wi-Fi request owns both caches, including the FAT sector cache.
-// Never borrow the ADSP mount, fall through to modem_b, or use VFS.
-struct nxWifiMount {
+// Each request owns both caches, including the FAT sector cache.
+// Never borrow the ADSP mount, fall through to slot B, or use VFS.
+struct nxRadioMount {
     struct partition disk;
     FatVolume volume;
 };
@@ -80,7 +81,7 @@ struct nxWifiTarget {
     NxWifiPart part;
 };
 
-static int wifiSha256(const uint8_t *input, size_t bytes, uint8_t digest[32])
+static int radioSha256(const uint8_t *input, size_t bytes, uint8_t digest[32])
 {
     SHA256_CTX hash;
     SHA256_Init(&hash);
@@ -103,6 +104,92 @@ static int wifiErrno(NxWifiResult result)
     }
 }
 
+// NX729J's A17 bluetooth_a is 6 MiB. Its BPB describes a 64 MiB FAT16
+// volume trimmed after the allocated data. Recognize only this layout.
+// partitionRead always enforces the actual GPT boundary, including while
+// parsing the BPB. No omitted sector is synthesized or read.
+static int mountHamilton(struct nxRadioMount *mount)
+{
+    FatVolume *v = &mount->volume;
+    struct partition *p = &mount->disk;
+    const uint64_t bytes = p->blocks * 4096;
+    if (bytes != (6u << 20)) return fat_mount(v, bytes, partitionRead, p);
+    const int rc = fat_mount(v, 64u << 20, partitionRead, p);
+    if (rc) return rc;
+    v->size = bytes;
+    static const uint8_t sectors[4] = {0, 0x40, 0, 0};
+    if (p->cached != 0 || p->block[16] != 2 || p->block[19] || p->block[20] ||
+        p->block[22] != 3 || p->block[23] || memcmp(p->block + 32, sectors, sizeof sectors) ||
+        v->fat32 || v->sector_bytes != 4096 || v->cluster_bytes != 16384 ||
+        v->fat_offset != 4096 || v->root_offset != 7 * 4096 || v->root_entries != 512 ||
+        v->data_offset != 11 * 4096 || v->clusters != 4093) return FatNotFat;
+    const uint32_t present = (uint32_t)((bytes - v->data_offset) / v->cluster_bytes);
+    // Compare both FATs and reject allocated or referenced missing clusters.
+    // The sector cache is unused until the first fat_open().
+    p->cached = UINT64_MAX;
+    for (uint32_t at = 0; at < 3 * 4096; at += 4096) {
+        if (partitionRead(p, 4096 + at, v->sector, 4096) ||
+            partitionRead(p, 4 * 4096 + at, p->block, 4096)) return FatReadError;
+        if (memcmp(v->sector, p->block, 4096)) return FatDamaged;
+        for (unsigned i = 0; i < 4096; i += 2) {
+            const unsigned cluster = (at + i) / 2;
+            const unsigned link = v->sector[i] | ((unsigned)v->sector[i + 1] << 8);
+            if (cluster >= present + 2 && link) return FatDamaged;
+            if (link >= present + 2 && link < 0xfff8) return FatDamaged;
+        }
+    }
+    v->clusters = present;
+    return FatOk;
+}
+
+static int mountRadio(int bluetooth, struct nxRadioMount **out)
+{
+    if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
+    uint32_t lun = 0;
+    uint64_t first = 0, blocks = 0;
+    if (!native_ufs_part_find(bluetooth ? "bluetooth_a" : "modem_a", &lun, &first, &blocks)) return ENXIO;
+    if (!blocks || blocks > UINT64_MAX / 4096 || first > UINT64_MAX - (blocks - 1)) return EFTYPE;
+
+    struct nxRadioMount *mount = IOMallocType(struct nxRadioMount);
+    if (!mount) return ENOMEM;
+    mount->disk.lun = lun;
+    mount->disk.first = first;
+    mount->disk.blocks = blocks;
+    mount->disk.cached = UINT64_MAX;
+    const int fat = bluetooth ? mountHamilton(mount) :
+        fat_mount(&mount->volume, blocks * 4096, partitionRead, &mount->disk);
+    if (fat) {
+        IOFreeType(mount, struct nxRadioMount);
+        return fat == FatReadError ? EIO : EFTYPE;
+    }
+    *out = mount;
+    return 0;
+}
+
+int nx_bt_storage_open(NxBtStorage *out)
+{
+    if (!out || out->volume || out->hash || out->scratch || out->capacity || out->mount) return EINVAL;
+    struct nxRadioMount *mount = NULL;
+    const int rc = mountRadio(1, &mount);
+    if (rc) return rc;
+    // Larger than the 220428-byte Hamilton 2.0 patch. nx_bt_read checks
+    // the exact file size and digest independently for each request.
+    const size_t capacity = 224u * 1024;
+    uint8_t *buffer = IOMallocData(capacity);
+    if (!buffer) {IOFreeType(mount, struct nxRadioMount); return ENOMEM;}
+    *out = (NxBtStorage){&mount->volume, radioSha256, buffer, capacity, mount};
+    return 0;
+}
+
+void nx_bt_storage_close(NxBtStorage *storage)
+{
+    if (!storage || !storage->mount) return;
+    struct nxRadioMount *mount = storage->mount;
+    IOFreeData(storage->scratch, storage->capacity);
+    IOFreeType(mount, struct nxRadioMount);
+    *storage = (NxBtStorage){0};
+}
+
 static int readWifiFile(const struct nxWifiTarget *target, uint8_t **bytes, size_t *size)
 {
     if (bytes) *bytes = NULL;
@@ -115,31 +202,17 @@ static int readWifiFile(const struct nxWifiTarget *target, uint8_t **bytes, size
         if (rc) return rc;
         capacity = file.bytes;
     }
-    if (!native_ufs_part_find || !native_ufs_part_read) return ENXIO;
-    uint32_t lun = 0;
-    uint64_t first = 0, blocks = 0;
-    if (!native_ufs_part_find("modem_a", &lun, &first, &blocks)) return ENXIO;
-    if (!blocks || blocks > UINT64_MAX / 4096 || first > UINT64_MAX - (blocks - 1)) return EFTYPE;
-
-    struct nxWifiMount *mount = IOMallocType(struct nxWifiMount);
-    if (!mount) return ENOMEM;
-    mount->disk.lun = lun;
-    mount->disk.first = first;
-    mount->disk.blocks = blocks;
-    mount->disk.cached = UINT64_MAX;
-    const int fat = fat_mount(&mount->volume, blocks * 4096, partitionRead, &mount->disk);
-    if (fat) {
-        IOFreeType(mount, struct nxWifiMount);
-        return fat == FatReadError ? EIO : EFTYPE;
-    }
+    struct nxRadioMount *mount = NULL;
+    const int rc = mountRadio(0, &mount);
+    if (rc) return rc;
     uint8_t *buffer = IOMallocData(capacity);
-    if (!buffer) {IOFreeType(mount, struct nxWifiMount); return ENOMEM;}
+    if (!buffer) {IOFreeType(mount, struct nxRadioMount); return ENOMEM;}
     size_t verified = 0;
     const NxWifiResult result = target ?
         nx_wifi_read(&mount->volume, target->pci, target->tcsr, target->caps, target->part,
-                     wifiSha256, buffer, capacity, &verified) :
-        nx_wifi_read_candidate(&mount->volume, wifiSha256, buffer, capacity, &verified);
-    IOFreeType(mount, struct nxWifiMount);
+                     radioSha256, buffer, capacity, &verified) :
+        nx_wifi_read_candidate(&mount->volume, radioSha256, buffer, capacity, &verified);
+    IOFreeType(mount, struct nxRadioMount);
     if (result != NxWifiOk || verified != capacity) {
         IOFreeData(buffer, capacity);
         return result != NxWifiOk ? wifiErrno(result) : EIO;

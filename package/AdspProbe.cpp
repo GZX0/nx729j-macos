@@ -25,7 +25,10 @@
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
 #include "NxBatterySession.h"
+#include "NxBatteryState.h"
 extern "C" QcomQrtr *sheng_qrtr_handle(void);
+extern "C" void nx_battery_channel_registered(void);
+extern "C" bool nx_touch_supply_ready(void);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -123,12 +126,26 @@ QcomGlink gGlink;
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // Owned exclusively by the ADSP thread, including GLINK callbacks.
 nx_battery::Session gNxBattery{};
+// Published once and retained for the lifetime of the kernel, including
+// after a failed start. No GLINK, PMIC, or IOKit calls with the lock held.
+IOLock *nxBatteryLock;
+nx_battery::Reading nxBatteryReading{};
+static_assert(nx_battery::Sample::Expired == 8 && nx_battery::Sample::Stopped == 9, "battery phase ABI");
+static_assert(nx_battery::Reading::maxAgeMs == nx_battery::Sample::validityMs, "battery lifetime");
+void nxStoreBattery(const nx_battery::Reading &value) {
+    IOLock *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    nxBatteryReading = value;
+    IOLockUnlock(lock);
+}
 uint64_t nxBatteryClock() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000;
 }
 bool nxBatteryTimed() { return gNxBattery.timed(); }
+void nxBatteryStopped() { nxStoreBattery({nx_battery::Sample::Stopped}); }
 #endif
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -631,8 +648,10 @@ void serviceGlink() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     gNxBattery.poll(gGlink, true);
     const auto &view = gNxBattery.report;
-    if (before != view.phase)
+    if (before != view.phase) {
+        nxStoreBattery(nx_battery::Reading::capture(view));
         IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
+    }
 #endif
     pumpSends();
     uint32_t up = 0;
@@ -880,6 +899,7 @@ int nxReleasePower() {
     return 0;
 }
 void nxStop() {
+    nxBatteryStopped();
     gGlinkStarted = false;
     const int rc = nxReleasePower();
     // The platform registers handlers for the life of the kernel. Keep
@@ -1036,8 +1056,14 @@ bool startGlink() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     unsigned adsp = 0, battery = 0;
     if (PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2 &&
-        PE_parse_boot_argn("battery", &battery, sizeof battery) && battery == 1) {
+        PE_parse_boot_argn("battery", &battery, sizeof battery) && (battery == 1 || battery == 2)) {
+        IOLock *lock = IOLockAlloc();
+        if (!lock) {fail(StGlink, -12); return false;}
+        __atomic_store_n(&nxBatteryLock, lock, __ATOMIC_RELEASE);
         const bool registered = gNxBattery.start(gGlink, sheng_qrtr_handle(), nxBatteryClock, adsp, battery);
+        nxStoreBattery(registered ? nx_battery::Reading::capture(gNxBattery.report)
+                                  : nx_battery::Reading{nx_battery::Sample::Stopped});
+        if (registered && battery == 2) nx_battery_channel_registered();
         IOLog("NXBAT registered=%u\n", unsigned(registered));
     }
 #endif
@@ -1129,6 +1155,32 @@ bool nxPreflight(bool active) {
     if (active && result[0] != 2) fail(result[0] <= -3 ? StRails : StFirmware, result[1]);
     return result[0] == 2;
 }
+
+// Only one active profile for the phone. In particular, TCS0 and TCS1
+// share IRQ_ENABLE and SPI 5. The two drivers cannot own them together.
+bool nxAdspIsolated() {
+    unsigned value = 0;
+    constexpr const char *disabled[] = {"wifi", "audio", "usb", "als", "sheng-video", "cam",
+        "board-clock", "platform-sleep", "cpufreq", "dpu-scanout", "memory-outside"};
+    for (const char *key : disabled)
+        if (!PE_parse_boot_argn(key, &value, sizeof value) || value) return false;
+    constexpr const char *conflicts[] = {"nx-dma", "nx-wcn-power", "nx-kiwi", "nx-acm", "nx-rails",
+        "nx-lfw", "nx-rsc-owner", "bluetooth", "fingerprint", "keyboard", "backlight", "gpu-pool", "dp"};
+    for (const char *key : conflicts)
+        if (PE_parse_boot_argn(key, &value, sizeof value) && value) return false;
+    if (!PE_parse_boot_argn("nx-touch", &value, sizeof value) || value != 2 ||
+        !PE_parse_boot_argn("battery", &value, sizeof value) || (value != 1 && value != 2)) return false;
+    return true;
+}
+bool nxWaitForTouch() {
+    // HID starts later in native_legacy_display_late_probe. Wait on the
+    // ADSP thread, never on the thread which must dispatch the HID probe.
+    for (unsigned i = 0; i < 150; ++i) {
+        if (nx_touch_supply_ready()) return true;
+        IOSleep(100);
+    }
+    return nx_touch_supply_ready();
+}
 #endif
 
 void adspThread(void *, wait_result_t) {
@@ -1144,6 +1196,7 @@ void adspThread(void *, wait_result_t) {
     }
     if (mode == 1) {nxSurvey(); return;}
     if (mode != 2) return;
+    if (!nxWaitForTouch()) {fail(StDoorbells, -60); return;}
     // Every subsequent exit is a failure, including GLINK setup, an
     // asynchronous fatal notification, or a failed proxy handover.
     struct StopOnExit { ~StopOnExit() {nxStop();} } stopOnExit;
@@ -1220,12 +1273,35 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+extern "C" uint64_t nx_battery_copy(nx_battery::Reading *out) {
+    IOLock *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) { *out = {}; return nxBatteryClock(); }
+    IOLockLock(lock);
+    *out = nxBatteryReading;
+    IOLockUnlock(lock);
+    const auto now = nxBatteryClock();
+    *out = out->fresh(now, nx_battery::Sample::validityMs);
+    return now;
+}
+
+extern "C" int nx_battery_text(char *buf, size_t bytes) {
+    nx_battery::Reading r{};
+    nx_battery_copy(&r);
+    if (r.status < 0)
+        return snprintf(buf, bytes, "phase=%u percent=%d usb=%d details=0", r.phase, r.percent, r.usb);
+    return snprintf(buf, bytes, "phase=%u percent=%d usb=%d details=1 status=%d uv=%d ua=%d decic=%d",
+                    r.phase, r.percent, r.usb, r.status, r.uv, r.ua, r.deciC);
+}
+#endif
+
 extern "C" void sheng_adsp_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || !mode || native_adsp_stats[0]) return;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (mode > 3) return;
     const bool clients = mode == 2;
+    if (clients && !nxAdspIsolated()) {fail(StDoorbells, -22); return;}
 #else
     const bool clients = true;
 #endif

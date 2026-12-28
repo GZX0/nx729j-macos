@@ -1,4 +1,4 @@
-"""Read-only Wi-Fi UFS tests. NX729J_WIFI_IMAGE optionally selects an A17 modem.img."""
+"""Read-only radio UFS tests. Optional A17 modem.img and bluetooth.img."""
 import ctypes as c
 import errno
 import hashlib
@@ -6,6 +6,7 @@ import io
 import os
 from pathlib import Path
 import runpy
+import struct
 import subprocess
 import sys
 import tempfile
@@ -38,7 +39,8 @@ class WifiStorage(unittest.TestCase):
         flags += ["-Wl,--export-all-symbols"] if os.name == "nt" else ["-fPIC"]
         subprocess.run([*compiler, "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
                         *flags, "-DNX729J_WCN=1", "-I", folder, "-I", pkg, pkg / "FatVolume.c",
-                        pkg / "NxWifiFirmware.c", ROOT / "tests/nx729j_wifi_storage_host.c", "-o", lib],
+                        pkg / "NxWifiFirmware.c", pkg / "NxBtFirmware.c",
+                        ROOT / "tests/nx729j_wifi_storage_host.c", "-o", lib],
                        cwd=folder, check=True, env=dict(os.environ, TMP=str(folder), TEMP=str(folder)))
         cls.api = api = c.CDLL(str(lib))
         if os.name == "nt":
@@ -81,6 +83,10 @@ class WifiStorage(unittest.TestCase):
             blocks = stream.seek(0, 2) // 4096
         self.api.storage_configure(first, blocks, fault, read, sha)
         data, size = c.c_void_p(1), c.c_size_t(123)
+        if part == "bluetooth":
+            self.assertEqual(self.api.storage_bluetooth(), expected)
+            self.assertEqual(self.api.storage_finish(None, 0), lookups)
+            return [size for size, _ in hashed]
         if part is None:
             result = self.api.nx_wifi_amss_stage(data, size)
         else:
@@ -96,6 +102,47 @@ class WifiStorage(unittest.TestCase):
         if not lookups:
             self.assertFalse(reads)
         return len(reads)
+
+    def test_bluetooth_mount(self):
+        tiny = FW["synthetic"]("amss20.bin", b"truncated")
+        for fail in (1, 2):
+            self.check(tiny, errno.ENOMEM, "bluetooth", fault=fail)
+        for fail in (3, 4, 5):
+            self.check(tiny, errno.ENXIO, "bluetooth", fault=fail, lookups=int(fail == 3))
+        self.check(tiny, errno.EIO, "bluetooth", fail_at=1)
+        self.check(tiny, errno.EIO, "bluetooth")
+        self.check(tiny, self.api.storage_type_error(), "bluetooth", first=MASK, blocks=2)
+        self.check(io.BytesIO(bytes(4096)), self.api.storage_type_error(), "bluetooth")
+
+    def test_hamilton_trimmed_volume(self):
+        # A17's GPT boundary is smaller than its FAT16 header. Keep both
+        # mirrors consistent except in the explicit corruption case.
+        image = bytearray(6 << 20)
+        struct.pack_into("<HBHBHHBH", image, 11, 4096, 4, 1, 2, 512, 0, 0xf8, 3)
+        struct.pack_into("<I", image, 32, 16384)
+        image[510:512] = b"\x55\xaa"
+        for start in (4096, 16384):
+            struct.pack_into("<HH", image, start, 0xfff8, 0xffff)
+        def test_disk(code, **kwargs):
+            self.check(io.BytesIO(image), code, "bluetooth", **kwargs)
+        malformed = self.api.storage_type_error()
+        test_disk(errno.EIO)  # mounted, no patch in the empty directory
+        test_disk(errno.ENOMEM, fault=2)  # second allocation is after mount
+        test_disk(errno.EIO, fail_at=7)
+        test_disk(malformed, flip=16)
+        test_disk(malformed, flip=16384 + 4)
+        test_disk(malformed, blocks=1535)
+        for cluster, link in ((383, 0xffff), (2, 383)):
+            for start in (4096, 16384):
+                struct.pack_into("<H", image, start + 2 * cluster, link)
+            test_disk(malformed)
+            for start in (4096, 16384):
+                struct.pack_into("<H", image, start + 2 * cluster, 0)
+
+    @unittest.skipUnless(os.environ.get("NX729J_BT_IMAGE"), "optional local A17 Bluetooth image")
+    def test_bluetooth_local(self):
+        with Path(os.environ["NX729J_BT_IMAGE"]).open("rb") as stream:
+            self.assertEqual(self.check(stream, 0, "bluetooth"), [220428, 9153])
 
     def test_before_io(self):
         stream = io.BytesIO(bytes(4096))

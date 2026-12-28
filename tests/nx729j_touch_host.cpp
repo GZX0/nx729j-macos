@@ -266,6 +266,8 @@ static void runCase(Scenario scenario, unsigned mode = 1, int hid = 0,
     hw.owner = owner;
     hw.conflict = conflict;
     nxtouch::rscState = 0; // a fresh simulated boot
+    nxtouch::supplyReady = 0;
+    CHECK(!nx_touch_supply_ready());
     nx_wcn_rails = scenario == LegacyWifi ? nullptr : nxRails;
     sm8550_apps_smmu_lock = scenario == NoLock ? nullptr : tryLock;
     sm8550_apps_smmu_unlock = scenario == NoUnlock ? nullptr : unlock;
@@ -330,8 +332,10 @@ int main() {
     CHECK(!hw.triggered && !hw.raised && !hw.versions);
     runCase(Partial);
     CHECK(hw.triggered && !hw.ready && !hw.raised && !hw.versions);
+    CHECK(!nx_touch_supply_ready());
     runCase(WrongIC);
     CHECK(hw.infos == 2 && !hw.events && !hw.acks && !hw.updates);
+    CHECK(!nx_touch_supply_ready());
     for (unsigned mode = 1; mode <= 2; ++mode) {
         runCase(Normal, mode, -5);
         CHECK(!hw.ioOn && !hw.triggered);
@@ -342,6 +346,7 @@ int main() {
         runCase(ScreenOff, mode);
         CHECK(hw.acks == 2 && !hw.updates && hw.cancelAt == 1);
         runCase(Normal, mode);
+        CHECK(nx_touch_supply_ready());
         CHECK(nx_touch_stats[0] == (mode == 2 ? 11u : 9u));
         CHECK(hw.acks == 2 && hw.updates == 2 && hw.cancelAt == 3 && nx_touch_stats[6] == 2);
         CHECK(hw.polling);

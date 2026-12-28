@@ -2,6 +2,7 @@
 // No drivers or hardware. The real QRTR and GLINK C cores carry synthetic
 // service announcements, QMI messages and PMIC GETs in memory.
 #include "../package/NxBatterySession.h"
+#include "../package/NxBatteryState.h"
 #include <assert.h>
 #include <string.h>
 
@@ -332,6 +333,20 @@ struct Integration : Registry {
         property(4, 5099); property(0, 1, true); property(0, 3);
         property(7, 3980000); property(9, -120000); property(12, 2325);
         assert(live.report.phase == Sample::Complete);
+        auto r = Reading::capture(live.report);
+        assert(r.publishable() && r.usb && !r.charging() && r.percent == 50);
+        assert(r.millivolts() == 3980 && r.milliamps() == -120 && r.deciC == 233);
+        assert(r.fresh(r.sampledMs + Sample::validityMs - 1, Sample::validityMs).publishable());
+        const auto old = r.fresh(r.sampledMs + Sample::validityMs, Sample::validityMs);
+        assert(!old.publishable() && old.phase == Sample::Expired && old.percent == -1 && old.usb == -1);
+        r.status = 1; r.ua = 38000; r.uv = 8900000;
+        assert(r.publishable() && r.charging() && r.milliamps() == 38 && r.millivolts() == 8900);
+        r.usb = 0;
+        assert(!r.publishable());
+        r.status = 0;
+        assert(!r.publishable());
+        r.status = 2; r.percent = 0;
+        assert(r.publishable() && !r.charging());
     }
 };
 void integrationTests() {
@@ -350,6 +365,7 @@ void integrationTests() {
     assert(!qcom_glink_send(&s.remote, s.pmic, reply, sizeof reply));
     s.pump();
     assert(s.live.report.phase == Sample::Complete && s.live.report.usbOnline == 1);
+    assert(!Reading::capture(s.live.report).publishable());
     tick += 2 * Sample::refreshMs;
     s.pump();
     assert(s.gets == 2 && s.live.report.status == -1 && s.live.report.charging == -1);

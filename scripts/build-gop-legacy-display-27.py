@@ -609,7 +609,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
                     # GPU power, GMU and the Metal accelerator publication (gpu-power, gpu-metal), as on iPadOS 17.
                     ('GpuPowerProbe', tuple(x for d in ('drivers/Adreno740', 'kits/ArmSmmu4K', 'kits/AdrenoFirmware', 'kits/AdrenoPM4',
                                                         'kits/Sm8550Platform') for x in ('-I', str(ROOT / d))))]:
-    if MACOS and stem in ('AdspProbe', 'BatteryProbe'):
+    if MACOS and stem in ('AdspProbe', 'BatteryProbe', 'GpuMemoryPool'):
         extra += ('-DNX729J_ADSP=1',)
     if MACOS and stem == 'WifiProbe':
         extra += ('-DNX729J_ACM=1',)
@@ -618,6 +618,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     board_objects.append(board_dir / (stem + '.o'))
 for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
+    if MACOS and stem == 'ShengBattery':
+        extra += ('-DNX729J_ADSP=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
@@ -684,6 +686,8 @@ compile_c(KITS / 'AdspFirmware.c', board_dir / 'AdspFirmware.o', 'bsd/DEVELOPMEN
           extra=('-DNX729J_WCN=1',) if MACOS else ())
 board_objects.append(board_dir / 'AdspFirmware.o')
 if MACOS:
+    compile_c(KITS / 'NxBtFirmware.c', board_dir / 'NxBtFirmware.o', extra=('-Oz',))
+    board_objects.append(board_dir / 'NxBtFirmware.o')
     compile_c(KITS / 'NxWifiFirmware.c', board_dir / 'NxWifiFirmware.o', extra=('-Oz',))
     board_objects.append(board_dir / 'NxWifiFirmware.o')
     compile_c(KITS / 'NxWifiLinux.c', board_dir / 'NxWifiLinux.o', 'bsd/DEVELOPMENT/kern_exec.o.json',
@@ -1154,7 +1158,8 @@ if MACOS:
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h',
-                                        'NxBatteryRead.h', 'NxBatteryProbe.h',
+                                        'NxBatteryRead.h', 'NxBatteryProbe.h', 'NxBatteryState.h', 'NxPowerSource.inc',
+                                        'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtStorage.h', 'NxBtSession.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',

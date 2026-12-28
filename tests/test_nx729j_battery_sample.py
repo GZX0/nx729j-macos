@@ -12,6 +12,35 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 
 @unittest.skipUnless(CXX, "a C++17 compiler is required for battery tests")
 class BatterySample(unittest.TestCase):
+    def test_probe_registration(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            temp = Path(folder)
+            for header in ("IOKit/IOService.h", "libkern/OSKextLib.h", "mach/kmod.h", "pexpert/pexpert.h"):
+                (temp / header).parent.mkdir()
+                (temp / header).touch()
+            exe = temp / ("probe.exe" if os.name == "nt" else "probe")
+            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            subprocess.run([*compiler, "-std=c++17", "-O2", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
+                            "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-I", temp, "-I", ROOT / "package",
+                            ROOT / "tests/nx729j_battery_probe.cpp", "-o", exe], check=True, cwd=folder,
+                           env=dict(os.environ, TMP=folder, TEMP=folder))
+            for failure in range(3):
+                with self.subTest(failure=failure):
+                    subprocess.run([exe, str(failure)], timeout=10, check=True)
+
+    def test_power_source(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            temp = Path(folder)
+            (temp / "kern").mkdir()
+            (temp / "kern/thread.h").write_text("// host thread functions provided by the fixture\n")
+            exe = temp / ("power.exe" if os.name == "nt" else "power")
+            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            subprocess.run([*compiler, "-std=c++17", "-O2", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
+                            "-UNDEBUG", "-Wall", "-Wextra", "-Werror", "-I", temp, "-I", ROOT / "package",
+                            ROOT / "tests/nx729j_power_source.cpp", "-o", exe], check=True, cwd=folder,
+                           env=dict(os.environ, TMP=folder, TEMP=folder))
+            subprocess.run([exe], timeout=10, check=True)
+
     def test_notifier_and_sample(self):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
