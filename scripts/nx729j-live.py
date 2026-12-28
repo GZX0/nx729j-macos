@@ -49,6 +49,7 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
+    "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
     "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
 }
 _SAMPLE = re.compile(
@@ -65,9 +66,13 @@ def battery_report(data, mode):
     if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
         raise ValueError(message)
     lines = data.removesuffix(b"\n").split(b"\n")
-    if mode == "current":
-        if len(lines) != 2 or not re.fullmatch(rb"[0-4]", lines[0]) or not _SAMPLE.fullmatch(lines[1]):
+    if mode in ("current", "service"):
+        service = mode == "service"
+        if (len(lines) != (3 if service else 2) or not re.fullmatch(rb"[0-4]", lines[0]) or
+                (service and not re.fullmatch(rb"[0-5]", lines[1])) or not _SAMPLE.fullmatch(lines[-1])):
             raise ValueError(message)
+        if service:
+            lines[1] = b"publish=" + lines[1]
         return "start=" + b" ".join(lines).decode("ascii")
     if len(lines) > 64:
         raise ValueError(message)

@@ -52,7 +52,41 @@ class WifiImage(unittest.TestCase):
                 main(argv + (["--native-hidpi"] if native else []))
                 self.assertEqual(calls, [((Path("r5.img"), Path("xnu"), Path("out.img"), False),
                                           dict(battery="online", keystore=True, ssh_on_boot=True,
-                                               kernel_sha256="a" * 64, native_hidpi=native))])
+                                               kernel_sha256="a" * 64, native_hidpi=native, simple_menu=False))])
+
+    def test_simple_menu_preserves_exact_selected_args(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        for online in (False, True):
+            with self.subTest(online=online):
+                expected = pack["edit_r5_menu"](base, battery="online" if online else None,
+                                                native_hidpi=True, ssh_on_boot=True)
+                expected = tomllib.loads(expected.decode())
+                result = pack["simple_r5_menu"](base, online=online)
+                self.assertLessEqual(len(result), pack["CLUSTER"])
+                cfg = tomllib.loads(result.decode())
+                normal, shutdown = cfg["entry"]
+                self.assertEqual(normal, dict(expected["entry"][4 if online else 1], title="macOS", id="xnu"))
+                self.assertEqual(shutdown, expected["entry"][-1])
+                self.assertEqual([e["title"] for e in cfg["entry"]], ["macOS", "Power off"])
+                self.assertEqual(cfg["boot"], expected["boot"])
+                self.assertEqual(cfg["boot"]["timeout"], -1)
+                self.assertNotIn("reset", result.decode())
+                self.assertNotIn("confirm", result.decode())
+                self.assertNotIn("nx-batt-ps", result.decode())
+                self.assertEqual("nx-co=1" in normal["args"].split(), online)
+                self.assertEqual(len(normal["args"]), 1000 if online else 975)
+        with self.assertRaisesRegex(ValueError, "unexpected R5 menu"):
+            pack["simple_r5_menu"](base.replace(b"cam=0", b"cam=1"), online=True)
+
+    def test_simple_menu_command(self):
+        main = pack["main"]
+        with patch.dict(main.__globals__) as globals_:
+            calls = []
+            globals_["build"] = lambda *args, **kwargs: calls.append(kwargs)
+            main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu",
+                  "--battery", "online"])
+            self.assertEqual(calls, [dict(battery="online", keystore=False, ssh_on_boot=True,
+                                          kernel_sha256=None, native_hidpi=True, simple_menu=True)])
 
     def test_native_hidpi_only_changes_display_and_networked_1x_fallback(self):
         raw = r5_source_menu()

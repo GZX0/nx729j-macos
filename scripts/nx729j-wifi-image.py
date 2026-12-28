@@ -3,7 +3,7 @@
 
 Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
    or: python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho out.img
-       --battery online --keystore --ssh-on-boot --native-hidpi
+       --battery online --ssh-on-boot --native-hidpi --simple-menu
 Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
 """
@@ -350,6 +350,34 @@ def native_hidpi_menu(source):
     return text.encode("ascii")
 
 
+def simple_r5_menu(source, *, online):
+    """Ship just the selected native macOS entry and the original shutdown action."""
+    # Start from the digest-checked R5 base and the same tested boot arguments.
+    # 'online' only arms an administrator request. It cannot launch ADSP at boot.
+    full = edit_r5_menu(source, battery="online" if online else None, ssh_on_boot=True,
+                        native_hidpi=True)
+    cfg = tomllib.loads(full.decode("ascii"))
+    entries = cfg["entry"]
+    selected = next(e for e in entries if e["id"] == ("battery" if online else "record"))
+    desktop = dict(selected, id="xnu", title="macOS")
+    off = entries[-1]
+    required = {"nx-panel=4", "offline-legacy-unit-scale=2", "data-persist=2", "nx-touch=2",
+                "wifi=5", "enable-jobs=com.openssh.sshd", "usb=0", "cam=0", "buttons=2"}
+    required.update({"adsp=2", "nx-co=1", "battery=2", "als=0"} if online else {"adsp=0"})
+    require(desktop["type"] == "xnu" and required <= set(desktop["args"].split()) and
+            off == {"id": "shutdown", "title": "Power off", "type": "action", "action": "shutdown"} and
+            cfg["boot"] == {"timeout": -1, "fallback_timeout": 120, "default": "shutdown"} and
+            cfg["kits"] == {"autoload": False}, "unexpected simple menu profile")
+    cfg["entry"] = [desktop, off]
+    text = full.split(b"[[entry]]", 1)[0].decode("ascii")
+    for entry in cfg["entry"]:
+        text += "[[entry]]\n" + "".join(f'{k}="{v}"\n' for k, v in entry.items())
+    require(tomllib.loads(text) == cfg and len(text) <= CLUSTER and "reset" not in text and
+            "nx-batt-ps" not in text and "offline-key-events" not in text,
+            "invalid simple menu")
+    return text.encode("ascii")
+
+
 def edit_r5_menu(source, *, battery=None, keystore=False, ssh_on_boot=False, native_hidpi=False):
     """Extend only the original R5 menu, preserving numbering and shutdown."""
     require(sha(source) == R5_MENU_SHA, "unexpected R5 menu")
@@ -505,12 +533,14 @@ def encode(header, prefix, dtb, raw):
 
 
 def build(source, kernel_file, output=None, test_only=False, *, battery=None, ssh_on_boot=False,
-          keystore=False, kernel_sha256=None, native_hidpi=False):
+          keystore=False, kernel_sha256=None, native_hidpi=False, simple_menu=False):
     require(output is None or not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output is None or output.name == "rep-test-only.img",
             "test images require rep-test-only.img")
     require(source.stat().st_size <= check["BOOT_LIMIT"], "oversize boot image")
     from_r5 = sha(source.read_bytes()) == R5_SHA
+    require(not simple_menu or (from_r5 and ssh_on_boot and native_hidpi and not keystore and
+            battery in (None, "online")), "simple menu requires native R5 SSH and no offline tests")
     require(not keystore or from_r5, "KeyStore requires the original R5 image")
     require(not (from_r5 and test_only), "R5 requires the full kernel checks")
     header, arm, dtb = repack["read_image"](source, R5_SHA if from_r5 else BASE_SHA)
@@ -541,7 +571,9 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
     if native_hidpi:
         require(not test_only, "native HiDPI requires the full kernel checks")
         check_native_hidpi_kernel(kernel)
-    if from_r5:
+    if simple_menu:
+        menu = simple_r5_menu(menu, online=battery == "online")
+    elif from_r5:
         menu = edit_r5_menu(menu, battery=battery, keystore=keystore, ssh_on_boot=ssh_on_boot,
                             native_hidpi=native_hidpi)
     else:
@@ -596,6 +628,8 @@ def main(argv=None):
     parser.add_argument("--keystore", action="store_true", help="add a separate AppleKeyStore test on the R5 base")
     parser.add_argument("--native-hidpi", action="store_true",
                         help="use native 2480x1116 landscape with 2x and 1x networked desktops on R5")
+    parser.add_argument("--simple-menu", action="store_true",
+                        help="only macOS and Power off, with --native-hidpi --ssh-on-boot and optional --battery online")
     parser.add_argument("--ssh-on-boot", action="store_true",
                         help="enable Remote Login on the R5 desktop, online battery and KeyStore entries")
     parser.add_argument("--battery", choices=BATTERY_MODES,
@@ -604,7 +638,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
           ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256,
-          native_hidpi=args.native_hidpi)
+          native_hidpi=args.native_hidpi, simple_menu=args.simple_menu)
 
 
 if __name__ == "__main__":

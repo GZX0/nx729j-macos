@@ -67,7 +67,7 @@ class Adsp(unittest.TestCase):
                      block("void adspThread(", "}  // namespace"),
                      source[source.index('static int launchAdsp('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
-            # Feed the real fifth entry to the C++ admission checks. No image,
+            # Feed the actual online entry to the C++ admission checks. No image,
             # firmware file, account data or live network is needed.
             fixture = runpy.run_path(str(ROOT / "tests/test_nx729j_wifi_image.py"))
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
@@ -79,7 +79,14 @@ class Adsp(unittest.TestCase):
                                                            ssh_on_boot=native, keystore=native)
                     entries = tomllib.loads(menu.decode())["entry"]
                     self.assertEqual(entries[4]["id"], "battery")
-                    args = entries[4]["args"].split()
+                    online_args = entries[4]["args"]
+                    if native:
+                        compact = fixture["pack"]["simple_r5_menu"](r5, online=True)
+                        desktop, off = tomllib.loads(compact.decode())["entry"]
+                        self.assertEqual(off["action"], "shutdown")
+                        self.assertEqual(desktop["args"], online_args)
+                        online_args = desktop["args"]
+                    args = online_args.split()
                     self.assertIn("adsp=2", args)
                     self.assertIn("nx-panel=4" if native else "nx-panel=3", args)
                     self.assertIn("adsp=0", entries[1]["args"].split())

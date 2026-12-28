@@ -394,6 +394,8 @@ class BatteryReports(unittest.TestCase):
         for mode, query, data, expected in (
             ("current", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
              b"3\n" + self.sample, b"start=3 " + self.sample),
+            ("service", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
+             b"3\n2\n" + self.sample, b"start=3 publish=2 " + self.sample),
             ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
              self.row[self.row.index(b"seq="):]),
         ):
@@ -422,6 +424,9 @@ class BatteryReports(unittest.TestCase):
         for data in (b"4\nprivate", b"5\n" + self.sample, b"1\n" + self.sample.replace(b"83", b"101")):
             with self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 read(data, "current")
+        for prefix in (b"1\n", b"3\n6\n", b"5\n0\n", b"3\nprivate\n", b"3\n0\n0\n"):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                read(prefix + self.sample, "service")
 
     def test_only_fixed_read_queries_are_allowed(self):
         with patch("subprocess.run") as run:

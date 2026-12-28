@@ -1,5 +1,27 @@
 # NX729J 构建与诊断
 
+## 日常镜像的两项菜单
+
+原版 R5 启动包与本机 Data 匹配的新内核在本地组合。菜单只保留 **macOS** 和 **Power off**。使用音量键选择，电源键确认。沿用手动等待和默认关机策略。没有数据初始化、旧分辨率、备用固件或单独的诊断入口。
+
+```sh
+python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho nx729j-macos.img \
+  --kernel-sha256 "$KERNEL_SHA256" --native-hidpi --ssh-on-boot --battery online --simple-menu
+python scripts/check-nx729j-boot.py nx729j-macos.img
+```
+
+唯一的系统项采用 2480×1116 横屏、2× 缩放请求、直触、实体按键、WCN7850 和 SSH 自启。配合下文登录脚本选择实际 2× 模式。带 `--battery online` 时复用原来第 5 项的参数，DSP 和电池发布都要单独手动启动。省略这组选项可生成不启用 DSP 的回退包，菜单完全相同。两种组合都不启用独立 KeyStore 试验或 USB 控制器。菜单变化只需要重新打包，内核可以复用。下文涉及多项编号的说明仅适用于旧版完整测试菜单。
+
+### 硬件控制版本
+
+[84d6c6a](https://github.com/GZX0/nx729j-macos/commit/84d6c6aef498d64fb836c88b4b32b67af3fbcc52) 单独识别显示 AHB 自动门控。进入 DSI 事务前，若只有 [MDP 正在发帧](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl_hw_cmn.c#L1871-L1885)，最多等待 340 次、每次 50 微秒。每次重查时钟及总线状态，遇到其他占用或错误就退出，不改时钟。操作步骤见下文硬件测试。
+
+在手机上经 SSH 执行 `sudo sh scripts/nx729j-hardware.sh port`，对比电脑直连和接扩展坞时的 `peer`、`src`、`eusb` 和 `rep`。命令只读取 PM8550B，不给 VBUS 加电或启动 xHCI。USB-C 数据角色需要 UCSI 提供同一代、前后一致的状态。仅有 CC 或电源信息不能证明 USB 主机可用。
+
+`sysctl -n kern.nxalt` 只看 PMIC 通道已经收到的端口 0 通知。参照 [SM8550 Alt Mode 协议](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/pmic_glink_altmode.c)，记录方向、SVID、mux、引脚和 HPD。不发送订阅或应答，也不驱动 AUX。通道未开启为 `offline`，尚未收到通知为 `no-events`，超过 30 秒的旧通知为 `expired`。这些状态均不能排除接有显示器。
+
+电池测试先读 `sysctl kern.nxbat_start kern.nxbat kern.nxbat_publish`。只有按下文联网流程启动 ADSP，且电量、USB、状态、电压、电流和温度六项均可信时，发布状态才会变成 1。此时可按需执行 `sudo sysctl -w kern.nxbat_publish=1`，状态 2 表示等待不同采样轮次，3 表示已发布。用 `pmset -g batt` 对照实测。执行 `sudo sysctl -w kern.nxbat_publish=0` 可撤回电源服务，状态 4 表示撤回中，5 表示本轮结束。该操作不调节充电参数。若测试中断，同一两项菜单重进 macOS 后立即读 `sysctl -n kern.nxprevbat`。
+
 ## 原生横屏、硬件亮度与 Type-C
 
 原 R5 的第 2 项在手机上报告 `/chosen/display-scale=2`。CoreGraphics 返回 1760×792 像素、1760×792 点，AppKit 的 backingScaleFactor 为 1。仅凭启动参数无法确认实际缩放。新菜单将所有横屏项改成 2480×1116，按 [RM692H0 的 157×71 mm 面板尺寸](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0005-drm-panel-rm692e5-add-nx729j-rm692h0-support.patch#L394-L395)发布约 400 DPI。触控沿用原来的坐标轴和归一化范围。新参数须在真机复核。
@@ -329,10 +351,11 @@ python scripts/nx729j-wifi-image.py wifi5-io80211-power.img nx729j.macho battery
 3. **尚未完成硬件验证。** 首次启动前须核对 XO、LPASS 到内存的带宽请求和 PDC6 看门狗。只有在设备所有者确认风险后才由管理员手动运行 `sudo sysctl -w kern.nxbat_start=1`。此操作可能造成掉线或黑屏。随后重复第 2 步的只读查询，间隔约 15 秒核对读数。
 4. 如掉线，直接重启至**同一镜像第 2 项**，经 SSH 运行 `sysctl -n kern.nxprevbat`。该接口只导出上次测试的数值记录。[日志代码](../package/BootLog.c)在 `log=1 log-audio=1 battery=2` 时使用已有的 UFS 日志预留区，约每 2 秒记录一次，最多 64 条，覆盖约 128 秒。过早停机或写入未完成时可能没有记录。再启动一次带 `log=1` 的项会替换上轮快照。
 
-在电脑上也可直接用[在线工具](../scripts/nx729j-live.py)读取当前启动状态和电量（`current`），或在回到第 2 项后读取上轮记录（`previous`）。两条命令均只读，无需管理员权限，既不会启动 DSP，也不会显示启动标识或完整日志。已配置主机密钥验证及免交互登录时，可将连接参数换为 `--ssh USER@HOST`。
+在电脑上可用[在线工具](../scripts/nx729j-live.py)读取当前启动状态和电量（`current`），新版内核还可同时查看电源服务状态（`service`）。若测试中断，重新进入 macOS 后立即读取上轮记录（`previous`）。三条命令均只读，无需管理员权限，既不会启动 DSP，也不会显示启动标识或完整日志。已配置主机密钥验证及免交互登录时，可将连接参数换为 `--ssh USER@HOST`。
 
 ```sh
 python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --battery current
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --battery service
 python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --battery previous
 ```
 
