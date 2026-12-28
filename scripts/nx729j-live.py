@@ -47,6 +47,52 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
           ("en0", "active", "ipv4", "ipv6"))
 
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
+BATTERY_QUERIES = {
+    "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
+    "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
+}
+_SAMPLE = re.compile(
+    rb"phase=(?:[0-9]|1[01]) percent=(?:-1|[0-9]{1,2}|100) usb=(?:-1|[01]) "
+    rb"details=(?:0|1 status=[0-4] uv=[1-9][0-9]{0,9} ua=-?[0-9]{1,10} decic=-?[0-9]{1,10})")
+_PREVIOUS = re.compile(
+    rb"\[adsp nxbat\] boot=([0-9a-f]{16}) (seq=([0-9]{1,10}) t=[0-9]{1,10} "
+    rb"st=-?[0-9]{1,10} err=-?[0-9]{1,10} qrtr=-?[0-9]{1,10}) (.+)")
+
+
+def battery_report(data, mode):
+    """Only emit cached readings. Withhold the boot ID and reject mixed runs."""
+    message = "Unexpected battery report. Raw output withheld."
+    if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
+        raise ValueError(message)
+    lines = data.removesuffix(b"\n").split(b"\n")
+    if mode == "current":
+        if len(lines) != 2 or not re.fullmatch(rb"[0-4]", lines[0]) or not _SAMPLE.fullmatch(lines[1]):
+            raise ValueError(message)
+        return "start=" + b" ".join(lines).decode("ascii")
+    if len(lines) > 64:
+        raise ValueError(message)
+    boot, last, readings = None, -1, []
+    for row in lines:
+        m = _PREVIOUS.fullmatch(row)
+        if not m or not _SAMPLE.fullmatch(m[4]) or (boot and m[1] != boot) or int(m[3]) <= last:
+            raise ValueError(message)
+        boot, last = m[1], int(m[3])
+        readings.append(m[2] + b" " + m[4])
+    return b"\n".join(readings).decode("ascii")
+
+
+def report_query(wifi, wifi_link, battery, board_report=False):
+    if sum((wifi, wifi_link, battery is not None, board_report)) > 1:
+        raise ValueError("Request one report per connection.")
+    if battery is not None:
+        if battery not in BATTERY_QUERIES:
+            raise ValueError("Unknown battery report.")
+        return BATTERY_QUERIES[battery]
+    if board_report:
+        return "/usr/sbin/sysctl -n kern.rm8"
+    return WIFI_LINK_QUERY if wifi_link else WIFI_QUERY if wifi else None
+
+
 # WifiProbe.cpp emits these rows in order every 30 s, suppressing repeats.
 # Only pass selected numbers to SSH. Other lines can include peer addresses,
 # network names and control session identifiers. Keep the last two intervals
@@ -182,13 +228,14 @@ def command(host):
             "-o", "ConnectTimeout=30", host, "/bin/sh -s"]
 
 
-def collect(host=None, *, wifi=False, wifi_link=False):
-    if wifi and wifi_link:
-        raise ValueError("Request one report per connection.")
-    probe = WIFI_LINK_QUERY + "\n" if wifi_link else WIFI_QUERY + "\n" if wifi else PROBE
+def collect(host=None, *, wifi=False, wifi_link=False, battery=None):
+    query = report_query(wifi, wifi_link, battery)
+    probe = query + "\n" if query else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL if wifi_link else None,
+                          stderr=subprocess.DEVNULL if wifi_link or battery else None,
                           check=True, timeout=90 if host else 30)
+    if battery:
+        return battery_report(proc.stdout, battery)
     if wifi_link:
         return wifi_link_report(proc.stdout)
     if wifi:
@@ -268,10 +315,9 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
     return row + b"\n"
 
 
-def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False):
+def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False, battery=None):
     """Pin one session to the verified key. Reports request one fixed command."""
-    if sum((board_report, wifi, wifi_link)) > 1:
-        raise ValueError("Request one report per connection.")
+    query = report_query(wifi, wifi_link, battery, board_report)
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
@@ -285,7 +331,7 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
                    "VerifyHostKeyDNS=no", "UpdateHostKeys=no", "ClearAllForwardings=yes",
                    "ForwardAgent=no", "ForwardX11=no",
                    "ConnectTimeout=10" if via_usbmux is not None else "ConnectTimeout=30")
-        report_only = board_report or wifi or wifi_link
+        report_only = query is not None
         args = ["ssh", "-F", "none", "-4", "-T" if report_only else "-t"]
         if via_usbmux is not None:
             args.extend(["-p", str(via_usbmux), "-o", "NoHostAuthenticationForLocalhost=no"])
@@ -295,13 +341,15 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            query = WIFI_LINK_QUERY if wifi_link else WIFI_QUERY if wifi else "/usr/sbin/sysctl -n kern.rm8"
-            quiet = {"stderr": subprocess.DEVNULL} if wifi_link else {}
+            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or battery else {}
             result = subprocess.run([*args, "-n", target, query],
                                     cwd=known.parent, stdout=subprocess.PIPE,
                                     timeout=90 if via_usbmux is not None else 120, **quiet)
             if result.returncode:
                 return result.returncode
+            if battery:
+                print(battery_report(result.stdout, battery))
+                return 0
             if wifi or wifi_link:
                 print(wifi_link_report(result.stdout) if wifi_link else wifi_report(result.stdout))
                 return 0
@@ -330,6 +378,8 @@ def main(argv=None):
                         help="only read WCN7850 counters (kern.wcn) and exit, without opening a shell prompt")
     report.add_argument("--wifi-link", action="store_true",
                         help="read up to two recent numeric link, DMA, interrupt and worker samples")
+    report.add_argument("--battery", choices=tuple(BATTERY_QUERIES),
+                        help="read cached battery values or previous boot records without starting the DSP")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
@@ -337,14 +387,15 @@ def main(argv=None):
         parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
     if args.connect is not None:
         try:
-            return connect(args.connect, args.fingerprint, args.via_usbmux, wifi=args.wifi, wifi_link=args.wifi_link)
+            return connect(args.connect, args.fingerprint, args.via_usbmux,
+                           wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             link = "USBMux forward" if args.via_usbmux is not None else "LAN"
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
-        print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link))
+        print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 

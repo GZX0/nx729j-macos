@@ -386,6 +386,54 @@ class ForwardedUsbMux(unittest.TestCase):
         self.assertFalse(files[0].parent.exists())
 
 
+class BatteryReports(unittest.TestCase):
+    sample = b"phase=6 percent=83 usb=1 details=1 status=2 uv=7829200 ua=-300500 decic=293"
+    row = b"[adsp nxbat] boot=0000000000abcdef seq=1 t=2 st=10 err=-22 qrtr=3 " + sample
+
+    def test_read_only_commands_in_both_login_modes(self):
+        for mode, query, data, expected in (
+            ("current", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
+             b"3\n" + self.sample, b"start=3 " + self.sample),
+            ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
+             self.row[self.row.index(b"seq="):]),
+        ):
+            with patch("subprocess.run") as run:
+                run.return_value.stdout = data + b"\n"
+                self.assertEqual(live["collect"](TARGET, battery=mode), expected.decode())
+                self.assertEqual(run.call_args.kwargs["input"], query.encode() + b"\n")
+                self.assertEqual(run.call_count, 1)
+            with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as captured:
+                run.side_effect = [subprocess.CompletedProcess([], 0, reply) for reply in (ROW, KEYGEN, data)]
+                args = ["--connect", TARGET, "--fingerprint", PRINT, "--battery", mode]
+                self.assertEqual(live["main"](args), 0)
+                self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
+                self.assertEqual(captured.getvalue(), expected.decode() + "\n")
+
+    def test_reject_unexpected_output_or_mixed_boot_ids(self):
+        read = live["battery_report"]
+        self.assertEqual(read(b"1\nphase=0 percent=-1 usb=-1 details=0\n", "current"),
+                         "start=1 phase=0 percent=-1 usb=-1 details=0")
+        rows = [self.row.replace(b"seq=1 ", f"seq={i} ".encode()) for i in range(65)]
+        self.assertEqual(len(read(b"\n".join(rows[:64]), "previous").splitlines()), 64)
+        for data in (b"", self.row + b"\nprivate", self.row + b"\n" + self.row,
+                     rows[0] + b"\n" + rows[1].replace(b"abcdef", b"123456"), b"\n".join(rows)):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                read(data, "previous")
+        for data in (b"4\nprivate", b"5\n" + self.sample, b"1\n" + self.sample.replace(b"83", b"101")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                read(data, "current")
+
+    def test_only_fixed_read_queries_are_allowed(self):
+        with patch("subprocess.run") as run:
+            for args in (dict(battery="start"), dict(battery="current", wifi=True),
+                         dict(battery="previous", wifi_link=True)):
+                with self.assertRaises(ValueError):
+                    live["collect"](TARGET, **args)
+                with self.assertRaises(ValueError):
+                    live["connect"](TARGET, PRINT, **args)
+            run.assert_not_called()
+
+
 class LiveProbe(unittest.TestCase):
     def test_existing_verified_login_only(self):
         for bad in ("-oProxyCommand=foo", "root@-x", "a b", "user@host;echo", "a\nb"):
