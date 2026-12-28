@@ -124,7 +124,7 @@ struct Pair {
         }
     }
 
-    void open(unsigned intents = 1) {
+    void open(unsigned intents = 1, uint64_t (*now)() = nullptr) {
         qcom_glink_init(&host, toDsp.view(), toHost.view(), nullptr, nullptr);
         qcom_glink_init(&dsp, toHost.view(), toDsp.view(), nullptr, nullptr);
         assert(probe.capacity == -1 && probe.online == -1);
@@ -135,7 +135,7 @@ struct Pair {
                     assert(!inactive.start(host, adsp, battery));
                     assert(host.next_lcid == 1);
                 }
-        assert(probe.start(host, 2, 1));
+        assert(probe.start(host, 2, 1, now));
         assert(!probe.start(host, 2, 1) && host.next_lcid == 2);
         run();
         assert(host.version_agreed && dsp.version_agreed && !host.channel[0].initiator);
@@ -148,7 +148,7 @@ struct Pair {
         assert(channel->up && host.channel[0].up);
     }
 
-    void send(const uint8_t (&data)[24], unsigned length = bytes) {
+    template<size_t N> void send(const uint8_t (&data)[N], unsigned length = N) {
         const unsigned before = host.rx_data;
         assert(length <= sizeof data);
         assert(qcom_glink_send(&dsp, channel, data, length) == QcomGlinkOk);
@@ -170,6 +170,44 @@ struct Pair {
         assert(!host.channel[0].up);
     }
 };
+
+void passiveAltMode() {
+    Pair pair{};
+    assert(!strcmp(pair.probe.alt.state(0), "offline"));
+    pair.open(1, []() -> uint64_t { return 19; });
+    const auto &alt = pair.probe.alt;
+    assert(!strcmp(alt.state(19), "no-events"));
+    // Port 0, reversed, 4 lanes, Pin C, HPD high + IRQ, header SVID=DP.
+    uint8_t wire[32] = {0x0c,0x80,0,0, 2,0,0,0, 0x16,0,0x01,0xff,
+                        0,1,2,0, 0,0,0,0, 0xc3};
+    pair.send(wire, 31);
+    const unsigned bad[] = {0,4,8,10,12,14,20};
+    for (unsigned i : bad) {
+        wire[i] ^= 0x20;
+        pair.send(wire);
+        wire[i] ^= 0x20;
+    }
+    assert(!alt.events && !alt.fresh(19));
+    pair.send(wire);
+    assert(alt.events == 1 && alt.fresh(19) && !strcmp(alt.state(19), "dp"));
+    assert(alt.mux == 2 && alt.pin == 3 && alt.orientation == 1 && alt.svid == 0xff01 && alt.hpd && alt.irq);
+    assert(!alt.fresh(18) && alt.fresh(19 + nx_alt::Sample::freshnessMs - 1));
+    assert(!strcmp(alt.state(19 + nx_alt::Sample::freshnessMs), "expired"));
+    pair.send(capacityReply); // Still completes the GET that was outstanding.
+    wire[13] = 0; wire[14] = 3; wire[20] = 4;
+    pair.send(wire);
+    assert(alt.events == 2 && alt.orientation == 0 && alt.pin == 4 && !alt.hpd && !alt.irq);
+    wire[13] = 0xff; wire[14] = 0; wire[20] = 0xc3;
+    pair.send(wire);
+    assert(!strcmp(alt.state(19), "disconnected") && alt.orientation == 2 && !alt.hpd && !alt.irq && !alt.pin);
+    wire[10] = wire[11] = 0; wire[13] = 1; wire[14] = 1; wire[18] = 1; wire[19] = 0xff;
+    pair.send(wire);
+    assert(!strcmp(alt.state(19), "usb") && !alt.svid && !alt.hpd && !alt.pin);
+    pair.send(usbReply);
+    assert(pair.probe.capacity == 50 && pair.probe.online == 1 && pair.dsp.rx_data == 2);
+    pair.close();
+    assert(!alt.listening && !alt.fresh(19) && !strcmp(alt.state(19), "offline"));
+}
 
 void exchange(bool online) {
     Pair pair{};
@@ -278,5 +316,6 @@ int main() {
     assert(reply(Query::UsbOnline, message, bytes, &value) && value == 1);
     exchange(false);
     exchange(true);
+    passiveAltMode();
     interrupted();
 }

@@ -2423,16 +2423,17 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
         mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
-        port = nx_port_live::sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
-            return br_read8(observer.va, &arb, apid, reg, out);
-        });
+        port = nx_port_live::connectedSample([](uint32_t *generation, uint32_t *status) {
+            return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
+        }, [&] {
+            return nx_port_live::sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
+                return br_read8(observer.va, &arb, apid, reg, out);
+            });
+        }, sheng_dp_is_active && sheng_dp_is_active());
     }
     release(observer);
     release(config);
     release(core);
-    uint32_t gen = 0, state = 0;
-    const bool valid = qcom_ucsi_connection && qcom_ucsi_connection(&gen, &state);
-    nx_port_live::link(port, valid, state, sheng_dp_is_active && sheng_dp_is_active());
     return nx_port_live::format(text, capacity, port, snprintf);
 }
 

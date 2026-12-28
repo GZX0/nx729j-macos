@@ -57,6 +57,7 @@ sysctl() {
     case "$2" in
         kern.nxprobe=1|kern.nxprobe=2) ;;
         kern.nxtypec) echo 'typec st=2' ;;
+        kern.nxalt) echo 'alt=unknown' ;;
         kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=5 writes=$writes rx=22/4 gcc=1" ;;
         kern.nxbright=*)
             echo "$2" >&2
@@ -76,6 +77,8 @@ writes=0
                                env=dict(os.environ, base=str(base), level=str(level), gate=gate, bad=str(bad)),
                                capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
+            if action in ("port", "cached"):
+                self.assertIn("alt=unknown", r.stdout)
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              ["kern.nxbright=" + command] if command else [])
         for action in ("port", "panel", "cached"):

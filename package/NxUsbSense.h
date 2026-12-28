@@ -64,8 +64,10 @@ struct SenseChannels {
 // owner bits 0 and 1 show whether EE0 owns the REVID and Type-C write
 // channels respectively. Reading does not require write ownership.
 template<class Read>
-[[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr) {
+[[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr,
+                              uint8_t *sourceStatus = nullptr) {
     using namespace sense_detail;
+    if (sourceStatus) *sourceStatus = 0;
     Sense result{};
     result.state = -1;
     if (!layout(a)) return result;
@@ -94,7 +96,7 @@ template<class Read>
         kind = (uint32_t(type) << 8) | subtype;
         return true;
     };
-    uint8_t sink = 0, sm = 0, misc = 0;
+    uint8_t sink = 0, sm = 0, misc = 0, source = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         uint32_t id, kind;
         if (!identity(rev, id) || (pass && result.model != id)) return result;
@@ -105,13 +107,18 @@ template<class Read>
         if (kind != typeC) { result.state = -6; return result; }
         // Bracket the sink and voltage indications with the attach and
         // role register. Stop on any change, never retry a failed IO.
-        uint8_t before = 0, after = 0, rp = 0, voltage = 0;
+        // Only the interactive port reader requests SRC_STATUS. Keep the
+        // boot, VBUS and Wi-Fi paths' access lists and seven-word ABI intact.
+        uint8_t before = 0, after = 0, rp = 0, voltage = 0, rd = 0;
         if (!byte(tc, 0x0b, before) || (pass && before != misc) ||
             !byte(tc, 0x06, rp) || (pass && rp != sink) ||
+            (sourceStatus && (before & 0x59) == 0x49 &&
+             (!byte(tc, 0x08, rd) || (pass && rd != source))) ||
             !byte(tc, 0x0a, voltage) || (pass && voltage != sm) ||
             !byte(tc, 0x0b, after) || before != after ||
             !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
         sink = rp;
+        source = rd;
         sm = voltage;
         misc = after;
     }
@@ -128,6 +135,7 @@ template<class Read>
     result.sm = sm;
     result.misc = misc;
     result.state = 2;
+    if (sourceStatus) *sourceStatus = source;
     return result;
 }
 

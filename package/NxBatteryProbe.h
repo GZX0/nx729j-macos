@@ -3,6 +3,7 @@
 // this object. Receiving a reply never queues a send from a GLINK callback.
 #pragma once
 #include "NxBatteryRead.h"
+#include "NxAltMode.h"
 #include "QcomGlink.h"
 
 namespace nx_battery {
@@ -13,10 +14,12 @@ struct Probe {
     int capacity = -1, online = -1;
     int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     bool connected() const { return channel && channel->up; }
+    nx_alt::Sample alt{};
 
-    bool start(QcomGlink &link, unsigned adsp, unsigned battery) {
+    bool start(QcomGlink &link, unsigned adsp, unsigned battery, uint64_t (*now)() = nullptr) {
         if (adsp != 2 || (battery != 1 && battery != 2) || phase != Off || link.broken) return false;
         periodic = battery == 2;
+        altClock = now;
         const QcomGlinkClient client = {state, receive};
         channel = qcom_glink_channel(&link, "PMIC_RTR_ADSP_APPS", 1024, 4, storage, &client, this, 0);
         phase = channel ? Opening : Stopped;
@@ -51,17 +54,27 @@ struct Probe {
     }
 
 private:
+    uint64_t (*altClock)() = nullptr;
     bool periodic = false;
     Query detailQuery = Query::Status;
     QcomGlinkChannel *channel = nullptr;
     uint8_t storage[4 * 1024] = {};
     static void state(void *context, QcomGlinkChannel *, int up) {
         Probe &self = *static_cast<Probe *>(context);
-        if (!up) self.phase = Stopped;
-        else if (up && self.phase == Opening) self.phase = NeedCapacity;
+        if (!up) {
+            self.phase = Stopped;
+            self.alt.listening = false;
+        } else if (self.phase == Opening) {
+            self.phase = NeedCapacity;
+            self.alt.listening = self.altClock != nullptr;
+        }
     }
     static void receive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
         Probe &self = *static_cast<Probe *>(context);
+        if (length == 32 && self.alt.listening && self.phase != Stopped) {
+            self.alt.observe(data, length, self.altClock());
+            return;
+        }
         uint32_t value = 0;
         if (self.phase == WaitCapacity && reply(Query::Capacity, data, length, &value)) {
             self.capacity = int(value);

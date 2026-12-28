@@ -8,6 +8,7 @@ struct Model {
     uint32_t r[128]{}, first=0, second=0, gccValue=1;
     unsigned ccFault=0, reads=0, ccReads=0, changes=0, pushes=0;
     unsigned level=1023, readCount=0, corruptOn=0;
+    unsigned frameWaits=0, releaseAt=0;
     bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false;
     Model() {
         r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
@@ -22,7 +23,14 @@ struct Model {
         return off==0x9000 ? 0x80000000 : 1;
     }
     uint32_t rd(Reg reg) { ++reads; return r[reg/4]; }
-    void wait(unsigned) {}
+    void wait(unsigned us) {
+        if (us!=50) return;
+        assert(!changes);
+        if (++frameWaits==releaseAt) {
+            r[regStatus/4]=0;
+            r[regLanes/4]=0x1f0f;
+        }
+    }
     void wr(Reg reg, uint32_t v) {
         ++changes;
         switch (reg) {
@@ -108,6 +116,21 @@ int main() {
     }
     // Other DISPCC branches do not share the GCC hardware gating rule.
     assert(!running(0x80000003));
+    Model frame; Session bounded;
+    frame.gccValue=0x80000003;
+    frame.r[regStatus/4]=4; frame.r[regLanes/4]=0x1f00;
+    assert(bounded.step(frame,0)==EBUSY && frame.frameWaits==340 && !frame.changes && !bounded.stopped);
+    frame.releaseAt=345;
+    assert(!bounded.step(frame,0) && frame.frameWaits==345 && bounded.base==1023 && !bounded.writes);
+    const uint32_t notFrame[]={1,2,5,0x10,0x80000004};
+    for (auto busy:notFrame) {
+        Model f;
+        f.r[regStatus/4]=busy;
+        assert(!acquireIdle(f,snap) && !f.frameWaits && !f.changes);
+    }
+    Model ulps;
+    ulps.r[regStatus/4]=4; ulps.r[regLanes/4]=0xf00;
+    assert(!acquireIdle(ulps,snap) && !ulps.frameWaits && !ulps.changes);
     struct Fault { Reg reg; uint32_t value; };
     const Fault bad[]={{regVersion,0},{regCtrl,0x1f7},{regTrig,0},{regDma,0x80000000},
         {regTpg,1},{regIrq,2},{regIrq,error},{regStatus,4},{regFifo,0x400},{regPhy,1},

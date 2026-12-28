@@ -70,17 +70,27 @@ class Adsp(unittest.TestCase):
             # Feed the real fifth entry to the C++ admission checks. No image,
             # firmware file, account data or live network is needed.
             fixture = runpy.run_path(str(ROOT / "tests/test_nx729j_wifi_image.py"))
-            menu = fixture["pack"]["edit_menu"](fixture["r5_source_menu"](), revision=5, battery="online")
-            args = tomllib.loads(menu.decode())["entry"][4]["args"].split()
-            rows = []
-            for token in args:
-                key, _, value = token.partition("=")
-                if value.isdecimal():
-                    rows.append(f'if (!strcmp(key, "{key}")) {{ *out = {value}; return true; }}')
-            (Path(folder) / "OnlineArgs.inc").write_text("\n".join(rows), encoding="ascii")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt", "QcomQmp"))
-            run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
+            r5 = fixture["pack"]["edit_menu"](fixture["r5_source_menu"](), revision=5)
+            for native in (False, True):
+                with self.subTest(native=native):
+                    menu = fixture["pack"]["edit_r5_menu"](r5, battery="online", native_hidpi=native,
+                                                           ssh_on_boot=native, keystore=native)
+                    entries = tomllib.loads(menu.decode())["entry"]
+                    self.assertEqual(entries[4]["id"], "battery")
+                    args = entries[4]["args"].split()
+                    self.assertIn("adsp=2", args)
+                    self.assertIn("nx-panel=4" if native else "nx-panel=3", args)
+                    self.assertIn("adsp=0", entries[1]["args"].split())
+                    self.assertNotIn("nx-batt-ps=1", args)
+                    rows = []
+                    for token in args:
+                        key, _, value = token.partition("=")
+                        if value.isdecimal():
+                            rows.append(f'if (!strcmp(key, "{key}")) {{ *out = {value}; return true; }}')
+                    (Path(folder) / "OnlineArgs.inc").write_text("\n".join(rows), encoding="ascii")
+                    run("nx729j_adsp_survey", 1, extra=("-Wno-unused-const-variable",))
 
     def test_power(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")

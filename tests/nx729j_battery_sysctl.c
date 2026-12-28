@@ -70,6 +70,7 @@ static int capture(struct sysctl_req *req, const char *out, size_t size) {
 }
 
 static int (*nx_battery_request)(int);
+static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_OUT capture
@@ -134,6 +135,45 @@ static void test_start(void) {
     }
 }
 
+static unsigned source_reads, source_writes;
+static int publish(int action) {
+    if (action == -1) { ++source_reads; return 1; }
+    assert(!uid && (action == 0 || action == 1));
+    ++source_writes;
+    return action == 0 ? 0 : -EAGAIN;
+}
+
+static void test_publish(void) {
+    assert(nxbat_publish.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxbat_publish.format, "I"));
+    struct sysctl_req read = {0};
+    assert(run(&nxbat_publish, &read) == ENOTSUP);
+    nx_battery_publish = publish;
+    uid = 501;
+    assert(run(&nxbat_publish, &read) == 0 && read.old_value == 1);
+    int value = 1;
+    struct sysctl_req write = {.newptr = &value, .newlen = sizeof value};
+    assert(run(&nxbat_publish, &write) == EPERM);
+    assert(source_reads == 1 && !source_writes);
+    uid = 0;
+    write.newlen++;
+    assert(run(&nxbat_publish, &write) == EINVAL);
+    write.newlen = sizeof value;
+    write.copy_error = EFAULT;
+    assert(run(&nxbat_publish, &write) == EFAULT);
+    write.copy_error = 0;
+    const int invalid[] = {INT_MIN, -1, 2, INT_MAX};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        value = invalid[i];
+        assert(run(&nxbat_publish, &write) == EINVAL);
+    }
+    assert(!source_writes);
+    value = 1;
+    assert(run(&nxbat_publish, &write) == EAGAIN && source_writes == 1);
+    value = 0;
+    assert(run(&nxbat_publish, &write) == 0 && source_writes == 2);
+}
+
 static void check_previous(int length, int copy_error, int expected) {
     struct sysctl_req read = {.copy_error = copy_error};
     prev = (struct previous){.length = length};
@@ -169,6 +209,7 @@ static void test_previous(void) {
 
 int main(void) {
     test_start();
+    test_publish();
     test_previous();
     return 0;
 }

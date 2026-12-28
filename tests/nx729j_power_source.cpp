@@ -1,5 +1,6 @@
 // Exercise the actual publication loop with a synthetic clock and powerd sink.
 #include <assert.h>
+#include <errno.h>
 #include <stdint.h>
 #include <string.h>
 #include "NxBatteryState.h"
@@ -9,10 +10,25 @@ using wait_result_t = int;
 constexpr int KERN_SUCCESS = 0;
 static int ticks, attached, notifications, registrations, withdrawals, releases;
 static bool silent, stale, delayed;
+static int manualState, classes, cancelAt;
+static bool failLoad, failThread, loseWhenAttaching;
+static uint64_t age;
 static Reading current{};
-uint64_t nx_battery_copy(Reading *out) { *out = current; return current.sampledMs; }
+uint64_t nx_battery_copy(Reading *out) { *out = current; return current.sampledMs + age; }
+extern "C" int nx_battery_request(int start) { assert(!start); return manualState; }
+extern "C" bool nx_register_battery_class() {
+    assert(ticks == 4 && ++classes == 1);
+    return !failLoad;
+}
+extern "C" int nx_battery_publish(int);
 void IOSleep(int ms) {
     assert(ms == 1000 && ++ticks <= 120);
+    if (ticks == cancelAt) {
+        assert(nx_battery_publish(-1) == (registrations ? 3 : 2));
+        assert(nx_battery_publish(1) == -EALREADY);
+        assert(!nx_battery_publish(0) && nx_battery_publish(-1) == 4);
+        return;
+    }
     if (silent) return;
     if (delayed) {
         // Both calls see fresh samples but the first expires before the second.
@@ -38,7 +54,11 @@ void IOSleep(int ms) {
 }
 void thread_set_thread_name(thread_t, const char *) {}
 thread_t current_thread() { return nullptr; }
-int kernel_thread_start(void (*run)(void *, int), void *ctx, thread_t *) { run(ctx, 0); return 0; }
+int kernel_thread_start(void (*run)(void *, int), void *ctx, thread_t *) {
+    if (failThread) return 1;
+    run(ctx, 0);
+    return 0;
+}
 void thread_deallocate(thread_t) {}
 struct IOService { static void *getPlatform() { return nullptr; } };
 struct OSSymbol {
@@ -63,7 +83,11 @@ constexpr bool kOSBooleanTrue = true, kOSBooleanFalse = false;
 #define OSTypeAlloc(x) ([]() -> x * { static x service; return &service; }())
 struct IOPMPowerSource {
     bool init() { return true; }
-    bool attach(void *) { assert(ticks == 4); ++attached; return true; }
+    bool attach(void *) {
+        assert(ticks == 4); ++attached;
+        if (loseWhenAttaching) current = {9};
+        return true;
+    }
     void setBatteryInstalled(bool v) { assert(v); }
     void setExternalConnected(bool v) { assert(v == (ticks != 9)); }
     void setIsCharging(bool v) { assert(v == (ticks == 6)); }
@@ -81,7 +105,10 @@ struct IOPMPowerSource {
     }
     void updateStatus() { assert(ticks == 4 || ticks == 6 || ticks == 9); ++notifications; }
     void registerService() { assert(notifications == 1 && ticks == 4); ++registrations; }
-    void terminate() { assert(ticks == (stale ? 9 : 10)); ++withdrawals; }
+    void terminate() {
+        assert(ticks == (loseWhenAttaching ? 4 : cancelAt ? cancelAt : stale ? 9 : 10));
+        ++withdrawals;
+    }
     void release() { ++releases; }
 };
 #include "NxPowerSource.inc"
@@ -100,4 +127,41 @@ int main() {
     stale = true;
     nx_power_source_start();
     assert(ticks == 9 && registrations == 1 && notifications == 2 && withdrawals == 1 && releases == 1);
+    assert(!classes && nx_battery_publish(-1) == 0);
+    current = {6, 49, 1, 1, 8900000, 38000, 242, 50};
+    for (int state = 0; state <= 4; ++state) {
+        if (state == 3) continue;
+        manualState = state;
+        assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
+    }
+    manualState = 3;
+    for (unsigned phase = 0; phase <= 11; ++phase) {
+        if (phase == 6) continue;
+        current.phase = phase;
+        assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
+    }
+    current.phase = 6; current.usb = 0;
+    assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
+    current.usb = 1; age = Reading::maxAgeMs;
+    assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
+    age = 0;
+    assert(nx_battery_publish(0) == -EALREADY && nx_battery_publish(2) == -EINVAL);
+    assert(nx_battery_publish(-1) == 1 && !classes);
+    for (unsigned kind = 0; kind < 6; ++kind) {
+        // Each case starts with a fresh boot. No second worker in a session.
+        nx_publish::state = 0;
+        ticks = attached = notifications = registrations = withdrawals = releases = classes = 0;
+        current = {6, 49, 1, 1, 8900000, 38000, 242, 0};
+        stale = false;
+        failThread = kind == 0;
+        failLoad = kind == 1;
+        cancelAt = kind == 2 ? 1 : kind == 3 ? 5 : 0;
+        loseWhenAttaching = kind == 4;
+        assert(nx_battery_publish(1) == (failThread ? -ENOMEM : 0));
+        assert(nx_battery_publish(-1) == 5 && nx_battery_publish(1) == -EALREADY);
+        assert(classes == int(kind != 0 && kind != 2));
+        assert(attached == int(kind >= 3) && withdrawals == attached && releases == attached);
+        assert(registrations == int(kind == 3 || kind == 5));
+        assert(notifications == (kind == 3 ? 1 : kind == 5 ? 3 : 0));
+    }
 }

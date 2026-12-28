@@ -13,6 +13,7 @@ bool is(const char *s, const char *expected) { return !strcmp(s, expected); }
 // R5 development notes, reports/nx729j-usb-linux-comparison.md. The PD
 // and USB partner states below are synthetic, not hardware observations.
 constexpr nx_usb::Sense pc{2, 0x5147, 0x02ae, 2, 2, 0x19, 0xa9};
+constexpr nx_usb::Sense otg{2, 0x5147, 0x02ae, 2, 0, 0x20, 0x6b};
 constexpr uint32_t usb = (1u << 19) | (1u << 21), source = 1u << 20;
 
 void unplugAndReplug() {
@@ -20,7 +21,7 @@ void unplugAndReplug() {
     assert(s.state == 2 && s.attach == Status::Attached);
     assert(is(s.cc, "cc1") && is(s.power, "sink") && is(s.vbus, "present"));
     assert(is(s.dp, "unknown") && is(s.data, "unknown"));
-    link(s, true, usb | (1u << 29), false);
+    link(s, true, usb | (1u << 29) | (5u << 16), false);
     assert(is(s.data, "device") && is(s.dp, "inactive"));
     auto reverse = pc;
     reverse.misc |= 2;
@@ -30,10 +31,10 @@ void unplugAndReplug() {
     assert(s.attach == Status::Detached && is(s.vbus, "absent"));
     link(s, true, usb | (2u << 29), false); // stale UCSI response
     assert(is(s.cc, "none") && is(s.power, "none") && is(s.data, "none"));
-    s = decode({2, 0x5147, 0x02ae, 2, 0, 0x20, 0x6b});
+    s = decode(otg, 4);
     assert(is(s.power, "source") && is(s.vbus, "present") && is(s.cc, "cc2"));
     assert(is(s.data, "unknown"));
-    link(s, true, usb | source | (4u << 29), false);
+    link(s, true, usb | source | (4u << 29) | (1u << 16), false);
     assert(is(s.data, "host"));
     link(s, false, usb | source | (4u << 29), false);
     assert(is(s.data, "unknown") && !s.ucsiValid && !s.ucsi);
@@ -52,6 +53,40 @@ void partners() {
             link(s, true, v, false);
             assert(is(s.data, "unknown"));
         }
+    }
+    for (unsigned mode = 0; mode < 8; ++mode) {
+        auto sink = decode(pc), src = decode(otg, 8);
+        const auto st = usb | (mode << 16);
+        link(sink, true, st | (2u << 29), false);
+        link(src, true, st | source | (1u << 29), false);
+        assert(is(sink.data, mode == 3 ? "host" : "unknown"));
+        assert(is(src.data, mode == 3 ? "device" : "unknown"));
+        link(src, true, st | source | (2u << 29), false);
+        assert(is(src.data, mode && mode <= 5 ? "host" : "unknown"));
+        link(src, true, st | source | (2u << 29) | 0x8000, false);
+        assert(is(src.data, "unknown"));
+    }
+    for (unsigned v = 0; v < 256; ++v) {
+        auto s = decode(otg, uint8_t(v));
+        link(s, true, usb | source | (1u << 16) | (2u << 29), false);
+        const auto peer = v & ~0x20u;
+        assert(is(s.data, peer == 4 || peer == 8 ? "host" : "unknown"));
+        assert(is(s.peer, peer == 4 ? "rd-ra" : peer == 8 ? "rd-open" : peer == 1 ? "audio" :
+                    peer == 2 ? "ra-open" : peer == 16 ? "debug" : "unknown"));
+    }
+    auto waiting = otg;
+    waiting.misc &= ~32u;
+    auto unpowered = decode(waiting, 8);
+    link(unpowered, true, usb | source | (1u << 16) | (2u << 29), false);
+    assert(is(unpowered.data, "unknown"));
+    for (unsigned fault = 0; fault < 5; ++fault) {
+        bool sampled = false;
+        const auto role = connectedSample([&](uint32_t *g, uint32_t *v) {
+            *g = 99 + (fault == 1 && sampled);
+            *v = usb | (3u << 16) | (2u << 29) | (fault == 2 && sampled);
+            return !(fault == 3 && !sampled) && !(fault == 4 && sampled);
+        }, [&] { sampled = true; return decode(pc); }, false);
+        assert(sampled && role.ucsiValid == !fault && is(role.data, fault ? "unknown" : "host"));
     }
 }
 
@@ -90,9 +125,74 @@ void output() {
     assert(n > 0 && unsigned(n) == strlen(text));
     assert(strstr(text, "attached=yes cc=cc1 power=sink vbus=present data=unknown dp=unknown"));
     assert(strstr(text, "model=5147 kind=02ae sink=02 sm=19 misc=a9"));
+    assert(strstr(text, "peer=rp-3 src=00 eusb=unknown"));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
     assert(nx_port_live::format(nullptr, 0, s, snprintf) < 0);
+}
+
+void repeater() {
+    uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{};
+    const br_arbiter a{core, cnfg, 0};
+    core[0] = 0x70000001;
+    core[BR_FEATURES / 4] = 768;
+    core[BR_APID_MAP / 4] = 0x170100;
+    core[BR_APID_MAP / 4 + 767] = 0x1072b00;
+    core[BR_APID_MAP / 4 + 9] = 0x7fd00;
+    unsigned calls = 0, change = 0, remap = 0;
+    uint8_t regs[] = {0x0b,0x0e,0x80,0x80,0x40,0x40};
+    auto read = [&](int apid, uint8_t offset, uint8_t *value) {
+        const unsigned step = calls++;
+        assert(step < 32);
+        if (step < 18) {
+            constexpr uint8_t off[] = {4,5,4,5,11,6,8,10,11};
+            constexpr uint8_t bytes[] = {0x51,0x47,2,0xae,0x6b,0,8,0x20,0x6b};
+            assert(apid == (step % 9 < 2 ? 0 : 767) && offset == off[step % 9]);
+            *value = bytes[step % 9];
+        } else {
+            constexpr uint8_t off[] = {4,5,8,0x46,0xe8,0xed,11};
+            const unsigned slot = (step - 18) % 7;
+            assert(apid == (slot == 6 ? 767 : 9) && offset == off[slot]);
+            *value = slot == 6 ? 0x6b : regs[slot];
+        }
+        if (change == calls) *value ^= 1;
+        if (remap == calls) cnfg[9] = 3;
+        return 0;
+    };
+    auto take = [&]() { calls = 0; return sample(a, read); };
+    auto s = take();
+    assert(calls == 32 && is(s.peer, "rd-open") && s.src == 8 && is(s.repeater.state, "forced"));
+    assert(is(s.data, "unknown")); // Rp/Rd and 19.2MHz settings alone cannot establish data role
+    char text[256]{};
+    assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
+    assert(strstr(text, "peer=rd-open src=08 eusb=forced rep=0b0e/80/80/40/40"));
+    regs[5] = 0;
+    assert(is(take().repeater.state, "mixed"));
+    regs[4] = 0;
+    assert(is(take().repeater.state, "unforced"));
+    regs[2] = 0;
+    assert(is(take().repeater.state, "not-ready"));
+    regs[3] = 0;
+    assert(is(take().repeater.state, "off"));
+    regs[2] = 0xff;
+    assert(is(take().repeater.state, "invalid"));
+    regs[2] = regs[3] = 0x80;
+    cnfg[9] = 1;
+    assert(is(take().repeater.state, "foreign") && calls == 18);
+    cnfg[9] = 0;
+    core[BR_APID_MAP / 4 + 10] = 0x7fd00;
+    assert(is(take().repeater.state, "unmapped") && calls == 18);
+    core[BR_APID_MAP / 4 + 10] = 0;
+    change = 16;
+    assert(take().state == -7 && calls == 16); // SRC_STATUS changed
+    change = 20;
+    assert(is(take().repeater.state, "type") && calls == 20);
+    change = 32;
+    assert(take().state == -7); // CC changed
+    change = 31;
+    assert(is(take().repeater.state, "changed"));
+    change = 0; remap = 21;
+    assert(is(take().repeater.state, "changed") && calls == 21);
 }
 
 void live() {
@@ -131,6 +231,7 @@ int main() {
     partners();
     invalid();
     output();
+    repeater();
     live();
     return 0;
 }

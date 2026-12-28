@@ -895,11 +895,13 @@ static int unixnu_require_root(const struct sysctl_req *req) {
 extern int nx_panel_step(int) __attribute__((weak_import));
 extern int nx_panel_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_port_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 #include "NxHardwareControls.h"
 #endif
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern int nx_battery_request(int) __attribute__((weak_import));
+extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
@@ -917,6 +919,23 @@ static int nx_battery_start SYSCTL_HANDLER_ARGS {
 static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off, 1 armed, 2 claiming, 3 launched, 4 blocked)";
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_start, "I", d_nx_bat_start);
+
+static int nx_battery_source SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!nx_battery_publish) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = nx_battery_publish(-1);
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 0 && value != 1) return EINVAL;
+  const int rc = nx_battery_publish(value);
+  return rc < 0 ? -rc : rc;
+}
+static const char d_nx_bat_publish[] BDE_DC = "Online NX729J battery service (0 off, 1 ready, 2 starting, 3 live, 4 withdrawing, 5 ended)";
+SYSCTL_PROC(_kern, OID_AUTO, nxbat_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_source, "I", d_nx_bat_publish);
 
 // Never export an unfiltered log or allocate a large buffer on the kernel stack.
 static int nx_battery_prev SYSCTL_HANDLER_ARGS {

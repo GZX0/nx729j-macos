@@ -132,6 +132,7 @@ nx_battery::Session gNxBattery{};
 // after a failed start. No GLINK, PMIC, or IOKit calls with the lock held.
 IOLock *nxBatteryLock;
 nx_battery::Reading nxBatteryReading{};
+nx_alt::Sample nxAltReading{};
 static_assert(nx_battery::Sample::Expired == 8 && nx_battery::Sample::Stopped == 9, "battery phase ABI");
 static_assert(nx_battery::Reading::maxAgeMs == nx_battery::Sample::validityMs, "battery lifetime");
 void nxStoreBattery(const nx_battery::Reading &value) {
@@ -139,6 +140,8 @@ void nxStoreBattery(const nx_battery::Reading &value) {
     if (!lock) return;
     IOLockLock(lock);
     nxBatteryReading = value;
+    nxAltReading = gNxBattery.altMode();
+    if (value.phase == nx_battery::Sample::Stopped) nxAltReading.listening = false;
     IOLockUnlock(lock);
 }
 uint64_t nxBatteryClock() {
@@ -644,14 +647,17 @@ void serviceGlink() {
     }
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const auto before = gNxBattery.report.phase;
+    const auto previousAlt = gNxBattery.altMode();
     gNxBattery.poll(gGlink, false);
 #endif
     qcom_glink_poll(&gGlink);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     gNxBattery.poll(gGlink, true);
     const auto &view = gNxBattery.report;
-    if (before != view.phase) {
+    const auto alt = gNxBattery.altMode();
+    if (before != view.phase || previousAlt.events != alt.events || previousAlt.listening != alt.listening)
         nxStoreBattery(nx_battery::Reading::capture(view));
+    if (before != view.phase) {
         IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
     }
 #endif
@@ -1285,6 +1291,23 @@ extern "C" uint64_t nx_battery_copy(nx_battery::Reading *out) {
     const auto now = nxBatteryClock();
     *out = out->fresh(now, nx_battery::Sample::validityMs);
     return now;
+}
+
+extern "C" int nx_altmode_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return 0;
+    nx_alt::Sample s{};
+    if (IOLock *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        s = nxAltReading;
+        IOLockUnlock(lock);
+    }
+    const uint64_t now = nxBatteryClock();
+    if (!s.fresh(now))
+        return snprintf(buf, bytes, "alt=%s port=0 events=%u", s.state(now), s.events);
+    const char *orientation = s.orientation == 0 ? "normal" : s.orientation == 1 ? "reverse" : "none";
+    return snprintf(buf, bytes, "alt=%s port=0 events=%u age_ms=%u orientation=%s svid=%04x mux=%u pin=%u hpd=%u irq=%u",
+                    s.state(now), s.events, unsigned(now - s.received), orientation, unsigned(s.svid),
+                    unsigned(s.mux), unsigned(s.pin), unsigned(s.hpd), unsigned(s.irq));
 }
 
 extern "C" int nx_battery_text(char *buf, size_t bytes) {

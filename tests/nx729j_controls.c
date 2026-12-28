@@ -45,6 +45,13 @@ static int port(char *s,unsigned cap) {
 static int (*nx_panel_step)(int);
 static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
+static int (*nx_altmode_text)(char *, size_t);
+static int alt(char *s, size_t cap) {
+    assert(cap == 512);
+    if (shortReport) return shortReport;
+    memcpy(s,"alt=unknown",11);
+    return 11;
+}
 #define strlcpy copy_string
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_OUT capture
@@ -64,10 +71,17 @@ int main(void) {
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;
+    assert(run(nxalt,&read)==ENOTSUP);
+    nx_altmode_text=alt;
+    assert(run(nxalt,&write)==EPERM && !run(nxalt,&read) && !strcmp(output,"alt=unknown"));
+    shortReport=512;
+    assert(run(nxalt,&read)==EOVERFLOW && !steps && !panelReads && !portReads);
+    shortReport=0;
     assert(!run(nxprobe,&read) && !run(nxbright,&read));
     assert(run(nxprobe,&write)==EPERM && run(nxbright,&write)==EPERM);
     assert(run(nxpanel,&read)==ENOENT && run(nxtypec,&read)==ENOENT);
     uid=0;
+    assert(run(nxalt,&write)==EPERM);
     assert(run(nxpanel,&write)==EPERM && run(nxtypec,&write)==EPERM);
     write.newlen=1;
     assert(run(nxbright,&write)==EINVAL && run(nxprobe,&write)==EINVAL);

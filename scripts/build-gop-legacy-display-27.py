@@ -1162,7 +1162,7 @@ if MACOS:
                                         'NxBatteryRead.h', 'NxBatteryProbe.h', 'NxBatteryState.h', 'NxPowerSource.inc',
                                         'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtStorage.h', 'NxBtSession.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
-                                        'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h',
+                                        'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxAltMode.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

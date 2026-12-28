@@ -6,6 +6,14 @@
 #include "NxUsbSense.h"
 
 namespace nx_port_live {
+// PM8550B on the NX729J. Only a fact about the repeater's current
+// configuration, never a claim on the PHY or proof of a data role.
+struct Repeater {
+    const char *state = "unknown";
+    uint32_t kind = 0;
+    uint8_t ok = 0, enable = 0, force = 0, value = 0;
+};
+
 // state=2 only means that the PMIC sample was stable. Unknown readings are
 // deliberately distinct from no cable, no VBUS, and an idle display engine.
 struct Status {
@@ -17,6 +25,9 @@ struct Status {
     const char *vbus = "unknown";
     const char *data = "unknown";
     const char *dp = "unknown";
+    const char *peer = "unknown";
+    uint8_t src = 0;
+    Repeater repeater{};
     bool ucsiValid = false;
     uint32_t ucsi = 0;
 };
@@ -25,7 +36,7 @@ struct Status {
 // 376-441. Report the PMIC CC indication, not the state of the USB/DP mux.
 // The full NX729J Linux tree uses GPIO11 for mux orientation. We do not
 // configure that pin or assume its firmware pinmux here.
-inline Status decode(const nx_usb::Sense &s) {
+inline Status decode(const nx_usb::Sense &s, uint8_t src = 0) {
     Status r{};
     r.raw = s;
     r.state = s.state;
@@ -37,7 +48,7 @@ inline Status decode(const nx_usb::Sense &s) {
     }
     if (nx_usb::portSignal(s) == nx_usb::PortSignal::Safe0V) {
         r.attach = Status::Detached;
-        r.cc = r.power = r.data = "none";
+        r.cc = r.power = r.data = r.peer = "none";
         r.vbus = "absent";
         return r;
     }
@@ -55,7 +66,71 @@ inline Status decode(const nx_usb::Sense &s) {
     // VBUS_DETECT is not a voltage measurement or authorization to source.
     if (s.misc & detected) r.vbus = "present";
     else if ((s.sm & 0xe0) == 0xc0) r.vbus = "absent";
+    if (s.misc & source) {
+        // Linux v6.18 qcom_pmic_typec_port.c:35-42,390-415. SRC_HIGH_BATT
+        // is independent. Do not turn an accessory or ambiguous bits into Rd.
+        r.src = src;
+        switch (src & ~0x20u) {
+        case 8: r.peer = "rd-open"; break;
+        case 4: r.peer = "rd-ra"; break;
+        case 2: r.peer = "ra-open"; break;
+        case 1: r.peer = "audio"; break;
+        case 16: r.peer = "debug"; break;
+        }
+    } else {
+        r.peer = s.sink == 8 ? "rp-default" : s.sink == 4 ? "rp-1p5" : "rp-3";
+    }
     return r;
+}
+
+// KFCheems sm8550-nubia-nx729j.dts:936,1163 -> pm8550b.dtsi phy@fd00.
+// BOOT.MXF.2.5.1@c60ac2f1 hw_module_type.h:46,549 (INTERFACE:EUSB_REPEATER).
+// Linux v6.18 phy-qcom-eusb2-repeater.c checks RPTR_OK and distinguishes
+// host's forced 19.2 MHz from device mode, which clears both force bits.
+// The setting can survive disconnect. Never infer a negotiated role from it.
+template<class Read>
+inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::SenseChannels &cc, Read read) {
+    using namespace nx_usb::sense_detail;
+    constexpr unsigned page = 0x7fd;
+    Channel rep{};
+    auto &out = s.repeater;
+    if (!layout(arb) || !rep.find(arb, page)) { out.state = "unmapped"; return; }
+    if ((rep.owner & 7u) != arb.ee) { out.state = "foreign"; return; }
+    auto byte = [&](const Channel &ch, uint8_t reg, uint8_t &value) {
+        if (!layout(arb) || !cc.port.valid(arb) || !cc.revision.valid(arb) || !rep.valid(arb)) return false;
+        const int rc = read(ch.apid, reg, &value);
+        if (rc) out.state = rc == 1 ? "timeout" : "error";
+        return !rc;
+    };
+    out.state = "changed";
+    Repeater last{};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        uint8_t type = 0, sub = 0, misc = 0;
+        if (!byte(rep, 4, type) || !byte(rep, 5, sub)) return;
+        out.kind = (uint32_t(type) << 8) | sub;
+        if (out.kind != 0x0b0e) { out.state = "type"; return; }
+        Repeater t{};
+        if (!byte(rep, 8, t.ok) || !byte(rep, 0x46, t.enable) ||
+            !byte(rep, 0xe8, t.force) || !byte(rep, 0xed, t.value) ||
+            !byte(cc.port, 0x0b, misc) || !layout(arb) || !cc.port.valid(arb) ||
+            !cc.revision.valid(arb) || !rep.valid(arb)) return;
+        if (misc != s.raw.misc) {
+            s = Status{};
+            s.state = -7;
+            return;
+        }
+        if (pass && (last.ok != t.ok || last.enable != t.enable ||
+                     last.force != t.force || last.value != t.value)) return;
+        last = t;
+    }
+    Channel end{};
+    if (!end.find(arb, page) || end.apid != rep.apid || !rep.valid(arb)) return;
+    out.ok = last.ok; out.enable = last.enable; out.force = last.force; out.value = last.value;
+    if (out.ok == 255 || out.enable == 255 || out.force == 255 || out.value == 255) out.state = "invalid";
+    else if (!(out.enable & 0x80)) out.state = "off";
+    else if (!(out.ok & 0x80)) out.state = "not-ready";
+    else if ((out.force ^ out.value) & 0x40) out.state = "mixed";
+    else out.state = out.force & 0x40 ? "forced" : "unforced";
 }
 
 // Caller owns the mappings. One bounded attempt using the same observer
@@ -69,11 +144,17 @@ inline Status sample(const br_arbiter &arb, Read read) {
         r.state = -8;
         return r;
     }
-    return decode(nx_usb::sensePort(arb, [&](int apid, uint8_t reg, uint8_t *value) {
+    auto observe = [&](int apid, uint8_t reg, uint8_t *value) {
         const int rc = read(apid, reg, value);
         if (rc == 1) guard.poison();
         return rc;
-    }));
+    };
+    nx_usb::SenseChannels channels{};
+    uint8_t src = 0;
+    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src);
+    auto result = decode(raw, src);
+    if (result.attach == Status::Attached) inspectRepeater(result, arb, channels, observe);
+    return result;
 }
 
 // Optional snapshots from qcom_ucsi_connection and sheng_dp_is_active.
@@ -85,12 +166,31 @@ inline void link(Status &r, bool valid, uint32_t ucsi, bool dpActive) {
     r.ucsi = valid ? ucsi : 0;
     r.dp = dpActive ? "active" : "inactive"; // local driver only, not sink presence
     r.data = r.attach == Status::Detached ? "none" : "unknown";
-    if (!valid || r.state != 2 || r.attach != Status::Attached ||
+    if (!valid || r.state != 2 || r.attach != Status::Attached || !(r.raw.misc & 32u) ||
         !(ucsi & (1u << 19)) || !(ucsi & (1u << 21)) ||
-        bool(ucsi & (1u << 20)) != bool(r.raw.misc & 64u)) return;
+        (ucsi & (1u << 15)) || bool(ucsi & (1u << 20)) != bool(r.raw.misc & 64u)) return;
+    const bool source = r.raw.misc & 64u;
+    const unsigned rd = r.src & ~0x20u;
+    if (source && rd != 4 && rd != 8) return;
+    // UCSI 1.x GET_CONNECTOR_STATUS (Linux ucsi.h:333-355). Only PD
+    // allows a power sink acting as a data host, or the opposite swap.
+    const unsigned mode = (ucsi >> 16) & 7u;
+    if (!mode || mode > 5) return;
     const unsigned partner = ucsi >> 29;
-    if (partner == 1) r.data = "device"; // DFP partner
-    if (partner == 2 || partner == 4) r.data = "host"; // UFP or cable + UFP
+    if (partner == 1 && (!source || mode == 3)) r.data = "device"; // DFP partner
+    if ((partner == 2 || partner == 4) && (source || mode == 3)) r.data = "host"; // UFP or cable + UFP
+}
+
+// Bracket the SPMI observation with two snapshots. Never combine an old
+// connector status with a new insertion, even at identical power and CC.
+template<class Connection, class Sample>
+inline Status connectedSample(Connection connection, Sample take, bool dpActive) {
+    uint32_t gen = 0, state = 0, gen2 = 0, state2 = 0;
+    const bool before = connection(&gen, &state);
+    Status r = take();
+    const bool valid = before && connection(&gen2, &state2) && gen == gen2 && state == state2;
+    link(r, valid, state, dpActive);
+    return r;
 }
 
 // Print has snprintf semantics. Do not publish truncated or stale results.
@@ -101,9 +201,12 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
                          s.attach == Status::Detached ? "no" : "unknown";
     const int n = print(buf, capacity,
         "typec st=%d attached=%s cc=%s power=%s vbus=%s data=%s dp=%s ucsi=%u/%08x "
-        "model=%04x kind=%04x sink=%02x sm=%02x misc=%02x",
+        "model=%04x kind=%04x sink=%02x sm=%02x misc=%02x peer=%s src=%02x "
+        "eusb=%s rep=%04x/%02x/%02x/%02x/%02x",
         s.state, attach, s.cc, s.power, s.vbus, s.data, s.dp, unsigned(s.ucsiValid),
-        s.ucsi, s.raw.model, s.raw.kind, s.raw.sink, s.raw.sm, s.raw.misc);
+        s.ucsi, s.raw.model, s.raw.kind, s.raw.sink, s.raw.sm, s.raw.misc, s.peer, unsigned(s.src),
+        s.repeater.state, s.repeater.kind, unsigned(s.repeater.ok), unsigned(s.repeater.enable),
+        unsigned(s.repeater.force), unsigned(s.repeater.value));
     if (n < 0 || unsigned(n) >= capacity) {
         buf[0] = 0;
         return -1;

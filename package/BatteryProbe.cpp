@@ -24,6 +24,20 @@ extern "C" void nx_battery_channel_registered(void) {
 // See ShengBattery.cpp for the meaning of each entry.
 extern "C" {volatile int32_t native_battery_stats[16];}
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Shared by the isolated boot option and the manually authorized online
+// publisher. Never execute module initializers twice, even after a failure.
+extern "C" bool nx_register_battery_class(void) {
+    static unsigned attempted;
+    if (__atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return false;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) {native_battery_stats[0] = -10; return false;}
+    native_battery_static_init();
+    if (OSMetaClass::postModLoad(handle)) {native_battery_stats[0] = -11; return false;}
+    return true;
+}
+#endif
+
 extern "C" void sheng_battery_probe(void) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     // The ADSP thread alone owns the channel. Sampling does not imply
@@ -32,20 +46,16 @@ extern "C" void sheng_battery_probe(void) {
     if (!PE_parse_boot_argn("adsp", &mode, sizeof mode) || mode != 2 ||
         !PE_parse_boot_argn("battery", &sample, sizeof sample) || sample != 2 ||
         !PE_parse_boot_argn("nx-batt-ps", &publish, sizeof publish) || publish != 1) return;
-    static unsigned attempted;
-    if (__atomic_exchange_n(&attempted, 1u, __ATOMIC_ACQ_REL)) return;
+    if (nx_register_battery_class())
+        __atomic_store_n(&nxPublisherReady, 1u, __ATOMIC_RELEASE);
 #else
     unsigned enabled = 0, adsp = 0;
     if (!PE_parse_boot_argn("battery", &enabled, sizeof enabled)) enabled = PE_parse_boot_argn("adsp", &adsp, sizeof adsp) && adsp == 2;
     if (enabled != 1 || native_battery_stats[0]) return;
-#endif
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {native_battery_stats[0] = -10; return;}
     native_battery_static_init();
     if (OSMetaClass::postModLoad(handle)) {native_battery_stats[0] = -11; return;}
-#if defined(NX729J_ADSP) && NX729J_ADSP
-    __atomic_store_n(&nxPublisherReady, 1u, __ATOMIC_RELEASE);
-#else
     sheng_battery_start();
 #endif
 }

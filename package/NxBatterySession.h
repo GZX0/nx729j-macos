@@ -15,7 +15,7 @@ struct Session {
         if (router || adsp != 2 || (battery != 1 && battery != 2) || !q || !q->send || !now || q->data_hook ||
             q->service_hook || q->local_count > QCOM_QRTR_MAX_LOCAL || link.broken) return false;
         for (uint32_t i = 0; i < q->local_count; ++i) if (q->local[i].port == client) return false;
-        if (!probe.start(link, adsp, battery) || !sample.begin(adsp, battery, now())) return false;
+        if (!probe.start(link, adsp, battery, now) || !sample.begin(adsp, battery, now())) return false;
         router = q;
         clockMs = now;
         qcom_qrtr_set_data_hook(q, receive, this);
@@ -25,6 +25,11 @@ struct Session {
     }
     bool timed() const {
         return report.phase != Sample::Off && report.phase != Sample::Stopped && report.phase != Sample::Expired;
+    }
+    nx_alt::Sample altMode() const {
+        auto sample = probe.alt;
+        sample.listening = sample.listening && probe.connected() && timed() && probe.phase != Probe::Stopped;
+        return sample;
     }
     // Run on both sides of qcom_glink_poll. Only the second call may send.
     void poll(QcomGlink &link, bool after) {

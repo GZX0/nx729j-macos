@@ -9,6 +9,7 @@ case "${1-}" in
     cached)
         sysctl -n kern.nxpanel || :
         sysctl -n kern.nxtypec || :
+        sysctl -n kern.nxalt 2>/dev/null || :
         exit 0 ;;
     panel|port|capture|down|up|restore) ;;
     *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|capture|down|up|restore" >&2; exit 2 ;;
@@ -18,6 +19,7 @@ esac
 if [ "$1" = port ]; then
     sysctl -w kern.nxprobe=2 >/dev/null
     sysctl -n kern.nxtypec
+    sysctl -n kern.nxalt 2>/dev/null || :
     exit
 fi
 

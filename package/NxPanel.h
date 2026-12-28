@@ -75,7 +75,7 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
     nx_panel::Sample s;
     if (nx_panel::profile()) {
         s.gate=nx_panel::Gate::Mapping;
-        if (bus.open()) nx_panel::sample(bus,s);
+        if (bus.open()) nx_panel::acquireIdle(bus,s);
     }
     const char *const gates[]={"profile","map","gcc","power","branch","version",
                               "mode","owner","fault","busy","ready"};

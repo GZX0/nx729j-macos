@@ -46,6 +46,22 @@ static int nx_hw_snapshot SYSCTL_HANDLER_ARGS {
   return SYSCTL_OUT(req, text, n + 1);
 }
 
+// Read only a snapshot from the existing PMIC client. Do not arm ADSP,
+// subscribe to notifications, instruct the mux or send a GLINK command.
+static int nx_altmode_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_altmode_text) return ENOTSUP;
+  char text[NX_REPORT_SIZE];
+  const int n = nx_altmode_text(text, sizeof text);
+  if (n <= 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  text[n] = 0;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+
+static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
+SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_altmode_snapshot, "A", d_nx_alt);
 static const char d_nx_probe[] BDE_DC = "Sample NX729J hardware once (1 DSI0 status, 2 Type-C power and orientation)";
 static const char d_nx_bright[] BDE_DC = "NX729J panel step (-1 down, 1 up, 0 capture or restore boot level)";
 static const char d_nx_panel[] BDE_DC = "Last explicit NX729J panel sample";

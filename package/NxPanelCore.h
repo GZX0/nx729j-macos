@@ -74,12 +74,26 @@ template<class Bus> bool sample(Bus &io, Sample &s) {
     if (s.tpg || (s.dma&0xc0000000u) || (s.irq & ((bta|done)<<1)) ||
         (io.rd(regRxCtrl)&0xffff) || io.rd(regReset) || s.length==UINT32_MAX) return false;
     s.gate=Gate::Fault;
-    if (s.ack || s.timeout || (s.phy&0x11111) || (s.fifo&0xcccc4480u) ||
+    if (s.ack || s.timeout || (s.status&0x80000000u) || (s.phy&0x11111) || (s.fifo&0xcccc4480u) ||
         (s.pll&0x10000) || (s.irq&error) || s.lanes==UINT32_MAX) return false;
     s.gate=Gate::Busy;
     if (s.status || (s.lanes&0x11f0fu)!=0x1f0fu) return false;
     s.gate=Gate::Ready;
     return true;
+}
+
+// dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle tests STATUS bit 2.
+// Allow one frame at 60 Hz before touching a command. Do not wait through
+// DMA, BTA, ULPS, loss of clocks, ownership changes or controller errors.
+template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
+    constexpr unsigned polls = 340;
+    for (unsigned i=0;;++i) {
+        s = {};
+        if (sample(io,s)) return true;
+        if (s.gate!=Gate::Busy || s.status!=4 || (s.lanes&0x11f00u)!=0x1f00u || i==polls)
+            return false;
+        io.wait(50);
+    }
 }
 
 struct Session {
@@ -91,12 +105,11 @@ struct Session {
     template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0) {
         Sample s;
         const bool reading=cmd==getDbv;
-        // Reject a missed idle window. No guesses about a competing owner.
-        if (!sample(io,s)) return s.gate==Gate::Busy ? EBUSY : ENOTSUP;
+        if (!acquireIdle(io,s)) return s.gate==Gate::Busy ? EBUSY : ENOTSUP;
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        if (io.rd(regStatus)) return EBUSY;
+        if (io.rd(regStatus) || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu) return EBUSY;
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
             io.wr(regRxCtrl,1); io.wr(regRxCtrl,0);
@@ -116,7 +129,8 @@ struct Session {
                   io.rd(regTrig)==s.trigger && (io.rd(regIrq)&~irqEvents)==masks;
         if (!ours) return stop(EIO);
         bool fired=false, complete=false;
-        if (!(io.rd(regIrq)&(done|bta|error)) && !io.rd(regStatus)) {
+        if (!(io.rd(regIrq)&(done|bta|error)) && !io.rd(regStatus) &&
+            (io.rd(regLanes)&0x11f0fu)==0x1f0fu) {
             io.wr(regGo,1);
             ++packets;
             fired=true;
