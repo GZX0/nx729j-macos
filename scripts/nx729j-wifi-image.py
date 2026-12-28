@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
-"""Build a private WCN7850 boot_a image from the known-good Wi-Fi 5 desktop.
+"""Build a private WCN7850 boot_a image from the original desktop or R5.
 
 Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
+   or: python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho out.img
+       --battery online --keystore --ssh-on-boot
+Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
 """
 import argparse
@@ -18,6 +21,15 @@ repack = ufs["repack"]
 check, efi, require = repack["check"], repack["efi"], repack["require"]
 BASE_SHA = "cd537fcb007da22cfff9a48652fa619ac5880606555afdeb81661b2b41fed4ab"
 OLD_KERNEL_SHA = "c6aed5847da732818473a09395689f836689bf6e6d5471247076e017dc9b96ca"
+# Known working R5, run 52232442591. The original image remains a rollback.
+R5_SHA = "cae66f9442fa7cd169236e5904c919a975c15f735ddda673db7f4b239ce5f3f8"
+R5_KERNEL_SHA = "d24fc383659d2b02d2f89cc0826927a17947d4c7174cab927e043a3c0a90b4a0"
+R5_MENU_SHA = "1c4370141f86f2646784bf5fc74a5e437a0eebe10f2fe8dd23f7c8fd87ac5745"
+# NGPUADD2 includes the four linux-firmware files, supplicant, launchd job and net.
+R5_ADDON_SHA = "e79786e25dab9824085ed5a196b395fbe177a92ee4daca4f3180bb7af3b2276d"
+ADDON = (1067136, b"KERNEL~1GPU ")
+FIXED_PAYLOADS = (ADDON, (1067232, b"KERNEL~1TRU "), (1067328, b"SCRATC~1IMG "),
+                  (1067456, b"KERNEL~1JSO "), (1067712, b"KERNEL~1VRO "))
 KERNEL = (1067616, b"KERNEL~1MAC ")
 ADT = (1067552, b"KERNEL~1ADT ")
 BASE_ADT_SHA = "fdbfda22981459c191ac2a92cc625569c2528dd7c57d9df96bd18c71b46543b8"
@@ -94,6 +106,16 @@ def read_file(raw, links, entry):
         content.extend(raw[start:start + CLUSTER])
     del content[size:]
     return cells, content
+
+
+def fixed_payloads(raw, links):
+    """Track the unchanged extents and bytes, including the persistent Data seed."""
+    result = {}
+    for entry in FIXED_PAYLOADS:
+        cells, content = read_file(raw, links, entry)
+        result[entry] = cells, sha(content)
+    require(result[ADDON][1] == R5_ADDON_SHA, "wrong R5 GPU/WCN7850 addon")
+    return result
 
 
 def replace_file(raw, links, entry, cells, content):
@@ -201,21 +223,41 @@ def check_ssh_kernel(kernel):
         "incompatible SSH boot policy or framebuffer arguments")
 
 
+def check_r5_kernel(kernel, *, keystore=False):
+    # The actual R5 network uses the phone's modem partition. Check the loader
+    # and its A17 AMSS, regulatory, default BDF and PHY identities. The separate
+    # Linux firmware in NGPUADD2 is only used by the explicit fallback.
+    markers = (
+        b"_nx_wifi_select\0", b"_nx_wifi_read\0", b"image/kiwi/amss20.bin\0", b"nx-lfw\0",
+        b"4f09259944bb6cb41527a41a531bf69b43a7b271dc14d98e2a4208aa5d699117\0",
+        b"b7988e3e1c33b1866f6288dd82a9f828fb9fa327407479c43080007cd4730288\0",
+        b"455fe7ba35276756cfd146c79d0fe9a0f2e31831da0e80bfc3fd9730e4a24122\0",
+        b"a60dc06d1ea3ab393c7b727b19b86897c8b0a6cb0beb49e204c2f5ad54e141e3\0",
+    )
+    require(all(s in kernel for s in markers), "missing R5 WCN7850 firmware support")
+    if keystore:
+        require(all(s in kernel for s in (
+            b"offline-key-events\0", b"_native_keyevents_allocate\0", b"_native_keyevents_stage\0",
+            b"_native_aks_state_enabled\0", b"unixnu_aks_diag\0", b"AppleKeyStore\0")),
+            "kernel lacks AppleKeyStore test support")
+
+
 def ssh_menu(source):
     """Opt in on the R5 desktop and its online test, never on fallback entries."""
     cfg = tomllib.loads(source.decode("ascii"))
     entries = cfg["entry"]
     ids = [e["id"] for e in entries]
     require(ids[:4] == ["xnu", "record", "native", "linuxfw"] and
-            ids[4:] in (["shutdown"], ["keystore", "shutdown"], ["battery", "shutdown"]) and
+            ids[4:] in (["shutdown"], ["keystore", "shutdown"], ["battery", "shutdown"],
+                        ["battery", "keystore", "shutdown"]) and
             cfg["boot"]["default"] == "shutdown" and entries[-1].get("action") == "shutdown",
             "SSH requires an R5 menu")
     text = source.decode("ascii")
     for e in entries[:-1]:
         tokens = e["args"].split()
         keys = [a.partition("=")[0] for a in tokens]
-        require(len(keys) == len(set(keys)) and
-                not {"enable-jobs", "disable-jobs", "data-reset", "setup", "autoreset"}.intersection(keys),
+        require(len(keys) == len(set(keys)) and ("offline-key-events" in keys) == (e["id"] == "keystore")
+                and not {"enable-jobs", "disable-jobs", "data-reset", "setup", "autoreset"}.intersection(keys),
                 "conflicting boot policy")
         if e["id"] not in ("record", "keystore", "battery"):
             continue
@@ -245,9 +287,37 @@ def ssh_menu(source):
             require(text.count(field) == 1, "ambiguous SSH menu field")
             text = text.replace(field, f'{key}="{value}"')
             e[key] = value
-    require(tomllib.loads(text) == cfg and len(text) <= 3 * CLUSTER and
+    limit = 4 if len(entries) == 7 else 3
+    require(tomllib.loads(text) == cfg and len(text) <= limit * CLUSTER and
             all(len(e["args"]) <= 1000 for e in entries[:-1]), "SSH menu exceeds limits")
     return text.encode("ascii")
+
+
+def edit_r5_menu(source, *, battery=None, keystore=False, ssh_on_boot=False):
+    """Extend only the original R5 menu, preserving numbering and shutdown."""
+    require(sha(source) == R5_MENU_SHA, "unexpected R5 menu")
+    text = source.decode("ascii")
+    cfg = tomllib.loads(text)
+    entries = cfg["entry"]
+    record = entries[1]
+    extra = []
+    if battery is not None:
+        extra.append(battery_entry(record, battery))
+    if keystore:
+        # Match the standalone nx729j-aks-menu.py test without enabling it
+        # for the normal login or for the ADSP experiment.
+        args = record["args"].replace(" dpu-ubwc=0 dpu-vblank=0", "") + " offline-key-events=1"
+        extra.append(dict(record, id="keystore", title="macOS - KeyStore SSH", args=args))
+    at = text.rindex("[[entry]]")
+    blocks = "".join("[[entry]]\n" + "".join(f'{k}="{v}"\n' for k, v in item.items()) for item in extra)
+    entries[-1:-1] = extra
+    text = text[:at] + blocks + text[at:]
+    limit = 4 if len(extra) == 2 else 3
+    require(tomllib.loads(text) == cfg and len(text) <= limit * CLUSTER and
+            all(len(e["args"]) <= 1000 for e in entries[:-1]) and "reset" not in text and
+            text.count("offline-key-events=") == int(keystore), "unsafe or oversized R5 menu")
+    result = text.encode("ascii")
+    return ssh_menu(result) if ssh_on_boot else result
 
 
 def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False):
@@ -316,8 +386,8 @@ def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False):
     return ssh_menu(menu) if ssh_on_boot else menu
 
 
-def prepare_kernel(raw, old, kernel, test_only):
-    require(sha(old) == OLD_KERNEL_SHA, "wrong original kernel")
+def prepare_kernel(raw, old, kernel, test_only, *, from_r5=False):
+    require(sha(old) == (R5_KERNEL_SHA if from_r5 else OLD_KERNEL_SHA), "wrong original kernel")
     uid = ufs["seed_identity"](raw[15802368:15802368 + 21774496]).encode()
     require(kernel[:16] == old[:16] and abs(len(kernel) - len(old)) <= 4 << 20
             and kernel.count(uid) == 1 and all(s in kernel for s in (
@@ -372,34 +442,54 @@ def encode(header, prefix, dtb, raw):
     return image
 
 
-def build(source, kernel_file, output, test_only=False, *, battery=None, ssh_on_boot=False):
-    require(not output.exists(), "refusing to overwrite an existing image")
-    require(not test_only or output.name == "rep-test-only.img", "test images require rep-test-only.img")
-    header, arm, dtb = repack["read_image"](source, BASE_SHA)
+def build(source, kernel_file, output=None, test_only=False, *, battery=None, ssh_on_boot=False,
+          keystore=False, kernel_sha256=None):
+    require(output is None or not output.exists(), "refusing to overwrite an existing image")
+    require(not test_only or output is None or output.name == "rep-test-only.img",
+            "test images require rep-test-only.img")
+    require(source.stat().st_size <= check["BOOT_LIMIT"], "oversize boot image")
+    from_r5 = sha(source.read_bytes()) == R5_SHA
+    require(not keystore or from_r5, "KeyStore requires the original R5 image")
+    require(not (from_r5 and test_only), "R5 requires the full kernel checks")
+    header, arm, dtb = repack["read_image"](source, R5_SHA if from_r5 else BASE_SHA)
     prefix = arm[:repack["PREFIX"]]
     raw = unpack(arm[len(prefix):])
     del arm
     links = tables(raw)
     kc, old = read_file(raw, links, KERNEL)
     ac, tree = read_file(raw, links, ADT)
-    tree = add_wlan(tree)
     mc, menu = read_file(raw, links, MENU)
     kernel = kernel_file.read_bytes()
+    digest = sha(kernel)
+    require(kernel_sha256 is None or digest == kernel_sha256.lower(), "staged kernel SHA256 mismatch")
     revision = wifi_revision(kernel)
     require(revision != 5 or b"nx-lfw\0" in kernel, "missing Linux firmware selector")
+    if from_r5:
+        require(revision == 5 and sha(tree) == WLAN_ADT_SHA, "expected R5 kernel and WLAN ADT")
+        check_r5_kernel(kernel, keystore=keystore)
+        fixed = fixed_payloads(raw, links)
+    else:
+        tree = add_wlan(tree)
     if battery is not None:
         require(not test_only, "battery mode requires the full kernel checks")
         check_battery_kernel(kernel, battery)
     if ssh_on_boot:
         require(not test_only, "SSH requires the full kernel checks")
         check_ssh_kernel(kernel)
-    menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot)
-    print("source kernel SHA256", sha(kernel))
-    kernel = prepare_kernel(raw, old, kernel, test_only)
+    if from_r5:
+        menu = edit_r5_menu(menu, battery=battery, keystore=keystore, ssh_on_boot=ssh_on_boot)
+    else:
+        menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot)
+    print("source kernel SHA256", digest)
+    kernel = prepare_kernel(raw, old, kernel, test_only, from_r5=from_r5)
     del old
-    replace_file(raw, links, KERNEL, kc, kernel)
-    replace_file(raw, links, ADT, ac, tree)
-    mc = replace_file(raw, links, MENU, mc, menu)
+    free = links[2:].count(0)
+    new_kc = replace_file(raw, links, KERNEL, kc, kernel)
+    if not from_r5:
+        replace_file(raw, links, ADT, ac, tree)
+    new_mc = replace_file(raw, links, MENU, mc, menu)
+    expected_free = free + len(kc) + len(mc) - len(new_kc) - len(new_mc)
+    require(links[2:].count(0) == expected_free, "unexpected FAT allocation")
     image = encode(header, prefix, dtb, raw)
     expected = sha(raw)
     del raw
@@ -411,28 +501,37 @@ def build(source, kernel_file, output, test_only=False, *, battery=None, ssh_on_
     require(sha(raw) == expected, "EFI round trip failed")
     links = tables(raw)
     new, recovered = read_file(raw, links, KERNEL)
-    require(sha(recovered) == sha(kernel) and read_file(raw, links, MENU) == (mc, menu),
+    require(new == new_kc and sha(recovered) == sha(kernel) and read_file(raw, links, MENU) == (new_mc, menu),
             "kernel or menu FAT readback failed")
     require(read_file(raw, links, ADT) == (ac, tree), "WLAN ADT readback failed")
-    with output.open("xb") as f:
-        f.write(image)
-    require(sha(output.read_bytes()) == sha(image), "output file mismatch")
+    if from_r5:
+        require(fixed_payloads(raw, links) == fixed, "R5 payloads changed")
+        require(image[:8] == header[:8] and image[12:4096] == header[12:], "R5 boot header changed")
+        print("R5 GPU/WCN7850 addon, Data seed, trust and root policies verified unchanged")
+    if output is not None:
+        with output.open("xb") as f:
+            f.write(image)
+        require(sha(output.read_bytes()) == sha(image), "output file mismatch")
     print("kernel FAT readback SHA256", sha(recovered), "clusters", len(kc), "->", len(new))
     print("WLAN ADT SHA256", sha(tree), "clusters", len(ac))
+    print("Menu bytes", len(menu), "clusters", len(mc), "->", len(new_mc), "FAT free bytes", expected_free * CLUSTER)
     print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:-1]])
-    print("TEST ONLY" if test_only else "WCN7850", output, len(image), "SHA256", sha(image))
+    print("TEST ONLY" if test_only else "WCN7850", output or "In-memory only", len(image), "SHA256", sha(image))
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("source", "kernel", "output"):
+    for name in ("source", "kernel"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("output", type=Path, nargs="?", help="new image path (omit to verify in memory)")
+    parser.add_argument("--kernel-sha256", help="expected downloaded kernel digest, before installing phone ZAP")
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
+    parser.add_argument("--keystore", action="store_true", help="add a separate AppleKeyStore test on the R5 base")
     parser.add_argument("--ssh-on-boot", action="store_true",
-                        help="enable macOS Remote Login on the R5 desktop and online battery entry")
+                        help="enable Remote Login on the R5 desktop, online battery and KeyStore entries")
     parser.add_argument("--battery", choices=BATTERY_MODES,
                         help="add one optional battery entry. sample/publish disable Wi-Fi. "
                              "online keeps Wi-Fi for a manual request over SSH")
     args = parser.parse_args()
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
-          ssh_on_boot=args.ssh_on_boot)
+          ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256)

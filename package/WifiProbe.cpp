@@ -30,6 +30,7 @@
 #include "NxUsbSelect.h"
 #include "NxUsbSense.h"
 #include "NxUsbObserver.h"
+#include "NxTypeC.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
@@ -40,6 +41,8 @@
 #include <net/kpi_interface.h>
 extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" bool nx_touch_supply_ready(void);
+extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
 extern "C" { volatile int32_t nx_wifi_dma_status; }
@@ -2405,6 +2408,34 @@ void nxWcnThread(void *, wait_result_t) {
 }  // namespace
 
 #if defined(NX729J_WCN) && NX729J_WCN
+// Explicit desktop command only. Keep the USB/SMMU exclusion in the WLAN
+// attach path. Power detection requires neither a data-role switch nor a
+// DWC3 mapping. In particular, this must not call the boot USB sampler.
+extern "C" int nx_port_status(char *text, unsigned capacity) {
+    unsigned value = 0;
+    if (!PE_parse_boot_argn("wifi", &value, sizeof value) || value != 5 ||
+        !PE_parse_boot_argn("usb", &value, sizeof value) || value ||
+        !__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_wcn_dma::ready())
+        return 0;
+    Window core{}, config{}, observer{};
+    constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
+    nx_port_live::Status port{};
+    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
+        mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+        const br_arbiter arb{core.va, config.va, 0};
+        port = nx_port_live::sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
+            return br_read8(observer.va, &arb, apid, reg, out);
+        });
+    }
+    release(observer);
+    release(config);
+    release(core);
+    uint32_t gen = 0, state = 0;
+    const bool valid = qcom_ucsi_connection && qcom_ucsi_connection(&gen, &state);
+    nx_port_live::link(port, valid, state, sheng_dp_is_active && sheng_dp_is_active());
+    return nx_port_live::format(text, capacity, port, snprintf);
+}
+
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and
 // Goodix leave their wait masks programmed after disabling the commands.
 // Do not clear a mask, acknowledge a pending IRQ or touch a power vote.

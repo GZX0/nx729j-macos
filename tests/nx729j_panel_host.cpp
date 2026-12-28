@@ -1,0 +1,119 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// c++ -std=c++17 -Wall -Wextra -Werror tests/nx729j_panel_host.cpp
+#include <assert.h>
+#include "../package/NxPanelCore.h"
+using namespace nx_panel;
+
+struct Model {
+    uint32_t r[128]{}, first=0, second=0, gccValue=1;
+    unsigned ccFault=0, reads=0, ccReads=0, changes=0, pushes=0;
+    unsigned level=1023, readCount=0, corruptOn=0;
+    bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false;
+    Model() {
+        r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
+        r[regClock/4]=0x23f; r[regDma/4]=0x10000000; r[regLength/4]=36;
+        r[regIrq/4]=0x02000301; // unrelated masks and frame status, stale CMD
+    }
+    uint32_t gcc() const { return gccValue; }
+    uint32_t cc(unsigned off) {
+        ++ccReads;
+        if (off==ccFault) return 0;
+        return off==0x9000 ? 0x80000000 : 1;
+    }
+    uint32_t rd(Reg reg) { ++reads; return r[reg/4]; }
+    void wait(unsigned) {}
+    void wr(Reg reg, uint32_t v) {
+        ++changes;
+        switch (reg) {
+        case regIrq:
+            assert((v&~(done|bta))==0x02000200);
+            r[reg/4]&=~(v&(done|bta));
+            return;
+        case regReset:
+            if (v) pushes=0;
+            break;
+        case regPush:
+            assert(r[regTpg/4]==tpgFifo && pushes<2);
+            (pushes++ ? second:first)=v;
+            return;
+        case regGo:
+            assert(v==1 && r[regTpg/4]==0x30006 && pushes==2 && r[regDma/4]==0x14000000);
+            if (first==0xc0390003) {
+                assert(r[regLength/4]==8 && (second&0xff0000ff)==0xff000051);
+                level=(second&0xff00)|((second>>16)&255);
+                assert(level>=64 && level<=3515);
+            } else {
+                assert(r[regLength/4]==4 && !second);
+                if (first==0xa0060052) {
+                    ++readCount;
+                    r[regRxCtrl/4]=4u<<16;
+                    r[regRx/4]=(badType?0x21000000u:0x22000000u) |
+                            ((level+(corruptOn==readCount))<<8) | 0x53;
+                    r[regIrq/4]|=bta;
+                } else assert(first==0x80370002 || first==0x801500fe);
+            }
+            if (!noDone) r[regIrq/4]|=done;
+            if (busyForever) r[regStatus/4]=2;
+            if (gateAfterTrigger) gccValue=0;
+            break;
+        case regRxCtrl: case regTpg: case regDma: case regLength: break;
+        default: assert(false);
+        }
+        r[reg/4]=v;
+    }
+    void restored() const {
+        assert(!r[regTpg/4] && !r[regReset/4] && r[regDma/4]==0x10000000 &&
+               r[regLength/4]==36 && r[regIrq/4]==0x02000300);
+    }
+};
+
+int main() {
+    static_assert(dbvWord(1023)==0xffff0351 && dbvWord(1024)==0xff000451);
+    Model m;
+    Session s;
+    Sample snap;
+    assert(sample(m,snap) && !m.changes && snap.gate==Gate::Ready);
+    assert(s.step(m,2)==EINVAL && !m.changes);
+    assert(!s.step(m,0) && s.base==1023 && s.current==1023 && s.writes==0);
+    for (int i=0;i<4;++i) assert(!s.step(m,-1));
+    assert(s.step(m,-1)==ERANGE && m.level==895 && s.writes==4);
+    assert(!s.step(m,0) && m.level==1023);
+    assert(!s.step(m,1) && m.level==1055);
+    assert(!s.step(m,0) && m.level==1023);
+    m.restored();
+    const unsigned gates[]={0x9000,0x80a4,0x800c,0x8004,0x8028,0x802c,0x8038};
+    for (auto g:gates) {
+        Model f; Session p;
+        f.ccFault=g;
+        assert(p.step(f,1)==ENOTSUP && !f.reads && !f.changes);
+    }
+    Model off; off.gccValue=0x80000001;
+    assert(!sample(off,snap) && !off.ccReads && !off.reads && !off.changes);
+    struct Fault { Reg reg; uint32_t value; };
+    const Fault bad[]={{regVersion,0},{regCtrl,0x1f7},{regTrig,0},{regDma,0x80000000},
+        {regTpg,1},{regIrq,2},{regIrq,error},{regStatus,4},{regFifo,0x400},{regPhy,1},
+        {regPll,0x10000},{regClock,0},{regTimeout,1},{regAck,1},{regRxCtrl,1},{regReset,1}};
+    for (auto fault:bad) {
+        Model f; Session p;
+        f.r[fault.reg/4]=fault.value;
+        assert(p.step(f,1)!=0 && !f.changes);
+    }
+    for (unsigned kind=0;kind<7;++kind) {
+        Model f; Session p;
+        f.noDone=kind==0; f.busyForever=kind==1; f.badType=kind==2;
+        f.corruptOn=kind==3 ? 2 : kind==4 ? 3 : 0;
+        f.gateAfterTrigger=kind==5;
+        if (kind==6) f.level=3516;
+        assert(p.step(f,1)!=0 && p.stopped && p.writes==(kind==4 ? 1u:0u));
+        unsigned before=f.changes;
+        assert(p.step(f,0)==EIO && f.changes==before);
+        if (kind!=1 && kind!=5) f.restored();
+    }
+    Model bright; Session cap; bright.level=2047;
+    assert(cap.step(bright,1)==ERANGE && !cap.writes);
+    Model dim; Session floor; dim.level=64;
+    assert(floor.step(dim,-1)==ERANGE && !floor.writes);
+    Model drift; Session owned;
+    assert(!owned.step(drift,0)); ++drift.level;
+    assert(owned.step(drift,1)==EIO && !owned.writes && owned.stopped);
+}

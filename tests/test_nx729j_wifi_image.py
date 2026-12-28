@@ -1,5 +1,6 @@
 """Wi-Fi boot image repacking tests using synthetic files only."""
 from pathlib import Path
+import re
 import runpy
 import struct
 import tempfile
@@ -40,6 +41,129 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_r5_upgrade_keeps_both_isolated_from_normal_boot(self):
+        r5 = pack["edit_menu"](r5_source_menu(), revision=5)
+        self.assertEqual(pack["edit_r5_menu"](r5), r5)
+        aks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-aks-menu.py"))
+        self.assertEqual((pack["R5_SHA"], pack["R5_MENU_SHA"]), (aks["R5_SHA"], aks["MENU_SHA"]))
+        for ssh in (False, True):
+            self.assertEqual(pack["edit_r5_menu"](r5, keystore=True, ssh_on_boot=ssh),
+                             aks["edit_menu"](r5, ssh_on_boot=ssh))
+            for mode in (None, "online", "sample", "publish"):
+                with self.subTest(ssh=ssh, mode=mode):
+                    menu = pack["edit_r5_menu"](r5, battery=mode, ssh_on_boot=ssh)
+                    self.assertEqual(menu, pack["edit_menu"](r5_source_menu(), revision=5, battery=mode,
+                                                             ssh_on_boot=ssh))
+        result = pack["edit_r5_menu"](r5, battery="online", keystore=True, ssh_on_boot=True)
+        cfg = tomllib.loads(result.decode())
+        self.assertEqual(len(result), 6915)
+        self.assertLessEqual(len(result), 4 * pack["CLUSTER"])
+        self.assertEqual([e["id"] for e in cfg["entry"]],
+                         ["xnu", "record", "native", "linuxfw", "battery", "keystore", "shutdown"])
+        self.assertEqual([len(e["args"]) for e in cfg["entry"][:-1]], [962, 975, 996, 999, 1000, 996])
+        self.assertEqual(cfg["boot"]["default"], "shutdown")
+        self.assertNotIn(b"reset", result)
+        for i, e in enumerate(cfg["entry"][:-1]):
+            tokens = e["args"].split()
+            self.assertEqual(len(tokens), len({t.partition("=")[0] for t in tokens}))
+            self.assertEqual("enable-jobs=com.openssh.sshd" in tokens, i in (1, 4, 5))
+            self.assertEqual("offline-key-events=1" in tokens, i == 5)
+            self.assertEqual("nx-co=1" in tokens, i == 4)
+            self.assertEqual("battery=2" in tokens, i == 4)
+            self.assertEqual("nx-lfw=1" in tokens, i == 3)
+            self.assertTrue({"data-persist=2", "native-ufs-root=1", "usb=0"} <= set(tokens))
+        self.assertEqual(cfg["entry"][5]["args"].replace(" offline-key-events=1", ""),
+                         cfg["entry"][1]["args"])
+        cfg["entry"].pop(5)
+        self.assertEqual(cfg, tomllib.loads(pack["edit_menu"](r5_source_menu(), revision=5, battery="online",
+                                                              ssh_on_boot=True).decode()))
+
+    def test_r5_upgrade_rejects_changed_menu_or_unsafe_options(self):
+        r5 = pack["edit_menu"](r5_source_menu(), revision=5)
+        for bad in (r5 + b"\n", r5.replace(b"data-persist=2", b"data-reset=1"),
+                    r5.replace(b"aks=1", b"offline-key-events=1"), r5.replace(b"wifi=5", b"wifi=0"),
+                    pack["edit_r5_menu"](r5, keystore=True)):
+            with self.assertRaisesRegex(ValueError, "unexpected R5 menu"):
+                pack["edit_r5_menu"](bad, keystore=True, ssh_on_boot=True)
+        with self.assertRaisesRegex(ValueError, "conflicting boot policy"):
+            pack["ssh_menu"](r5.replace(b"wifi=0", b"wifi=0 offline-key-events=1", 1))
+        with tempfile.TemporaryDirectory() as temp:
+            source = Path(temp) / "source.img"
+            source.write_bytes(b"old")
+            with self.assertRaisesRegex(ValueError, "overwrite"):
+                pack["build"](source, source, source)
+            with self.assertRaisesRegex(ValueError, "requires the original R5"):
+                pack["build"](source, source, keystore=True)
+            with patch.dict(pack["build"].__globals__, R5_SHA=pack["sha"](b"old")):
+                with self.assertRaisesRegex(ValueError, "full kernel checks"):
+                    pack["build"](source, source, test_only=True)
+            self.assertEqual(source.read_bytes(), b"old")
+
+    def test_r5_firmware_and_keystore_guards(self):
+        check = pack["check_r5_kernel"]
+        source = (Path(__file__).resolve().parents[1] / "package/NxWifiFirmware.c").read_bytes()
+        hashes = re.findall(rb'"([0-9a-f]{64})"', source)
+        radio = [b"_nx_wifi_select", b"_nx_wifi_read", b"image/kiwi/amss20.bin", b"nx-lfw"]
+        aks = [b"offline-key-events", b"_native_keyevents_allocate", b"_native_keyevents_stage",
+               b"_native_aks_state_enabled", b"unixnu_aks_diag", b"AppleKeyStore"]
+        kernel = b"\0".join(radio + hashes) + b"\0"
+        check(kernel)
+        with self.assertRaisesRegex(ValueError, "AppleKeyStore"):
+            check(kernel, keystore=True)
+        complete = kernel + b"\0".join(aks) + b"\0"
+        check(complete, keystore=True)
+        for marker in radio + aks:
+            with self.subTest(marker=marker), self.assertRaises(ValueError):
+                check(complete.replace(marker + b"\0", marker + b"_old\0"), keystore=True)
+        with self.assertRaisesRegex(ValueError, "WCN7850"):
+            check(b"\0".join(radio + aks) + b"\0", keystore=True)
+
+    def test_combined_menu_extends_fragmented_fat_safely(self):
+        r5 = pack["edit_menu"](r5_source_menu(), revision=5)
+        full = pack["edit_r5_menu"](r5, battery="online", keystore=True, ssh_on_boot=True)
+        size, end, offset = pack["CLUSTER"], pack["END"], pack["offset"]
+        links = [end] * 16
+        raw = bytearray(offset(len(links)))
+        links[8], links[9], links[13] = 9, 13, end
+        pos, name = pack["MENU"]
+        raw[pos:pos + len(name)] = name
+        struct.pack_into("<HI", raw, pos + 26, 8, len(r5))
+        cells = [8, 9, 13]
+        for i, cell in enumerate(cells):
+            raw[offset(cell):offset(cell + 1)] = r5[i * size:(i + 1) * size].ljust(size, b"\0")
+        raw[offset(10):offset(13)] = b"A" * (3 * size)
+        self.assertEqual(pack["read_file"](raw, links, pack["MENU"]), (cells, r5))
+        with self.assertRaisesRegex(ValueError, "no free space"):
+            pack["replace_file"](raw, links, pack["MENU"], cells, full)
+        self.assertEqual(pack["read_file"](raw, links, pack["MENU"]), (cells, r5))
+        links[15] = 0
+        result = pack["replace_file"](raw, links, pack["MENU"], cells, full)
+        self.assertEqual(result, [8, 9, 13, 15])
+        self.assertEqual(pack["read_file"](raw, links, pack["MENU"]), (result, full))
+        self.assertEqual(raw[offset(10):offset(13)], b"A" * (3 * size))
+        self.assertEqual(struct.unpack_from("<II", raw, 1000), (0, 0xffffffff))
+        for table in pack["FAT"]:
+            self.assertEqual(struct.unpack_from("<16I", raw, table), tuple(links))
+
+    def test_fixed_r5_payloads_guard_addon_and_seed(self):
+        snapshot = pack["fixed_payloads"]
+        entries = pack["FIXED_PAYLOADS"]
+        links = [pack["END"]] * 18
+        raw = bytearray(pack["offset"](len(links)))
+        for n, (pos, name) in enumerate(entries, 8):
+            raw[pos:pos + len(name)] = name
+            struct.pack_into("<HI", raw, pos + 26, n, 1)
+            raw[pack["offset"](n)] = n
+        with self.assertRaisesRegex(ValueError, "GPU/WCN7850"):
+            snapshot(raw, links)
+        with patch.dict(snapshot.__globals__, R5_ADDON_SHA=pack["sha"](bytes([8]))):
+            saved = snapshot(raw, links)
+            raw[pack["offset"](10)] ^= 1
+            self.assertNotEqual(snapshot(raw, links), saved)
+            raw[pack["offset"](8)] ^= 1
+            with self.assertRaisesRegex(ValueError, "GPU/WCN7850"):
+                snapshot(raw, links)
+
     def test_ssh_does_not_spread_to_other_profiles(self):
         raw = r5_source_menu()
         for mode in (None, "online", "sample", "publish"):

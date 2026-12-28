@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Include in one kernel translation unit. No boot hook. Only nx_panel_step
+// (root-only sysctl) initiates a transaction. Status never sends packets.
+#pragma once
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOMemoryDescriptor.h>
+#include <pexpert/pexpert.h>
+#include <libkern/libkern.h>
+#include "NxPanelCore.h"
+
+namespace nx_panel {
+static Session session{};
+static unsigned claimed;
+struct Claim {
+    bool held = !__atomic_exchange_n(&claimed,1u,__ATOMIC_ACQUIRE);
+    ~Claim() { if (held) __atomic_store_n(&claimed,0u,__ATOMIC_RELEASE); }
+};
+static bool profile() {
+    struct Option { const char *key; unsigned value; };
+    constexpr Option exact[] = {
+        {"nx-panel",3}, {"nx-touch",2}, {"wifi",5}, {"nx-dma",1},
+        {"nx-wcn-power",1}, {"dpu-scanout",0}, {"board-clock",0},
+        {"platform-sleep",0}, {"memory-outside",0}
+    };
+    constexpr const char *off[] = {"disp-standby","dp","backlight","dpu-vblank",
+                                   "dpu-ubwc","panel-bias-sleep","nx-lfw"};
+    unsigned value=0;
+    for (const auto &o : exact)
+        if (!PE_parse_boot_argn(o.key,&value,sizeof value) || value!=o.value) return false;
+    for (const char *key : off)
+        if (PE_parse_boot_argn(key,&value,sizeof value) && value) return false;
+    return true;
+}
+struct Region {
+    IOMemoryMap *mapping=nullptr;
+    uintptr_t base=0;
+    bool map(uint64_t pa, unsigned size) {
+        IODeviceMemory *memory=IODeviceMemory::withRange(pa,size);
+        if (!memory) return false;
+        mapping=memory->map(kIOMapAnywhere|kIOMapInhibitCache);
+        memory->release();
+        if (mapping) base=static_cast<uintptr_t>(mapping->getVirtualAddress());
+        return base!=0;
+    }
+    ~Region() { if (mapping) mapping->release(); }
+    uint32_t load(unsigned off) const {
+        return *reinterpret_cast<volatile uint32_t *>(base+off);
+    }
+};
+struct Bus {
+    Region global, display, dsi;
+    bool open() {
+        return global.map(0x124000,0x4000) && display.map(0xaf08000,0x4000) &&
+               dsi.map(0xae94000,0x400);
+    }
+    uint32_t gcc() const { return global.load(0x3004); } // GCC_DISP_AHB_CLK 0x27004
+    uint32_t cc(unsigned off) const { return display.load(off-0x8000); }
+    uint32_t rd(Reg off) const { return dsi.load(off); }
+    void wr(Reg off, uint32_t value) const {
+        *reinterpret_cast<volatile uint32_t *>(dsi.base+off)=value;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    void wait(unsigned us) const { IODelay(us); }
+};
+} // namespace nx_panel
+
+extern "C" int nx_panel_status(char *out, unsigned capacity) {
+    using namespace nx_panel;
+    if (!out || capacity<512) return 0;
+    Claim lock;
+    if (!lock.held) return snprintf(out,capacity,"panel busy");
+    Bus bus;
+    Sample s;
+    if (profile()) {
+        s.gate=Gate::Mapping;
+        if (bus.open()) sample(bus,s);
+    }
+    const char *const gates[]={"profile","map","gcc","power","branch","version",
+                              "mode","owner","fault","busy","ready"};
+    const int n=snprintf(out,capacity,
+        "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
+        "gcc=%x power=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
+        "version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
+        "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x",
+        gates[static_cast<unsigned>(s.gate)],unsigned(session.stopped),session.last,
+        session.base,session.current,session.packets,session.writes,session.response,session.count,
+        s.gcc,s.power,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl,s.status,
+        s.irq,s.trigger,s.dma,s.length,s.tpg,s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes);
+    return n>0 && unsigned(n)<capacity ? n : 0;
+}
+
+extern "C" int nx_panel_step(int direction) {
+    using namespace nx_panel;
+    if (direction < -1 || direction > 1) return EINVAL;
+    Claim lock;
+    if (!lock.held) return EBUSY;
+    Bus bus;
+    session.last=!profile() ? ENOTSUP : !bus.open() ? ENOMEM : session.step(bus,direction);
+    return session.last;
+}

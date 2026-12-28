@@ -16,6 +16,9 @@
 #include <machine/machine_routines.h>
 #include "LidClamshell.h"
 #include "NxLandscape.h"
+#ifdef NX729J_PANEL
+#include "NxPanel.h"
+#endif
 extern "C" kmod_info_t g_kernel_kmod_info;
 extern "C" void native_legacy_display_static_init(void) __asm__("__GLOBAL__sub_I_NativeLegacyDisplay.cpp");
 extern "C" IOService *native_legacy_display_allocate(void);
