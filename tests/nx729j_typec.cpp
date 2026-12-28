@@ -73,6 +73,11 @@ void partners() {
         assert(is(s.data, peer == 4 || peer == 8 ? "host" : "unknown"));
         assert(is(s.peer, peer == 4 ? "rd-ra" : peer == 8 ? "rd-open" : peer == 1 ? "audio" :
                     peer == 2 ? "ra-open" : peer == 16 ? "debug" : "unknown"));
+        const auto cc = ccReport(s);
+        const auto term = v & 0x1fu;
+        assert(is(cc.mode, "source"));
+        assert(is(cc.termination, term == 4 ? "rd-ra" : term == 8 ? "rd-open" : term == 1 ? "audio" :
+                    term == 2 ? "ra-open" : term == 16 ? "debug" : "unknown"));
     }
     auto waiting = otg;
     waiting.misc &= ~32u;
@@ -88,6 +93,63 @@ void partners() {
         }, [&] { sampled = true; return decode(pc); }, false);
         assert(sampled && role.ucsiValid == !fault && is(role.data, fault ? "unknown" : "host"));
     }
+}
+
+void ccEvidence() {
+    // All upper flags are informational. Neither a masked Rp nor a
+    // debounced CC sink awaiting VBUS qualifies as a USB data attachment.
+    for (unsigned v = 0; v < 256; ++v) {
+        auto r = pc;
+        r.sink = v;
+        auto s = decode(r);
+        link(s, true, usb | (1u << 29) | (5u << 16), false);
+        const auto cc = ccReport(s);
+        assert(is(cc.mode, "sink"));
+        const auto term = v & 0x7fu;
+        assert(is(cc.termination, term == 8 ? "rp-default" : term == 4 ? "rp-1p5" :
+            term == 2 ? "rp-3" : term == 1 ? "rp-short" : term == 16 ? "dam-3" :
+            term == 32 ? "dam-1p5" : term == 64 ? "dam-500ma" : "unknown"));
+        const bool strict = v == 2 || v == 4 || v == 8;
+        assert((s.attach == Status::Attached) == strict);
+        assert(is(s.power, strict ? "sink" : "unknown"));
+        assert(is(s.data, strict ? "device" : "unknown"));
+    }
+    auto waiting = pc;
+    waiting.misc &= ~32u;
+    waiting.sm = 0xc0;
+    auto s = decode(waiting);
+    assert(is(ccReport(s).termination, "rp-3") && is(s.power, "unknown") && is(s.vbus, "unknown"));
+    const nx_usb::Sense open{2, 0x5147, 0x02ae, 2, 0, 0xc0, 0};
+    for (unsigned flags = 0; flags < 256; ++flags) {
+        auto r = open;
+        r.misc = flags;
+        s = decode(r);
+        const bool clear = !(flags & ~0x82u);
+        assert(is(ccReport(s).mode, "open") == clear);
+        assert((s.attach == Status::Detached) == !flags);
+        if (flags && clear) assert(is(s.power, "unknown") && is(s.data, "unknown"));
+    }
+    for (unsigned sm = 0; sm < 256; ++sm) {
+        auto r = open;
+        r.misc = 0x80;
+        r.sm = sm;
+        assert(is(ccReport(decode(r)).mode, "open") == ((sm & 0xe0) == 0xc0));
+    }
+    auto stale = open;
+    stale.sink = 2;
+    assert(is(ccReport(decode(stale)).mode, "unknown"));
+    stale = pc;
+    stale.model ^= 1;
+    assert(is(ccReport(decode(stale)).mode, "unknown"));
+    stale = pc;
+    stale.misc |= 16;
+    assert(is(ccReport(decode(stale)).mode, "unknown"));
+    stale = pc;
+    stale.misc ^= 8;
+    assert(is(ccReport(decode(stale)).mode, "unknown"));
+    stale = pc;
+    stale.sm = 0xc0;
+    assert(is(ccReport(decode(stale)).mode, "unknown"));
 }
 
 void invalid() {
@@ -126,9 +188,17 @@ void output() {
     assert(strstr(text, "attached=yes cc=cc1 power=sink vbus=present data=unknown dp=unknown"));
     assert(strstr(text, "model=5147 kind=02ae sink=02 sm=19 misc=a9"));
     assert(strstr(text, "peer=rp-3 src=00 eusb=unknown"));
+    assert(strstr(text, "ccmode=sink term=rp-3"));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
     assert(nx_port_live::format(nullptr, 0, s, snprintf) < 0);
+    auto r = pc;
+    r.sink |= 0x80;
+    assert(nx_port_live::format(text, sizeof text, decode(r), snprintf) > 0);
+    assert(strstr(text, "attached=unknown cc=unknown power=unknown vbus=unknown data=unknown"));
+    assert(strstr(text, "ccmode=sink term=rp-3"));
+    assert(nx_port_live::format(text, sizeof text, decode(otg, 0xc8), snprintf) > 0);
+    assert(strstr(text, "data=unknown") && strstr(text, "ccmode=source term=rd-open"));
 }
 
 void repeater() {
@@ -229,6 +299,7 @@ void live() {
 int main() {
     unplugAndReplug();
     partners();
+    ccEvidence();
     invalid();
     output();
     repeater();

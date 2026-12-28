@@ -6,10 +6,12 @@ using namespace nx_panel;
 
 struct Model {
     uint32_t r[128]{}, first=0, second=0, gccValue=1;
+    uint32_t rawPower=0x80000000, cfgBefore=0x10000, cfgAfter=0x10000;
     unsigned ccFault=0, reads=0, ccReads=0, changes=0, pushes=0;
+    unsigned cfgReads=0;
     unsigned level=1023, readCount=0, corruptOn=0;
     unsigned frameWaits=0, releaseAt=0;
-    bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false;
+    bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false, powerLossAfterTrigger=false;
     Model() {
         r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
         r[regLanes/4]=0x1f0f;
@@ -19,8 +21,10 @@ struct Model {
     uint32_t gcc() const { return gccValue; }
     uint32_t cc(unsigned off) {
         ++ccReads;
+        if (off==0x9000) return rawPower;
+        if (off==0x9004) return (++cfgReads & 1u) ? cfgBefore : cfgAfter;
         if (off==ccFault) return 0;
-        return off==0x9000 ? 0x80000000 : 1;
+        return 1;
     }
     uint32_t rd(Reg reg) { ++reads; return r[reg/4]; }
     void wait(unsigned us) {
@@ -64,6 +68,7 @@ struct Model {
             if (!noDone) r[regIrq/4]|=done;
             if (busyForever) r[regStatus/4]=2;
             if (gateAfterTrigger) gccValue=0;
+            if (powerLossAfterTrigger) cfgBefore=0x8000;
             break;
         case regRxCtrl: case regTpg: case regDma: case regLength: break;
         default: assert(false);
@@ -91,7 +96,34 @@ int main() {
     assert(!s.step(m,1) && m.level==1055);
     assert(!s.step(m,0) && m.level==1023);
     m.restored();
-    const unsigned gates[]={0x9000,0x80a4,0x800c,0x8004,0x8028,0x802c,0x8038};
+    // Raw bit 31 is not the MDSS power acknowledgement. Both CFG samples
+    // must report UP complete, even if the raw register still says ON.
+    Model cfgOnly;
+    cfgOnly.rawPower=0x802;
+    cfgOnly.cfgBefore=0x10007; cfgOnly.cfgAfter=0x10008;
+    assert(sample(cfgOnly,snap) && snap.gate==Gate::Ready && cfgOnly.cfgReads==2);
+    assert(snap.power==0x802 && snap.cfg==0x10007 && snap.cfg2==0x10008 && !cfgOnly.changes);
+    Model invalidRaw; invalidRaw.rawPower=UINT32_MAX;
+    assert(!sample(invalidRaw,snap) && snap.gate==Gate::Power && snap.power==UINT32_MAX);
+    assert(!invalidRaw.cfgReads && !invalidRaw.reads && !invalidRaw.changes);
+    const uint32_t powerFaults[]={0,0x8000,0x18000,0x80000000,UINT32_MAX};
+    for (auto value:powerFaults) {
+        for (unsigned after=0;after<2;++after) {
+            Model f; Session p;
+            f.gccValue=0x80000003;
+            (after ? f.cfgAfter : f.cfgBefore)=value;
+            Sample state;
+            assert(!sample(f,state) && state.gate==Gate::Power && state.power==0x80000000);
+            assert((after ? state.cfg2 : state.cfg)==value && f.ccReads==(after ? 9u : 2u));
+            f.cfgReads=0;
+            assert(p.step(f,0)==ENOTSUP && !f.reads && !f.changes && !p.packets);
+        }
+    }
+    Model lostPower; Session inFlight;
+    lostPower.powerLossAfterTrigger=true;
+    assert(inFlight.step(lostPower,0)==EIO && inFlight.stopped && inFlight.packets==1 && !inFlight.writes);
+    assert(lostPower.r[regTpg/4]==tpgFifo); // no reset after power loss
+    const unsigned gates[]={0x80a4,0x800c,0x8004,0x8028,0x802c,0x8038};
     for (auto g:gates) {
         Model f; Session p;
         f.ccFault=g;

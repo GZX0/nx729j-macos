@@ -387,6 +387,8 @@ class ForwardedUsbMux(unittest.TestCase):
 
 
 class BatteryReports(unittest.TestCase):
+    inventory = (b"cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=invalid "
+                 b"LP0=missing SH0=present MC0=present ACV=present power=unknown pdc6=unchecked")
     sample = b"phase=6 percent=83 usb=1 details=1 status=2 uv=7829200 ua=-300500 decic=293"
     row = b"[adsp nxbat] boot=0000000000abcdef seq=1 t=2 st=10 err=-22 qrtr=3 " + sample
 
@@ -396,6 +398,7 @@ class BatteryReports(unittest.TestCase):
              b"3\n" + self.sample, b"start=3 " + self.sample),
             ("service", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
              b"3\n2\n" + self.sample, b"start=3 publish=2 " + self.sample),
+            ("resources", "/usr/sbin/sysctl -n kern.nxbat_db", self.inventory, self.inventory),
             ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
              self.row[self.row.index(b"seq="):]),
         ):
@@ -427,6 +430,10 @@ class BatteryReports(unittest.TestCase):
         for prefix in (b"1\n", b"3\n6\n", b"5\n0\n", b"3\nprivate\n", b"3\n0\n0\n"):
             with self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 read(prefix + self.sample, "service")
+        for data in (self.inventory.replace(b"xo.lvl", b"xo-lvl"), self.inventory.replace(b"ACV", b"MC0"),
+                     self.inventory.replace(b"unknown", b"ready"), self.inventory + b"\nprivate"):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                read(data, "resources")
 
     def test_only_fixed_read_queries_are_allowed(self):
         with patch("subprocess.run") as run:

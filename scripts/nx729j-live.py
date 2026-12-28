@@ -50,6 +50,7 @@ WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
+    "resources": "/usr/sbin/sysctl -n kern.nxbat_db",
     "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
 }
 _SAMPLE = re.compile(
@@ -61,11 +62,18 @@ _PREVIOUS = re.compile(
 
 
 def battery_report(data, mode):
-    """Only emit cached readings. Withhold the boot ID and reject mixed runs."""
+    """Emit only checked readings and resource labels. Never include a boot ID."""
     message = "Unexpected battery report. Raw output withheld."
     if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
         raise ValueError(message)
     lines = data.removesuffix(b"\n").split(b"\n")
+    if mode == "resources":
+        keys = (b"xo.lvl", b"lcx.lvl", b"lmx.lvl", b"LP0", b"SH0", b"MC0", b"ACV")
+        inventory = b" ".join(re.escape(k) + rb"=(?:present|missing|invalid)" for k in keys)
+        if len(lines) != 1 or not re.fullmatch(
+                b"cmd_db=inventory " + inventory + b" power=unknown pdc6=unchecked", lines[0]):
+            raise ValueError(message)
+        return lines[0].decode("ascii")
     if mode in ("current", "service"):
         service = mode == "service"
         if (len(lines) != (3 if service else 2) or not re.fullmatch(rb"[0-4]", lines[0]) or
@@ -384,7 +392,7 @@ def main(argv=None):
     report.add_argument("--wifi-link", action="store_true",
                         help="read up to two recent numeric link, DMA, interrupt and worker samples")
     report.add_argument("--battery", choices=tuple(BATTERY_QUERIES),
-                        help="read cached battery values or previous boot records without starting the DSP")
+                        help="read battery values, service state, cmd-db metadata or previous boot records without starting the DSP")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")

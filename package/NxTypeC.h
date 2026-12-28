@@ -193,20 +193,68 @@ inline Status connectedSample(Connection connection, Sample take, bool dpActive)
     return r;
 }
 
+// Read-only CC evidence, intentionally derived at formatting time. Keep it
+// out of portSignal(), the repeater access gate and UCSI data role checks.
+// Linux v6.18 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c:24-59,
+// 376-441 masks status to bits 6:0 (sink) or 4:0 (source). Never guess a
+// default termination for a mixed or unsupported bit pattern.
+struct CcReport {
+    const char *mode = "unknown";
+    const char *termination = "unknown";
+};
+
+inline CcReport ccReport(const Status &s) {
+    if (s.state != 2) return {};
+    const auto &r = s.raw;
+    constexpr unsigned attached = 1, orientation = 2, debounce = 8, error = 16,
+                       detected = 32, source = 64, water = 128;
+    if (!(r.misc & attached)) {
+        // CC_ORIENTATION and WATER_DETECTION_STATUS are independent of
+        // CC_ATTACHED. Report only an open CC indication, never a validated
+        // detach, unless the existing strict safety path already did so.
+        if (!(r.misc & ~(orientation | water)) && !(r.sink & 0x7f) && (r.sm & 0xe0) == 0xc0)
+            return {"open", "none"};
+        return {};
+    }
+    if (!(r.misc & debounce) || (r.misc & error) ||
+        ((r.misc & detected) && (!r.sm || (r.sm & 0xc0)))) return {};
+    if (r.misc & source) {
+        switch (s.src & 0x1fu) {
+        case 8: return {"source", "rd-open"};
+        case 4: return {"source", "rd-ra"};
+        case 2: return {"source", "ra-open"};
+        case 1: return {"source", "audio"};
+        case 16: return {"source", "debug"};
+        default: return {"source", "unknown"};
+        }
+    }
+    switch (r.sink & 0x7fu) {
+    case 8: return {"sink", "rp-default"};
+    case 4: return {"sink", "rp-1p5"};
+    case 2: return {"sink", "rp-3"};
+    case 1: return {"sink", "rp-short"};
+    case 16: return {"sink", "dam-3"};
+    case 32: return {"sink", "dam-1p5"};
+    case 64: return {"sink", "dam-500ma"};
+    default: return {"sink", "unknown"};
+    }
+}
+
 // Print has snprintf semantics. Do not publish truncated or stale results.
 template<class Print>
 inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
     if (!buf || !capacity) return -1;
     const char *attach = s.attach == Status::Attached ? "yes" :
                          s.attach == Status::Detached ? "no" : "unknown";
+    const auto evidence = ccReport(s);
     const int n = print(buf, capacity,
         "typec st=%d attached=%s cc=%s power=%s vbus=%s data=%s dp=%s ucsi=%u/%08x "
         "model=%04x kind=%04x sink=%02x sm=%02x misc=%02x peer=%s src=%02x "
-        "eusb=%s rep=%04x/%02x/%02x/%02x/%02x",
+        "eusb=%s rep=%04x/%02x/%02x/%02x/%02x ccmode=%s term=%s",
         s.state, attach, s.cc, s.power, s.vbus, s.data, s.dp, unsigned(s.ucsiValid),
         s.ucsi, s.raw.model, s.raw.kind, s.raw.sink, s.raw.sm, s.raw.misc, s.peer, unsigned(s.src),
         s.repeater.state, s.repeater.kind, unsigned(s.repeater.ok), unsigned(s.repeater.enable),
-        unsigned(s.repeater.force), unsigned(s.repeater.value));
+        unsigned(s.repeater.force), unsigned(s.repeater.value), evidence.mode, evidence.termination);
     if (n < 0 || unsigned(n) >= capacity) {
         buf[0] = 0;
         return -1;

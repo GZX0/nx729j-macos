@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Exercise the production sysctl, read-only mapping and cmd-db parser. No
+// WLAN, boot args, ADSP launch, firmware I/O or register writes are linked.
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include "NxWcnRails.h"
+
+using IOOptionBits = unsigned;
+constexpr IOOptionBits kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
+constexpr uint64_t kCmdDb = 0x81c60000, kCmdDbSize = 0x20000;
+static uint8_t db[kCmdDbSize], copy[kCmdDbSize];
+static unsigned allocs, frees, maps, releases, reads;
+static bool failAlloc, failMap;
+struct Window { bool mapped; };
+extern "C" int nx_battery_db_text(char *, size_t);
+static void *IOMallocData(size_t bytes) {
+    assert(bytes == kCmdDbSize && allocs == frees);
+    if (failAlloc) return nullptr;
+    ++allocs;
+    return copy;
+}
+static void IOFreeData(void *p, size_t bytes) {
+    assert(p == copy && bytes == kCmdDbSize && allocs == frees + 1);
+    memset(copy, 0, bytes);
+    ++frees;
+}
+static bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits options) {
+    assert(base == kCmdDb && size == kCmdDbSize && options == (kIOMapInhibitCache | kIOMapReadOnly));
+    char busy[192];
+    assert(nx_battery_db_text(busy, sizeof busy) == -EBUSY);
+    ++maps;
+    return w.mapped = !failMap;
+}
+static void unmap(Window &w) { assert(w.mapped); w.mapped = false; ++releases; }
+static uint32_t rd(const Window &w, uint64_t at) {
+    assert(w.mapped && at == 4 * reads && at <= kCmdDbSize - 4);
+    uint32_t word;
+    memcpy(&word, db + at, 4);
+    ++reads;
+    return word;
+}
+#include "NxInventory.inc"
+
+struct Request { const void *newptr; char text[192]; };
+static int capture(Request *req, const char *text, size_t size) {
+    assert(!req->newptr && size <= sizeof req->text && size == strlen(text) + 1);
+    memcpy(req->text, text, size);
+    return 0;
+}
+static int (*provider)(char *, size_t);
+#define nx_battery_db_text provider
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, Request *req)
+#define SYSCTL_OUT capture
+#define BDE_DC
+enum { CTLTYPE_STRING = 1, CTLFLAG_RD = 2, CTLFLAG_LOCKED = 4 };
+#define SYSCTL_PROC(parent, oid, key, flags, ptr, arg, fn, fmt, desc) \
+    static int key(Request *r) { \
+        assert((flags) == 7 && !strcmp(#parent, "_kern") && !strcmp(fmt, "A") && *desc); \
+        return fn(nullptr, nullptr, 0, r); \
+    }
+#include "NxInventorySysctl.inc"
+#undef nx_battery_db_text
+
+constexpr unsigned entry(unsigned i) { return 144 + 24 * i; }
+constexpr unsigned aux(unsigned i) { return 144 + 256 + 8 * i; }
+static void put16(unsigned at, uint16_t val) { memcpy(db + at, &val, 2); }
+static void put32(unsigned at, uint32_t val) { memcpy(db + at, &val, 4); }
+static void fixture() {
+    memset(db, 0, sizeof db);
+    put32(4, QCOM_CMD_DB_MAGIC);
+    put16(8, 3); put16(12, 256); put16(14, 3);
+    put16(24, 5); put16(26, 3 * 24); put16(28, 256); put16(30, 4);
+    constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV"};
+    for (unsigned i = 0; i < 7; ++i) {
+        memcpy(db + entry(i), names[i], strlen(names[i]));
+        put32(entry(i) + 16, (i < 3 ? 0x30000 : 0x50000) + i * 4);
+        put16(entry(i) + 20, i ? 8 : 0); // XO has no ARC level list.
+        put16(entry(i) + 22, i * 8);
+        if (i < 3) put16(aux(i) + 2, 128);
+        else { put32(aux(i), 1000); put16(aux(i) + 4, 16); } // zero high half of unit
+    }
+}
+int main() {
+    NxAdspInventory inv{};
+    for (unsigned i = 0; i < 7; ++i) {
+        fixture();
+        db[entry(i)] = 'z';
+        inv.inspect(db);
+        for (unsigned j = 0; j < 7; ++j)
+            assert(inv.result[j] == (j == i ? QcomRpmhMissing : QcomRpmhOk));
+    }
+    fixture();
+    put32(entry(0) + 16, 0x40000); // XO in wrong address family
+    put16(aux(1) + 2, 0);          // no LCX on corner
+    put16(aux(3) + 4, 0);          // LP0 width absent
+    put16(entry(4) + 20, 4);       // SH0 aux truncated
+    put32(entry(5) + 16, 0x50018); // MC0 aliases ACV
+    inv.inspect(db);
+    for (unsigned i = 0; i < 7; ++i) assert(!strcmp(inv.status(i), i == 2 ? "present" : "invalid"));
+    fixture();
+    memcpy(db + entry(7), db + entry(3), 24);
+    put16(30, 5);
+    inv.inspect(db);
+    assert(inv.result[3] == QcomRpmhCorrupt);
+    put32(4, 0);
+    inv.inspect(db);
+    for (int rc : inv.result) assert(rc == QcomRpmhNoDb);
+
+    fixture();
+    Request r{};
+    assert(nxbat_db(&r) == ENOTSUP);
+    provider = nx_battery_db_text;
+    r.newptr = &r;
+    assert(nxbat_db(&r) == EPERM && !allocs);
+    r.newptr = nullptr;
+    failAlloc = true;
+    assert(nxbat_db(&r) == ENOMEM && !maps);
+    failAlloc = false;
+    failMap = true;
+    assert(nxbat_db(&r) == EIO && maps == 1 && frees == 1 && !reads);
+    failMap = false;
+    for (unsigned i = 0; i < 2; ++i) {
+        assert(!nxbat_db(&r));
+        assert(!strcmp(r.text, "cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=present "
+                       "LP0=present SH0=present MC0=present ACV=present power=unknown pdc6=unchecked"));
+        assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);
+        memset(db, 0, sizeof db); // second call must use the cached result
+    }
+}

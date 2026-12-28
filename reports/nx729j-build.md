@@ -22,6 +22,22 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 
 电池测试先读 `sysctl kern.nxbat_start kern.nxbat kern.nxbat_publish`。只有按下文联网流程启动 ADSP，且电量、USB、状态、电压、电流和温度六项均可信时，发布状态才会变成 1。此时可按需执行 `sudo sysctl -w kern.nxbat_publish=1`，状态 2 表示等待不同采样轮次，3 表示已发布。用 `pmset -g batt` 对照实测。执行 `sudo sysctl -w kern.nxbat_publish=0` 可撤回电源服务，状态 4 表示撤回中，5 表示本轮结束。该操作不调节充电参数。若测试中断，同一两项菜单重进 macOS 后立即读 `sysctl -n kern.nxprevbat`。
 
+### 两项菜单版的在线验证
+
+使用 Wi-Fi 登录，手机仍接电脑时先执行一次 `sudo sh scripts/nx729j-hardware.sh port`。保持 SSH 可用，接入扩展坞或 USB-C 显示器后再次执行。除端口快照外，脚本还统计 AppleUSBXHCI、IOUSBHostDevice 和 IOUSBHostInterface 的匹配数量，过滤设备名称。系统无法查询时返回 `unknown`。主机控制器、设备枚举和显示输出分别验证。外接供电的显示器和电脑都有可能让手机处于受电状态。
+
+按下表区分新内核和后续源码，避免把尚未编入的接口当成真机故障。
+
+| 版本 | 项目 | 范围 |
+| --- | --- | --- |
+| [d6affc4](https://github.com/GZX0/nx729j-macos/commit/d6affc45a0fa8d04903a4ddc4626f2403b1c8e11) | 硬件亮度和 Type-C | 识别 GCC 自动门控，观察 CC、eUSB2、DP 通知。亮度动作必须手动触发。 |
+| d6affc4 | `--battery service` | 读采样与发布状态。不发起 DSP 启动，不启动电源服务。 |
+| 后续源码 | `kern.nxpanel` 的 `cfg`、`cfg2` | 按 [SM8550 MDSS 电源域定义](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/dispcc-sm8550.c#L1626-L1633) 和 [上电完成位](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/gdsc.c#L60-L84)，在时钟采样前后查 0x9004。只有两次均完成上电且未报告掉电，才访问 DSI。 |
+| 后续源码 | `kern.nxtypec` 的 `ccmode`、`term` | 按 [PMIC Type-C 状态掩码](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c#L24-L59) 解码 CC 电阻，不改变供电和数据角色判断。 |
+| 后续源码 | `sysctl -n kern.nxbat_db` 或 `--battery resources` | 只读固件资源表中的 XO、LCX、LMX、LP0、SH0、MC0、ACV。首次读取缓存检查结果。资源存在不能证明已供电、已分配带宽或 PDC6 已就绪。 |
+
+在旧内核上，手机直连电脑时识别出 CC2、受电角色和 VBUS。macOS 上述三类 USB 计数均为 0。GT9916R 直触服务 1 个，IOHIDInterface 3 个。没有 IOPMPowerSource、环境光传感器或蓝牙 UART 传输服务。系统显示了 IOBluetoothHCIController 类，尚不能证明控制器已加载固件。
+
 ## 原生横屏、硬件亮度与 Type-C
 
 原 R5 的第 2 项在手机上报告 `/chosen/display-scale=2`。CoreGraphics 返回 1760×792 像素、1760×792 点，AppKit 的 backingScaleFactor 为 1。仅凭启动参数无法确认实际缩放。新菜单将所有横屏项改成 2480×1116，按 [RM692H0 的 157×71 mm 面板尺寸](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0005-drm-panel-rm692e5-add-nx729j-rm692h0-support.patch#L394-L395)发布约 400 DPI。触控沿用原来的坐标轴和归一化范围。新参数须在真机复核。

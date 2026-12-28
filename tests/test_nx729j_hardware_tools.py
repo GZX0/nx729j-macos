@@ -13,6 +13,44 @@ NODE = os.environ.get("NODE") or shutil.which("node")
 
 class Controls(unittest.TestCase):
     @unittest.skipUnless(SHELL, "requires sh")
+    def test_port_enumeration_is_an_independent_count(self):
+        tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
+        fixture = """
+id() { echo 0; }
+uname() { echo Darwin; }
+sysctl() {
+    case "$2" in
+        kern.nxprobe=2) echo sampled >&2 ;;
+        kern.nxtypec) echo 'typec st=2 data=unknown' ;;
+        kern.nxalt) echo 'alt=offline' ;;
+        *) exit 90 ;;
+    esac
+}
+ioreg() {
+    [ "$*" = "-p IOService -r -c $5 -d 1 -w 0" ] || exit 91
+    [ "$test_mode" != failed ] || return 1
+    case "$5" in
+        IOService) echo '+-o private <class IOService, id 42>' ;;
+        AppleUSBXHCI) echo '+-o private <class AppleUSBXHCIPCI, id 43>' ;;
+        IOUSBHostDevice) echo '+-o private <class IOUSBHostDevice, id 44>'
+                         echo '+-o private <class IOUSBHostDevice, id 45>' ;;
+        IOUSBHostInterface) if [ "$test_mode" = malformed ]; then echo 'private'; fi ;;
+        *) return 1 ;;
+    esac
+}
+"""
+        for mode, values in (("ok", ("1", "2", "0")), ("failed", ("unknown",) * 3),
+                             ("malformed", ("1", "2", "unknown"))):
+            with self.subTest(mode=mode):
+                p = subprocess.run([SHELL, "-c", fixture + tool, "test", "port"],
+                                   env=dict(os.environ, test_mode=mode), text=True,
+                                   capture_output=True, check=True, timeout=10)
+                self.assertEqual(p.stderr.strip(), "sampled")
+                self.assertNotIn("private", p.stdout)
+                self.assertIn("data=unknown", p.stdout)
+                self.assertIn("ioreg xhci=%s usb_devices=%s usb_interfaces=%s" % values, p.stdout)
+
+    @unittest.skipUnless(SHELL, "requires sh")
     def test_login_scale_follows_only_unambiguous_native_menu_entries(self):
         source = (ROOT / "scripts/nx729j-login-scale.sh").read_text(encoding="utf8")
         subprocess.run([SHELL, "-n"], input=source, text=True, check=True)
@@ -58,19 +96,29 @@ sysctl() {
         kern.nxprobe=1|kern.nxprobe=2) ;;
         kern.nxtypec) echo 'typec st=2' ;;
         kern.nxalt) echo 'alt=unknown' ;;
-        kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=5 writes=$writes rx=22/4 gcc=1" ;;
+        kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=$sent writes=$applied rx=22/4 gcc=1" ;;
         kern.nxbright=*)
             echo "$2" >&2
-            case "$2" in
-                *=0) if [ "$base" = 0 ]; then base=1023; fi; level=$base ;;
-                *=-1) level=$((level-32)); writes=1 ;;
-                *=1) level=$((level+32)); writes=1 ;;
-            esac
+            if [ "$base" = 0 ]; then
+                base=1023; level=$base; sent=5
+            else
+                sent=$((sent+6)); applied=$((applied+1))
+                case "$2" in
+                    *=0) level=$base ;;
+                    *=-1) level=$((level-32)) ;;
+                    *=1) level=$((level+32)) ;;
+                esac
+            fi
+            if [ "$bad" = 2 ]; then sent=$((sent-1)); fi
+            if [ "$bad" = 3 ]; then applied=0; fi
+            if [ "$bad" = 4 ]; then sent="$sent packets=oops"; fi
             if [ "$bad" = 1 ]; then level=996; fi ;;
         *) exit 90 ;;
     esac
 }
-writes=0
+applied=0; sent=5
+if [ "$base" = 0 ]; then sent=0; fi
+if [ "$bad" = 5 ]; then sent=1; fi
 """
         def check(action, expect, command="", base=1023, level=1023, gate="ready", bad=0):
             r = subprocess.run([SHELL, "-c", fixture + tool, "test", action],
@@ -84,11 +132,17 @@ writes=0
         for action in ("port", "panel", "cached"):
             check(action, 0)
         check("capture", 0, "0", base=0, level=0)
+        check("capture", 1, "0", base=0, level=0, bad=2)
+        check("capture", 1, base=0, level=0, bad=5)
         check("capture", 1)
+        check("restore", 0)
         check("restore", 0, "0", level=991)
         check("up", 0, "1")
         check("down", 0, "-1")
         check("down", 1, "-1", bad=1)
+        for bad in (2, 3, 4):
+            check("down", 1, "-1", bad=bad)
+        check("down", 1, bad=5)
         check("down", 1, gate="busy")
         check("down", 1, base=64, level=64)
         check("up", 1, base=2047, level=2047)

@@ -27,6 +27,7 @@
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
 #include "NxBatteryState.h"
+#include "NxWcnRails.h"  // pure cmd-db entry validation, no WLAN state
 extern "C" QcomQrtr *sheng_qrtr_handle(void);
 extern "C" void nx_battery_channel_registered(void);
 extern "C" bool nx_touch_supply_ready(void);
@@ -1317,6 +1318,63 @@ extern "C" int nx_battery_text(char *buf, size_t bytes) {
         return snprintf(buf, bytes, "phase=%u percent=%d usb=%d details=0", r.phase, r.percent, r.usb);
     return snprintf(buf, bytes, "phase=%u percent=%d usb=%d details=1 status=%d uv=%d ua=%d decic=%d",
                     r.phase, r.percent, r.usb, r.status, r.uv, r.ua, r.deciC);
+}
+
+// Linux v6.18 clk-rpmh.c (bi_tcxo_div2), sm8550.dtsi (ADSP proxy
+// domains, LPASS_PROC -> EBI1) and drivers/interconnect/qcom/sm8550.c.
+// Inventory only. This path must not enter survey(), nxPreflight(), the
+// Wi-Fi handoff or any RSC/IRQ path, even in an adsp=2 session.
+struct NxAdspInventory {
+    int result[7];
+    void inspect(const uint8_t *db) {
+        constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV"};
+        uint32_t addresses[7] = {};
+        for (unsigned i = 0; i < 7; ++i) {
+            const unsigned kind = i < 3 ? nx_wcn::Arc : nx_wcn::Bcm;
+            QcomRpmhResource resource{};
+            // XO uses a fixed enable value, not an LCX/LMX voltage table.
+            int32_t unused = -1;
+            int &rc = result[i];
+            rc = (i == 1 || i == 2) ? nxCheckRail(db, names[i], resource, unused)
+                                     : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
+            if (!rc) rc = nx_wcn::checkEntry(db, kCmdDbSize, names[i], kind);
+            if (rc) continue;
+            if ((resource.address >> 16) != kind || (resource.address & 3u)) {
+                rc = QcomRpmhCorrupt;
+                continue;
+            }
+            addresses[i] = resource.address;
+            for (unsigned j = 0; j < i; ++j)
+                if (addresses[j] == addresses[i]) rc = result[j] = QcomRpmhCorrupt;
+        }
+    }
+    const char *status(unsigned i) const {
+        if (!result[i]) return "present";
+        return result[i] == QcomRpmhMissing ? "missing" : "invalid";
+    }
+};
+
+// The firmware's cmd-db is immutable. Only the first reader maps it, and
+// only the seven results are retained. Mapping/allocation failures can retry.
+extern "C" int nx_battery_db_text(char *buf, size_t bytes) {
+    static unsigned state; // 0 empty, 1 collecting, 2 published
+    static NxAdspInventory snapshot;
+    unsigned expected = 0;
+    if (__atomic_compare_exchange_n(&state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
+        int rc = -ENOMEM;
+        if (db) {
+            rc = readCmdDb(db, kIOMapInhibitCache | kIOMapReadOnly) ? 0 : -EIO;
+            if (!rc) snapshot.inspect(db);
+            IOFreeData(db, kCmdDbSize);
+        }
+        __atomic_store_n(&state, rc ? 0u : 2u, __ATOMIC_RELEASE);
+        if (rc) return rc;
+    } else if (expected != 2) return -EBUSY;
+    return snprintf(buf, bytes, "cmd_db=inventory xo.lvl=%s lcx.lvl=%s lmx.lvl=%s "
+                    "LP0=%s SH0=%s MC0=%s ACV=%s power=unknown pdc6=unchecked",
+                    snapshot.status(0), snapshot.status(1), snapshot.status(2), snapshot.status(3),
+                    snapshot.status(4), snapshot.status(5), snapshot.status(6));
 }
 #endif
 

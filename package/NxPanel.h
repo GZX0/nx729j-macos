@@ -81,12 +81,12 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
                               "mode","owner","fault","busy","ready"};
     const int n=snprintf(out,capacity,
         "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
-        "gcc=%x power=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
+        "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
         "version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
         "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x",
         gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
         state.base,state.current,state.packets,state.writes,state.response,state.count,
-        s.gcc,s.power,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl,s.status,
+        s.gcc,s.power,s.cfg,s.cfg2,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl,s.status,
         s.irq,s.trigger,s.dma,s.length,s.tpg,s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes);
     return n>0 && unsigned(n)<capacity ? n : 0;
 }

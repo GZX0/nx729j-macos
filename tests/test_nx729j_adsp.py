@@ -46,6 +46,23 @@ class Adsp(unittest.TestCase):
             subprocess.run([exe, *args], timeout=20, **options)
         return run
 
+    def test_read_only_cmd_db(self):
+        source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
+        export = (PACKAGE / "BootDiagExport.c").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            pieces = []
+            for begin, end in (("bool readCmdDb(", "QcomRpmhResource gLcx,"),
+                               ("int nxCheckRail(", "bool nxPreflight("),
+                               ("struct NxAdspInventory {", "#endif")):
+                start = source.index(begin)
+                pieces.append(source[start:source.index(end, start)])
+            (Path(folder) / "NxInventory.inc").write_text("\n".join(pieces), encoding="utf-8")
+            start = export.index("static int nx_battery_db_status SYSCTL_HANDLER_ARGS")
+            (Path(folder) / "NxInventorySysctl.inc").write_text(
+                export[start:export.index("// Read with", start)], encoding="utf-8")
+            run = self.compile_host(folder, ("QcomRpmh",))
+            run("nx729j_adsp_inventory", 1, extra=("-Wno-unknown-pragmas", "-Wno-unused-parameter"))
+
     def test_survey(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
 

@@ -34,7 +34,7 @@ enum class Gate { Profile, Mapping, Gcc, Power, Branch, regVersion, Mode,
                   Owner, Fault, Busy, Ready };
 struct Sample {
     Gate gate = Gate::Profile;
-    uint32_t gcc=0, power=0, ahb=0, mdp=0, pixel=0, byte0=0, intf=0, esc=0;
+    uint32_t gcc=0, power=0, cfg=0, cfg2=0, ahb=0, mdp=0, pixel=0, byte0=0, intf=0, esc=0;
     uint32_t version=0, ctrl=0, status=0, irq=0, trigger=0, dma=0, length=0,
              tpg=0, ack=0, timeout=0, fifo=0, phy=0, clock=0, pll=0, lanes=0;
 };
@@ -45,15 +45,23 @@ inline bool running(uint32_t v) { return (v & 0x80000001u)==1; }
 inline bool gccAhbAvailable(uint32_t v) {
     return v!=UINT32_MAX && (running(v) || (v&3u)==3u);
 }
+// SM8550 dispcc-sm8550.c mdss_gdsc uses POLL_CFG_GDSCR, also selected
+// by qcom,support-cfg-gdscr on NX729J. In gdsc.c the completion bits
+// are at GDSCR + 4. Require UP (16) without DOWN (15) on both sides
+// of the branch reads. GDSCR bit 31 is diagnostic only on this domain.
+inline bool mdssPowerUp(uint32_t cfg) {
+    return (cfg & 0x18000u)==0x10000u;
+}
 template<class Bus> bool clocks(Bus &io, Sample &s) {
     s.gate=Gate::Gcc;
     if (!gccAhbAvailable(s.gcc=io.gcc())) return false;
     s.gate=Gate::Power;
     s.power=io.cc(0x9000);
-    if (s.power==UINT32_MAX || !(s.power & 0x80000000u)) return false;
-    s.gate=Gate::Branch;
+    if (s.power==UINT32_MAX || !mdssPowerUp(s.cfg=io.cc(0x9004))) return false;
     s.ahb=io.cc(0x80a4); s.mdp=io.cc(0x800c); s.pixel=io.cc(0x8004);
     s.byte0=io.cc(0x8028); s.intf=io.cc(0x802c); s.esc=io.cc(0x8038);
+    if (!mdssPowerUp(s.cfg2=io.cc(0x9004))) return false;
+    s.gate=Gate::Branch;
     return running(s.ahb) && running(s.mdp) && running(s.pixel) &&
            running(s.byte0) && running(s.intf) && running(s.esc);
 }
