@@ -62,16 +62,16 @@ template<class Bus> bool sample(Bus &io, Sample &s) {
     s.pll=io.rd(regPll); s.lanes=io.rd(regLanes);
     s.gate=Gate::Mode;
     // Four lanes, enabled, command only, SW trigger, no shared trigger mux.
-    if ((s.ctrl&0xf7)!=0xf5 || (s.trigger&0x1000f)!=4 ||
+    if ((s.ctrl&0x1f7)!=0x1f5 || (s.trigger&0x1000f)!=4 ||
         (s.clock&0x23f)!=0x23f || s.clock==UINT32_MAX) return false;
     s.gate=Gate::Owner;
     if (s.tpg || (s.dma&0xc0000000u) || (s.irq & ((bta|done)<<1)) ||
         (io.rd(regRxCtrl)&0xffff) || io.rd(regReset) || s.length==UINT32_MAX) return false;
     s.gate=Gate::Fault;
-    if (s.ack || s.timeout || (s.phy&0x11111) || (s.fifo&0xcccc0480u) ||
+    if (s.ack || s.timeout || (s.phy&0x11111) || (s.fifo&0xcccc4480u) ||
         (s.pll&0x10000) || (s.irq&error) || s.lanes==UINT32_MAX) return false;
     s.gate=Gate::Busy;
-    if (s.status&0x1f) return false;
+    if (s.status || (s.lanes&0x11f0fu)!=0x1f0fu) return false;
     s.gate=Gate::Ready;
     return true;
 }
@@ -90,7 +90,7 @@ struct Session {
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        if (io.rd(regStatus)&0x1f) return EBUSY;
+        if (io.rd(regStatus)) return EBUSY;
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
             io.wr(regRxCtrl,1); io.wr(regRxCtrl,0);
@@ -110,7 +110,7 @@ struct Session {
                   io.rd(regTrig)==s.trigger && (io.rd(regIrq)&~irqEvents)==masks;
         if (!ours) return stop(EIO);
         bool fired=false, complete=false;
-        if (!(io.rd(regIrq)&(done|bta|error)) && !(io.rd(regStatus)&0x1f)) {
+        if (!(io.rd(regIrq)&(done|bta|error)) && !io.rd(regStatus)) {
             io.wr(regGo,1);
             ++packets;
             fired=true;
@@ -139,7 +139,7 @@ struct Session {
         io.wr(regLength,s.length); io.wr(regDma,s.dma);
         if (irq&(done|bta)) io.wr(regIrq,masks|(irq&(done|bta)));
         if (io.rd(regDma)!=s.dma || io.rd(regLength)!=s.length || io.rd(regTpg) ||
-            (irq&error) || io.rd(regAck) || io.rd(regTimeout) || (io.rd(regFifo)&0xcccc0480u))
+            (irq&error) || io.rd(regAck) || io.rd(regTimeout) || (io.rd(regFifo)&0xcccc4480u))
             return stop(EIO);
         if (!fired) return EBUSY;
         if (!complete) return stop((irq&done) ? EIO : ETIMEDOUT);
@@ -152,6 +152,7 @@ struct Session {
     template<class Bus> int step(Bus &io, int direction) {
         if (direction < -1 || direction > 1) return EINVAL;
         if (stopped) return EIO;
+        if (!base && direction) return EAGAIN; // require an explicit baseline read first
         if (int rc=send(io,page0)) return rc;
         if (int rc=read(io)) return rc;
         if (!base) {

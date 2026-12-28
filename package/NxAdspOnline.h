@@ -13,13 +13,15 @@ inline bool allowed() {
         {"nx-co",1}, {"adsp",2}, {"battery",2}, {"als",0}, {"audio",0},
         {"wifi",5}, {"nx-dma",1}, {"nx-wcn-power",1}, {"ethernet",1},
         {"native-ufs-root",1}, {"native-ufs-coherent",0}, {"data-persist",2},
-        {"nx-touch",2}, {"buttons",2}, {"nx-panel",3}, {"gpu-addon",1},
+        {"nx-touch",2}, {"buttons",2}, {"gpu-addon",1},
         {"usb",0}, {"cam",0}, {"cpufreq",0}, {"cpufreq-boost",0}, {"thermal",0},
         {"thermal-level",0}, {"board-clock",0}, {"platform-sleep",0},
         {"dpu-scanout",0}, {"memory-outside",0}, {"sheng-video",0},
         {"log",1}, {"log-audio",1},
     };
     unsigned v = 0;
+    // Both landscape modes keep the same GOP mapping and DMA exclusions.
+    if (!PE_parse_boot_argn("nx-panel", &v, sizeof v) || (v != 3 && v != 4)) return false;
     for (const auto &arg : exact)
         if (!PE_parse_boot_argn(arg.name, &v, sizeof v) || v != arg.required) return false;
     // No publisher, alternate firmware, installer or other RSC clients.

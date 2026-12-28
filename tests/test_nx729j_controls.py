@@ -1,0 +1,37 @@
+"""Build and run the NX729J desktop hardware models, without an XNU SDK."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class DesktopControls(unittest.TestCase):
+    def compile_run(self, source, cpp=True):
+        names = ("clang++", "g++", "zig") if cpp else ("clang", "gcc", "zig")
+        tool = os.environ.get("CXX" if cpp else "CC") or next(
+            (found for item in names if (found := shutil.which(item))), None)
+        if not tool:
+            self.skipTest("no host compiler")
+        compiler = [tool, "cc"] if Path(tool).stem == "zig" else [tool]
+        flags = ["-std=c++17", "-fno-exceptions", "-fno-rtti", "-nostdinc++"] if cpp else [
+            "-std=c11", "-Wno-unknown-pragmas", "-Wno-unused-parameter"]
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as work:
+            exe = Path(work) / ("host.exe" if os.name == "nt" else "host")
+            subprocess.run([*compiler, *flags, "-UNDEBUG", "-O2", "-Wall", "-Wextra", "-Werror",
+                            "-I", ROOT / "package", ROOT / "tests" / source, "-o", exe],
+                           env=dict(os.environ, TMP=work, TEMP=work), cwd=work, check=True)
+            subprocess.run([exe], cwd=work, timeout=15, check=True)
+
+    def test_controls(self):
+        self.compile_run("nx729j_controls.c", cpp=False)
+
+    def test_panel(self):
+        self.compile_run("nx729j_panel_host.cpp")
+
+    def test_typec(self):
+        self.compile_run("nx729j_typec.cpp")

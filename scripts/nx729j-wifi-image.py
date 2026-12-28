@@ -3,7 +3,7 @@
 
 Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
    or: python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho out.img
-       --battery online --keystore --ssh-on-boot
+       --battery online --keystore --ssh-on-boot --native-hidpi
 Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
 """
@@ -293,7 +293,64 @@ def ssh_menu(source):
     return text.encode("ascii")
 
 
-def edit_r5_menu(source, *, battery=None, keystore=False, ssh_on_boot=False):
+def check_native_hidpi_kernel(kernel):
+    require(b"NX729J native 2x" in kernel, "kernel lacks NX729J native 2x support")
+
+
+def native_hidpi_menu(source):
+    """Keep native pixels for every landscape entry. Scale alone distinguishes 2 and 3."""
+    text = source.decode("ascii")
+    cfg = tomllib.loads(text)
+    entries = cfg["entry"]
+    ids = [e["id"] for e in entries]
+    require(ids[:4] == ["xnu", "record", "native", "linuxfw"] and
+            ids[4:] in (["shutdown"], ["battery", "shutdown"], ["keystore", "shutdown"],
+                        ["battery", "keystore", "shutdown"]) and
+            cfg["boot"]["default"] == "shutdown" and entries[-1].get("action") == "shutdown"
+            and "nx-panel=2" in entries[0]["args"].split() and "reset" not in text,
+            "expected R5 display menu")
+    # Entry 3 originally has Wi-Fi off and three extra debug flags. Use
+    # entry 2's complete network policy so the 1x comparison fits in 1000
+    # bytes and retains exactly the same SSH opt-in, touch and GPU settings.
+    desktop = entries[1]["args"]
+    require({"wifi=5", "ethernet=1", "nx-wcn-power=1", "nx-dma=1", "adsp=0"} <= set(desktop.split()),
+            "missing R5 desktop network")
+    for e in entries[1:-1]:
+        key = e["id"]
+        original = e["args"].split()
+        panel = "nx-panel=4" if key == "native" else "nx-panel=3"
+        required = {panel, "offline-legacy-unit-scale=2", "offline-legacy-phase=4", "offline-legacy-gop=1",
+                    "fb-gpu=0", "dpu-scanout=0", "nx-touch=2", "data-persist=2"}
+        require(required <= set(original) and len({a.partition("=")[0] for a in original}) == len(original),
+                "unexpected R5 display arguments")
+        scale = 1 if key == "native" else 2
+        args = (desktop if key == "native" else e["args"]).replace("nx-panel=3", "nx-panel=4")
+        args = args.replace("offline-legacy-unit-scale=2", f"offline-legacy-unit-scale={scale}")
+        title = f"Native {scale}x"
+        if key == "linuxfw":
+            title += " Linux Wi-Fi"
+        elif key == "keystore":
+            title += " KeyStore"
+        elif key == "battery":
+            title += " Battery" if "nx-co=1" in original else " " + e["title"]
+        else:
+            title = "macOS - " + title
+        if "enable-jobs=com.openssh.sshd" in args.split():
+            title += " SSH"
+        if key == "battery" and "nx-co=1" in original:
+            title += " - manual"
+        for name, value in (("title", title), ("args", args)):
+            field = f'{name}="{e[name]}"'
+            require(text.count(field) == 1, "ambiguous R5 display field")
+            text = text.replace(field, f'{name}="{value}"')
+            e[name] = value
+    require(tomllib.loads(text) == cfg and "nx-panel=3" not in text and
+            all(len(e["args"]) <= 1000 for e in entries[:-1]) and
+            len(text) <= (4 if len(entries) == 7 else 3) * CLUSTER, "invalid native display menu")
+    return text.encode("ascii")
+
+
+def edit_r5_menu(source, *, battery=None, keystore=False, ssh_on_boot=False, native_hidpi=False):
     """Extend only the original R5 menu, preserving numbering and shutdown."""
     require(sha(source) == R5_MENU_SHA, "unexpected R5 menu")
     text = source.decode("ascii")
@@ -317,10 +374,12 @@ def edit_r5_menu(source, *, battery=None, keystore=False, ssh_on_boot=False):
             all(len(e["args"]) <= 1000 for e in entries[:-1]) and "reset" not in text and
             text.count("offline-key-events=") == int(keystore), "unsafe or oversized R5 menu")
     result = text.encode("ascii")
-    return ssh_menu(result) if ssh_on_boot else result
+    if ssh_on_boot:
+        result = ssh_menu(result)
+    return native_hidpi_menu(result) if native_hidpi else result
 
 
-def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False):
+def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False, native_hidpi=False):
     text = source.decode("ascii")
     cfg = tomllib.loads(text)
     entries = cfg["entry"]
@@ -382,8 +441,11 @@ def edit_menu(source, *, revision=1, battery=None, ssh_on_boot=False):
             and len(text) <= (3 if revision == 5 else 2) * CLUSTER,
             "menu changed unexpectedly or exceeds limits")
     require(not ssh_on_boot or revision == 5, "SSH requires R5")
+    require(not native_hidpi or revision == 5, "native HiDPI requires R5")
     menu = text.encode("ascii")
-    return ssh_menu(menu) if ssh_on_boot else menu
+    if ssh_on_boot:
+        menu = ssh_menu(menu)
+    return native_hidpi_menu(menu) if native_hidpi else menu
 
 
 def prepare_kernel(raw, old, kernel, test_only, *, from_r5=False):
@@ -443,7 +505,7 @@ def encode(header, prefix, dtb, raw):
 
 
 def build(source, kernel_file, output=None, test_only=False, *, battery=None, ssh_on_boot=False,
-          keystore=False, kernel_sha256=None):
+          keystore=False, kernel_sha256=None, native_hidpi=False):
     require(output is None or not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output is None or output.name == "rep-test-only.img",
             "test images require rep-test-only.img")
@@ -476,10 +538,15 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
     if ssh_on_boot:
         require(not test_only, "SSH requires the full kernel checks")
         check_ssh_kernel(kernel)
+    if native_hidpi:
+        require(not test_only, "native HiDPI requires the full kernel checks")
+        check_native_hidpi_kernel(kernel)
     if from_r5:
-        menu = edit_r5_menu(menu, battery=battery, keystore=keystore, ssh_on_boot=ssh_on_boot)
+        menu = edit_r5_menu(menu, battery=battery, keystore=keystore, ssh_on_boot=ssh_on_boot,
+                            native_hidpi=native_hidpi)
     else:
-        menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot)
+        menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot,
+                         native_hidpi=native_hidpi)
     print("source kernel SHA256", digest)
     kernel = prepare_kernel(raw, old, kernel, test_only, from_r5=from_r5)
     del old
@@ -527,6 +594,8 @@ if __name__ == "__main__":
     parser.add_argument("--kernel-sha256", help="expected downloaded kernel digest, before installing phone ZAP")
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
     parser.add_argument("--keystore", action="store_true", help="add a separate AppleKeyStore test on the R5 base")
+    parser.add_argument("--native-hidpi", action="store_true",
+                        help="use native 2480x1116 landscape with 2x and 1x networked desktops on R5")
     parser.add_argument("--ssh-on-boot", action="store_true",
                         help="enable Remote Login on the R5 desktop, online battery and KeyStore entries")
     parser.add_argument("--battery", choices=BATTERY_MODES,

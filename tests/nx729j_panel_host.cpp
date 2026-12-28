@@ -11,6 +11,7 @@ struct Model {
     bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false;
     Model() {
         r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
+        r[regLanes/4]=0x1f0f;
         r[regClock/4]=0x23f; r[regDma/4]=0x10000000; r[regLength/4]=36;
         r[regIrq/4]=0x02000301; // unrelated masks and frame status, stale CMD
     }
@@ -74,6 +75,7 @@ int main() {
     Sample snap;
     assert(sample(m,snap) && !m.changes && snap.gate==Gate::Ready);
     assert(s.step(m,2)==EINVAL && !m.changes);
+    assert(s.step(m,1)==EAGAIN && s.step(m,-1)==EAGAIN && !m.changes);
     assert(!s.step(m,0) && s.base==1023 && s.current==1023 && s.writes==0);
     for (int i=0;i<4;++i) assert(!s.step(m,-1));
     assert(s.step(m,-1)==ERANGE && m.level==895 && s.writes==4);
@@ -85,33 +87,37 @@ int main() {
     for (auto g:gates) {
         Model f; Session p;
         f.ccFault=g;
-        assert(p.step(f,1)==ENOTSUP && !f.reads && !f.changes);
+        assert(p.step(f,0)==ENOTSUP && !f.reads && !f.changes);
     }
     Model off; off.gccValue=0x80000001;
     assert(!sample(off,snap) && !off.ccReads && !off.reads && !off.changes);
     struct Fault { Reg reg; uint32_t value; };
     const Fault bad[]={{regVersion,0},{regCtrl,0x1f7},{regTrig,0},{regDma,0x80000000},
         {regTpg,1},{regIrq,2},{regIrq,error},{regStatus,4},{regFifo,0x400},{regPhy,1},
-        {regPll,0x10000},{regClock,0},{regTimeout,1},{regAck,1},{regRxCtrl,1},{regReset,1}};
+        {regPll,0x10000},{regClock,0},{regTimeout,1},{regAck,1},{regRxCtrl,1},{regReset,1},
+        {regLanes,0x11f0f},{regLanes,0x1f0e},{regFifo,0x4000},{regStatus,0x80000000},{regCtrl,0xf5}};
     for (auto fault:bad) {
         Model f; Session p;
         f.r[fault.reg/4]=fault.value;
-        assert(p.step(f,1)!=0 && !f.changes);
+        assert(p.step(f,0)!=0 && !f.changes);
     }
     for (unsigned kind=0;kind<7;++kind) {
         Model f; Session p;
         f.noDone=kind==0; f.busyForever=kind==1; f.badType=kind==2;
-        f.corruptOn=kind==3 ? 2 : kind==4 ? 3 : 0;
+        f.corruptOn=kind==3 ? 2 : kind==4 ? 4 : 0;
         f.gateAfterTrigger=kind==5;
         if (kind==6) f.level=3516;
-        assert(p.step(f,1)!=0 && p.stopped && p.writes==(kind==4 ? 1u:0u));
+        if (kind==4) assert(!p.step(f,0));
+        assert(p.step(f,kind==4 ? 1:0)!=0 && p.stopped && p.writes==(kind==4 ? 1u:0u));
         unsigned before=f.changes;
         assert(p.step(f,0)==EIO && f.changes==before);
         if (kind!=1 && kind!=5) f.restored();
     }
     Model bright; Session cap; bright.level=2047;
+    assert(!cap.step(bright,0));
     assert(cap.step(bright,1)==ERANGE && !cap.writes);
     Model dim; Session floor; dim.level=64;
+    assert(!floor.step(dim,0));
     assert(floor.step(dim,-1)==ERANGE && !floor.writes);
     Model drift; Session owned;
     assert(!owned.step(drift,0)); ++drift.level;

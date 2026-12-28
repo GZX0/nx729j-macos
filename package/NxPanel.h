@@ -19,13 +19,14 @@ struct Claim {
 static bool profile() {
     struct Option { const char *key; unsigned value; };
     constexpr Option exact[] = {
-        {"nx-panel",3}, {"nx-touch",2}, {"wifi",5}, {"nx-dma",1},
+        {"nx-touch",2}, {"wifi",5}, {"nx-dma",1},
         {"nx-wcn-power",1}, {"dpu-scanout",0}, {"board-clock",0},
         {"platform-sleep",0}, {"memory-outside",0}
     };
     constexpr const char *off[] = {"disp-standby","dp","backlight","dpu-vblank",
                                    "dpu-ubwc","panel-bias-sleep","nx-lfw"};
     unsigned value=0;
+    if (!PE_parse_boot_argn("nx-panel",&value,sizeof value) || (value!=3 && value!=4)) return false;
     for (const auto &o : exact)
         if (!PE_parse_boot_argn(o.key,&value,sizeof value) || value!=o.value) return false;
     for (const char *key : off)

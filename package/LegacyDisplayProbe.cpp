@@ -791,11 +791,16 @@ void native_legacy_display_late_probe(void) {
         if(nub && memory && ranges && parent && nub->init()) {
             ranges->setObject(memory);nub->setDeviceMemory(ranges);nub->setName("NativeGOPFramebuffer");
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            // macOS: the panel's density (12.4 inch, 3048 x 2032: 294 dots per inch), which the framebuffer reports as its dot pitch
-            // and turns into the display's physical size. Without one WindowServer saw a 0 x 0 inch panel and made the unscaled
-            // 3048 x 2032 mode the default (macOS run40); with it the default is the 2x mode, 1524 x 1016 points.
+            // Report the physical RM692H0 panel (157 x 71 mm in landscape).
+            // WindowServer picks UI modes independently of the GOP pixel size.
+            // Keep historical profiles unchanged for comparison.
             {
-                const uint32_t dotsPerInch=294;
+                unsigned mode=0,scale=0;
+                const bool native=PE_parse_boot_argn("nx-panel",&mode,sizeof mode) && mode==4 &&
+                                  nx_legacy_landscape();
+                const uint32_t dotsPerInch=native?400:294;
+                if(native && PE_parse_boot_argn("offline-legacy-unit-scale",&scale,sizeof scale) && scale==2)
+                    IOLog("NX729J native 2x requested: 2480x1116, dot-pitch=%u\n",dotsPerInch);
                 if(OSData *pitch=OSData::withBytes(&dotsPerInch,sizeof(dotsPerInch))){nub->setProperty("dot-pitch",pitch);pitch->release();}
             }
 #endif

@@ -8,13 +8,15 @@
 #include "WcnPower.h"
 
 static const char *omit, *conflict;
+static unsigned panelMode=3;
 static bool PE_parse_boot_argn(const char *key, unsigned *value, size_t bytes) {
     assert(bytes == sizeof *value);
     if (omit && !strcmp(key, omit)) return false;
     if (conflict && !strcmp(key, conflict)) { *value = 1; return true; }
+    if (!strcmp(key, "nx-panel")) { *value = panelMode; return true; }
     constexpr const char *args[] = {
         "nx-co=1", "wifi=5", "ethernet=1", "nx-dma=1", "nx-wcn-power=1", "nx-touch=2", "buttons=2",
-        "nx-panel=3", "adsp=2", "battery=2", "als=0", "usb=0", "audio=0", "cpufreq=0", "cam=0",
+        "adsp=2", "battery=2", "als=0", "usb=0", "audio=0", "cpufreq=0", "cam=0",
         "native-ufs-root=1", "native-ufs-coherent=0", "data-persist=2", "gpu-addon=1", "board-clock=0",
         "thermal=0", "thermal-level=0", "cpufreq-boost=0", "platform-sleep=0", "sheng-video=0",
         "memory-outside=0", "dpu-scanout=0", "log=1", "log-audio=1"
@@ -97,6 +99,10 @@ static void check(int expected, bool sealed = false) {
 
 int main(int argc, char **argv) {
     assert(argc == 4);
+    assert(nx_online::allowed());
+    panelMode=2; assert(!nx_online::allowed());
+    panelMode=5; assert(!nx_online::allowed());
+    panelMode=4; assert(nx_online::allowed());
     native_wifi_stats[0] = 17;
     native_wifi_stats[15] = 0x110717cb;
     native_wifi_stats[20] = 0x3f;
@@ -121,7 +127,7 @@ int main(int argc, char **argv) {
     assert(starts == 2 && nxWcnStackStarted);
     check(-EAGAIN);
     touch = true;
-    const char *required[] = {"nx-co", "wifi", "nx-dma", "nx-wcn-power", "ethernet", "nx-touch", "cpufreq",
+    const char *required[] = {"nx-co", "wifi", "nx-dma", "nx-wcn-power", "ethernet", "nx-touch", "nx-panel", "cpufreq",
                               "audio", "usb", "cam", "sheng-video", "platform-sleep", "dpu-scanout", "board-clock"};
     for (auto key : required) { omit = key; check(-EINVAL); }
     omit = nullptr;

@@ -41,6 +41,68 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_native_hidpi_only_changes_display_and_networked_1x_fallback(self):
+        raw = r5_source_menu()
+        r5 = pack["edit_menu"](raw, revision=5)
+        for battery in (None, "online", "sample", "publish"):
+            for keystore in (False, True):
+                for ssh in (False, True):
+                    options = dict(battery=battery, keystore=keystore, ssh_on_boot=ssh)
+                    with self.subTest(**options):
+                        old = pack["edit_r5_menu"](r5, **options)
+                        new = pack["edit_r5_menu"](r5, native_hidpi=True, **options)
+                        self.assertNotIn(b"nx-panel=3", new)
+                        self.assertNotIn(b"reset", new)
+                        self.assertNotIn(b"1760", new)
+                        if not keystore:
+                            self.assertEqual(new, pack["edit_menu"](raw, revision=5, battery=battery,
+                                                                   ssh_on_boot=ssh, native_hidpi=True))
+                        a, b = (tomllib.loads(m.decode()) for m in (old, new))
+                        before, after = a.pop("entry"), b.pop("entry")
+                        self.assertEqual(a, b)
+                        self.assertEqual(len(before), len(after))
+                        self.assertEqual(after[0], before[0])
+                        self.assertEqual(after[-1], before[-1])
+                        self.assertTrue(new.startswith(old[:old.index(b'[[entry]]\nid="record"')]))
+                        self.assertTrue(new.endswith(old[old.rindex(b"[[entry]]"):]))
+                        for i, entry in enumerate(after[1:-1], start=1):
+                            expected = before[1 if i == 2 else i]["args"].replace("nx-panel=3", "nx-panel=4")
+                            if i == 2:
+                                expected = expected.replace("offline-legacy-unit-scale=2", "offline-legacy-unit-scale=1")
+                            self.assertEqual(entry, dict(before[i], args=expected, title=entry["title"]))
+                            self.assertIn("Native 1x" if i == 2 else "Native 2x", entry["title"])
+                            self.assertEqual(" SSH" in entry["title"], "enable-jobs=com.openssh.sshd" in expected)
+                            self.assertIn("nx-panel=4", expected.split())
+                            self.assertLessEqual(len(expected), 1000)
+                        self.assertTrue({"wifi=5", "nx-dma=1", "nx-wcn-power=1", "ethernet=1"} <=
+                                        set(after[2]["args"].split()))
+                        if not ssh:
+                            self.assertNotIn(b"enable-jobs", new)
+                        if ssh and keystore and battery == "online":
+                            self.assertEqual(len(new), 6901)
+                            self.assertEqual([len(e["args"]) for e in after[:-1]], [962, 975, 975, 999, 1000, 996])
+                            self.assertEqual([e["title"] for e in after[1:-1]],
+                                             ["macOS - Native 2x SSH", "macOS - Native 1x SSH",
+                                              "Native 2x Linux Wi-Fi", "Native 2x Battery SSH - manual",
+                                              "Native 2x KeyStore SSH"])
+
+    def test_native_hidpi_rejects_old_kernel_or_malformed_display(self):
+        check = pack["check_native_hidpi_kernel"]
+        check(b"NX729J native 2x scale=%u\0")
+        for old in (b"", b"NX729J native", b"nx-panel\0offline-legacy-unit-scale\0"):
+            with self.assertRaisesRegex(ValueError, "native 2x"):
+                check(old)
+        raw = r5_source_menu()
+        with self.assertRaisesRegex(ValueError, "requires R5"):
+            pack["edit_menu"](raw, revision=4, native_hidpi=True)
+        r5 = pack["edit_menu"](raw, revision=5)
+        for switch in (b"nx-panel=4", b"offline-legacy-unit-scale=2", b"dpu-scanout=0",
+                       b"fb-gpu=0", b"offline-legacy-phase=4", b"nx-wcn-power=1", b"nx-touch=2"):
+            with self.subTest(switch=switch), self.assertRaises(ValueError):
+                pack["native_hidpi_menu"](r5.replace(switch, b""))
+        with self.assertRaises(ValueError):
+            pack["native_hidpi_menu"](r5.replace(b"nx-panel=3", b"nx-panel=3 nx-panel=4"))
+
     def test_r5_upgrade_keeps_both_isolated_from_normal_boot(self):
         r5 = pack["edit_menu"](r5_source_menu(), revision=5)
         self.assertEqual(pack["edit_r5_menu"](r5), r5)

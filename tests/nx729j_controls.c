@@ -1,0 +1,102 @@
+// SPDX-License-Identifier: MIT
+// Exercise the same C sysctl handlers the BSD side compiles.
+#include <assert.h>
+#include <errno.h>
+#include <stddef.h>
+#include <string.h>
+
+struct sysctl_req { const void *newptr; size_t newlen; int copy_error; };
+static unsigned uid, panelReads, portReads, steps;
+static int stepRc, shortReport, direction;
+static int unixnu_require_root(const struct sysctl_req *r) {
+    return r->newptr && uid ? EPERM : 0;
+}
+static int sysctl_handle_int(void *oidp, int *v, int arg, struct sysctl_req *r) {
+    (void)oidp; (void)arg;
+    if (r->copy_error) return r->copy_error;
+    if (r->newptr) {
+        assert(!uid && r->newlen == sizeof *v);
+        memcpy(v,r->newptr,sizeof *v);
+    }
+    return 0;
+}
+static char output[512];
+static size_t copy_string(char *dst, const char *s, size_t cap) {
+    size_t n=strlen(s);
+    assert(cap && n<cap);
+    memcpy(dst,s,n+1);
+    return n;
+}
+static int capture(struct sysctl_req *r, const char *text, size_t n) {
+    assert(!r->newptr && n<=sizeof output && text[n-1]==0);
+    memcpy(output,text,n);
+    return r->copy_error;
+}
+static int step(int v) { assert(!uid); ++steps; direction=v; return stepRc; }
+static int panel(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++panelReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"DSI0",4); return 4;
+}
+static int port(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++portReads;
+    memcpy(s,"TypeC",5); return 5;
+}
+static int (*nx_panel_step)(int);
+static int (*nx_panel_status)(char *, unsigned);
+static int (*nx_port_status)(char *, unsigned);
+#define strlcpy copy_string
+#define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
+#define SYSCTL_OUT capture
+#define BDE_DC
+enum {CTLTYPE_INT=1, CTLTYPE_STRING=2, CTLFLAG_RD=4, CTLFLAG_RW=12, CTLFLAG_LOCKED=16};
+struct registration { int arg, flags; const char *desc; int (*fn) SYSCTL_HANDLER_ARGS; };
+#define SYSCTL_PROC(parent,oid,name,flags,ptr,arg,fn,fmt,desc) \
+    static const struct registration name = {arg,flags,desc,fn}
+#include "NxHardwareControls.h"
+static int run(struct registration reg, struct sysctl_req *req) {
+    assert(*reg.desc && (reg.flags & CTLFLAG_LOCKED));
+    return reg.fn(NULL,NULL,reg.arg,req);
+}
+int main(void) {
+    int value=1;
+    struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
+    nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
+    uid=501;
+    assert(!run(nxprobe,&read) && !run(nxbright,&read));
+    assert(run(nxprobe,&write)==EPERM && run(nxbright,&write)==EPERM);
+    assert(run(nxpanel,&read)==ENOENT && run(nxtypec,&read)==ENOENT);
+    uid=0;
+    assert(run(nxpanel,&write)==EPERM && run(nxtypec,&write)==EPERM);
+    write.newlen=1;
+    assert(run(nxbright,&write)==EINVAL && run(nxprobe,&write)==EINVAL);
+    write.newlen=sizeof value;
+    write.copy_error=EFAULT;
+    assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
+    write.copy_error=0;
+    value=3;
+    assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=1;
+    nx_hw_busy=1;
+    assert(run(nxprobe,&write)==EBUSY && run(nxbright,&write)==EBUSY);
+    nx_hw_busy=0;
+    assert(!steps && !panelReads && !portReads);
+    assert(!run(nxprobe,&write) && !run(nxpanel,&read) && !strcmp(output,"DSI0"));
+    value=2;
+    assert(!run(nxprobe,&write) && !run(nxtypec,&read) && !strcmp(output,"TypeC"));
+    assert(!steps && panelReads==1 && portReads==1);
+    for (value=-1;value<=1;value++) {
+        assert(!run(nxbright,&write) && direction==value);
+        assert(!run(nxbright,&read));
+    }
+    assert(steps==3 && panelReads==4 && portReads==1);
+    stepRc=ETIMEDOUT; value=0;
+    assert(run(nxbright,&write)==ETIMEDOUT);
+    assert(!run(nxpanel,&read) && !strcmp(output,"DSI0"));
+    value=1; shortReport=NX_REPORT_SIZE;
+    assert(run(nxprobe,&write)==EIO && run(nxpanel,&read)==ENOENT);
+    assert(!run(nxtypec,&read) && !strcmp(output,"TypeC"));
+    assert(!nx_hw_busy);
+    return 0;
+}
