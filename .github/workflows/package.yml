@@ -186,7 +186,8 @@ jobs:
           repository: UniXNU/uefi-sheng
           ref: f8cd5789f33614fabee0901fbb512b050efbaa58
           path: uefi-sheng
-          submodules: recursive
+          # Kernel staging only needs the panic screen's Font.h from the main tree.
+          submodules: ${{ inputs.target == 'kernel' && 'false' || 'recursive' }}
       - uses: actions/setup-python@v5
         with:
           python-version: '3.14'
