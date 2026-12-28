@@ -188,6 +188,12 @@ sh /var/ngpu/rm8
 
 #### 2026-12-28 · 独立 DMA 与 AirPort
 
+实机运行 R3 后可以进入桌面，但 Wi-Fi 仍打不开。最近一次输出为 `dma=-16 st=-20 ep=00000000 bar=0 mhi=-11`，并报告 `pick=6/6/1/1 fail=86010 diff=60 skip=0 ctl=2792e310/00000000 fsr=00000000`。这次已经选中第 6 个槽和上下文 6，CBAR 和 CBA2R 也已通过回读。偏移 `0x86010` 是该上下文的 TCR2，写入 `0x38001` 后读回 `0x38061`，还没启用翻译或给无线芯片上电。
+
+**[WCN7850 R4](https://github.com/GZX0/nx729j-macos/actions/runs/52224481223)** 使用 [633e2a1](https://github.com/GZX0/nx729j-macos/commit/633e2a152242bc97ce9a469ed1694efbcd2efc50)。[Arm IHI 0062D.c §16.5.39](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb) 将差异位 5 和 6 定义为 TBI0 和 TBI1，仅影响能提供完整 64 位带标签地址的翻译请求。[一加平板的 SMMU 测试](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/d7b245c2afa000cd04b77f16fe15f2c652eb08b1/drivers/soc/usb/host/Sm8750UsbHost/tests/smmu_identity_host.cpp#L27-L39)也覆盖了这一读回值。红魔使用 32 位无线 IOVA，UBS=1，SEP=7。首次只接受这两个完整值，启用前和发布各阶段严格核对首次读数。选中并复查空闲上下文后，先清除残留的 SCTLR，再切到 VA64。主机模拟在相同的 TCR2 条件下复现 R3 的 `-16`，R4 得到 `dma=2`。这项模拟未进行无线传输。
+
+R4 的 `sysctl kern.wcn` 第三行末尾增加首次回读的 `tcr2`，第四行的 `qmi` 按序为芯片、系列、板号和 SoC。只缓存首次完整能力回复。`match=-1` 表示尚未记录，0 表示固件选择器拒绝，1 表示通过板型匹配。后续文件读取和固件启动仍可能失败。`owner` 约每 30 秒更新，-1 表示尚无样本，0 表示采样时没有控制会话，1 表示有会话。没有输出会话编号、热点名称和凭据。
+
 实机运行 [R2](https://github.com/GZX0/nx729j-macos/actions/runs/52197611058) 后可以进入桌面。新一轮读到 `cr=002e0406 id=4c017e69/60000046/00005111`，已通过硬件识别，但 `dma=-6 st=-20 skip=4`。R2 对未路由的可选上下文要求整个 SCTLR 为零。根据这次的返回路径，候选的翻译位 M 已关闭，SCTLR 仍有其他位置位。这个版本没有读取这些候选的 FSR、TLBSTATUS 和 TTBR 低字，不能据此判断它们可用。
 
 **[WCN7850 R3](https://github.com/GZX0/nx729j-macos/actions/runs/52217772617)** 使用 [6db2488](https://github.com/GZX0/nx729j-macos/commit/6db2488c0d67579e600f9da27f97f26ae53d35ed)。按 [Arm IHI 0062D.c，页 16-300、316–320](https://documentation-service.arm.com/static/5f900d34f86e16515cdc08fb)，候选需关闭翻译、故障报告和故障中断。四次扫描与写入前复查原控制字，同时排除已有路由、非空页表、忙碌和故障状态。FSR[10:9] 为只读格式，启用 VA64 后允许无故障的 `0x400` 或零。SCTLR 启用时允许硬件将 SHCFG 整个字段或 ASIDPNE 提示读回为零，仍要求专用 ASID 和 VMID，发布过程中每次复查的控制字必须完全相同。
@@ -220,7 +226,7 @@ R2 的 `sysctl kern.wcn` 第三行只读启动时缓存。字段 `cr`、`id` 为
 | `nw=4` | 主线接口就绪。若 `scans=0`，用 `sysctl -n kern.unixnu_wifi_log \| grep 'control owner' \| tail -1` 核对认证服务是否持有控制会话。完整无线日志可能含网络名称，无需公开。 |
 | `bss>0` | 已发现网络。首次关联优先使用 WPA2-Personal。实际加入网络和取得地址后，在本机运行 `sh /var/ngpu/net` 检查局域网地址和 SSH 监听。 |
 
-取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的状态，兼容两行及 R2、R3 的三行格式。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
+取得地址后可在电脑上用 `python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:... --wifi` 读取相同的状态，兼容 R1 至 R4 的两行、三行和四行格式。将参数替换为本机账户、手机局域网地址和手机显示的完整 ED25519 主机指纹。密码由 OpenSSH 在本地提示输入。已配置主机密钥验证和免交互登录时，可用 `python scripts/nx729j-live.py --ssh USER@HOST --wifi`。两个入口均只取 `kern.wcn`，不采集热点名称或连接凭据。
 
 #### 早期探测和固件清单
 
