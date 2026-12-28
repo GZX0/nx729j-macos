@@ -1656,6 +1656,7 @@ extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __at
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern volatile uint32_t nx_touch_stats[8] __attribute__((weak_import));
+extern volatile uint32_t nx_power_key_stats[3] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_transfer_calls __attribute__((weak_import));
 extern volatile int native_legacy_transfer_status __attribute__((weak_import));
@@ -1664,7 +1665,7 @@ extern volatile int native_legacy_transfer_status __attribute__((weak_import));
 // coordinates, button masks, HID payloads or display addresses here.
 static int nx_input_status SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
-  if (!&nx_touch_stats || !&native_buttons_stats || !&native_hid_input_events ||
+  if (!&nx_touch_stats || !&native_buttons_stats || !&native_hid_input_events || !&nx_power_key_stats ||
       !&native_legacy_panel_off || !&native_legacy_swapstat ||
       !&native_legacy_transfer_calls || !&native_legacy_transfer_status) return ENOTSUP;
 
@@ -1673,8 +1674,9 @@ static int nx_input_status SYSCTL_HANDLER_ARGS {
   static const char fmt[] BDE_DC =
     "touch step=%u err=%d hid=%d frames=%u bad=%u contact_frames=%u sent=%u reads=%u\n"
     "keys st=%d samples=%u reports=%u readerr=%u err=%d\n"
-    "display off=%u validated=%u copy=%u blank=%u retired=%u transfers=%u err=%d";
-  char text[512];
+    "display off=%u validated=%u copy=%u blank=%u retired=%u transfers=%u err=%d\n"
+    "power down=%u up=%u wake_requests=%u";
+  char text[640];
 #define NX_INPUT_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
@@ -1688,7 +1690,8 @@ static int nx_input_status SYSCTL_HANDLER_ARGS {
     NX_INPUT_READ(native_buttons_stats[8]), NX_INPUT_READ(native_legacy_panel_off),
     NX_INPUT_READ(native_legacy_swapstat[0]), NX_INPUT_READ(native_legacy_swapstat[7]),
     NX_INPUT_READ(native_legacy_swapstat[8]), NX_INPUT_READ(native_legacy_swapstat[11]),
-    NX_INPUT_READ(native_legacy_transfer_calls), NX_INPUT_READ(native_legacy_transfer_status));
+    NX_INPUT_READ(native_legacy_transfer_calls), NX_INPUT_READ(native_legacy_transfer_status),
+    NX_INPUT_READ(nx_power_key_stats[0]), NX_INPUT_READ(nx_power_key_stats[1]), NX_INPUT_READ(nx_power_key_stats[2]));
 #pragma clang diagnostic pop
 #undef NX_INPUT_READ
   if (n < 0 || (size_t)n >= sizeof text) return EOVERFLOW;

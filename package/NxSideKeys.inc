@@ -140,6 +140,7 @@ static NxSideKeys *attach(IOService *resource, bool keyboard) {
 // The sole producer is the polling thread, started after both attachments.
 static Filter filter{};
 static unsigned last;
+static bool powerDown, wakePress;
 } // namespace nxkeys
 
 extern "C" int nx_keys_attach(IOService *resource) {
@@ -158,11 +159,29 @@ extern "C" int nx_keys_attach(IOService *resource) {
     return kIOReturnSuccess;
 }
 
+extern "C" {
+bool nx_wake_dark_display(void);
+// Debounced power state transitions, then display wake requests.
+// No raw key states or absolute timestamps.
+volatile uint32_t nx_power_key_stats[3];
+}
+
 extern "C" int nx_keys_sample(unsigned raw, bool valid) {
     if (!nxkeys::consumer || !nxkeys::accessibility) return kIOReturnNotReady;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    const auto next = nxkeys::filter.sample(raw, valid && nx_screen_stage() == 11, ns / 1000000);
+    auto next = nxkeys::filter.sample(raw, valid && nx_screen_stage() == 11, ns / 1000000);
+    constexpr unsigned power = 2u;
+    const bool down = (next.mask & power) != 0;
+    if (down != nxkeys::powerDown) {
+        nxkeys::powerDown = down;
+        __atomic_fetch_add(&nx_power_key_stats[down ? 0 : 1], 1u, __ATOMIC_RELAXED);
+        nxkeys::wakePress = down && nx_wake_dark_display();
+        if (nxkeys::wakePress) __atomic_fetch_add(&nx_power_key_stats[2], 1u, __ATOMIC_RELAXED);
+    }
+    // Consume the entire wake press, even if the display became active
+    // while the button was held. Never send a new sleep event on release.
+    if (nxkeys::wakePress) next.mask &= ~power;
     const bool changed = next.mask != nxkeys::last;
     nxkeys::last = next.mask;
     int rc = 0;

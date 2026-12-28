@@ -194,6 +194,18 @@ extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import))
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 static volatile uint64_t gHidLastUserActivityMs;
+// Called once on a debounced NX729J power edge from the polling thread,
+// outside the IOHID report gate. Do not use this to attempt system resume.
+bool nx_wake_dark_display(void) {
+    if (!&native_legacy_panel_off || __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 1u)
+        return false;
+    if (&native_keyboard_lid_closed && __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE)) return false;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return false;
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    if (!root) return false;
+    root->requestUserActive(root, "NX729J power key");
+    return true;
+}
 static void hidTickleUserActivity(void) {
     if (&native_keyboard_lid_closed && __atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE) != 0u) return;
     if (&native_legacy_panel_off && __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0u) return;
