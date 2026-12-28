@@ -32,6 +32,48 @@ class WifiDma(unittest.TestCase):
             with self.subTest(part=part), tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
                 self.run_model(Path(tmp), ROOT / f"tests/nx729j_wifi_{part}.cpp")
 
+    def test_apple80211_single_dispatch(self):
+        source = (ROOT / "package/ShengEthernet.cpp").read_text(encoding="utf-8")
+        start = source.index("static errno_t airportFilterIoctl(")
+        end = source.index("static void airportFilterEvent(", start)
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+            path = Path(tmp) / "filter.cpp"
+            path.write_text("""
+#include <assert.h>
+#include <errno.h>
+using ifnet_t = void *;
+using protocol_family_t = unsigned;
+using errno_t = int;
+constexpr unsigned long SHENG_SIOCGA80211 = 1, SHENG_SIOCSA80211 = 2;
+constexpr int EJUSTRETURN = -2;
+static int calls, status;
+static int handler(unsigned long, void *) { ++calls; return status; }
+static int (*gWifiRequest)(unsigned long, void *) = handler;
+static int (*gAwdlRequest)(unsigned long, void *);
+struct ShengWifiInterface {
+    bool isAwdl = false;
+""" + source[start:end] + """
+};
+int main() {
+    ShengWifiInterface iface;
+    int arg = 0;
+    auto dispatch = [&](unsigned long cmd) {
+        int result = iface.airportFilterIoctl(&iface, nullptr, 0, cmd, &arg);
+        if (result == EJUSTRETURN) return 0;
+        if (!result) return handler(cmd, &arg); // dlil.c would invoke if_ioctl
+        return result;
+    };
+    assert(dispatch(1) == 0 && calls == 1);
+    assert(dispatch(2) == 0 && calls == 2);
+    assert(dispatch(3) == EOPNOTSUPP && calls == 2);
+    status = EIO;
+    assert(dispatch(1) == EIO && calls == 3);
+    gWifiRequest = nullptr;
+    assert(dispatch(1) == ENXIO && calls == 3);
+}
+""", encoding="utf-8")
+            self.run_model(Path(tmp), path)
+
     @unittest.skipUnless((UFS / "NativeUfs.cpp").is_file(), "set NX729J_UFS_SOURCE to pinned ShengUfs")
     def test_storage_hook(self):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:

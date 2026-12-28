@@ -26,6 +26,9 @@
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <sys/errno.h>
+#ifndef EJUSTRETURN
+#define EJUSTRETURN (-2)  // XNU kernel-private errno, consumed by ifnet_ioctl
+#endif
 #include <sys/systm.h>
 #include <net/kpi_interface.h>
 #include <net/kpi_interfacefilter.h>
@@ -454,7 +457,12 @@ class ShengWifiInterface : public IOEthernetInterface {
         if (!self || !arg) return EOPNOTSUPP;
         if (cmd != SHENG_SIOCSA80211 && cmd != SHENG_SIOCGA80211) return EOPNOTSUPP;
         int (*request)(unsigned long, void *) = self->isAwdl ? gAwdlRequest : gWifiRequest;
-        return request ? request(cmd, arg) : ENXIO;
+        if (!request) return ENXIO;
+        // XNU dlil.c ifnet_ioctl still calls if_ioctl on a zero return.
+        // Stop dispatch after success or performCommand consumes a second
+        // scan record, or issues the same join a second time.
+        const int result = request(cmd, arg);
+        return result ? result : EJUSTRETURN;
     }
     static void airportFilterEvent(void *, ifnet_t, protocol_family_t, const struct kev_msg *) {
         // The Wi-Fi module posts its Apple80211 state events explicitly.  This
@@ -780,10 +788,12 @@ void worker(void *, wait_result_t)
     else if (!(attached = controller->attach(parent))) sheng_ethernet_state = -5;
     else if (!controller->start(parent)) sheng_ethernet_state = -6;
     else {
-        // Keep the controller out of the IO80211 matching plane until the
-        // BSD ifnet exists and the Apple80211 filter is installed.  Publishing
-        // it earlier makes airportd cache en0 as an Ethernet-only service and
-        // leaves every AirPort network service disabled.
+        // Only a full Wi-Fi boot can attach the Apple80211 filter.
+        // Keep the original early registration for the TimeSync-only
+        // fallback entries where no wireless worker will publish it.
+        unsigned wifi = 0;
+        if (!PE_parse_boot_argn("wifi", &wifi, sizeof wifi) || wifi != 5)
+            controller->registerService();
         controller->retain();
         gController = controller;
         sheng_ethernet_state = 1;

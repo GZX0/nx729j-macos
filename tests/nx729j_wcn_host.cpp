@@ -51,7 +51,6 @@ void IOFreeData(void *p, size_t n) {
     ++frees;
 }
 void worker(void *, wait_result_t) { ++btWorkers; }
-void wifiThread(void *, wait_result_t) { ++powers; }
 void processWatch(void *, wait_result_t) { ++watchers; }
 
 bool PE_parse_boot_argn(const char *arg, unsigned *value, size_t length) {
@@ -101,7 +100,7 @@ void IOLog(const char *format, ...) {
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits opts = kIOMapInhibitCache) {
     ++maps;
     w.map = true;  // A failed mapping can still own a reference.
-    if (NX729J_WCN) {
+    if (NX729J_WCN && stage == 1) {
         assert(opts == (kIOMapReadOnly | kIOMapInhibitCache));
         assert(maps <= (rails == 1 ? 4u : 2u));
         if (maps == 1) assert(base == 0x100000 && size == sizeof gccRegs);
@@ -129,6 +128,16 @@ void release(Window &w) {
 
 #if NX729J_WCN
 static void nxStageKiwi() {}
+static bool nxWcnPowerExperimentEnabled();
+static volatile int32_t nx_wifi_dma_status;
+static volatile uint32_t native_wifi_mhi[16];
+static unsigned sleeps;
+static void IOSleep(unsigned n) { assert(n == 50); ++sleeps; }
+namespace nx_wcn_dma {
+static bool enabled;
+static bool requested() { return enabled; }
+static bool ready() { return nx_wifi_dma_status == 2; }
+}
 #endif
 #include "WcnProbe.inc"
 
@@ -136,6 +145,10 @@ static void reset() {
     for (auto &v : native_wifi_stats) v = 0;
     for (auto &v : native_bluetooth_stats) v = 0;
 #if NX729J_WCN
+    nx_wcn_dma::enabled = false;
+    nx_wifi_dma_status = 0;
+    native_wifi_mhi[0] = 0;
+    sleeps = 0;
     for (auto &v : nx_bt_uart_pins) v = 0;
     for (auto &v : nx_wcn_pins) v = 0;
     for (auto &v : nx_wcn_gcc) v = -1;
@@ -193,12 +206,28 @@ int main() {
         for (stage = 2; stage <= 6; ++stage) sheng_wifi_probe();
         stage = UINT32_MAX;
         sheng_wifi_probe();
-        for (stage = 2; stage <= 5; ++stage) {
+        assert(!starts && !maps && !powers);
+        for (unsigned value = 2; value <= 5; ++value) {
             reset();
+            stage = value;
             powerExperiment = true;
             sheng_wifi_probe();
-            assert(starts == 1 && powers == 1);
+            assert(starts == 1 && powers == 1 && maps == 2 && releases == 2);
         }
+#if NX729J_WCN
+        const int status[] = {-20, -3, 0, 1, 2};
+        for (int state : status) {
+            reset();
+            stage = 5;
+            powerExperiment = nx_wcn_dma::enabled = true;
+            nx_wifi_dma_status = state;
+            sheng_wifi_probe();
+            assert(starts == 1 && sleeps == ((state == 0 || state == 1) ? 300u : 0u));
+            if (state == 2) assert(maps == 2 && powers == 1 && macs == 1);
+            else assert(!maps && !macs && !powers && int32_t(native_wifi_stats[0]) == -20 &&
+                        int32_t(native_wifi_mhi[0]) == -11);
+        }
+#endif
         reset();
         powerExperiment = true;
         stage = 6;
