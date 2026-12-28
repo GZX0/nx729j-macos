@@ -8,6 +8,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from kernel_target import TRIPLE
 
 
+def nx729j_rx_align(source):
+    """Align empty RX buffers before the WCN7850 receives the DMA address."""
+    signature = "int ath12k_dp_rx_bufs_replenish(struct ath12k_dp *dp,"
+    if source.count(signature) != 1:
+        raise ValueError("unexpected ath12k RX refill function")
+    start = source.index(signature)
+    end = source.index("\n}", start)
+    # The shim reserves 32 bytes on a 64-byte-aligned allocation. Pulling
+    # from an empty skb fails. Reserve the padding instead so both data and
+    # tail advance, and the mapping covers only the remaining capacity.
+    block = """\
+		skb = dev_alloc_skb(DP_RX_BUFFER_SIZE +
+				    DP_RX_BUFFER_ALIGN_SIZE);
+		if (!skb)
+			break;
+
+		if (!IS_ALIGNED((unsigned long)skb->data,
+				DP_RX_BUFFER_ALIGN_SIZE)) {
+			skb_pull(skb,
+				 PTR_ALIGN(skb->data, DP_RX_BUFFER_ALIGN_SIZE) -
+				 skb->data);
+		}
+
+		paddr = dma_map_single(dp->dev, skb->data,
+				       skb->len + skb_tailroom(skb),
+				       DMA_FROM_DEVICE);"""
+    if source.count(block) != 1 or block not in source[start:end]:
+        raise ValueError("unexpected ath12k RX buffer allocation or mapping")
+    return source.replace(block, block.replace("skb_pull(", "skb_reserve("), 1)
+
+
 def nx729j_qmi(source):
     """Bind WLFW's decoded reply to the firmware callback before loading BDF.
 
@@ -143,10 +174,12 @@ for line in (module / 'tools/sources.txt').read_text().splitlines():
     tree, _, name = line.partition(':') if ':' in line else ('', '', line)
     if tree == 'ath12k':
         src = module / 'out/ath12k-src' / name
-        if name == 'qmi.c' and sys.argv[3:] == ['--nx729j']:
-            generated = out / 'nx729j/qmi.c'
+        if name in ('qmi.c', 'dp_rx.c') and sys.argv[3:] == ['--nx729j']:
+            generated = out / 'nx729j' / name
             generated.parent.mkdir(exist_ok=True)
-            generated.write_text(nx729j_qmi_runtime(nx729j_qmi(src.read_text())))
+            source = src.read_text()
+            generated.write_text(nx729j_rx_align(source) if name == 'dp_rx.c'
+                                 else nx729j_qmi_runtime(nx729j_qmi(source)))
             src = generated
     elif tree == 'mhi':
         src = module / 'out/mhi-src' / name
