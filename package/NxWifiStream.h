@@ -36,24 +36,47 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
     // IHI 0062D.c pp. 16-333/334. EPD1 disables upper walks. Encode a
     // valid 4 KiB TG1 (10) and T1SZ=32 instead of the reserved TG1=00.
     constexpr uint32_t sctlr = 0xc01027, tcr = 0x80a03020, mair = 0xff;
+    uint32_t liveCtl = 0;
+    auto noFault = [&](bool va64) {
+        uint32_t fsr;
+        if (!read(cb + 0x58, fsr)) return false;
+        if (report) report->fsr = fsr;
+        if (survey::faultFree(fsr) && (!va64 || fsr == 0 || fsr == 0x400)) return true;
+        if (report) report->mismatch(cb + 0x58, fsr);
+        return false;
+    };
+    auto enable = [&]() {
+        if (!io.idle() || !io.write(cb, sctlr) || !read(cb, liveCtl)) return false;
+        if (report) report->liveCtl = liveCtl;
+        // IHI 0062D.c pp. 16-317/318. SHCFG is unused with M=1 and may
+        // read as 00. ASIDPNE is a hint (reads as zero on piano). The
+        // chosen ASID and VMID must remain unique even without that hint.
+        // Pin the exact accepted value for all three publication checks.
+        if (liveCtl == sctlr || liveCtl == 0xc00027 ||
+            liveCtl == 0x1027 || liveCtl == 0x27) return true;
+        if (report) report->mismatch(cb, liveCtl ^ sctlr);
+        return false;
+    };
     // ATOSNS=1: no ATS1PR writes or PAR reads. Verify the table reached
     // from the exact TTBR readback, including all unmapped holes. This
     // verifies configuration only. MHI must separately prove transfers.
     auto audit = [&](unsigned phase) {
         return io.idle() && exclusive(read, pick, phase, report) &&
-            same(attr2, 1) && same(attr, cbar) && same(cb, sctlr) &&
+            same(attr2, 1) && same(attr, cbar) && same(cb, liveCtl) &&
             same(cb + 0x10, dmaTcr2) && same(cb + 0x30, tcr) &&
             same(cb + 0x20, low) && same(cb + 0x24, high) &&
             same(cb + 0x28, 0) && same(cb + 0x2c, 0) &&
             same(cb + 0x38, mair) && same(cb + 0x3c, 0) &&
-            same(cb + 0x7f4, 0) && same(cb + 0x58, 0) &&
+            same(cb + 0x7f4, 0) && noFault(true) &&
             layout.verify(tables) && io.idle();
     };
     if (!io.clean() || !layout.verify(tables)) return -13;
     const Selection second = selectStream(read, report);
     if (second.state != 2 || pick.slot != second.slot || b != second.bank ||
         pick.asid != second.asid || pick.vmid != second.vmid ||
-        pick.control != second.control || !io.idle()) return -14;
+        pick.control != second.control || pick.initialCtl != second.initialCtl ||
+        !io.idle() || !same(cb, pick.initialCtl) || !noFault(false) ||
+        !same(cb + 0x7f4, 0)) return -14;
     retain = true;
     if (!put(attr2, 1) || !put(attr, cbar)) return -15;
     if (!put(cb + 0x10, dmaTcr2) || !put(cb + 0x30, tcr) ||
@@ -70,7 +93,15 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
         if (!status) break;
         io.delay();
     }
-    if (!same(cb + 0x58, 0) || !put(cb, sctlr) || !audit(0)) return -18;
+    // The switch to long descriptors can change AFE/TRE (UNK/SBOP,
+    // p. 16-320). Until our explicit enable, M must still be clear.
+    uint32_t pending;
+    if (!read(cb, pending)) return -18;
+    if ((pending ^ pick.initialCtl) & ~6u) {
+        if (report) report->mismatch(cb, pending ^ pick.initialCtl);
+        return -18;
+    }
+    if (!noFault(true) || !enable() || !audit(0)) return -18;
     if (!same(smr, 0) || !put(s2cr, b) || !audit(1)) return -19;
     if (!same(smr, 0) || !put(smr, 0x80000000u | dmaSid) || !audit(2)) return -20;
     return 2;

@@ -55,7 +55,8 @@ WIFI_FIELDS = re.compile(
     rb"gpio3=[0-9a-f]{1,8} enabled=[0-3]?[0-9a-f]"
     rb"(?:\nsmmu cr=[0-9a-f]{8} id=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} "
     rb"pick=(?P<pick>[0-9]{1,3}/[0-9]{1,2}/[0-9]{1,3}/[0-9]{1,3}) "
-    rb"fail=(?P<fail>[0-9a-f]{1,5}) diff=[0-9a-f]{1,8} skip=[0-9a-f]{1,8})?\n?")
+    rb"fail=(?P<fail>[0-9a-f]{1,5}) diff=[0-9a-f]{1,8} skip=[0-9a-f]{1,8}"
+    rb"(?: ctl=[0-9a-f]{8}/[0-9a-f]{8} fsr=[0-9a-f]{8})?)?\n?")
 
 
 def wifi_report(data):

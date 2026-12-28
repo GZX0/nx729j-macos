@@ -25,6 +25,7 @@ WIFI = (b"dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=2 bss=5 frames=1
         b"clk=0 rails=3f rsc=123456 gpio3=0 enabled=3f\n")
 SMMU = (b"smmu cr=002c0406 id=4c017e69/60000046/00005111 "
         b"pick=104/60/255/255 fail=c5fff diff=ffffffff skip=ffffffff\n")
+SMMU_R3 = SMMU.rstrip(b"\n") + b" ctl=00000002/00c01027 fsr=00000400\n"
 
 
 class WifiProbe(unittest.TestCase):
@@ -39,8 +40,8 @@ class WifiProbe(unittest.TestCase):
                 live["wifi_report"](bad)
 
     def test_optional_smmu_snapshot(self):
-        for line in (SMMU, b"smmu cr=00000000 id=00000000/00000000/00000000 "
-                           b"pick=0/0/0/0 fail=0 diff=0 skip=0\n"):
+        for line in (SMMU, SMMU_R3, b"smmu cr=00000000 id=00000000/00000000/00000000 "
+                                    b"pick=0/0/0/0 fail=0 diff=0 skip=0\n"):
             for reply in (WIFI + line, WIFI + line.rstrip(b"\n")):
                 self.assertEqual(live["wifi_report"](reply), reply.decode().rstrip())
 
@@ -54,6 +55,11 @@ class WifiProbe(unittest.TestCase):
             (b"diff=f", b"diff=ff"), (b"skip=f", b"skip=ff")))
         invalid.extend((SMMU + SMMU, SMMU + b"\n", SMMU + b"ssid=private\n",
                         SMMU.rstrip(b"\n") + b" extra=0", b"\n" + SMMU))
+        invalid.extend(SMMU_R3.replace(old, new) for old, new in (
+            (b"ctl=00000002/", b"ctl="), (b"ctl=0", b"ctl="), (b"00c01027", b"00C01027"),
+            (b" fsr=00000400", b""), (b"fsr=0", b"fsr=00"), (b" ctl=", b"\nctl="),
+            (b"\n", b" extra=0\n")))
+        invalid.append(b"ctl=00000002/00c01027 fsr=00000400\n")
         for line in invalid:
             with self.subTest(line=line), self.assertRaisesRegex(
                     ValueError, "^Unexpected kern.wcn reply. Raw output withheld.$"):

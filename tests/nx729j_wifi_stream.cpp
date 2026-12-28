@@ -11,7 +11,9 @@ uint32_t regs[0xd0000 / 4];
 struct Io {
     unsigned stores = 0, reject = 0, delays = 0;
     bool on = false, corrupt = false, alias = false, maskVmid = false, stall = false;
-    bool drift = false, wrongBase = false;
+    bool drift = false, wrongBase = false, driftCtl = false, driftLive = false;
+    bool va64 = false;
+    uint32_t enabled = 0xc01027, afterSync = 0, beforeRoute = 0, afterRoute = 0;
     uint32_t cr = 0x2c0406;
     nx_wifi::Report report{};
     bool idle() const { return !on; }
@@ -25,6 +27,19 @@ struct Io {
         assert(off == 0x800 || off == 0xc00 || off == 0x1804 || off == 0x1004 ||
                (off >= cb && off <= cb + 0x7f0));
         if (++stores == reject) return false;
+        if (off == cb) {
+            assert(value == 0xc01027);
+            value = enabled;
+        }
+        if (va64 && off == 0x1804) {
+            regs[(cb+0x58)/4] = 0x400;
+            regs[cb/4] |= 6;
+        }
+        if (off == cb + 0x7f0) regs[(cb+0x58)/4] |= afterSync;
+        if (off == 0xc00) {
+            if (driftLive) regs[cb/4] ^= 0x1000;
+            regs[(cb+0x58)/4] |= beforeRoute;
+        }
         if (off == 0x1004 && maskVmid) value &= ~255u;
         if (off == cb + 0x20 && wrongBase) value ^= 0x1000;
         if (off == cb + 0x30) assert(value == 0x80a03020);
@@ -32,13 +47,18 @@ struct Io {
         if (off == 0xc00 && alias) regs[0x810/4] = 0x80011400;
         if (off == 0x800) {
             assert(value == 0x80001401 && regs[0xc00/4] == 1);
-            assert(regs[cb/4] == 0xc01027 && !regs[(cb+0x7f4)/4]);
+            assert(regs[cb/4] == enabled && !regs[(cb+0x7f4)/4]);
+            regs[(cb+0x58)/4] |= afterRoute;
             if (corrupt) tables[7] = 3;
         }
         regs[off/4] = value;
         return true;
     }
-    bool clean() { if (drift) regs[0] ^= 0x10000; return true; }
+    bool clean() {
+        if (drift) regs[0] ^= 0x10000;
+        if (driftCtl) regs[cb/4] ^= 0x1000;
+        return true;
+    }
     void delay() { ++delays; }
 };
 int run(Io &io, bool &retain) {
@@ -51,6 +71,10 @@ int run(Io &io, bool &retain) {
     regs[0xc08/4] = 68;
     regs[0x1000/4+68] = 0x10000;
     regs[0x1800/4+68] = 1;
+    if (io.va64) {
+        regs[cb/4] = 0xc01000;
+        regs[(cb+0x58)/4] = 0x200;
+    }
     assert(window.build(tables));
     nx_wifi::Selection pick{};
     retain = false;
@@ -99,4 +123,36 @@ int main() {
     Io timeout;
     timeout.stall = true;
     assert(run(timeout, retained) == -17 && timeout.delays == 1000 && !regs[0x800/4]);
+    Io dormantDrift;
+    dormantDrift.driftCtl = true;
+    assert(run(dormantDrift, retained) == -14 && !dormantDrift.stores);
+    const uint32_t goodCtl[] = {0xc01027, 0xc00027, 0x1027, 0x27};
+    for (auto ctl : goodCtl) {
+        Io formatted;
+        formatted.va64 = true;
+        formatted.enabled = ctl;
+        assert(run(formatted, retained) == 2 && formatted.report.fsr == 0x400);
+        assert(formatted.report.initialCtl == 0xc01000 && formatted.report.liveCtl == ctl);
+    }
+    const uint32_t badCtl[] = {0, 0x26, 0x7, 0x67, 0x400027, 0x800027, UINT32_MAX};
+    for (auto ctl : badCtl) {
+        Io bad;
+        bad.enabled = ctl;
+        assert(run(bad, retained) == -18 && !regs[0x800/4] && bad.report.fail == cb);
+    }
+    Io unstable;
+    unstable.driftLive = true;
+    assert(run(unstable, retained) == -19 && !regs[0x800/4] && unstable.report.diff == 0x1000);
+    Io fault;
+    fault.afterSync = 0x500;
+    assert(run(fault, retained) == -18 && !regs[0x800/4] && fault.report.fsr == 0x500);
+    Io format;
+    format.afterSync = 0x200;
+    assert(run(format, retained) == -18 && !regs[0x800/4]);
+    Io stalled;
+    stalled.beforeRoute = 0x40000400;
+    assert(run(stalled, retained) == -19 && !regs[0x800/4]);
+    Io multi;
+    multi.afterRoute = 0x80000400;
+    assert(run(multi, retained) == -20 && retained);
 }

@@ -124,13 +124,23 @@ def replace_file(raw, links, entry, cells, content):
     struct.pack_into("<II", raw, 1000, free, links.index(0, 2) if free else 0xffffffff)
 
 
-def has_smmu_report(kernel):
-    field = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x" in kernel
-    require(field == (b"_nx_wifi_dma_diag\0" in kernel), "incomplete WCN7850 SMMU report")
-    return field
+def wifi_revision(kernel):
+    # R3 extends R2 in place. Check the end of the format string so that
+    # a truncated or unknown revision cannot silently get the R2 title.
+    fmt = b"smmu cr=%08x id=%08x/%08x/%08x pick=%u/%u/%u/%u fail=%x diff=%x skip=%x"
+    pos = kernel.find(fmt)
+    require((pos >= 0) == (b"_nx_wifi_dma_diag\0" in kernel), "incomplete WCN7850 SMMU report")
+    if pos < 0:
+        return 1
+    end = pos + len(fmt)
+    require(kernel.find(fmt, end) < 0, "ambiguous WCN7850 SMMU report")
+    if kernel.startswith(b"\0", end):
+        return 2
+    require(kernel.startswith(b" ctl=%08x/%08x fsr=%08x\0", end), "unknown WCN7850 SMMU report")
+    return 3
 
 
-def edit_menu(source, *, smmu_report=False):
+def edit_menu(source, *, revision=1):
     text = source.decode("ascii")
     cfg = tomllib.loads(text)
     entries = cfg["entry"]
@@ -166,7 +176,8 @@ def edit_menu(source, *, smmu_report=False):
     for key in ("usb", "nx-acm", "nx-kiwi", "adsp", "bluetooth", "dpu-scanout",
                 "platform-sleep", "cam", "cpufreq"):
         require(key not in keys or key + "=0" in tokens, f"conflicting WCN7850 switch: {key}")
-    title = "macOS - WCN7850 R2" if smmu_report else "macOS - WCN7850"
+    require(revision in (1, 2, 3), "unknown WCN7850 revision")
+    title = "macOS - WCN7850" if revision == 1 else f"macOS - WCN7850 R{revision}"
     for key, value in (("title", title), ("args", new_args)):
         field = f'{key}="{record[key]}"'
         require(text.count(field) == 1, "ambiguous menu field")
@@ -246,7 +257,7 @@ def build(source, kernel_file, output, test_only=False):
     tree = add_wlan(tree)
     mc, menu = read_file(raw, links, MENU)
     kernel = kernel_file.read_bytes()
-    menu = edit_menu(menu, smmu_report=has_smmu_report(kernel))
+    menu = edit_menu(menu, revision=wifi_revision(kernel))
     print("source kernel SHA256", sha(kernel))
     kernel = prepare_kernel(raw, old, kernel, test_only)
     del old

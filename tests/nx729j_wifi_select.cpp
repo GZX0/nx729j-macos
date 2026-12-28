@@ -128,6 +128,42 @@ void contexts() {
     word(attr(2)) = word(ext(2)) = 0;
     reject(-6); // only firmware/UFS/QUP banks left
 }
+void dormantBanks() {
+    reset();
+    word(0) = 0x2e0406;
+    // Same geometry and skip=4 condition as R2. The actual dormant
+    // SCTLR and FSR were not captured in R2, exercise synthetic values.
+    for (unsigned i = 1; i < 61; ++i) {
+        if (i == 2) continue;
+        word(cb(i)) = 0xc01006;
+        word(cb(i) + 0x58) = (i % 4) << 9;
+    }
+    nx_wifi::Report r{};
+    const auto s = selectStream(readReg, &r);
+    assert(s.state == 2 && s.bank == 1 && s.initialCtl == 0xc01006);
+    assert(r.initialCtl == s.initialCtl && !r.skip && r.fsr == 0x200);
+    unsigned n = 0;
+    const auto drift = selectStream([&](uint32_t off, uint32_t &v) {
+        if (off == cb(1) && ++n == 2) word(off) ^= 0x1000;
+        return readReg(off, v);
+    });
+    assert(drift.state == -10);
+    word(route(0)) = 1; // staged
+    word(smr(1)) = 0x80001c00;
+    word(route(1)) = 3; // live bypass
+    word(cb(4)) |= 0x20;
+    word(cb(5)) |= 0x40;
+    word(cb(6) + 0x20) = 4096;
+    word(cb(7) + 0x7f4) = 1;
+    assert(selectStream(readReg).bank == 8);
+    for (unsigned bit = 0; bit < 32; ++bit) {
+        if (bit == 9 || bit == 10) continue;
+        word(cb(8) + 0x58) = 0x400 | (1u << bit);
+        assert(selectStream(readReg).bank == 9);
+    }
+    for (unsigned i = 8; i < 61; ++i) word(cb(i) + 0x58) = 0x40000400;
+    reject(-6);
+}
 void program(const Selection &s, unsigned phase) {
     word(cb(s.bank)) = 0xc01027;
     word(attr(s.bank)) = 0x1f300 | s.vmid;
@@ -210,6 +246,7 @@ void faults() {
 int main() {
     geometryAndRoutes();
     contexts();
+    dormantBanks();
     publication();
     faults();
 }

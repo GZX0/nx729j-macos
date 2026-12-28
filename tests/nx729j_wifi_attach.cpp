@@ -99,6 +99,11 @@ static void check(Fault f, int status) {
     regs[0x28/4] = fault == badID ? 0x5112 : 0x5111;
     regs[0x808/4] = 0x80000060;
     regs[0xc08/4] = 68;
+    for (unsigned i = 1; i < 61; ++i) {
+        if (i == 2) continue;
+        regs[(0x80000 + i*4096)/4] = 0x1006;
+        regs[(0x80058 + i*4096)/4] = 0x400;
+    }
     clocks[0x6b008/4] = (fault == busy ? 2 : 1) << 15;
     clocks[0x6c004/4] = 1 << 15;
     nx729j_wifi_smmu(uintptr_t(regs));
@@ -110,6 +115,8 @@ static void check(Fault f, int status) {
     }
     assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
     if (status == 2) {
+        assert(nx_wifi_dma_diag[11] == 0x1006 && nx_wifi_dma_diag[12] == 0xc01027 &&
+               nx_wifi_dma_diag[13] == 0x400);
         assert(nx_wcn_dma::ready() && allocated == 2 && !freed && !completed);
         assert(regs[0x800/4] == 0x80001401 && cleaned == PAGE_SIZE/64 && barriers > 1);
         assert(nx_wcn_dma::data.pa == 0x180200000 && nx_wcn_dma::table.pa == root);

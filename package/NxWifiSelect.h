@@ -9,12 +9,12 @@ namespace nx_wifi {
 struct Selection {
     int32_t state;
     uint32_t slot, bank, asid, vmid;
-    uint32_t control = 0;
+    uint32_t control = 0, initialCtl = 0;
 };
 
 // One synchronous handoff. Do not retain pointers, TTBRs or physical addresses.
 struct Report {
-    uint32_t control, id0, id1, id2, fail, diff, skip;
+    uint32_t control, id0, id1, id2, fail, diff, skip, initialCtl, liveCtl, fsr;
     void mismatch(uint32_t off, uint32_t delta) {
         // Never export even partial TTBR values. A register index suffices.
         const auto field = off & 4095u;
@@ -38,6 +38,13 @@ static_assert((pages + banks) * 4096 <= 0xd0000 && dmaSid == 0x1401);
 // Keep bank 0, firmware's old UFS bank 2, all eight possible UFS
 // takeover banks and the shared QUP bypass bank out of consideration.
 constexpr bool eligible(unsigned bank) { return bank && bank != 2 && bank < banks - 9; }
+// IHI 0062D.c pp. 16-316, 319-320. Except for CFIE and CFRE, SCTLR
+// resets UNKNOWN. Require both fault enables and translation (M) off.
+// This is only one part of the test. Never take a bypass route with M=0.
+constexpr bool dormant(uint32_t ctl) { return !(ctl & 0x61u); }
+// FSR.Format is read-only and UNKNOWN before configuration (p. 16-300).
+// Preserve every other check, including SS, MULTI and unexpected bits.
+constexpr bool faultFree(uint32_t fsr) { return !(fsr & ~0x600u); }
 constexpr bool empty(uint32_t smr, uint32_t s2cr) {
     return !smr && (!s2cr || s2cr == (2u << 16));
 }
@@ -78,6 +85,7 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
     if (const auto e = geometry()) return error(e);
     bool routed[banks]{};
     unsigned slot = slots, bank = banks;
+    uint32_t initialCtl = 0;
     for (unsigned i = 0; i < slots; ++i) {
         uint32_t smr, s2cr;
         if (!get(0x800 + 4*i, smr) || !get(0xc00 + 4*i, s2cr)) return error(-2);
@@ -136,16 +144,20 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
             asids.reserve(context);
         }
         if (owner || bank != banks || !eligible(i) || routed[i]) continue;
-        if (ctl || attr || ext || hi0 || hi1) {
-            if (report) report->skip |= (ctl ? 4u : 0u) | (attr ? 8u : 0u) |
+        if (report) { report->initialCtl = ctl; report->fsr = 0; }
+        if (!dormant(ctl) || attr || ext || hi0 || hi1) {
+            if (report) report->skip |= (!dormant(ctl) ? 4u : 0u) | (attr ? 8u : 0u) |
                 (ext ? 16u : 0u) | (hi0 || hi1 ? 32u : 0u);
             continue;
         }
         uint32_t fsr, status, lo0, lo1;
         if (!get(cb + 0x58, fsr) || !get(cb + 0x7f4, status) ||
             !get(cb + 0x20, lo0) || !get(cb + 0x28, lo1)) return error(-2);
-        if (!fsr && !status && !lo0 && !lo1) bank = i;
-        else if (report) report->skip |= (fsr ? 64u : 0u) | (status ? 128u : 0u) |
+        if (report) report->fsr = fsr;
+        if (faultFree(fsr) && !status && !lo0 && !lo1) {
+            bank = i;
+            initialCtl = ctl;
+        } else if (report) report->skip |= (!faultFree(fsr) ? 64u : 0u) | (status ? 128u : 0u) |
             (lo0 || lo1 ? 256u : 0u);
     }
     if (const auto e = geometry()) return error(e == -2 ? -2 : -10);
@@ -157,7 +169,7 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
     const unsigned asid = asids.pick(), vmid = vmids.pick();
     if (!asid) return error(-7);
     if (!vmid) return error(-9);
-    return {2, slot, bank, asid, vmid, control};
+    return {2, slot, bank, asid, vmid, control, initialCtl};
 }
 } // namespace survey
 
@@ -170,7 +182,8 @@ template<class Read>
     if (a.state != 2) return a;
     const Selection b = survey::scan(read, nullptr, 0, report);
     if (b.state != 2) return b;
-    if (a.slot != b.slot || a.bank != b.bank || a.asid != b.asid || a.vmid != b.vmid || a.control != b.control)
+    if (a.slot != b.slot || a.bank != b.bank || a.asid != b.asid || a.vmid != b.vmid ||
+        a.control != b.control || a.initialCtl != b.initialCtl)
         return {-10, 0, 0, 0, 0};
     return a;
 }
