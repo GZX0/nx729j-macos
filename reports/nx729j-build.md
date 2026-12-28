@@ -42,7 +42,7 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 [构建 51762660904](https://github.com/GZX0/nx729j-macos/actions/runs/51762660904) 对应 [3551990](https://github.com/GZX0/nx729j-macos/commit/3551990cf95bdfeba8e71259f4eb3ad0d9796f60)。保留原有安装，只更新 boot_a。机主确认第 2 项可进入登录画面，手指滑动能移动光标，轻点可以单击。没有为了提取日志再次重启。此结论只覆盖这台设备的单指输入。
 
-按照[同机型设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L776)和原厂设备树，GT9916R 在 QUP1 SE4、SPI CS0 上工作，模式 0、上限 1 MHz。SPI 信号用 GPIO44 至 47，低有效中断为 GPIO25，低有效复位为 GPIO24，GPIO59 使能 IOVDD，L14B 为 3.2 V。坐标范围为 17856 × 39680，对应 1116 × 2480 面板。参考 [Linux Goodix Berlin](https://github.com/torvalds/linux/blob/v6.18/drivers/input/touchscreen/goodix_berlin_core.c) 和[同机型 Windows 驱动](https://github.com/NikkaGames/GT9916R_Windows_NX729J)。
+按照[同机型设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L776)和移植包设备树，GT9916R 在 QUP1 SE4、SPI CS0 上工作，模式 0、上限 1 MHz。SPI 信号用 GPIO44 至 47，低有效中断为 GPIO25，低有效复位为 GPIO24，GPIO59 使能 IOVDD，L14B 为 3.2 V。坐标范围为 17856 × 39680，对应 1116 × 2480 面板。参考 [Linux Goodix Berlin](https://github.com/torvalds/linux/blob/v6.18/drivers/input/touchscreen/goodix_berlin_core.c) 和[同机型 Windows 驱动](https://github.com/NikkaGames/GT9916R_Windows_NX729J)。
 
 `nx-touch=1` 挂接[相对鼠标](../package/NxTouchMouse.cpp)，多指或坏帧会取消单击。`nx-touch=2` 只挂接[内屏触摸设备](../package/NxTouchScreen.inc)。两者在挂接成功后才启动 [Goodix 线程](../package/NxTouch.inc)，跳过平板 Novatek 下载流程。读取版本、产品 ID、IC_INFO 并检查长度、布局和校验和。事件地址只接受 `0x10308`。本机的滑动和单击都经过了该检查，其他面板或固件版本仍需验证。只向通过检查的事件邮箱发送单字节状态清除，不更新触控固件。
 
@@ -59,6 +59,8 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 单按侧键走 Consumer Control，电源键不延长按压时间。试验保留 `audio=0 adsp=0 platform-sleep=0`。不要同时按住双音量键插拔 USB 或开机。
 
 [构建 51788094584](https://github.com/GZX0/nx729j-macos/actions/runs/51788094584) 已验证音量键响应和双音量键调出辅助功能面板。面板与壁纸快速交替，未验证键盘选择、密码输入、实际音量变化或休眠唤醒。遇到强烈闪烁请停止观看。
+
+后续内核新增 `sysctl -n kern.nxinput`，只读触控帧、侧键轮询、HID 报告尝试、面板开关状态和复制计数。可在同一桌面操作前后各读一次。多帧可能来自一次触摸，轮询次数也不代表按键次数。输出不含坐标、键值、屏幕内容或地址。R5 不含此接口。
 
 ### 登录画面闪烁
 
@@ -154,27 +156,27 @@ sh /var/ngpu/rm8
 | --- | --- | --- |
 | 电量与充电状态 | [设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L987)指定 NX729J 的 ADSP 固件。[电池服务](../package/BatteryProbe.cpp)依赖 DSP 的 PMIC GLINK。 | 先核对预留区和本机固件。[ADSP 探测](../package/AdspProbe.cpp)的 1 档只检查继承状态，2 档才会加载固件并启动通信。 |
 | 音频 | 红魔使用 [WCD9385 与 TFA98xx](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L755)。[现有平板音频路径](../package/AudioProbe.cpp)针对六个 CS35L43 功放。 | 先验证 ADSP 和音频服务，再核对耳机、麦克风和功放路由。保留功放关闭。 |
-| 屏幕亮度 | [红魔面板](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1098)是 RM692H0 OLED。[平板亮度驱动](../package/AppleARMBacklight.cpp)写两颗 KTZ8866 的 I²C 寄存器。 | 核对当前面板和原厂 DSI 亮度控制指令。保留 `backlight=0`。 |
+| 屏幕亮度 | [红魔面板](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1098)是 RM692H0 OLED。[平板亮度驱动](../package/AppleARMBacklight.cpp)写两颗 KTZ8866 的 I²C 寄存器。 | 移植包还包含 MAGIC 面板，先核对当前面板、DSI 时序和亮度控制指令。保留 `backlight=0`。 |
 
-对本机 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。原厂 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。
+对第三方 HyperOS 移植包 A17 的 `modem.img` 和设备树做了离线比对。设备树的 `adspslpi_region` 从 `0x9ea00000` 开始，长度 `0x4080000`。包内 `adsp.mdt` 有 52 个程序头，按加载段计算的跨度正好是 64.5 MiB，结束地址为 `0xa2a80000`（不含）。平板代码的 `kAdspSize` 为 `0x4680000`，映射范围多 6 MiB。此差异本身不能证明发生过越界写入。
 
 [585c5f5](https://github.com/GZX0/nx729j-macos/commit/585c5f5c860f5a12cb169062c2953f51c69c8ec9) 对已有 SMEM 项目重新检查实际长度。SMP2P 的 429、443 项均须 4 字节对齐，且能容纳所有条目。[GLINK 的 478 描述符](https://github.com/gregkh/linux/blob/v6.18.66/drivers/rpmsg/qcom_glink_smem.c#L266-L301)须恰好 32 字节且按 4 字节对齐。479 是 AP 申请的发送队列，480 是 DSP 提供的接收队列，两者长度独立。已用 16 组[合成用例](../tests/nx729j_adsp_survey.cpp)检查复用和拒绝路径，仍需真机验证。不要从队列存在推断电池服务已启动。
 
 后续源码在 `adsp=1` 的只读调查里核对 RSC v3 的 TCS1。新版状态行增加 `tcs`，-1 表示无可用快照，低三位依次为控制器空闲、命令使能和中断待处理。即便值为 1 也只能说明采样瞬间的状态，不能确认通道所有权、时钟和互连带宽。解析工具同时兼容构建 51857416066 的旧五行输出。
 
-尚未开放的 ADSP 启动路径要求邮箱实际接受发送，同时检查 IPCC 和 RSC 中断挂接结果。投票需同时收到本次中断、控制器空闲和两条命令完成。超时则停止，不清空或复用在途请求。参考 [Linux rpmh-rsc](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c)，用[模拟寄存器测试](../tests/nx729j_adsp_power.cpp)验证成功、失败及迟到的中断。以上变化不在 51857416066 的两个屏幕对照包中。
+独立测试项的 ADSP 启动路径要求邮箱实际接受发送，同时检查 IPCC 和 RSC 中断挂接结果。投票需同时收到本次中断、控制器空闲和两条命令完成。超时则停止，不清空或复用在途请求。参考 [Linux rpmh-rsc](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c)，用[模拟寄存器测试](../tests/nx729j_adsp_power.cpp)验证成功、失败及迟到的中断。以上变化不在 51857416066 的两个屏幕对照包中。
 
 从 e207848 起，[macOS 构建脚本](../scripts/build-gop-legacy-display-27.py)为 ADSP 启用 `NX729J_ADSP=1`。若后续启动 DSP，[加载器](../package/AdspProbe.cpp)仅接受本机同一 `modem:` 分区中的 `adsp_dtb` 和 `adsp`，拒绝其他固件目录。[边界检查](../package/NxAdspLayout.h)将 DTB 限于 `[0x9e980000, 0x9ea00000)`，DSP 限于 `[0x9ea00000, 0xa2a80000)`。两份镜像都要在 PAS 认证前通过逐段检查，可重定位镜像还要检查按页取整后的跨度。横屏菜单保持 `adsp=0`，未验证 DSP 启动、电池上报或音频。
 
 ### 电量与 USB 在线状态的只读探测
 
-新增的周期读数协议只在主机模拟环境验证。每轮依次读取电量、USB 在线、充电状态、电压、电流、温度，全部收到才发布结果。10 秒开启下一轮。断线、超时或数据过期立即撤回。真实启动菜单没有开启此模式。主动 ADSP 路径还增加了复位前检查，拒绝将加载过程中提前到达的 READY 或 HANDOVER 当成本轮成功。
+周期读数协议只在主机模拟环境验证。每轮依次读取电量、USB 在线、充电状态、电压、电流、温度，全部收到才发布结果。10 秒开启下一轮。断线、超时或数据过期立即撤回。现有 R5 启动菜单没有开启此模式。主动 ADSP 路径还增加了复位前检查，拒绝将加载过程中提前到达的 READY 或 HANDOVER 当成本轮成功。
 
 [2c7d6f2](https://github.com/GZX0/nx729j-macos/commit/2c7d6f2dc70542cf9486b390087b6273fac0dceb) 将一次性采样接到 [charger_pd 就绪检查](../package/NxBatterySession.h)。以下逻辑仅供后续主动测试内核使用。当前菜单不包含 `adsp=2 battery=1`，不会启动这条路径。
 
 参考 [Linux PMIC GLINK](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/pmic_glink.c) 和[一加 QRTR](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/c5dee36fa8637bc6b558168fc0609f5ae8750547/drivers/soc/power/Sm8750Power/Sm8750Qrtr.c)。红魔 A17 固件中 `msm/adsp/charger_pd` 对应实例 74。保留通道就绪回调前收到的 HELLO 和服务列表，断开时清理。若 ALS 或 TFTP 已占用回调则退出。只有服务 0x42 实例 0x4a01 的状态确认上线且 PMIC 通道可用后才发 GET。发现限时 15 秒，请求限时 2 秒，电量 30 秒后失效。协议没有查询事务号，超时后同一通道不重发。
 
-新版 `NXBAT phase` 为 1 等待、2/3 电量待发或待收、4/5 USB 待发或待收、6 两项都有效、7 仅有电量、8 过期、9 停止。USB 在线不能推断是否正在充电。未发布 macOS 电池图标。已在[内存双端测试](../tests/nx729j_battery_sample.cpp)中验证服务通知、确认、迟到响应、丢失服务、断线和过期。
+一次性采样的 `NXBAT phase` 为 1 等待、2/3 电量待发或待收、4/5 USB 待发或待收、6 两项都有效、7 仅有电量、8 过期、9 停止。USB 在线不能推断是否正在充电。未发布 macOS 电池图标。已在[内存双端测试](../tests/nx729j_battery_sample.cpp)中验证服务通知、确认、迟到响应、丢失服务、断线和过期。
 
 #### 旧版采样记录
 
@@ -184,7 +186,119 @@ sh /var/ngpu/rm8
 
 `NXBAT registered=1` 表示已注册接收通道。`phase=3` 等待电量，`phase=5` 等待 USB 状态，`phase=6` 表示两项都有读数，`phase=7` 表示提前停止。读数为 -1 表示未知。USB 在线不能证明正在充电。[主机测试](../tests/nx729j_battery_host.cpp)用两端实际的 GLINK 实现和内存 FIFO 验证消息与断线行为，尚无红魔 DSP 的实测读数。
 
+### 独立电池测试项
+
+**现有 R5 无此功能。** [打包脚本](../scripts/nx729j-wifi-image.py)默认不加电池项。优先使用 `--battery online`，可在电脑经 SSH 读数。三种方式共用同一份新内核，每个镜像只增加一种测试。示例文件名对应前述私有安装，不能换成其他设备的镜像。
+
+```sh
+python scripts/nx729j-wifi-image.py wifi5-io80211-power.img nx729j.macho battery-online.img --battery online
+python scripts/nx729j-wifi-image.py wifi5-io80211-power.img nx729j.macho battery-sample.img --battery sample
+python scripts/nx729j-wifi-image.py wifi5-io80211-power.img nx729j.macho battery-publish.img --battery publish
+```
+
+三种方式都保留前四项及默认关机，在关机前增加第 5 项，保留横屏、直触、日志和现有 Data。按上面顺序，菜单分别为 5785、5783、5797 字节（上限 6144），新增项参数分别为 991、983、996 字节（上限 1000）。旧内核缺少所需符号时拒绝打包。
+
+| 第 5 项 | 行为 | 读数方式 |
+| --- | --- | --- |
+| `Battery SSH - manual` | 保留 R5 无线配置，等管理员手动启动采样，暂不注册电源服务 | SSH 读取 `sysctl kern.nxbat_start kern.nxbat kern.rm8` |
+| `Battery sample - Wi-Fi off` | `adsp=2 battery=2` 启动 ADSP，查询 PMIC，暂不注册电源服务 | `sysctl kern.nxbat kern.rm8`。间隔约 15 秒再读，核对六项数值与 USB 插拔 |
+| `Battery publish - Wi-Fi off` | 另加 `nx-batt-ps=1`。仅供前一项已验证读数后使用 | 同时用 `pmset -g batt` 核对 macOS 的外接电源、电量和充电状态 |
+
+#### 保留 Wi-Fi 的测试流程
+
+1. 先用新内核第 2 项复测联网和 SSH。再启动第 5 项 `Battery SSH - manual`，它保留 `wifi=5 nx-dma=1 nx-wcn-power=1 ethernet=1`，指定 `adsp=2 battery=2 als=0 nx-co=1 log-audio=1`。启动阶段不拉起 DSP。
+2. 经 SSH 只读查询 `sysctl kern.nxbat_start kern.nxbat kern.rm8`。其中 `kern.nxbat_start` 为 0 表示禁用，1 待命，2 正在检查交接，3 已发起线程，4 禁止重入。线程发起后仍须核实 DSP 和 PMIC 的实际状态。
+3. **尚未完成硬件验证。** 首次启动前须核对 XO、LPASS 到内存的带宽请求和 PDC6 看门狗。只有在设备所有者确认风险后才由管理员手动运行 `sudo sysctl -w kern.nxbat_start=1`。此操作可能造成掉线或黑屏。随后重复第 2 步的只读查询，间隔约 15 秒核对读数。
+4. 如掉线，直接重启至**同一镜像第 2 项**，经 SSH 运行 `sysctl -n kern.nxprevbat`。该接口只导出上次测试的数值记录。[日志代码](../package/BootLog.c)在 `log=1 log-audio=1 battery=2` 时使用已有的 UFS 日志预留区，约每 2 秒记录一次，最多 64 条，覆盖约 128 秒。过早停机或写入未完成时可能没有记录。再启动一次带 `log=1` 的项会替换上轮快照。
+
+在电脑上也可直接用[在线工具](../scripts/nx729j-live.py)读取当前启动状态和电量（`current`），或在回到第 2 项后读取上轮记录（`previous`）。两条命令均只读，无需管理员权限，既不会启动 DSP，也不会显示启动标识或完整日志。已配置主机密钥验证及免交互登录时，可将连接参数换为 `--ssh USER@HOST`。
+
+```sh
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --battery current
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --battery previous
+```
+
+WLAN 的 PCIe 数据走 MSI（SPI 141），仅 DSP 需要挂接 RSC 的 SPI 5。供电控制器 DRV2 的 IRQ_ENABLE 由多个槽共用，WLAN 使用 TCS0，DSP 使用 TCS1，触控使用 TCS2。[交接代码](../package/WifiProbe.cpp)检查触控识别、DMA、固件、无线关联和 en0 已启用，再持有 WLAN 和 Apps SMMU 锁两次读取槽状态。条件不符时不会启动 DSP。成功后保留无线供电，直到重启都拒绝变更 WLAN 的供电请求，不清除其他槽的中断。数据传输能否在采样期间保持稳定仍待真机验证。
+
+`kern.rm8` 的 `drv2` 是首次检查快照。若只剩空闲槽 0 和 2 的 WAIT 掩码，可能显示 `st=-9 issues=5 wait=1/0/7`，同时 `irq=1/0` 或 `irq=3/0`。交接还会检查中断、版本、配置和各槽的实际状态。
+
+#### 电池读数与隔离备选
+
+周期模式的 `phase=6 details=1` 表示本轮六项齐全，10/11 为附加项目待发或待收，8/9 为过期或停止。刷新中可见上一轮有效读数。`percent` 是百分数，`usb` 是 USB 在线状态，`status` 的 0 至 4 表示未知、充电、放电、未充电、已满。`uv`、`ua`、`decic` 分别为微伏、有符号微安和十分之一摄氏度。接线时也可能放电。
+
+[电源服务](../package/NxPowerSource.inc)等到两轮不同且都有效的采样后才注册。插拔时若一轮的 USB 与充电标志矛盾，则不更新服务。通道失效或有效数据过期 30 秒后撤下服务，系统可能保留缓存。全程不向充电芯片下发电流、旁路或温控设置。
+
+**仅 PMIC 查询是只读的，启动 DSP 会改变硬件状态。** [ADSP 驱动](../package/AdspProbe.cpp)在子线程等候触控供电及芯片识别，最长 15 秒。配置冲突时 `adsp st=-5 err=-22`，等待超时时 `err=-60`，都不继续上电。[GPU 外部内存池](../package/GpuMemoryPool.cpp)额外排除 DTB 与 DSP 的整个预留区，即使启动器误报为空闲也不会把它交给显卡。尚未观察到实际重叠。
+
+仅 `sample` 和 `publish` 两个隔离备选在启动时关闭 Wi-Fi、以太网、音频、相机、USB、环境光和视频加速。这两项无法通过 Wi-Fi 实时登录，也能在下次直接启动第 2 项后尝试读取上轮数值记录。当前没有 DSP 启动成功的真机记录。
+
+### HyperOS 移植包与蓝牙
+
+这里的 A17 和 RM8Pro HyperOS 4 Release 均为第三方移植包。新包的 `modem`、`bluetooth`、`dsp`、`boot`、`init_boot`、`vendor_boot`、`dtbo` 七份镜像与包内清单一致。`modem.img` 和 `bluetooth.img` 的 SHA-256 也分别与旧包保留的摘要一致。其他镜像缺少同等的旧版实物对照。清单一致不能证明包的来源或适用性。
+
+在本地使用[固件对比工具](../scripts/nx729j-rom-compare.py)。参数可用解包目录或其 `images` 子目录。可先保存摘要，再删除旧包。清单只含限定的文件名、字节数和摘要。新包记录了 64 个 Kiwi、52 个 HMT、53 个 ADSP 和 4 个 ADSP DTB 文件，包含同内容的别名。
+
+```sh
+python scripts/nx729j-rom-compare.py --snapshot ROM_DIR > ../rom-inventory.json
+python scripts/nx729j-rom-compare.py --baseline ../rom-inventory.json NEXT_ROM_DIR
+python scripts/nx729j-rom-compare.py ROM_DIR NEXT_ROM_DIR
+```
+
+本机 `bluetooth_a` 与新包蓝牙镜像均为 6 MiB，FAT16 头声明 64 MiB。[专用只读挂载](../package/AdspFirmware.c)仅为这个特定布局校对两份 FAT，拒绝已分配或被引用的缺失簇。所有读取仍受实际分区长度限制。主机已通过真实镜像验证 220428 字节的补丁及板号文件。模拟板号 0x104 仅用于测试。
+
+[蓝牙会话](../package/NxBtSession.h)按控制器版本与板号依次验证补丁和 NVM，保留第一次失败的阶段与原因，拒绝回退到通用文件。新包 7 个基础设备树和 29 个覆盖层没有改变 WLAN_EN、BT_EN、BT_SW_CTRL、WLAN_SW_CTRL 的 GPIO80、81、82、83 对应关系。[UART14 引脚](../package/BluetoothProbe.cpp)按红魔 GPIO76–79 的默认和活动偏置配置，不写平板的 SW_CTRL 设置。
+
+红魔入口仍返回 `ENOTSUP`。尚需核对本机版本和板号、设备树中的蓝牙传输节点、UART DMA 隔离与中断、无线共享电源及关闭次序。不要直接给 R5 加 `bluetooth=1`，也不要用会触发上电的 `kern.qbt_power_on` 做查询。
+
 ### WCN7850 与远程调试
+
+#### R5 运行记录与在线调试
+
+2026-12-28，NX729J 12 GB / 256 GB、macOS 27.3（26C5035r），第 2 项从本机 modem 分区取固件。实测 `dma=2 st=17 ep=110717cb mhi=21 nw=4 err=0`，`qmi=00000002/00000004/000000ff/40170200 match=1 owner=1 cap=5/0000 fw=7/0 src=0`。目标能力带芯片和 SoC，省略板号。驱动为此使用 0xff。原有 Wi-Fi 服务成功取得 DHCP 地址。核对 ED25519 后已从 Windows 通过 SSH 读取内核和设备状态。只在确认原 Wi-Fi 是主服务，且此前创建的重复测试服务没有活动配置后，移除了那一项。无需在其他设备重复此操作。
+
+| Windows 热点到手机 | 结果 |
+| --- | --- |
+| 信道 11，2462 MHz，−28 dBm，驱动报告发送速率 13 Mbps | 曾有 20/20 回复但 RTT 达 2.6–4.1 秒，也曾连续 28 次超时。 |
+| 热点重新建立后，信道 1，2412 MHz，−23 dBm，报告发送速率最高 144.4 Mbps | 低流量下 60/60 回复，中位 9 ms。以 SSH 向计数器发送 44,998,656 字节，接收长度吻合，同期 ICMP 75/78，中位 29 ms，P95 88 ms。 |
+| 移除重复服务后的低流量复测 | 电脑到手机 60/60，中位 6 ms，P95 27 ms。反向 12/12，平均 18 ms。 |
+| 同一热点后续复测 | 电脑到手机 30/30，中位 6.5 ms，P95 43 ms，最大 45 ms。两次核对指纹后 SSH 登录耗时约 0.5 至 0.7 秒。 |
+
+两次均为 2.4 GHz，未调驱动参数。热点计数清零、上行信道变化和下载负载变化同时发生，无法从中单独归因。改善发生在删除重复服务之前。日志中 DMA 分配失败为 0，观察到的接收队列没有持续积压。第 4 项未验证。
+
+在线调试使用手机上已开启的「远程登录」。在手机本机运行 `sh /var/ngpu/net`，核对主机指纹。在电脑现有的 SSH 登录环境中运行以下命令，替换示例中的账户、地址和指纹。
+
+```sh
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --wifi
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --wifi-link
+```
+
+`--wifi-link` 在手机上筛选最近两组中断、DMA、频率、信号、发送速率和线程计数，电脑再校验数值。也可用于已配置免交互登录的 `--ssh USER@HOST`。Windows 自带 OpenSSH 9.5 的 keyscan 遇到不支持的协商方法时，局域网模式尝试标准路径中的 Git for Windows 版本，仍要求同一主机指纹。使用 PowerShell 7 在 Windows 默认热点下运行 `./scripts/nx729j-hotspot.ps1 -Phone PHONE_IP` 可同时采样 ICMP 和接口双向速率。只连接一台客户端以减少流量干扰。统计按成功回复的系统 RTT 计算，超时单列。
+
+后续 [ath12k 构建修正](../scripts/build-ath12k-wifi.py)只修改 NX729J 的 `dp_rx.c` 副本。空接收缓冲区上 `skb_pull` 无法前移数据指针，改用 `skb_reserve` 同时移动数据指针与尾指针，使 DMA 起点对齐到 128 字节。主机已覆盖分配、对齐和剩余长度。该改动尚未上机，不能用来解释 R5 的延迟改善。
+
+#### 2026-12-28 · WLFW 能力应答与固件选择
+
+R4 实机到达桌面，`dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=2`。MHI 日志有 `MISSION MODE`，SPI 141 收到 8 个 MSI，QRTR 有多次收包。最后一次 686 字节的收包后出现 `qmi failed to req target capabilities:-22`。原检查在芯片、板号或 SoC 缺失或 error 非零时提前返回，`match=-1`，未进入文件选择。照片没有原始 TLV，不能凭消息长度确定缺失哪一项。此时无线接口还不能扫描。
+
+[R5 构建](https://github.com/GZX0/nx729j-macos/actions/runs/52232442591)对应 [c260f99](https://github.com/GZX0/nx729j-macos/commit/c260f99bc3d77684d9694f711742bfbd48fbea28)。参考 [Linux QMI 返回值](https://github.com/gregkh/linux/blob/458c6079fc1d41d564c37679c8ace02cd83ee817/include/linux/soc/qcom/qmi.h#L92-L102)、[ath12k 的板号处理](https://github.com/gregkh/linux/blob/458c6079fc1d41d564c37679c8ace02cd83ee817/drivers/net/wireless/ath/ath12k/qmi.c#L2886-L2904)和 [SM8550 CNSS2](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/qmi.c#L800-L838)。R5 在当前事务上核对响应类型、0x0024、长度、结果、字段边界、重复身份字段及 Linux 解码值。要求成功结果和芯片身份。成功时单独记录 error。省略板号时使用协议默认值 0xff，省略 SoC 时只接受同一 PCIe 端点实测的 0x40170200。未知的显式值不会被覆盖。
+
+| 菜单项 | 无线固件与适用条件 |
+| --- | --- |
+| 1、3 | 保留原有的两个 Wi-Fi 关闭选项。 |
+| 2 · macOS - WCN7850 R5 | 使用本机 `modem_a`（A17 格式）。只对 0xff 使用 88,704 字节的 `image/kiwi/bdwlan.elf`。其余编号仍按完整板号和摘要匹配。 |
+| 4 · macOS - R5 Linux Wi-Fi | 仍启动 macOS，增加 `nx-lfw=1`。仅当 PCI 标识和子系统均为 `17cb:1107`、芯片 2、系列 4、板号 255 和 SoC 匹配时使用完整的 [linux-firmware 套件](../firmware/wcn7850/manifest.json)。只从已校验的归档里读取 PCI 监管数据。原始板数据是独立的 88,760 字节 `board.bin`，归档中的同名板号已被平板工具替换，不能使用。 |
+
+一次开机只使用一套文件。任何校验或下载失败均不自动切换。两项共用内核与原有 Data，无需重装。第 4 项等候附加包安装最多约两分钟。R5 主机测试覆盖 54 个 A17 编号文件、默认板文件、两条路径的缓存隔离、菜单及诊断解析。另以 24 个合成的 686 字节应答核对 Linux 解码器。第 2 项的实测见上。
+
+`sysctl kern.wcn` 第四行的 `cap` 为字段掩码与 error，位值 1、2、4 分别表示原始芯片、板号和 SoC 字段存在。`src=0` 选 A17，`src=1` 选 linux-firmware，`sub` 为 PCI 子系统。仅在进入板型选择后才有 `match=0` 或 `1`。`fw` 斜线后为当前步骤返回的负错误码或 0。
+
+| fw 步骤 | 状态 |
+| --- | --- |
+| 0、1 | 尚未查询、正在查询目标能力或查询失败 |
+| 2、3、4 | 按序发送监管数据库、板数据、M3 微码 |
+| 5、6、7 | 等待固件、启动 ath12k 核心、核心启动成功 |
+
+核心启动后继续看 `nw=4`、`scans` 和 `bss`。热点列表、加入 WPA2、DHCP 地址、SSH 连接分别验证。
 
 #### 2026-12-28 · 独立 DMA 与 AirPort
 
@@ -230,19 +344,19 @@ R2 的 `sysctl kern.wcn` 第三行只读启动时缓存。字段 `cr`、`id` 为
 
 #### 早期探测和固件清单
 
-在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该逻辑不影响内核 FAT 读取器。
+在开发机本地运行 `python3 scripts/nx729j-wcn-inventory.py bluetooth.img modem.img`，可按大小和摘要汇总红魔 A17 的 HMT、Kiwi 固件。只读取两个本地 FAT16 镜像，不解包、不选择板号、不触碰手机。该版本的蓝牙镜像省略了未分配的尾部，检查器仅接受缺失簇全部空闲的情况。该检查器独立于内核。后续蓝牙专用挂载逻辑见[移植包与蓝牙](#hyperos-移植包与蓝牙)。
 
 A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `bdwlan.eXX` 的内容各不相同。不能按文件名、尺寸、默认别名或 GPIO 状态推断本机板号。首次加载前仍需匹配控制器版本与板号。蓝牙和 Wi-Fi 共用部分电源，当前保持控制器关闭。
 
-[Hamilton 蓝牙](../package/NxBtFirmware.c)目前仅在开发机上按版本响应与完整板号选择补丁和 NVM。[Kiwi Wi-Fi](../package/NxWifiFirmware.c)已接入无线固件回调。控制器响应使用合成数据，实际硬件尚未读取。
+[Hamilton 蓝牙](../package/NxBtFirmware.c)目前仅在开发机上按版本响应与完整板号选择补丁和 NVM。[Kiwi Wi-Fi](../package/NxWifiFirmware.c)已接入无线固件回调，实机进展见上方 WLFW 记录。
 
-**红魔固件加载**分三个阶段。先由[只读 UFS 入口](../package/AdspFirmware.c)用独立分区和 FAT 缓存读取 `modem_a`，按 ELF 结构、长度和摘要校验本机固件。再由[加载器](../package/NxWifiLoader.h)按实际 PCI 标识及 TCSR 硬件版本决定能否向 MHI 提供 AMSS。最后由 [ath12k 的 QMI 接口](../scripts/build-ath12k-wifi.py)在收到 WLFW 0x0024 成功回复后检查芯片、系列、SoC 和完整板号，要求对应字段都存在。禁止使用缺省板号或读取平板的 board-2.bin。换板号、读错、校验失败均停止对应文件加载。
+**红魔固件加载**分三个阶段。先由[只读 UFS 入口](../package/AdspFirmware.c)用独立分区和 FAT 缓存读取 `modem_a`，按 ELF 结构、长度和摘要校验本机固件。再由[加载器](../package/NxWifiLoader.h)按实际 PCI 标识及 TCSR 硬件版本决定能否向 MHI 提供 AMSS。最后由 [ath12k 的 QMI 接口](../scripts/build-ath12k-wifi.py)在收到 WLFW 0x0024 成功回复后检查芯片、系列、SoC 和完整板号。R4 及更早版本要求每个字段都存在，R5 的规则见上表。换板号、读错、校验失败均停止对应文件加载。
 
 比较自有安装包与 A17 时，平板 AMSS 为 6,090,816 字节，A17 为 6,008,896 字节。两份 M3/PHY 文件都是 299,660 字节但载荷不同。驱动使用 A17 的完整 `amss20.bin`、`phy_ucode20.elf`、`regdb.bin` 和对应的 `bdwlan.eXX`，按原长度交付给驱动。主机测试覆盖加载顺序、错误回复、缓存复用及拒绝平板回退。文件匹配仍需实机确认固件协议和射频校准兼容。
 
-可选的本地测试变量 `NX729J_ADSP_MODEM`、`NX729J_WIFI_IMAGE` 均指向自有的原始 A17 modem.img，`NX729J_BT_IMAGE` 指向 bluetooth.img。使用 C11、C++17 编译器及图形启动命令所需的 Python 包，在仓库根目录运行 `python -B -m unittest discover -s tests -p "test_nx729j*.py"`。实测校验了蓝牙补丁、45 个 NVM 路径与 Wi-Fi 的 AMSS、PHY、REGDB、54 份 BDF。请勿提交原厂镜像或私人日志。
+可选的本地测试变量 `NX729J_ADSP_MODEM`、`NX729J_WIFI_IMAGE` 均指向自有的原始 A17 modem.img，`NX729J_BT_IMAGE` 指向 bluetooth.img。使用 C11、C++17 编译器及图形启动命令所需的 Python 包，在仓库根目录运行 `python -B -m unittest discover -s tests -p "test_nx729j*.py"`。实测校验了蓝牙补丁、45 个 NVM 路径与 Wi-Fi 的 AMSS、PHY、REGDB、54 份 BDF。请勿提交固件镜像或私人日志。
 
-[Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)已报告 Wi-Fi 可用。设备树和红魔 A17 中设备 ID 为 `17cb:1107` 的配置指向 PCIe0，WLAN_EN、BT_EN 和 PERST# 分别接 GPIO80、81、94。原厂树中另有其他器件的配置，不能只按节点名选择。
+[Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)已报告 Wi-Fi 可用。设备树和红魔 A17 中设备 ID 为 `17cb:1107` 的配置指向 PCIe0，WLAN_EN、BT_EN 和 PERST# 分别接 GPIO80、81、94。移植包设备树中另有其他器件的配置，不能只按节点名选择。
 
 | 供电 | 现有平板驱动 mV | 红魔 A17 1107 静态配置 mV |
 | --- | ---: | ---: |
@@ -253,11 +367,11 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 | S4G | 1300 | 1350 |
 | S6G | 1860 | 1900 |
 
-上表用来识别差异。原厂另有 PDC 动态请求。S4G 还为 UFS VCCQ 供电，L1E 和 L3E 涉及 UFS PHY，L15B 也用于 USB 中继和音频。NX729J 构建已拒绝调用旧平板的开关接口，避免出错时移除共享供电。原始附加包中的无线认证服务保留。[平板 BDF 生成器](../scripts/sheng_wifi_bdf.py)改写过的条目不能当作红魔校准数据。
+上表用来识别差异。移植包另有 PDC 动态请求。S4G 还为 UFS VCCQ 供电，L1E 和 L3E 涉及 UFS PHY，L15B 也用于 USB 中继和音频。NX729J 构建已拒绝调用旧平板的开关接口，避免出错时移除共享供电。原始附加包中的无线认证服务保留。[平板 BDF 生成器](../scripts/sheng_wifi_bdf.py)改写过的条目不能当作红魔校准数据。
 
 [供电控制原型](../package/NxWcnPower.h)使用模拟后端，依据 [Linux WCN7850 时序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/sequencing/pwrseq-qcom-wcn.c)和 [RPMh 驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom-rpmh-regulator.c)。在确认继承的共享电压和休眠时钟后，仅对已取得独占控制权、能精确恢复原请求的 S5G 和 S2G 发起请求。拉高 WLAN_EN 后至少等待 100 毫秒。超时或失去控制权时不继续写。仍需确认 PMIC 各页、处理器原始请求、PDC 仲裁及引脚控制，主机测试不证明实际供电已工作。
 
-[SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。旧 SPMI 版的九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔原厂设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
+[SPMI 采样](../package/NxWcnSpmi.h)通过 EE0 的观察通道发送读命令，只映射仲裁器 core、cnfg 和 observer。没有映射外设写通道，不写稳压器或 GPIO。旧 SPMI 版的九个候选页按位 0 至 8 排列，为 `6a7 14e 69e 4a4 6a4 6aa 440 442 0ba`。前六个候选对应上表，随后是 PCIe PHY 的 L1E、L3E 和 PMK8550 GPIO3。红魔参考设备树确认了 PMIC 的 SID，具体稳压器页号仍需核对。重复的 APID 无法消歧、类型不符或连续两次读数不一致时，该页不会计入有效掩码。请求超时后不继续发命令。依据 [Linux 的 SPMI 调压器类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom_spmi-regulator.c)和 [GPIO 类型](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c)判断可读取哪些寄存器。
 
 [启动供电设置读回](../package/NxWcnVrm.h)参考 [Linux rpmh_read](https://github.com/torvalds/linux/commit/edbafe65eef2b58625db1e113fbbfb1fe10c0291)、[RSC 控制器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/soc/qcom/rpmh-rsc.c#L509)和[调压器](https://github.com/torvalds/linux/blob/a79543c10b2022bbe6bc557a4c2f945f3b959e9e/drivers/regulator/qcom-rpmh-regulator.c#L554)。目前只在主机模型中运行。原入口只查询 S5G、S2G，扩展入口加入 S6G、S4G 和 L1E。仅接受命令数据库中明确标为完整 VRM 的电源，拒绝只能开关的 XOB。扩展只影响读地址，供电写入白名单不变。对 RSC v3 使用无 WRITE 位的单条读命令，两轮读电压、开关和模式，等待每次新中断，收回请求前读取响应。稳定的资源值仍不能单独证明是可恢复的应用处理器原始请求。尚未将 TCS0 的独占和 IRQ 分派接入手机。SPMI、Link 和 Wire 菜单均不会触发这组事务。
 
@@ -267,21 +381,21 @@ A17 样本中的 45 个 `hmtnv20.bXX` 别名对应 8 份不同数据，54 个 `b
 
 [51935616496](https://github.com/GZX0/nx729j-macos/actions/runs/51935616496) 使用 macos-15 在 [1a05c29](https://github.com/GZX0/nx729j-macos/commit/1a05c2931858dd578e054177297f051a3e8d3efc) 编出 SPMI 版。已在本机校验加密产物和原内核摘要，合入本机 GPU 固件，得到 71,274,496 字节的启动镜像。独立解包对照了整份内核、两个设备树、UEFI、Data 种子、FAT 和 374 个附加文件。菜单三个系统项的参数长度为 962、993、996 字节。主机端 138 项测试通过。已在真机启动到桌面。
 
-SPMI 版第 2 项实测 `amss=6008896`，原厂 modem_a 无线固件已读出并校验，尚未送入 WCN7850。PCIe0 和 PHY 为 1/1，九个时钟都停，GPIO80 仍为输入。USB 两域为 2/2，五个时钟均未报告停止，不能推断 USB 已枚举。SPMI 有效页掩码为 `12d`，失败页为 `d2`。S5G、S2G 均未使能。S4E、S6G 已使能，原始选择值为 `0x3c4`、`0x740`。未读到的页不能按零伏处理。
+SPMI 版第 2 项实测 `amss=6008896`，本机 modem_a 无线固件已读出并校验，尚未送入 WCN7850。PCIe0 和 PHY 为 1/1，九个时钟都停，GPIO80 仍为输入。USB 两域为 2/2，五个时钟均未报告停止，不能推断 USB 已枚举。SPMI 有效页掩码为 `12d`，失败页为 `d2`。S5G、S2G 均未使能。S4E、S6G 已使能，原始选择值为 `0x3c4`、`0x740`。未读到的页不能按零伏处理。
 
-原厂 A17 和 [红魔 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L941-L950) 均要求 PMK8550 GPIO3 使用 func1 输出、VIN0、无偏置。实际读到 `clk=800000/4`，即总使能已开、输入、GPIO、下拉。按 [Linux 的 LV/MV 字段](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c#L612-L651)，目标字段为 `800001/205`。即便路由符合也要独立验证振荡。[时钟路由原型](../package/NxWcnClock.h)只在模拟的独占、收发器静止、类型及驱动强度已确认时，从已知状态切换，逐步读回，结束时恢复原设置。任何一步失败后不自动重试。尚未接入硬件写入。
+第三方 HyperOS 移植包 A17 和 [红魔 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L941-L950) 均要求 PMK8550 GPIO3 使用 func1 输出、VIN0、无偏置。实际读到 `clk=800000/4`，即总使能已开、输入、GPIO、下拉。按 [Linux 的 LV/MV 字段](https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c#L612-L651)，目标字段为 `800001/205`。即便路由符合也要独立验证振荡。[时钟路由原型](../package/NxWcnClock.h)只在模拟的独占、收发器静止、类型及驱动强度已确认时，从已知状态切换，逐步读回，结束时恢复原设置。任何一步失败后不自动重试。尚未接入硬件写入。
 
-[供电交叉检查](../package/NxWcnReadiness.h)在主机测试中将 SPMI 采样与独立的电源状态核对。EE0 所有权不能证明应用处理器的原始请求。L15B、S4G、L1E、L3E 均待核实，涉及 UFS 和 USB。原厂 S4G 请求为 1350 mV，主线 FT525 的 4 mV 档位对应 1352 mV。两者都不能直接当作本机原始选择值。原厂 [CNSS 电源处理](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/power.c#L475-L488) 解除的是消费者的请求，不能直接关闭共享供电。
+[供电交叉检查](../package/NxWcnReadiness.h)在主机测试中将 SPMI 采样与独立的电源状态核对。EE0 所有权不能证明应用处理器的原始请求。L15B、S4G、L1E、L3E 均待核实，涉及 UFS 和 USB。移植包中 S4G 请求为 1350 mV，主线 FT525 的 4 mV 档位对应 1352 mV。两者都不能直接当作本机原始选择值。一加 [CNSS 电源处理](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/wlan/platform/cnss2/power.c#L475-L488) 解除的是消费者的请求，不能直接关闭共享供电。
 
 [51948070629](https://github.com/GZX0/nx729j-macos/actions/runs/51948070629) 使用 macos-15 ARM 构建 [df3cd88](https://github.com/GZX0/nx729j-macos/commit/df3cd880556b13399a97830c7a051f2d4a483ff5)。本机验证构建产物后合入 Adreno 固件，得到 71,274,496 字节的 Link 启动镜像。已独立解包核对 UEFI、DTB、ADT、FAT、原 Data 种子、完整内核、374 个附加文件和全部菜单参数。主机 158 项测试通过。该镜像不包含后续独立开发的 USB 流映射，也不注册串口节点。
 
 此前 [51944068076](https://github.com/GZX0/nx729j-macos/actions/runs/51944068076) 因 ARM 构建机容量不足超时。[51945791251](https://github.com/GZX0/nx729j-macos/actions/runs/51945791251) 在 Intel 构建机上通过 Xcode 目标检查，但 Homebrew 未提供当时 LLVM、LLD 的 Intel macOS 预编译包，安装工具阶段已手动取消。尚未验证 Intel 交叉编译产物。
 
-Link 第 2 项已经在红魔 8 Pro 进入 macOS 桌面。原厂无线固件长度 6,008,896 字节，校验通过。PCIe0 和 PHY 仍为 1/1，下电。供电和时钟共九页，稳定读出八页，只有与 UFS VCCQ 共用的 S4G 两次读数不一致。S5G 和 S2G 仍未使能。L15B、L1E、L3E、S4E 和 S6G 的原始选择值依次为 1800、896、1200、964、1856。GPIO3 类型为 0x1012，归 EE0，仍配置为输入和下拉。仅凭这些值不能推断共享电源请求的归属。
+Link 第 2 项已经在红魔 8 Pro 进入 macOS 桌面。本机无线固件长度 6,008,896 字节，校验通过。PCIe0 和 PHY 仍为 1/1，下电。供电和时钟共九页，稳定读出八页，只有与 UFS VCCQ 共用的 S4G 两次读数不一致。S5G 和 S2G 仍未使能。L15B、L1E、L3E、S4E 和 S6G 的原始选择值依次为 1800、896、1200、964、1856。GPIO3 类型为 0x1012，归 EE0，仍配置为输入和下拉。仅凭这些值不能推断共享电源请求的归属。
 
 USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DWC_usb31 处于设备模式，已停机且空闲，输入和输出各有 16 个端点，含 EP0。单口 ACM 的端点数量够用。还没有证据表明 USB 已枚举、DMA 可用或有物理 VBUS。
 
-原厂 A17 的 regulator-ocp-notifier 还给出了 1cf、4c1、4c3 到 L15B、L1E、L3E 的对应关系，可与实测交叉验证。原厂的 S5G 和 S2G 初始设置都是 852，S6G 初始设置为 1856，恰好吻合这次读到的三个选择值。它们与无线工作时要求的 1000、980、1900 不同。L1E 在 A17 中的整轨范围为 880–912 mV，PCIe0 的请求为 880 mV。当前选择值 896 与这个请求不同，不能为此降低共享供电。原型仍保持保守限制，不自动启动。
+第三方 HyperOS 移植包 A17 的 regulator-ocp-notifier 还给出了 1cf、4c1、4c3 到 L15B、L1E、L3E 的对应关系，可与实测交叉验证。该包的 S5G 和 S2G 初始设置都是 852，S6G 初始设置为 1856，恰好吻合这次读到的三个选择值。它们与无线工作时要求的 1000、980、1900 不同。L1E 在 A17 中的整轨范围为 880–912 mV，PCIe0 的请求为 880 mV。当前选择值 896 与这个请求不同，不能为此降低共享供电。原型仍保持保守限制，不自动启动。
 
 [高通对 RPMh 读回的说明](https://patchew.org/linux/20260801-b4-read-rpmh-v5-v6-0-9fcb54928523@oss.qualcomm.com/)和 [SM8550 调压器驱动](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/regulator/rpmh-regulator.c#L677-L764)区分应用处理器的请求与 PMIC 聚合结果。A17 的三个活动 TCS 都属于 DRV2。换用另一条命令序列不能分离原始请求。扩展入口两轮共 30 条只读命令，检查所有活动 TCS 的等待掩码、状态和中断，在模拟环境里遇到超时或未知完成状态就停用本次事务。上电前仍需有可信的请求记录与独占时段，能在退出时恢复原始请求。
 
@@ -306,7 +420,7 @@ USB 的两个电源域均上电，PIPE 和两个参考时钟均符合预期。DW
 
 #### Wire 之后的代码，尚未刷入
 
-[红魔无线页表](../package/NxWifiDma.h)使用原厂 A17 的 `pcie@1c00000/pcie0_rp/cnss_pci0/cnss_pci_iommu_group0`。设备 01:00.0 对应流 0x1401，IOVA 池从 0xa0000000 开始，大小 256 MiB。测试窗口 96 至 128 MiB，L1 索引 2，L2 从 256 开始，2 MiB 块。只在主机内存中构建并核对全表和未用项。独立映射的发布还需要受控的 ASID、VMID 隔离、缓存一致性和实际传输验证。未用软件检查冒充硬件 ATOS 成功。
+[红魔无线页表](../package/NxWifiDma.h)使用第三方 HyperOS 移植包 A17 的 `pcie@1c00000/pcie0_rp/cnss_pci0/cnss_pci_iommu_group0`。设备 01:00.0 对应流 0x1401，IOVA 池从 0xa0000000 开始，大小 256 MiB。测试窗口 96 至 128 MiB，L1 索引 2，L2 从 256 开始，2 MiB 块。只在主机内存中构建并核对全表和未用项。独立映射的发布还需要受控的 ASID、VMID 隔离、缓存一致性和实际传输验证。未用软件检查冒充硬件 ATOS 成功。
 
 [启动采样](../package/WifiProbe.cpp)对 `2c0406/4c017e69/60000046/5111` 允许只读查找，跳过不支持的 AT 寄存器。上游 [NativeUfs.cpp](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/NativeUfs.cpp#L1638-L1646) 记录过较晚读取流寄存器会卡死。新代码仅在 `wifi=1 nx-kiwi=4` 的早期交接中借用现有映射，取得共享锁后采样。稍后仅在控制器就绪时报告缓存结果，缺少锁或回调时不重试。实际使用前仍须重新核实独占权。
 
@@ -391,7 +505,7 @@ Linux v6.18 的 [NX729J 最小设备树](https://github.com/torvalds/linux/blob/
 
 #### USB 直连 SSH
 
-**手机当前仍为 `usb=0`，此功能尚不能在真机使用。** 手机端需要正常的 USB 设备模式、USBMux 枚举和远程登录。内核中有 AppleUSBXDCI 与 AppleUSBDeviceMux，尚未确认 macOS 设备端服务能发布 USBMux。平板 [QcomDwc3](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomDwc3.cpp#L256) 会操作 PS5169 对应的 GPIO7、28、29，红魔原厂树在这条 I²C 总线上没有该芯片，不能直接启用。红魔 [Linux PE](nx729j-pe.md) 的 USB2 还需要 QMP 提供 PIPE 时钟。
+**手机当前仍为 `usb=0`，此功能尚不能在真机使用。** 手机端需要正常的 USB 设备模式、USBMux 枚举和远程登录。内核中有 AppleUSBXDCI 与 AppleUSBDeviceMux，尚未确认 macOS 设备端服务能发布 USBMux。平板 [QcomDwc3](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomDwc3.cpp#L256) 会操作 PS5169 对应的 GPIO7、28、29，红魔参考设备树在这条 I²C 总线上没有该芯片，不能直接启用。红魔 [Linux PE](nx729j-pe.md) 的 USB2 还需要 QMP 提供 PIPE 时钟。
 
 842c627 起，macOS 构建先在输出目录生成 [NX729J 专用 QcomDwc3 源文件](../scripts/nx729j-dwc3.py)。核对锁定版摘要后移除平板的 PS5169、GPIO11 方向检测、主机角色切换和 DP 配置。保留 QMP，检查 PIPE 时钟、CFG_GDSCR 完成位和中继器的唯一 EE0 所有者，只允许 USB2 设备模式。该生成器不修改上游子模块。
 
@@ -570,6 +684,8 @@ python scripts/repack-nx729j-probe.py boot.img nx729j-menu.img ../nx729j-pe-test
 ```
 
 ## macOS 27.3 全新安装构建
+
+通用安装菜单使用 `wifi=0`。过去的 PCIe 实验参数会让带确认的启动参数超过 1000 字节。恢复后默认项为 981 字节，另加确认参数 ` data-reset=1` 共 994 字节。[安装检查](../scripts/nx729j-root.py)同时拒绝重复的无线开关和单独的无线供电参数。此处只影响全新安装，手动选择的 R5 联网项仍保持原配置。
 
 在 GitHub Actions 里选择 `install` 同时构建启动包和系统卷。单独选择 `macos` 只构建启动包，选择 `root` 只构建系统卷。启动包需要仓库密钥 `UNIXNU_UNIQUE_CHIP_ID`，值为八位十六进制平台标识。三个目标都需要填入 `recipient`，只填写 age 公钥。在本地执行以下命令并妥善保存私钥，私钥和账户文件均应放在仓库外。
 
