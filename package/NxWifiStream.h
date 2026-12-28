@@ -11,17 +11,20 @@ namespace nx_wifi {
 // A failure after a store retains the allocations until reboot. In
 // particular, never retry a partially published SMR on another bank.
 template<class Io>
-int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, bool &retain) {
+int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, bool &retain,
+           Report *report = nullptr) {
     if (retain || !io.idle() || !layout.valid() || !tables || !layout.verify(tables)) return -11;
     auto read = [&](uint32_t off, uint32_t &v) { return io.read(off, v); };
     auto same = [&](uint32_t off, uint32_t v) {
         uint32_t got;
-        return read(off, got) && got == v;
+        if (!read(off, got)) return false;
+        if (got != v && report) report->mismatch(off, got ^ v);
+        return got == v;
     };
     auto put = [&](uint32_t off, uint32_t v) {
         return io.idle() && io.write(off, v) && same(off, v);
     };
-    pick = selectStream(read);
+    pick = selectStream(read, report);
     if (pick.state != 2) return pick.state;
     if (pick.slot >= 105 || pick.slot == 2 || !pick.bank || pick.bank == 2 || pick.bank >= 61 ||
         !pick.asid || pick.asid > 255 || !pick.vmid || pick.vmid > 255) return -12;
@@ -30,12 +33,14 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
     const uint32_t smr = 0x800 + 4*pick.slot, s2cr = 0xc00 + 4*pick.slot;
     const uint32_t cbar = 0x1f300 | pick.vmid;
     const uint32_t low = uint32_t(layout.tablesPa), high = uint32_t(layout.tablesPa >> 32) | (pick.asid << 16);
-    constexpr uint32_t sctlr = 0xc01027, tcr = 0x803020, mair = 0xff;
+    // IHI 0062D.c pp. 16-333/334. EPD1 disables upper walks. Encode a
+    // valid 4 KiB TG1 (10) and T1SZ=32 instead of the reserved TG1=00.
+    constexpr uint32_t sctlr = 0xc01027, tcr = 0x80a03020, mair = 0xff;
     // ATOSNS=1: no ATS1PR writes or PAR reads. Verify the table reached
     // from the exact TTBR readback, including all unmapped holes. This
     // verifies configuration only. MHI must separately prove transfers.
     auto audit = [&](unsigned phase) {
-        return io.idle() && exclusive(read, pick, phase) &&
+        return io.idle() && exclusive(read, pick, phase, report) &&
             same(attr2, 1) && same(attr, cbar) && same(cb, sctlr) &&
             same(cb + 0x10, dmaTcr2) && same(cb + 0x30, tcr) &&
             same(cb + 0x20, low) && same(cb + 0x24, high) &&
@@ -45,9 +50,10 @@ int attach(Io &io, const DmaLayout &layout, uint64_t *tables, Selection &pick, b
             layout.verify(tables) && io.idle();
     };
     if (!io.clean() || !layout.verify(tables)) return -13;
-    const Selection second = selectStream(read);
+    const Selection second = selectStream(read, report);
     if (second.state != 2 || pick.slot != second.slot || b != second.bank ||
-        pick.asid != second.asid || pick.vmid != second.vmid || !io.idle()) return -14;
+        pick.asid != second.asid || pick.vmid != second.vmid ||
+        pick.control != second.control || !io.idle()) return -14;
     retain = true;
     if (!put(attr2, 1) || !put(attr, cbar)) return -15;
     if (!put(cb + 0x10, dmaTcr2) || !put(cb + 0x30, tcr) ||

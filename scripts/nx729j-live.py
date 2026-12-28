@@ -52,16 +52,24 @@ WIFI_FIELDS = re.compile(
     rb"mhi=-?[0-9]{1,10} nw=[0-9]{1,10} err=-?[0-9]{1,10} "
     rb"scans=[0-9]{1,10} bss=[0-9]{1,10} frames=[0-9]{1,10}\n"
     rb"clk=[0-9a-f]{1,8} rails=[0-9a-f]{1,8} rsc=-?[0-9]{1,10} "
-    rb"gpio3=[0-9a-f]{1,8} enabled=[0-3]?[0-9a-f]\n?")
+    rb"gpio3=[0-9a-f]{1,8} enabled=[0-3]?[0-9a-f]"
+    rb"(?:\nsmmu cr=[0-9a-f]{8} id=[0-9a-f]{8}/[0-9a-f]{8}/[0-9a-f]{8} "
+    rb"pick=(?P<pick>[0-9]{1,3}/[0-9]{1,2}/[0-9]{1,3}/[0-9]{1,3}) "
+    rb"fail=(?P<fail>[0-9a-f]{1,5}) diff=[0-9a-f]{1,8} skip=[0-9a-f]{1,8})?\n?")
 
 
 def wifi_report(data):
-    """Only release the two numeric lines from BootDiagExport.c, never driver logs."""
+    """Release only the numeric status lines and optional SMMU snapshot."""
     message = "Unexpected kern.wcn reply. Raw output withheld."
-    if not WIFI_FIELDS.fullmatch(data):
+    match = WIFI_FIELDS.fullmatch(data)
+    if not match:
         raise ValueError(message)
+    if match["pick"] is not None:
+        slot, bank, asid, vmid = map(int, match["pick"].split(b"/"))
+        if slot > 104 or bank > 60 or asid > 255 or vmid > 255 or int(match["fail"], 16) > 0xc5fff:
+            raise ValueError(message)
     text = data.decode("ascii").rstrip("\n")
-    fields = dict(pair.split("=") for pair in text.split())
+    fields = dict(pair.split("=") for pair in text.partition("\nsmmu ")[0].split())
     if any(not -(1 << 31) <= int(fields[k]) < 1 << 31 for k in ("dma", "st", "bar", "mhi", "err", "rsc")):
         raise ValueError(message)
     if any(int(fields[k]) >= 1 << 32 for k in ("nw", "scans", "bss", "frames")):

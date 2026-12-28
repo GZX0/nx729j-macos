@@ -11,6 +11,9 @@ uint32_t regs[0xd0000 / 4];
 struct Io {
     unsigned stores = 0, reject = 0, delays = 0;
     bool on = false, corrupt = false, alias = false, maskVmid = false, stall = false;
+    bool drift = false, wrongBase = false;
+    uint32_t cr = 0x2c0406;
+    nx_wifi::Report report{};
     bool idle() const { return !on; }
     bool read(unsigned off, uint32_t &out) {
         assert(!(off & 3) && off < sizeof regs);
@@ -23,6 +26,8 @@ struct Io {
                (off >= cb && off <= cb + 0x7f0));
         if (++stores == reject) return false;
         if (off == 0x1004 && maskVmid) value &= ~255u;
+        if (off == cb + 0x20 && wrongBase) value ^= 0x1000;
+        if (off == cb + 0x30) assert(value == 0x80a03020);
         if (off == cb + 0x7f0 && stall) regs[(cb+0x7f4)/4] = 1;
         if (off == 0xc00 && alias) regs[0x810/4] = 0x80011400;
         if (off == 0x800) {
@@ -33,12 +38,12 @@ struct Io {
         regs[off/4] = value;
         return true;
     }
-    bool clean() { return true; }
+    bool clean() { if (drift) regs[0] ^= 0x10000; return true; }
     void delay() { ++delays; }
 };
 int run(Io &io, bool &retain) {
     memset(regs, 0, sizeof regs);
-    regs[0] = 0x2c0406;
+    regs[0] = io.cr;
     regs[0x20/4] = 0x4c017e69;
     regs[0x24/4] = 0x60000046;
     regs[0x28/4] = 0x5111;
@@ -49,7 +54,7 @@ int run(Io &io, bool &retain) {
     assert(window.build(tables));
     nx_wifi::Selection pick{};
     retain = false;
-    const int rc = nx_wifi::attach(io, window, tables, pick, retain);
+    const int rc = nx_wifi::attach(io, window, tables, pick, retain, &io.report);
     assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
     assert(retain == (io.stores != 0));
     if (rc == 2) assert(pick.bank == 1 && pick.slot == 0 && pick.vmid && pick.asid);
@@ -77,6 +82,20 @@ int main() {
     Io masked;
     masked.maskVmid = true;
     assert(run(masked, retained) == -15 && !regs[0x800/4]);
+    assert(masked.report.fail == 0x1004 && masked.report.diff == 1);
+    Io wrong;
+    wrong.wrongBase = true;
+    assert(run(wrong, retained) == -16 && !regs[0x800/4]);
+    assert(wrong.report.fail == cb + 0x20 && !wrong.report.diff);
+    Io alt;
+    alt.cr = 0x2f0406;
+    assert(run(alt, retained) == 2 && alt.report.control == alt.cr);
+    Io unsafe;
+    unsafe.cr = 0x3f0406;
+    assert(run(unsafe, retained) == -3 && !unsafe.stores && unsafe.report.control == unsafe.cr);
+    Io drift;
+    drift.drift = true;
+    assert(run(drift, retained) == -14 && !drift.stores && !retained);
     Io timeout;
     timeout.stall = true;
     assert(run(timeout, retained) == -17 && timeout.delays == 1000 && !regs[0x800/4]);

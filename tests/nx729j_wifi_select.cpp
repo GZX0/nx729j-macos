@@ -52,10 +52,33 @@ void geometryAndRoutes() {
     const unsigned header[] = {0, 0x20, 0x24, 0x28};
     reset();
     for (auto off : header) {
-        word(off) ^= 1;
-        reject(-3);
-        word(off) ^= 1;
+        for (unsigned bit = 0; bit < 32; ++bit) {
+            if (!off && bit >= 16 && bit < 20) continue;
+            word(off) ^= 1u << bit;
+            reject(-3);
+            word(off) ^= 1u << bit;
+        }
     }
+    for (unsigned attr = 0; attr < 16; ++attr) {
+        word(0) = 0x200406 | (attr << 16);
+        nx_wifi::Report report{};
+        const auto selected = selectStream(readReg, &report);
+        assert(selected.state == 2 && selected.control == word(0));
+        assert(report.control == word(0) && report.id0 == word(0x20) &&
+               report.id1 == word(0x24) && report.id2 == word(0x28));
+        word(0) |= 1u << 20; // MTCFG enabled, MemAttr would be effective
+        reject(-3);
+    }
+    reset();
+    for (unsigned change = 2; change <= 4; ++change) {
+        unsigned n = 0;
+        const auto unstable = selectStream([&](uint32_t off, uint32_t &val) {
+            if (!off && ++n == change) word(0) ^= 1u << 16;
+            return readReg(off, val);
+        });
+        assert(unstable.state == -10);
+    }
+    reset();
     for (unsigned mask = 0; mask < 0x8000; ++mask) {
         word(smr(104)) = 0x80000000u | (mask << 16) | (mask ^ 0x1401u);
         reject(-4);
@@ -121,6 +144,9 @@ void publication() {
         assert(!exclusive(readReg, s, phase));
         program(s, phase);
         for (unsigned i = 0; i <= 3; ++i) assert(exclusive(readReg, s, i) == (i == phase));
+        word(0) ^= 1u << 16;
+        assert(!exclusive(readReg, s, phase));
+        word(0) ^= 1u << 16;
         const unsigned conflicts[][2] = {
             {smr(104), 0x80011400}, {route(104), s.bank}, {cb(69) + 0x24, s.asid << 16},
             {cb(68) + 0x2c, s.asid << 16}, {attr(2), 0x1f300 | s.vmid},

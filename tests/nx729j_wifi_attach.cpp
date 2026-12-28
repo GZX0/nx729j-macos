@@ -21,7 +21,7 @@ uint8_t *const pages = pool + (98u<<20);
 constexpr uint64_t base = 0x180004000, root = 0x101004000;
 unsigned allocated, prepared, completed, freed, cleaned, barriers;
 bool locked;
-enum Fault { normal, disabled, other, noData, noTable, noPrepare, split, alias, cache, busy, noLock };
+enum Fault { normal, disabled, other, noData, noTable, noPrepare, split, alias, cache, busy, noLock, badID };
 Fault fault;
 bool parse(const char *key, unsigned *out, size_t n) {
     assert(n == sizeof(*out));
@@ -93,16 +93,21 @@ static void check(Fault f, int status) {
     fault = f;
     nx_wifi_dma_status = 0;
     memset(regs, 0, sizeof regs);
-    regs[0] = 0x2c0406;
+    regs[0] = 0x2e0406;
     regs[0x20/4] = 0x4c017e69;
     regs[0x24/4] = 0x60000046;
-    regs[0x28/4] = 0x5111;
+    regs[0x28/4] = fault == badID ? 0x5112 : 0x5111;
     regs[0x808/4] = 0x80000060;
     regs[0xc08/4] = 68;
     clocks[0x6b008/4] = (fault == busy ? 2 : 1) << 15;
     clocks[0x6c004/4] = 1 << 15;
     nx729j_wifi_smmu(uintptr_t(regs));
     assert(nx_wifi_dma_status == status && !locked);
+    if (f == badID || f == normal) {
+        assert(nx_wifi_dma_diag[0] == regs[0] && nx_wifi_dma_diag[1] == regs[0x20/4]);
+        assert(nx_wifi_dma_diag[2] == regs[0x24/4] && nx_wifi_dma_diag[3] == regs[0x28/4]);
+        assert(nx_wifi_dma_diag[5] == (status == 2 ? 1u : 0u));
+    }
     assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
     if (status == 2) {
         assert(nx_wcn_dma::ready() && allocated == 2 && !freed && !completed);
@@ -129,5 +134,6 @@ int main() {
     check(cache, -24);
     check(busy, -11);
     check(noLock, -27);
+    check(badID, -3);
     check(normal, 2);
 }

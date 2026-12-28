@@ -23,6 +23,8 @@ ROW = ADDRESS.encode() + b" " + KEY + b"\n"
 KEYGEN = ("256 " + PRINT + " nx729j (ED25519)\n").encode()
 WIFI = (b"dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=2 bss=5 frames=1700\n"
         b"clk=0 rails=3f rsc=123456 gpio3=0 enabled=3f\n")
+SMMU = (b"smmu cr=002c0406 id=4c017e69/60000046/00005111 "
+        b"pick=104/60/255/255 fail=c5fff diff=ffffffff skip=ffffffff\n")
 
 
 class WifiProbe(unittest.TestCase):
@@ -35,6 +37,27 @@ class WifiProbe(unittest.TestCase):
                     WIFI.replace(b"frames=1700", b"frames=4294967296"), b"\xff", b""):
             with self.assertRaisesRegex(ValueError, "^Unexpected kern.wcn reply. Raw output withheld.$"):
                 live["wifi_report"](bad)
+
+    def test_optional_smmu_snapshot(self):
+        for line in (SMMU, b"smmu cr=00000000 id=00000000/00000000/00000000 "
+                           b"pick=0/0/0/0 fail=0 diff=0 skip=0\n"):
+            for reply in (WIFI + line, WIFI + line.rstrip(b"\n")):
+                self.assertEqual(live["wifi_report"](reply), reply.decode().rstrip())
+
+    def test_smmu_bad_ranges_format_or_extra_output(self):
+        invalid = [SMMU.replace(b"104/60/255/255", pick) for pick in
+                   (b"105/60/255/255", b"104/61/255/255", b"104/60/256/255",
+                    b"104/60/255/256", b"0/0/-1/0", b"0/0/0")]
+        invalid.extend(SMMU.replace(old, new) for old, new in (
+            (b"002c0406", b"2c0406"), (b"4c017e69", b"4C017E69"),
+            (b"00005111", b"000005111"), (b"c5fff", b"c6000"),
+            (b"diff=f", b"diff=ff"), (b"skip=f", b"skip=ff")))
+        invalid.extend((SMMU + SMMU, SMMU + b"\n", SMMU + b"ssid=private\n",
+                        SMMU.rstrip(b"\n") + b" extra=0", b"\n" + SMMU))
+        for line in invalid:
+            with self.subTest(line=line), self.assertRaisesRegex(
+                    ValueError, "^Unexpected kern.wcn reply. Raw output withheld.$"):
+                live["wifi_report"](WIFI + line)
 
     def test_key_session(self):
         with patch("subprocess.run") as run:

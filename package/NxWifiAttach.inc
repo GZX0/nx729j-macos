@@ -2,6 +2,7 @@
 // Included by WifiProbe.cpp on NX729J. The Apps SMMU is borrowed from
 // NativeUfs only while its early callback is on the stack. Never access
 // the SMMU's stream registers from the later PCIe or network worker.
+extern "C" { uint32_t nx_wifi_dma_diag[11]; }
 namespace nx_wcn_dma {
 constexpr unsigned bytes = 96u << 20;
 struct Memory {
@@ -97,7 +98,15 @@ static int prepare(uintptr_t base, bool &retain) {
         AppsSmmuLock guard;
         if (guard.ready()) {
             Io io{reinterpret_cast<volatile uint32_t *>(base), gcc.va};
-            rc = nx_wifi::attach(io, layout, words, selection, retain);
+            nx_wifi::Report report{};
+            rc = nx_wifi::attach(io, layout, words, selection, retain, &report);
+            // One writer. The release store to nx_wifi_dma_status publishes
+            // the final snapshot even on failure. No subsequent MMIO needed.
+            const uint32_t values[] = {report.control, report.id0, report.id1, report.id2,
+                selection.slot, selection.bank, selection.asid, selection.vmid,
+                report.fail, report.diff, report.skip};
+            static_assert(sizeof values == sizeof nx_wifi_dma_diag);
+            for (unsigned i = 0; i < sizeof values / sizeof *values; ++i) nx_wifi_dma_diag[i] = values[i];
         }
     }
     release(gcc);
