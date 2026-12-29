@@ -81,6 +81,10 @@ class Retail(unittest.TestCase):
         self.assertEqual(result["usb"]["maximum_speed"], "super-speed-plus")
         self.assertIsNone(result["usb"]["negotiated_mbps"])
         self.assertIsNone(result["usb"]["qmp_same_order"])
+        self.assertEqual(result["bluetooth"]["shared_rails"], ["L15B", "S4E", "S4G", "S6G"])
+        self.assertEqual(result["bluetooth"]["qup2_sid"], "0x423")
+        self.assertFalse(result["bluetooth"]["dma_ownership_checked"])
+        self.assertEqual(result["qup2_peer"]["gpi_dma_sid"], "0x436")
 
     @unittest.skipUnless(QMP.is_file(), "requires pinned QcomQmpUsb3.h")
     def test_linux_usb3_parameters(self):
@@ -132,6 +136,50 @@ class Retail(unittest.TestCase):
         self.reject(dwc3, "iommus", props(self.base.symbol("apps_smmu").scalar("phandle"), 65, 0), True)
         self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
         self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
+
+    def test_bluetooth_is_a_qup2_client_with_shared_rails(self):
+        t, overlay = self.base, self.overlay
+        uart = t.symbol("qupv3_se14_4uart")
+        bt = t.get("/soc/bt-qca-converged/bt_kiwi")
+        wlan = t.get("/soc/qcom,cnss-qca-converged/chip_cfg@1")
+        tx = t.get("/soc/pinctrl@f000000/qupv3_se14_4uart_pins/qupv3_se14_tx/config")
+        second = t.get("/__symbols__").strings("qupv3_2")[0] + "/i2c@880000"
+        for node, key, data in (
+            (t.nodes[second], "status", b"okay\0"),
+            (t.symbol("gpi_dma2"), "iommus", uart.parent.properties["iommus"]),
+            (t.nodes[second], "dmas", props(0)),
+            (uart.parent, "iommus", props(t.symbol("apps_smmu").scalar("phandle"), 0x40, 0)),
+            (uart.parent, "qcom,iommu-geometry", props(0, 0x10000000)),
+            (uart, "reg", props(0x89c000, 0x4000)),
+            (uart, "interrupts-extended", props(1, 0, 493, 4, t.symbol("tlmm").scalar("phandle"), 79, 4)),
+            (uart, "qcom,wakeup-byte", props(0xfc)),
+            (uart, "pinctrl-2", uart.properties["pinctrl-1"]),
+            (tx, "drive-strength", props(16)), (tx, "pins", b"gpio77\0"),
+            (wlan, "supported-ids", props(0x1103)),
+            (wlan, "vdd-wlan-rfa1-supply", wlan.properties["vdd-wlan-rfa2-supply"]),
+            (bt, "qcom,bt-sw-ctrl-gpio", bt.properties["qcom,bt-reset-gpio"]),
+            (bt, "qcom,bt-vdd-aon-config", props(980000, 980000, 0, 1)),
+            (bt, "qcom,bt-vdd-rfa1-supply", bt.properties["qcom,bt-vdd-rfa2-supply"]),
+        ):
+            with self.subTest(key=key):
+                self.reject(node, key, data, True)
+        loc = ("/fragment@48", "target", 0)
+        old = overlay.refs[loc]
+        try:
+            overlay.refs[loc] = "qupv3_se14_4uart"
+            with self.assertRaisesRegex(ValueError, "review overlay"):
+                wire["check_bluetooth"](t, overlay)
+        finally:
+            overlay.refs[loc] = old
+        sar = overlay.get(wire["fragment"](76) + "/aw9620x_sar@12")
+        for key, value in (("reg", props(0x13)), ("irq-gpio", props(0xffffffff, 79, 0))):
+            original = sar.properties[key]
+            try:
+                sar.properties[key] = value
+                with self.assertRaisesRegex(ValueError, "SAR route"):
+                    wire["check_bluetooth"](t, overlay)
+            finally:
+                sar.properties[key] = original
 
     def test_swapped_external_and_local_fixups(self):
         fix = self.overlay.get("/__fixups__")

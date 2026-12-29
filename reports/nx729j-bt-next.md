@@ -10,6 +10,23 @@
 
 ## 已完成
 
+### 真机用户空间和厂商接线核验
+
+2026-12-29 通过 SSH 对 `bd4cf97` 实测，`--hardware bt-runtime` 返回 `staged=1 marker_match=1 daemon_match=1 running=1 cu_blth=0`。守护程序与标记文件都已出现在系统路径，进程存在。锁定版 [QcaBluetooth 的 macOS 入口](https://github.com/UniXNU/QcaBluetooth/blob/2e10ce0cb3282d24ba511dc3ac11b9d108ec2073/src/qbt_tty.c) 要求 `/dev/cu.BLTH`。该节点缺失，所以暂时不能扫描或配对。这里仅比对文件并检查进程和设备节点，不能据此推断进程内已加载哪些库。即使只读 `kern.qbt_power_on` 也会请求启动，查询工具不访问它。
+
+[原厂接线复核](../scripts/nx729j-io-wiring.py) 同时解析 7 个基础 DTB 和红魔 DTBO14 的引用，不将覆盖应用到固件。结果如下。
+
+| 资源 | 设备配置 | 对驱动的约束 |
+| --- | --- | --- |
+| 串口 | QUP2 SE6，0x898000，SPI 461，GPIO79 唤醒，字节 0xfd；CTS/RTS/TX/RX 为 GPIO76–79 | 休眠只切 RX 为普通输入，其余三线仍在 SE6。关机和默认状态均回 GPIO。 |
+| 另一客户端 | 片段 76 启用 QUP2 SE0 I²C 0x880000，AW9620X 地址 0x12，IRQ GPIO62，L9B | 只看基础树会漏掉该客户端。其 GPI2 DMA 的 SID 为 0x436，与 QUP2 的 0x423 不同。不能对整个 QUP2 复位或撤掉共享时钟。 |
+| 使能与控制 | Kiwi 与 CNSS 0x1107 均标注 WLAN_EN 80、BT_EN 81、BT_SW_CTRL 82、WLAN_SW_CTRL 83 | 82 的功能在原厂两处得到印证，未核实运行时所有权，不能套用平板下拉或主动读写其电平。 |
+| 共享电源 | L15B、S4E、S4G、S6G | 蓝牙 rfa1 对应无线 rfa2，蓝牙 rfa2 对应无线 rfa1。按 phandle 核对。厂商电压声明、PDC 状态表与当前 AP 请求各有含义，不能用其中之一改写另一项。 |
+
+两棵基础树没有相机 CCI 符号。只对这两条纯相机片段做结构核验，未推断其最终合并状态。驱动侧仍需要独立证明引脚、时钟、IRQ 和 DMA 的实际所有权。
+
+### 固件与板号
+
 1. NX 构建会核对 UART14 基址、INTID 和 WLAN 兼容串。仅当蓝牙节点缺失时使用板级传输描述。已有但格式错误、速率不符或芯片不符的节点继续拒绝。未改写 ADT。
 2. 新增管理员按需发起的只读固件预检。沿用两项菜单的现有参数，允许省略 `bluetooth` 或显式设为 0，继续拒绝 `bluetooth=1`。仅在 GPU、Wi-Fi 和 MHI 就绪且 WLAN 独占供电时从 `bluetooth_a` 读取。预检不申请供电、不发布设备、不配置 UART、DMA 或中断。
 3. 本地 HyperOS4 的 `bluetooth.img` 通过 1 份补丁、45 个板号文件的长度、TLV 和 SHA-256 核验。主机测试覆盖歧义节点、缺失文件、哈希错误、启动参数互斥、超时和资源收回。固件实际下发仍须以控制器 FC00/19 和 FC00/23 回报为准。

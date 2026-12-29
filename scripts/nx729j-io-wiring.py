@@ -249,6 +249,133 @@ def check_overlay(root):
     return o
 
 
+def unmodified_routes(t, overlay, prefixes, checked=()):
+    # Resolve external fixups by target *path*. A differently named alias,
+    # or a new child in a fragment aimed at /soc, can change the same mux.
+    # This is a conservative check for selected routes, not an overlay engine.
+    for path, node in overlay.nodes.items():
+        if not path.startswith("/fragment@") or "/" in path[1:]:
+            continue
+        symbol = overlay.refs.get((path, "target", 0))
+        require(symbol and node.cells("target") == [UNKNOWN] and "target-path" not in node.properties,
+                "review unresolvable fragment")
+        targets = t.get("/__symbols__").strings(symbol)
+        # Two of the seven base variants have no camera CCI. Only
+        # ignore the two matching, camera-only fragments on those bases.
+        if not targets and (path, symbol) in (("/fragment@48", "cam_cci0"), ("/fragment@49", "cam_cci1")):
+            camera = overlay.nodes[path + "/__overlay__"]
+            require(not camera.properties and camera.children and all(
+                child.strings("compatible") in (["qcom,cam-sensor"], ["qcom,eeprom"], ["qcom,actuator"])
+                and not child.children for child in camera.children), "non-camera CCI fragment")
+            continue
+        require(len(targets) == 1 and targets[0] in t.nodes, "unresolved base target")
+        if (path, symbol, targets[0]) in checked:
+            continue
+        anchor = path + "/__overlay__"
+        for child in overlay.nodes:
+            if child == anchor or child.startswith(anchor + "/"):
+                name = targets[0].rstrip("/") + child[len(anchor):]
+                require(not any(name == prefix or name.startswith(prefix + "/") for prefix in prefixes),
+                        "review overlay of " + name)
+
+
+def check_bluetooth(t, overlay):
+    wrapper = "/soc/qcom,qupv3_2_geni_se@8c0000"
+    pinroot = "/soc/pinctrl@f000000/qupv3_se14_4uart_pins"
+    bpath, wpath = "/soc/bt-qca-converged", "/soc/qcom,cnss-qca-converged"
+    group = t.get(wrapper)
+    uart = t.get(wrapper + "/qcom,qup_uart@898000")
+    require(t.symbol("qupv3_2") is group and t.symbol("qupv3_se14_4uart") is uart
+            and group.strings("compatible") == ["qcom,geni-se-qup"]
+            and group.cells("reg") == [0x8c0000, 0x2000]
+            and [n for n in group.children if n.enabled()] == [uart], "unexpected QUP2 client")
+    gcc, tlmm = t.symbol("gcc").scalar("phandle"), t.symbol("tlmm").scalar("phandle")
+    require(group.cells("iommus") == [t.symbol("apps_smmu").scalar("phandle"), 0x423, 0]
+            and group.cells("qcom,iommu-geometry") == group.cells("qcom,iommu-dma-addr-pool")
+            == [0x40000000, 0x10000000] and group.properties.get("dma-coherent") == b""
+            and group.strings("qcom,iommu-dma") == ["fastmap"]
+            and group.strings("clock-names") == ["m-ahb", "s-ahb"]
+            and group.cells("clocks") == [gcc, 129, gcc, 130], "wrong QUP2 translation or clock")
+    require(uart.strings("compatible") == ["qcom,msm-geni-serial-hs"]
+            and uart.cells("reg") == [0x898000, 0x4000] and uart.cells("clocks") == [gcc, 123]
+            and uart.cells("interrupts-extended") == [t.symbol("intc").scalar("phandle"), 0, 461, 4, tlmm, 79, 4]
+            and uart.cells("qcom,wakeup-byte") == [0xfd]
+            and uart.strings("pinctrl-names") == ["default", "active", "sleep", "shutdown"],
+            "wrong UART14, serial IRQ or RX wake")
+    for state in range(4):
+        refs = uart.cells(f"pinctrl-{state}")
+        require(len(refs) == 4, "wrong UART14 pin count")
+        for i, signal in enumerate(("cts", "rts", "tx", "rx")):
+            active = state == 1 or (state == 2 and i < 3)
+            group_path = pinroot + "/qupv3_se14_" + ("" if active else "default_") + signal
+            mux, cfg = t.get(group_path + "/mux"), t.get(group_path + "/config")
+            bias = ("disable", "pull-down", "pull-up", "disable" if active else "pull-down")[i]
+            require(t.handles.get(refs[i]) is t.get(group_path)
+                    and mux.strings("pins") == cfg.strings("pins") == [f"gpio{76+i}"]
+                    and mux.strings("function") == ([f"qup2_se6_l{i}"] if active else ["gpio"])
+                    and cfg.cells("drive-strength") == [2] and cfg.properties.get(f"bias-{bias}") == b""
+                    and set(cfg.properties) == {"pins", "drive-strength", f"bias-{bias}"},
+                    "wrong UART14 pin state")
+    bt, wlan = t.get(bpath + "/bt_kiwi"), t.get(wpath + "/chip_cfg@1")
+    require(t.symbol("bluetooth") is bt.parent and bt.strings("compatible") == ["qcom,kiwi"]
+            and wlan.cells("supported-ids") == [0x1107], "expected WCN7850 pair")
+    for gpio, bt_key, wlan_key in ((80, "qcom,wl-reset-gpio", "wlan-en-gpio"),
+                                   (81, "qcom,bt-reset-gpio", "qcom,bt-en-gpio"),
+                                   (82, "qcom,bt-sw-ctrl-gpio", "qcom,sw-ctrl-gpio")):
+        require(bt.cells(bt_key) == wlan.cells(wlan_key) == [tlmm, gpio, 0], "radio pin mismatch")
+    require(bt.parent.cells("qcom,wlan-sw-ctrl-gpio") == wlan.parent.cells("qcom,wlan-sw-ctrl-gpio")
+            == [tlmm, 83, 0], "wrong WLAN control")
+    t.points(bt, "pinctrl-0", t.symbol("bt_en_sleep"))
+    sleep = "/soc/pinctrl@f000000/bt_en_sleep"
+    cfg = t.get(sleep + "/config")
+    require(t.symbol("bt_en_sleep") is t.get(sleep) and t.get(sleep + "/mux").strings("function") == ["gpio"]
+            and t.get(sleep + "/mux").strings("pins") == cfg.strings("pins") == ["gpio81"]
+            and cfg.cells("drive-strength") == [2] and cfg.properties.get("bias-pull-down") == b""
+            and cfg.properties.get("output-low") == b"" and "output-high" not in cfg.properties, "wrong BT_EN rest")
+    # The RFA index is reversed in the two consumers. Compare phandles
+    # and per-consumer declarations. These are not interchangeable with
+    # the PDC up/down values, nor are they instructions to reprogram RPMh.
+    for b, w, label, uv in (("18-aon", "-io", "L15B", 1800000), ("-dig", "-dig", "S4E", 950000),
+                            ("-aon", "-dig", "S4E", 950000), ("-rfaOp8", "-dig", "S4E", 950000),
+                            ("-rfa1", "-rfa2", "S4G", 1350000), ("-rfa2", "-rfa1", "S6G", 1900000)):
+        rail = t.symbol(label)
+        t.points(bt, f"qcom,bt-vdd{b}-supply", rail)
+        t.points(wlan, f"vdd-wlan{w}-supply", rail)
+        require(bt.cells(f"qcom,bt-vdd{b}-config") == [uv, uv, 0, 1]
+                and wlan.cells(f"qcom,vdd-wlan{w}-config") == [uv, uv, 0, 0, 1]
+                and rail.scalar("regulator-min-microvolt") <= uv <= rail.scalar("regulator-max-microvolt"),
+                "wrong shared radio rail declaration")
+    # DTBO14 enables another SE on this wrapper. Its GPI DMA uses
+    # a distinct SID. Never take ownership of the whole QUP2 block.
+    i2c = wrapper + "/i2c@880000"
+    se8 = t.nodes.get(i2c)
+    gpi = t.symbol("gpi_dma2")
+    h = gpi.scalar("phandle")
+    require(se8 and not se8.enabled() and se8.parent is group and se8.cells("reg") == [0x880000, 0x4000]
+            and se8.strings("compatible") == ["qcom,i2c-geni"] and se8.cells("clocks") == [gcc, 111]
+            and se8.cells("dmas") == [h, 0, 0, 3, 64, 2, h, 1, 0, 3, 64, 2]
+            and gpi is t.get("/soc/qcom,gpi-dma@800000")
+            and gpi.cells("iommus") == [t.symbol("apps_smmu").scalar("phandle"), 0x436, 0],
+            "wrong QUP2 SE0 or GPI2 DMA")
+    overlay.external("/fragment@76", "target", "qupv3_se8_i2c")
+    block = overlay.get(fragment(76))
+    sar = fragment(76) + "/aw9620x_sar@12"
+    sensor = overlay.get(sar)
+    require(block.properties == {"status": b"ok\0"} and len(block.children) == 1 and not sensor.children
+            and sensor.strings("compatible") == ["awinic,aw9620x_sar_1"] and sensor.cells("reg") == [0x12]
+            and sensor.cells("interrupts") == [62, 0] and sensor.cells("irq-gpio")[1:] == [62, 0],
+            "wrong QUP2 SAR route")
+    for key, label in (("vcc1-supply", "L9B"), ("irq-gpio", "tlmm"), ("interrupt-parent", "tlmm")):
+        overlay.external(sar, key, label)
+    for i, state in enumerate(("default", "active", "suspend")):
+        pin = fragment(67) + f"/aw_int_{state}_sar1"
+        overlay.local(sar, f"pinctrl-{i}", [pin])
+        require(overlay.get(pin + "/mux").strings("pins") == overlay.get(pin + "/config").strings("pins")
+                == ["gpio62"], "wrong SAR pin")
+    unmodified_routes(t, overlay, (wrapper, pinroot, sleep, bpath, wpath, "/soc/qcom,gpi-dma@800000"),
+                      (("/fragment@76", "qupv3_se8_i2c", i2c),))
+
+
 def check_base(root, overlay, qmp=None):
     t = Tree(root)
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
@@ -258,6 +385,7 @@ def check_base(root, overlay, qmp=None):
         t.symbol(label)
     require(t.symbol("soc") is t.get("/soc") and t.symbol("tlmm") is t.get("/soc/pinctrl@f000000")
             and t.symbol("spmi_bus") is t.get("/soc/qcom,spmi@c42d000"), "unexpected bus or TLMM")
+    check_bluetooth(t, overlay)
     g = t.get("/soc/qcom,pmic_glink")
     require(g.strings("qcom,pmic-glink-channel") == ["PMIC_RTR_ADSP_APPS"]
             and g.strings("qcom,subsys-name") == ["lpass"]
@@ -334,6 +462,12 @@ def check(boot, table, qmp=None):
     require(n > 0, "no base DTBs")
     return {"base_dtbs": n, "dtbo_count": count, "nx729j_index": index,
             "overlays_applied": False, "runtime_checked": False,
+            "bluetooth": {"base": "0x898000", "intid": 493, "wake_gpio": 79, "wake_byte": "fd",
+                          "qup2_sid": "0x423", "dma_pool": ["0x40000000", "0x10000000"],
+                          "serial_gpio": [76, 77, 78, 79], "bt_en": 81, "bt_sw_ctrl": 82,
+                          "shared_rails": ["L15B", "S4E", "S4G", "S6G"], "dma_ownership_checked": False},
+            "qup2_peer": {"i2c_base": "0x880000", "gpi_dma_sid": "0x436", "sar_address": "0x12",
+                          "sar_irq_gpio": 62, "overlay_fragment": 76},
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
                     "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
