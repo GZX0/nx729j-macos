@@ -11,6 +11,7 @@
 - 7 个基础 DTB 和 29 个覆盖层中，红魔专用开关和风扇同时出现在索引 14。该覆盖层为 Kalama MTP，板号 0x10008，SoC 选择器包含 519 和 536 的 v1、v2。不能把其他基础树支持的全部 SoC 号都当成这台手机。
 - vendor_a 的 /etc/sensors/config 共有 66 个 JSON。注册配置版本为 31。逐一读取这 66 个文件及 sns_reg_config，与独立读取结果相同。持续检查复核其中 11 个相关文件，包含两个 MTP 特有配置和默认服务选择器，不使用小米设备的 persist。
 - 表中总线号和中断号属于传感器子系统。不能据此在应用处理器上申请同号 GPIO、GIC 或 I²C。方向为供应商配置中的安装方向。收到已经转换到设备坐标系的样本时不得再次翻转。
+- `--sensors` 同时核对 vendor_a 里 `sscrpcd sensorspd` 与 `sensors.qti` 的启动声明和程序条目，及 modem.img 的六份服务声明。未执行 Android 程序。换安装包后需重验。手机上的分区内容仍以实机为准。
 
 | 配置候选 | 用途 | 总线类型与实例 | slave_config | I3C 字段 | 中断号 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -24,6 +25,23 @@
 注册表的默认传感器选择器未列出 pressure，不能推断一定有气压计。气压计配置的中断号与第二个 SAR 候选相同。必须由设备发现和属性结果确认，不能按文件名编造读数。SAR 不作为接近传感器的后备来源。
 
 ## SSC 设备发现
+
+### 保护域与服务号
+
+[厂商包核对工具](../scripts/nx729j_vendor.py)按文件和域名核对版本、实例、提供者及服务数据。[内存测试](../tests/nx729j_sensors_servloc.c)将请求通过实际 QRTR 入口送至 AP 服务定位器，逐项对照本地 modem.img 的六个保护域。共八条服务声明。定位器不应提供原厂未声明的 `sns/sensors`、`qsh/sensors`、`sensors/registry`。该测试不需要设备。
+
+| 文件 | 域 | 通知器实例 | 声明的服务 |
+| --- | --- | --- | --- |
+| adsps.jsn | msm/adsp/sensor_pd | 74 | tms/servreg |
+| adspr.jsn | msm/adsp/root_pd | 74 | tms/servreg |
+| battmgr.jsn | msm/adsp/charger_pd | 74 | tms/servreg |
+| adspua.jsn | msm/adsp/audio_pd | 74 | tms/servreg、avs/audio |
+| cdspr.jsn | msm/cdsp/root_pd | 76 | tms/servreg |
+| modemr.jsn | msm/modem/root_pd | 180 | tms/servreg、gps/gps_service |
+
+定位器本身是服务 0x40。保护域通知器是服务 0x42，经版本和实例组合后 ADSP 的值为 0x4a01。传感器数据客户端另用服务 400。电池在线无法证明传感器域在线。APK、Android 初始化服务和上述 JSON 均不会被装入 XNU。
+
+### 元数据
 
 新增 [QMI 编解码](../package/NxQsh.h)、[发现流程](../package/NxSensors.h)和[查询入口](../package/NxUcsiBridge.inc)。已接入下一版源码，现有手机内核没有这些接口。常规开机、读取状态及 SSH 检查均不会启动 ADSP，也不会配置传感器、切换朝向或写入背光。
 

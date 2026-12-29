@@ -326,5 +326,94 @@ def _parse_profiles(files):
             "selected_motion_chip": None, "shared_irq_numbers": [18, 84]}
 
 
+def _listeners(fs):
+    """Check declarations only. Do not execute or copy Android services."""
+    targets = {
+        b"vendor.sensors.sscrpcd.rc": (b"vendor.sensors", b"/vendor/bin/sscrpcd", b"sensorspd"),
+        b"vendor.sensors.qti.rc": (b"vendor.sensors.qti", b"/vendor/bin/sensors.qti"),
+    }
+    def descend(nid, name, kind):
+        target, typ = fs.entries(nid).get(name, (0, 0))
+        check(typ == kind, "unexpected sensor listener file")
+        return target
+    init = descend(descend(fs.root, b"etc", 2), b"init", 2)
+    binaries = descend(fs.root, b"bin", 2)
+    for filename, wanted in targets.items():
+        rc = fs.inode(descend(init, filename, 1), False)
+        lines = [line.partition(b"#")[0].split() for line in rc.splitlines()]
+        rows = [tuple(row[1:]) for row in lines if row[:2] == [b"service", wanted[0]]]
+        check(rows == [wanted], "unexpected SSC listener declaration")
+        descend(binaries, wanted[1].split(b"/")[-1], 1)
+    return ["sscrpcd sensorspd", "sensors.qti"]
+
+
+# The AP service locator answers service 0x40 using these records. The
+# number 74 is the notifier instance, not the SSC client service ID.
+DOMAINS = {
+    "adspr.jsn": ("adsp/root_pd", 74, ()),
+    "adsps.jsn": ("adsp/sensor_pd", 74, ()),
+    "adspua.jsn": ("adsp/audio_pd", 74, ("avs/audio",)),
+    "battmgr.jsn": ("adsp/charger_pd", 74, ()),
+    "cdspr.jsn": ("cdsp/root_pd", 76, ()),
+    "modemr.jsn": ("modem/root_pd", 180, ("gps/gps_service",)),
+}
+
+
+def read_domains(image):
+    import runpy
+    volume = runpy.run_path(str(Path(__file__).with_name("nx729j-wcn-inventory.py")))["FirmwareVolume"]
+    with Path(image).open("rb") as stream:
+        v = volume(stream)
+        files = {}
+        for name, directory, cluster, size in v.directory("image"):
+            if not name.endswith(".jsn"):
+                continue
+            check(name in DOMAINS and name not in files and not directory and 0 < size <= 4096,
+                  "unexpected service table")
+            data = bytearray()
+            for block in v.chain(cluster):
+                check(len(data) < size, "overlong service record")
+                data.extend(block[:size-len(data)])
+            check(len(data) == size, "truncated service record")
+            files[name] = bytes(data)
+    return files
+
+
+def parse_domains(files):
+    import json
+    check(files.keys() == DOMAINS.keys(), "missing service configuration")
+    result = {}
+    try:
+        for name, (domain, instance, extra) in DOMAINS.items():
+            doc = json.loads(files[name], object_pairs_hook=unique)
+            check(set(doc) == {"sr_version", "sr_domain", "sr_service"} and
+                  doc["sr_version"] == {"major": 1, "minor": 1, "patch": 1} and
+                  all(type(n) is int for n in doc["sr_version"].values()), "invalid service table version")
+            prefix, pd = domain.split("/")
+            d = doc["sr_domain"]
+            check(d == dict(soc="msm", domain=prefix, subdomain=pd, qmi_instance_id=instance)
+                  and type(d["qmi_instance_id"]) is int, "unexpected protection domain")
+            services = []
+            for entry in doc["sr_service"]:
+                check(set(entry) == {"provider", "service", "service_data_valid", "service_data", "dcomment"}
+                      and all(type(entry[k]) is int and entry[k] == 0 for k in ("service_data_valid","service_data"))
+                      and "/" not in entry["provider"] and "/" not in entry["service"], "invalid service fields")
+                services.append(entry["provider"] + "/" + entry["service"])
+            check(sorted(services) == sorted(("tms/servreg", *extra)), "service or provider mismatch")
+            result["msm/" + domain] = {"instance": instance, "services": sorted(services)}
+    except (KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ValueError("malformed service table") from exc
+    return result
+
+
 def audit(path):
     return parse_profiles(read_sensor_files(path, REQUIRED))
+
+
+def audit_images(super_image, modem_image):
+    with Path(super_image).open("rb") as f:
+        fs = Vendor(Sparse(f))
+        result = parse_profiles(fs.sensors(REQUIRED))
+        result["listeners"] = _listeners(fs)
+    result["domains"] = parse_domains(read_domains(modem_image))
+    return result

@@ -4,11 +4,16 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shutil
 import struct
+import subprocess
+import tempfile
 import unittest
 
 D = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j_vendor.py"))
 IMAGE = Path(os.environ.get("NX729J_ADSP_MODEM", "missing")).with_name("super.img")
+MODEM = IMAGE.with_name("modem.img")
+CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or shutil.which("zig")
 
 
 class SparseTests(unittest.TestCase):
@@ -66,6 +71,42 @@ class RetailSensors(unittest.TestCase):
             self.assertEqual(candidates[name]["irq"], 84)
             self.assertEqual((candidates[name]["hardware_id"], candidates[name]["rigid_body"]), (0, 0))
         self.assertEqual(candidates["ak0991x_0"]["axes"], ["+x", "+y", "+z"])
+
+    @unittest.skipUnless(MODEM.is_file(), "requires local HyperOS4 modem.img")
+    def test_protection_domains(self):
+        p = D["audit_images"](IMAGE, MODEM)
+        self.assertEqual(p["listeners"], ["sscrpcd sensorspd", "sensors.qti"])
+        self.assertEqual(p["domains"]["msm/adsp/sensor_pd"], {"instance":74, "services":["tms/servreg"]})
+        files = D["read_domains"](MODEM)
+        self.assertEqual(len(files), 6)
+        with self.assertRaises(ValueError):
+            D["parse_domains"]({k:v for k,v in files.items() if k != "battmgr.jsn"})
+        for path, value in ((("sr_domain","qmi_instance_id"), 400), (("sr_domain","qmi_instance_id"), 74.0),
+                            (("sr_domain","subdomain"), "audio_pd"), (("sr_service",0,"service"), "sensors"),
+                            (("sr_service",0,"service_data_valid"), 1), (("sr_service",0,"provider"), "sns"),
+                            (("sr_service",0,"service_data"), False), (("sr_version","major"), 2)):
+            doc = json.loads(files["adsps.jsn"])
+            field = doc
+            for key in path[:-1]:
+                field = field[key]
+            field[path[-1]] = value
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                D["parse_domains"]({**files, "adsps.jsn":json.dumps(doc).encode()})
+
+    @unittest.skipUnless(CC and MODEM.is_file(), "requires C11 compiler and modem.img")
+    def test_real_locator_answers_match_modem(self):
+        kit = Path(__file__).resolve().parents[1] / "package"
+        domains = D["parse_domains"](D["read_domains"](MODEM))
+        expected = sorted(f"{s} {domain} {d['instance']}" for domain,d in domains.items() for s in d["services"])
+        services = ("tms/servreg", "avs/audio", "gps/gps_service", "sns/sensors", "qsh/sensors", "sensors/registry")
+        compiler = [CC, "cc"] if Path(CC).stem == "zig" else [CC]
+        with tempfile.TemporaryDirectory(dir=kit.parent if os.name == "nt" else None) as folder:
+            exe = Path(folder) / ("locator.exe" if os.name == "nt" else "locator")
+            subprocess.run([*compiler, "-std=c11", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",
+                            "-I", kit, kit / "QcomQrtr.c", kit.parent / "tests/nx729j_sensors_servloc.c", "-o", exe],
+                           cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
+            actual = subprocess.check_output([exe, *services], cwd=folder, timeout=10).decode("ascii").splitlines()
+            self.assertEqual(sorted(actual), expected)
 
     def test_selector_bus_and_orientation_must_match(self):
         def wrong(file, path, new):
