@@ -95,7 +95,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 1) return EINVAL;
-  int (*submit)(void) = arg2 == 2 ? nx_pan_submit : arg2 == 1 ? nx_usb_input_submit :
+  int (*submit)(void) = arg2 == 3 ? nx_sensors_submit :
+                        arg2 == 2 ? nx_pan_submit : arg2 == 1 ? nx_usb_input_submit :
                         arg2 == 0 ? nx_ucsi_submit : NULL;
   if (!submit) return ENOTSUP;
   const int rc = submit();
@@ -104,7 +105,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 2 ? nx_pan_text : arg2 == 1 ? nx_usb_input_text :
+  int (*snapshot)(char *, size_t) = arg2 == 3 ? nx_sensors_text :
+                                     arg2 == 2 ? nx_pan_text : arg2 == 1 ? nx_usb_input_text :
                                      arg2 == 0 ? nx_ucsi_text : NULL;
   if (!snapshot) return ENOTSUP;
   char text[NX_REPORT_SIZE];
@@ -131,6 +133,12 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_connector_query, "I", d_nx_pan_enable);
 SYSCTL_PROC(_kern, OID_AUTO, nxpan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2,
             nx_connector_snapshot, "A", d_nx_pan);
+static const char d_nx_sensors_query[] BDE_DC = "NX729J manual SSC metadata discovery on a live ADSP (no streaming)";
+static const char d_nx_sensors[] BDE_DC = "NX729J cached SSC metadata (light, proximity, accel, gyro, mag, pressure)";
+SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,
+            nx_connector_query, "I", d_nx_sensors_query);
+SYSCTL_PROC(_kern, OID_AUTO, nxsensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3,
+            nx_connector_snapshot, "A", d_nx_sensors);
 
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,

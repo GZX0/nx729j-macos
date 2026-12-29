@@ -984,6 +984,8 @@ extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
+extern int nx_sensors_submit(void) __attribute__((weak_import));
+extern int nx_sensors_text(char *, size_t) __attribute__((weak_import));
 #include "NxHardwareControls.h"
 #endif
 

@@ -128,6 +128,8 @@ static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_submit)(void);
 static int (*nx_usb_input_text)(char *, size_t);
 static int (*nx_usb_input_submit)(void);
+static int (*nx_sensors_submit)(void);
+static int (*nx_sensors_text)(char *, size_t);
 static int queries;
 static int submit(void) { assert(uid==0); ++queries; return -EAGAIN; }
 static int alt(char *s, size_t cap) {
@@ -189,6 +191,24 @@ int main(void) {
     assert(run(nxpan_enable,&write)==EINVAL && queries==2);
     value=1;
     assert(run(nxpan_enable,&write)==EAGAIN && queries==3);
+    assert(!run(nxsensors_query,&read) && run(nxsensors_query,&write)==ENOTSUP);
+    assert(run(nxsensors,&read)==ENOTSUP && queries==3);
+    nx_sensors_text=alt; nx_sensors_submit=submit;
+    uid=501;
+    assert(run(nxsensors_query,&write)==EPERM && !run(nxsensors_query,&read) && queries==3);
+    assert(!run(nxsensors,&read) && run(nxsensors,&write)==EPERM);
+    shortReport=512;
+    assert(run(nxsensors,&read)==EOVERFLOW);
+    shortReport=0;
+    uid=0;
+    write.newlen=1;
+    assert(run(nxsensors_query,&write)==EINVAL);
+    write.newlen=sizeof value; write.copy_error=EFAULT;
+    assert(run(nxsensors_query,&write)==EFAULT);
+    write.copy_error=0; value=2;
+    assert(run(nxsensors_query,&write)==EINVAL && queries==3);
+    value=1;
+    assert(run(nxsensors_query,&write)==EAGAIN && queries==4);
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;

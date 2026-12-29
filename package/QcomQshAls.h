@@ -102,9 +102,10 @@ static inline int qsh_f32_bits_to_millilux(uint32_t bits, uint32_t *out_mlux)
 }
 
 /* Encode sns_client_request_msg (fixed32 msg_id + APSS NO_WAKEUP suspend_config + sns_std_request). */
-static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
-                                              QshSuid suid, uint32_t msg_id,
-                                              const uint8_t *inner_payload, size_t inner_len)
+static inline size_t qsh_pb_encode_client_req_proc(uint8_t *out, size_t cap,
+                                                   QshSuid suid, uint32_t msg_id,
+                                                   const uint8_t *inner_payload, size_t inner_len,
+                                                   uint32_t processor)
 {
     qshpb_writer w;
     size_t m1 = 0, m3 = 0, m4 = 0;
@@ -118,9 +119,9 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     /* field 2: fixed32 msg_id (I32 wire type per sns_client.proto) */
     qshpb_put_fixed32(&w, 2u, msg_id);
 
-    /* field 3: suspend_config { client_proc_type=0 APSS, delivery_type=1 NO_WAKEUP } */
+    /* field 3: the board supplies client_proc_type. NO_WAKEUP only. */
     qshpb_submsg_begin(&w, 3u, &m3);
-    qshpb_put_uint64(&w, 1u, 0u);
+    qshpb_put_uint64(&w, 1u, processor);
     qshpb_put_uint64(&w, 2u, 1u);
     qshpb_submsg_end(&w, m3);
 
@@ -134,7 +135,15 @@ static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
     return (w.err == QSHPB_OK) ? w.pos : 0u;
 }
 
-static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type)
+static inline size_t qsh_pb_encode_client_req(uint8_t *out, size_t cap,
+                                              QshSuid suid, uint32_t msg_id,
+                                              const uint8_t *inner_payload, size_t inner_len)
+{
+    return qsh_pb_encode_client_req_proc(out, cap, suid, msg_id, inner_payload, inner_len, 0u);
+}
+
+static inline size_t qsh_pb_encode_suid_lookup_proc(uint8_t *out, size_t cap,
+                                                    const char *data_type, uint32_t processor)
 {
     uint8_t inner[64];
     qshpb_writer iw;
@@ -146,7 +155,12 @@ static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const c
     qshpb_put_bool(&iw, 2u, 0); /* register_updates = false */
     qshpb_put_bool(&iw, 3u, 1); /* default_only = true */
     if (iw.err != QSHPB_OK) return 0u;
-    return qsh_pb_encode_client_req(out, cap, s, QSH_MSGID_SUID_REQ, inner, iw.pos);
+    return qsh_pb_encode_client_req_proc(out, cap, s, QSH_MSGID_SUID_REQ, inner, iw.pos, processor);
+}
+
+static inline size_t qsh_pb_encode_suid_lookup(uint8_t *out, size_t cap, const char *data_type)
+{
+    return qsh_pb_encode_suid_lookup_proc(out, cap, data_type, 0u);
 }
 
 static inline size_t qsh_pb_encode_on_change_enable(uint8_t *out, size_t cap, QshSuid sensor_suid)

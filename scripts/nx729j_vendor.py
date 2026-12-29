@@ -308,6 +308,13 @@ def _parse_profiles(files):
         if motion:
             for unit in (".accel", ".gyro"):
                 expect(docs[key][group][unit][".config"], "hw_id", 0)
+        if not key.startswith("aw9610x"):
+            expect(config, "rigid_body_type", 0)
+            record["rigid_body"] = 0
+            for unit in {"ak991x_0": (".mag",), "stk3a7x_0": (".ambient_light", ".proximity"),
+                         "lps22df_0": (".pressure",)}.get(key, ()):
+                expect(docs[key][group][unit][".config"], "hw_id", 0)
+            record["hardware_id"] = 0
         if key == "stk3a7x_0":
             for unit, flag in ((".ambient_light", 0), (".proximity", 1)):
                 expect(docs[key][group][unit][".config"], "is_dri", flag)

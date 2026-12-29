@@ -1,0 +1,193 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NX729J, one bounded metadata pass on a live SSC. The QRTR owner forwards
+// packets here, never installs another service/data hook or advertises a port.
+#pragma once
+#include "NxQsh.h"
+
+namespace nx_qsh {
+struct Survey {
+    static constexpr uint32_t client=0x5202;
+    static constexpr uint64_t budgetMs=4000, replyMs=1000, ageMs=30000;
+    enum Phase : unsigned { Offline, Idle, Running, Complete, Stopped };
+    enum Error : unsigned { None, Unavailable, Link, Timeout, Refused, Invalid, WrongClient, Collision };
+    struct View {
+        Phase phase=Offline;
+        Error error=None;
+        unsigned sent=0, done=0, present=0, available=0, physical=0, continuous=0, onChange=0;
+        unsigned primary=0;
+        Model model[Count]{};
+        uint64_t sampled=0;
+        bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
+        const char *state(uint64_t now) const {
+            return phase==Idle?"idle":phase==Running?"running":phase==Stopped?"failed":
+                   phase==Complete?(live(now)?"ready":"expired"):"offline";
+        }
+    } view{};
+    bool running() const { return view.phase==Running; }
+    void interrupt() {
+        if (bound) stop(Link);
+        else view={};
+    }
+    void notice(uint32_t service,uint32_t instance,uint32_t node,uint32_t port,int added) {
+        if (!bound) return;
+        const bool same=node==peer.node && port==peer.port;
+        if ((same && (!added || service!=QSH_SNS_CLIENT_SVC_ID || instance!=peer.instance)) ||
+            (!same && added && service==QSH_SNS_CLIENT_SVC_ID)) stop(Link);
+    }
+
+    // A distinct client ID is optional on the wire. Once known it must
+    // agree in requests' responses and in sensor reports. No response,
+    // unsupported jumbo or malformed data can advance the next lookup.
+    void receive(uint64_t now,uint32_t node,uint32_t port,const uint8_t *data,unsigned bytes) {
+        if (!running() || !waiting || node!=peer.node || port!=peer.port || !inTime(now)) return;
+        Message message{};
+        if (!Message::parse(data,bytes,view.sent,message)) { stop(Invalid); return; }
+        if (message.identified) {
+            if (identified && message.client!=clientId) { stop(WrongClient); return; }
+            identified=true;
+            clientId=message.client;
+        }
+        if (message.reply) {
+            if (reply) { stop(Invalid); return; }
+            reply=true;
+        } else {
+            // The lookup service may finish discovery after this client
+            // has advanced to the sensor's attribute request. A standalone
+            // DONE for the lookup SUID is not a proximity sample or a reply.
+            if (attributes && events(message,lookup,[](const Event &event) {
+                    return event.id==suidDone && !event.length;
+                })) return;
+            // Parse into scratch copies. Reject the whole packet, including
+            // earlier events, on a duplicate field or source mismatch.
+            auto nextId=identity;
+            auto nextAttr=attr;
+            bool found=reported;
+            const QshSuid source=attributes?identity.sensor:lookup;
+            const bool ok=events(message,source,[&](const Event &event) {
+                if (attributes) {
+                    if (!nextAttr.parse(event,index)) return false;
+                    found=nextAttr.complete();
+                    return true;
+                }
+                if (event.id==suidDone) return !event.length;
+                if (found || !nextId.parse(event,index)) return false;
+                found=true;
+                return true;
+            });
+            if (!ok) { stop(Invalid); return; }
+            identity=nextId;
+            attr=nextAttr;
+            reported=found;
+        }
+        // Never submit GLINK or QRTR work inside a receive callback.
+    }
+
+    // Called from one ADSP thread after the PMIC client. Passive while not
+    // requested. A battery refresh, lost doorbell or conflicting client
+    // ends an active pass. Never reuse the port after a partial transaction.
+    View poll(QcomQrtr *router,uint32_t adspNode,uint64_t now,bool healthy,bool window,bool request) {
+        if (view.phase==Stopped) return view;
+        Endpoint provider{};
+        if (!healthy || !router || !provider.find(*router,adspNode)) {
+            if (bound) stop(Link);
+            else view={};
+            return view;
+        }
+        if (bound && !(provider==peer)) { stop(Link); return view; }
+        if (view.phase==Complete) return view;
+        if (!bound) {
+            view.phase=Idle;
+            // A lost scheduling window before submission has no side effects.
+            if (!request || !window) return view;
+            peer=provider;
+            bound=true;
+            start=last=now;
+            view.phase=Running;
+        }
+        if (!window) { stop(Link); return view; }
+        if (!inTime(now)) return view;
+        if (waiting) {
+            if (!reply || !reported) return view;
+            waiting=false;
+            if (identity.present && !attributes) {
+                for (unsigned i=0;i<index;++i) {
+                    if (qsh_suid_eq(known[i],identity.sensor)) { stop(Collision); return view; }
+                }
+                known[index]=identity.sensor;
+                attributes=true;
+            } else {
+                const unsigned bit=1u<<index;
+                if (attributes) {
+                    view.present|=bit;
+                    if (attr.available) view.available|=bit;
+                    if (attr.physical) view.physical|=bit;
+                    if (attr.hwZero && attr.bodyZero) view.primary|=bit;
+                    if (attr.mode==0) view.continuous|=bit;
+                    if (attr.mode==1) view.onChange|=bit;
+                    view.model[index]=attr.model;
+                }
+                view.done|=bit;
+                identity={}; attr={}; attributes=false;
+                if (++index==Count) {
+                    view.sampled=now;
+                    view.phase=Complete;
+                    return view;
+                }
+            }
+        }
+        Packet p{};
+        if (view.sent>=Count*2 || !p.make(uint16_t(view.sent+1),index,attributes?&identity.sensor:nullptr)) {
+            stop(Invalid); return view;
+        }
+        ++view.sent;
+        sentAt=now;
+        waiting=true;
+        reply=reported=false;
+        if (qcom_qrtr_send_data(router,client,peer.node,peer.port,p.data,p.size)) stop(Refused);
+        return view;
+    }
+
+private:
+    struct Endpoint {
+        uint32_t node=0,port=0,instance=0;
+        bool operator==(const Endpoint &e) const {
+            return node==e.node && port==e.port && instance==e.instance;
+        }
+        bool find(const QcomQrtr &q,uint32_t expected) {
+            if (!q.send || !q.hello_sent || !q.hello_received || q.remote_node!=expected ||
+                !expected || expected==q.local_node || expected==QCOM_QRTR_NODE_BROADCAST ||
+                q.remote_count>QCOM_QRTR_MAX_REMOTE || q.local_count>QCOM_QRTR_MAX_LOCAL) return false;
+            for (uint32_t i=0;i<q.local_count;++i) if (q.local[i].port==client) return false;
+            for (uint32_t i=0;i<q.remote_count;++i) {
+                const auto &r=q.remote[i];
+                if (r.service!=QSH_SNS_CLIENT_SVC_ID) continue;
+                if (port || r.node!=expected || !r.port || r.port>=QCOM_QRTR_PORT_CTRL) return false;
+                node=r.node; port=r.port; instance=r.instance;
+            }
+            return port!=0;
+        }
+    } peer{};
+    bool bound=false, waiting=false, attributes=false, reply=false, reported=false, identified=false;
+    unsigned index=0;
+    uint64_t start=0,last=0,sentAt=0,clientId=0;
+    Identity identity{};
+    Attributes attr{};
+    QshSuid known[Count]{};
+    void stop(Error error) {
+        if (view.phase==Stopped) return;
+        const auto sent=view.sent;
+        view={};
+        view.phase=Stopped;
+        view.error=error;
+        view.sent=sent;
+        waiting=false;
+    }
+    bool inTime(uint64_t now) {
+        if (now<last || now-start>=budgetMs || (waiting && now-sentAt>=replyMs)) {
+            stop(Timeout); return false;
+        }
+        last=now;
+        return true;
+    }
+};
+} // namespace nx_qsh

@@ -164,6 +164,8 @@ void nxStoreBattery(const nx_battery::Reading &value) {
         nxPortView = {};
         nxInputPending = false;
         nxInputView = {};
+        nxSensorsPending = false;
+        nxSensorsView = {};
     }
     IOLockUnlock(lock);
 }

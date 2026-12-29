@@ -64,6 +64,7 @@ class RetailSensors(unittest.TestCase):
         for name in ("icm4x6xx_0", "lsm6dso_0"):
             self.assertEqual(candidates[name]["axes"], ["-x", "-y", "+z"])
             self.assertEqual(candidates[name]["irq"], 84)
+            self.assertEqual((candidates[name]["hardware_id"], candidates[name]["rigid_body"]), (0, 0))
         self.assertEqual(candidates["ak0991x_0"]["axes"], ["+x", "+y", "+z"])
 
     def test_selector_bus_and_orientation_must_match(self):
@@ -79,6 +80,8 @@ class RetailSensors(unittest.TestCase):
         wrong("mtp_icm4x6xx", ("icm4x6xx_0_platform", ".orient", "x", "data"), "+x")
         wrong("mtp_ak991x_0", ("config", "hw_platform"), ["Surf"])
         wrong("icm4x6xx", ("config", "soc_id"), ["519"])
+        wrong("icm4x6xx", ("icm4x6xx_0_platform", ".config", "rigid_body_type", "data"), "1")
+        wrong("lps22df_0", ("lps22df_0", ".pressure", ".config", "hw_id", "data"), "1")
         wrong("aw9610x_1", ("aw9610x_1_platform", ".config", "dri_irq_num", "data"), "19")
         wrong("lsm6dso_0", ("lsm6dso_0_platform", ".config", "i3c_address", "data"), "11")
         wrong("stk3a7x_0", ("stk3a7x_0", ".proximity", ".config", "is_dri", "type"), "str")

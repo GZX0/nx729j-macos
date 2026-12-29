@@ -73,6 +73,7 @@ HARDWARE_QUERIES = {
     "charge": "/usr/sbin/sysctl -n kern.nxcharge",
     "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
     "bt-runtime": BT_RUNTIME_QUERY,
+    "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
 }
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
@@ -388,8 +389,39 @@ def _charge_flags(data):
             f" zero_ibat={ibat & 1} forced_zero={ibat >> 1 & 1} pre_term={ibat >> 2 & 1}")
 
 
+def _sensor_report(data):
+    """Fixed names only. Never echo SUIDs, unfiltered NAME attributes or partial reports."""
+    error = "Unexpected SSC metadata. Raw output withheld."
+    m = len(data) <= 256 and re.fullmatch(
+        rb"sensors=(offline|idle|pending|running|ready|expired|failed) sent=([0-9]|1[0-2])"
+        rb" err=([0-7]) window_ms=(0|[1-9][0-9]{0,3})"
+        rb"(?: done=3f present=([0-3][0-9a-f]) available=([0-3][0-9a-f])"
+        rb" physical=([0-3][0-9a-f]) primary=([0-3][0-9a-f]) stream=([0-3][0-9a-f]) change=([0-3][0-9a-f])"
+        rb" models=((?:(?:stk3|lsm6|icm4|ak09|lps2|unknown),){5}(?:stk3|lsm6|icm4|ak09|lps2|unknown))"
+        rb" age_ms=(0|[1-9][0-9]{0,4}))?\n?", data)
+    if not m:
+        raise ValueError(error)
+    state = m[1]
+    sent, code, window = map(int, m.groups()[1:4])
+    if (window > 5000 or (window and state != b"idle") or
+            (state == b"failed") != bool(code) or (state == b"ready") != bool(m[5]) or
+            (state in (b"offline", b"idle", b"pending") and sent) or
+            (state == b"running" and not sent) or (state == b"expired" and sent < 6)):
+        raise ValueError(error)
+    if state == b"ready":
+        present, available, physical, primary, stream, change = (int(v, 16) for v in m.groups()[4:10])
+        if ((available | physical | primary | stream | change) & ~present or change & stream or
+                sent != 6 + present.bit_count() or int(m[12]) >= 30000 or
+                any(model != b"unknown" and not present & (1 << i)
+                    for i, model in enumerate(m[11].split(b",")))):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
+    if mode == "sensors":
+        return _sensor_report(data)
     if mode == "bt-runtime":
         m = len(data) <= 96 and re.fullmatch(
             rb"BT staged=([01]) marker_match=([01]) daemon_match=([01]) running=[01] cu_blth=[01]\n?", data)
@@ -861,7 +893,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached ADSP, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
+                        help="read cached ADSP, SSC sensor metadata, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

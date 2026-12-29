@@ -3,6 +3,7 @@
 // GLINK link. The client port is never advertised as a server or reused.
 #pragma once
 #include "NxBatterySample.h"
+#include "NxSensors.h"
 
 namespace nx_battery {
 struct Session {
@@ -37,6 +38,7 @@ struct Session {
         report = sample.interrupted();
         probe.input.offline();
         probe.pan.disconnect();
+        sensors.interrupt();
         auto &c = probe.connector;
         if (c.running()) c.stop(nx_ucsi::Query::Link);
         c.invalidate();
@@ -46,6 +48,22 @@ struct Session {
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }
     UsbInput::View inputView() const { return probe.input.view; }
+    nx_qsh::Survey::View sensorView() const { return sensors.view; }
+    // SSC is optional. It shares the router only on a separate client
+    // port and must yield to every PMIC transaction, including PAN ACKs.
+    nx_qsh::Survey::View discover(QcomGlink &link, bool requested) {
+        const uint64_t now = clockMs ? clockMs() : 0;
+        const bool healthy = timed() && clockMs && router && !link.broken &&
+            router->data_hook == receive && router->data_hook_context == this &&
+            router->service_hook == service && router->service_hook_context == this &&
+            pd.ready(now) && probe.connected() && probe.phase != Probe::Stopped;
+        const auto &pan = probe.pan.view;
+        const bool window = healthy && windowValid(link, now) && !probe.connector.running() &&
+            !probe.input.running() && pan.state != nx_alt::Subscription::Enabling && !pan.waiting &&
+            (pan.state != nx_alt::Subscription::Listening || pan.notices == pan.confirmed) &&
+            now - report.sampledMs < Sample::refreshMs - (sensors.running() ? 0 : nx_qsh::Survey::budgetMs);
+        return sensors.poll(router, pd.peerNode(), now, healthy, window, requested);
+    }
     // A queued request that aged out was never sent. Do not republish
     // the previous insertion's (still young) data when clearing pending.
     void expireQueued(bool port, bool input) {
@@ -59,7 +77,7 @@ struct Session {
             probe.pan.disconnect();
             return panView();
         }
-        if (requested && windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
+        if (requested && !sensors.running() && windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
             now - report.sampledMs < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
             probe.pan.start(now);
         probe.servicePan(link, now);
@@ -72,7 +90,7 @@ struct Session {
             u.offline();
             return u.view;
         }
-        if (requested && (probe.connector.running() ||
+        if (requested && (sensors.running() || probe.connector.running() ||
                           now - report.sampledMs >= Sample::refreshMs - UsbInput::budgetMs ||
                           !u.start(now))) u.fail(UsbInput::Link);
         probe.serviceInput(link, now);
@@ -91,7 +109,7 @@ struct Session {
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
         }
-        if (requested && (probe.input.running() ||
+        if (requested && (sensors.running() || probe.input.running() ||
                           now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
                           !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
@@ -120,6 +138,7 @@ private:
     Probe probe{};
     ChargerPd pd{};
     Sample sample{};
+    nx_qsh::Survey sensors{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
     bool windowValid(const QcomGlink &link, uint64_t now) const {
@@ -134,7 +153,12 @@ private:
     static void receive(void *ctx, QcomQrtr *q, uint32_t port, uint32_t node, uint32_t from,
                         const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Session *>(ctx);
-        if (s.router != q || port != client || !q->hello_received || !s.pd.peerPort()) return;
+        if (s.router != q || !q->hello_received || !s.pd.peerPort()) return;
+        if (port == nx_qsh::Survey::client) {
+            s.sensors.receive(s.clockMs(), node, from, data, length);
+            return;
+        }
+        if (port != client) return;
         ChargerPd::Packet ack{};
         if (s.pd.receive(s.clockMs(), node, from, data, length, ack) && ack.length) s.send(ack);
     }
@@ -142,6 +166,7 @@ private:
                         uint32_t port, int added) {
         auto &s = *static_cast<Session *>(ctx);
         if (s.router != q || !s.pd.peerPort()) return;
+        s.sensors.notice(id, instance, node, port, added);
         const bool same = node == s.pd.peerNode() && port == s.pd.peerPort();
         const bool matches = id == ChargerPd::service && instance == ChargerPd::instance;
         // A replacement on the same port, a second provider, BYE or DEL_SERVER

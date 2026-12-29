@@ -3,6 +3,7 @@
 // service announcements, QMI messages and PMIC GETs in memory.
 #include "../package/NxBatterySession.h"
 #include "../package/NxBatteryState.h"
+#include "nx729j_ssc_wire.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -412,6 +413,134 @@ static Integration *fixture;
 #include "../package/NxUcsiBridge.inc"
 #undef gGlink
 #undef gNxBattery
+
+static void sensors() {
+    using namespace fake_ssc;
+    char text[512];
+    auto check=[&](const char *want) {
+        assert(!nx_sensors_text(nullptr,0));
+        const int n=nx_sensors_text(text,sizeof text);
+        assert(n>0 && size_t(n)<sizeof text && !strcmp(text,want) && !guard.held);
+    };
+    mode=0;
+    nxBatteryLock=nullptr;
+    nxSensorsView={}; nxSensorsPending=false;
+    check("sensors=offline sent=0 err=0 window_ms=0");
+    assert(nx_sensors_submit()==-ENOTSUP);
+    nxBatteryLock=&guard;
+    mode=3;
+    for (unsigned fault=0;fault<10;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={}; nxSensorsView={};
+        nxPanPending=nxPortPending=nxInputPending=nxSensorsPending=false;
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            assert(!guard.held);
+            s.pump(); // deliver queued GLINK requests to the synthetic PMIC
+        };
+        auto send=[&](const Bytes &p,unsigned port=42) {
+            assert(!qcom_qrtr_send_data(&s.dsp,port,1,0x5202,p.data,p.n));
+        };
+        struct Ssc { unsigned count=0; Bytes last{}; } peer;
+        auto receive=[](void *ctx,QcomQrtr *,uint32_t local,uint32_t from,uint32_t port,
+                        const uint8_t *p,uint32_t n) {
+            auto &s=*static_cast<Ssc *>(ctx);
+            assert(!guard.held && from==1 && local==42 && port==0x5202);
+            s.last.n=0;
+            s.last.add(p,n);
+            ++s.count;
+        };
+        s.notify(initialUp);
+        s.complete();
+        pump();
+        assert(nx_sensors_submit()==-EAGAIN);
+        s.host.remote_node=2; // the paired in-memory router starts after HELLO
+        assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,receive,&peer));
+        pump();
+        check("sensors=idle sent=0 err=0 window_ms=5000");
+        if (fault==1) {
+            tick=5000;
+            assert(nx_sensors_submit()==-EAGAIN);
+            pump();
+            assert(!peer.count && !nx_ucsi_connection(nullptr,nullptr));
+            continue;
+        }
+        if (fault==2) {
+            assert(!nx_usb_input_submit() && nx_sensors_submit()==-EBUSY);
+            pump();
+            assert(nx_sensors_submit()==-EBUSY && s.inputs==1 && !peer.count);
+            continue;
+        }
+        if (fault==3) {
+            assert(!nx_pan_submit() && nx_sensors_submit()==-EBUSY);
+            pump();
+            assert(nx_sensors_submit()==-EBUSY && s.enables==1 && !peer.count);
+            continue;
+        }
+        if (fault==4) {
+            assert(!nx_ucsi_submit() && nx_sensors_submit()==-EBUSY);
+            pump();
+            assert(nx_sensors_submit()==-EBUSY && s.connectorPackets==1 && !peer.count);
+            continue;
+        }
+        if (fault==5) tick=4999;
+        assert(!nx_sensors_submit() && !peer.count && nx_sensors_submit()==-EBUSY);
+        check("sensors=pending sent=0 err=0 window_ms=0");
+        assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+        if (fault==6) {
+            tick=1000;
+            pump();
+            assert(!peer.count && !nxSensorsPending && !nx_sensors_submit());
+        }
+        if (fault==5) tick+=999;
+        pump();
+        assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+        check("sensors=running sent=1 err=0 window_ms=0");
+        assert(peer.count==1 && s.gets==6 && s.messages==1);
+        if (fault==7) {
+            nxBatteryInterrupted();
+            check("sensors=failed sent=1 err=2 window_ms=0");
+            assert(nx_sensors_submit()==-EIO);
+            continue;
+        }
+        if (fault==8 || fault==9) {
+            if (fault==8) tick=1000;
+            else s.host.service_hook(s.host.service_hook_context,&s.host,400,1,2,42,0);
+            pump();
+            assert(nx_sensors_submit()==-EIO && !nx_usb_input_submit());
+            pump();
+            assert(s.inputs==1 && s.gets==6 && s.live.timed() && peer.count==1);
+            continue;
+        }
+        for (unsigned k=0;k<6;++k) {
+            const auto expected=request(k+1,k);
+            assert(peer.count==k+1 && peer.last.n==expected.n && !memcmp(peer.last.data,expected.data,expected.n));
+            tick+=100;
+            send(ack(k+1),21); // wrong remote endpoint
+            send(report(fake_ssc::lookup,768,names(k)));
+            pump();
+            assert(peer.count==k+1);
+            tick+=100;
+            send(ack(k+1));
+            pump();
+        }
+        check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
+              " primary=00 stream=00 change=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
+        assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
+        auto when=tick;
+        tick=Sample::refreshMs;
+        pump();
+        assert(s.gets==7 && nxSensorsView.live(tick) && peer.count==6 && !s.inputs && !s.enables);
+        tick=when+NxSensors::ageMs;
+        check("sensors=expired sent=6 err=0 window_ms=0");
+        nxBatteryInterrupted();
+        check("sensors=failed sent=6 err=2 window_ms=0");
+    }
+    nxBatteryLock=nullptr; nxSensorsView={}; nxSensorsPending=false; mode=0;
+}
 
 static void inputs() {
     char buf[160];
@@ -1002,4 +1131,5 @@ int main() {
     bridge::subscriptions();
     bridge::gaps();
     bridge::test();
+    bridge::sensors();
 }
