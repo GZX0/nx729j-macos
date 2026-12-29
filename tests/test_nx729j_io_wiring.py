@@ -140,6 +140,21 @@ class Retail(unittest.TestCase):
         self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
         self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
 
+    def test_qsh_registry_contexts_and_shared_led_interrupt(self):
+        self.reject(self.o, "qcom,msm-id", props(600, 0x20000))
+        led = self.overlay.get(wire["fragment"](70) + "/aw22xxx_led@6a")
+        self.reject(led, "irq-gpio", props(0xffffffff, 14, 0x2002))
+        radio = self.base.get("/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@988000/nq@64")
+        self.reject(radio, "fmint-gpio", props(self.base.symbol("tlmm").scalar("phandle"), 14, 0), True)
+        self.reject(radio, "vio-supply", radio.properties["vdd-supply"], True)
+        for context in (10, 14):
+            node = self.base.get(f"/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb{context}")
+            self.reject(node, "label", b"cdsprpc-smd\0", True)
+            self.reject(node, "qcom,iommu-dma-addr-pool", props(0, 0x98000000), True)
+            ids = node.cells("iommus")
+            ids[2] = 0
+            self.reject(node, "iommus", props(*ids), True)
+
     def test_bluetooth_is_a_qup2_client_with_shared_rails(self):
         t, overlay = self.base, self.overlay
         uart = t.symbol("qupv3_se14_4uart")

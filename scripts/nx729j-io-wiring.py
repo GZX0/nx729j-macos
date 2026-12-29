@@ -227,6 +227,17 @@ def check_overlay(root):
                 .intersection(n.properties), "review overlay USB speed, mode or QMP changes")
     o = Overlay(root)
     require(root.cells("qcom,board-id") == [0x10008, 0], "wrong board")
+    require("qcom,kalama-mtp" in root.strings("compatible") and
+            root.cells("qcom,msm-id") == [519, 0x20000, 519, 0x10000, 536, 0x20000, 536, 0x10000],
+            "review NX729J sensor registry MTP selectors")
+    led = fragment(70) + "/aw22xxx_led@6a"
+    o.external("/fragment@70", "target", "qupv3_se0_i2c")
+    for prop in ("irq-gpio", "interrupt-parent", "reset-gpio"):
+        o.external(led, prop, "tlmm")
+    require(o.get(led).cells("irq-gpio")[1:] == [15, 0x2002] and
+            o.get(led).cells("interrupts") == [15, 0x2002] and
+            o.get(led).cells("reset-gpio")[1:] == [14, 0] and o.get(led).cells("reg") == [0x6a],
+            "review fan LED interrupt and reset")
     check_audio(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
@@ -444,8 +455,30 @@ def check_bluetooth(t, overlay):
                       (("/fragment@76", "qupv3_se8_i2c", i2c),))
 
 
+def sensor_routes(t, overlay):
+    rpc = t.get("/soc/qcom,msm_fastrpc")
+    channel = t.get("/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg")
+    require("qcom,fastrpc-adsp-sensors-pdr" in rpc.properties and
+            channel.strings("qcom,glink-channels") == ["fastrpcglink-apps-dsp"] and
+            channel.cells("qcom,intents") == [100, 64], "review ADSP sensor domain")
+    handle = t.symbol("apps_smmu").scalar("phandle")
+    nodes = [rpc, channel]
+    for i in range(5):
+        cb = t.get(f"/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb{10+i}")
+        require(cb.strings("label") == ["adsprpc-smd"] and
+                cb.cells("iommus") == [handle, 0x1003+i, 0x80, handle, 0x1063+i, 0] and
+                cb.cells("qcom,iommu-dma-addr-pool") == [0x60000000, 0x98000000] and
+                "dma-coherent" in cb.properties, "review ADSP FastRPC context")
+        nodes.append(cb)
+    for (_, key, _), label in overlay.refs.items():
+        if key == "target" and any(any(t.nodes.get(p) is node for node in nodes)
+                                   for p in t.get("/__symbols__").strings(label)):
+            raise ValueError("review sensor FastRPC override")
+
+
 def check_base(root, overlay, qmp=None):
     t = Tree(root)
+    sensor_routes(t, overlay)
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
     for label in ("soc", "spmi_bus", "tlmm", "usb0", "apps_smmu", "eusb2_phy0", "usb_qmp_dp_phy",
                   "altmode", "ucsi", "fsa4480", "gcc_usb3_phy_gdsc", "VDD_MXA_LEVEL",
@@ -486,6 +519,11 @@ def check_base(root, overlay, qmp=None):
     require(t.symbol("L16B").parent.strings("qcom,regulator-type") == ["pmic5-ldo"], "wrong L16B type")
     radio = t.get("/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@988000/nq@64")
     t.points(radio, "vdd-supply", t.symbol("pm_humu_l16"))
+    t.points(radio, "vio-supply", t.symbol("pm_humu_l15"))
+    t.points(radio, "fmint-gpio", t.symbol("tlmm"))
+    require(radio.cells("fmint-gpio")[1:] == [15, 0] and
+            radio.cells("rtc6226,vio-supply-voltage") == [1800000, 1800000],
+            "review shared TLMM GPIO15 or FM IO supply")
     require(radio.strings("compatible") == ["rtc6226"] and radio.cells("reg") == [0x64]
             and radio.cells("rtc6226,vdd-supply-voltage") == [2800000, 2800000]
             and t.symbol("fsa4480").parent is radio.parent and t.symbol("fsa4480").cells("reg") == [0x42],
@@ -554,7 +592,10 @@ def check(boot, table, qmp=None):
             "qup2_peer": {"i2c_base": "0x880000", "gpi_dma_sid": "0x436", "sar_address": "0x12",
                           "sar_irq_gpio": 62, "overlay_fragment": 76},
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
-                    "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False},
+                    "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False,
+                    "led_and_fm_irq": 15, "fm_vio": "ldob15"},
+            "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
+                           "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
                     "maximum_speed": "super-speed-plus", "negotiated_mbps": None, "qmp_entries": 165,
                     "qmp_checked_against_header": qmp is not None, "qmp_same_order": order,
@@ -566,6 +607,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory")
     p.add_argument("--modules-load")
+    p.add_argument("--sensors", action="store_true", help="also check local vendor_a QSH sensor profiles (lz4)")
     p.add_argument("--qmp-header", help="pinned QcomQmpUsb3.h or the Linux 6.18.66 generated equivalent")
     args = p.parse_args()
     try:
@@ -583,6 +625,10 @@ def main():
                 qmp = qmp_header(stream.read(8192))
         with (root / "vendor_boot.img").open("rb") as boot, (root / "dtbo.img").open("rb") as table:
             result = check(boot, table, qmp)
+        if args.sensors:
+            require(checked(root / "super.img"), "missing local super.img")
+            vendor = runpy.run_path(str(Path(__file__).with_name("nx729j_vendor.py")))
+            result["sensor_profiles"] = vendor["audit"](root / "super.img")
         if args.modules_load:
             path = ROM["local_path"](args.modules_load)
             require(path.name == "modules.load" and checked(path), "expected local modules.load")

@@ -12,6 +12,8 @@ HyperOS4 的 7 份基础设备树均将 L16B 描述为 2.800 V。I²C 0x988000 �
 
 ### L16B 只读核对
 
+2026-12-29 复核了另一条冲突线索。7 份基础树中 RTC6226 的 VIO 均为 L15B 1.8 V，VDD 为 L16B 2.8 V。其 fmint-gpio 引用 TLMM GPIO15，位于与 FSA4480 相同的 I²C 控制器上。DTBO14 片段 70 给 AW22xxx 灯效控制器也指定 TLMM GPIO15 中断，复位为 GPIO14。原机可能存在不同装配选项，仅凭引脚重叠不足以排除收音机。GPIO15 不申请、不改中断配置，L15B 与无线共用，不操作。
+
 原厂包的第 14 项 DTBO 在片段 13 将 `periph-1d0-supply` 关联到 `L16B`。7 份基础树中它和片段 69 使用的 `pm_humu_l16` 都是同一个 `ldob16` 节点。高通 [OCP 记录解析](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/regulator/qti-ocp-notifier.c#L140-L149)给出 SID 1、PID d0。[Humu 外设表](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/periph_bitmap.h#L51-L56)也列出了该页。离线校验器会检查 L5B、L15B、L16B 的引用和别名。PPID 只用于寻找 SPMI 观察通道，与 RPMh 请求地址分开。
 
 仅当手动风扇查询已成功读取 LPG3 和 GPIO9 时，才双读 PM8550 型号与 L16B 外设类型。仅接受[统一寄存器布局的 MV PLDO](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/hw_module_type.h#L302-L357)。每轮在请求值 0x40/41 的两侧检查 STATUS 和 EN_CTL，并复核 APID 归属。使用 [Linux PM8550 PLDO 范围](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom-rpmh-regulator.c#L708-L714)校验 1504–3544 mV、每档 8 mV。未配置的零值仅允许出现在关断状态。
