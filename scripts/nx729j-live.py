@@ -75,6 +75,7 @@ HARDWARE_QUERIES = {
     "soc": "/usr/sbin/sysctl -n kern.nxsoc",
     "bcl": "/usr/sbin/sysctl -n kern.nxbcl",
     "power": "/usr/sbin/sysctl -n kern.nxpower",
+    "supply": "/usr/sbin/sysctl -n kern.nxusbsupply",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -616,6 +617,59 @@ def _game_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _supply_path(chgr, dcdc, usb):
+    if chgr & 0x80 and dcdc & 0xfb == 0xe2 and usb & 15 == 1:
+        return b"usb"
+    if not chgr & 0x80 and dcdc & 0xf3 == 1 and usb & 31 in (0, 4):
+        return b"battery"
+    return b"unknown"
+
+
+def _supply_report(data):
+    """Verify all derived values without claiming USB data, PD or load current."""
+    error = "Unexpected USB supply report. Raw output withheld."
+    if len(data) > 220:
+        raise ValueError(error)
+    failure = re.fullmatch(rb"USBSUPPLY st=-([1-8]) page=([0-9a-f]{3}) reg=([0-9a-f]{2}) applied=0\n?", data)
+    if failure:
+        st, page, reg = int(failure[1]), int(failure[2], 16), int(failure[3], 16)
+        registers = {0x701: (), 0x726: (6,), 0x727: (6,7,8,9,11,13), 0x729: (10,11,16)}
+        if st in (1,8):
+            ok = page == reg == 0
+        elif page not in registers:
+            ok = False
+        elif st == 2:
+            ok = reg == 0
+        elif st == 5:
+            ok = reg == 4
+        elif st == 6:
+            ok = reg in registers[page]
+        else:
+            ok = reg in (4,5) + registers[page] or (st == 7 and reg == 0)
+        if not ok:
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
+    keys = (b"chgr", b"dcdc", b"rt", b"bst", b"apsd", b"result")
+    raw = b"".join(b" "+key+rb"=([0-9a-f]{2})" for key in keys)
+    m = re.fullmatch(rb"USBSUPPLY st=2 path=([a-z]+)" + raw + rb" icl=([0-9a-f]{8})"
+                     rb" otg=([a-z]+) apsd_port=([a-z0-9]+) icl_ma=([0-9/]+|na) applied=0\n?", data)
+    if not m:
+        raise ValueError(error)
+    chgr, dcdc, rt, bst, apsd, result = values = tuple(int(v,16) for v in m.groups()[1:7])
+    limits = bytes.fromhex(m[8].decode("ascii"))
+    path = _supply_path(chgr, dcdc, rt)
+    mode = (b"disabled", b"starting", b"enabled", b"stopping", b"error", b"unknown", b"unknown", b"unknown")[bst & 7]
+    currents, port = b"na", b"unknown"
+    if path == b"usb" and mode == b"disabled":
+        if apsd & 1 and not rt & 0x80 and result & 127:
+            port = (b"sdp", b"ocp", b"cdp", b"dcp", b"float", b"qc2", b"qc3")[(result & 127).bit_length()-1]
+        if not rt & 0xc0 and max(limits) <= 100:
+            currents = b"/".join(str(v*50).encode() for v in limits)
+    if 255 in values or 255 in limits or (path,mode,port,currents) != (m[1],m[9],m[10],m[11]):
+        raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def _charge_report(data):
     message = "Unexpected SCPQ report. Raw output withheld."
     if len(data) > 128:
@@ -630,15 +684,11 @@ def _charge_report(data):
     chgr, _, _, dcdc, usb = raw
     phases = (b"inhibit", b"trickle", b"precharge", b"fullon", b"taper", b"termination", b"pause", b"disabled")
     phase = b"fault" if chgr & 0x38 else b"unknown" if chgr & 0x40 else phases[chgr & 7]
-    path = b"unknown"
-    if chgr & 0x80 and dcdc & 0xfb == 0xe2 and usb & 15 == 1:
-        path = b"usb"
-    elif not chgr & 0x80 and dcdc & 0xf3 == 1:
-        if usb & 31 in (0, 4):
-            path = b"battery"
-        elif (usb & 31 == 0x10 and 255 not in raw and phase == match[1] and match[2] == b"battery"):
-            # bd4cf97 and earlier ignored GT_VT if all lower bits were clear.
-            return data.removesuffix(b"\n").decode("ascii") + " decoded_path=unknown"
+    path = _supply_path(chgr, dcdc, usb)
+    if (not chgr & 0x80 and dcdc & 0xf3 == 1 and usb & 31 == 0x10 and 255 not in raw and
+            phase == match[1] and match[2] == b"battery"):
+        # bd4cf97 and earlier ignored GT_VT if all lower bits were clear.
+        return data.removesuffix(b"\n").decode("ascii") + " decoded_path=unknown"
     # a3d35f4 returned unknown on a stable battery path with USBIN_UV.
     # Keep the original kernel verdict visible alongside the host reading.
     if (255 not in raw and phase == match[1] and match[2] == b"unknown" and
@@ -927,6 +977,8 @@ def hardware_report(data, mode):
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "charge-flags":
         return _charge_flags(data)
+    if mode == "supply":
+        return _supply_report(data)
     if mode == "charge":
         return _charge_report(data)
     if mode == "adc":

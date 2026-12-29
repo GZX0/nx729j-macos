@@ -8,6 +8,21 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 同一 ROM 的 vendor_dlkm_a 模块清单已单独核对。其列出风扇、LPG 和 RTC6226 模块，[共享 L16B 的电压冲突](nx729j-fan.md)仍未消除。
 
+## USB 输入与 OTG 升压
+
+新源码的 [PM8550B 读取](../package/NxScpq.h) 可在 ADSP 和音频关闭时独立工作。手动 `sudo sh scripts/nx729j-hardware.sh supply` 提交一次 `kern.nxprobe=17`。普通 SSH 的 `--hardware supply` 和 `sysctl -n kern.nxusbsupply` 仅读上次快照，插拔后需要重新采集。当前手机尚未加载此版。
+
+读取顺序依据 [Kohala 寄存器表](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_driver.c#L111-L165)、[DCDC 状态](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_dcdc.c#L90-L171)和 [USB 检测](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_usb.c#L259-L323)。只读取两轮实时状态。所有权、芯片身份和供电路径必须稳定。多项在同组前后复读。不会启动 APSD、修改限流、切换角色或开启升压。
+
+| 字段 | 来自 PM8550B 的页与偏移 | 含义与限制 |
+| --- | --- | --- |
+| path | 726/06、727/0b、729/10 | 充电器、DCDC 和 USB 实时输入共同判定供电路径，独立于电池充电阶段 |
+| otg | 727/0d 低三位 | 0 关闭、1 开启中、2 开启、3 关闭中、4 故障。无法证明线端电压、伙伴角色或数据链路 |
+| apsd_port | 729/0a、0b | 仅在受电、升压关、检测完成且未见源端变化时解释。从位 6 至 0 取最高有效位。位 7 是限流覆盖标志。结果与 PD 协商、枚举速率无关 |
+| icl_ma | 727/06 至 09 | 依次是最大值、自动限流后、硬件温控后、最终限流，步长 50 mA。仅在供电稳定且每项均在 0 至 5000 mA 时换算。实际充电电流仍需电量计 |
+
+[主机验证](../tests/nx729j_scpq.cpp)覆盖 44 个读取位置的超时、拒绝、数据变化、APID 重复和休眠，遍历 255 种有效字节与 65025 组检测状态及结果。旧的充电探针保留原来的访问顺序和缓存。新快照不用作供电授权，不改变系统电源策略。
+
 ## 待上机的端口通知
 
 已加入[端口 0 的通知订阅](../package/NxAltNotify.h)，对照红魔项目使用的 [Linux 6.18.66 请求](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L108-L143)和[确认](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L207-L246)。UCSI 使用 32779，PAN 使用 32780。只有管理员明确写入 `kern.nxpan_enable=1`，已有的 ADSP/PMIC 会话在线、完整周期电池采样结束并有空闲时间，才会排队订阅一次。本项不会启动 ADSP。日常配置仍为关闭，尚无实机回执。

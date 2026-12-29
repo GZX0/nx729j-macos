@@ -285,6 +285,8 @@ sysctl() {
         kern.nxprobe=15) echo 'soc requested' >&2 ;;
         kern.nxsoc) [ "$1" = -n ] || exit 97; echo 'SOC fmt=19 applied=0' ;;
         kern.nxprobe=16) echo 'bcl requested' >&2 ;;
+        kern.nxprobe=17) echo 'supply requested' >&2 ;;
+        kern.nxusbsupply) [ "$1" = -n ] || exit 97; echo 'USBSUPPLY st=2 path=usb' ;;
         kern.nxbcl) [ "$1" = -n ] || exit 97; echo 'BCL st=1 applied=0' ;;
         kern.nxpower) [ "$1" = -n ] || exit 97; echo 'power=offline gen=0 field=0 blocked=00 err=0 window_ms=0' ;;
         kern.nxbuses) echo 'BUSES st=stable applied=0' ;;
@@ -391,6 +393,8 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("game requested" in r.stderr, action == "game")
             self.assertEqual("pdc requested" in r.stderr, action == "pdc")
             self.assertEqual("charge requested" in r.stderr, action == "charge")
+            self.assertEqual("supply requested" in r.stderr, action == "supply")
+            self.assertEqual("USBSUPPLY st=2" in r.stdout, action in ("supply", "cached"))
             self.assertEqual("audio requested" in r.stderr, action == "audio")
             self.assertEqual("bt requested" in r.stderr, action == "bt")
             self.assertEqual("accessory requested" in r.stderr, action == "accessory")
@@ -421,7 +425,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("sample=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw", "buses", "adc", "soc", "bcl"):
+        for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw", "buses", "adc", "soc", "bcl", "supply"):
             check(action, 0)
         for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)

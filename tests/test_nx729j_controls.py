@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -28,6 +29,16 @@ class DesktopControls(unittest.TestCase):
             subprocess.run([exe], cwd=work, timeout=15, check=True)
             for case in cases:
                 subprocess.run([exe, str(case)], cwd=work, timeout=10, check=True)
+            # Windows can hold the last image briefly after process exit.
+            if os.name == "nt":
+                for attempt in range(10):
+                    try:
+                        exe.unlink()
+                        break
+                    except PermissionError:
+                        if attempt == 9:
+                            raise
+                        time.sleep(0.1)
 
     def test_controls(self):
         self.compile_run("nx729j_controls.c", cpp=False)
@@ -51,7 +62,7 @@ class DesktopControls(unittest.TestCase):
         self.compile_run("nx729j_eusb2.cpp")
 
     def test_scpq(self):
-        self.compile_run("nx729j_scpq.cpp")
+        self.compile_run("nx729j_scpq.cpp", cases=range(44))
 
     def test_adc(self):
         # Each observer timeout retires the shared guard until the next boot.

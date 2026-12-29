@@ -2,6 +2,7 @@
 // Synthetic PMK8550. Every transaction must match this exact read list.
 #include "NxAdc.h"
 #include "NxBcl.h"
+#include "NxScpq.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -185,11 +186,15 @@ static void bridge() {
     };
     assert(nx_adc_observe(out,512,nullptr)==-EINVAL);
     assert(nx_bcl_observe(out,512,nullptr)==-EINVAL);
+    assert(nx_supply_observe(out,512,nullptr)==-EINVAL);
     // Separate request, shared mapping lifetime. This synthetic bus
     // only has ADC pages and must receive no reads from BCL.
     opened=0; awake=touch=dma=true; nxWcnStackStarted=1;
     assert(nx_bcl_observe(out,sizeof out,[](){return awake;})>0);
     assert(!strcmp(out,"BCL st=-2 page=701 reg=00 applied=0") && opened==3 && !active && !b.calls);
+    opened=0;
+    assert(nx_supply_observe(out,sizeof out,[](){return awake;})>0);
+    assert(!strcmp(out,"USBSUPPLY st=-2 page=701 reg=00 applied=0") && opened==3 && !active && !b.calls);
     for (unsigned i=0;i<4;++i) {
         awake=i!=0; touch=i!=1; dma=i!=2; nxWcnStackStarted=i!=3;
         assert(probe()==-EBUSY && !b.calls && !opened);

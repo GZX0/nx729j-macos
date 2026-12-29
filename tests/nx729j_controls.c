@@ -61,6 +61,13 @@ static int (*nx_buses_status)(char *, unsigned);
 static int (*nx_adc_status)(char *, unsigned);
 static int (*nx_soc_status)(char *, unsigned);
 static int (*nx_bcl_status)(char *, unsigned);
+static int (*nx_supply_status)(char *, unsigned);
+static unsigned supplyReads;
+static int supply(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++supplyReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"USBSUPPLY",9); return 9;
+}
 static unsigned bclReads;
 static int bcl(char *s,unsigned cap) {
     assert(!uid && cap==512); ++bclReads;
@@ -298,8 +305,22 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=17;
+    value=18;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=17;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_supply_status=supply;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxusbsupply,&read)==ENOENT && !supplyReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !supplyReads && run(nxusbsupply,&write)==EPERM);
+    assert(!run(nxprobe,&write) && supplyReads==1 && !chargeReads && !bclReads && !portReads);
+    uid=501;
+    assert(!run(nxusbsupply,&read) && !strcmp(output,"USBSUPPLY") && supplyReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxusbsupply,&read)==ENOENT && supplyReads==2);
+    shortReport=0;
     value=16;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_bcl_status=bcl;

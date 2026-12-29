@@ -537,6 +537,28 @@ class HardwareReports(unittest.TestCase):
     def test_adsp_cache_only_over_ssh(self):
         self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
 
+    def test_usb_supply_without_changing_role(self):
+        base = (b"USBSUPPLY st=2 path=usb chgr=87 dcdc=e2 rt=11 bst=00 apsd=01 result=84 "
+                b"icl=3c321e14 otg=disabled apsd_port=cdp icl_ma=3000/2500/1500/1000 applied=0")
+        self.check_cache("supply", "/usr/sbin/sysctl -n kern.nxusbsupply", base)
+        unknown = base.replace(b"cdp", b"unknown").replace(b"3000/2500/1500/1000", b"na")
+        for row in (b"USBSUPPLY st=-8 page=000 reg=00 applied=0", b"USBSUPPLY st=-7 page=727 reg=0d applied=0",
+                    unknown.replace(b"rt=11",b"rt=91"), unknown.replace(b"usb chgr=87 dcdc=e2 rt=11",
+                    b"battery chgr=07 dcdc=01 rt=04").replace(b"bst=00",b"bst=02").replace(b"disabled",b"enabled"),
+                    base.replace(b"result=84",b"result=68").replace(b"cdp",b"qc3"),
+                    base.replace(b"apsd=01",b"apsd=00").replace(b"cdp",b"unknown"),
+                    unknown.replace(b"cdp",b"unknown").replace(b"bst=00",b"bst=0f").replace(b"disabled",b"unknown"),
+                    unknown.replace(b"unknown",b"cdp").replace(b"3c32",b"6532")):
+            self.assertEqual(live["hardware_report"](row+b"\n", "supply"), row.decode())
+        for bad in (base+b"\nsecret", base+b"\n\n", base.replace(b"3000",b"3100"), base.replace(b"cdp",b"sdp"),
+                    base.replace(b"result=84",b"result=80"), base.replace(b"rt=11",b"rt=51"),
+                    base.replace(b"bst=00",b"bst=02"), base.replace(b"3c32",b"ff32"),
+                    base.replace(b"apsd=01",b"apsd=ff"), base.replace(b"applied=0",b"applied=1"),
+                    b"USBSUPPLY st=-7 page=726 reg=0d applied=0",b"USBSUPPLY st=-8 page=727 reg=06 applied=0",
+                    b"USBSUPPLY st=-6 page=701 reg=04 applied=0",b"USBSUPPLY st=-5 page=729 reg=0a applied=0"):
+            with self.assertRaisesRegex(ValueError,"Raw output withheld"):
+                live["hardware_report"](bad,"supply")
+
     def test_charge_cache_only_over_ssh(self):
         sample = b"SCPQ st=2 phase=taper path=usb chgr=84 en=1f ibat=00 dcdc=e6 usb=01"
         self.check_cache("charge", "/usr/sbin/sysctl -n kern.nxcharge", sample)

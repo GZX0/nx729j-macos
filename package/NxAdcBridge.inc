@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included once in WifiProbe.cpp next to the existing shared EE0 accessors.
 // ThermalProbe supplies the board and awake checks. Only the requested
-// observation runs. Neither observes nor programs the other peripheral.
+// observation runs. This path never programs a peripheral.
 template<class Sample>
 static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sample sample) {
     if (!awake || !text || size<2) return -EINVAL;
@@ -43,5 +43,10 @@ extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
 extern "C" int nx_bcl_observe(char *text,unsigned size,bool (*awake)(void)) {
     return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
         return nx_bcl::sample(arb,read,ready);
+    });
+}
+extern "C" int nx_supply_observe(char *text,unsigned size,bool (*awake)(void)) {
+    return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
+        return nx_scpq::supply(arb,read,ready);
     });
 }

@@ -71,8 +71,59 @@ struct InputCache {
     }
 };
 
-template<class Read>
-Snapshot sample(const br_arbiter &arb, Read read) {
+// Manual USB supply snapshot. A boost state is neither the connector's
+// data role nor proof of voltage at an attached hub. All ICL values are
+// current limits, never measured load. Keep this out of the policy cache.
+struct Supply {
+    Snapshot source{};
+    uint8_t boost=0, apsd=0, result=0;
+    uint8_t icl[4]{}; // DCDC max, after AICL, after thermal, final
+    const char *otg() const {
+        constexpr const char *names[]={"disabled","starting","enabled","stopping","error"};
+        return source.state==Snapshot::Ok && (boost&7)<5 ? names[boost&7] : "unknown";
+    }
+    bool sink() const { return source.external()==1 && !(boost&7); }
+    const char *port() const {
+        // pm_scpq_usb_get_apsd_result_status checks bits 6..0 in descending
+        // order. Bit 7 is the ICL override latch, never a charger class.
+        constexpr const char *names[]={"sdp","ocp","cdp","dcp","float","qc2","qc3"};
+        if (sink() && (apsd&1) && !(source.usb&0x80))
+            for (int i=6;i>=0;--i) if (result&(1u<<i)) return names[i];
+        return "unknown";
+    }
+    bool limits() const {
+        if (!sink() || (source.usb&0xc0)) return false;
+        // USBIN configuration reviewed up to 5000 mA. Preserve larger
+        // DCDC status words verbatim rather than assuming a new range.
+        for (unsigned v:icl) if (v>100) return false;
+        return true;
+    }
+    template<class Print> int format(char *out,unsigned cap,Print print) const {
+        if (!out || !cap) return -1;
+        int n;
+        if (source.state!=Snapshot::Ok) {
+            n=print(out,cap,"USBSUPPLY st=%d page=%03x reg=%02x applied=0",
+                    source.state,source.page,source.reg);
+        } else {
+            char currents[24]="na";
+            if (limits()) {
+                const int k=print(currents,sizeof currents,"%u/%u/%u/%u",
+                                  icl[0]*50u,icl[1]*50u,icl[2]*50u,icl[3]*50u);
+                if (k<=0 || unsigned(k)>=sizeof currents) { out[0]=0; return -1; }
+            }
+            n=print(out,cap,"USBSUPPLY st=2 path=%s chgr=%02x dcdc=%02x rt=%02x bst=%02x "
+                    "apsd=%02x result=%02x icl=%02x%02x%02x%02x otg=%s apsd_port=%s icl_ma=%s applied=0",
+                    source.path(),unsigned(source.chgr),unsigned(source.dcdc),unsigned(source.usb),
+                    unsigned(boost),unsigned(apsd),unsigned(result),unsigned(icl[0]),unsigned(icl[1]),
+                    unsigned(icl[2]),unsigned(icl[3]),otg(),port(),currents);
+        }
+        if (n<=0 || unsigned(n)>=cap) { out[0]=0; return -1; }
+        return n;
+    }
+};
+
+template<class Read,class Ready>
+Snapshot observe(const br_arbiter &arb, Read read, Ready ready, Supply *supply) {
     using namespace nx_usb::sense_detail;
     using S = Snapshot;
     nx_usb::ObserverGuard guard;
@@ -84,10 +135,12 @@ Snapshot sample(const br_arbiter &arb, Read read) {
     constexpr unsigned kinds[] = {model, 0x02a9, 0x02aa, 0x02ac};
     Channel channels[4]{};
     for (unsigned i = 0; i < 4; ++i) {
+        if (!ready()) return {S::Busy};
         if (!channels[i].find(arb, pages[i])) return {S::Mapping, pages[i]};
     }
     S last{}, error{};
     auto byte = [&](unsigned i, uint8_t reg, uint8_t &value) {
+        if (!ready()) { error={S::Busy}; return false; }
         const auto &ch = channels[i];
         error = {S::Changed, pages[i], reg};
         if (!layout(arb) || !ch.valid(arb)) return false;
@@ -97,6 +150,7 @@ Snapshot sample(const br_arbiter &arb, Read read) {
             error.state = rc == 1 ? S::Timeout : S::Denied;
             return false;
         }
+        if (!ready()) { error={S::Busy}; return false; }
         return layout(arb) && ch.valid(arb);
     };
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -114,18 +168,49 @@ Snapshot sample(const br_arbiter &arb, Read read) {
             field = value;
             return true;
         };
-        if (!status(1, 6, last.chgr) || !status(1, 7, last.en) || !status(1, 0x0a, last.ibat) ||
+        if (!status(1, 6, last.chgr) ||
+            (!supply && (!status(1, 7, last.en) || !status(1, 0x0a, last.ibat))) ||
             !status(2, 0x0b, last.dcdc) || !status(3, 0x10, last.usb)) return error;
+        if (supply) {
+            // STATUS only. Never read USB latch/clear, start APSD, write
+            // OTG_EN, or adjust a current limit. Bracket the four bytes
+            // with boost, USB real-time status and both power-path flags.
+            if (!status(2,0x0d,supply->boost) || !status(3,0x0a,supply->apsd) ||
+                !status(3,0x0b,supply->result)) return error;
+            for (unsigned j=0;j<4;++j)
+                if (!status(2,uint8_t(6+j),supply->icl[j])) return error;
+            auto confirm=[&](unsigned i,uint8_t reg,uint8_t before) {
+                uint8_t value=0;
+                return byte(i,reg,value) && value==before;
+            };
+            if (!confirm(2,0x0d,supply->boost) || !confirm(3,0x10,last.usb) ||
+                !confirm(2,0x0b,last.dcdc) || !confirm(1,6,last.chgr)) return error;
+        }
         for (unsigned i = 0; i < 4; ++i)
             if (!channels[i].valid(arb)) return {S::Changed, pages[i]};
     }
     // A contending APID can appear without changing the selected map.
     for (unsigned i = 0; i < 4; ++i) {
         Channel end{};
+        if (!ready()) return {S::Busy};
         if (!layout(arb) || !end.find(arb, pages[i]) || end.apid != channels[i].apid ||
             !channels[i].valid(arb)) return {S::Changed, pages[i]};
     }
     last.state = S::Ok;
     return last;
+}
+template<class Read>
+Snapshot sample(const br_arbiter &arb, Read read) {
+    return observe(arb,read,[](){return true;},nullptr);
+}
+template<class Read,class Ready>
+Supply supply(const br_arbiter &arb,Read read,Ready ready) {
+    if (!ready()) return {{Snapshot::Busy}};
+    Supply s{};
+    const auto source=observe(arb,read,ready,&s);
+    if (source.state!=Snapshot::Ok) return {source};
+    if (!ready()) return {{Snapshot::Busy}};
+    s.source=source;
+    return s;
 }
 } // namespace nx_scpq

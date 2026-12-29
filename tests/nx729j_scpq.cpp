@@ -4,6 +4,7 @@
 #include "NxUsbObserver.h"
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 uint32_t nx_usb::ObserverGuard::state = 0;
@@ -214,6 +215,105 @@ void decode() {
     assert(is(s.phase(), "unknown") && is(s.path(), "unknown"));
 }
 
+// Two complete passes, including independent guards around every group of
+// supply words. Assert the exact address and order at each observer read.
+namespace usbSupply {
+using S=nx_scpq::Supply;
+constexpr Access trace[]={
+    {0,4,0x51},{0,5,0x47},{1,4,2},{1,5,0xa9},{2,4,2},{2,5,0xaa},{3,4,2},{3,5,0xac},
+    {1,6,0x87},{2,0x0b,0xe2},{3,0x10,0x11},{2,0x0d,0},{3,0x0a,1},{3,0x0b,0x84},
+    {2,6,60},{2,7,50},{2,8,30},{2,9,20},
+    {2,0x0d,0},{3,0x10,0x11},{2,0x0b,0xe2},{1,6,0x87}
+};
+constexpr unsigned length=sizeof trace/sizeof *trace, all=2*length;
+static_assert(all==44);
+struct Probe:Bus {
+    unsigned fail=all, flip=all, invalid=all, abortAt=all+1, collision=all;
+    int failWith=2;
+    S get() {
+        calls=0;
+        return nx_scpq::supply(arb,[&](int id,uint8_t reg,uint8_t *v){
+            nx_usb::ObserverGuard guard;
+            assert(!guard.ready() && v && calls<all && calls<abortAt);
+            const unsigned i=calls++;
+            const auto &a=trace[i%length];
+            assert(id==ids[a.page] && reg==a.reg);
+            if (i==fail) return failWith;
+            if (i==collision) core[BR_APID_MAP/4+47]=map(2);
+            *v=i%length==invalid ? 255 : a.value^(i==flip);
+            return 0;
+        },[&](){return calls<abortAt;});
+    }
+};
+
+void bad(const S &s,int expected=0) {
+    rejected(s.source);
+    if (expected) assert(s.source.state==expected);
+    assert(!s.boost && !s.apsd && !s.result && !s.sink() && !s.limits());
+    assert(is(s.otg(),"unknown") && is(s.port(),"unknown"));
+    for (auto x:s.icl) assert(!x);
+    char report[128];
+    assert(s.format(report,sizeof report,snprintf)>0 && !strstr(report,"icl") && !strstr(report,"otg"));
+}
+
+void check() {
+    Probe p;
+    S s=p.get();
+    assert(s.source.state==Snapshot::Ok && p.calls==all && s.sink() && s.limits());
+    char out[256];
+    constexpr auto expected="USBSUPPLY st=2 path=usb chgr=87 dcdc=e2 rt=11 bst=00 apsd=01 result=84 "
+                            "icl=3c321e14 otg=disabled apsd_port=cdp icl_ma=3000/2500/1500/1000 applied=0";
+    assert(s.format(out,sizeof out,snprintf)==int(strlen(expected)) && is(out,expected));
+    assert(s.format(out,strlen(expected),snprintf)<0 && !out[0]);
+    assert(s.format(nullptr,0,snprintf)<0);
+    for (unsigned i=0;i<255;++i) {
+        constexpr const char *modes[]={"disabled","starting","enabled","stopping","error","unknown","unknown","unknown"};
+        s.boost=i;
+        assert(is(s.otg(),modes[i%8]) && s.limits()==!(i%8));
+        if (i%8) assert(is(s.port(),"unknown"));
+        s.boost=0;
+        for (auto &v:s.icl) v=i;
+        assert(s.limits()==(i<=100));
+        for (auto &v:s.icl) v=60;
+        s.result=i;
+        const char *kind=i&64?"qc3":i&32?"qc2":i&16?"float":i&8?"dcp":i&4?"cdp":i&2?"ocp":i&1?"sdp":"unknown";
+        for (unsigned st=0;st<255;++st) {
+            s.apsd=st;
+            assert(is(s.port(),st&1?kind:"unknown"));
+        }
+        s.apsd=1; s.result=1; s.source.usb=i;
+        const bool usable=(i&15)==1;
+        assert(s.sink()==usable && s.limits()==(usable && !(i&0xc0)));
+        assert(is(s.port(),usable && !(i&0x80)?"sdp":"unknown"));
+        s.source.usb=0x11;
+    }
+    s.source.chgr=7; s.source.dcdc=1; s.source.usb=4;
+    assert(!s.limits() && is(s.port(),"unknown") && is(s.source.path(),"battery"));
+    assert(s.format(out,sizeof out,snprintf)>0 && strstr(out,"icl_ma=na"));
+    {
+        nx_usb::ObserverGuard guard;
+        assert(guard.ready()); bad(p.get(),Snapshot::Busy); assert(!p.calls);
+    }
+    for (unsigned i=0;i<all;++i) {
+        Probe denied; denied.fail=i;
+        bad(denied.get(),Snapshot::Denied); assert(denied.calls==i+1);
+        Probe flip; flip.flip=i; bad(flip.get());
+        Probe duplicate; duplicate.collision=i; bad(duplicate.get());
+        if (i<length) { Probe floating; floating.invalid=i; bad(floating.get()); }
+    }
+    for (unsigned i=0;i<=all;++i) {
+        Probe asleep; asleep.abortAt=i; bad(asleep.get(),Snapshot::Busy); assert(asleep.calls==i);
+    }
+}
+void timeout(unsigned n) {
+    Probe p;
+    assert(n<all); p.fail=n; p.failWith=1;
+    bad(p.get(),Snapshot::Timeout); assert(p.calls==n+1);
+    bad(p.get(),Snapshot::Busy); assert(!p.calls);
+    Bus charge; rejected(charge.run()); assert(!charge.calls);
+}
+} // namespace usbSupply
+
 // A timed-out operation may complete later. The lease must stay retired.
 void timeoutLast() {
     Bus bus;
@@ -229,7 +329,9 @@ void timeoutLast() {
 }
 } // namespace
 
-int main() {
+int main(int argc,char **argv) {
+    if (argc==2) { usbSupply::timeout(unsigned(atoi(argv[1]))); return 0; }
+    usbSupply::check();
     capture();
     topology();
     faults();

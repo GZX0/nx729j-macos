@@ -316,6 +316,8 @@ static void adcQuery() {
     auto run=[&]() { return nx_tsens::monitorStatus(text,sizeof text,observer); };
     assert(nx_bcl_status(nullptr,512)==-EINVAL && nx_bcl_status(text,1)==-EINVAL);
     assert(nx_bcl_status(text,sizeof text)==-ENOTSUP && !opened && !*text);
+    assert(nx_supply_status(nullptr,512)==-EINVAL && nx_supply_status(text,1)==-EINVAL);
+    assert(nx_supply_status(text,sizeof text)==-ENOTSUP && !opened && !*text);
     assert(nx_adc_status(nullptr,512)==-EINVAL && nx_adc_status(text,1)==-EINVAL);
     assert(nx_adc_status(text,sizeof text)==-ENOTSUP && !opened && !*text);
     badProfile=true;

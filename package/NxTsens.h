@@ -163,6 +163,7 @@ struct Snapshot {
 extern "C" void nx_fan_lpg(nx_fan::Lpg *) __attribute__((weak_import));
 extern "C" int nx_adc_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 extern "C" int nx_bcl_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
+extern "C" int nx_supply_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 #endif
 // Only an explicit root request can observe GPIO174. Do not join the
 // periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
@@ -238,6 +239,14 @@ extern "C" int nx_adc_status(char *text,unsigned size) {
 extern "C" int nx_bcl_status(char *text,unsigned size) {
 #ifdef KERNEL
     return nx_tsens::monitorStatus(text,size,nx_bcl_observe);
+#else
+    return nx_tsens::monitorStatus(text,size,nullptr);
+#endif
+}
+
+extern "C" int nx_supply_status(char *text,unsigned size) {
+#ifdef KERNEL
+    return nx_tsens::monitorStatus(text,size,nx_supply_observe);
 #else
     return nx_tsens::monitorStatus(text,size,nullptr);
 #endif
