@@ -73,6 +73,7 @@ HARDWARE_QUERIES = {
     "charge": "/usr/sbin/sysctl -n kern.nxcharge",
     "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
     "bt-runtime": BT_RUNTIME_QUERY,
+    "bt": "/usr/sbin/sysctl -n kern.nxbt",
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
     "sample": "/usr/sbin/sysctl -n kern.nxsample",
 }
@@ -469,12 +470,57 @@ def _sample_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _bt_report(data):
+    """Verify the one-shot firmware, pin, IRQ and clock snapshot without powering Bluetooth."""
+    error = "Unexpected UART14 metadata. Raw output withheld."
+    if data in (b"bt: state=running radio=untouched", b"bt: state=running radio=untouched\n"):
+        return data.removesuffix(b"\n").decode("ascii")
+    m = len(data) <= 512 and re.fullmatch(
+        rb"bt: state=done transport=([012]) files=([0-9]|[1-3][0-9]|4[0-6]) check=(-1|[0-8]) errno=([0-9]{1,3})"
+        rb" radio=untouched pins=(skipped|invalid|unmapped|changed|stable)"
+        rb"(?: cfg76=([0-9a-f]{8}) cfg77=([0-9a-f]{8}) cfg78=([0-9a-f]{8}) cfg79=([0-9a-f]{8}) cfg81=([0-9a-f]{8})"
+        rb" egpio=([01][0-9a-f]) claimed=([01][0-9a-f]) unknown=([01][0-9a-f]))?"
+        rb" irq493=(na|[0-7][0-9a-f]) gcc=(skipped|unmapped|changed|invalid|stable)"
+        rb"(?: votes=([0-9a-f]{3}) off=([0-9a-f]{3}) pll=[01] dfs=([01]) update=([01]) source=(0|7372800|51200000))?\n?", data)
+    if not m:
+        raise ValueError(error)
+    transport, files, check, err = map(int, m.groups()[:4])
+    stable = m[5] == b"stable"
+    if ((check == 0) != (files == 46) or (check == -1 and files) or (not transport and check != -1)
+            or (not err and (check or not transport)) or (err and m[5] != b"skipped")
+            or stable != bool(m[6]) or (not stable and m[14] != b"na")
+            or (m[15] == b"stable") != bool(m[16])):
+        raise ValueError(error)
+    if stable:
+        masks = [0, 0, 0]
+        for i, cfg in enumerate(int(v, 16) for v in m.groups()[5:10]):
+            shared = (cfg >> 11) & 3
+            if cfg == 0xffffffff:
+                raise ValueError(error)
+            if cfg & ~0x3bff or shared == 2 or (cfg & 0x2000 and cfg & 3 != 3):
+                masks[2] |= 1 << i
+            elif shared:
+                masks[1 if shared == 3 else 0] |= 1 << i
+        if masks != [int(v, 16) for v in m.groups()[10:13]]:
+            raise ValueError(error)
+    if m[15] != b"skipped":
+        if (not stable or m[11] != b"00" or m[13] != b"00"
+                or m[14] == b"na" or int(m[14], 16) & 0x2f != 0x20):
+            raise ValueError(error)
+        if m[16] and ((int(m[16],16) | int(m[17],16)) & ~0x41f or
+                      (m[20] != b"0" and b"1" in (m[18], m[19]))):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "sensors":
         return _sensor_report(data)
     if mode == "sample":
         return _sample_report(data)
+    if mode == "bt":
+        return _bt_report(data)
     if mode == "bt-runtime":
         m = len(data) <= 96 and re.fullmatch(
             rb"BT staged=([01]) marker_match=([01]) daemon_match=([01]) running=[01] cu_blth=[01]\n?", data)

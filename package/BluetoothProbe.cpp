@@ -833,7 +833,8 @@ struct NxBtAudit {
     NxBtPins pins;
     unsigned irqFlags;
     bool irqValid;
-} nxAudit;
+    nx_bt::UartClock clocks;
+} nxAudit{};
 
 // Private mount only. Bound further reads, never cancel an in-flight UFS
 // transaction. Keep the async thread off the sysctl and probe locks.
@@ -858,6 +859,57 @@ bool nxBtReady() {
     return native_gpu_addon_stage >= 1 && native_wifi_stats[0] == 17 &&
            native_wifi_stats[15] == 0x110717cb && native_wifi_mhi[0] == 21 &&
            sheng_wcn_power_owners() == (1u << SHENG_WCN_WLAN);
+}
+
+// Map only the GCC ranges for the observed branches and votes. Do not
+// map the QUP serial block as a way to find out if it has a clock.
+struct NxBtClockWindow {
+    IOMemoryMap *map = nullptr;
+    const volatile uint32_t *base = nullptr;
+    unsigned first = 0, bytes = 0;
+    NxBtClockWindow() = default;
+    NxBtClockWindow(const NxBtClockWindow &) = delete;
+    NxBtClockWindow &operator=(const NxBtClockWindow &) = delete;
+    ~NxBtClockWindow() { if (map) map->release(); }
+    bool open(unsigned off, unsigned length) {
+        IODeviceMemory *m = IODeviceMemory::withRange(0x100000u+off, length);
+        if (!m) return false;
+        map = m->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        m->release();
+        if (!map || map->getLength() < length) return false;
+        const auto address = map->getVirtualAddress();
+        if (!address || (address & 3u)) return false;
+        first = off;
+        bytes = length;
+        base = reinterpret_cast<const volatile uint32_t *>(address);
+        return true;
+    }
+    uint32_t read(unsigned off) const {
+        if (!base || (off & 3u) || off < first || off-first >= bytes) return UINT32_MAX;
+        return base[(off-first)/4];
+    }
+};
+
+void nxBtClocks() {
+    using Clock = nx_bt::UartClock;
+    NxBtClockWindow serial, shared, votes;
+    auto &result = nxAudit.clocks;
+    if (nxAudit.pins.unknown || nxAudit.pins.egpio || !nxAudit.irqValid ||
+        (nxAudit.irqFlags & 0x2f) != 0x20 || !nxBtReady()) return;
+    if (!serial.open(0x1e000,0x778) || !shared.open(0x23000,0x3d8) || !votes.open(0x52000,0x1c)) {
+        result.state = Clock::Unmapped;
+        return;
+    }
+    if (!nxBtReady()) return;
+    result.sample([&](unsigned offset) {
+        return offset >= 0x52000 ? votes.read(offset) :
+               offset >= 0x23000 ? shared.read(offset) : serial.read(offset);
+    }, []() { barrier(); });
+    uint32_t flags = 0;
+    if (!nxBtReady() || armcpu_nx_uart14_irq(&flags) || flags != nxAudit.irqFlags || !nxBtReady()) {
+        result = {};
+        result.state = Clock::Changed;
+    }
 }
 
 int nxBtVerify() {
@@ -896,6 +948,7 @@ void nxBtAudit(void *, wait_result_t) {
             !armcpu_nx_uart14_irq(&flags) && flags < 128 && nxBtReady()) {
             nxAudit.irqFlags = flags;
             nxAudit.irqValid = true;
+            nxBtClocks();
         }
     }
     __atomic_store_n(&nxAudit.state, NxBtAudit::Done, __ATOMIC_RELEASE);
@@ -925,7 +978,14 @@ extern "C" int nx_bt_audit_snapshot(char *text, unsigned capacity) {
         snprintf(text + offset, capacity - unsigned(offset), " irq493=%02x", nxAudit.irqFlags) :
         snprintf(text + offset, capacity - unsigned(offset), " irq493=na");
     if (irq <= 0 || unsigned(irq) >= capacity - unsigned(offset)) { text[0] = 0; return -EOVERFLOW; }
-    return offset + irq;
+    const auto &c = nxAudit.clocks;
+    const unsigned pos = unsigned(offset+irq);
+    const int clocks = c.state == nx_bt::UartClock::Stable ?
+        snprintf(text+pos, capacity-pos, " gcc=stable votes=%03x off=%03x pll=%u dfs=%u update=%u source=%u",
+                 c.votes,c.off,unsigned(c.pllVote),unsigned(c.dfs),unsigned(c.updating),c.source) :
+        snprintf(text+pos, capacity-pos, " gcc=%s", c.name());
+    if (clocks <= 0 || unsigned(clocks) >= capacity-pos) { text[0] = 0; return -EOVERFLOW; }
+    return int(pos)+clocks;
 }
 
 extern "C" int nx_bt_audit_status(char *text, unsigned capacity) {

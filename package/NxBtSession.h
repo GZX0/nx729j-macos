@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "NxBtFirmware.h"
+#include "NxUartClock.h"
 #include "qbt.h"
 #ifdef KERNEL
 #include <sys/errno.h>

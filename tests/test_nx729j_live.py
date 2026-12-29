@@ -662,6 +662,28 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")
 
+    def test_uart14_clock_snapshot(self):
+        prefix = b"bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched "
+        pins = (b"pins=stable cfg76=00001804 cfg77=00001805 cfg78=00000007 cfg79=00000004"
+                b" cfg81=00000200 egpio=00 claimed=03 unknown=00 irq493=60 ")
+        clk = b"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800"
+        row = prefix + pins + clk
+        self.check_cache("bt", "/usr/sbin/sysctl -n kern.nxbt", row)
+        for data in (b"bt: state=running radio=untouched", prefix + b"pins=invalid irq493=na gcc=skipped",
+                     prefix + pins + b"gcc=changed",
+                     prefix.replace(b"46 check=0 errno=0", b"1 check=5 errno=5") + b"pins=skipped irq493=na gcc=skipped",
+                     row.replace(b"cfg77=00001805", b"cfg77=00000805").replace(b"00 claimed=03", b"02 claimed=01")
+                        .replace(clk, b"gcc=skipped")):
+            self.assertEqual(live["hardware_report"](data, "bt"), data.decode())
+        for old, new in ((b"files=46", b"files=45"), (b"errno=0", b"errno=6"), (b"transport=2", b"transport=0"),
+                         (b"pins=stable", b"pins=invalid"), (b"00001805", b"00000805"), (b"claimed=03", b"claimed=02"),
+                         (b"irq493=60", b"irq493=na"), (b"irq493=60", b"irq493=61"), (b"votes=40f", b"votes=42f"),
+                         (b"off=010", b"off=111"), (b"dfs=0", b"dfs=1"), (b"update=0", b"update=1"),
+                         (b"source=7372800", b"source=19200000"), (b"gcc=stable", b"gcc=skipped"),
+                         (b"pll=1", b"pll=1\nextra")):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](row.replace(old,new), "bt")
+
     def test_sensor_metadata(self):
         query = "/usr/sbin/sysctl -n kern.nxsensors"
         row = (b"sensors=ready sent=11 err=0 window_ms=0 done=3f present=1f available=1d"

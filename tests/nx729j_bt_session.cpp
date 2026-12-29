@@ -262,30 +262,50 @@ static unsigned ranges, mapped, descReleased, mapReleased, fences;
 static bool verifiedAll, unstable;
 static unsigned mapFailure, drop;
 static uint32_t tlmm[0x5004 / 4];
+static uint32_t se[0x778/4], wrapper[0x3d8/4], vote[0x1c/4];
+static unsigned clockRanges, clockReleases, clockStep, glitch, clockFail, clockIrq;
+static bool clockActive;
 static void barrier() {
     ++fences;
     if (unstable) tlmm[0x2000 / 4] ^= 1u << 11;
+    if (clockActive && glitch) vote[4]^=glitch;
 }
 struct IOMemoryMap {
+    uintptr_t address;
+    size_t length;
     uintptr_t getVirtualAddress() {
-        return mapFailure == 3 ? 0 : uintptr_t(tlmm) + (mapFailure == 4 ? 1 : 0);
+        return mapFailure == 3 ? 0 : address + (mapFailure == 4 ? 1 : 0);
     }
-    size_t getLength() { return sizeof tlmm - (mapFailure == 5 ? 1 : 0); }
-    void release() { ++mapReleased; }
+    size_t getLength() { return length - (mapFailure == 5 ? 1 : 0); }
+    void release() {
+        ++mapReleased;
+        if (address!=uintptr_t(tlmm)) { ++clockReleases; clockActive=false; }
+    }
 };
 struct IODeviceMemory {
+    unsigned index;
     static IODeviceMemory *withRange(uint64_t base, size_t size) {
-        assert(base == 0xf14c000 && size == sizeof tlmm);
+        static IODeviceMemory memory[4]={{0},{1},{2},{3}};
+        unsigned i=0;
+        if (base==0xf14c000) { assert(size==sizeof tlmm); clockStep=0; }
+        else {
+            ++clockRanges; i=++clockStep;
+            assert((i==1 && base==0x11e000 && size==sizeof se) ||
+                   (i==2 && base==0x123000 && size==sizeof wrapper) ||
+                   (i==3 && base==0x152000 && size==sizeof vote));
+            if (clockFail==i) return nullptr;
+            clockActive=true;
+        }
         assert(verifiedAll && mounts == closes && !boots);
-        static IODeviceMemory memory;
         ++ranges;
-        return mapFailure == 1 ? nullptr : &memory;
+        return mapFailure == 1 ? nullptr : &memory[i];
     }
     IOMemoryMap *map(unsigned flags) {
         assert(flags == (kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly));
-        static IOMemoryMap mapping;
+        static IOMemoryMap mapping[]={{uintptr_t(tlmm),sizeof tlmm},{uintptr_t(se),sizeof se},
+                                      {uintptr_t(wrapper),sizeof wrapper},{uintptr_t(vote),sizeof vote}};
         ++mapped;
-        return mapFailure == 2 ? nullptr : &mapping;
+        return mapFailure == 2 ? nullptr : &mapping[index];
     }
     void release() { ++descReleased; }
 };
@@ -308,7 +328,7 @@ static int irqError;
 static int armcpu_nx_uart14_irq(uint32_t *flags) {
     assert(flags && owners == 1 && mounts == closes && mapReleased && !entries && !references);
     ++irqCalls;
-    *flags = irqBits;
+    *flags = irqBits ^ (clockActive?clockIrq:0);
     return irqError;
 }
 #define nx_bt_inventory testInventory
@@ -432,6 +452,48 @@ static void checkAudit() {
     reboot(0);
     assert(irqCalls == 4 && strstr(out, "irq493=27"));
     assert(!memcmp(original, tlmm, sizeof tlmm));
+    assert(!clockRanges && strstr(out,"gcc=skipped"));
+    memset(tlmm,0,sizeof tlmm);
+    for (unsigned i=0;i<4;++i) tlmm[i*1024]=uartPinConfig(i+76,true);
+    irqBits=0x60;
+    vote[4]=0x40f; vote[6]=1;
+    se[0x764/4]=0x2601; se[0x768/4]=384;
+    se[0x76c/4]=~(15625u-384u)&65535; se[0x770/4]=~15625u&65535;
+    se[1]=0x80000000;
+    for (unsigned i=1;i<=3;++i) {
+        clockFail=i;
+        const auto before=clockReleases;
+        reboot(0);
+        assert(strstr(out,"gcc=unmapped") && clockReleases==before+i-1 && !clockActive);
+    }
+    clockFail=0;
+    reboot(0);
+    assert(strstr(out,"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800"));
+    assert(nxAudit.clocks.matchesInitial() && !clockActive);
+    const auto readsBefore=clockRanges;
+    assert(nx_bt_audit_snapshot(out,sizeof out)>0 && readsBefore==clockRanges);
+    assert(nx_bt_audit_snapshot(out,256)==-EOVERFLOW && !out[0]);
+    glitch=1u<<4;
+    reboot(0);
+    assert(strstr(out,"gcc=changed") && !strstr(out,"votes=") && !nxAudit.clocks.matchesInitial());
+    glitch=1u<<15; vote[4]=0x40f;
+    reboot(0);
+    assert(nxAudit.clocks.matchesInitial()); // unrelated client's gate
+    glitch=0; clockIrq=4;
+    reboot(0);
+    assert(strstr(out,"gcc=changed") && !nxAudit.clocks.matchesInitial());
+    clockIrq=0;
+    se[0x774/4]=1;
+    reboot(0);
+    assert(strstr(out,"dfs=1 update=0 source=0") && !nxAudit.clocks.matchesInitial());
+    se[0x774/4]=0;
+    se[0x768/4]=64; se[0x76c/4]=~(375u-64u)&65535; se[0x770/4]=~375u&65535;
+    reboot(0);
+    assert(strstr(out,"source=51200000") && !nxAudit.clocks.matchesInitial());
+    se[0x760/4]=UINT32_MAX;
+    reboot(0);
+    assert(strstr(out,"gcc=invalid") && !strstr(out,"source=") && !clockActive);
+    assert(clockReleases+3==clockRanges); // three failed opens above
     for (unsigned change = 0; change <= 5; ++change) {
         NxBtPins pins{};
         unsigned calls = 0;
