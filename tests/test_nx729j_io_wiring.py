@@ -77,6 +77,7 @@ class Retail(unittest.TestCase):
             result = wire["check"](boot, table)
         self.assertEqual([result[k] for k in ("base_dtbs", "dtbo_count", "nx729j_index")], [7, 29, 14])
         self.assertFalse(result["fan"]["raise_voltage"] or result["runtime_checked"] or result["overlays_applied"])
+        self.assertEqual(result["fan"]["ocp_ppid"], "1d0")
         self.assertEqual(result["usb"]["maximum_speed"], "super-speed-plus")
         self.assertIsNone(result["usb"]["negotiated_mbps"])
         self.assertIsNone(result["usb"]["qmp_same_order"])
@@ -134,6 +135,9 @@ class Retail(unittest.TestCase):
 
     def test_swapped_external_and_local_fixups(self):
         fix = self.overlay.get("/__fixups__")
+        self.reject(fix, "L16B", fix.properties["L16B"].replace(b"periph-1d0-", b"periph-1de-"))
+        self.reject(self.base.get("/__symbols__"), "L16B", self.base.get("/__symbols__").properties["L15B"], True)
+        self.reject(self.base.symbol("L16B").parent, "qcom,regulator-type", b"pmic4-ldo\0", True)
         for key in ("pm_humu_l16", "pm_humu_l5", "tlmm", "fsa4480", "usb_qmp_dp_phy", "ucsi", "usb0", "altmode"):
             self.reject(fix, key, b"")
         self.reject(fix, "pm_humu_l16", fix.properties["tlmm"])

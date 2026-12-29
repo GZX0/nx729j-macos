@@ -10,6 +10,14 @@
 
 HyperOS4 的 7 份基础设备树均将 L16B 描述为 2.800 V。I²C 0x988000 的 `nq@64` 引用该电源，RTC6226 的供电范围上下限均为 2.800 V。第 14 项 DTBO 的片段 68 放宽上限，片段 69 给风扇请求 3.312 V。只读解包同一 ROM 的 `super.img` 后，`vendor_dlkm_a/lib/modules/modules.load` 同时包含 `pwm-qti-lpg.ko`、`soc_fan.ko`、`max31760_fan.ko` 和 `radio-i2c-rtc6226-qca.ko`。后者确有设置电压及申请电源的路径。模块清单无法证明实物装配、探测成功或负载正在工作。确认共享负载与供电归属前不升压，也不把 OCP 通知的 PPID 当作调压寄存器地址。
 
+### L16B 只读核对
+
+原厂包的第 14 项 DTBO 在片段 13 将 `periph-1d0-supply` 关联到 `L16B`。7 份基础树中它和片段 69 使用的 `pm_humu_l16` 都是同一个 `ldob16` 节点。高通 [OCP 记录解析](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/regulator/qti-ocp-notifier.c#L140-L149)给出 SID 1、PID d0。[Humu 外设表](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/periph_bitmap.h#L51-L56)也列出了该页。离线校验器会检查 L5B、L15B、L16B 的引用和别名。PPID 只用于寻找 SPMI 观察通道，与 RPMh 请求地址分开。
+
+仅当手动风扇查询已成功读取 LPG3 和 GPIO9 时，才双读 PM8550 型号与 L16B 外设类型。仅接受[统一寄存器布局的 MV PLDO](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/hw_module_type.h#L302-L357)。每轮在请求值 0x40/41 的两侧检查 STATUS 和 EN_CTL，并复核 APID 归属。使用 [Linux PM8550 PLDO 范围](https://github.com/gregkh/linux/blob/v6.18.66/drivers/regulator/qcom-rpmh-regulator.c#L708-L714)校验 1504–3544 mV、每档 8 mV。未配置的零值仅允许出现在关断状态。
+
+`l16b=2` 表示两个快照一致。`request_mv` 是选择器的请求，无法据此确认实际电压或请求方。`ready=1` 只表示就绪位与软件使能同时置位，且未见状态冲突。掉电、过流、硬件接管和读数变化都不能据此确认电机运行。始终保留 `shared=1 applied=0`。采样超时后不再重发。此功能已在主机模型中验证，尚未编入手机。
+
 ### 五档控制
 
 在[同机 Linux 的 cpu0-thermal](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L170-L229)中，CPU0 对应 TSENS1 的 1 号传感器。原来显示的 `cpu0_2` 是三颗核心的最高温，不能代替它。新源码的温度采样额外保留 CPU0，读取缓存的命令仍为 `sysctl -n kern.nxtemp`。温度单位是 0.1°C。缺失时输出 `cpu0=na fan_curve=na applied=0`，不使用其他核心估算。

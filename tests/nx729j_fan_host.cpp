@@ -211,7 +211,95 @@ static void checkLpg() {
     Wire retired;
     assert(retired.run().state==Lpg::Busy && !retired.calls);
 }
+struct SupplyObserver {
+    Wire w;
+    unsigned reads=0, fail=99, change=99;
+    uint8_t b[20]{};
+    SupplyObserver(unsigned mv=2800,uint8_t enable=0x80,uint8_t status=0x80) {
+        w.core[BR_APID_MAP/4+398]=0x1d000;
+        uint8_t pass[]={0x51,0x49,4,0x91,status,enable,uint8_t(mv),uint8_t(mv>>8),enable,status};
+        for (unsigned i=0;i<20;++i) b[i]=pass[i%10];
+    }
+    Lpg::Rail run() {
+        reads=0;
+        return sampleRail(w.arb,[&](int id,uint8_t reg,uint8_t *v) {
+            nx_usb::ObserverGuard concurrent;
+            assert(!concurrent.ready());
+            constexpr uint8_t offsets[]={4,5,4,5,8,0x46,0x40,0x41,0x46,8};
+            const unsigned i=reads++;
+            assert(i<20 && id==(i%10<2 ? 0 : 398) && reg==offsets[i%10]);
+            if (i==fail) return w.error;
+            if (i==change) w.cfg[398]^=1;
+            *v=b[i];
+            return 0;
+        });
+    }
+};
+static void checkSupply() {
+    const auto tach=decode(0x801,0,0x801);
+    FanRoute route;
+    Lpg lpg=route.wire.run();
+    lpg.route=route.run();
+    char text[512]{};
+    for (unsigned i=0;i<=255;++i) {
+        unsigned mv=1504+8*i;
+        SupplyObserver o(mv);
+        auto r=o.run();
+        assert(r.state==Lpg::Ok && r.requestMv==mv && r.ready()==1 && o.reads==20);
+        lpg.rail=r;
+        int n=tach.report(text,sizeof text,{},lpg);
+        assert(n>0 && n==int(strlen(text)) && strstr(text,"ready=1 shared=1 applied=0") &&
+               strstr(text,"rpm=na") && strstr(text,"l16b=2 ldo_sub=91"));
+        if (mv==3312) assert(strstr(text,"request_mv=3312 "));
+        if (mv==2800) assert(strstr(text,"request_mv=2800 "));
+        assert(tach.report(text,n,{},lpg)==-EOVERFLOW && !*text);
+    }
+    for (unsigned i=0;i<256;++i) {
+        SupplyObserver o;
+        o.b[3]=o.b[13]=uint8_t(i);
+        bool known=(i>=99&&i<=102)||(i>=122&&i<=125)||(i>=144&&i<=147)||i==179;
+        auto r=o.run();
+        assert((r.state==Lpg::Ok)==known && o.reads==(known?20u:4u));
+    }
+    assert(SupplyObserver(0,0,0).run().ready()==0);
+    assert(SupplyObserver(2800,0,0).run().ready()==0);
+    assert(SupplyObserver(2800,0x80,0).run().ready()<0);
+    assert(SupplyObserver(2800,0,0x80).run().ready()<0);
+    assert(SupplyObserver(2800,0x80,0xa0).run().ready()<0);
+    assert(SupplyObserver(2800,0x81).run().ready()<0);
+    const unsigned invalidMv[]={0,1503,2801,3552,32768};
+    for (auto mv: invalidMv) {
+        SupplyObserver o(mv);
+        assert(o.run().state==Lpg::Invalid && o.reads==10);
+    }
+    for (unsigned i=0; i<20; ++i) {
+        SupplyObserver a;
+        a.fail=i;
+        lpg.rail=a.run();
+        assert(lpg.rail.state==Lpg::Denied && a.reads==i+1);
+        assert(tach.report(text,sizeof text,{},lpg)>0 && strstr(text,"l16b=-4 ") &&
+               !strstr(text,"request_mv=") && strstr(text,"ready=na"));
+        SupplyObserver b;
+        b.change=i;
+        assert(b.run().state==Lpg::Changed && b.reads==i+1);
+        SupplyObserver c;
+        c.b[i]^=i%10==6?8:1;
+        assert(c.run().state!=Lpg::Ok);
+    }
+    SupplyObserver absent;
+    absent.w.core[BR_APID_MAP/4+398]=0;
+    assert(absent.run().state==Lpg::Mapping && !absent.reads);
+    SupplyObserver amb;
+    amb.w.core[BR_APID_MAP/4+390]=0x1d000;
+    assert(amb.run().state==Lpg::Mapping && !amb.reads);
+    SupplyObserver timeout;
+    timeout.w.error=1; timeout.fail=8;
+    assert(timeout.run().state==Lpg::Timeout && timeout.reads==9);
+    assert(timeout.run().state==Lpg::Busy && !timeout.reads);
+    assert(route.run().state==Lpg::Busy && !route.calls);
+}
 int main(int argc, char **) {
+    if (argc>2) { checkSupply(); return 0; }
     if (argc>1) { checkRoute(); return 0; }
     checkLpg();
     assert((tb_pin_cfg(0, 7) | 3u) == expected);

@@ -2554,6 +2554,8 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
         *out = nx_fan::sampleLpg(arb, read);
         if (out->state == nx_fan::Lpg::Ok)
             out->route = nx_fan::sampleRoute(arb, read);
+        if (out->route.state == nx_fan::Lpg::Ok)
+            out->rail = nx_fan::sampleRail(arb, read);
     }
     release(observer);
     release(config);

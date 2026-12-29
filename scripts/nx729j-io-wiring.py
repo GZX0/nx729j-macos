@@ -160,7 +160,7 @@ def check_overlay(root):
                 .intersection(n.properties), "review overlay USB speed, mode or QMP changes")
     o = Overlay(root)
     require(root.cells("qcom,board-id") == [0x10008, 0], "wrong board")
-    for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
+    for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
         o.external(f"/fragment@{n}", "target", key)
     # Check both GPIO providers, channel identity and the local PWM reference.
@@ -185,6 +185,11 @@ def check_overlay(root):
     o.local(fan, "fan,pwm-gpio", [gpio])
     o.local(fan + "/fan", "pwms", [node + "/pwms@eb00"])
     o.external(fan, "fan,avdd-supply", "pm_humu_l16")
+    # qti-ocp-notifier.c encodes SID:PID, not an RPMh vote address.
+    ocp = fragment(13) + "/regulator-ocp-notifier"
+    require(o.get(ocp).strings("compatible") == ["qcom,regulator-ocp-notifier"], "unknown OCP table")
+    for pid, label in ((0x1c5, "L5B"), (0x1cf, "L15B"), (0x1d0, "L16B")):
+        o.external(ocp, f"periph-{pid:03x}-supply", label)
     o.external(fan, "fan,speed-gpio", "tlmm")
     f = o.get(fan)
     require(f.cells("fan,pwm-gpio")[1:] == [9, 0] and f.cells("fan,speed-gpio")[1:] == [174, 0]
@@ -266,6 +271,9 @@ def check_base(root, overlay, qmp=None):
         require(n.parent.strings("qcom,resource-name") == [resource]
                 and n.cells("regulator-min-microvolt") == [low]
                 and n.cells("regulator-max-microvolt") == [high], f"wrong {resource} voltage")
+    for i in (5, 15, 16):
+        require(t.symbol(f"L{i}B") is t.symbol(f"pm_humu_l{i}"), "PM8550 OCP alias mismatch")
+    require(t.symbol("L16B").parent.strings("qcom,regulator-type") == ["pmic5-ldo"], "wrong L16B type")
     radio = t.get("/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@988000/nq@64")
     t.points(radio, "vdd-supply", t.symbol("pm_humu_l16"))
     require(radio.strings("compatible") == ["rtc6226"] and radio.cells("reg") == [0x64]
@@ -327,7 +335,7 @@ def check(boot, table, qmp=None):
     return {"base_dtbs": n, "dtbo_count": count, "nx729j_index": index,
             "overlays_applied": False, "runtime_checked": False,
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
-                    "rtc6226_uv": 2800000, "shared": "ldob16", "raise_voltage": False},
+                    "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
                     "maximum_speed": "super-speed-plus", "negotiated_mbps": None, "qmp_entries": 165,
                     "qmp_checked_against_header": qmp is not None, "qmp_same_order": order,

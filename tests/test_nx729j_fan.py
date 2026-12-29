@@ -24,6 +24,7 @@ class FanSense(unittest.TestCase):
                            cwd=folder, env=env, check=True)
             subprocess.run([exe], check=True, cwd=folder, timeout=10)
             subprocess.run([exe,"route"], check=True, cwd=folder, timeout=10)
+            subprocess.run([exe,"rail","l16b"], check=True, cwd=folder, timeout=10)
 
 
 if __name__ == "__main__":

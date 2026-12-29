@@ -62,6 +62,29 @@ struct Lpg {
             return func1() && ctrl[4]==0x82 && ctrl[5]==1;
         }
     } route{};
+    // L16B is also described as a 2.8 V radio supply. Even a valid
+    // 3.312 V request and VREG_READY do not grant a voltage vote.
+    struct Rail {
+        int state = Absent;
+        unsigned subtype = 0, status = 0, enable = 0, requestMv = 0;
+        bool same(const Rail &other) const {
+            return subtype==other.subtype && status==other.status &&
+                   enable==other.enable && requestMv==other.requestMv;
+        }
+        // PMIC5 PLDO MV subtypes 500, 510, 512 and 515 only. Reject
+        // LV, N-LDO, vibrator and unknown layouts before STATUS/VSET.
+        static constexpr bool supported(unsigned sub) {
+            return (sub>=99 && sub<=102) || (sub>=122 && sub<=125) ||
+                   (sub>=144 && sub<=147) || sub==179;
+        }
+        int ready() const {
+            // OCP, unknown high flags, HW override or disagreement
+            // between software enable and readiness are inconclusive.
+            if (state!=Ok || (status&0x60) || (enable&~0x80u) ||
+                ((status^enable)&0x80)) return -1;
+            return int(enable>>7);
+        }
+    } rail{};
     bool timing(unsigned clock, unsigned divider, unsigned value) {
         periodNs=0; dutyBp=0; match=-1;
         const bool high = kind == 0x130c;
@@ -200,6 +223,63 @@ Lpg::Route sampleRoute(const br_arbiter &arb, Read read) {
     pin.state=Lpg::Ok;
     return pin;
 }
+
+// HyperOS4 DTBO 14: /fragment@13 periph-1d0-supply -> L16B, an alias
+// of fan,avdd-supply. Humu bitmap c60ac2f1 includes PID d0. Observe only
+// the requested selector. Do not read a latch or assume fan ownership.
+template<class Read>
+Lpg::Rail sampleRail(const br_arbiter &arb, Read read) {
+    using namespace nx_usb::sense_detail;
+    nx_usb::ObserverGuard guard;
+    if (!guard.ready()) return {Lpg::Busy};
+    if (!layout(arb)) return {Lpg::Layout};
+    constexpr unsigned pages[] = {0x101,0x1d0};
+    Channel ch[2]{};
+    for (unsigned i=0;i<2;++i) {
+        if (!ch[i].find(arb,pages[i]) || ch[i].owner==~0u) return {Lpg::Mapping};
+    }
+    if (ch[0].apid==ch[1].apid) return {Lpg::Mapping};
+    auto stable=[&] {return layout(arb) && ch[0].valid(arb) && ch[1].valid(arb);};
+    auto get=[&](unsigned i,uint8_t off,uint8_t &v)->int {
+        if (!stable()) return Lpg::Changed;
+        const int rc=read(ch[i].apid,off,&v);
+        if (rc==1) {guard.poison();return Lpg::Timeout;}
+        if (rc) return Lpg::Denied;
+        if (!stable()) return Lpg::Changed;
+        return v==0xff ? Lpg::Invalid : 0;
+    };
+    Lpg::Rail first{};
+    for (unsigned pass=0;pass<2;++pass) {
+        uint8_t type=0,sub=0;
+        for (unsigned i=0;i<2;++i) {
+            if (int rc=get(i,4,type)) return {rc};
+            if (int rc=get(i,5,sub)) return {rc};
+            if (i==0 ? type!=0x51 || sub!=0x49 : type!=4 || !Lpg::Rail::supported(sub))
+                return {Lpg::Identity, i && type==4 ? unsigned(sub) : 0u};
+        }
+        if (pass && first.subtype!=sub) return {Lpg::Changed};
+        // Bracket both voltage bytes with STATUS and EN_CTL, then
+        // repeat the entire observation including the peripheral IDs.
+        constexpr uint8_t offsets[]={8,0x46,0x40,0x41,0x46,8};
+        uint8_t v[6]{};
+        for (unsigned i=0;i<6;++i) if (int rc=get(1,offsets[i],v[i])) return {rc};
+        if (v[0]!=v[5] || v[1]!=v[4]) return {Lpg::Changed};
+        const unsigned mv=v[2] | (unsigned(v[3])<<8);
+        // Linux pm8550_vreg_data ldo16: PLDO 1504..3544 mV, 8 mV step.
+        // Zero is permitted only for an idle, disabled, unconfigured rail.
+        if ((!mv && ((v[0]|v[1])&0x80)) || (mv && (mv<1504 || mv>3544 || (mv&7))))
+            return {Lpg::Invalid};
+        Lpg::Rail now{Lpg::Ok,sub,v[0],v[1],mv};
+        if (pass && !first.same(now)) return {Lpg::Changed};
+        first=now;
+    }
+    for (unsigned i=0;i<2;++i) {
+        Channel end{};
+        if (!stable() || !end.find(arb,pages[i]) || end.apid!=ch[i].apid || !stable())
+            return {Lpg::Changed};
+    }
+    return first;
+}
 #endif
 
 enum class State { Invalid, Changed, Foreign, Mux, Output, Pull, Drive, Unknown, Ok };
@@ -298,7 +378,18 @@ struct Snapshot {
                              pin.subtype,unsigned(v[0]),unsigned(v[1]),unsigned(v[2]),unsigned(v[3]),
                              unsigned(v[4]),unsigned(v[5]),unsigned(v[6]),unsigned(pin.func1()),unsigned(pin.matchesBoard())) :
                     snprintf(text+used,size-used," pmgpio9=%d func1=na",pin.state);
-                if (extra>0 && unsigned(extra)<size-used) return int(used)+extra;
+                if (extra>0 && unsigned(extra)<size-used) {
+                    const unsigned pos=used+unsigned(extra);
+                    const auto &rail=lpg.rail;
+                    if (rail.state==Lpg::Absent) return int(pos);
+                    const int length=rail.state==Lpg::Ok ?
+                        snprintf(text+pos,size-pos," l16b=2 ldo_sub=%02x status=%02x en_ctl=%02x "
+                                 "request_mv=%u ready=%s shared=1 applied=0",rail.subtype,rail.status,
+                                 rail.enable,rail.requestMv,signal(rail.ready())) :
+                        snprintf(text+pos,size-pos," l16b=%d ldo_sub=%02x ready=na shared=1 applied=0",
+                                 rail.state,rail.subtype);
+                    if (length>0 && unsigned(length)<size-pos) return int(pos)+length;
+                }
             }
         }
         text[0] = 0;
