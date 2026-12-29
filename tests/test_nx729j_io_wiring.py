@@ -94,6 +94,11 @@ class Retail(unittest.TestCase):
             "xo-therm": "044", "skin-msm-therm": "144", "cam-flash-therm": "145", "wlan-therm": "146",
             "pa-therm-1": "147", "rear-tof-therm": "148", "usb-therm": "747", "wls-therm": "749"})
         self.assertFalse(result["thermistors"]["hardware_sampled"])
+        self.assertEqual(result["die_adc"], {"channels": {
+            "pmk8550":"003", "pm8550":"103", "pm8550b":"703", "pm8550b_lite":"718",
+            "pm8550vs_c":"203", "pm8550vs_d":"303", "pm8550vs_e":"403",
+            "pm8550vs_g":"603", "pm8550ve":"503"},
+            "calibration":"absolute", "prescale":[1,1], "hardware_sampled":False})
         self.assertEqual(result["pmic_alarms"], {
             "pm8550":{"ppid":"10a","adc":"103"}, "pm8550b":{"ppid":"70a","adc":"703"},
             "pm8550b_lite":{"ppid":"70c","adc":"718"}})
@@ -123,6 +128,22 @@ class Retail(unittest.TestCase):
         self.reject(adc,"qcom,pre-scaling",props(1,3))
         normal=self.overlay.get(frag(3)+"/pm8550b_tz")
         self.reject(self.overlay.get(frag(3)+"/pm8550b_lite_tz"),"thermal-sensors",normal.properties["thermal-sensors"])
+
+    def test_die_mux_and_defaults(self):
+        base = wire["fragment"](8) + "/qcom,pmk8550@0/vadc@9000/"
+        for name, channel in wire["DIE_CHANNELS"]:
+            n = self.overlay.get(base+name+"_die_temp")
+            self.reject(n, "reg", props(channel ^ 1))
+            self.reject(n, "qcom,pre-scaling", props(1, 3))
+            for key, value in (("qcom,decimation", props(85)), ("qcom,ratiometric", b""),
+                               ("qcom,hw-settle-time", props(200)), ("qcom,adc-tm-type", props(1))):
+                self.assertNotIn(key, n.properties)
+                try:
+                    n.properties[key] = value
+                    with self.assertRaises(ValueError):
+                        wire["check_overlay"](self.o)
+                finally:
+                    del n.properties[key]
 
     def test_thermistor_mux(self):
         frag = wire["fragment"]

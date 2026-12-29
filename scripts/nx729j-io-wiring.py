@@ -325,6 +325,11 @@ THERMISTORS = (
     ("pm8550b_wls_therm", "wls-therm", 0x749),
 )
 PMK_PATH = "/qcom,pmk8550@0"
+DIE_CHANNELS = (
+    ("pmk8550", 0x003), ("pm8550", 0x103), ("pm8550b", 0x703),
+    ("pm8550b_lite", 0x718), ("pm8550vs_c", 0x203), ("pm8550vs_d", 0x303),
+    ("pm8550vs_e", 0x403), ("pm8550vs_g", 0x603), ("pm8550ve", 0x503),
+)
 
 
 def thermistors(o):
@@ -343,6 +348,13 @@ def thermistors(o):
             "review NX729J ADC5 Gen3 SDAM")
     require(len({n.scalar("reg") for n in adc.children}) == len(adc.children) == 35,
             "unexpected or aliased ADC channel")
+    for name, channel in DIE_CHANNELS:
+        label = name + "_die_temp"
+        n = o.get(path + "/" + label)
+        require(n.strings("label") == [label] and n.cells("reg") == [channel]
+                and n.cells("qcom,pre-scaling") == [1, 1]
+                and set(n.properties) == {"label", "reg", "qcom,pre-scaling"},
+                "review die temperature ADC input " + label)
     for label, zone, channel in THERMISTORS:
         n = o.get(path + "/" + label)
         require(n.strings("label") == [label] and n.cells("reg") == [channel]
@@ -377,10 +389,7 @@ def check_alarms(o):
                 n.strings("io-channel-names")==["thermal"] and n.cells("io-channels")[1:]==[chan],
                 "review PMIC alarm "+name)
         o.local(path, "io-channels", [adc])
-        label = name+"_die_temp"
-        probe = o.get(adc+"/"+label)
-        require(probe.strings("label")==[label] and probe.cells("reg")==[chan] and
-                probe.cells("qcom,pre-scaling")==[1,1], "review die temperature ADC input "+label)
+        require((name,chan) in DIE_CHANNELS, "unverified PMIC temperature source "+name)
         zone = fragment(frag+1)+"/"+name+"_tz"
         o.local(zone,"thermal-sensors",[path])
         require(len(o.get(zone).cells("thermal-sensors"))==1, "review alarm zone "+zone)
@@ -855,6 +864,8 @@ def check(boot, table, qmp=None):
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
             "thermistors": {"sdam": ["090", "091"], "hw_settle_us": 200, "hardware_sampled": False,
                             "channels": {zone: f"{channel:03x}" for _, zone, channel in THERMISTORS}},
+            "die_adc": {"channels": {name: f"{channel:03x}" for name, channel in DIE_CHANNELS},
+                        "calibration": "absolute", "prescale": [1, 1], "hardware_sampled": False},
             "thermal": {"banks": list(map(len, TSENS)), "zones": sum(map(len, TSENS)),
                         "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],

@@ -26,6 +26,7 @@ MODULES = {
     "i2c-msm-geni": "a8a7a30e1d7aa217d190848e831bfb2592bd8ed8390d9dcabdee186d94945ce7",
 }
 TABLE_HASH = "ac684d77f64a5d7a9cc917b3abe2b1460e565b2187936c9097c51d39a34cf60e"
+DIE_HASH = "2b86d2da4f00a553fff67b4de324927ff0da93a2baf51d5edd3a9e751112e10c"
 
 
 def require(ok, why):
@@ -208,10 +209,24 @@ def verify(files):
             "review sensor PD, listener layout and completion flags")
     controller = files["qcom-spmi-adc5-gen3"]
     scale = files["qcom-vadc-common"]
-    require(struct.unpack_from("<3I", controller, 23924) == (85, 340, 1360)
-            and struct.unpack_from("<3I", controller, 23936) == (15, 100, 200)
-            and all(struct.unpack_from("<I", controller, 576+2432+32*n+24) == (8,)
+    decimation = struct.unpack_from("<3I", controller, 23924)
+    settling = struct.unpack_from("<3I", controller, 23936)
+    # adc5_gen3_probe branches to 'mov w8,2' on a missing decimation property.
+    # The defaults for settling index and averaging exponent are both zero.
+    defaults = [struct.unpack_from("<I", controller, q)[0]
+                for q in (0x464c, 0x468c, 0x4714, 0x4790, 0x47e4, 0x4800)]
+    require(decimation == (85, 340, 1360) and settling == (15, 100, 200)
+            and defaults == [0x37f80200, 0x52800048, 0x2a1f03e8, 0x2a1f03e8, 0x52800028, 0x1a881508]
+            and all(struct.unpack_from("<I", controller, 0xbc0+32*n+24) == (8,)
                     for n in range(0x44, 0x4a)), "review ADC decimation, settling and scale")
+    full_scale = struct.unpack_from("<I", controller, 0xb88+8)[0]
+    low, high = struct.unpack_from("<II", scale, 0x2b98)
+    reference_uv = ((low >> 5) & 65535) | (((high >> 5) & 65535) << 16)
+    die = scale[0xa70:0xad0]
+    require(full_scale == 28900 and reference_uv == 1875000
+            and all(struct.unpack_from("<I", controller, 0xbc0+32*n+24) == (10,) for n in (3, 0x18))
+            and hashlib.sha256(die).hexdigest() == DIE_HASH
+            and struct.unpack_from("<ii", die, 8*8) == (551500, 0), "review die temperature curve")
     table = scale[256+12:256+12+168*8]
     require(hashlib.sha256(table).hexdigest() == TABLE_HASH and
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
@@ -223,7 +238,10 @@ def verify(files):
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},
-            "scale_per_c": 1024, "decimation": 85, "settle_us": 200, "hardware_sampled": False}
+            "die_adc": {"table_sha256": DIE_HASH, "reference_uv": reference_uv,
+                        "full_scale": full_scale, "settle_us": settling[0], "points": len(die)//8},
+            "scale_per_c": 1024, "decimation": decimation[2], "settle_us": settling[2],
+            "hardware_sampled": False}
 
 
 def audit(path):

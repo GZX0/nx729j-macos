@@ -69,6 +69,10 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
+        self.assertEqual((report["decimation"], report["settle_us"]), (1360, 200))
+        self.assertEqual(report["die_adc"], {
+            "table_sha256":"2b86d2da4f00a553fff67b4de324927ff0da93a2baf51d5edd3a9e751112e10c",
+            "reference_uv":1875000, "full_scale":28900, "settle_us":15, "points":12})
         self.assertEqual(len(report["matched_modules"]), 14)
         self.assertEqual(report["alarms"], {"gen2_stages":[0,1,1,2,2,3,3,3],
                                             "dac_max_mc":[119375,159375,159375], "lite_hw_trips":2})
