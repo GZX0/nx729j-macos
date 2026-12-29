@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// ADSP worker only. Never append an enable to the general queue where it
-// could outlive the sampling window. Give pending QRTR traffic priority.
+// ADSP worker only. Domain, lookup, sample and release traffic must never
+// outlive its window in the general queue. Give queued QRTR work priority.
 int nxSensorSendNow(const uint8_t *data, uint32_t length) {
     if (!gClientLock || !nxWatchdogOK() || !nxWatchdog.allowClients() ||
         nxSmp2pPaused || gGlink.broken || !gGlinkStarted) return QcomGlinkNotOpen;

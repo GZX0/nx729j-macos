@@ -28,6 +28,17 @@ struct Session {
     bool timed() const {
         return report.phase != Sample::Off && report.phase != Sample::Stopped && report.phase != Sample::Expired;
     }
+    // Only the worker reads the live state. While manual deadlines or
+    // an ACK debt are outstanding retry deferred work within 20 ms. A
+    // passive subscription and cached results retain the slow cadence.
+    unsigned pollMs() const {
+        if (!timed()) return 0;
+        const auto &pan=probe.pan.view;
+        return probe.connector.running() || probe.input.running() ||
+               pan.state==nx_alt::Subscription::Enabling ||
+               (pan.state==nx_alt::Subscription::Listening && pan.notices!=pan.confirmed) ||
+               sensors.running() || sensorPd.deferred() || burst.view.running() ? 20 : 250;
+    }
     nx_alt::Sample altMode() const {
         auto sample = probe.alt;
         sample.listening = sample.listening && probe.connected() && timed() && probe.phase != Probe::Stopped;
@@ -55,7 +66,8 @@ struct Session {
     nx_qsh::Burst::View trialView() const { return burst.view; }
     // SSC is optional. It shares the router only on a separate client
     // port and must yield to every PMIC transaction, including PAN ACKs.
-    nx_qsh::Survey::View discover(QcomGlink &link, bool requested) {
+    template<class Send>
+    nx_qsh::Survey::View discover(QcomGlink &link, bool requested, Send nowSend) {
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool healthy = sensorLink(link, now);
         const bool window = healthy && !burst.view.running() && sensorWindow(link, now, sensors.running());
@@ -65,21 +77,21 @@ struct Session {
         if (sensorPd.active()) {
             if (!healthy) sensorPd.interrupt();
             else {
-                const auto state=sensorPd.step(*router,now,sensorWindow(link,now,true));
+                const auto state=sensorPd.step(*router,now,sensorWindow(link,now,true),nowSend);
                 if (state==Guard::Lost) sensors.lostDomain();
                 up=state==Guard::Up;
             }
         }
-        sensors.poll(router,pd.peerNode(),now,healthy,window,requested,up);
+        sensors.poll(router,pd.peerNode(),now,healthy,window,requested,up,nowSend);
         // Bind only after the SSC endpoint and the full sampling window
         // were checked. The first SSC request must wait for sensor_pd UP.
         if (sensors.running() && !sensorPd.active() &&
-            !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now))
+            !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now,nowSend))
             sensors.lostDomain();
-        if (healthy) sensors.release(*router);
+        if (healthy) sensors.release(*router,nowSend);
         if (sensorPd.active() && (sensors.view.phase==Survey::Stopped ||
             (sensors.view.phase==Survey::Complete && !sensors.view.live(now)))) {
-            sensorPd.end(*router);
+            sensorPd.end(*router,nowSend);
         }
         return sensors.view;
     }

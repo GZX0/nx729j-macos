@@ -146,6 +146,7 @@ nx_battery::Reading nxBatteryReading{};
 nx_alt::Sample nxAltReading{};
 uint64_t nxBatteryClock();
 int nxSensorSendNow(const uint8_t *, uint32_t);
+void wake(uint32_t);
 } // namespace
 // The BSD controls and the port sampler resolve these C exports.
 #include "NxUcsiBridge.inc"
@@ -176,7 +177,6 @@ uint64_t nxBatteryClock() {
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     return ns / 1000000;
 }
-bool nxBatteryTimed() { return gNxBattery.timed(); }
 void nxBatteryStopped() { nxStoreBattery({nx_battery::Sample::Stopped}); }
 #endif
 bool gGlinkStarted;
@@ -203,6 +203,18 @@ namespace {
 ShengAdspChannel gClients[kClients];
 uint32_t gClientCount;
 IOLock *gClientLock;
+
+// Published clients never move. Only the worker installs glink pointers,
+// while the queue lengths can also change on an external sender thread.
+unsigned registeredClients() { return __atomic_load_n(&gClientCount, __ATOMIC_ACQUIRE); }
+bool pendingClients() {
+    if (!gClientLock) return false;
+    bool pending = false;
+    IOLockLock(gClientLock);
+    for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
+    IOLockUnlock(gClientLock);
+    return pending;
+}
 
 void wake(uint32_t bits) {
     __atomic_fetch_or(&gPending, bits, __ATOMIC_RELEASE);
@@ -895,7 +907,8 @@ void serviceGlink() {
 #endif
     pumpSends();
     uint32_t up = 0;
-    for (unsigned i = 0; i < gClientCount; ++i) if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
+    for (unsigned i = 0, n = registeredClients(); i < n; ++i)
+        if (gClients[i].glink && gClients[i].glink->up) up |= 1u << i;
     native_adsp_stats[9] = (int32_t)gGlink.rx_messages;
     native_adsp_stats[10] = (int32_t)gGlink.tx_messages;
     native_adsp_stats[11] = (int32_t)(up | (uint32_t)gGlink.version_agreed << 14 | (uint32_t)gGlink.broken << 15);
@@ -938,6 +951,16 @@ void clientState(void *context, QcomGlinkChannel *, int up) {
     if (!nxWatchdog.allowClients()) return;
 #endif
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // The router drops the old peer on CLOSE/OPEN. Do not deliver a
+    // delayed HELLO, service reply or charger ACK into a later session.
+    // Only this thread consumes the queue. Call back without its lock.
+    if (!up && !strcmp(c->name, "IPCRTR")) {
+        IOLockLock(gClientLock);
+        c->head = c->count = 0;
+        IOLockUnlock(gClientLock);
+    }
+#endif
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
@@ -976,7 +999,7 @@ void noteChannel(const ShengAdspChannel &c, int rc, uint32_t length) {
     native_adsp_audio[6] = largest;
 }
 void pumpSends() {
-    for (unsigned i = 0; i < gClientCount; ++i) {
+    for (unsigned i = 0, n = registeredClients(); i < n; ++i) {
         ShengAdspChannel &c = gClients[i];
         if (!c.glink || !c.glink->up) continue;
         for (;;) {
@@ -1582,18 +1605,14 @@ void adspThread(void *, wait_result_t) {
 #endif
     stage(StSurveyed);
     if (mode < 2 || !start() || !startGlink()) return;
-    // From here on the thread only answers doorbells and client sends; with nothing pending it sleeps without a deadline, except while
-    // a send waits for an intent or FIFO room or an explicit NX battery sample is in progress.
+    // A new manual request wakes the worker. Only outstanding transactions
+    // need a short backstop when an intent or doorbell is delayed.
     for (;;) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
         if (native_adsp_stats[0] < 0) return;
+        if (const unsigned ms = gNxBattery.pollMs()) {service(waitEvents(ms) | kEvSend); continue;}
 #endif
-        bool pending = false;
-        for (unsigned i = 0; i < gClientCount; ++i) pending |= gClients[i].count != 0;
-#if defined(NX729J_ADSP) && NX729J_ADSP
-        // Expire a missing service or reply even if the DSP stops ringing.
-        if (nxBatteryTimed()) {service(waitEvents(250) | kEvSend); continue;}
-#endif
+        const bool pending = pendingClients();
         service(waitEvents(pending ? 1000 : 3600u * 1000u) | (pending ? kEvSend : 0));
     }
 }

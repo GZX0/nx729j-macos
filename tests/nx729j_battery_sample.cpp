@@ -169,7 +169,7 @@ void registryTests() {
 
 struct Fifo {
     uint32_t head = 0, tail = 0;
-    uint8_t storage[1024] = {};
+    uint8_t storage[4096] = {};
     QcomGlinkFifo view() { return {&head, &tail, storage, sizeof storage}; }
 };
 struct Harness : Registry {
@@ -441,6 +441,9 @@ static nx_battery::Reading nxBatteryReading{};
 static nx_alt::Sample nxAltReading{};
 static Integration *fixture;
 static unsigned trials=0, gClientCount=0;
+static unsigned wakes=0;
+constexpr unsigned kEvSend=16;
+static void wake(unsigned ev) { assert(!guard.held && ev==kEvSend); ++wakes; }
 static bool nxSmp2pPaused=false, gGlinkStarted=true;
 static bool nxWatchdogOK() { assert(!guard.held); return true; }
 struct Watchdog { bool allowClients() const { return true; } } nxWatchdog;
@@ -452,6 +455,48 @@ struct Client { const char *name="IPCRTR"; QcomGlinkChannel *glink=nullptr; unsi
 #include "../package/NxUcsiBridge.inc"
 #undef gGlink
 #undef gNxBattery
+
+// Use an actual IPCRTR GLINK pair for all sensor traffic. The generic
+// host transport has no way to carry a sensor request in these tests.
+struct SensorWire {
+    unsigned lookups=0, listeners=0;
+    fake_ssc::Bytes sent{};
+    uint8_t apBuffer[1200*8]{}, remoteBuffer[256*8]{};
+    QcomGlinkChannel *remote=nullptr;
+    explicit SensorWire(Integration &s) {
+        auto capture=[](void *ctx,QcomGlinkChannel *,const uint8_t *p,uint32_t n) {
+            assert(!guard.held && n>=32);
+            auto &t=*static_cast<SensorWire *>(ctx);
+            const bool close=qsh_rd32(p+4)==QCOM_QRTR_DEL_CLIENT;
+            if (close) assert(n>=44 && qsh_rd32(p+32)==QCOM_QRTR_DEL_CLIENT && qsh_rd32(p+36)==1);
+            const auto port=qsh_rd32(p+(close?40:12));
+            if (port==0x5202 || port==0x5209) {
+                if (close) assert(++(port==0x5202?t.lookups:t.listeners)==1);
+                assert(!qcom_qrtr_receive(&fixture->dsp,p,n));
+            } else {
+                assert(nx_qsh::Burst::client(port));
+                t.sent.n=0; t.sent.add(p,n); ++trials;
+            }
+        };
+        auto apReceive=[](void *ctx,QcomGlinkChannel *,const uint8_t *data,uint32_t n) {
+            assert(!guard.held && ctx==&gClients[0]);
+            assert(!qcom_qrtr_receive(&fixture->host,data,n));
+        };
+        const QcomGlinkClient peerOps={nullptr,capture}, hostOps={nullptr,apReceive};
+        gClients[0]={}; gClients[1]={}; gClientCount=1; trials=0;
+        gClients[0].glink=qcom_glink_channel(&s.apps,"IPCRTR",1200,8,apBuffer,&hostOps,&gClients[0],0);
+        remote=qcom_glink_channel(&s.remote,"IPCRTR",256,8,remoteBuffer,&peerOps,this,1);
+        s.pump();
+        assert(remote && remote->up && gClients[0].glink && gClients[0].glink->up);
+        s.host.send_context=&s.dsp;
+        s.host.send=[](void *ctx,const uint8_t *p,uint32_t n) {
+            assert(n>=32 && qsh_rd32(p+4)!=QCOM_QRTR_DEL_CLIENT);
+            if (qsh_rd32(p+4)==QCOM_QRTR_DATA) assert(qsh_rd32(p+12)<0x5202);
+            return qcom_qrtr_receive(static_cast<QcomQrtr *>(ctx),p,n);
+        };
+    }
+    ~SensorWire() { gClientCount=0; }
+};
 
 static void sensors() {
     using namespace fake_ssc;
@@ -469,20 +514,10 @@ static void sensors() {
     assert(nx_sensors_submit()==-ENOTSUP);
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<24;++fault) {
+    for (unsigned fault=0;fault<32;++fault) {
         Integration s(2);
         fixture=&s;
-        struct Monitor { QcomQrtr *dest; unsigned lookups=0, listeners=0; } m{&s.dsp};
-        s.host.send_context=&m;
-        s.host.send=[](void *ctx,const uint8_t *p,uint32_t n) {
-            auto &t=*static_cast<Monitor *>(ctx);
-            if (n>=44 && qsh_rd32(p+4)==QCOM_QRTR_DEL_CLIENT) {
-                assert(!guard.held && qsh_rd32(p+32)==QCOM_QRTR_DEL_CLIENT && qsh_rd32(p+36)==1);
-                if (qsh_rd32(p+40)==0x5202) assert(++t.lookups==1);
-                else assert(qsh_rd32(p+40)==0x5209 && ++t.listeners==1);
-            }
-            return qcom_qrtr_receive(t.dest,p,n);
-        };
+        SensorWire m(s);
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={}; nxSensorsView={};
         nxPanPending=nxPortPending=nxInputPending=nxSensorsPending=false;
         auto pump=[&]() {
@@ -539,7 +574,9 @@ static void sensors() {
             continue;
         }
         if (fault==5) tick=4999;
+        const auto baseline=wakes;
         assert(!s.sensorsOpened && !nx_sensors_submit() && !peer.count && nx_sensors_submit()==-EBUSY);
+        assert(wakes==baseline+1 && s.live.pollMs()==250);
         check("sensors=pending sent=0 err=0 window_ms=0");
         assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
         if (fault==6) {
@@ -555,8 +592,25 @@ static void sensors() {
             assert(!s.sensorsOpened && !peer.count && !m.lookups && !m.listeners && s.live.timed());
             continue;
         }
+        if (fault>=24 && fault<=26) {
+            gClients[0].count=1;
+            for (unsigned i=0;i<95;++i) {
+                pump(); tick+=s.live.pollMs();
+                assert(!s.sensorsOpened && !peer.count && s.live.pollMs()==20);
+            }
+            assert(tick==1900);
+            if (fault==25) tick=2000;
+            if (fault==26) s.notifySensor(initialUp); // reply before a REGISTER was sent
+            gClients[0].count=0;
+            if (fault!=24) {
+                pump(); pump();
+                check("sensors=failed sent=0 err=8 window_ms=0");
+                assert(!m.listeners && !m.lookups && !s.sensorsOpened && !peer.count && s.live.pollMs()==250);
+                continue;
+            }
+        }
         pump();
-        assert(s.sensorsOpened==1 && !s.sensorsAck && !peer.count && s.messages==1);
+        assert(s.sensorsOpened==1 && !s.sensorsAck && !peer.count && s.messages==1 && s.live.pollMs()==20);
         check("sensors=domain sent=0 err=0 window_ms=0");
         assert(nx_sensors_submit()==-EBUSY && nx_ucsi_submit()==-EBUSY);
         s.notifySensor(initialUp,17); // other notifier cannot qualify the sensor
@@ -587,7 +641,23 @@ static void sensors() {
             assert(m.listeners==1 && !m.lookups);
             continue;
         }
-        if (fault==15 || fault==23) {
+        if (fault==29 || fault==30) {
+            s.notifySensor(noState); s.notifySensor(sensorEvent);
+            gClients[0].count=1;
+            pump();
+            assert(!s.sensorsAck && !peer.count && s.live.pollMs()==20);
+            tick+=900;
+            if (fault==30) s.notifySensor(ackOk);
+            gClients[0].count=0;
+            pump();
+            if (fault==30) {
+                check("sensors=failed sent=0 err=8 window_ms=0");
+                assert(!s.sensorsAck && !peer.count && m.listeners==1 && s.live.pollMs()==250);
+                continue;
+            }
+            assert(s.sensorsAck==1 && !peer.count);
+            s.notifySensor(ackOk);
+        } else if (fault==15 || fault==23) {
             s.notifySensor(sensorEvent);
             if (fault==23) s.notifySensor(sensorEvent);
             s.notifySensor(noState);
@@ -597,6 +667,23 @@ static void sensors() {
             s.notifySensor(ackOk);
             if (fault==23) s.notifySensor(sensorEvent);
         } else s.notifySensor(initialUp);
+        if (fault==27 || fault==28) {
+            gClients[0].count=1;
+            pump();
+            assert(!peer.count && !nxSensorsView.sent && s.live.pollMs()==20);
+            tick+=1100;
+            send(ack(1)); // cannot satisfy a not-yet-sent lookup
+            pump();
+            assert(!peer.count && !nxSensorsView.sent && s.live.pollMs()==20);
+            gClients[0].count=0;
+            if (fault==28) {
+                tick=4000;
+                pump(); pump();
+                check("sensors=failed sent=0 err=3 window_ms=0");
+                assert(!peer.count && m.listeners==1 && !m.lookups && s.live.pollMs()==250);
+                continue;
+            }
+        }
         pump();
         assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
         check("sensors=running sent=1 err=0 window_ms=0");
@@ -636,13 +723,22 @@ static void sensors() {
             assert(peer.count==k+1);
             tick+=100;
             send(ack(k+1));
+            if (fault==31 && k==0) {
+                gClients[0].count=1;
+                pump();
+                tick+=1100;
+                send(ack(1));
+                pump();
+                assert(peer.count==1 && nxSensorsView.sent==1 && s.live.pollMs()==20);
+                gClients[0].count=0;
+            }
             pump();
         }
         check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
               " primary=00 stream=00 change=00 hlos_bad=00 dri_known=00 dri=00"
               " eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
         assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
-        assert(!m.listeners && m.lookups==1);
+        assert(!m.listeners && m.lookups==1 && s.live.pollMs()==250);
         if (fault==18) {
             s.domainEvent(0x0f);
             pump();
@@ -679,21 +775,9 @@ static void sensorTrials() {
             nxPortService();
             s.pump();
         };
-        uint8_t apBuffer[1024]{},remoteBuffer[1024]{};
-        Bytes sent{};
-        auto capture=[](void *ctx,QcomGlinkChannel *,const uint8_t *data,uint32_t n) {
-            assert(!guard.held);
-            auto &b=*static_cast<Bytes *>(ctx);
-            b.n=0; b.add(data,n); ++trials;
-        };
-        auto apReceive=[](void *ctx,QcomGlinkChannel *,const uint8_t *data,uint32_t n) {
-            assert(!guard.held && ctx==&gClients[0]);
-            assert(!qcom_qrtr_receive(&fixture->host,data,n));
-        };
-        const QcomGlinkClient peerOps={nullptr,capture}, hostOps={nullptr,apReceive};
-        gClients[0]={}; gClients[1]={}; gClientCount=1; trials=0;
-        gClients[0].glink=qcom_glink_channel(&s.apps,"IPCRTR",512,2,apBuffer,&hostOps,&gClients[0],0);
-        auto *remote=qcom_glink_channel(&s.remote,"IPCRTR",512,2,remoteBuffer,&peerOps,&sent,1);
+        SensorWire wire(s);
+        auto &sent=wire.sent;
+        auto *remote=wire.remote;
         s.notify(initialUp);
         s.complete();
         assert(remote && remote->up && gClients[0].glink && gClients[0].glink->up);
@@ -707,7 +791,7 @@ static void sensorTrials() {
         assert(s.sensorsOpened==1);
         s.notifySensor(initialUp); pump();
         auto send=[&](const Bytes &payload,uint32_t dest=0x5202) {
-            uint8_t packet[512];
+            uint8_t packet[1200];
             auto n=qcom_qrtr_pack_client(&s.dsp,packet,sizeof packet,43,dest,payload.data,payload.n);
             assert(n>32 && n<=sizeof packet);
             packet[12]=42; // from the DSP's registered service, not a dynamic client
@@ -715,9 +799,21 @@ static void sensorTrials() {
         };
         for (unsigned k=0;k<6;++k) {
             send(ack(2*k+1)); send(report(fake_ssc::lookup,768,names(k,100+k)));
-            send(ack(2*k+2)); send(report(100+k,128,props(k,k<2)));
+            send(ack(2*k+2));
+            Bytes pb{};
+            pb.blob(1,suid(100+k));
+            pb.blob(2,event(128,props(k,k<2)));
+            // Fill a legal maximum report with an opaque protobuf extension.
+            // The combined QRTR and QMI frame is larger than a 1 KiB FIFO.
+            assert(pb.n<800);
+            Bytes extra{};
+            extra.n=1000-pb.n-3;
+            pb.blob(7,extra);
+            assert(pb.n==1000 && ind(pb).n==1023);
+            send(ind(pb));
         }
-        assert(nxSensorsView.phase==NxSensors::Complete && nxSensorsView.eligible==63 && !trials);
+        assert(nxSensorsView.phase==NxSensors::Complete && nxSensorsView.eligible==63 && !trials &&
+               wire.lookups==1 && s.live.pollMs()==250);
         char text[512]{};
         auto check=[&](const char *want) {
             assert(nx_trial_text(text,sizeof text)>0 && strstr(text,want) && !guard.held);
@@ -740,7 +836,7 @@ static void sensorTrials() {
             assert(!trials && !nxTrialView.uncertain && nx_trial_submit(1)==-EALREADY);
             continue;
         }
-        assert(trials==1 && sent.n>32 && !nxTrialPending);
+        assert(trials==1 && sent.n>32 && !nxTrialPending && s.live.pollMs()==20);
         auto checkWire=[&](bool disable) {
             const auto q=trialRequest(0,100,disable);
             assert(qsh_rd32(sent.data+12)==0x5203 && qsh_rd32(sent.data+28)==42 &&
@@ -779,7 +875,8 @@ static void sensorTrials() {
             continue;
         }
         send(ack(2),0x5203);
-        assert(trials==3 && qsh_rd32(sent.data+4)==6 && qsh_rd32(sent.data+40)==0x5203);
+        assert(trials==3 && qsh_rd32(sent.data+4)==6 && qsh_rd32(sent.data+40)==0x5203 &&
+               s.live.pollMs()==250);
         check("sample=ready kind=1 tried=01 options=3e");
         check("stopped=1 closed=1 uncertain=0 count=1 accuracy=3 data=150250,0,0 axis=na age_ms=0");
         if (fault==9) {

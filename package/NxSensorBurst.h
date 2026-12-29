@@ -193,7 +193,7 @@ private:
     }
     template<class Send>
     int write(const QcomQrtr &q,unsigned tx,Send send) {
-        uint8_t packet[192]{},pb[80]{},qmi[96]{};
+        uint8_t pb[80]{},qmi[96]{};
         uint32_t length=0;
         if (tx) {
             uint8_t payload[]={0x0d,uint8_t(target.rate),uint8_t(target.rate>>8),
@@ -206,9 +206,7 @@ private:
             length=uint32_t(qsh_qmi_encode_sns_req(qmi,sizeof qmi,uint16_t(tx),pb,uint16_t(n)));
             if (!length) return QcomGlinkArgument;
         }
-        const auto n=qcom_qrtr_pack_client(&q,packet,sizeof packet,firstPort+target.kind,
-                                          tx?target.port:0,tx?qmi:nullptr,length);
-        return n?send(packet,n):QcomGlinkArgument;
+        return sendClient(q,firstPort+target.kind,tx?target.port:0,tx?qmi:nullptr,length,send);
     }
 };
 } // namespace nx_qsh

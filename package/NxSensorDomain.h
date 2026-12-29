@@ -10,7 +10,7 @@ class SensorDomain final {
     using Listener=nx_battery::SensorPd;
     Listener listener{};
     Listener::Packet pending{};
-    bool opened=false, online=false, retired=false, invalid=false;
+    bool opened=false, sent=false, online=false, retired=false, invalid=false;
     uint64_t start=0;
     unsigned notices=0;
     bool correctPeer(const QcomQrtr &q,uint32_t node,uint32_t port) const {
@@ -27,8 +27,16 @@ class SensorDomain final {
         }
         return count==1;
     }
-    bool send(QcomQrtr &q,const Listener::Packet &p) const {
-        return !qcom_qrtr_send_data(&q,client,listener.peerNode(),listener.peerPort(),p.data,p.length);
+    // Keep a deferred REGISTER or ACK only on this owner, never in the
+    // generic queue. Retry inside the original listener deadline.
+    template<class Send>
+    bool flush(const QcomQrtr &q,Send send) {
+        const int rc=sendClient(q,client,listener.peerPort(),pending.data,pending.length,send);
+        if (rc==QcomGlinkAgain) return true;
+        if (rc!=QcomGlinkOk) { invalid=true; return false; }
+        sent=true;
+        pending={};
+        return true;
     }
 
 public:
@@ -36,15 +44,16 @@ public:
     static_assert(client>=Burst::firstPort+Count);
     enum State { Waiting, Up, Lost };
     bool active() const { return opened && !retired; }
+    bool deferred() const { return active() && pending.length; }
     void interrupt() { invalid=true; retired=true; pending={}; listener.stop(); }
-    bool begin(QcomQrtr &q,uint32_t node,uint32_t port,uint64_t now) {
+    template<class Send>
+    bool begin(const QcomQrtr &q,uint32_t node,uint32_t port,uint64_t now,Send send) {
         if (opened || retired || invalid || !correctPeer(q,node,port)) return false;
-        Listener::Packet packet{};
-        if (!listener.begin(q,2,2,1,now,packet) || listener.peerNode()!=node ||
+        if (!listener.begin(q,2,2,1,now,pending) || listener.peerNode()!=node ||
             listener.peerPort()!=port) return false;
         start=now;
         opened=true;
-        if (!send(q,packet)) { interrupt(); return false; }
+        if (!flush(q,send)) { interrupt(); return false; }
         return true;
     }
     // Handle only replies to 0x5209. Delivery is on the ADSP thread.
@@ -53,8 +62,8 @@ public:
         if (!active() || invalid || node!=listener.peerNode() || port!=listener.peerPort()) return;
         // A reply to an indication ACK cannot be valid while that ACK
         // is still in our local outbox. REGISTER itself may reply late.
-        if (pending.length && p && bytes>=QCOM_QMI_HEADER && p[0]==QCOM_QMI_RESPONSE &&
-            p[3]==0x23 && !p[4]) { invalid=true; return; }
+        if (!sent || (pending.length && p && bytes>=QCOM_QMI_HEADER && p[0]==QCOM_QMI_RESPONSE &&
+            p[3]==0x23 && !p[4])) { invalid=true; return; }
         Listener::Packet ack{};
         if (!listener.receive(now,node,port,p,bytes,ack)) { invalid=true; return; }
         if (ack.length) {
@@ -69,28 +78,24 @@ public:
     }
     // UP must be for the same domain, peer and transaction. An outage
     // between two polls invalidates all previously discovered SUIDs.
-    State step(QcomQrtr &q,uint64_t now,bool room) {
+    template<class Send>
+    State step(const QcomQrtr &q,uint64_t now,bool room,Send send) {
         if (!active() || invalid || !correctPeer(q,listener.peerNode(),listener.peerPort())) return Lost;
         const bool ready=listener.ready(now);
         if (listener.failed() || now<start || (!online && now-start>=Listener::responseMs)) return Lost;
-        if (pending.length && room) {
-            const auto ack=pending;
-            pending={};
-            if (!send(q,ack)) { invalid=true; return Lost; }
-        }
+        if (pending.length && room && !flush(q,send)) return Lost;
         if (invalid || listener.failed() || listener.outages() || (online && !ready)) return Lost;
         if (ready) online=true;
         return online?Up:Waiting;
     }
     // The QRTR port is never reused. DEL_CLIENT is best effort and is not
     // a positive receipt for a stream disable or the notifier's shutdown.
-    void end(QcomQrtr &q) {
-        const bool close=active() && correctPeer(q,listener.peerNode(),listener.peerPort());
+    template<class Send>
+    void end(const QcomQrtr &q,Send send) {
+        const bool close=active() && sent && correctPeer(q,listener.peerNode(),listener.peerPort());
         interrupt();
         if (!close) return;
-        uint8_t packet[64]{};
-        const auto n=qcom_qrtr_pack_client(&q,packet,sizeof packet,client,0,nullptr,0);
-        if (n) (void)q.send(q.send_context,packet,n);
+        (void)sendClient(q,client,0,nullptr,0,send);
     }
 };
 } // namespace nx_qsh

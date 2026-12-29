@@ -51,7 +51,9 @@ struct Rig {
         assert(poll().phase==Survey::Idle && !count);
     }
     Survey::View poll(bool request=false,bool window=true,bool online=true) {
-        return s.poll(&ap,2,now,online,window,request,true);
+        return s.poll(&ap,2,now,online,window,request,true,[&](const uint8_t *p,uint32_t n) {
+            return toAdsp(this,p,n)?QcomGlinkNotOpen:QcomGlinkOk;
+        });
     }
     void send(const Bytes &b,unsigned port=24) {
         unsigned before=count;

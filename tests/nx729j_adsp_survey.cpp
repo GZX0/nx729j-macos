@@ -175,8 +175,6 @@ QcomRpmhResource gLcx, gLmx;
 bool nxBlocked() { return false; }
 bool nxDoorbellsAvailable() { return true; }
 void nxStop() { abort(); }
-unsigned gClientCount;
-struct Client { unsigned count; } gClients[1];
 struct Image;
 QcomSmp2p gP2p;
 QcomQmp gQmp;
@@ -225,7 +223,8 @@ template<class F> bool waitUntil(uint32_t ms, F done) {
 void absolutetime_to_nanoseconds(uint64_t in, uint64_t *out) { *out = in; }
 void readCrashReason() { abort(); }
 bool startGlink() { abort(); }
-bool nxBatteryTimed() { abort(); }
+struct { unsigned pollMs() const { abort(); } } gNxBattery;
+bool pendingClients() { abort(); }
 unsigned waitEvents(unsigned) { abort(); }
 void service(unsigned) { abort(); }
 bool allowAlloc, locked;

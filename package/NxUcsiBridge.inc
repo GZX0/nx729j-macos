@@ -127,6 +127,7 @@ static int nxManualSubmit(NxManual kind, unsigned trial=0) {
         else nxPortPending = true;
     }
     IOLockUnlock(lock);
+    if (!rc) wake(kEvSend);
     return rc;
 }
 extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
@@ -234,7 +235,7 @@ extern "C" int nx_pan_text(char *buf, size_t size) {
                     state, unsigned(v.waiting), v.notices, v.confirmed, unsigned(v.error));
 }
 
-// The timer ticks at most 250 ms apart during periodic sampling.
+// Successful submissions wake the worker after dropping the view lock.
 // Don't issue a stale queued command after a worker stall.
 static void nxPortService() {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
@@ -276,7 +277,7 @@ static void nxPortService() {
     auto pan = gNxBattery.notifications(gGlink, takePan);
     auto view = gNxBattery.connector(gGlink, take);
     auto input = gNxBattery.input(gGlink, takeInput);
-    auto sensors = gNxBattery.discover(gGlink, takeSensors);
+    auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
     auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
     auto alt = gNxBattery.altMode();
     IOLockLock(lock);

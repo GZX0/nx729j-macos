@@ -3,8 +3,19 @@
 // packets here, never installs another service/data hook or advertises a port.
 #pragma once
 #include "NxQsh.h"
+#include "QcomGlink.h"
 
 namespace nx_qsh {
+// Worker only. Never put a sensor request or a release on the general
+// IPCRTR queue. It could otherwise reach a different service generation.
+template<class Send>
+int sendClient(const QcomQrtr &q,uint32_t client,uint32_t port,const uint8_t *p,uint32_t n,Send send) {
+    static_assert(sizeof(Packet::data)%4==0 && sizeof(Packet::data)>=40);
+    uint8_t frame[QCOM_QRTR_HEADER+sizeof(Packet::data)]{};
+    const auto bytes=qcom_qrtr_pack_client(&q,frame,sizeof frame,client,port,p,n);
+    return bytes?send(frame,bytes):QcomGlinkArgument;
+}
+
 struct Target {
     QshSuid suid{};
     unsigned kind=Count;
@@ -43,14 +54,13 @@ struct Survey {
     // Only the manual metadata port. All lookup requests opted out
     // of updates, and no stream uses this port. Never retry a close
     // against a later endpoint or reuse a retired port for a new pass.
-    void release(QcomQrtr &q) {
+    template<class Send>
+    void release(const QcomQrtr &q,Send send) {
         if (!view.sent || retired || (view.phase!=Complete && view.phase!=Stopped)) return;
         retired=true;
         Endpoint current{};
         if (!current.find(q,peer.node) || !(current==peer)) return;
-        uint8_t packet[64]{};
-        const auto n=qcom_qrtr_pack_client(&q,packet,sizeof packet,client,0,nullptr,0);
-        if (n) (void)q.send(q.send_context,packet,n);
+        (void)sendClient(q,client,0,nullptr,0,send);
     }
     // Only the owner may consume this. Never put SUIDs in text or a sysctl.
     bool target(uint64_t now,unsigned kind,Target &out) const {
@@ -120,8 +130,9 @@ struct Survey {
     // Called from one ADSP thread after the PMIC client. Passive while not
     // requested. A battery refresh, lost doorbell or conflicting client
     // ends an active pass. Never reuse the port after a partial transaction.
-    View poll(QcomQrtr *router,uint32_t adspNode,uint64_t now,bool healthy,bool window,bool request,
-              bool domainReady) {
+    template<class Send>
+    View poll(const QcomQrtr *router,uint32_t adspNode,uint64_t now,bool healthy,bool window,bool request,
+              bool domainReady,Send send) {
         if (view.phase==Stopped) return view;
         Endpoint provider{};
         if (!healthy || !router || !provider.find(*router,adspNode)) {
@@ -187,11 +198,16 @@ struct Survey {
         if (view.sent>=Count*2 || !p.make(uint16_t(view.sent+1),index,attributes?&identity.sensor:nullptr)) {
             stop(Invalid); return view;
         }
+        // The 4 s overall limit does not move. Start the per-reply timer
+        // only after the FIFO accepted DATA. On Again there is no DATA
+        // and no reply to match yet, so retry exactly the same transaction.
+        const int rc=sendClient(*router,client,peer.port,p.data,p.size,send);
+        if (rc==QcomGlinkAgain) return view;
+        if (rc!=QcomGlinkOk) { stop(Refused); return view; }
         ++view.sent;
         sentAt=now;
         waiting=true;
         reply=reported=false;
-        if (qcom_qrtr_send_data(router,client,peer.node,peer.port,p.data,p.size)) stop(Refused);
         return view;
     }
 
