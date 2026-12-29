@@ -60,6 +60,7 @@ namespace {
 using nx_adsp::Pdc3;
 struct Bank {
     unsigned ver = 0x30000, cfg = 4, bits = 0x81;
+    unsigned spi=0x80000002, spiReads=0, spiFlip=0;
     unsigned reads = 0, writes = 0, checks = 0, change = 0, lost = 0, missed = 0;
     bool phantom = false, running = false, revoked = false, parent = true;
     bool owned() {
@@ -67,6 +68,12 @@ struct Bank {
         return !revoked;
     }
     bool stopped() { return !running; }
+    bool readSpi(unsigned off,uint32_t &v) {
+        assert(!revoked && !running && parent && off==0x3c);
+        if (++spiReads==spiFlip) spi^=0x40;
+        v=spi;
+        return true;
+    }
     bool maskedQuiet(unsigned id) { assert(id == 518); return parent && !(phantom && writes); }
     bool read(unsigned off, uint32_t &v) {
         assert(!revoked && !running && parent);
@@ -92,11 +99,12 @@ void sharedBank() {
     Bank good{};
     Pdc3 c{};
     assert(c.arm(good) == Pdc3::Armed && good.bits == 0xc1 && good.cfg == 6);
-    const unsigned armChecks = good.checks, armReads = good.reads;
+    const unsigned armChecks = good.checks, armReads = good.reads, armSpi = good.spiReads;
     good.bits ^= 0x80000002; // another pin changes between leases
     assert(c.release(good) == Pdc3::Off && good.cfg == 4 && good.bits == 0x80000083);
     assert(good.writes == 4);
-    for (unsigned i=0;i<9;++i) {
+    assert(good.spi==0x80000002);
+    for (unsigned i=0;i<11;++i) {
         Bank b{};
         if (i == 0) b.ver = 0x30200;
         if (i == 1) b.cfg = 0x104;
@@ -107,8 +115,18 @@ void sharedBank() {
         if (i == 6) b.parent = false;
         if (i == 7) b.running = true;
         if (i == 8) b.cfg = 6;
+        if (i == 9) b.spi |= 64;
+        if (i == 10) b.spi = UINT32_MAX;
         c={};
         assert(c.arm(b) != Pdc3::Armed && !b.writes);
+    }
+    for (unsigned n=1;n<=good.spiReads;++n) {
+        Bank b{};
+        b.spiFlip=n;
+        c={};
+        if (n<=armSpi) assert(c.arm(b)!=Pdc3::Armed);
+        else assert(c.arm(b)==Pdc3::Armed && c.release(b)==Pdc3::Uncertain);
+        assert(b.spiReads==n && (b.spi&64));
     }
     for (unsigned n=1;n<=good.checks;++n) {
         Bank b{};

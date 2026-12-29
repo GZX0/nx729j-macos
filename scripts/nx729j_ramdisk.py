@@ -10,6 +10,7 @@ import struct
 
 
 MODULES = {
+    "qcom-pdc": "720c185c8be0114a9aa2d422e0dd9e45902bc7db14723d1910463b7159d62a75",
     "socinfo": "28beb4209cddb932d9b521190ffead5da6f8b9f2920f855bf14f379a667d41d2",
     "qcom-spmi-adc5-gen3": "4676dd425e62a965f633d27dfdd47758604896dd62ab53d3b89eca7efd57e19d",
     "qcom-vadc-common": "7c01e23c7404e9e133d5a6cabf7383b33156227b4c1aa822942582105f1d4c8e",
@@ -95,6 +96,13 @@ def verify(files):
         require(hashlib.sha256(files[name]).hexdigest() == expected, "review hardware profile for " + name)
     # Offsets refer only to the above exact module digests. In particular,
     # the FastRPC header tail differs from the upstream tablet helper.
+    pdc = files["qcom-pdc"]
+    # qcom_pdc_gic_set_type selects an edge-sensitive GIC parent for
+    # rising input and puts encoding 6 in the PDC pin word. Whether the
+    # second resource is MMIO is a separate, board-specific DT check.
+    gic_pdc = struct.unpack_from("<16I", pdc, 0x290 + 0x3f0)
+    require(gic_pdc == (1, 1, 1, 4, 1, 1, 1, 4, 6, 2, 7, 4, 6, 6, 6, 0)
+            and pdc.startswith(b"qcom,scm-spi-cfg\0", 0x290 + 0x127), "review watchdog PDC routing")
     rpc = files["frpc-adsprpc"]
     def op(offset):
         return struct.unpack_from("<I", rpc, offset)[0]
@@ -117,6 +125,7 @@ def verify(files):
     require(hashlib.sha256(table).hexdigest() == TABLE_HASH and
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
     return {"matched_modules": sorted(files), "thermistor_table_sha256": TABLE_HASH,
+            "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},
             "scale_per_c": 1024, "decimation": 85, "settle_us": 200, "hardware_sampled": False}

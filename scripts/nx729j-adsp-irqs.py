@@ -164,6 +164,9 @@ def route(root):
     pdc = resolve(handle)
     controller(pdc, 2, "qcom,pdc")
     require(region(pdc) == (0xb220000, 0x30000) and (pin, trigger) == (6, 1), "wrong PDC watchdog")
+    regs = registers(pdc)
+    require(len(regs) == 2 and regs[1][1] == 0x64 and physical(pdc.parent, *regs[1]) == 0x174000f0
+            and "qcom,scm-spi-cfg" not in pdc.properties, "review PDC SPI access")
     ranges = pdc.cells("qcom,pdc-ranges")
     require(len(ranges) % 3 == 0, "bad PDC ranges")
     # Linux drivers/irqchip/qcom-pdc.c hands a zero-based SPI to the GIC.
@@ -171,6 +174,8 @@ def route(root):
     matches = [base + pin - start for start, base, count in segments if start <= pin < start + count]
     require(matches == [486] and sum(base <= 486 < base + count for _, base, count in segments) == 1,
             "wrong or ambiguous watchdog SPI")
+    spi_word, spi_bit = divmod(matches[0], 32)
+    require(4 * spi_word + 4 <= regs[1][1], "watchdog SPI outside PDC resource")
     gic = interrupt_parent(pdc)
     controller(gic, 3, "arm,gic-v3")
     require(region(gic)[0] == 0x17100000, "unexpected GIC")
@@ -209,7 +214,8 @@ def route(root):
                 and len(mailbox) == 3 and resolve(mailbox[0]) is ipcc and mailbox[1:] == [3, signal],
                 "wrong LPASS doorbell")
     return {**resources,
-            "wdog": {"pdc_pin": pin, "rising": True, "spi": matches[0], "intid": 32 + matches[0]},
+            "wdog": {"pdc_pin": pin, "rising": True, "spi": matches[0], "intid": 32 + matches[0],
+                     "spi_offset": 4 * spi_word, "spi_bit": spi_bit},
             "ipcc": {"spi": 229, "intid": 261, "client": 3, "smp2p": 2, "glink": 0},
             "smem": smp.cells("qcom,smem"), "slave_bits": BITS.copy(), "stop_bit": stop[1]}
 

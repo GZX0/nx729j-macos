@@ -27,7 +27,7 @@ struct Map { unsigned length=kSmemSize; unsigned getLength() const { return leng
 struct Window { volatile uint8_t *va; Map *map; };
 unsigned socReads, sleepAt, changeWord, changeAt;
 bool awake=true;
-bool nxSocAwake() { return awake; }
+bool nxAuditAwake() { return awake; }
 Window gSmemW, gAoss, gRsc, gMutex, gIpcc;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
@@ -43,6 +43,7 @@ char logLine[160];
 static bool requestDuringRead;
 static uint32_t auditRsc[0x2000 / 4];
 static uint32_t pdcVer, pdcCfg, pdcBank;
+static uint32_t spiCfg, spiReads, spiChange;
 static unsigned pdcReads, flipAt;
 static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
 static bool requestDuringAudit;
@@ -72,6 +73,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
     else if (&w != &gRsc && base == 0x17a20000 && size == sizeof auditRsc) w.va = reinterpret_cast<uint8_t *>(auditRsc);
     else if (base == 0xb220000 && size == 0x2000) w.va = reinterpret_cast<uint8_t *>(&pdcVer);
+    else if (base == 0x174000f0 && size == 0x64) w.va = reinterpret_cast<uint8_t *>(&spiCfg);
     else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) {
         if (requestDuringRead)
             assert(nx_battery_request(1) == -EBUSY && nx_battery_request(0) == 1);
@@ -85,6 +87,10 @@ void unmap(Window &w) {
     w = {};
 }
 uint32_t rd(const Window &w, uint64_t at) {
+    if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
+        assert(at==0x3c && pdcVer==0x30000);
+        return spiCfg ^ (++spiReads==spiChange ? 0x80000000u : 0u);
+    }
     if (w.map==&socMap) {
         assert(at<sizeof smem && !(at&3));
         ++socReads;
@@ -804,7 +810,33 @@ static void auditTests() {
     assert(nx_pdc_status(report, sizeof report) > 0 && pdcReads == 10);
     assert(!strcmp(report,"PDC6 version=30100 type_bits=6 enable_bit=0 wdog=60 v30_reset=0 applied=0"));
     pdcVer = 0x30000; pdcCfg = 4;
-    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"v30_reset=1 applied=0"));
+    assert(!spiReads);
+    spiCfg=0x80000002;
+    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"spi_level=0 v30_reset=1 applied=0"));
+    assert(spiReads==2 && !strstr(report,"80000002"));
+    spiCfg|=64;
+    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"spi_level=1 v30_reset=1 applied=0"));
+    spiChange=spiReads+2;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report && maps==releases);
+    spiCfg=UINT32_MAX;
+    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report && maps==releases);
+    failAt=maps+2;
+    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report && maps==releases+1);
+    --maps; failAt=0;
+    awake=false;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    awake=true;
+    spiCfg=0;
+    const unsigned spiBefore = spiReads;
+    assert(nxCheckIrqs(0)==-ENOTSUP && spiReads==spiBefore);
+    pdcCfg=6; pdcBank=64;
+    assert(nxCheckIrqs(0)==0);
+    spiCfg=64;
+    assert(nxCheckIrqs(0)==-ENOTSUP);
+    spiCfg=0;
+    pdcCfg=0x106;
+    assert(nxCheckIrqs(0)==-ENOTSUP && spiReads==spiBefore+4);
+    pdcBank=0x80;
     pdcCfg = 0x104;
     assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"v30_reset=0 applied=0"));
     pdcCfg = 4;

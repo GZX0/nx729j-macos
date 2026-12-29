@@ -69,7 +69,9 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
-        self.assertEqual(len(report["matched_modules"]), 10)
+        self.assertEqual(len(report["matched_modules"]), 11)
+        self.assertIn("qcom-pdc", report["matched_modules"])
+        self.assertEqual(report["pdc_rising"], {"gic_type": 1, "pin_type": 6})
         self.assertIn("socinfo", report["matched_modules"])
         self.assertEqual(report["rpc"], {"message_bytes":40, "metadata_tail":484, "sensor_pd":2,
                                          "arg_align":128, "reply_bytes":[16,24], "final_flags":[0,3]})

@@ -609,6 +609,12 @@ def thermal_routes(t, overlay):
 
 
 def sensor_routes(t, overlay):
+    pdc_path = "/soc/interrupt-controller@b220000"
+    pdc = t.get(pdc_path)
+    require(pdc.strings("compatible") == ["qcom,kalama-pdc", "qcom,pdc"] and
+            pdc.cells("reg") == [0xb220000, 0x30000, 0x174000f0, 0x64] and
+            pdc.cells("qcom,pdc-ranges")[:3] == [0, 480, 94] and
+            "qcom,scm-spi-cfg" not in pdc.properties, "review watchdog PDC and SPI routes")
     smem_path, area_path = "/soc/qcom,smem", "/reserved-memory/smem_region@81d00000"
     lock_path, syscon_path = "/soc/hwlock", "/soc/syscon@1f40000"
     smem, area = t.get(smem_path), t.get(area_path)
@@ -637,7 +643,7 @@ def sensor_routes(t, overlay):
                 cb.strings("qcom,iommu-faults") == ["stall-disable", "HUPCF"] and
                 "qcom,secure-context-bank" not in cb.properties and "dma-noncoherent" not in cb.properties and
                 cb.properties.get("dma-coherent") == b"", "review ADSP FastRPC context")
-    unmodified_routes(t, overlay, [smem_path, area_path, lock_path, syscon_path,
+    unmodified_routes(t, overlay, [pdc_path, smem_path, area_path, lock_path, syscon_path,
                                    "/soc/qcom,msm_fastrpc",
                                    "/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg"])
 

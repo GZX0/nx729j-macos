@@ -856,10 +856,11 @@ def hardware_report(data, mode):
     if mode == "pdc":
         # Only a visible, inactive and unregistered Group 1 SPI. Boot
         # affinity and edge configuration are independent observations.
-        match = len(data) <= 96 and re.fullmatch(
+        match = len(data) <= 112 and re.fullmatch(
             rb"PDC6 version=(3[0-9a-f]{4}) type_bits=([02467]) enable_bit=([01]) wdog=[2367]0 "
-            rb"(?:v30_reset=([01]) )?applied=0\n?", data)
-        if not match or (match[4] == b"1" and match.groups()[:3] != (b"30000", b"4", b"0")):
+            rb"(?:spi_level=([01]) )?(?:v30_reset=([01]) )?applied=0\n?", data)
+        if (not match or (match[4] and (match[1] != b"30000" or not match[5])) or
+                (match[5] == b"1" and match.groups()[:3] != (b"30000", b"4", b"0"))):
             raise ValueError("Unexpected PDC6 report. Raw output withheld.")
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "game":

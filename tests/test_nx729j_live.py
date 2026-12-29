@@ -603,6 +603,13 @@ class HardwareReports(unittest.TestCase):
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)
         reset = b"PDC6 version=30000 type_bits=4 enable_bit=0 wdog=20 v30_reset=1 applied=0"
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", reset)
+        for bit in (b"0", b"1"):
+            extended = reset.replace(b"v30_reset", b"spi_level=" + bit + b" v30_reset")
+            self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", extended)
+        for bad in (extended.replace(b"30000", b"30200"), extended.replace(b"spi_level=1", b"spi_level=2"),
+                    extended.replace(b"v30_reset=1 ", b""), extended + b"\nprivate"):
+            with self.assertRaisesRegex(ValueError, "Unexpected PDC6"):
+                live["hardware_report"](bad, "pdc")
         for old, new in ((b"30000", b"30100"), (b"bits=4", b"bits=6"), (b"bit=0", b"bit=1")):
             with self.assertRaisesRegex(ValueError, "Unexpected PDC6"):
                 live["hardware_report"](reset.replace(old, new), "pdc")

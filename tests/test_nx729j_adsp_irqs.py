@@ -30,7 +30,7 @@ def tree(*changes):
         "": {"compatible": "qcom,kalama", "#address-cells": 1, "#size-cells": 1, "interrupt-parent": 1},
         "/gic": {"compatible": "arm,gic-v3", "reg": (0x17100000, 0x10000),
                  "interrupt-controller": (), "#interrupt-cells": 3, "phandle": 1},
-        "/pdc": {"compatible": "qcom,pdc", "reg": (0xb220000, 0x30000),
+        "/pdc": {"compatible": "qcom,pdc", "reg": (0xb220000, 0x30000, 0x174000f0, 0x64),
                  "interrupt-controller": (), "#interrupt-cells": 2, "phandle": 2,
                  "qcom,pdc-ranges": (0, 480, 2, 2, 482, 92)},
         "/ipcc": {"compatible": "qcom,ipcc", "reg": (0x408000, 4096),
@@ -111,7 +111,8 @@ class AdspIrqs(unittest.TestCase):
         self.assertEqual(result["base_dtbs"], 2)
         self.assertFalse(result["runtime_checked"])
         self.assertFalse(result["overlays_applied"])
-        self.assertEqual(result["wiring"]["wdog"], {"pdc_pin": 6, "rising": True, "spi": 486, "intid": 518})
+        self.assertEqual(result["wiring"]["wdog"], {"pdc_pin": 6, "rising": True, "spi": 486, "intid": 518,
+                                                    "spi_offset": 0x3c, "spi_bit": 6})
         self.assertEqual(result["wiring"]["ipcc"]["intid"], 261)
         self.assertEqual(result["wiring"]["slave_bits"]["ready"], 1)
         self.assertEqual(result["wiring"]["slave_bits"]["handover"], 2)
@@ -185,7 +186,12 @@ class AdspIrqs(unittest.TestCase):
             ("/pdc", "qcom,pdc-ranges", (0, 480, 94, 6, 486, 1)),
             ("/pdc", "qcom,pdc-ranges", (0, 480, 94, 100, 486, 1)),
             ("/pdc", "qcom,pdc-ranges", (0, 479, 94)),
-            ("/pdc", "reg", (0xb221000, 0x30000)),
+            ("/pdc", "reg", (0xb221000, 0x30000, 0x174000f0, 0x64)),
+            ("/pdc", "reg", (0xb220000, 0x30000)),
+            ("/pdc", "reg", (0xb220000, 0x30000, 0x174000fc, 0x64)),
+            ("/pdc", "reg", (0xb220000, 0x30000, 0x174000f0, 0x3c)),
+            ("/pdc", "reg", (0xb220000, 0x30000, 0x174000f0, 0x64, 0x17400100, 4)),
+            ("/pdc", "qcom,scm-spi-cfg", ()),
             ("/pdc", "#interrupt-cells", 3),
             ("/ipcc", "interrupts", (0, 230, 4)),
             ("/ipcc", "interrupt-parent", 12),

@@ -174,6 +174,18 @@ class Retail(unittest.TestCase):
         self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
         self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
 
+    def test_watchdog_second_resource(self):
+        pdc = self.base.get("/soc/interrupt-controller@b220000")
+        self.reject(pdc, "reg", props(0xb220000, 0x30000), True)
+        self.reject(pdc, "reg", props(0xb220000, 0x30000, 0x174000fc, 0x64), True)
+        self.reject(pdc, "qcom,pdc-ranges", props(0, 479, 94), True)
+        pdc.properties["qcom,scm-spi-cfg"] = b""
+        try:
+            with self.assertRaisesRegex(ValueError, "watchdog PDC"):
+                wire["sensor_routes"](self.base, self.overlay)
+        finally:
+            del pdc.properties["qcom,scm-spi-cfg"]
+
     def test_qsh_registry_contexts_and_shared_led_interrupt(self):
         self.reject(self.o, "qcom,msm-id", props(600, 0x20000))
         led = self.overlay.get(wire["fragment"](70) + "/aw22xxx_led@6a")

@@ -2,7 +2,8 @@
 // SM8550 AP PDC v3.0 pin 6 only. Linux qcom-pdc.c programs the type
 // with the parent masked. Never clear a possible real watchdog edge.
 // Bus requires a positively granted AP bank lock, a registered/masked
-// rising GIC parent, and a stopped DSP. No software MMIO fallback.
+// rising GIC parent, a confirmed SPI486 edge route and a stopped DSP.
+// No software MMIO fallback. Never program the second shared word.
 #pragma once
 #include "NxAdspWatchdog.h"
 
@@ -64,7 +65,9 @@ private:
         bool same(const Words &w) const { return ver==w.ver && cfg==w.cfg && bank==w.bank; }
     };
     template<class Bus> static bool quiet(Bus &b) {
-        return b.owned() && b.stopped() && b.maskedQuiet(Pdc6::intid);
+        uint32_t spi=UINT32_MAX;
+        return b.owned() && b.stopped() && b.maskedQuiet(Pdc6::intid) &&
+               b.readSpi(Pdc6::spiOffset,spi) && Pdc6::spiLevel(spi)==0;
     }
     template<class Bus> static bool snapshot(Bus &b, Words &out) {
         for (unsigned pass=0;pass<2;++pass) {

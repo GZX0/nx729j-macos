@@ -39,7 +39,7 @@ extern "C" QcomQrtr *sheng_qrtr_handle(void);
 extern "C" void nx_battery_channel_registered(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
-static bool nxSocAwake() {
+static bool nxAuditAwake() {
     return &sheng_system_sleeping && !__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
 }
 extern "C" int nx_wifi_adsp_claim(void);
@@ -112,7 +112,13 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits cache = kIO
     IODeviceMemory *memory = IODeviceMemory::withRange(base - offset, span);
     w.map = memory ? memory->map(kIOMapAnywhere | cache) : nullptr;
     if (memory) memory->release();
-    w.va = w.map ? reinterpret_cast<volatile uint8_t *>(w.map->getVirtualAddress() + offset) : nullptr;
+    const auto va = w.map ? w.map->getVirtualAddress() : 0;
+    if (!va || w.map->getLength() < size + offset) {
+        if (w.map) w.map->release();
+        w = {};
+        return false;
+    }
+    w.va = reinterpret_cast<volatile uint8_t *>(va + offset);
     return w.va != nullptr;
 }
 void unmap(Window &w) {if (w.map) w.map->release(); w = {};}
@@ -230,39 +236,63 @@ void wake(uint32_t bits) {
 // ---- NX729J watchdog route, thread context only ----
 // Never reprogram a PDC trigger or clear a pending edge to pass admission.
 // Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
-int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver, bool *candidate = nullptr) {
+struct NxPdcSample {
+    nx_adsp::Pdc6 pin{};
+    uint32_t version = 0, config = UINT32_MAX;
+    int level = -1;
+    bool reset = false;
+};
+int nxReadPdc6(NxPdcSample &out, bool audit) {
     using Pin = nx_adsp::Pdc6;
     Window obs{};
-    pin = {};
-    ver = 0;
-    if (candidate) *candidate = false;
+    out = {};
     if (!mapWindow(obs, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
         unmap(obs);
         return -EIO;
     }
-    ver = rd(obs, Pin::versionOffset);
+    const uint32_t ver = rd(obs, Pin::versionOffset);
     if (ver >> 16 != 3) { unmap(obs); return -ENOTSUP; }
     const bool legacy = ver < Pin::perPinEnable;
     const uint32_t cfg = rd(obs, Pin::configOffset);
     const uint32_t bank = legacy ? rd(obs, Pin::bankOffset) : 0;
+    // The A17 DT explicitly exposes an MMIO SPI config word for PDC v3.0.
+    // No SCM fallback or mutation. A normal blocked preflight needs no
+    // second mapping. A manual audit can also check the reset state.
+    const bool checkSpi = ver == nx_adsp::Pdc3::version && cfg != UINT32_MAX && bank != UINT32_MAX &&
+                          (audit || (cfg == nx_adsp::Pdc3::rising && (bank & nx_adsp::Pdc3::bit)));
+    int level = -1;
+    if (checkSpi) {
+        Window mode{};
+        if (!mapWindow(mode, Pin::spiBase, Pin::spiBytes, kIOMapInhibitCache | kIOMapReadOnly)) {
+            unmap(mode); unmap(obs); return -EIO;
+        }
+        const uint32_t first = rd(mode, Pin::spiOffset);
+        const uint32_t second = rd(mode, Pin::spiOffset);
+        unmap(mode);
+        if (first != second) { unmap(obs); return -EBUSY; }
+        level = Pin::spiLevel(first);
+        if (level < 0) { unmap(obs); return -EIO; }
+    }
     const bool same = rd(obs, Pin::versionOffset) == ver && rd(obs, Pin::configOffset) == cfg &&
                       (!legacy || rd(obs, Pin::bankOffset) == bank);
     unmap(obs);
     if (!same) return -EBUSY;
-    pin = Pin::decode(ver, cfg, bank);
-    if (candidate) *candidate = nx_adsp::Pdc3::candidate(ver, cfg, bank);
-    return pin.trigger < 0 || pin.enabled < 0 ? -EIO : 0;
+    const auto pin = Pin::decode(ver, cfg, bank);
+    if (pin.trigger < 0 || pin.enabled < 0) return -EIO;
+    out = {pin, ver, cfg, level, nx_adsp::Pdc3::candidate(ver, cfg, bank)};
+    return 0;
 }
 
 int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
     nx_adsp::IrqSurvey first{}, last{};
     if (!first.scan(armcpu_nx_adsp_irq) || !first.matches(attached, masked)) return -EBUSY;
-    nx_adsp::Pdc6 pin{};
-    uint32_t version = 0;
-    if (const int rc = nxReadPdc6(pin, version)) return rc;
+    NxPdcSample route{};
+    if (const int rc = nxReadPdc6(route, false)) return rc;
     if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last)) return -EBUSY;
-    if (pin.trigger != 6 || pin.enabled != 1) return -ENOTSUP;
-    if (result) *result = pin;
+    if (route.pin.trigger != 6 || route.pin.enabled != 1) return -ENOTSUP;
+    if (route.version == nx_adsp::Pdc3::version &&
+        (route.level != 0 || route.config != nx_adsp::Pdc3::rising)) return -ENOTSUP;
+    if (result) *result = route.pin;
     return 0;
 }
 nx_adsp::Watchdog nxWatchdog{};

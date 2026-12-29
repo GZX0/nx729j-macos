@@ -11,6 +11,15 @@ struct Pdc6 {
     static constexpr unsigned pin = 6, spi = 480 + pin, intid = 32 + spi;
     static constexpr unsigned versionOffset = 0x1000, configOffset = 0x110 + 4 * pin, bankOffset = 0x10;
     static constexpr uint32_t perPinEnable = 0x30200;
+    // A17 qcom-pdc.ko's second resource uses SPI numbers, not INTIDs or
+    // PDC pin indices. Bit zero means edge, one means level. No writes.
+    static constexpr uint64_t spiBase=0x174000f0;
+    static constexpr unsigned spiBytes=0x64, spiOffset=4*(spi/32);
+    static constexpr uint32_t spiMask=1u<<(spi%32);
+    static constexpr int spiLevel(uint32_t word) {
+        return word==UINT32_MAX ? -1 : int((word&spiMask)!=0);
+    }
+    static_assert(spiOffset==0x3c && spiOffset+4<=spiBytes && spiMask==0x40,"A17 SPI486");
     int trigger = -1, enabled = -1;
 
     // Supply only a coherent snapshot. No bank read is needed on 3.2+.
