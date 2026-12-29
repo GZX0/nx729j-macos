@@ -72,29 +72,40 @@ template<class Bus> bool clocks(Bus &io, Sample &s) {
     return running(s.ahb) && running(s.mdp) && running(s.pixel) &&
            running(s.byte0) && running(s.intf) && running(s.esc);
 }
-template<class Bus> bool sample(Bus &io, Sample &s) {
-    s.gate=Gate::Display;
-    if (!io.displayOn()) return false;
+// Common hardware checks also apply while our own FIFO is loaded. In that
+// case a blank cancels GO but we must still check whether we can unwind.
+template<class Bus> bool controller(Bus &io, Sample &s) {
     if (!clocks(io,s)) return false;
     s.gate=Gate::regVersion;
     if ((s.version=io.rd(regVersion))!=0x20070000) return false;
-    s.ctrl=io.rd(regCtrl); s.status=io.rd(regStatus); s.dma=io.rd(regDma);
-    s.irq=io.rd(regIrq); s.tpg=io.rd(regTpg); s.length=io.rd(regLength);
+    s.ctrl=io.rd(regCtrl); s.dma=io.rd(regDma);
+    s.tpg=io.rd(regTpg); s.length=io.rd(regLength);
     s.ack=io.rd(regAck); s.timeout=io.rd(regTimeout); s.trigger=io.rd(regTrig);
     s.fifo=io.rd(regFifo); s.phy=io.rd(regPhy); s.clock=io.rd(regClock);
-    s.pll=io.rd(regPll); s.lanes=io.rd(regLanes);
+    s.pll=io.rd(regPll); s.irq=io.rd(regIrq);
     s.gate=Gate::Mode;
     // Four lanes, enabled, command only, SW trigger, no shared trigger mux.
     if ((s.ctrl&0x1f7)!=0x1f5 || (s.trigger&0x1000f)!=4 ||
         (s.clock&0x23f)!=0x23f || s.clock==UINT32_MAX) return false;
     s.gate=Gate::Owner;
-    if (s.tpg || (s.dma&0xc0000000u) || (s.irq & ((bta|done)<<1)) ||
+    if ((s.dma&0xc0000000u) || (s.irq & ((bta|done)<<1)) ||
         (io.rd(regRxCtrl)&0xffff) || io.rd(regReset) || s.length==UINT32_MAX) return false;
+    s.lanes=io.rd(regLanes); s.status=io.rd(regStatus);
     s.gate=Gate::Fault;
     if (s.ack || s.timeout || (s.status&0x80000000u) || (s.phy&0x11111) || (s.fifo&0xcccc4480u) ||
         (s.pll&0x10000) || (s.irq&error) || s.lanes==UINT32_MAX) return false;
+    return true;
+}
+inline bool idle(const Sample &s) {
+    return !s.status && (s.lanes&0x11f0fu)==0x1f0fu;
+}
+template<class Bus> bool sample(Bus &io, Sample &s) {
+    s.gate=Gate::Display;
+    if (!io.displayOn() || !controller(io,s)) return false;
+    s.gate=Gate::Owner;
+    if (s.tpg) return false;
     s.gate=Gate::Busy;
-    if (s.status || (s.lanes&0x11f0fu)!=0x1f0fu) return false;
+    if (!idle(s)) return false;
     s.gate=Gate::Display;
     if (!io.displayOn()) return false;
     s.gate=Gate::Ready;
@@ -102,14 +113,18 @@ template<class Bus> bool sample(Bus &io, Sample &s) {
 }
 
 // dsi_ctrl_hw_cmn_wait_for_cmd_mode_mdp_idle tests STATUS bit 2.
-// Allow one frame at 60 Hz before touching a command. Do not wait through
-// DMA, BTA, ULPS, loss of clocks, ownership changes or controller errors.
+// The NX729J also asserts CMD_BUSY during MDP scanout (5, lanes 1f00).
+// Only allow read-only waiting in these two states. A standalone CMD,
+// DMA, BTA, ULPS or an unknown bit cannot qualify as a frame.
+constexpr unsigned framePolls = 340; // 50 us each, one frame at 60 Hz
+inline bool frameActive(const Sample &s) {
+    return (s.status==4 || s.status==5) && (s.lanes&0x11f00u)==0x1f00u;
+}
 template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
-    constexpr unsigned polls = 340;
     for (unsigned i=0;;++i) {
         s = {};
         if (sample(io,s)) return true;
-        if (s.gate!=Gate::Busy || s.status!=4 || (s.lanes&0x11f00u)!=0x1f00u || i==polls)
+        if (s.gate!=Gate::Busy || !frameActive(s) || i==framePolls)
             return false;
         io.wait(50);
     }
@@ -117,6 +132,10 @@ template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
 
 struct Session {
     unsigned base=0, current=0, packets=0, writes=0, response=0, count=0;
+    // Keep the transaction context distinct from the next status sample.
+    const char *phase="idle";
+    uint32_t command=0, status=0;
+    bool fired=false;
     int last=0;
     bool stopped=false;
 
@@ -124,11 +143,19 @@ struct Session {
     template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0) {
         Sample s;
         const bool reading=cmd==getDbv;
-        if (!acquireIdle(io,s)) return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
+        phase="admit";
+        command=cmd;
+        fired=false;
+        if (!acquireIdle(io,s)) {
+            status=s.status;
+            return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
+        }
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        if (io.rd(regStatus) || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu || !io.displayOn()) return EBUSY;
+        status=io.rd(regStatus);
+        if (status || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu || !io.displayOn()) return EBUSY;
+        phase="load";
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
             io.wr(regRxCtrl,1); io.wr(regRxCtrl,0);
@@ -142,41 +169,61 @@ struct Session {
         io.wr(regPush,bytes==8 ? dbvWord(level) : 0); // FIFO accepts pairs
         io.wr(regDma,dma); io.wr(regLength,bytes);
         Sample check;
-        if (!clocks(io,check)) return stop(EIO);
-        bool ours=io.rd(regTpg)==tpgFifo && io.rd(regDma)==dma &&
-                  io.rd(regLength)==bytes && io.rd(regCtrl)==s.ctrl &&
-                  io.rd(regTrig)==s.trigger && (io.rd(regIrq)&~irqEvents)==masks;
-        if (!ours) return stop(EIO);
-        // Blanking can race FIFO preparation. Veto the trigger, but never
-        // abandon an owned FIFO or an in-flight transaction just because
-        // the display went dark. Keep the hardware checks during cleanup.
-        bool fired=false, complete=false;
-        if (!(io.rd(regIrq)&(done|bta|error)) && !io.rd(regStatus) &&
-            (io.rd(regLanes)&0x11f0fu)==0x1f0fu && io.displayOn()) {
+        bool blanked=false;
+        auto owned=[&]() {
+            if (!controller(io,check)) return false;
+            status=check.status;
+            if (!io.displayOn()) blanked=true;
+            return check.tpg==tpgFifo && check.dma==dma && check.length==bytes &&
+                   check.ctrl==s.ctrl && check.trigger==s.trigger && (check.irq&~irqEvents)==masks &&
+                   (!(check.irq&bta) || (fired && reading));
+        };
+        // Never restart a transaction. Wait in place with the same FIFO,
+        // checking ownership on every poll, including the first idle one.
+        auto ownedIdle=[&]() {
+            for (unsigned i=0;;++i) {
+                if (!owned() || bool(check.irq&done)!=fired) return false;
+                if (idle(check)) return true;
+                if (!frameActive(check) || i==framePolls) return false;
+                io.wait(50);
+            }
+        };
+        phase="armed";
+        if (!ownedIdle()) return stop(EIO);
+        bool complete=false;
+        if (!blanked && io.displayOn()) {
             io.wr(regGo,1);
             ++packets;
             fired=true;
+            phase="done";
+            // Keep the vendor's 5 ms DMA completion budget independent of
+            // the following MDP frame. BTA may still be returning a reply.
+            bool seenDone=false;
             for (unsigned i=0;i<500;++i) {
                 io.wait(10);
-                if (!clocks(io,check)) return stop(EIO);
-                const auto irq=io.rd(regIrq);
-                if (irq&error) break;
-                if ((irq&done) && !(io.rd(regStatus)&0x13) &&
+                if (!owned() || (status&~(reading ? 0x17u : 7u)) ||
+                    (check.lanes&0x1f00u)!=0x1f00u) return stop(EIO);
+                if (seenDone && !(check.irq&done)) return stop(EIO);
+                seenDone=(check.irq&done)!=0;
+                if (seenDone && (idle(check) || frameActive(check)) &&
                     (!reading || (io.rd(regRxCtrl)>>16))) { complete=true; break; }
             }
+            if (!complete) return stop(seenDone ? EIO : ETIMEDOUT);
         }
-        // Never reset or retarget an in-flight engine, even on timeout.
-        if (!clocks(io,check) || (io.rd(regStatus)&0x13) || io.rd(regTpg)!=tpgFifo ||
-            io.rd(regDma)!=dma || io.rd(regLength)!=bytes || io.rd(regCtrl)!=s.ctrl ||
-            io.rd(regTrig)!=s.trigger || (io.rd(regIrq)&~irqEvents)!=masks) return stop(EIO);
-        const uint32_t irq=io.rd(regIrq);
+        // Even if blanked, unwind only a confirmed idle FIFO. Do not
+        // consume the reply or reset a FIFO during the following frame.
+        phase="drain";
+        if (!ownedIdle()) return stop(EIO);
         if (reading && complete) {
             count=io.rd(regRxCtrl)>>16;
             const uint32_t reply=io.rd(regRx);
             response=reply>>24;
             if (count==4 && response==0x22) received=(reply>>8)&0xffff;
             else complete=false;
+            if (!ownedIdle()) return stop(EIO);
         }
+        phase="reset";
+        const uint32_t irq=check.irq;
         io.wr(regTpg,0); io.wr(regReset,1); io.wait(1); io.wr(regReset,0);
         io.wr(regLength,s.length); io.wr(regDma,s.dma);
         if (irq&(done|bta)) io.wr(regIrq,masks|(irq&(done|bta)));
@@ -184,7 +231,8 @@ struct Session {
             (irq&error) || io.rd(regAck) || io.rd(regTimeout) || (io.rd(regFifo)&0xcccc4480u))
             return stop(EIO);
         if (!fired) return EBUSY;
-        if (!complete) return stop((irq&done) ? EIO : ETIMEDOUT);
+        if (!complete) return stop(EIO);
+        phase="idle";
         return 0;
     }
     template<class Bus> int read(Bus &io) {

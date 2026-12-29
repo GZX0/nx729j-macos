@@ -42,6 +42,9 @@ struct Model {
         }
     }
     void wr(Reg reg, uint32_t v) {
+        // A trigger without a completion must not be followed by FIFO reset,
+        // retargeting, acknowledgement or another trigger.
+        assert(!triggered || (!noDone && !busyForever));
         ++changes;
         switch (reg) {
         case regIrq:
@@ -92,6 +95,96 @@ struct Model {
                r[regLength/4]==36 && r[regIrq/4]==0x02000300);
     }
 };
+
+// Reproduce the boundary between the first DBV reply and second max-return
+// request. Both cases have three GO writes, a 4-byte length and a loaded TPG.
+struct FrameRace : Model {
+    enum Fault { None, Command, Dma, Bta, Unknown, Ulps, Clock, Owner, Length,
+                 Trigger, Mask, Completion, ForeignBta };
+    bool afterGo, blocked=false;
+    unsigned frozenAt=0;
+    Fault fault=None;
+    explicit FrameRace(bool fired) : afterGo(fired) {
+        releaseAt=125; // ~6.25 ms, longer than the 5 ms DMA_DONE poll
+    }
+    uint32_t rd(Reg reg) {
+        if (reg==regRx) assert(!blocked);
+        return Model::rd(reg);
+    }
+    void wr(Reg reg, uint32_t v) {
+        assert(!blocked);
+        Model::wr(reg,v);
+        if (afterGo ? (reg==regGo && triggered==3) :
+                      (reg==regLength && prepared==4 && r[regTpg/4]==tpgFifo)) {
+            assert(triggered==3 && readCount==1 && r[regLength/4]==4);
+            assert(first==(afterGo ? getDbv : maxTwo));
+            assert((r[regIrq/4]&(done|bta))==(afterGo ? (done|bta) : 0u));
+            frozenAt=changes;
+            blocked=true;
+            r[regStatus/4]=5;
+            r[regLanes/4]=0x1f00;
+        }
+    }
+    void wait(unsigned us) {
+        if (!blocked) { Model::wait(us); return; }
+        assert(changes==frozenAt);
+        if (us!=50) return;
+        ++frameWaits;
+        if (frameWaits==blankOnWait) blank=1;
+        if (frameWaits!=releaseAt) return;
+        // Revalidate even when the MDP bit clears on this very sample.
+        r[regStatus/4]=0;
+        r[regLanes/4]=0x1f1f;
+        switch (fault) {
+        case None: blocked=false; break;
+        case Command: r[regStatus/4]=1; break;
+        case Dma: r[regStatus/4]=2; break;
+        case Bta: r[regStatus/4]=0x10; break;
+        case Unknown: r[regStatus/4]=0x20; break;
+        case Ulps: r[regLanes/4]=0x0f0f; break;
+        case Clock: gccValue=0; break;
+        case Owner: r[regTpg/4]=0; break;
+        case Length: r[regLength/4]=8; break;
+        case Trigger: r[regTrig/4]^=1; break;
+        case Mask: r[regIrq/4]^=2; break;
+        case Completion: r[regIrq/4]^=done; break;
+        case ForeignBta: r[regIrq/4]|=bta; break;
+        }
+    }
+};
+
+static void frameOverlap() {
+    for (unsigned after=0;after<2;++after) {
+        FrameRace recovered(after); Session ok;
+        assert(!ok.step(recovered,0) && !ok.stopped);
+        assert(recovered.frameWaits==125 && recovered.prepared==5 && recovered.triggered==5);
+        assert(ok.packets==5 && !ok.writes && recovered.readCount==2);
+        assert(ok.base==1023 && ok.current==1023 && ok.response==0x22 && ok.count==4);
+        recovered.restored();
+
+        FrameRace blanked(after); Session cancel;
+        blanked.blankOnWait=1;
+        assert(cancel.step(blanked,0)==EBUSY && !cancel.base && !cancel.writes);
+        assert(blanked.triggered==3 && blanked.frameWaits==125);
+        blanked.restored();
+
+        // None with no release models a stuck frame. Other cases take
+        // ownership away on the first polling interval. Never replay GO.
+        const FrameRace::Fault hazards[]={FrameRace::None,FrameRace::Command,FrameRace::Dma,
+            FrameRace::Bta,FrameRace::Unknown,FrameRace::Ulps,FrameRace::Clock,FrameRace::Owner,
+            FrameRace::Length,FrameRace::Trigger,FrameRace::Mask,FrameRace::Completion,FrameRace::ForeignBta};
+        for (auto fault:hazards) {
+            if (after && fault==FrameRace::ForeignBta) continue; // BTA belongs to the read
+            FrameRace f(after); Session p;
+            f.fault=fault;
+            f.releaseAt=fault==FrameRace::None ? 0 : 1;
+            assert(p.step(f,0)!=0 && p.stopped && !p.writes && !p.base);
+            assert(f.frameWaits==(f.releaseAt ? 1u : 340u));
+            assert(f.triggered==3 && p.packets==3 && f.changes==f.frozenAt);
+            assert(p.step(f,0)==EIO && f.changes==f.frozenAt);
+        }
+    }
+}
 
 static void displayGuard() {
     Model dark; Session s; Sample state;
@@ -148,6 +241,7 @@ static void displayGuard() {
 
 int main() {
     displayGuard();
+    frameOverlap();
     static_assert(dbvWord(1023)==0xffff0351 && dbvWord(1024)==0xff000451);
     Model m;
     Session s;
@@ -214,21 +308,23 @@ int main() {
     }
     // Other DISPCC branches do not share the GCC hardware gating rule.
     assert(!running(0x80000003));
-    Model frame; Session bounded;
-    frame.gccValue=0x80000003;
-    frame.r[regStatus/4]=4; frame.r[regLanes/4]=0x1f00;
-    assert(bounded.step(frame,0)==EBUSY && frame.frameWaits==340 && !frame.changes && !bounded.stopped);
-    frame.releaseAt=345;
-    assert(!bounded.step(frame,0) && frame.frameWaits==345 && bounded.base==1023 && !bounded.writes);
-    const uint32_t notFrame[]={1,2,5,0x10,0x80000004};
+    for (unsigned status=4;status<=5;++status) {
+        Model frame; Session bounded;
+        frame.gccValue=0x80000003;
+        frame.r[regStatus/4]=status; frame.r[regLanes/4]=0x1f00;
+        assert(bounded.step(frame,0)==EBUSY && frame.frameWaits==340 && !frame.changes && !bounded.stopped);
+        frame.releaseAt=345;
+        assert(!bounded.step(frame,0) && frame.frameWaits==345 && bounded.base==1023 && !bounded.writes);
+        Model ulps;
+        ulps.r[regStatus/4]=status; ulps.r[regLanes/4]=0xf00;
+        assert(!acquireIdle(ulps,snap) && !ulps.frameWaits && !ulps.changes);
+    }
+    const uint32_t notFrame[]={1,2,6,7,8,0x10,0x15,0x80000004};
     for (auto busy:notFrame) {
         Model f;
         f.r[regStatus/4]=busy;
         assert(!acquireIdle(f,snap) && !f.frameWaits && !f.changes);
     }
-    Model ulps;
-    ulps.r[regStatus/4]=4; ulps.r[regLanes/4]=0xf00;
-    assert(!acquireIdle(ulps,snap) && !ulps.frameWaits && !ulps.changes);
     struct Fault { Reg reg; uint32_t value; };
     const Fault bad[]={{regVersion,0},{regCtrl,0x1f7},{regTrig,0},{regDma,0x80000000},
         {regTpg,1},{regIrq,2},{regIrq,error},{regStatus,4},{regFifo,0x400},{regPhy,1},
@@ -249,7 +345,9 @@ int main() {
         assert(p.step(f,kind==4 ? 1:0)!=0 && p.stopped && p.writes==(kind==4 ? 1u:0u));
         unsigned before=f.changes;
         assert(p.step(f,0)==EIO && f.changes==before);
-        if (kind!=1 && kind!=5) f.restored();
+        if (kind==0 || kind==1 || kind==5)
+            assert(f.r[regTpg/4]==tpgFifo && f.triggered==1 && f.r[regLength/4]==4);
+        else f.restored();
     }
     Model bright; Session cap; bright.level=2047;
     assert(!cap.step(bright,0));
