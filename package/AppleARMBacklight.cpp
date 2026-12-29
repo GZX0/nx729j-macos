@@ -187,6 +187,7 @@ class ShengBacklight : public IOService {
     // There is no KTZ, GENI, GPIO, power vote, lid or IRQ setup on this path.
     nx_slider::Mailbox nxInbox{};
     unsigned nxPolls=0, nxStable=0, nxFailed=0, nxReady=0, nxArmed=0, nxBusy=0;
+    unsigned nxDeferrals=0;
     uint32_t nxEpoch=0;
     bool nxDsi=false;
     void nxStop(int reason) {
@@ -204,7 +205,12 @@ class ShengBacklight : public IOService {
     }
     void nxService() {
         if (__atomic_load_n(&nxFailed,__ATOMIC_ACQUIRE)) return;
-        __atomic_store_n(&nxArmed,0u,__ATOMIC_RELEASE);
+        // Pair with the producer's exchange even if it saw an armed
+        // timer and did not schedule another callback. Detach this
+        // request BEFORE sampling the display. A concurrent wake may
+        // enqueue a new goal while the old epoch is being inspected.
+        __atomic_exchange_n(&nxArmed,0u,__ATOMIC_ACQ_REL);
+        const auto pending=nxInbox.drain();
         uint32_t epoch=0;
         const bool lit=nx_panel_epoch(&epoch);
         if (!published) {
@@ -226,12 +232,19 @@ class ShengBacklight : public IOService {
             publishFirst();
             return;
         }
-        const unsigned goal=nxInbox.take(epoch);
-        if (!lit || !goal) return;
+        const unsigned goal=pending.goal(epoch);
+        if (!lit || !goal || nxInbox.pending()) { nxBusy=0; return; }
+        nxBusy=pending.retries;
         unsigned measured=0;
         const int rc=nx_panel_move(goal,epoch,&measured);
-        if (rc==EAGAIN) { // no ownership, no hardware access yet
-            if (++nxBusy<=3 && nxInbox.resume(goal,epoch)) nxSchedule();
+        if (rc==EAGAIN) {
+            // Lock contention or a scanout edge before the brightness
+            // write. Defer at most three times. Never overwrite a newer
+            // request or carry a pending fade across a blank.
+            uint32_t check=0;
+            setProperty("NXPanelDeferrals",++nxDeferrals,32);
+            if (++nxBusy<=3 && nx_panel_epoch(&check) && check==epoch &&
+                nxInbox.resume(goal,epoch,nxBusy)) nxSchedule();
             else nxBusy=0;
             return;
         }
@@ -248,6 +261,8 @@ class ShengBacklight : public IOService {
         if (!level) { nxStop(-34); return; }
         native_backlight_stats[2]=int32_t(measured);
         setProperty("NXPanelDBV",measured,32);
+        uint32_t check=0;
+        if (!nx_panel_epoch(&check) || check!=epoch) return;
         publish(level);
         if (measured!=goal && nxInbox.resume(goal,epoch)) nxSchedule();
     }
@@ -806,12 +821,13 @@ public:
                        int32_t(input)<0 ? kIOReturnSuccess : kIOReturnBadArgument;
             }
             const unsigned logical=nits ? levelForNits(int32_t(input)) : unsigned(input);
+            const uint64_t marker=nxInbox.begin();
             uint32_t epoch=0;
             if (!logical || !nx_panel_epoch(&epoch)) {
-                nxInbox.submit(0,0);
+                nxInbox.finish(marker,0,0);
                 return kIOReturnSuccess;
             }
-            nxInbox.submit(logical,epoch);
+            if (!nxInbox.finish(marker,logical,epoch)) return kIOReturnSuccess;
             bump(1);
             // Never run DSI or wait for the work loop on WindowServer's thread.
             return nxSchedule();

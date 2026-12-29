@@ -131,6 +131,20 @@ template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
     }
 }
 
+// During a frame edge the separate STATUS and lane STOP reads can straddle
+// scanout (STATUS=0, active data lanes). Only defer before loading this
+// packet. Confirm idle or MDP activity independently, with unchanged
+// controller ownership. A command, DMA, BTA, ULPS or fault cannot qualify.
+template<class Bus> bool frameBoundary(Bus &io, const Sample &s) {
+    if (!frameActive(s) && (s.status || (s.lanes&0x11f0fu)!=0x1f00u)) return false;
+    if ((s.irq&(done|bta)) || (s.rxCtrl && s.rxCtrl!=(4u<<16))) return false;
+    Sample check;
+    if (!sample(io,check) && (check.gate!=Gate::Busy || !frameActive(check))) return false;
+    return check.ctrl==s.ctrl && check.trigger==s.trigger && check.dma==s.dma &&
+           check.length==s.length && check.rxCtrl==s.rxCtrl &&
+           !((s.irq^check.irq)&(~irqEvents|done|bta));
+}
+
 struct Session {
     unsigned base=0, current=0, packets=0, writes=0, response=0, count=0;
     // All 16 bits, including zero, are meaningful when diagnosing a reply.
@@ -139,13 +153,13 @@ struct Session {
     unsigned target=absent, observed=absent, first=absent, delayed=absent, retries=0;
     // Keep the transaction context distinct from the next status sample.
     const char *phase="idle";
-    uint32_t command=0, status=0;
+    uint32_t command=0, status=0, admissionLanes=0;
     bool fired=false;
     int last=0;
     bool stopped=false;
 
     int stop(int rc) { stopped=true; return rc; }
-    template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0) {
+    template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0, bool defer=false) {
         Sample s;
         const bool reading=cmd==getDbv;
         phase="admit";
@@ -154,13 +168,17 @@ struct Session {
         if (reading) response=count=0; // never attribute an earlier 0x52 to this request
         if (!acquireIdle(io,s)) {
             status=s.status;
+            admissionLanes=s.lanes;
+            if (defer && s.gate==Gate::Busy && frameBoundary(io,s)) return EAGAIN;
             return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
         }
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        status=io.rd(regStatus);
-        if (status || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu || !io.displayOn()) return EBUSY;
+        status=s.status=io.rd(regStatus);
+        admissionLanes=s.lanes=io.rd(regLanes);
+        if (!io.displayOn()) return EBUSY;
+        if (!idle(s)) return defer && frameBoundary(io,s) ? EAGAIN : EBUSY;
         phase="load";
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
@@ -264,10 +282,10 @@ struct Session {
         phase="idle";
         return 0;
     }
-    template<class Bus> int read(Bus &io) {
+    template<class Bus> int read(Bus &io, bool defer=false) {
         observed=absent;
-        if (int rc=send(io,maxTwo)) return rc;
-        if (int rc=send(io,getDbv)) return rc;
+        if (int rc=send(io,maxTwo,0,defer)) return rc;
+        if (int rc=send(io,getDbv,0,defer)) return rc;
         if (!io.displayOn()) return EBUSY;
         observed=received;
         return 0;
@@ -309,15 +327,22 @@ struct Session {
             return ERANGE;
         if (!io.displayOn() || io.blankFrames()!=epoch) return EBUSY;
         if (current==goal) return 0;
-        return apply(io,0,0,nx_slider::next(current,goal),epoch);
+        const unsigned prior=writes;
+        const int rc=apply(io,0,0,nx_slider::next(current,goal),epoch);
+        if (rc!=EAGAIN) return rc;
+        // A pre-read may have completed, but the 0x51 must never have
+        // fired. A later attempt starts anew with a fresh DBV comparison.
+        if (stopped || fired || writes!=prior) return stop(EIO);
+        return io.displayOn() && io.blankFrames()==epoch ? EAGAIN : EBUSY;
     }
 private:
     template<class Bus> int apply(Bus &io, int direction, unsigned amount, unsigned level, uint32_t epoch) {
         if (stopped) return EIO;
         target=observed=first=delayed=absent;
         if (!base && direction) return EAGAIN; // require an explicit baseline read first
-        if (int rc=send(io,page0)) return rc;
-        if (int rc=read(io)) return rc;
+        const bool defer=level!=0; // slider only, up to (but not including) GO on 0x51
+        if (int rc=send(io,page0,0,defer)) return rc;
+        if (int rc=read(io,defer)) return rc;
         if (!base) {
             // No fallback to the Linux default. Capture two consistent
             // 0x52 replies before even considering a brightness write.
@@ -335,7 +360,7 @@ private:
         if (level && (blanks!=epoch || !io.displayOn())) return EBUSY;
         target=unsigned(requested);
         observed=absent; // A pre-write value is not evidence of a post-write sample.
-        if (int rc=send(io,longThree,target)) return rc;
+        if (int rc=send(io,longThree,target,defer)) return rc;
         if (int rc=read(io)) return stop(rc);
         first=observed;
         if (first==current) {

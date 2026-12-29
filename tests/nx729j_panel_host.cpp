@@ -430,6 +430,86 @@ static void displayGuard() {
     }
 }
 
+// Insert a frame edge at the initial admission sample or at the final
+// STATUS/lane check, before the FIFO for a selected packet has been loaded.
+struct Admission : Model {
+    unsigned after=7, sampleAt=2, samples=0, edgeStatus=0, edgeLanes=0x1f00;
+    bool wake=false, edgeRead=false;
+    Reg change=regVersion;
+    uint32_t mask=0;
+    Admission() { level=2048; }
+    uint32_t rd(Reg reg) {
+        if (triggered==after && !r[regTpg/4]) {
+            if (reg==regVersion && samples==sampleAt) {
+                r[change/4]^=mask;
+                if (wake) ++swaps[8];
+            }
+            // sample() reads lanes first. The immediate check reads STATUS first.
+            if (reg==regLanes && !edgeRead && (sampleAt==1 ? samples==0 : samples==2)) {
+                edgeRead=true;
+                return edgeLanes;
+            }
+            if (reg==regStatus && ++samples==sampleAt) return edgeStatus;
+        }
+        return Model::rd(reg);
+    }
+};
+
+static void admissionRace() {
+    for (unsigned sampleAt=1;sampleAt<=2;++sampleAt) {
+        for (unsigned at=5;at<=10;++at) {
+            Admission m; Session s;
+            m.sampleAt=sampleAt; m.after=at;
+            assert(!s.step(m,0));
+            const int result=s.slider(m,1900,0);
+            assert(!s.fired && !strcmp(s.phase,"admit") && s.packets==at);
+            assert(s.admissionLanes==0x1f00 && m.r[regLanes/4]==0x1f0f);
+            m.restored();
+            if (at<9) {
+                assert(result==EAGAIN && !s.stopped && !s.writes && s.current==2048);
+                if (at==7) assert(s.command==getDbv && !s.status && s.target==Session::absent);
+                assert(!s.slider(m,1900,0) && s.current==1920 && s.writes==1 && s.packets==at+6);
+                m.restored();
+            } else {
+                assert(result==EBUSY && s.stopped && s.writes==1 && s.current==2048 && m.level==1920);
+                assert(s.slider(m,1900,0)==EIO && s.packets==at && s.writes==1);
+            }
+        }
+    }
+    for (unsigned status=4;status<=5;++status) {
+        Admission m; Session s;
+        m.edgeStatus=status;
+        assert(!s.step(m,0));
+        assert(s.slider(m,1735,0)==EAGAIN && !s.writes && !s.stopped);
+        ++m.level; // always compare a new DBV before the deferred write
+        assert(s.slider(m,1735,0)==EIO && s.stopped && !s.writes);
+    }
+    struct Hazard { Reg reg; unsigned mask; };
+    const Hazard hazards[]={{regTpg,1},{regDma,1},{regLength,4},{regIrq,done},{regIrq,bta},
+                            {regRxCtrl,4u<<16},{regIrq,2},{regTrig,16},{regAck,1},
+                            {regStatus,2},{regLanes,0x10000},{regClock,1}};
+    for (auto fault:hazards) {
+        Admission m; Session s;
+        assert(!s.step(m,0));
+        m.change=fault.reg; m.mask=fault.mask;
+        assert(s.slider(m,1735,0)==EBUSY && !s.writes && s.packets==7);
+    }
+    const unsigned unsafe[]={1,2,7,0x10,0x80000000};
+    for (unsigned status:unsafe) {
+        Admission m; Session s;
+        m.edgeStatus=status;
+        assert(!s.step(m,0));
+        assert(s.slider(m,1735,0)==EBUSY && !s.writes && s.packets==7);
+    }
+    Admission wake; Session s;
+    wake.wake=true;
+    assert(!s.step(wake,0));
+    assert(s.slider(wake,1735,0)==EBUSY && !s.writes && wake.swaps[8]==1);
+    Admission manual; Session test;
+    assert(!test.step(manual,0));
+    assert(test.step(manual,-1)==EBUSY && !test.writes);
+}
+
 static void nativeSlider() {
     using namespace nx_slider;
     assert(!level(0) && !level(last+1) && level(1)==low && level(last)==high);
@@ -438,16 +518,20 @@ static void nativeSlider() {
     Mailbox box;
     box.submit(first,7);
     box.submit(last,7);
-    assert(box.take(7)==high && !box.take(7));
+    assert(box.drain().goal(7)==high && !box.drain().goal(7));
     box.submit(first,7);
-    assert(!box.take(8)); // blank between the request and service
+    assert(!box.drain().goal(8)); // blank between the request and service
     box.submit(first,8);
-    assert(box.take(8)==low);
+    assert(box.drain().goal(8)==low);
     box.submit(last,8); // later request during a DSI transfer
-    assert(!box.resume(low,8) && box.take(8)==high);
+    assert(!box.resume(low,8) && box.drain().goal(8)==high);
     box.submit(0,8);
-    assert(!box.resume(high,8) && !box.take(8));
-    assert(box.resume(high,8) && box.take(8)==high);
+    assert(!box.resume(high,8) && !box.drain().goal(8));
+    assert(box.resume(high,8) && box.drain().goal(8)==high);
+    assert(!box.resume(high,8,4) && !box.pending());
+    assert(box.resume(high,UINT32_MAX,3));
+    const auto pending=box.drain();
+    assert(pending.goal(UINT32_MAX)==high && !pending.goal(0) && pending.retries==3);
     Model m; Session p;
     m.level=high;
     assert(p.slider(m,low,0)==ERANGE && !m.changes);
@@ -481,6 +565,7 @@ static void nativeSlider() {
 }
 
 int main() {
+    admissionRace();
     nativeSlider();
     displayGuard();
     replyGuard();

@@ -115,12 +115,12 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
             "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
             "%s version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
             "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x "
-            "phase=%s cmd=%x fired=%u txn=%x target=%s observed=%s first=%s delayed=%s retries=%u",
+            "phase=%s cmd=%x fired=%u txn=%x admit_lanes=%x target=%s observed=%s first=%s delayed=%s retries=%u",
             gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
             state.base,state.current,state.packets,state.writes,state.response,state.count,
             clockInfo,s.version,s.ctrl,s.status,s.irq,s.trigger,s.dma,s.length,s.tpg,
             s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes,
-            state.phase,state.command,unsigned(state.fired),state.status,
+            state.phase,state.command,unsigned(state.fired),state.status,state.admissionLanes,
             dbv(state.target,target),dbv(state.observed,observed),
             dbv(state.first,first),dbv(state.delayed,delayed),state.retries);
     };

@@ -21,9 +21,13 @@ class NativeSlider(unittest.TestCase):
         self.assertIn("kIOTimerEventSourceOptionsPriorityWorkLoop", src)
         self.assertNotIn("gSe[", backend + handler)
         self.assertNotIn("setLevel(", backend + handler)
+        diagnostic = (ROOT / "package/NxPanel.h").read_text(encoding="utf-8")
+        diagnostic = diagnostic[diagnostic.index("    const char *const gates[]="):
+                                diagnostic.index("\n}\n\nstatic int nxPanelApply")]
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             path = Path(tmp)
             (path / "Slider.inc").write_text(backend + "\nint setProperties() {\n" + handler + "\n}")
+            (path / "Diagnostic.inc").write_text(diagnostic)
             compiler = [tool, "cc"] if Path(tool).stem == "zig" else [tool]
             exe = path / ("test.exe" if os.name == "nt" else "test")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
