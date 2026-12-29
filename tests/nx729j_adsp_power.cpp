@@ -66,7 +66,8 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
 void wake(uint32_t events) { gPending |= events; }
 void fail(int stage, int rc) { native_adsp_stats[0] = -stage; native_adsp_stats[1] = rc; }
 void readCrashReason() { ++smemReads; }
-void kickSmp2p() {}
+unsigned smpKicks;
+void kickSmp2p() { ++smpKicks; }
 volatile uint8_t *item(uint16_t, uint32_t *) { abort(); }
 void release(int &) { ++releases; }
 void unmap(Window &) {}
@@ -103,6 +104,8 @@ template<class F> bool waitUntil(uint32_t ms, F done) {
 }
 #if NX729J_ADSP
 static unsigned batteryStops;
+static unsigned interruptions;
+void nxBatteryInterrupted() { ++interruptions; }
 void nxBatteryStopped() { ++batteryStops; }
 #endif
 #include "NxPower.inc"
@@ -129,7 +132,7 @@ void reset() {
     ipccId = QCOM_IPCC_NONE;
     nxCompleted = 0;
     gIrq = ack = gHandedOver = gGlinkStarted = false;
-    gSlave = 0;
+    smpKicks = gSlave = 0;
     result = Success;
     armcpu_spi_attach = attach;
     rsc[0] = 0x30000;
@@ -137,6 +140,8 @@ void reset() {
     rsc[irqStatus] = rsc[status] = 1;
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
+    nxSmp2pPaused = nxClientPending = false;
+    interruptions = 0;
     nxVoteInFlight = nxRscAttached = nxIpccAttached = false;
     nxBlockedSpi = 0;
     armcpu_spi_mask = maskSpi;
@@ -148,6 +153,75 @@ void reset() {
     gQmp.state = QcomQmpOpen;
 }
 #if NX729J_ADSP
+void smpEvents() {
+    QcomSmp2p remote{};
+    auto begin = [&](int stage) {
+        reset();
+        assert(attachIrqs());
+        qcom_smp2p_init_out(&remote, incoming, 2, 0);
+        qcom_smp2p_init_out(&gP2p, outgoing, 0, 2);
+        gP2p.in = incoming;
+        nxCompleted = native_adsp_stats[0] = stage;
+    };
+    // The QMP wait can service multiple doorbells before the next nxCanLoad.
+    // Its gSlave veto must survive a peer reverting to zero, with no reply.
+    const uint32_t earlySignals[] = {kReady, kHandover, kFatal, 1u << 31};
+    for (uint32_t early : earlySignals) {
+        begin(StDoorbells);
+        assert(!qcom_smp2p_add_entry(&remote, "slave-kernel"));
+        incoming[4] = QCOM_SMP2P_FLAG_RESTART_DONE;
+        assert(qcom_smp2p_update(&remote, 0, early, early));
+        assert(!nxClientEvents(kEvSmp2p));
+        assert(qcom_smp2p_update(&remote, 0, early, 0));
+        assert(!nxClientEvents(kEvSmp2p));
+        assert(gSlave == early && uint32_t(native_adsp_stats[3]) == early);
+        assert(!gP2p.negotiated && !gP2p.seen_entries && !smpKicks && !outgoing[4]);
+        assert(!gHandedOver && !writes && !smemReads);
+    }
+    for (unsigned fault = 0; fault < 6; ++fault) {
+        begin(StStarted);
+        // A peer may announce a valid header before adding slave-kernel.
+        assert(!nxClientEvents(kEvSmp2p));
+        assert(gP2p.negotiated && !gP2p.seen_entries && !nxSmp2pPaused);
+        assert(!qcom_smp2p_add_entry(&remote, "slave-kernel"));
+        assert(qcom_smp2p_update(&remote, 0, kReady, kReady));
+        assert(!nxClientEvents(kEvSmp2p) && gSlave == kReady && gP2p.seen_entries == 1);
+        nxCompleted = native_adsp_stats[0] = StChannel;
+        uint32_t saved[QCOM_SMP2P_ITEM_BYTES / 4];
+        memcpy(saved, incoming, sizeof saved);
+        assert(qcom_smp2p_update(&remote, 0, kHandover, kHandover));
+        if (fault == 0) incoming[0] = 0;
+        if (fault == 1) incoming[2] = 0;
+        if (fault == 2) incoming[3] = 0xffff0001;
+        if (fault == 3 || fault == 5) incoming[3] = QCOM_SMP2P_MAX_ENTRIES;
+        if (fault == 4) {
+            incoming[5] = 0;
+            assert(qcom_smp2p_add_entry(&remote, "slave-kernel") == 1);
+            assert(qcom_smp2p_update(&remote, 1, kHandover, kHandover));
+        }
+        incoming[4] = QCOM_SMP2P_FLAG_RESTART_DONE;
+        assert(!nxClientEvents(kEvSmp2p | kEvGlink));
+        assert(nxSmp2pPaused && nxClientPending && native_adsp_stats[3] == -1);
+        assert(!nxClientEvents(kEvSmp2p) && interruptions == 1);
+        assert(gSlave == kReady && native_adsp_stats[0] == StChannel && !shutdowns);
+        assert(!gHandedOver && !writes && !smpKicks && !outgoing[4]);
+        memcpy(incoming, saved, sizeof saved);
+        // A timer is not evidence that the slot has recovered.
+        assert(!nxClientEvents(kEvSend) && nxSmp2pPaused);
+        const uint32_t next = kHandover | (fault == 5 ? kFatal : 0);
+        assert(qcom_smp2p_update(&remote, 0, next, next));
+        if (fault == 5) {
+            assert(!nxClientEvents(kEvSmp2p));
+            assert(native_adsp_stats[0] == -StReady && !gHandedOver && !writes && smemReads == 1);
+            continue;
+        }
+        assert(nxClientEvents(kEvSmp2p));
+        assert(!nxSmp2pPaused && !nxClientPending && gSlave == (kReady | kHandover));
+        assert(gHandedOver && clears == 1 && native_adsp_stats[0] == StChannel);
+        assert(!nxClientEvents(kEvSmp2p) && clears == 1);
+        assert(nxClientEvents(kEvSend));
+    }
+}
 void recovery() {
     for (int last = StDoorbells; last <= StChannel; ++last) {
         reset();
@@ -288,6 +362,7 @@ int main() {
         const unsigned count = writes;
         assert(vote(0, 0) == -16 && writes == count && rsc[enable] == 3);
     }
+    smpEvents();
     recovery();
 #else
     assert(!mailbox[16] && gQmp.state == QcomQmpOpen);

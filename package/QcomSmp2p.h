@@ -23,7 +23,7 @@ typedef struct {
     uint16_t local_pid, remote_pid;
     uint8_t negotiated, ssr_ack_enabled, ssr_acked;
     uint32_t last[QCOM_SMP2P_MAX_ENTRIES];  /* inbound values last seen, by inbound entry index */
-    uint32_t seen_entries;
+    uint32_t seen_entries;  /* pinned slot mask for a single tracked inbound entry */
 } QcomSmp2p;
 
 /* Writes a fresh outbound item (zeroes, header, then the version word last so the remote never sees a half-made item). */
@@ -44,6 +44,11 @@ uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index);
  * bits of the named inbound entry that changed since the last call (changed) and its current value (value). Returns 1 when our item
  * changed so the remote has to be rung. */
 int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_t *changed);
+
+/* Monitor a single named entry. Before start this only samples the value, without negotiating or acknowledging. After
+ * start the first published slot is pinned. A negative result means a previously tracked slot cannot be trusted this
+ * time. Ignore that sample and wait for a valid doorbell. Other results have the same meaning as qcom_smp2p_service. */
+int qcom_smp2p_service_tracked(QcomSmp2p *s, const char *entry, int started, uint32_t *value, uint32_t *changed);
 
 #ifdef __cplusplus
 }

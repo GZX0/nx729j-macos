@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "NxWcnRails.h"
+#include "NxAdspPlan.h"
 
 using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
@@ -50,7 +51,9 @@ static int capture(Request *req, const char *text, size_t size) {
     return 0;
 }
 static int (*provider)(char *, size_t);
+static int (*planProvider)(char *, size_t);
 #define nx_battery_db_text provider
+#define nx_battery_plan_text planProvider
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, Request *req)
 #define SYSCTL_OUT capture
 #define BDE_DC
@@ -62,6 +65,7 @@ enum { CTLTYPE_STRING = 1, CTLFLAG_RD = 2, CTLFLAG_LOCKED = 4 };
     }
 #include "NxInventorySysctl.inc"
 #undef nx_battery_db_text
+#undef nx_battery_plan_text
 
 constexpr unsigned entry(unsigned i) { return 144 + 24 * i; }
 constexpr unsigned aux(unsigned i) { return 144 + 256 + 8 * i; }
@@ -136,7 +140,54 @@ static void acvMetadata() {
     for (unsigned i = 3; i < 6; ++i) assert(inv.result[i] == QcomRpmhCorrupt);
     assert(!inv.result[6] && inv.admissionError() == -EINVAL);
 }
+static void plans() {
+    using namespace nx_adsp;
+    // Exercise both divisions, no average channel multiplier, no wrap,
+    // exact mask resources and the 14-bit cap.
+    assert(peakY(LP0, {1000, 16, 0}, 0) == 0);
+    assert(peakY(SH0, {1000, 1, 0}, 95) == 5);
+    assert(peakY(CE0, {1000, 1, 0}, 95) == 11);
+    assert(peakY(MC0, {1000, 1, 0}, 95) == 23);
+    assert(peakY(SN0, {UINT32_MAX, 1, 0}, 1) == 1);
+    assert(peakY(SN3, {UINT32_MAX, 1, 0}, UINT32_MAX) == 62);
+    assert(peakY(MC0, {1, 65535, 0}, UINT32_MAX) == 16383);
+    assert(peakY(ACV, {}, UINT32_MAX) == 8 && peakY(SH1, {}, UINT32_MAX) == 1);
+    assert(peakY(ACV, {}, 0) == 0 && peakY(SH1, {}, 0) == 0);
+    NxAdspInventory inv{};
+    fixture();
+    // Move the data past the 11-entry table before adding the SCM initiator.
+    memmove(db + aux(0) + 64, db + aux(0), 7 * 8);
+    put16(12, 320); put16(28, 320); put16(30, 8);
+    for (unsigned i = 7; i <= 10; ++i) {
+        const unsigned at = aux(i) + 64;
+        memcpy(db + entry(i), linkNames[i - 3], 3);
+        put32(entry(i) + 16, 0x50000 + i * 4);
+        put16(entry(i) + 20, 8); put16(entry(i) + 22, i * 8);
+        if (i != 10) { put32(at, UINT32_MAX); put16(at + 4, 1); }
+        db[at + 6] = uint8_t(i - 1);
+    }
+    put16(aux(1) + 64 + 4, 0x180); put16(aux(1) + 64 + 6, 0x200);
+    inv.inspect(db);
+    const Plan &p = inv.plan;
+    assert(p.xo == 3 && p.vendor[0] == 2 && p.maximum[0] == 3);
+    assert(p.vendor[1] == -1 && p.maximum[1] == 1); // ARC clamping cannot satisfy 0x180
+    assert(p.link[CE0].y == 124 && p.link[SN3].y == 62 && p.link[SN0].y == 62);
+    assert(p.link[SH1].y == 1 && p.link[SH1].vcd == 9);
+    db[aux(10) + 64 + 6] = 10;
+    put32(entry(8) + 16, 0x50024); // SN3 aliases SN0
+    put16(entry(7) + 20, 9); // unknown CE0 layout
+    inv.inspect(db);
+    for (unsigned i = CE0; i <= SH1; ++i) assert(p.link[i].y == -2 && p.link[i].vcd == -1);
+    assert(!inv.admissionError()); // SCM observation is independent
+    db[aux(3) + 64 + 7] = 1;
+    put32(entry(8) + 16, 0x50010); // alias on SH0
+    put32(entry(1) + 16, 0x30000);
+    inv.inspect(db);
+    assert(p.link[LP0].y == -2 && p.link[SH0].y == -2 && inv.admissionError() == -EINVAL);
+    assert(p.xo == -1 && p.vendor[0] == -1 && p.maximum[0] == -1);
+}
 int main() {
+    plans();
     acvMetadata();
     NxAdspInventory inv{};
     for (unsigned i = 0; i < 7; ++i) {
@@ -166,9 +217,12 @@ int main() {
     fixture();
     Request r{};
     assert(nxbat_db(&r) == ENOTSUP);
+    assert(nxbat_plan(&r) == ENOTSUP);
+    planProvider = nx_battery_plan_text;
     provider = nx_battery_db_text;
     r.newptr = &r;
     assert(nxbat_db(&r) == EPERM && !allocs);
+    assert(nxbat_plan(&r) == EPERM && !allocs);
     r.newptr = nullptr;
     failAlloc = true;
     assert(nxbat_db(&r) == ENOMEM && !maps);
@@ -180,6 +234,9 @@ int main() {
         assert(!nxbat_db(&r));
         assert(!strcmp(r.text, "cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=present "
                        "LP0=present SH0=present MC0=present ACV=present power=unknown pdc6=unchecked"));
+        assert(!nxbat_plan(&r));
+        assert(!strcmp(r.text, "cmd_db=plan xo=3 lcx=-1/1 lmx=-1/1 applied=0\n"
+                       "LP0=16383@0 SH0=16383@0 MC0=16383@0 ACV=8@1 CE0=-1@-1 SN3=-1@-1 SN0=-1@-1 SH1=-1@-1"));
         assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);
         memset(db, 0, sizeof db); // second call must use the cached result
     }

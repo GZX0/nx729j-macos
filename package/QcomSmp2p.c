@@ -89,12 +89,9 @@ int qcom_smp2p_find_in(const QcomSmp2p *s, const char *name)
 
 uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index) {return s->in[W_ENTRY(index) + 4];}
 
-int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_t *changed)
+static int negotiate(QcomSmp2p *s)
 {
     int ring = 0;
-    *value = 0;
-    *changed = 0;
-    if (qcom_smp2p_check_in(s->in, s->local_pid, s->remote_pid)) return 0;
     if (!s->negotiated) {
         const uint32_t ours = s->out[W_VERSION], theirs = s->in[W_VERSION];
         if ((ours & 0xff) == (theirs & 0xff)) {
@@ -114,12 +111,41 @@ int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_
             ring = 1;
         }
     }
-    const int index = qcom_smp2p_find_in(s, entry);
-    if (index >= 0) {
-        const uint32_t now = qcom_smp2p_in_value(s, index);
-        *value = now;
-        *changed = now ^ s->last[index];
-        s->last[index] = now;
-    }
     return ring;
+}
+
+static void sample(QcomSmp2p *s, int index, uint32_t *value, uint32_t *changed)
+{
+    if (index < 0) return;
+    const uint32_t now = qcom_smp2p_in_value(s, index);
+    *value = now;
+    *changed = now ^ s->last[index];
+    s->last[index] = now;
+}
+
+int qcom_smp2p_service(QcomSmp2p *s, const char *entry, uint32_t *value, uint32_t *changed)
+{
+    *value = *changed = 0;
+    if (qcom_smp2p_check_in(s->in, s->local_pid, s->remote_pid)) return 0;
+    const int ring = negotiate(s);
+    sample(s, qcom_smp2p_find_in(s, entry), value, changed);
+    return ring;
+}
+
+int qcom_smp2p_service_tracked(QcomSmp2p *s, const char *entry, int started, uint32_t *value, uint32_t *changed)
+{
+    *value = *changed = 0;
+    if (qcom_smp2p_check_in(s->in, s->local_pid, s->remote_pid))
+        return started && s->seen_entries ? -1 : 0;
+    const int index = qcom_smp2p_find_in(s, entry);
+    if (!started) {
+        if (index >= 0) *value = qcom_smp2p_in_value(s, index);
+        return 0;
+    }
+    /* A peer can publish the header before adding the entry. Once published, entries are append-only. */
+    const uint32_t slot = index < 0 ? 0 : 1u << index;
+    if (s->seen_entries && s->seen_entries != slot) return -1;
+    s->seen_entries = slot;
+    sample(s, index, value, changed);
+    return negotiate(s);
 }

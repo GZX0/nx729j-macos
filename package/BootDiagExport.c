@@ -550,6 +550,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
 
 // This metadata is available even when the ADSP boot argument is zero.
 extern int nx_battery_db_text(char *, size_t) __attribute__((weak_import));
+extern int nx_battery_plan_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_db_status SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
@@ -563,6 +564,20 @@ static int nx_battery_db_status SYSCTL_HANDLER_ARGS {
 static const char d_nx_battery_db[] BDE_DC = "NX729J ADSP cmd-db entries only, no power or interrupt state";
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_db, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_db_status, "A", d_nx_battery_db);
+
+static int nx_battery_plan_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_battery_plan_text) return ENOTSUP;
+  char text[192];
+  const int n = nx_battery_plan_text(text, sizeof text);
+  if (n < 0) return -n;
+  if (!n || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_battery_plan[] BDE_DC = "NX729J LPASS/SCM ARC and peak BCM calculation, no votes";
+SYSCTL_PROC(_kern, OID_AUTO, nxbat_plan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_plan_status, "A", d_nx_battery_plan);
 
 // Read with "sysctl kern.rm8" from the on-screen keyboard. Only latched
 // numeric samples. No device I/O, user records, network IDs or log data.

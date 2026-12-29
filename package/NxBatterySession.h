@@ -31,6 +31,18 @@ struct Session {
         sample.listening = sample.listening && probe.connected() && timed() && probe.phase != Probe::Stopped;
         return sample;
     }
+    // ADSP worker only. This never sends or resets a channel. UCSI has
+    // no request ID, so a partially sent command cannot be retried.
+    nx_ucsi::View interrupted() {
+        report = sample.interrupted();
+        auto &c = probe.connector;
+        if (c.running()) c.stop(nx_ucsi::Query::Link);
+        c.invalidate();
+        const bool listening = probe.alt.listening;
+        probe.alt = {};
+        probe.alt.listening = listening;
+        return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
+    }
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
     nx_ucsi::View connector(QcomGlink &link, bool requested) {

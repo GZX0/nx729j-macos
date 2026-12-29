@@ -387,12 +387,64 @@ static uint64_t nxBatteryClock() { return tick; }
 static void IOLockLock(IOLock *p) { assert(!p->held); p->held=true; }
 static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
 static nx_battery::Reading nxBatteryReading{};
+static nx_alt::Sample nxAltReading{};
 static Integration *fixture;
 #define gNxBattery (fixture->live)
 #define gGlink (fixture->apps)
 #include "../package/NxUcsiBridge.inc"
 #undef gGlink
 #undef gNxBattery
+
+static void gaps() {
+    mode=3;
+    nxBatteryLock=&guard;
+    for (unsigned fault=0;fault<4;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxPortView={};
+        nxPortPending=false;
+        s.notify(initialUp);
+        s.complete();
+        nxBatteryReading=Reading::capture(s.live.report);
+        nxAltReading.listening=true;
+        nxAltReading.events=1;
+        nxPortService();
+        assert(!nx_ucsi_submit());
+        if (fault==1) { nxPortService(); s.pump(); assert(s.connectorPackets==1); }
+        if (fault==2) { tick=Sample::refreshMs; s.pump(); assert(s.gets==7); }
+        nxBatteryInterrupted();
+        uint32_t gen=0, status=0;
+        assert(!guard.held && !nxPortPending && !nxAltReading.listening && !nxAltReading.events);
+        assert(!nx_ucsi_connection(&gen,&status) && !nxBatteryReading.publishable());
+        assert(nxBatteryReading.percent==-1 && nxBatteryReading.usb==-1);
+        assert(nx_ucsi_submit()==(fault==1 ? -EIO : -EAGAIN));
+        if (fault==2) {
+            // A delayed answer must not start the next property request.
+            s.property(4, 5000);
+            assert(s.gets==7 && s.live.report.phase==Sample::Stopped);
+            continue;
+        }
+        assert(s.live.report.phase==Sample::Waiting);
+        tick=fault==3 ? Sample::validityMs : Sample::refreshMs-1;
+        s.pump();
+        nxPortService();
+        assert(s.gets==6 && s.connectorPackets==(fault==1 ? 1u : 0u));
+        if (fault==3) { assert(s.live.report.phase==Sample::Expired); continue; }
+        ++tick;
+        s.pump();
+        s.complete();
+        nxBatteryReading=Reading::capture(s.live.report);
+        nxPortService();
+        assert(nxBatteryReading.publishable() && nxBatteryReading.sampledMs==tick);
+        assert(nx_ucsi_submit()==(fault==1 ? -EIO : 0));
+    }
+    fixture=nullptr;
+    nxBatteryLock=nullptr;
+    mode=0;
+    nxPortView={};
+    nxPortPending=false;
+    nxBatteryReading={};
+}
 
 static void test() {
     Integration s(2);
@@ -601,5 +653,6 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    bridge::gaps();
     bridge::test();
 }

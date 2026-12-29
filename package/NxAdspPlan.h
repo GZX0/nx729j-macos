@@ -1,0 +1,61 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// SM8550 LPASS and SCM peak-bandwidth requirements, computed on a cmd-db
+// copy. No register addresses, TCS payloads or claims on shared resources.
+#pragma once
+#include "NxWcnRails.h"
+
+namespace nx_adsp {
+// Linux v6.18 interconnect/qcom/sm8550.c and bcm-voter.c. LPASS and
+// SCM have different initiators but share the LLCC and EBI tail. With
+// avg=0 the shared requirement is the maximum peak, not two summed votes.
+enum Link : unsigned { LP0, SH0, MC0, ACV, CE0, SN3, SN0, SH1, LinkCount };
+constexpr const char *linkNames[LinkCount] = {"LP0", "SH0", "MC0", "ACV", "CE0", "SN3", "SN0", "SH1"};
+
+inline uint64_t dividePeak(uint64_t value, uint32_t divisor) {
+    return value && value < divisor ? 1 : value / divisor;
+}
+
+// One active peak request, in interconnect units (kB/s). Does not model
+// release, keepalive or existing bandwidth users. Neither mask takes units.
+inline unsigned peakY(unsigned i, const nx_wcn::BcmData &data, uint32_t peak) {
+    if (!peak || i >= LinkCount) return 0;
+    if (i == ACV) return 8;
+    if (i == SH1) return 1;
+    if (!data.width || !data.unit) return 0;
+    const unsigned bus = i == MC0 ? 4 : i == CE0 ? 8 : 16;
+    const uint64_t scaled = dividePeak(uint64_t(peak) * data.width, bus);
+    const uint64_t y = dividePeak(scaled * 1000, data.unit);
+    return y > 0x3fff ? 0x3fff : unsigned(y);
+}
+
+struct Plan {
+    // -1 unavailable. Show both the vendor request and mainline proxy
+    // index. The generic ARC helper clamps above maximum, so check again.
+    int xo, vendor[2], maximum[2];
+    struct LinkData { int y, vcd; } link[LinkCount];
+
+    void rail(unsigned i, const QcomRpmhResource &resource, int index) {
+        maximum[i] = index;
+        uint32_t id = 0;
+        if (index > 0 && !qcom_rpmh_level_index(&resource, 0x180, &id) && resource.levels[id] >= 0x180)
+            vendor[i] = int(id);
+    }
+    int inspectLink(const uint8_t *db, size_t bytes, unsigned i) {
+        if (i >= LinkCount) return QcomRpmhArgument;
+        link[i] = {-2, -1};
+        QcomRpmhResource resource{};
+        nx_wcn::BcmData data{};
+        const char *name = linkNames[i];
+        int rc = qcom_cmd_db_find(db, bytes, name, &resource);
+        if (!rc) rc = nx_wcn::checkEntry(db, bytes, name, nx_wcn::Bcm, &data);
+        if (rc) {
+            if (rc == QcomRpmhMissing) link[i].y = -1;
+            return rc;
+        }
+        // Reject aliases even when the other name is outside both routes.
+        if (!nx_wcn::uniqueBcmAddress(db, bytes, resource.address)) return QcomRpmhCorrupt;
+        link[i] = {int(peakY(i, data, UINT32_MAX)), int(data.vcd)};
+        return QcomRpmhOk;
+    }
+};
+} // namespace nx_adsp

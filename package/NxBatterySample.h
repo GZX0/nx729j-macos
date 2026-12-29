@@ -26,6 +26,16 @@ struct Sample {
         return true;
     }
 
+    // An unreadable SMP2P entry breaks continuity. A periodic sampler
+    // between rounds can wait for its next scheduled refresh. If any GET
+    // was in progress, never mix its replies with a later round.
+    View interrupted() {
+        if (phase == Off || phase == Waiting || phase == Stopped || phase == Expired) return view();
+        if (phase != Complete || !periodic) return stop();
+        published = {};
+        return view();
+    }
+
     // Poll before and after GLINK processing, immediately after each allowed
     // Probe::step, and on a monotonic timer even if the link goes silent.
     // Pass the actual PMIC channel's up flag, false if the link is broken.
@@ -38,7 +48,8 @@ struct Sample {
         if (now < last || pd.failed() || probe.phase == Probe::Stopped ||
             (phase != Waiting && (!pmicUp || !ready || pd.outages() != losses))) return stop();
         last = now;
-        if (published.capacity >= 0 && now - published.sampledMs >= validityMs) {
+        if ((published.capacity >= 0 && now - published.sampledMs >= validityMs) ||
+            (phase == Complete && published.capacity < 0 && now - since >= validityMs)) {
             phase = Expired;
             published = {};
             return view();
@@ -134,7 +145,9 @@ private:
     uint64_t last = 0, since = 0, captured = 0;
     View view() const {
         View result = published;
-        result.phase = phase;
+        // Don't announce a completed sample or admit a UCSI request
+        // while waiting to replace a withdrawn round.
+        result.phase = phase == Complete && published.capacity < 0 ? Waiting : phase;
         result.maySend = phase == AskCapacity || phase == AskUsb || phase == AskDetail;
         return result;
     }

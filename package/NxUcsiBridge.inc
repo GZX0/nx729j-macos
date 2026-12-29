@@ -4,6 +4,19 @@
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
 static uint64_t nxPortRequestedAt;
+// A previously valid slave-kernel entry went missing or changed slots.
+// Invalidate all published snapshots together, including an unsent request.
+static void nxBatteryInterrupted() {
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    const auto port = gNxBattery.interrupted();
+    IOLockLock(lock);
+    nxPortPending = false;
+    nxPortView = port;
+    nxAltReading = {};
+    nxBatteryReading = nx_battery::Reading::capture(gNxBattery.report);
+    IOLockUnlock(lock);
+}
 // Reserve one second for the worker and four for UCSI before refresh.
 static unsigned nxPortWindow(uint64_t now) {
     constexpr uint64_t limit = nx_battery::Sample::refreshMs - nx_ucsi::Query::budgetMs - 1000;

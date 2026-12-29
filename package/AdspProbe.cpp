@@ -24,6 +24,7 @@
 #include <pexpert/pexpert.h>
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
+#include "NxAdspPlan.h"
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
 #include "NxBatteryState.h"
@@ -620,13 +621,34 @@ int loadSegments(Image &image, uint64_t base, uint64_t size) {
 // ---- events ----
 uint32_t gSlave;
 bool gHandedOver;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+bool nxSmp2pPaused, nxClientPending;
+#endif
 void serviceSmp2p() {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // Preserve evidence of a live peer until nxCanLoad rejects the launch.
+    // An intervening zero must not make the inherited DSP look idle again.
+    const bool started = native_adsp_stats[0] >= StStarted;
+    if (!started && gSlave) return;
+#endif
     if (!gP2p.in) {
         if (volatile uint8_t *in = item(kItemIn, nullptr)) gP2p.in = reinterpret_cast<volatile uint32_t *>(in);
         else return;
     }
     uint32_t value = 0, changed = 0;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    const int ring = qcom_smp2p_service_tracked(&gP2p, "slave-kernel", started, &value, &changed);
+    if (ring < 0 && !nxSmp2pPaused) nxBatteryInterrupted();
+    nxSmp2pPaused = ring < 0;
+    if (nxSmp2pPaused) {
+        // An unreadable entry is neither an idle DSP nor a fatal signal.
+        native_adsp_stats[3] = -1;
+        return;
+    }
+    if (ring > 0) kickSmp2p();
+#else
     if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
+#endif
     gSlave = value;
     native_adsp_stats[3] = (int32_t)value;
     if ((changed & value & kFatal)) readCrashReason();
@@ -647,6 +669,20 @@ void serviceSmp2p() {
 #endif
     }
 }
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// A GLINK interrupt can arrive in the same batch as a malformed SMP2P
+// update. Hold that work, including timer-driven sends, until a real
+// inbound doorbell confirms the original slot. Never retry in a busy loop.
+bool nxClientEvents(uint32_t bits) {
+    if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
+    if (native_adsp_stats[0] < 0) return false;
+    if (bits & (kEvGlink | kEvSend)) nxClientPending = true;
+    if (nxSmp2pPaused || !nxClientPending) return false;
+    nxClientPending = false;
+    return true;
+}
+#endif
 
 void applyClients();
 void pumpSends();
@@ -690,12 +726,13 @@ void service(uint32_t bits) {
     // During rollback only the AOP mailbox may still need servicing.
     if (native_adsp_stats[0] < 0) return;
     if (nxBlocked()) {fail(StDoorbells, -16); return;}
-#endif
+    if (!nxClientEvents(bits)) return;
+#else
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
-#if defined(NX729J_ADSP) && NX729J_ADSP
-    if (native_adsp_stats[0] < 0) return;
+    if (!(bits & (kEvGlink | kEvSend))) return;
 #endif
-    if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
+    applyClients();
+    serviceGlink();
 }
 // Runs events until done() holds or ms pass; returns done().
 template <typename F> bool waitUntil(uint32_t ms, F done) {
@@ -1337,33 +1374,38 @@ extern "C" int nx_battery_text(char *buf, size_t bytes) {
 // Wi-Fi handoff or any RSC/IRQ path, even in an adsp=2 session.
 struct NxAdspInventory {
     int result[7];
+    nx_adsp::Plan plan;
     void inspect(const uint8_t *db) {
-        constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV"};
-        uint32_t addresses[7] = {};
-        for (unsigned i = 0; i < 7; ++i) {
-            const unsigned kind = i < 3 ? nx_wcn::Arc : nx_wcn::Bcm;
-            QcomRpmhResource resource{};
+        constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl"};
+        QcomRpmhResource rails[3] = {};
+        int32_t index[3] = {-1, -1, -1};
+        for (unsigned i = 0; i < 3; ++i) {
+            QcomRpmhResource &resource = rails[i];
             // bi_tcxo_div2 uses xo.lvl with a fixed enable value (3).
             // Its ARC entry need not supply any voltage levels.
-            int32_t unused = -1;
             int &rc = result[i];
-            rc = (i == 1 || i == 2) ? nxCheckRail(db, names[i], resource, unused)
-                                     : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
-            if (!rc) rc = nx_wcn::checkEntry(db, kCmdDbSize, names[i], kind);
+            rc = i ? nxCheckRail(db, names[i], resource, index[i])
+                   : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
+            if (!rc) rc = nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc);
             if (rc) continue;
-            if ((resource.address >> 16) != kind || (resource.address & 3u)) {
+            if ((resource.address >> 16) != nx_wcn::Arc || (resource.address & 3u)) {
                 rc = QcomRpmhCorrupt;
                 continue;
             }
-            addresses[i] = resource.address;
             for (unsigned j = 0; j < i; ++j)
-                if (addresses[j] == addresses[i]) rc = result[j] = QcomRpmhCorrupt;
+                if (rails[j].address == resource.address) rc = result[j] = QcomRpmhCorrupt;
         }
-        // ACV may lack bandwidth scaling fields. Only a unique BCM
-        // address qualifies, and presence still says nothing about power.
-        constexpr unsigned acv = 6;
-        if (!result[acv] && !nx_wcn::uniqueBcmAddress(db, kCmdDbSize, addresses[acv]))
-            result[acv] = QcomRpmhCorrupt;
+        plan.xo = result[0] ? -1 : 3;
+        for (unsigned i = 0; i < 2; ++i) {
+            plan.vendor[i] = plan.maximum[i] = -1;
+            if (!result[i + 1]) plan.rail(i, rails[i + 1], index[i + 1]);
+        }
+        // Keep the original inventory ABI and the online LPASS gate.
+        // Additional SCM path observations do not enable or veto PAS.
+        for (unsigned i = 0; i < nx_adsp::LinkCount; ++i) {
+            const int rc = plan.inspectLink(db, kCmdDbSize, i);
+            if (i <= nx_adsp::ACV) result[3 + i] = rc;
+        }
     }
     const char *status(unsigned i) const {
         if (!result[i]) return "present";
@@ -1413,6 +1455,18 @@ extern "C" int nx_battery_db_text(char *buf, size_t bytes) {
                     "LP0=%s SH0=%s MC0=%s ACV=%s power=unknown pdc6=unchecked",
                     snapshot.status(0), snapshot.status(1), snapshot.status(2), snapshot.status(3),
                     snapshot.status(4), snapshot.status(5), snapshot.status(6));
+}
+
+extern "C" int nx_battery_plan_text(char *buf, size_t bytes) {
+    NxAdspInventory snapshot{};
+    if (const int rc = nxAdspResources(snapshot, false)) return rc;
+    const auto &p = snapshot.plan;
+    const auto *b = p.link;
+    return snprintf(buf, bytes, "cmd_db=plan xo=%d lcx=%d/%d lmx=%d/%d applied=0\n"
+                    "LP0=%d@%d SH0=%d@%d MC0=%d@%d ACV=%d@%d CE0=%d@%d SN3=%d@%d SN0=%d@%d SH1=%d@%d",
+                    p.xo, p.vendor[0], p.maximum[0], p.vendor[1], p.maximum[1],
+                    b[0].y, b[0].vcd, b[1].y, b[1].vcd, b[2].y, b[2].vcd, b[3].y, b[3].vcd,
+                    b[4].y, b[4].vcd, b[5].y, b[5].vcd, b[6].y, b[6].vcd, b[7].y, b[7].vcd);
 }
 #endif
 

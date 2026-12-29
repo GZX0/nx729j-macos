@@ -20,9 +20,12 @@ inline uint16_t word(const uint8_t *p) { return uint16_t(p[0] | uint16_t(p[1]) <
 // qcom_cmd_db_find bounds-checks the first match. Also require a unique
 // name in the expected slave table. BCM data is not an ARC level array:
 // a zero high half of the 32-bit unit would end that array prematurely.
-inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigned kind) {
+struct BcmData { uint32_t unit; uint16_t width; uint8_t vcd; };
+inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigned kind, BcmData *bcm = nullptr) {
     if (!db || bytes < 144 || !name) return QcomRpmhArgument;
     const bool acv = kind == Bcm && name[0] == 'A' && name[1] == 'C' && name[2] == 'V' && !name[3];
+    const bool sh1 = kind == Bcm && name[0] == 'S' && name[1] == 'H' && name[2] == '1' && !name[3];
+    BcmData found{};
     unsigned matches = 0;
     for (unsigned i = 0; i < 8; ++i) {
         const uint8_t *slave = db + 8 + 16 * i;
@@ -42,19 +45,22 @@ inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigne
             if (kind != Bcm) continue;
             const size_t aux = 144u + word(slave + 4) + word(entry + 22);
             if (length < 8 || aux > bytes || length > bytes - aux) return QcomRpmhCorrupt;
-            // Linux v6.18 sm8550.c bcm_acv.enable_mask = 0x8. The mask
+            // Linux v6.18 sm8550.c ACV and SH1 have masks 8 and 1. The mask
             // path in bcm-voter.c uses VCD grouping but never scales by
             // unit or width. Only accept the known struct bcm_db layout
             // and conservatively bound VCD by icc-rpmh.h MAX_VCD.
-            if (acv) {
+            if (bcm || acv || sh1) {
                 constexpr unsigned maxVcd = 10;
                 if (length != 8 || db[aux + 6] >= maxVcd || db[aux + 7]) return QcomRpmhCorrupt;
-                continue;
+                found = {word(db + aux) | uint32_t(word(db + aux + 2)) << 16, word(db + aux + 4), db[aux + 6]};
+                if (acv || sh1) continue;
             }
             if (!(word(db + aux) | word(db + aux + 2)) || !word(db + aux + 4)) return QcomRpmhCorrupt;
         }
     }
-    return matches ? QcomRpmhOk : QcomRpmhMissing;
+    if (!matches) return QcomRpmhMissing;
+    if (bcm) *bcm = found;
+    return QcomRpmhOk;
 }
 
 // Include aliases under vendor names outside the observed resources.
