@@ -30,6 +30,94 @@ SMMU_R4 = (SMMU_R3.rstrip(b"\n") + b" tcr2=00038061\n"
            b"qmi=00000002/00000004/0000001a/40170200 match=1 owner=0")
 
 
+class CachedSnapshot(unittest.TestCase):
+    def frame(self, first=None, last=None, **rows):
+        body = []
+        for key, value in zip(live["_CACHE_KEYS"], [first] +
+                              [rows.get(key) for _, key, _ in live["_CACHE_ROWS"]] + [last]):
+            body.append(key.encode() + (b"|na|\n" if value is None else b"|ok|" + value + b"\n"))
+        return b"".join(body)
+
+    @staticmethod
+    def stamp(gen=2, charge=2500, temp=900, index=None):
+        ages = ["na"]*18
+        ages[2], ages[7] = str(temp), str(charge)
+        if index is not None:
+            ages[index] = "1"
+        return f"cache=1 gen={gen} age_ms={'/'.join(ages)}".encode()
+
+    temp = (b"TSENS st=ok units=dC cpu=523 gpu=428 cpu0_2=440 cpu3_6=523 cpu7=467 ddr=412 "
+            b"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=0/0/0 "
+            b"v=20080000/20080000/20080000")
+    charge = b"SCPQ st=2 phase=disabled path=usb chgr=87 en=00 ibat=05 dcdc=e2 usb=11"
+
+    def test_single_exchange(self):
+        data = self.frame(self.stamp(), self.stamp(charge=2516,temp=915),
+                          nxtemp=self.temp,nxcharge=self.charge,
+                          nxusbinput=b"usb_input=offline gen=0 err=0 window_ms=0",
+                          nxrpc=b"rpc=uncertain applied=0")
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = data
+            summary = live["collect"](TARGET,hardware="snapshot")
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["stderr"],subprocess.DEVNULL)
+            cmd = run.call_args.kwargs["input"].decode("ascii")
+            self.assertEqual(cmd.strip(),live["HARDWARE_QUERIES"]["snapshot"])
+            self.assertIn('sysctl -n "kern.$key"',cmd)
+            for forbidden in (" -w", "sudo", "nxprobe", "_query", "_start", "qbt_power", "sysctl -a"):
+                self.assertNotIn(forbidden,cmd)
+        self.assertIn("cached_only manual_gen=2 decoded=4/21",summary)
+        self.assertIn("[temperature age_ms=915] cached TSENS ok cpu=52.3C",summary)
+        self.assertIn("[charge-flags age_ms=2516] SCPQ",summary)
+        self.assertIn("[input] usb_input=offline",summary)
+        self.assertIn("[sensor-routes] rpc=uncertain",summary)
+        slots = {3:"nxtemp",4:"nxfan",5:"nxadsp",6:"nxgame",7:"nxpdc6",8:"nxcharge",
+                 9:"nxaudio",11:"nxaccessory",12:"nxdpsw",13:"nxbuses",14:"nxadc",
+                 15:"nxsoc",16:"nxbcl",17:"nxusbsupply",18:"nxalarms"}
+        self.assertEqual({i:k for _, k, i in live["_CACHE_ROWS"] if i},slots)
+        self.assertEqual({k for _, k, i in live["_CACHE_ROWS"] if not i},
+                         {"nxbt","nxrpc","nxsensors","nxsample","nxpower","nxusbinput"})
+
+    def test_legacy_and_unrecognized(self):
+        summary = live["hardware_report"](self.frame(nxtemp=self.temp, nxgame=b"private",
+                                  nxfan=b"\x1b[0Jprivate",nxcharge=self.charge),"snapshot")
+        self.assertIn("manual_age=unknown decoded=2/21",summary)
+        self.assertIn("unrecognized=fan,game",summary)
+        self.assertNotIn("private",summary)
+        self.assertNotIn("age_ms=",summary)
+        self.assertNotIn("\x1b",summary)
+
+    def test_changed_or_malformed_snapshot(self):
+        ok = self.stamp()
+        valid = self.frame(ok,ok,nxtemp=self.temp)
+        malformed = [b"private\n"+valid, valid+b"private\n", valid[:-1],
+                     valid.replace(b"nxbt|na|",b"nxbt|na|private"),
+                     valid.replace(b"nxadc|na|",b"nxadc|ok|hidden|private"),
+                     valid.replace(b"nxadc|na|",b"nxrpc|na|"),self.frame(ok,ok,nxadc=b"private"),
+                     self.frame(ok,ok,nxtemp=b"A"*512),b"0"*16385]
+        for bad in (None,ok+b"/na", self.stamp(gen=3), self.stamp(temp=899),
+                    self.stamp(charge=2502),self.stamp(index=9),self.stamp(index=0),
+                    self.stamp(charge="na"),self.stamp(gen=2**64),self.stamp(gen=0),
+                    self.stamp(temp=18446744073710),self.stamp(temp="00")):
+            malformed.append(self.frame(ok,bad))
+        for data in malformed:
+            with self.assertRaisesRegex(ValueError,"Raw output withheld"):
+                live["hardware_report"](data,"snapshot")
+
+    @unittest.skipUnless(SHELL,"requires sh")
+    def test_exact_shell_allowlist(self):
+        command = live["HARDWARE_QUERIES"]["snapshot"].removeprefix("/bin/sh -c '").removesuffix("'")
+        fake = """sysctl() {
+    [ "$#" -eq 2 ] && [ "$1" = -n ] || exit 10
+    if [ "$2" = kern.nxcharge ]; then printf '%s\\n' '""" + self.charge.decode() + """'; return 0; fi
+    echo 'discard failed result'; return 1
+}
+"""
+        process = subprocess.run([SHELL],input=(fake+command.replace("/usr/sbin/sysctl","sysctl")).encode(),
+                                 capture_output=True,timeout=10,check=True)
+        self.assertEqual(process.stdout,self.frame(nxcharge=self.charge))
+
+
 class WifiProbe(unittest.TestCase):
     def test_only_fixed_status_fields(self):
         self.assertEqual(live["wifi_report"](WIFI), WIFI.decode().rstrip())

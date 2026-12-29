@@ -12,6 +12,10 @@ enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
 static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
+// One generation for the synchronous manual cache. A failed attempt
+// invalidates its old slot and must also advance the generation. The
+// asynchronous Bluetooth audit has an independent snapshot and no age.
+static uint64_t nx_hw_generation, nx_hw_started[NX_LAST_READ];
 
 static int nx_hw_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)
@@ -44,6 +48,10 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
   if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
   char *text = nx_hw_report[which - 1];
   text[0] = 0;
+  if (which != NX_BT_READ) {
+    ++nx_hw_generation;
+    nx_hw_started[which - 1] = mach_continuous_time();
+  }
   const int rc = apply ? apply(value) : 0;
   const int n = sample(text, NX_REPORT_SIZE);
   const int ok = n > 0 && n < NX_REPORT_SIZE;
@@ -76,6 +84,46 @@ static int nx_hw_snapshot SYSCTL_HANDLER_ARGS {
   if (!n || n >= sizeof text) return ENOENT;
   return SYSCTL_OUT(req, text, n + 1);
 }
+
+// Includes suspend. Age is measured from the start of the request, not
+// from the moment the formatted result was published. No reader dispatch.
+static int nx_hw_ages SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+  const uint64_t now = mach_continuous_time(), generation = nx_hw_generation;
+  uint64_t started[NX_LAST_READ];
+  unsigned present = 0;
+  _Static_assert(NX_LAST_READ < 32, "cache bitmap size");
+  for (unsigned i = 0; i < NX_LAST_READ; ++i) {
+    started[i] = nx_hw_started[i];
+    if (i+1 != NX_BT_READ && nx_hw_report[i][0]) present |= 1u<<i;
+  }
+  __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
+  char text[NX_REPORT_SIZE];
+  static const char header[] BDE_DC = "cache=1 gen=%llu age_ms=";
+  static const char age[] BDE_DC = "%s%llu";
+  static const char missing[] BDE_DC = "%sna";
+  int n = snprintf(text, sizeof text, header, (unsigned long long)generation);
+  if (n <= 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  size_t at = (size_t)n;
+  for (unsigned i = 0; i < NX_LAST_READ; ++i) {
+    if (present & (1u<<i)) {
+      if (started[i] > now) return EIO;
+      uint64_t ns = 0;
+      absolutetime_to_nanoseconds(now-started[i], &ns);
+      n = snprintf(text+at, sizeof text-at, age, i ? "/" : "", (unsigned long long)(ns/1000000u));
+    } else {
+      n = snprintf(text+at, sizeof text-at, missing, i ? "/" : "");
+    }
+    if (n <= 0 || (size_t)n >= sizeof text-at) return EOVERFLOW;
+    at += (size_t)n;
+  }
+  return SYSCTL_OUT(req, text, at+1);
+}
+static const char d_nx_cache[] BDE_DC = "NX729J manual cache generation and ages in nxprobe order, no reads of hardware";
+SYSCTL_PROC(_kern, OID_AUTO, nxcache, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_hw_ages, "A", d_nx_cache);
 
 // Read only a snapshot from the existing PMIC client. Do not arm ADSP,
 // subscribe to notifications, instruct the mux or send a GLINK command.

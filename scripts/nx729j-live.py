@@ -89,6 +89,30 @@ HARDWARE_QUERIES = {
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
     "sample": "/usr/sbin/sysctl -n kern.nxsample",
 }
+# Only named caches. Do not enumerate a tree or use a report's output as
+# a command or a node name. The manual slot numbers match NxHardwareControls.
+# The asynchronous firmware audit, boot routes and DSP clients use their
+# own clocks. No reading here requests a fresh sample.
+_CACHE_ROWS = (
+    ("temperature", "nxtemp", 3), ("fan", "nxfan", 4), ("alarms", "nxalarms", 18),
+    ("adc", "nxadc", 14), ("bcl", "nxbcl", 16), ("charge-flags", "nxcharge", 8),
+    ("supply", "nxusbsupply", 17), ("input", "nxusbinput", 0), ("power", "nxpower", 0),
+    ("soc", "nxsoc", 15), ("adsp", "nxadsp", 5), ("pdc", "nxpdc6", 7),
+    ("sensor-routes", "nxrpc", 0), ("sensors", "nxsensors", 0), ("sample", "nxsample", 0),
+    ("game", "nxgame", 6), ("accessory", "nxaccessory", 11), ("buses", "nxbuses", 13),
+    ("dpsw", "nxdpsw", 12), ("audio", "nxaudio", 9), ("bt", "nxbt", 0),
+)
+_CACHE_KEYS = ("nxcache", *(key for _, key, _ in _CACHE_ROWS), "nxcache")
+HARDWARE_QUERIES["snapshot"] = r"""/bin/sh -c '
+export LC_ALL=C
+for key in """ + " ".join(_CACHE_KEYS) + r"""; do
+    if value=$(/usr/sbin/sysctl -n "kern.$key" 2>/dev/null); then
+        printf "%s|ok|%s\n" "$key" "$value"
+    else
+        printf "%s|na|\n" "$key"
+    fi
+done
+'"""
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
@@ -994,8 +1018,91 @@ def _bt_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _parse_ages(data):
+    if data is None:
+        return None
+    error = "Invalid manual cache times. Raw output withheld."
+    m = re.fullmatch(rb"cache=1 gen=(0|[1-9][0-9]{0,19}) age_ms=([0-9na/]+)", data)
+    if not m or int(m[1]) >= 1 << 64:
+        raise ValueError(error)
+    fields = m[2].split(b"/")
+    if len(fields) != 18 or fields[9] != b"na" or any(
+            not re.fullmatch(rb"na|0|[1-9][0-9]{0,13}", item) for item in fields):
+        raise ValueError(error)
+    ages = tuple(None if item == b"na" else int(item) for item in fields)
+    if any(ms is not None and (not int(m[1]) or ms > (2**64-1)//1000000) for ms in ages):
+        raise ValueError(error)
+    return int(m[1]), ages
+
+
+def _cache_report(data):
+    """One SSH exchange. Entries can be sampled at different times."""
+    error = "Unexpected cache framing. Raw output withheld."
+    if len(data) > 16384 or not data.endswith(b"\n"):
+        raise ValueError(error)
+    lines = data[:-1].split(b"\n")
+    if len(lines) != len(_CACHE_KEYS):
+        raise ValueError(error)
+    values = []
+    for key, line in zip(_CACHE_KEYS, lines):
+        parts = line.split(b"|")
+        if (len(parts) != 3 or parts[0] != key.encode("ascii") or len(parts[2]) >= 512
+                or parts[1] not in (b"ok", b"na") or (parts[1] == b"na" and parts[2])):
+            raise ValueError(error)
+        values.append(None if parts[1] == b"na" else parts[2])
+    before, after = _parse_ages(values[0]), _parse_ages(values[-1])
+    changed = "Manual cache changed or was busy during read. Raw output withheld."
+    if (before is None) != (after is None):
+        raise ValueError(changed)
+    if before is not None:
+        if before[0] != after[0]:
+            raise ValueError(changed)
+        deltas = []
+        for old, new in zip(before[1], after[1]):
+            if (old is None) != (new is None):
+                raise ValueError(changed)
+            if old is not None:
+                deltas.append(new-old)
+        # Two identical clocks sampled at two instants. Each slot's
+        # integer conversion may differ by a single millisecond.
+        if deltas and (min(deltas)<0 or max(deltas)-min(deltas)>1):
+            raise ValueError(changed)
+    rows, missing, invalid = [], [], []
+    for (mode, _, slot), value in zip(_CACHE_ROWS, values[1:-1]):
+        if value is None:
+            missing.append(mode)
+            continue
+        prefix = mode
+        if slot and after is not None:
+            ms = after[1][slot-1]
+            if ms is None:
+                raise ValueError(changed)
+            prefix += f" age_ms={ms}"
+        try:
+            if mode == "temperature":
+                display = temperature_report(value)
+            elif mode == "input":
+                display = battery_report(value, mode)
+            else:
+                display = hardware_report(value, mode)
+        except ValueError:
+            # For a legacy or unrecognized ABI, do not print the payload.
+            invalid.append(mode)
+            continue
+        rows.append(f"[{prefix}] {display}")
+    meta = "manual_age=unknown" if after is None else f"manual_gen={after[0]}"
+    summary = f"cached_only {meta} decoded={len(rows)}/{len(_CACHE_ROWS)}"
+    if missing:
+        rows.append("unavailable=" + ",".join(missing))
+    if invalid:
+        rows.append("unrecognized=" + ",".join(invalid))
+    return "\n".join([summary, *rows])
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
+    if mode == "snapshot":
+        return _cache_report(data)
     if mode == "sensor-routes":
         error = "Unexpected ADSP FastRPC route report. Raw output withheld."
         if data in (b"rpc=uncertain applied=0", b"rpc=uncertain applied=0\n"):
@@ -1517,7 +1624,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached pin, fan, SSC, UART14 or power state, or inspect BT runtime and tty presence over SSH")
+                        help="use snapshot to read driver caches in one SSH session, or select a single report")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

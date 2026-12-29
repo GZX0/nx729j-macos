@@ -3,6 +3,8 @@
 #include <assert.h>
 #include <errno.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 struct sysctl_req { const void *newptr; size_t newlen; int copy_error; };
@@ -21,6 +23,9 @@ static int sysctl_handle_int(void *oidp, int *v, int arg, struct sysctl_req *r) 
     return 0;
 }
 static char output[512];
+static uint64_t ticks;
+static uint64_t mach_continuous_time(void) { return ticks; }
+static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *ns) { *ns=time; }
 static size_t copy_string(char *dst, const char *s, size_t cap) {
     size_t n=strlen(s);
     assert(cap && n<cap);
@@ -202,6 +207,13 @@ static int run(struct registration reg, struct sysctl_req *req) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    uid=501;
+    assert(run(nxcache,&write)==EPERM && !run(nxcache,&read));
+    assert(!strcmp(output,"cache=1 gen=0 age_ms=na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na"));
+    assert(!nx_hw_generation && !panelReads && !tempReads && !alarmReads);
+    nx_hw_busy=1;
+    assert(run(nxcache,&read)==EBUSY);
+    nx_hw_busy=0; uid=0;
     assert(!run(nxucsi_query,&read) && run(nxucsi_query,&write)==ENOTSUP);
     assert(run(nxucsi,&read)==ENOTSUP);
     nx_ucsi_submit=submit; nx_ucsi_text=alt;
@@ -582,6 +594,22 @@ int main(void) {
     assert(run(nxprobe,&write)==EIO && run(nxpanel,&read)==ENOENT);
     assert(!run(nxtypec,&read) && !strcmp(output,"TypeC"));
     assert(!run(nxtemp,&read) && !strcmp(output,"TSENS"));
+    const uint64_t gen=nx_hw_generation;
+    assert(gen && !nx_hw_busy && !run(nxcache,&read) && strstr(output,"age_ms=na/0/0/"));
+    ticks=2056000999ull;
+    assert(!run(nxcache,&read) && strstr(output,"age_ms=na/2056/2056/") && nx_hw_generation==gen);
+    value=2; shortReport=0;
+    assert(!run(nxprobe,&write) && nx_hw_generation==gen+1);
+    assert(!run(nxcache,&read) && strstr(output,"age_ms=na/0/2056/"));
+    --ticks;
+    assert(run(nxcache,&read)==EIO && !nx_hw_busy);
+    ticks=UINT64_MAX;
+    assert(!run(nxcache,&read) && strstr(output,"age_ms=na/18446744071653/18446744073709/"));
+    value=3; shortReport=-EIO;
+    assert(run(nxprobe,&write)==EIO && nx_hw_generation==gen+2);
+    assert(!run(nxcache,&read) && strstr(output,"age_ms=na/18446744071653/na/"));
+    read.copy_error=EFAULT;
+    assert(run(nxcache,&read)==EFAULT && nx_hw_generation==gen+2);
     assert(!nx_hw_busy);
     return 0;
 }

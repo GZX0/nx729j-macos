@@ -1010,6 +1010,8 @@ SYSCTL_PROC(_kern, OID_AUTO, nxrpc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
             nx_rpc_snapshot, "A", d_nx_rpc);
 extern int nx_trial_submit(unsigned) __attribute__((weak_import));
 extern int nx_trial_text(char *, size_t) __attribute__((weak_import));
+extern uint64_t mach_continuous_time(void);
+extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 #include "NxHardwareControls.h"
 #endif
 

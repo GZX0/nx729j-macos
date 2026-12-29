@@ -307,6 +307,8 @@ sysctl() {
         kern.nxusbinput) echo 'usb_input=offline gen=0 err=0 window_ms=0' ;;
         kern.nxsensors) [ "$1" = -n ] || exit 97; echo 'sensors=offline sent=0 err=0 window_ms=0' ;;
         kern.nxsample) [ "$1" = -n ] || exit 97; echo 'sample=offline' ;;
+        kern.nxrpc) [ "$1" = -n ] || exit 97; echo 'rpc=uncertain applied=0' ;;
+        kern.nxcache) [ "$1" = -n ] || exit 97; echo 'cache=1 gen=0' ;;
         kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
         kern.nxinput)
             case "$bad" in
@@ -427,6 +429,8 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual("sensors=offline" in r.stdout, action == "cached")
             self.assertEqual("sample=offline" in r.stdout, action == "cached")
+            self.assertEqual("rpc=uncertain" in r.stdout, action == "cached")
+            self.assertEqual(r.stdout.count("cache=1 gen=0"), 2 if action == "cached" else 0)
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
         for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw", "buses", "adc", "soc", "bcl", "supply", "alarms"):
