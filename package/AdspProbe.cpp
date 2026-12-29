@@ -59,6 +59,8 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 #if defined(NX729J_ADSP) && NX729J_ADSP
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern "C" int armcpu_nx_adsp_irq(uint32_t, uint32_t *, uint64_t *);
+extern "C" int armcpu_nx_adsp_reserve(uint32_t, void (*)(void *));
+extern "C" int armcpu_nx_adsp_enable(uint32_t, void (*)(void *), uint32_t *);
 #endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -230,9 +232,9 @@ int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver, bool *candidate = nullptr) {
     return pin.trigger < 0 || pin.enabled < 0 ? -EIO : 0;
 }
 
-int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr) {
+int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
     nx_adsp::IrqSurvey first{}, last{};
-    if (!first.scan(armcpu_nx_adsp_irq) || !first.matches(attached)) return -EBUSY;
+    if (!first.scan(armcpu_nx_adsp_irq) || !first.matches(attached, masked)) return -EBUSY;
     nx_adsp::Pdc6 pin{};
     uint32_t version = 0;
     if (const int rc = nxReadPdc6(pin, version)) return rc;
@@ -951,64 +953,60 @@ void pumpSends() {
 // ---- the bring-up ----
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxDoorbellsAvailable() {
-    if (!armcpu_spi_attach || !armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
+    if (!armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
     if (!nxRscAvailable()) {fail(StRails, -16); return false;}
     return true;
 }
 #endif
 bool attachIrqs() {
-    uint32_t *readback = nullptr;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (!nxDoorbellsAvailable()) return false;
-    uint32_t observed = 0;
-    readback = &observed;
+    using Pin = nx_adsp::Pdc6;
+    // Do not inherit generic SMP round-robin placement. Reserve all three
+    // disabled before enabling the watchdog, then the two level sources.
+    struct Line { uint32_t id, bit; void (*handler)(void *); bool *attached; };
+    const Line lines[] = {{32 + kSpiIpcc,2,ipccIrq,&nxIpccAttached},
+                          {32 + kSpiRsc,1,rscIrq,&nxRscAttached},
+                          {Pin::intid,4,nxWatchdogIrq,&nxWdogAttached}};
+    unsigned held = 0;
+    for (const auto &line : lines) {
+        if (!nxDoorbellsAvailable()) return false;
+        if (const int rc = nxCheckIrqs(held, nullptr, held)) {fail(StDoorbells,rc); return false;}
+        if (const int rc = armcpu_nx_adsp_reserve(line.id,line.handler)) {
+            if (line.id == 32 + kSpiRsc) native_adsp_stats[15] |= 0x80 << 16;
+            fail(StDoorbells,rc);
+            return false;
+        }
+        *line.attached = true;
+        held |= line.bit;
+    }
+    if (const int rc = nxCheckIrqs(7, nullptr, held)) {fail(StDoorbells,rc); return false;}
+    const unsigned order[] = {2,0,1};
+    for (unsigned i : order) {
+        if (!nxWatchdogOK() || !nxDoorbellsAvailable()) return false;
+        const Line &line = lines[i];
+        uint32_t observed = 0;
+        int check = armcpu_nx_adsp_enable(line.id,line.handler,&observed);
+        held &= ~line.bit;
+        Pin pin{};
+        if (!check) check = nxCheckIrqs(7, &pin, held);
+        if (i == 2 ? !nxWatchdog.confirm(pin, check, line.id, observed)
+                   : (check || (observed & ~0xff00u) != 3u)) {
+            fail(StDoorbells, check ? check : -EIO);
+            return false;
+        }
+    }
+    if (!nxWatchdogOK() || !nxDoorbellsAvailable()) return false;
 #else
     if (!armcpu_spi_attach) return false;
-#endif
     int rc = 0;
-    for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
-#if defined(NX729J_ADSP) && NX729J_ADSP
-        if (const int check = nxCheckIrqs(0)) {fail(StDoorbells, check); return false;}
-#endif
-        rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, readback, nullptr);
+    for (unsigned tries = 0;; ++tries) {  // The GIC driver may not have started yet.
+        rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
         if (rc != kIOReturnNotReady || tries == 240) break;
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
-#if defined(NX729J_ADSP) && NX729J_ADSP
-    nxIpccAttached = true;
-    // ArmCpu can register a handler even when a secure line ignores
-    // configuration writes. Keep the flag for cleanup, verify Group 1,
-    // enabled, level-triggered. Bits 8..15 are the selected priority.
-    if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
-    observed = 0;
-    if (!nxDoorbellsAvailable()) return false;
-    if (const int check = nxCheckIrqs(2)) {fail(StDoorbells, check); return false;}
-#endif
-    rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, readback, nullptr);
-    if (rc) {
-        native_adsp_stats[15] |= 0x80 << 16;
-#if defined(NX729J_ADSP) && NX729J_ADSP
-        fail(StDoorbells, rc);
-        return false;
-#endif
-    }
-#if defined(NX729J_ADSP) && NX729J_ADSP
-    nxRscAttached = true;
-    if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
-    if (nxBlocked()) {fail(StDoorbells, -16); return false;}
-    if (const int check = nxCheckIrqs(3)) {fail(StDoorbells, check); return false;}
-    using Pin = nx_adsp::Pdc6;
-    observed = 0;
-    rc = armcpu_spi_attach(Pin::intid, true, nxWatchdogIrq, nullptr, readback, nullptr);
-    nxWdogAttached = !rc;
-    nx_adsp::Pdc6 pin{};
-    const int check = rc ? rc : nxCheckIrqs(7, &pin);
-    if (!nxWatchdog.confirm(pin, check, Pin::intid, observed)) {
-        fail(StDoorbells, check ? check : -EIO);
-        return false;
-    }
-    if (!nxWatchdogOK() || !nxDoorbellsAvailable()) return false;
+    rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr);
+    if (rc) native_adsp_stats[15] |= 0x80 << 16;
 #endif
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
@@ -1132,10 +1130,20 @@ int nxReleasePower() {
 }
 void nxStop() {
     nxWatchdog.beginCleanup();
-    const int masked = nxWdogAttached ? armcpu_spi_mask(nx_adsp::Pdc6::intid, true) : 0;
+    // ICENABLER is posted. A successful mask request alone does not prove
+    // that a callback has retired or that it is safe to release the route.
+    constexpr unsigned id = nx_adsp::Pdc6::intid;
+    int masked = nxWdogAttached ? armcpu_spi_mask(id, true) : 0;
     nxBatteryStopped();
     gGlinkStarted = false;
     const int rc = nxReleasePower();
+    if (nxWdogAttached && !masked) {
+        using S = nx_adsp::IrqSurvey;
+        uint32_t flags = 0;
+        uint64_t target = 0;
+        if (armcpu_nx_adsp_irq(id, &flags, &target) ||
+            flags != (S::Group1 | S::Registered | S::Boot | S::Edge)) masked = -EBUSY;
+    }
     if (!masked) nxWatchdog.retire();
     // The platform registers handlers for the life of the kernel. Keep
     // their MMIO alive for a racing dispatch even after masking the SPI.

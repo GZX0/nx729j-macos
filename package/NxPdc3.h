@@ -63,14 +63,16 @@ private:
         uint32_t ver, cfg, bank;
         bool same(const Words &w) const { return ver==w.ver && cfg==w.cfg && bank==w.bank; }
     };
+    template<class Bus> static bool quiet(Bus &b) {
+        return b.owned() && b.stopped() && b.maskedQuiet(Pdc6::intid);
+    }
     template<class Bus> static bool snapshot(Bus &b, Words &out) {
         for (unsigned pass=0;pass<2;++pass) {
-            if (!b.owned() || !b.stopped() || !b.maskedQuiet(Pdc6::intid)) return false;
             Words s{};
-            if (!b.read(Pdc6::versionOffset,s.ver) || s.ver!=version ||
-                !b.read(Pdc6::configOffset,s.cfg) || s.cfg==UINT32_MAX ||
-                !b.read(Pdc6::bankOffset,s.bank) || s.bank==UINT32_MAX ||
-                !b.owned() || !b.stopped() || !b.maskedQuiet(Pdc6::intid)) return false;
+            if (!quiet(b) || !b.read(Pdc6::versionOffset,s.ver) || s.ver!=version ||
+                !quiet(b) || !b.read(Pdc6::configOffset,s.cfg) || s.cfg==UINT32_MAX ||
+                !quiet(b) || !b.read(Pdc6::bankOffset,s.bank) || s.bank==UINT32_MAX ||
+                !quiet(b)) return false;
             if (pass && !s.same(out)) return false;
             out=s;
         }

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// No write primitives, interrupt actions, allocations or real MMIO.
+// No real MMIO. Assert every distributor store including its single-bit scope.
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
 
 struct IOLock { bool held; };
-struct ArmCpuSpi { uint32_t id; };
+struct ArmCpuSpi { uint32_t id; void (*handler)(void *); void *context; volatile uint64_t count; uint64_t targetAffinity; };
+static int32_t gSpiCpuArg = -1;
+static volatile uint32_t gSmpSpiReady = 1;
 constexpr unsigned ARMCPU_SMP_SLOTS = 16, ARMCPU_SPI_SLOTS = 24, kIpiSpiBase = 1004;
 static IOLock lock;
 static IOLock *gSpiRegistrationLock = &lock;
@@ -32,6 +34,8 @@ static Line line;
 static unsigned reads, routes, flips, changeAt;
 static uint32_t control, typer, registers[0x1000 / 4];
 static uint64_t router;
+static uint8_t priority;
+static unsigned stores, lose, newPending, quiesceAt;
 static uint32_t read32(uintptr_t base, unsigned off) {
     assert(lock.held && base == 0x17100000);
     ++reads;
@@ -49,9 +53,45 @@ static uint64_t read64(uintptr_t base, unsigned off) {
     return router ^ ((routes == 2 && changeAt == off) ? 1ULL : 0ULL);
 }
 
+static bool store() {
+    assert(lock.held);
+    ++stores;
+    if (stores == newPending) registers[(0x200 + line.word) / 4] |= line.bit;
+    if (stores == quiesceAt) quiescing = true;
+    return stores != lose;
+}
+static uint8_t read8(uintptr_t base, unsigned off) {
+    assert(lock.held && base == 0x17100000 && off == 0x400 + line.id);
+    return priority;
+}
+static void write8(uintptr_t base, unsigned off, uint8_t value) {
+    assert(base == 0x17100000 && off == 0x400 + line.id && value == 0xa0);
+    if (store()) priority = value;
+}
+static void write64(uintptr_t base, unsigned off, uint64_t value) {
+    assert(base == 0x17100000 && off == line.router && value == gBootAffinity);
+    if (store()) router = value;
+}
+static void write32(uintptr_t base, unsigned off, uint32_t value) {
+    assert(base == 0x17100000);
+    if (off == line.cfg) {
+        assert((value ^ registers[off / 4]) == line.edge);
+        assert(bool(value & line.edge) == (line.id == 518));
+        if (store()) registers[off / 4] = value;
+        return;
+    }
+    assert(value == line.bit && (off == 0x100 + line.word || off == 0x180 + line.word));
+    assert(gSpiRoutes[line.id] && gSpiUsed == 2 && gSpi[1].id == line.id && gSpi[1].handler);
+    auto &enabled = registers[(0x100 + line.word) / 4];
+    if (store()) enabled = off == 0x100 + line.word ? enabled | line.bit : enabled & ~line.bit;
+}
+
 #include "Reader.inc"
 
 static void arrange(unsigned value = 0) {
+    stores = lose = newPending = quiesceAt = 0;
+    priority = 0;
+    quiescing = false;
     reads = routes = flips = 0;
     changeAt = UINT32_MAX;
     control = 0x12;
@@ -90,6 +130,63 @@ static void reject(unsigned id) {
     assert(!lock.held && !flags && !route);
 }
 
+static void handler(void *) { assert(false); }
+static void wrong(void *) { assert(false); }
+static void reservations() {
+    for (const auto &l : lines) {
+        line = l;
+        const unsigned id = l.id;
+        // Start with a different route and trigger to exercise every store.
+        const unsigned base = id == 518 ? 32 : 48;
+        const unsigned ready = id == 518 ? 0x71 : 0x61;
+        uint32_t observed = 0;
+        auto reserve = [&] {return armcpu_nx_adsp_reserve(id, handler);};
+        auto enable = [&] {return armcpu_nx_adsp_enable(id, handler, &observed);};
+        arrange(base);
+        assert(armcpu_nx_adsp_reserve(240, handler) && armcpu_nx_adsp_reserve(id, nullptr));
+        assert(armcpu_nx_adsp_enable(240, handler, &observed) && enable() && !stores && !lock.held);
+        gSmpSpiReady = 0;
+        assert(reserve() && !stores);
+        gSmpSpiReady = 1;
+        for (unsigned value = 0; value < 128; ++value) {
+            arrange(value);
+            if ((value & 47) != 32) {
+                assert(reserve() && !stores && !lock.held);
+                continue;
+            }
+            assert(!reserve() && gSpiUsed == 2 && gSpiRoutes[id] == 2 && gSpi[1].handler == handler);
+            assert(priority == 0xa0 && router == gBootAffinity && !lock.held);
+            reads = routes = 0; check(ready);
+            const auto n = stores;
+            assert(reserve() && armcpu_nx_adsp_enable(id, wrong, &observed) && !observed);
+            assert(armcpu_nx_adsp_enable(id, handler, nullptr) && stores == n);
+            assert(!enable() && stores == n + 1 && observed == (id == 518 ? 0xa007u : 0xa003u));
+            reads = routes = 0; check(ready | 2);
+            assert(enable() && !observed && stores == n + 1 && !lock.held);
+        }
+        for (unsigned at=1; at <= 4; ++at) {
+            for (unsigned fault=0; fault < 3; ++fault) {
+                arrange(base);
+                (fault == 0 ? lose : fault == 1 ? newPending : quiesceAt) = at;
+                if (at < 4) assert(reserve() && gSpiUsed == 1 && !gSpiRoutes[id]);
+                else assert(!reserve() && enable() && !observed && gSpiUsed == 2 && gSpiRoutes[id] == 2);
+                assert(!lock.held && !(registers[(0x100 + l.word) / 4] & l.bit));
+                if (fault == 1) assert(registers[(0x200 + l.word) / 4] & l.bit);
+            }
+        }
+        for (unsigned fault=0; fault < 6; ++fault) {
+            arrange(base);
+            assert(!reserve() && stores == 3);
+            if (fault == 0) priority = 0;
+            if (fault == 1) ++gSpi[1].count;
+            if (fault == 2) gSpi[1].context = &lock;
+            if (fault == 3) gSpi[1].targetAffinity ^= 1;
+            if (fault == 4) { gSpi[2].id=id; gSpiRoutes[id]=6; ++gSpiUsed; }
+            if (fault == 5) registers[(0x200 + l.word) / 4] |= l.bit;
+            assert(enable() && !observed && stores == 3 && !lock.held);
+        }
+    }
+}
 int main() {
     line = lines[2];
     arrange();
@@ -149,6 +246,7 @@ int main() {
         arrange(); router = UINT64_MAX; reject(l.id);
         arrange(); router = gBootAffinity | (1U << 31); check(0); // IRM
     }
+    reservations();
     sleepFlag = nullptr; // weak import absent
     gBootAffinity = 0;
     arrange(64); check(64); // route matches numerically, no Group 1 evidence

@@ -126,13 +126,15 @@ bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) 
     return pas != pasError;
 }
 static void (*irqCallback)(void *);
-static bool cleanupEdge, maskError;
+static bool cleanupEdge, maskError, loseMask;
+static unsigned unmasked;
 int maskSpi(uint32_t spi, bool mask) {
     assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc || spi == 518));
     masked |= spi == 32 + kSpiIpcc ? 1u : spi == 518 ? 4u : 2u;
     if (spi == 518) {
         if (cleanupEdge) irqCallback(nullptr);
         if (maskError) return -1;
+        if (!loseMask) unmasked &= ~4u;
     }
     return 0;
 }
@@ -143,29 +145,43 @@ static unsigned installed, routeErrorId, routeErrorBits, wdogError;
 static bool attachEdge;
 int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     const unsigned bit = id == 37 ? 1u : id == 261 ? 2u : 4u;
-    *flags = installed & bit ? (id == 518 ? 0x73 : 0x63) : id == blockedIrq ? 0x22u : 0x20u;
+    *flags = installed & bit ? ((id == 518 ? 0x71u : 0x61u) | ((unmasked & bit) ? 2u : 0u)) :
+             id == blockedIrq ? 0x22u : 0x20u;
     if ((installed & bit) && id == routeErrorId) *flags ^= routeErrorBits;
     *route = 0;
+    return 0;
+}
+static unsigned enableFail;
+static void (*callbacks[3])(void *);
+static unsigned slot(uint32_t spi) {
+    assert(spi == 37 || spi == 261 || spi == 518);
+    return spi == 37 ? 0u : spi == 261 ? 1u : 2u;
+}
+int armcpu_nx_adsp_reserve(uint32_t spi, void (*callback)(void *)) {
+    ++attaches;
+    const auto i = slot(spi);
+    assert(callback && !unmasked && installed == (i == 1 ? 0u : i == 0 ? 2u : 3u));
+    const unsigned err = i == 0 ? rscError : i == 1 ? ipccError : wdogError;
+    if (err) return int(err);
+    callbacks[i] = callback;
+    if (i == 2) irqCallback = callback;
+    installed |= 1u << i;
+    return 0;
+}
+int armcpu_nx_adsp_enable(uint32_t spi, void (*callback)(void *), uint32_t *flags) {
+    const auto i = slot(spi);
+    assert(installed == 7 && unmasked == (i == 2 ? 0u : i == 1 ? 4u : 6u));
+    assert(callback == callbacks[i] && flags && !*flags);
+    if (enableFail == spi) return -12;
+    *flags = spi == badAttach ? badFlags : i == 2 ? 0xa007 : 0xa003;
+    unmasked |= 1u << i;
+    if (i == 2 && attachEdge) callback(nullptr);
     return 0;
 }
 #endif
 int attach(uint32_t spi, bool edge, void (*callback)(void *), void *, uint32_t *flags, uint64_t *) {
     ++attaches;
-    assert(spi == 32 + 229 || spi == 32 + 5 || spi == 518);
-    assert(edge == (spi == 518) && callback);
-#if NX729J_ADSP
-    assert(flags && !*flags);
-    *flags = spi == badAttach ? badFlags : edge ? 0xa007 : 0xa003;
-    if (edge) {
-        assert(installed == 3);
-        if (wdogError) return int(wdogError);
-        irqCallback = callback;
-        if (attachEdge) callback(nullptr);
-    }
-    installed |= spi == 37 ? 1u : spi == 261 ? 2u : 4u;
-#else
-    assert(!flags);
-#endif
+    assert((spi == 32 + 229 || spi == 32 + 5) && !edge && callback && !flags);
     return spi == 32 + 229 ? ipccError : rscError;
 }
 auto armcpu_spi_attach = attach;
@@ -232,6 +248,8 @@ void reset() {
     nxSmp2pPaused = nxClientPending = false;
     assert(!pdc);
     nxWdogAttached = attachEdge = cleanupEdge = maskError = false;
+    loseMask = false;
+    unmasked = enableFail = 0;
     nxWatchdog = {};
     installed = routeErrorId = routeErrorBits = wdogError = 0;
     pdcMaps = pdcFail = pdcChange = 0;
@@ -397,17 +415,23 @@ void watchdogChecks() {
     using W = nx_adsp::Watchdog;
     // No IRQ claim if inherited PDC state is ambiguous. If it changes
     // during registration, mask only lines that we actually registered.
-    for (unsigned n = 1; n <= 4; ++n) {
+    for (unsigned n = 1; n <= 7; ++n) {
         for (unsigned type = 0; type < 2; ++type) {
             reset();
             (type ? pdcChange : pdcFail) = n;
-            assert(!attachIrqs() && !gIrq && !enables && attaches == n - 1);
+            const unsigned count = n > 3 ? 3 : n - 1;
+            assert(!attachIrqs() && !gIrq && !enables && attaches == count);
             assert(native_adsp_stats[1] == (type ? -ENOTSUP : -EIO));
             nxStop();
-            assert(!pdc && masked == (1u << (n - 1)) - 1 && !writes && !shutdowns && !kicks);
+            assert(!pdc && masked == (1u << count) - 1 && !writes && !shutdowns && !kicks);
         }
     }
     for (unsigned id : nx_adsp::IrqSurvey::ids) {
+        reset();
+        enableFail = id;
+        assert(!attachIrqs() && !enables && native_adsp_stats[1] == -12);
+        nxStop();
+        assert(masked == 7 && !writes && !shutdowns);
         for (unsigned bit = 1; bit <= 64; bit <<= 1) {
             reset();
             routeErrorId = id;
@@ -468,6 +492,11 @@ void watchdogChecks() {
     assert(nxWatchdog.state() == W::Cleanup);
     irqCallback(nullptr);
     assert(nxWatchdog.state() == W::CleanupEdge && !gPending);
+    reset();
+    assert(attachIrqs());
+    loseMask = true;
+    nxStop();
+    assert(nxWatchdog.state() == W::Cleanup && (unmasked & 4));
 }
 void recovery() {
     for (int last = StDoorbells; last <= StChannel; ++last) {
@@ -545,7 +574,7 @@ int main() {
     assert(mailbox[16] == 5 && mailbox[17] == 0x12345678);
     reset();
     armcpu_spi_attach = nullptr;
-    assert(!attachIrqs() && native_adsp_stats[0] == -StDoorbells && !enables && !gIrq);
+    assert(attachIrqs() && gIrq && unmasked == 7); // NX uses the masked registration API
     reset();
     armcpu_spi_mask = nullptr;
     assert(!attachIrqs() && !attaches && !enables && !gIrq);
@@ -561,9 +590,9 @@ int main() {
         badFlags = flag;
         for (unsigned n = 0; n < 2; ++n) {
             badAttach = n ? 37 : 261;
-            assert(!attachIrqs() && attaches == n + 1 && !enables && !gIrq && native_adsp_stats[1] == -5);
+            assert(!attachIrqs() && attaches == 3 && !enables && !gIrq && native_adsp_stats[1] == -5);
             nxStop();
-            assert(masked == (n ? 3u : 1u) && !writes && !kicks);
+            assert(masked == 7 && !writes && !kicks);
             reset();
         }
     }

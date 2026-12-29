@@ -1,6 +1,6 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -1969,6 +1969,79 @@
+@@ -1969,6 +1969,190 @@
    return 0;
  }
 
@@ -20,15 +20,12 @@
 +         !__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE);
 +}
 +
-+extern "C" int armcpu_nx_adsp_irq (uint32_t intid, uint32_t *flags, uint64_t *route)
++static int nxAdspReadLocked (uint32_t intid, uint32_t *flags, uint64_t *route)
 +{
 +  if (flags != nullptr) { *flags = 0; }
 +  if (route != nullptr) { *route = 0; }
 +  if (!flags || !route || (intid != 37 && intid != 261 && intid != 518)) { return -1; }
 +  if (!nxAdspIrqAwake ()) { return -2; }
-+  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
-+  if (lock == nullptr) { return -2; }
-+  IOLockLock (lock);
 +  int rc = -2;
 +  do {
 +    if (!nxAdspIrqAwake ()) { break; }
@@ -72,6 +69,120 @@
 +        *flags = value; *route = target; rc = 0;
 +      }
 +    }
++  } while (false);
++  return rc;
++}
++
++extern "C" int armcpu_nx_adsp_irq (uint32_t intid, uint32_t *flags, uint64_t *route)
++{
++  if (flags != nullptr) { *flags = 0; }
++  if (route != nullptr) { *route = 0; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock || !nxAdspIrqAwake ()) { return -2; }
++  IOLockLock (lock);
++  const int rc = nxAdspReadLocked (intid, flags, route);
++  IOLockUnlock (lock);
++  return rc;
++}
++
++// ADSP only. Generic spiAttachUnlocked enables immediately and can select
++// another core. Keep these three isolated routes masked until their owner
++// has checked the PDC and both level sources again. Never ACK a pending
++// interrupt, write IGROUPR, change the SMP policy or consume an RR turn.
++static bool nxAdspRouteReady (void)
++{
++  return nxAdspIrqAwake () &&
++         (gSpiCpuArg == 0 || __atomic_load_n (&gSmpSpiReady, __ATOMIC_ACQUIRE) == 1);
++}
++
++static void nxAdspSync (void)
++{
++#if defined(__aarch64__) || defined(__arm64__)
++  __asm__ volatile ("dsb sy" ::: "memory");
++#else
++  __atomic_thread_fence (__ATOMIC_SEQ_CST); // host distributor model
++#endif
++}
++
++// Lifetime registration as in armcpu_spi_attach. A failed reservation
++// never publishes a handler. A later failure leaves a permanent masked
++// route; a dispatched callback may still reference the driver's MMIO.
++extern "C" int armcpu_nx_adsp_reserve (uint32_t id, void (*handler) (void *))
++{
++  if (!handler || !nxAdspRouteReady ()) { return -1; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock) { return -2; }
++  IOLockLock (lock);
++  int rc = -2;
++  do {
++    uint32_t flags = 0;
++    uint64_t target = 0;
++    if (!nxAdspRouteReady () || nxAdspReadLocked (id, &flags, &target) ||
++        (flags & 47U) != 32U) { break; } // visible, unclaimed, disabled, inactive, no pending
++    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++    if (used >= ARMCPU_SPI_SLOTS) { break; }
++    const uintptr_t dist = gDist;
++    const uint32_t cfg = 0xc00 + 4 * (id / 16), edge = 2U << (2 * (id % 16));
++    const uint32_t before = read32 (dist, cfg);
++    if (((before & edge) != 0) != ((flags & 16U) != 0) || before == 0xffffffffU) { break; }
++    const uint32_t after = id == 518 ? before | edge : before & ~edge;
++    const uint32_t want = 32U | (id == 518 ? 16U : 0U);
++    // ICFGR is shared with 15 other SPIs. Revalidate under the same
++    // registration lock before the only possible read/modify/write.
++    uint32_t now = 0;
++    uint64_t affinity = 0;
++    if (nxAdspReadLocked (id, &now, &affinity) || now != flags || affinity != target ||
++        gDist != dist || read32 (dist, cfg) != before || !nxAdspRouteReady ()) { break; }
++    if (before != after) { write32 (dist, cfg, after); nxAdspSync (); }
++    if (read32 (dist, cfg) != after || nxAdspReadLocked (id, &now, &affinity) ||
++        (now & ~64U) != want || affinity != target || gDist != dist || !nxAdspRouteReady ()) { break; }
++    write8 (dist, 0x400 + id, 0xa0);
++    if (target != gBootAffinity) { write64 (dist, 0x6000 + 8 * id, gBootAffinity); }
++    nxAdspSync ();
++    if (nxAdspReadLocked (id, &now, &affinity) || now != (want | 64U) || affinity != gBootAffinity ||
++        gDist != dist || read8 (dist, 0x400 + id) != 0xa0 || read32 (dist, cfg) != after ||
++        !nxAdspRouteReady ()) { break; }
++    gSpi[used] = {id, handler, nullptr, 0, gBootAffinity};
++    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
++    __atomic_fetch_or (&gSpiRoutes[id], 1U << used, __ATOMIC_RELEASE);
++    rc = 0;
++  } while (false);
++  IOLockUnlock (lock);
++  return rc;
++}
++
++// Only the exact handler that reserved a single route may enable it.
++// Recheck after ISENABLER. The caller masks all reserved SPIs on error.
++extern "C" int armcpu_nx_adsp_enable (uint32_t id, void (*handler) (void *), uint32_t *observed)
++{
++  if (observed) { *observed = 0; }
++  if (!observed || !handler || !nxAdspRouteReady ()) { return -1; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock) { return -2; }
++  IOLockLock (lock);
++  int rc = -2;
++  do {
++    uint32_t flags = 0;
++    uint64_t affinity = 0;
++    const uint32_t want = 32U | 64U | 1U | (id == 518 ? 16U : 0U);
++    if (!nxAdspRouteReady () || nxAdspReadLocked (id, &flags, &affinity) || flags != want) { break; }
++    const uint32_t slots = __atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE);
++    if (!slots || (slots & (slots - 1U))) { break; }
++    const ArmCpuSpi &spi = gSpi[__builtin_ctz (slots)];
++    if (spi.handler != handler || spi.context || spi.targetAffinity != gBootAffinity || spi.count ||
++        read8 (gDist, 0x400 + id) != 0xa0 || !nxAdspRouteReady ()) { break; }
++    const uint32_t bit = 1U << (id % 32), word = 4 * (id / 32);
++    nxAdspSync ();
++    write32 (gDist, 0x100 + word, bit);
++    nxAdspSync ();
++    if (nxAdspReadLocked (id, &flags, &affinity) || flags != (want | 2U) ||
++        !nxAdspRouteReady () || read8 (gDist, 0x400 + id) != 0xa0 || spi.count) {
++      write32 (gDist, 0x180 + word, bit);
++      nxAdspSync ();
++      break;
++    }
++    *observed = 0xa003U | (id == 518 ? 4U : 0U);
++    rc = 0;
 +  } while (false);
 +  IOLockUnlock (lock);
 +  return rc;

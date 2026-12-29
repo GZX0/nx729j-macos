@@ -253,7 +253,9 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 [离线核对](../scripts/nx729j-adsp-irqs.py)在 HyperOS4 的 7 份基础设备树均确认应用处理器使用 DRV2，基址为 `0x17a20000`，TCS 偏移 `0xd00`，中断为 SPI 5。ADSP 的 `xo` 和 PCIe0 的 `pcie_ref_clk_src` 指向同一 RPMh 时钟 0。两个供电请求分别指向 `lcx.lvl`、`lmx.lvl`，请求均为 0x180。静态设备树不能给出运行时的其他使用者或供电档位。
 
-[中断检查](../patches/nx729j-armcpu.patch)的 `conflict`、`unknown` 从低到高分别表示 GIC 37、261、518。已注册、已使能、待处理或正在服务时标为冲突。无法确认 Group 1 时标为未知。初始要求三个注册空位，每装好一路递减。系统处于休眠切换或读数改变时拒绝检查。交接 Wi-Fi 之前和固件等待后分别双读 PDC6，要求 `type_bits=6 enable_bit=1`。每次注册前后和 ADSP 复位前都复核 GIC，已取得的线路必须已使能、指向启动核心，RSC 和 IPCC 采用电平模式，看门狗采用边沿模式。快照没有预留中断。零值也可能是访问受限。
+[中断检查](../patches/nx729j-armcpu.patch)的 `conflict`、`unknown` 从低到高分别表示 GIC 37、261、518。已注册、已使能、待处理或正在服务时标为冲突。无法确认 Group 1 时标为未知。初始要求三个注册空位，每装好一路递减。系统处于休眠切换或读数改变时拒绝检查。交接 Wi-Fi 之前和固件等待后分别双读 PDC6，要求 `type_bits=6 enable_bit=1`。快照没有预留中断。零值也可能是访问受限。
+
+在后续本地源码中，[按键](../package/ButtonProbe.cpp)只链接红魔轮询入口，不含平板的 PDC1 写入和 PMIC 中断清理。[启动路径](../package/AdspProbe.cpp)使用独立的中断注册函数，避免通用路径自动选取其他核心。三路先屏蔽注册并确认都指向启动核心，保持其他设备的中断分配。随后依次开启看门狗、IPCC、RSC，每步复核全部中断的边沿或电平配置、启用状态和 PDC6。退出时回读 INTID 518，若仍有待处理中断，不确认看门狗已退出。处理函数与映射保留至重启。此流程通过主机模拟，尚未刷机。实机 PDC6 类型为 4 且未启用，[共享使能字控制](../package/NxPdc3.h)仅做模拟，不能在缺少独占权时改写。
 
 [共享请求模型](../package/NxAdspBandwidth.h)按 [Linux 时钟](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/clk-rpmh.c)合并普通和仅活动时钟请求，按[电源域](https://github.com/torvalds/linux/blob/v6.18/drivers/pmdomain/qcom/rpmhpd.c)保留其他用户的供电下限。模拟交接或退出时，若缺少任一相关基线，返回 −3 并丢弃整组结果。该模型没有接入硬件写入。实际基线、PDC6 继承状态、带宽及异常恢复仍需确认。不要依据 `applied=0` 的预览启动 DSP。
 

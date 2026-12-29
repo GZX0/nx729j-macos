@@ -44,16 +44,17 @@ struct IrqSurvey {
     }
     bool clear() const { return valid && !unknown() && !conflict(); }
     // While attaching the driver, retain the same admission conditions
-    // for unclaimed lines. Our installed lines must be enabled on the
-    // boot CPU with the expected trigger and no pending/active IRQ.
-    bool matches(unsigned attached) const {
-        if (!valid || unknown() || (attached & ~7u)) return false;
+    // for unclaimed lines. A reserved parent must stay disabled until
+    // explicitly released, with no active or pending IRQ in either case.
+    bool matches(unsigned attached, unsigned masked = 0) const {
+        if (!valid || unknown() || (attached & ~7u) || (masked & ~attached)) return false;
         for (unsigned i = 0; i < 3; ++i) {
             if (!(attached & (1u << i))) {
                 if (flags[i] & (Registered | Enabled | Pending | Active)) return false;
                 continue;
             }
-            const unsigned expected = Group1 | Boot | Registered | Enabled | (i == 2 ? unsigned(Edge) : 0u);
+            const unsigned expected = Group1 | Boot | Registered | (i == 2 ? unsigned(Edge) : 0u) |
+                                      (masked & (1u << i) ? 0u : unsigned(Enabled));
             if (flags[i] != expected) return false;
         }
         return true;
