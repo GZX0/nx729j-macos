@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <assert.h>
 #include <string.h>
-#include "NxFanSense.h"
+#include "NxFanFeedback.h"
 
 namespace {
 using namespace nx_fan;
@@ -11,9 +11,14 @@ struct Rail {
     C::Supply state=C::Supply::Dedicated3312;
     bool request=true,release=true,confirmed=true,on=false;
     unsigned takes=0,drops=0,wait=0;
-    C::Supply line() const {return state;}
-    bool at(unsigned uv) const {
+    unsigned polls=0,lose=0,powerChecks=0,cut=0;
+    C::Supply line() {
+        if (++polls==lose) state=C::Supply::Shared;
+        return state;
+    }
+    bool at(unsigned uv) {
         assert(uv==3312000 && wait==10);
+        if (++powerChecks==cut) confirmed=false;
         return confirmed && on;
     }
     bool take(unsigned uv) {
@@ -59,6 +64,7 @@ struct Registers {
         return true;
     }
     bool write(unsigned reg,uint8_t v) {
+        assert(rail.state==C::Supply::Dedicated3312 && (!rail.on || rail.confirmed));
         assert(reg==0x41 || reg==0x42 || reg==0x43 || reg==0x46 || reg==0x47);
         assert(reg!=0x47 || v==1);
         assert(rail.wait==10 && (rail.on || reg==0x46 || reg==0x47));
@@ -68,6 +74,7 @@ struct Registers {
         return true;
     }
     bool pair(unsigned reg,uint16_t val) {
+        assert(rail.state==C::Supply::Dedicated3312 && rail.confirmed);
         assert(rail.wait==10 && rail.on && reg==0x44 && val<=1023);
         if (!accessible()) return false;
         seq[writes++]=reg;
@@ -135,6 +142,15 @@ void faults() {
     assert(ok.apply(3,ref,rp)==C::Set);
     assert(ok.apply(5,ref,rp)==C::Set);
     assert(ok.apply(0,ref,rp)==C::Off);
+    for(unsigned type=0;type<2;++type) for(unsigned i=1;i<=(type?rp.polls:rp.powerChecks);++i) {
+        Rail p; Registers io(p); C c{};
+        (type?p.lose:p.cut)=i;
+        auto r=c.apply(3,io,p);
+        if (r==C::Set) r=c.apply(5,io,p);
+        if (r==C::Set) r=c.apply(0,io,p);
+        assert(r!=C::Set && r!=C::Off && !p.on && p.takes==p.drops);
+        assert(!c.powered && (c.retired || !p.takes));
+    }
     for(unsigned type=0;type<2;++type) for(unsigned i=1;i<=(type?ref.ops:ref.checks);++i) {
         Rail p; Registers io(p); C c{};
         (type?io.fail:io.revoke)=i;
@@ -197,4 +213,122 @@ static void thermal() {
     assert(Curve::next(-401,1)<0 && Curve::next(1501,1)<0 && Curve::next(INT32_MIN,1)<0);
     assert(Curve::next(480,6)<0 && Curve::next(480,-1)<0);
 }
-int main() {thermal();periods(0x130b);periods(0x130c);transitions(11);transitions(12);faults();}
+static void feedback(unsigned ppr,uint32_t cfg) {
+    using F=Cooling;
+    const Counter a{9,1000,42,cfg,true};
+    Counter b=a; b.timeUs+=500000; b.edges+=100*ppr;
+    Counter c=b; c.timeUs+=750000; c.edges+=200*ppr;
+    Reference x{{a,b},11998,12002},y{{b,c},15998,16002};
+    constexpr unsigned limit=24000;
+    const auto spec=Calibration::confirm(x,y,limit);
+    assert(spec.pulses()==ppr && spec.matches(c));
+    assert(!spec.matches(a) && !spec.matches(b));
+    assert(!x.sample.raw().calibratedPpr && x.sample.raw().rpm(cfg)==-1);
+    assert(!Calibration::confirm(x,x,limit).pulses());
+    assert(!Calibration::confirm(y,x,limit).pulses());
+    assert(!Calibration::confirm(x,y,15999).pulses());
+    assert(!Calibration::confirm(x,y,~0u).pulses());
+    for (unsigned j=0;j<15;++j) {
+        auto t=y;
+        auto &first=t.sample.first, &end=t.sample.last;
+        switch (j) {
+            case 0:first.clean=false;break;
+            case 1:end.clean=false;break;
+            case 2:first.owner++;break;
+            case 3:first.cfg=end.cfg=0x801;break;
+            case 4:end.edges=first.edges-1;break;
+            case 5:end.edges=first.edges+UINT32_MAX;break;
+            case 6:t.lowerRpm=7000;t.upperRpm=24000;break;
+            case 7:end.edges=first.edges+200*(5-ppr);break;
+            case 8:first.timeUs--;break;
+            case 9:first.edges++;break;
+            case 10:first.owner=end.owner=0;break;
+            case 11:first.cfg=end.cfg=(cfg==0x1c3?0x19c3:0x1c3);break;
+            case 12:end.timeUs=first.timeUs+499999;break;
+            case 13:end.timeUs=first.timeUs+1000001;break;
+            case 14:t.lowerRpm=0;break;
+        }
+        assert(!Calibration::confirm(x,t,limit).pulses());
+    }
+    for (unsigned k=0;k<=1000;++k) {
+        Counter d=c; d.edges+=k; d.timeUs+=1000000;
+        auto t=spec.measure({c,d});
+        assert(t.complete && t.fallingEdges==k);
+        assert(t.rpm(cfg)==(k>=ppr && 60*k<=limit*ppr?int(60*k/ppr):-1));
+    }
+    Rail p; Registers io(p);
+    F unready({});
+    assert(unready.tick(c,480,c.timeUs,io,p)==F::Uncalibrated && !p.takes && !io.ops);
+    F f(spec);
+    Counter d=c;
+    auto tick=[&](unsigned pulses,int t) {
+        d.timeUs+=500000; d.edges+=pulses;
+        return f.tick(d,t,d.timeUs,io,p);
+    };
+    assert(tick(0,480)==F::Waiting && !p.takes);
+    assert(tick(0,479)==F::Off && !p.takes);
+    assert(tick(0,480)==F::Running && f.grade()==1 && f.measuredRpm()<0);
+    assert(tick(75*ppr,850)==F::Running && f.grade()==5 && f.measuredRpm()==9000);
+    assert(tick(150*ppr,820)==F::Running && f.grade()==5 && f.measuredRpm()==18000);
+    assert(tick(150*ppr,819)==F::Running && f.grade()==4);
+    assert(tick(120*ppr,440)==F::Off && !f.grade() && !p.on && io.r[0x46]==0x24);
+    assert(tick(2*ppr,600)==F::Waiting && !p.on);
+    assert(tick(0,600)==F::Running && f.grade()==2 && p.takes==2);
+    assert(tick(0,600)==F::Stopped && !p.on && f.retired());
+    assert(tick(0,600)==F::Retired && p.takes==p.drops);
+
+    for(unsigned j=0;j<4;++j) {
+        Rail power; Registers regs(power); F run(spec);
+        auto count=c;
+        assert(run.tick(count,550,count.timeUs,regs,power)==F::Waiting);
+        count.timeUs+=500000;
+        assert(run.tick(count,550,count.timeUs,regs,power)==F::Running);
+        const unsigned before=regs.writes;
+        if (j==1) count.owner++;
+        if (j==2) power.release=false;
+        if (j==3) regs.revoke=regs.checks+1;
+        assert(run.close(count,regs,power)==(j==0?F::Off:j==1?F::Lost:j==2?F::Outstanding:F::Driver));
+        assert(run.retired() && power.drops==1 && power.on==(j==2));
+        if (!j) assert(regs.r[0x46]==0x24);
+        else assert(regs.writes==before);
+        assert(run.close(count,regs,power)==(j==2?F::Outstanding:F::Retired));
+        assert(power.drops==1);
+    }
+
+    for (unsigned j=0;j<15;++j) {
+        Rail power; Registers regs(power); F monitor(spec);
+        auto frame=c;
+        assert(monitor.tick(frame,680,frame.timeUs,regs,power)==F::Waiting);
+        frame.timeUs+=500000;
+        assert(monitor.tick(frame,680,frame.timeUs,regs,power)==F::Running);
+        frame.timeUs+=500000; frame.edges+=ppr*100;
+        auto stamp=frame.timeUs; int cpu0=640;
+        F::Status why=F::Lost;
+        switch (j) {
+            case 0:frame.owner++;break;
+            case 1:frame.clean=false;break;
+            case 2:frame.cfg=0x801;break;
+            case 3:frame.timeUs++;stamp+=2;why=F::Temperature;break;
+            case 4:stamp-=500000;why=F::Temperature;break;
+            case 5:frame.edges+=ppr*100+1;why=F::Speed;break;
+            case 6:frame.edges=c.edges+1;why=F::Speed;break;
+            case 7:frame.timeUs++;frame.timeUs+=500000;break;
+            case 8:cpu0=INT32_MIN;why=F::Temperature;break;
+            case 9:power.release=false;frame.clean=false;why=F::Outstanding;break;
+            case 10:regs.fail=regs.ops+1;why=F::Driver;break;
+            case 11:power.state=C::Supply::Shared;why=F::Driver;break;
+            case 12:frame.edges=0;break;
+            case 13:frame.timeUs--;break;
+            case 14:frame.timeUs-=500001;break;
+        }
+        auto n=regs.writes;
+        assert(monitor.tick(frame,cpu0,stamp,regs,power)==why);
+        assert(monitor.retired() && regs.writes==n && power.drops==1 && power.on==(j==9));
+        assert(monitor.tick(frame,650,stamp,regs,power)==(j==9?F::Outstanding:F::Retired));
+        assert(power.drops==1 && regs.writes==n);
+    }
+}
+int main() {
+    thermal();periods(0x130b);periods(0x130c);transitions(11);transitions(12);faults();
+    feedback(2,0x1c3);feedback(3,0x1c3);feedback(2,0x19c3);feedback(3,0x19c3);
+}

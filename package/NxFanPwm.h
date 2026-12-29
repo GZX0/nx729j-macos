@@ -68,6 +68,17 @@ struct Controller {
     unsigned grade=0, kind=0;
     uint8_t savedEnable=0, savedType=0;
 
+    // Never write LPG3 to recover an ambiguous transaction or a revoked
+    // lease. A failed release leaves an outstanding vote for the owner.
+    template<class Power>
+    Result retire(Result why,Power &power) {
+        if (retired) return Retired;
+        retired=true;
+        grade=0;
+        if (powered && power.drop()) powered=false;
+        return powered ? Rail : why;
+    }
+
     // io.read/put are bounded to LPG3, pair writes both duty bytes in
     // one transfer. io.current checks board, EE0, APID and GPIO9 ownership;
     // once a transaction fails the caller must not reuse this SPMI channel.
@@ -77,17 +88,13 @@ struct Controller {
         if (retired) return Retired;
         if (next>5) return Unsupported;
         if (!powered && !next) return Off;
-        auto stop=[&](Result why) {
-            retired=true;
-            grade=0;
-            if (powered && power.drop()) powered=false;
-            return powered ? Rail : why;
-        };
+        auto stop=[&](Result why) { return retire(why,power); };
         if (power.line()!=Supply::Dedicated3312) return powered ? stop(Rail) : Rail;
         if (!io.current()) return powered ? stop(Changed) : Busy;
         bool healthy=true;
         auto valid=[&]() {
-            healthy=healthy && io.current();
+            healthy=healthy && io.current() && power.line()==Supply::Dedicated3312 &&
+                    (!powered || power.at(supplyUv));
             return healthy;
         };
         auto get=[&](unsigned offset,uint8_t &v) {
@@ -140,10 +147,12 @@ struct Controller {
         if (!powered) {
             // take() must either return an owned enable vote or leave
             // no vote. A prior owner cannot be silently taken over.
+            if (!valid()) return stop(Changed);
             if (!power.take(supplyUv)) return stop(Rail);
             powered=true;
+            if (!io.current() || power.line()!=Supply::Dedicated3312) return stop(Changed);
             power.waitMs(settleMs);
-            if (!power.at(supplyUv)) return stop(Rail);
+            if (power.line()!=Supply::Dedicated3312 || !power.at(supplyUv)) return stop(Rail);
             uint8_t t=0;
             if (!get(0x46,ctrl) || !get(0x43,t)) return stop(Io);
             if (ctrl!=savedEnable || t!=savedType) return stop(Changed);
