@@ -6,19 +6,19 @@
 | -------- | ------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | 启动和存储    | 多核、UFS 根卷、持久化 APFS                          | 真机已从 UFS 进入 Finder 桌面，保留账户跨次登录，仍需冷启动和长期负载测试                                                                            |
 | 显示与 GPU  | NativeMetal、DPU 硬件直出、120 Hz、硬件同步、背光         | 红魔签名 A740 固件可出图，等待 GPU 完成后闪烁改善，顶部胶囊已消失。横屏由 CPU 旋转复制，未实现 DPU 直出、亮度控制或验证 120 Hz                                          |
-| 输入       | Novatek 触摸、键盘套、USB 和蓝牙键鼠                    | GT9916R 直接点按、音量键、双键调辅助功能键盘和闲置熄屏后短按电源键唤醒已实测。多指、主动熄屏与系统休眠待验证 |
-| 网络       | WCN7850 双频 Wi-Fi、AWDL、USB 网卡，AirDrop 限所有人模式 | [两项菜单日常版](nx729j-build.md#两项菜单实测与无线回退)可自动连上 2.4 GHz 热点并启动 SSH。延迟仍有波动。电池测试版曾无法启动无线。5 GHz、AWDL、AirDrop 和长期稳定性未验证 |
+| 输入       | Novatek 触摸、键盘套、USB 和蓝牙键鼠                    | GT9916R 直触、音量提示、桌面双音量快捷键、[电源键短按熄屏和唤醒](nx729j-build.md#电源键与显示器唤醒)均已实测。熄屏依赖登录助手，深度休眠待适配。 |
+| 网络       | WCN7850 双频 Wi-Fi、AWDL、USB 网卡，AirDrop 限所有人模式 | 合并内核在电池待命时也可自动连上 2.4 GHz 热点并启动 SSH。存在[间歇丢包](nx729j-build.md#接口方向与扩展坞)。5 GHz、AWDL、AirDrop 未验证。 |
 | 蓝牙       | HCI、音频和 HID                                 | 新源码已能按控制器版本和板号从红魔固件中取文件。已用本地镜像和模拟回调验证，未启动控制器或配对                                                                        |
-| 电源       | 电量、充电管理、温控、休眠和电源键唤醒                         | 日常版无电量和充电读数。新源码支持手动查询 CPU、GPU 和内存温度，在启动 ADSP 前检查七项资源。尚未取得真实电池数据。充电控制、主动温控和深度休眠关闭 |
+| 电源       | 电量、充电管理、温控、休眠和电源键唤醒                         | CPU、GPU 和内存温度读数已验证。资源检查 6 项通过，ACV 校验调整待上机。未启动 ADSP，暂无电量、充电状态、主动温控和深度休眠。 |
 | 声音       | 内置扬声器、SoundWire 麦克风                         | ADSP 尚未在此机启动，扬声器和麦克风关闭。红魔使用 WCD9385 和 TFA98xx，不能沿用小米 CS35L43 参数                                                        |
-| USB 和外接屏 | DWC3、OTG、USB-C DP 热插拔                       | macOS USB 关闭。Linux PE 能取日志，不能据此推断 macOS 支持 OTG 或 DP                                                                    |
+| USB 和外接屏 | DWC3、OTG、USB-C DP 热插拔                       | 电脑直连时 CC1、CC2 均能识别受电。Hub 和空口均有不稳定读数。未验证对外供电、USB 主机、DP 或 HDMI 输出。 |
 | 其他       | 视频硬解、环境光、可选指纹、虚拟摄像头及多项 Apple 服务             | 均未在此机验证。相机保持关闭，以前启用时曾在启动中黑屏。小米的虚拟摄像头也不能证明实体镜头可用                                                                        |
 
 ## 账户差异
 
 小米发布说明提到预置账户及软件密钥袋。其 v1.0.0 推荐的[核心版本](https://github.com/UniXNU/UniXNU/tree/24d4779e28a6536f18d42bdcb1ea5ce8f5a09009)和[红魔当前核心](https://github.com/UniXNU/UniXNU/tree/0531d414fd04dcf60a3019e6e247547c8b33a326)都引用同一版 AppleKeyStoreState（`f08daaacce`），生成 Data 的 `scripts/make-macos-data-seed.py` 文件对象也相同（`4fa17ead20`）。两者的构建参数及现有账户状态可以不同。小米默认登录流程不能证明这台手机可以改密。
 
-原账户最初改密返回 general failure。仅在当前账户手动应用[兼容策略](nx729j-build.md#账户与-data)后，已用 `passwd` 成功改密并以新密码登录 SSH。未处理其他账户。上游[账户管理提案](https://github.com/UniXNU/UniXNU/pull/429)和[每用户密钥袋提案](https://github.com/UniXNU/AppleKeyStoreState/pull/11)仍有系统设置方面的限制。[R5 锁屏面板测试](nx729j-build.md#r5-锁屏面板测试)单独检查 AppleKeyStore 注册和配置读写。
+原账户最初改密返回 general failure。仅在当前账户手动应用[兼容策略](nx729j-build.md#账户与-data)后，已用 `passwd` 成功改密并以新密码登录 SSH。未处理其他账户。上游[账户管理提案](https://github.com/UniXNU/UniXNU/pull/429)和[每用户密钥袋提案](https://github.com/UniXNU/AppleKeyStoreState/pull/11)仍有系统设置方面的限制。[合并内核验证](nx729j-build.md#锁屏设置读写)已恢复锁屏设置页。选择「永不」仍回到「立即」，管理员配置写入实验尚未上机。
 
 ## 红魔主线 Linux 的参考范围
 
@@ -36,7 +36,7 @@
 
 | 部件 | 依据 | 移植和验证顺序 |
 | --- | --- | --- |
-| 电源键 | [红魔轮询](../package/NxButtonPoll.inc)通过 PMK8550 PON 采样，[按键过滤](../package/NxKeyFilter.h)去抖 20 ms。小米的[睡眠实现](macos-sleep-wake.md)还要求中断唤醒和平台休眠 | 分开测试亮屏短按、仅熄屏后的唤醒、长按和系统休眠。保留硬件强制重启。启动菜单确认键不计入 macOS 的验收。 |
+| 电源键 | [红魔轮询](../package/NxButtonPoll.inc)通过 PMK8550 PON 采样，[按键过滤](../package/NxKeyFilter.h)去抖 20 ms。小米的[睡眠实现](macos-sleep-wake.md)还要求中断唤醒和平台休眠 | 短按熄屏与再按唤醒已验证。继续核对长按行为和多轮唤醒，保留硬件强制重启。侧键轮询和休眠中断分开验收。 |
 | 竞技拨键 | 厂商树 game_sw 使用 GPIO17 和 GPIO85，去抖 30 ms。[同机 Linux](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-gamesw.c#L225-L286) 使用 50 ms，按顺序读到 0/1 为竞技、1/0 为普通 | 先只读位置。两路相同则等待，首次采样只作基准。后续快捷操作与调频分开验证。 |
 | 左右肩键 | [同机设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L814-L850)和厂商树指向两颗 AW9620x。左侧在 I²C8，0x12，IRQ 62。右侧在 I²C Hub 3，0x13，IRQ 63。新版移植包中两份 AW96205 配置均为 802 字节，内容一致 | 先分开验证两条总线的芯片 ID 和电容基线。必须读取芯片状态，不能将 IRQ 电平当作按键。再测试同时按下和交替松开。 |
 | 其他输入 | 厂商设备树列出 goodix,fingerprint 和 sec-nfc@27 | 目前只确认了器件线索。指纹需要系统认证接口，NFC 需要先确认总线和中断。 |

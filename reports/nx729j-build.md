@@ -26,6 +26,48 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 
 联网电池实验使用 `--battery online`，打包时需有 `nx-online-v2:gpu-pool` 标记。新版验收顺序为先复测 Wi-Fi 与 SSH，再确认 `kern.nxbat_start` 可供请求，之后核实电源和带宽条件。此标记只确认参数检查已更新，不能证明 DSP 或电池可用。DSP 和电池发布均需单独手动启动。保留日常镜像以便回退。
 
+### 2026-12-29 合并内核真机记录
+
+[构建 52426386371](https://github.com/GZX0/nx729j-macos/actions/runs/52426386371) 使用内核 `68ef14f`，仍是两项菜单。以下为 `--battery online` 待命模式的记录，未接管 Wi-Fi 供电，也没有启动 ADSP。
+
+| 项目 | 本机结果 |
+| --- | --- |
+| 自动登录与网络 | 已自动连上 2.4 GHz 热点，SSH 可登录。无线 `dma=2 st=17 mhi=21 err=0`。网关 10 包全收，平均 56.6 ms，最高 186.6 ms。Data 读写错误均为 0。 |
+| 内屏 | 2480×1116 像素，1240×558 点，2×。直连电脑时 Type-C 识别 CC2、受电、Rp-3 和 VBUS，数据角色未知，xHCI 未启动，DP 未激活。 |
+| 温度 | CPU、GPU、内存三组初次读数分别为 69.7、56.3、55.9 °C。开机负载下降后为 53.5、43.2、41.6 °C。两轮有效，未报阈值告警。尚无持续温控。 |
+| 电池 | 7 项资源中 6 项通过，ACV 无效。没有电量或充电数据。后续[校验修改](https://github.com/GZX0/nx729j-macos/commit/683843324669ca6bdf7b16218c6c08f14ff0c088)根据 [SM8550 的固定掩码](https://github.com/torvalds/linux/blob/v6.18/drivers/interconnect/qcom/sm8550.c#L1120)单独处理 ACV，仍检查地址和数据布局。尚未核对真机原始表。 |
+
+本轮亮屏时显示控制器可到达 `gate=ready`。12 个只读快照中 9 个空闲，3 个处于 `stat=5 lanes=1f00`。首次申请读亮度在发包前返回忙。确认仍为零包后，在空闲窗口读到第一个 `0x52` 应答。驱动随后保护停止，记录为 `stopped=1 rc=5 packets=3 writes=0 rx=22/4 len=4 tpg=30006`。未取得双读一致的基准，没有写入亮度，停止操作后重启。
+
+最可能是 MDP 发帧与命令准备或清理重叠。旧快照取自命令结束后，无法确定具体阶段。[后续代码](https://github.com/GZX0/nx729j-macos/commit/f63253af5e3e1c665fe0168da874c1019afa0eec)分别记录 `phase`、`cmd`、`fired` 和事务内的 `txn`。状态 4、5 只允许有界等待，必须空闲且确认 FIFO 归属后才可触发或清理。已在主机模拟第 3 包返回后和第 4 包触发前两种抢占，未编入本次内核。
+
+### 接口方向与扩展坞
+
+同一台设备、同一内核，保持原有 2.4 GHz 热点，通过 SSH 查询 `kern.nxtypec`。插拔由机主操作，未启动 USB 主机或 DP，也没有强制改变供电方向。
+
+| 接线状态 | 观测结果 | 可以确认的范围 |
+| --- | --- | --- |
+| 首次电脑直连 | CC2，`misc=ab sm=39`，受电，VBUS 存在，Rp-3 | 手机识别到电脑侧供电。没有电流读数。 |
+| 无外部电源的 Hub | 6 次中有 5 次 `st=-7`，另一次开路，`sm=c3 misc=82` | 不能确认手机对外供电或 Hub 枚举。 |
+| 接口空置 | 连续 9 次 `st=-7`，后一次开路，`sm=c2 misc=82` | 空口也能复现，单凭此错误无法判断是否接了 Hub。 |
+| 再次电脑直连 | CC1，`misc=a9 sm=39`，受电，VBUS 存在，Rp-3。偶发一次 `st=-4`，随后恢复 | 两种方向都能识别受电。数据角色未知，未验证 USB 传输或实际充电。 |
+
+在该时段，侧键也记录到一次读取失败，后续轮询正常。两个采样通道的 APID 不同，事件之间的关联尚未证实。新代码只在比较失败时输出首个变化字段与两次未经确认的数值，SPMI 失败则记录原始状态、APID、PPID 和寄存器地址。数据均来自原有查询，未增加轮询次数。不能把变化中的值用于启动控制器。
+
+Wi-Fi 和 SSH 经重启、自动熄屏、接 Hub、空口和再直连均可用，质量有波动。电脑到手机一组丢 5/24 包，再直连后丢 3/10 包。手机到网关先有 10 包全收，另两组各 30 包丢 6 包和 10 包。抽样信号约 −29 dBm，频道 1，电脑上行频道 52，期间无线驱动扫描计数维持 10，DMA 失败数为 0。当前数据不足以判断是热点共存、节能、重试还是驱动调度引起。保留热点配置，后续按相同方向、包长和采样窗口对照。
+
+### 锁屏设置读写
+
+当前为同一 `68ef14f` 内核的两项菜单版，打包选项为 `--simple-menu --native-hidpi --ssh-on-boot --keystore`，不启用 DSP。仅写入启动槽 `boot_a`，保留现有 Data 和账户。首次注册后系统在 Data 新建身份文件，已检查属性，未读取内容。刷回旧版不会自动删除此文件。
+
+1. 设置页由空白恢复为正常显示。服务阶段从 0 到 3，系统注册一个 AppleKeyStore 实例，读取配置的接口 31 成功。
+2. 选择「永不」并确认后仍返回「立即」。写入接口 30 共 4 次返回 `0xe00002c7`，此版本驱动将其定义为不支持。系统工具回读为立即，短按唤醒仍需输入密码。自动熄屏保持 10 分钟。
+3. [配置适配器](../scripts/nx729j-screen-settings.py)仅供下一轮主动选择的内核实验。默认关闭。仅当手动构建目标为 `kernel` 且选择 `screen_settings` 时启用。本地从固定版本生成编译副本，上游源码不变。构建报告中的 `nx729j_screen_settings` 用于核对实验是否进入内核。
+4. [配置写入](../package/NxScreenSettings.inc)仅面向有系统管理员权限、平台签名、对应签名标识和管理配置权限的系统工具。外部传来的不透明字段不参与授权。只允许设备范围内的「立即」和「永不」。不更改手动锁定、登录、解锁和账户密码处理。普通图形界面没有自动获得该权限。
+5. [独立存储](../package/NxScreenStore.h)限定当前 Data，使用 root 独占的 16 字节记录。写入后同步、关闭、再打开并比对。读取异常按立即处理。若写入后同步或关闭失败，当次启动保留立即，直至再次成功保存。磁盘可能已有部分或全部更新，需重新核对，未实现跨断电事务回滚。
+
+本轮本地回归共 297 项通过。主机已用模拟文件系统测试保存、读回、拒绝错误权限、设备变更及读写异常。真机仍要验证调用进程权限、写入后立即读回、重启持久性和实际熄屏唤醒。手动锁定必须仍要求认证。系统设置里的保存操作单独验收。
+
 ### 电源键与显示器唤醒
 
 在两项菜单日常版，系统设为闲置 10 分钟关闭显示器、关闭系统休眠。通过 SSH 读取 `sysctl -n kern.nxinput`，看到 `display off` 从 0 变为 1、`blank` 从 0 变为 1，期间 `reports` 一直是 2。SSH 保持连接。这能确认系统已提交空白帧，面板实际供电和电源键动作要另测。
@@ -34,7 +76,9 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 
 [68ef14f](https://github.com/GZX0/nx729j-macos/commit/68ef14fd3bf0be8c46c7210aee9822f5ea4ed1ff) 在 `kern.nxinput` 中追加 `power down=… up=… sleep_taps=…`。前两项为去抖后的状态变化次数，丢失采样时也可能触发保护性松开。第三项只统计亮屏时 30 至 500 毫秒内完成的短按。放开前熄屏、混合音量键、上报错误和采样中断都会取消本次请求。驱动保留全部原始 HID 路径，`kern.nxtaps` 只读序号一秒后失效。
 
-登录用户可选用[显示电源键助手](../scripts/nx729j-display-key.c)。它检查当前控制台用户，每 150 毫秒读取一次序号，得到新请求后再等 100 毫秒核对，调用一次 `/usr/bin/pmset displaysleepnow`。不使用输入监控，不读键盘，不改锁屏密码、系统睡眠或面板亮度。旧内核无对应节点时自动退出。已在旧内核实测辅助程序签名和 `--check`，未启用登录项。
+登录用户可选用[显示电源键助手](../scripts/nx729j-display-key.c)。它检查当前控制台用户，每 150 毫秒读取一次序号，得到新请求后再等 100 毫秒核对，调用一次 `/usr/bin/pmset displaysleepnow`。不使用输入监控，不读键盘，不改锁屏密码、系统睡眠或面板亮度。旧内核无对应节点时自动退出。在合并内核上已验证签名和启动，重启后登录项仍运行。
+
+单次按键对照中，音量加减各一次，系统各显示一次音量提示，同时短按两键弹出辅助功能面板。计数为两次按下、两次松开和一次快捷键。亮屏短按电源键后熄屏，再按唤醒，屏幕可见辅助功能键盘。两次按下、两次松开、一次熄屏请求，`blank=1 off=0`，按键试验期间未读错。长按菜单、面板断电和系统深度休眠仍待验证。触控累计 654 帧，坏帧为 0。
 
 在开发机用 Zig 0.14.1 构建。也可用 macOS 的 clang 编译相同源文件。只传输生成的程序和 [登录脚本](../scripts/nx729j-login-key.sh)，放在手机端同一目录。
 
@@ -216,6 +260,10 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 登录画面出现后先松开所有按键，再同时按住音量加减约 0.2 秒，随后一起松开。[按键过滤器](../package/NxKeyFilter.h)要求两个按键相隔不超过 120 毫秒，重叠至少 40 毫秒，700 毫秒内完全松开。夹按电源键、读取错误或长按都会取消快捷键。[独立 HID 设备](../package/NxSideKeys.inc)只发送一次 Option + Command + F5 及其释放，不输入密码。面板打开后用手指选择[辅助功能键盘](https://support.apple.com/zh-cn/guide/mac-help/mchlc74c1c9f/mac)。登录窗口允许的选项受系统配置影响。
 
+合并版锁屏时，内核成功上报双音量键，但用户没有看到辅助功能面板。为当前控制台用户开启辅助功能键盘并启动系统自带的 Assistive Control 后，正常重启，机主确认键盘随自动登录出现，桌面双音量键可弹出面板。锁屏仍需独立验证。远程窗口计数在已出键盘时也曾返回零，不能据此判断窗口是否可见。
+
+可从已登录用户的会话执行 `osascript -l JavaScript scripts/nx729j-keyboard.js status` 查看开关和进程。改用 `show` 可按需开启键盘并请求启动系统现有的用户服务。使用本机系统版本的 UniversalAccess 私有接口，其他版本需复核。此命令不模拟按键、不会写入密码，也不修改登录窗口或锁屏策略。
+
 单按侧键走 Consumer Control，电源键不延长按压时间。试验保留 `audio=0 adsp=0 platform-sleep=0`。不要同时按住双音量键插拔 USB 或开机。
 
 [构建 51788094584](https://github.com/GZX0/nx729j-macos/actions/runs/51788094584) 已验证音量键响应和双音量键调出辅助功能面板。面板与壁纸快速交替，未验证键盘选择、密码输入、实际音量变化或休眠唤醒。遇到强烈闪烁请停止观看。
@@ -286,7 +334,7 @@ python3 scripts/check-nx729j-boot.py ../ufs-nx-gpu.img
 
 开机自动登录、熄屏后要求密码和修改账户密码需要分开验证。R5 上 `sysadminctl -screenLock status` 仍显示立即要求密码。保存关闭选项返回 `MKBDeviceSetGracePeriod error -1`。在图形会话中能通知 SessionAgent，但 AppleKeyStore 连接失败。复现系统设置空白页时，`LockScreen.appex` 在请求 `aks_get_configuration` 失败后退出，早前同扩展的故障记录为 SIGTRAP。
 
-R5 第 2 项的实际参数含 `aks=1`，缺少 [KeyStoreProbe.cpp](../package/KeyStoreProbe.cpp) 注册服务所需的 `offline-key-events=1`。真机 `kern.unixnu_aks_diag` 报 `enabled=1 stage=0 opens=0 calls=0`。当前 [AppleKeyStoreState](https://github.com/UniXNU/AppleKeyStoreState/blob/f08daaacce161c5eb462c5fc29fc3aded248e1a9/NativeKeyStoreEvents.cpp) 含读取配置的 selector 31，默认宽限期为零。尚未确认支持写入设置的 selector 30 或重启后保留设置。其他板型的存储回调不能单独证明此驱动支持写入。
+R5 第 2 项的实际参数含 `aks=1`，缺少 [KeyStoreProbe.cpp](../package/KeyStoreProbe.cpp) 注册服务所需的 `offline-key-events=1`。真机 `kern.unixnu_aks_diag` 报 `enabled=1 stage=0 opens=0 calls=0`。当前 [AppleKeyStoreState](https://github.com/UniXNU/AppleKeyStoreState/blob/f08daaacce161c5eb462c5fc29fc3aded248e1a9/NativeKeyStoreEvents.cpp) 含读取配置的 selector 31，默认宽限期为零。该上游版本没有配置写入接口 30。后续实测见[锁屏设置读写](#锁屏设置读写)。
 
 使用原始私有 R5 镜像运行以下命令。省略输出路径时仅在内存验证。工具拒绝覆盖已有文件。
 
@@ -296,7 +344,7 @@ python scripts/nx729j-aks-menu.py wifi-wcn7850.img wifi-wcn7850-keyStore-ssh.img
 
 此镜像仅在原菜单关机项前插入第 5 项 `macOS - KeyStore SSH`，保留前四项和默认关机，沿用 R5 内核、固件及 Data 种子。第 5 项基于第 2 项，在 `dpu-scanout=0` 时省略两个闲置参数，加入服务注册开关。菜单占 5782 字节，该项参数 987 字节。它与电池测试菜单分别打包，不能按另一镜像的编号操作。
 
-真机待测。先确认桌面与 SSH，再用 `sysctl -n kern.unixnu_aks_diag | head -2` 查看注册阶段与调用计数。预期 `stage=3`，打开锁屏页后复核 selector 31。单独测试设置能否保存、回读、实际唤醒及重启持久性。不要仅凭开机自动登录或页面恢复就认定已关闭唤醒密码。如登录异常，回到原第 2 项，避免操作重设密码或重建 Data。切回旧项不会回滚账户、钥匙串或其他持久数据。
+此五项菜单未刷入手机，后续改用两项菜单完成了服务注册测试。若使用这份旧菜单，先确认桌面与 SSH，再用 `sysctl -n kern.unixnu_aks_diag | head -2` 查看注册阶段与调用计数。预期 `stage=3`，打开锁屏页后复核 selector 31。单独测试设置能否保存、回读、实际唤醒及重启持久性。不要仅凭开机自动登录或页面恢复就认定已关闭唤醒密码。如登录异常，回到原第 2 项，避免操作重设密码或重建 Data。切回旧项不会回滚账户、钥匙串或其他持久数据。
 
 #### R5 开机启用 SSH
 
