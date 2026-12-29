@@ -4,6 +4,7 @@
 #pragma once
 #include "NxBatteryRead.h"
 #include "NxAltMode.h"
+#include "NxUcsi.h"
 #include "QcomGlink.h"
 
 namespace nx_battery {
@@ -15,6 +16,20 @@ struct Probe {
     int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     bool connected() const { return channel && channel->up; }
     nx_alt::Sample alt{};
+    nx_ucsi::Query connector{};
+
+    // A caller must have completed the periodic battery round. No
+    // conflicting requests, second channel, or sends from callbacks.
+    void serviceConnector(QcomGlink &link, uint64_t now) {
+        if (!periodic || phase != Done || !connected() || link.broken) {
+            if (connector.running()) connector.stop(nx_ucsi::Query::Link);
+            connector.invalidate();
+            return;
+        }
+        connector.tick(now, [&](const uint8_t *msg, unsigned n) {
+            return qcom_glink_send(&link, channel, msg, n);
+        });
+    }
 
     bool start(QcomGlink &link, unsigned adsp, unsigned battery, uint64_t (*now)() = nullptr) {
         if (adsp != 2 || (battery != 1 && battery != 2) || phase != Off || link.broken) return false;
@@ -64,6 +79,8 @@ private:
         if (!up) {
             self.phase = Stopped;
             self.alt.listening = false;
+            if (self.connector.running()) self.connector.stop(nx_ucsi::Query::Link);
+            self.connector.invalidate();
         } else if (self.phase == Opening) {
             self.phase = NeedCapacity;
             self.alt.listening = self.altClock != nullptr;
@@ -71,6 +88,8 @@ private:
     }
     static void receive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
         Probe &self = *static_cast<Probe *>(context);
+        if (self.altClock && self.phase != Stopped &&
+            self.connector.receive(data, length, self.altClock())) return;
         if (length == 32 && self.alt.listening && self.phase != Stopped) {
             self.alt.observe(data, length, self.altClock());
             return;

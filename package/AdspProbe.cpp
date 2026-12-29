@@ -32,6 +32,7 @@ extern "C" QcomQrtr *sheng_qrtr_handle(void);
 extern "C" void nx_battery_channel_registered(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" int nx_wifi_adsp_claim(void);
+extern "C" int nx_battery_request(int);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -134,6 +135,11 @@ nx_battery::Session gNxBattery{};
 IOLock *nxBatteryLock;
 nx_battery::Reading nxBatteryReading{};
 nx_alt::Sample nxAltReading{};
+uint64_t nxBatteryClock();
+} // namespace
+// The BSD controls and the port sampler resolve the three C exports.
+#include "NxUcsiBridge.inc"
+namespace {
 static_assert(nx_battery::Sample::Expired == 8 && nx_battery::Sample::Stopped == 9, "battery phase ABI");
 static_assert(nx_battery::Reading::maxAgeMs == nx_battery::Sample::validityMs, "battery lifetime");
 void nxStoreBattery(const nx_battery::Reading &value) {
@@ -142,7 +148,11 @@ void nxStoreBattery(const nx_battery::Reading &value) {
     IOLockLock(lock);
     nxBatteryReading = value;
     nxAltReading = gNxBattery.altMode();
-    if (value.phase == nx_battery::Sample::Stopped) nxAltReading.listening = false;
+    if (value.phase == nx_battery::Sample::Stopped) {
+        nxAltReading.listening = false;
+        nxPortPending = false;
+        nxPortView = {};
+    }
     IOLockUnlock(lock);
 }
 uint64_t nxBatteryClock() {
@@ -658,6 +668,7 @@ void serviceGlink() {
     const auto alt = gNxBattery.altMode();
     if (before != view.phase || previousAlt.events != alt.events || previousAlt.listening != alt.listening)
         nxStoreBattery(nx_battery::Reading::capture(view));
+    nxPortService();
     if (before != view.phase) {
         IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
     }

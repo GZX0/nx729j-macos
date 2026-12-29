@@ -171,6 +171,30 @@ osascript -l JavaScript nx729j-display.js status
 
 当前用户的 LaunchAgent 在图形登录时运行一次，退出码 0 表示已完成或当前启动项不匹配。原生横屏要求 `nx-panel=4 nx-touch=2`，根据 `offline-legacy-unit-scale` 选择 2× 或 1×，不会修改竖屏和旧的低分辨率启动项。安装后首次运行已退出 0，回读为 2×。下一次完整登录仍需复核。移除命令为 `sh "$HOME/Library/Application Support/NX729J/Scale/login.sh" remove`，不会重设当前桌面的显示模式。
 
+### SSH 在线调试范围
+
+目前的 NX729J 镜像把板级代码链接到 XNU 中，控制器、总线和电源管理逻辑随内核启动。用户态脚本可以从电脑通过已有的 SSH 会话临时运行，无需写入系统卷。新驱动入口首次使用要合并编译并重启一次。之后在已提供的参数范围内调试，不必为每个测试值重新构建。
+
+| 能力 | 已运行的 `68ef14f` | 下一次合并后的计划 |
+| --- | --- | --- |
+| 侧键、触摸、温度 | 读取 `kern.nxinput` 计数，`temp` 发起一次新采样，`kern.nxtemp` 只读上次结果 | 保留现有接口 |
+| 亮度 | 只看面板状态。该内核双读未完成，不再重复触发调光 | 通过双读后允许指定单次硬件步长，调后核对读回值 |
+| 电池 | 当前锁屏设置版的 `kern.nxbat_start` 为 0，ADSP 未启动 | 先核实 XO、内存带宽及 PDC6。验证周期采样后，充电状态和毫安级电流方向矛盾时保留原始诊断，不向系统上报，挂接后再次检查采样是否有效 |
+| USB-C | 可检查 PM8550B 和 USB 设备计数，当前缺少 UCSI 查询入口 | 在已确认可用的周期电池会话中按需询问端口管理器，配合本地 CC、VBUS 查询 |
+
+[USB 角色脚本](../scripts/nx729j-usb-role.sh)默认使用 `status`。在已核验主机指纹的 SSH 会话中可直接通过标准输入运行，例如在支持重定向的 shell 中使用 `ssh "$PHONE" /bin/sh -s status < scripts/nx729j-usb-role.sh`。实测旧内核返回 `kern.nxucsi unavailable`，另两条缓存分别显示 CC1 受电和 Alt Mode 离线。没有发起新的硬件操作。
+
+### USB 数据角色查询
+
+新代码参考 [Linux PMIC GLINK](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/ucsi/ucsi_glink.c)、[UCSI 连接器字段](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/ucsi/ucsi.h)和[平板协议实现](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomUcsi.h)。只在受支持的内核、`--battery online` 配置、ADSP 和 PMIC 实测运行且完成一轮电池采样后，由管理员手动调用 `sudo sh scripts/nx729j-usb-role.sh sample`。该命令本身不能启动 ADSP。
+
+1. 工具先检查缓存及接口。若本轮剩余时间不足，会等下一次电池采样结束，最长等待 12 秒。只向 `kern.nxucsi_query` 提交一次，不重试。
+2. [协议实现](../package/NxUcsi.h)在原有 GLINK 通道上使用所有者 32779，先读邮箱。只处理空闲或已完成确认的 UCSI 1.1、1.2 邮箱。通过 WRITE_BUF 提交连接器 1 的 GET_CONNECTOR_STATUS 及该命令的完成确认，不发送角色交换、端口复位或电源控制命令。拒绝应答长度不符、连接器变化、超时和未归属的完成事件。协议失败后停用本次会话的后续查询。
+3. [查询结果](../package/NxUcsiBridge.inc)有效期为 4 秒。脚本仅在取得新一代结果后触发一次 `kern.nxprobe=2`，对照前后的代数、状态字和本地端口信息。如果读取期间出现状态变化，丢弃本轮结论。即使两份快照一致，仍须看 `data` 判定角色。主机控制器和外设能否枚举要另外验证。
+4. 当 `st=-7 mismatch=sm` 时，`sm_e0_xor` 只显示电压状态位的变化。`sm_low_only=1` 表示仅低五位变化，仍拒绝该样本。`misc_bit7_raw` 仅保留原始位，无法单独据此判断进水或允许供电。
+
+目前只在内存模拟的 QRTR、GLINK 和 sysctl 环境验证上述交互。未确认真机固件会在不复位端口管理器的情况下接受查询。尚未启用 xHCI、对外供电或 DP 输出。
+
 ### 硬件测试
 
 [硬件脚本](../scripts/nx729j-hardware.sh)每次只发起一个动作。例子为 `sudo sh scripts/nx729j-hardware.sh panel`。系统不会在开机或枚举 sysctl 时自动调亮。
@@ -181,11 +205,11 @@ osascript -l JavaScript nx729j-display.js status
 | `temp` | 一次性读取 TSENS，不启动调频或控温服务 |
 | `panel` | 只读 DSI0、时钟和电源域状态，不发包 |
 | `capture` | 屏幕亮起并确认门控就绪后，选页并连续两次读回亮度，禁止写入固定默认值 |
-| `down` 或 `up` | 仅基准有效才可按 32 个硬件码小步调节，限基准上下 128 码，并回读确认 |
+| `down` 或 `up` | 默认 32 个硬件码。新接口可在命令后指定 1–32 的整数，如 `down 4`。只作用一次，限基准上下 128 码，并回读确认 |
 | `restore` | 回到本轮保存的亮度，核对读回值 |
 | `port` | 单次读 PM8550B 的 CC 方向、插拔和 VBUS 检测，并附上可用的 UCSI 和 DP 状态 |
 
-首测先读 `panel`。若 `gate=display`，先确认桌面已出图并亮屏。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一级再恢复。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
+下版首测先读 `panel`。若 `gate=display`，先确认桌面已出图并亮屏。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一小步再恢复。新代码在命令触发时即统计写入尝试，即使随后超时也不会漏计。只有独立回读成功才更新 `verified`。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
 
 USB 查询不启动 DWC3，不改端口角色或供电。没有 UCSI 消息时数据角色显示 `unknown`。DP 的 active/inactive 表示本地驱动状态。不要由此推断已经支持 Hub、外接显示或 PD 充电。
 

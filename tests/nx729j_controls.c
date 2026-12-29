@@ -43,6 +43,7 @@ static int port(char *s,unsigned cap) {
     memcpy(s,"TypeC",5); return 5;
 }
 static int (*nx_panel_step)(int);
+static int (*nx_panel_delta)(int);
 static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
 static int (*nx_tsens_status)(char *, unsigned);
@@ -52,6 +53,10 @@ static int temp(char *s,unsigned cap) {
     memcpy(s,"TSENS",5); return 5;
 }
 static int (*nx_altmode_text)(char *, size_t);
+static int (*nx_ucsi_text)(char *, size_t);
+static int (*nx_ucsi_submit)(void);
+static int queries;
+static int submit(void) { assert(uid==0); ++queries; return -EAGAIN; }
 static int alt(char *s, size_t cap) {
     assert(cap == 512);
     if (shortReport) return shortReport;
@@ -74,6 +79,20 @@ static int run(struct registration reg, struct sysctl_req *req) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(!run(nxucsi_query,&read) && run(nxucsi_query,&write)==ENOTSUP);
+    assert(run(nxucsi,&read)==ENOTSUP);
+    nx_ucsi_submit=submit; nx_ucsi_text=alt;
+    uid=501;
+    assert(run(nxucsi_query,&write)==EPERM && !run(nxucsi,&read) && run(nxucsi,&write)==EPERM);
+    uid=0;
+    write.newlen=1;
+    assert(run(nxucsi_query,&write)==EINVAL);
+    write.newlen=sizeof value; write.copy_error=EFAULT;
+    assert(run(nxucsi_query,&write)==EFAULT);
+    write.copy_error=0; value=0;
+    assert(run(nxucsi_query,&write)==EINVAL && queries==0);
+    value=1;
+    assert(run(nxucsi_query,&write)==EAGAIN && queries==1);
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;
@@ -134,6 +153,24 @@ int main(void) {
         assert(!run(nxbright,&read));
     }
     assert(steps==3 && panelReads==4 && portReads==1);
+    value=1;
+    assert(run(nxbright_delta,&write)==ENOTSUP && !run(nxbright_delta,&read));
+    nx_panel_delta=step;
+    uid=501;
+    assert(run(nxbright_delta,&write)==EPERM);
+    uid=0;
+    write.copy_error=EFAULT;
+    assert(run(nxbright_delta,&write)==EFAULT);
+    write.copy_error=0;
+    nx_hw_busy=1;
+    assert(run(nxbright_delta,&write)==EBUSY);
+    nx_hw_busy=0;
+    assert(steps==3);
+    for (value=-33;value<=33;value++) {
+        if (!value || value==-33 || value==33) assert(run(nxbright_delta,&write)==EINVAL);
+        else assert(!run(nxbright_delta,&write) && direction==value);
+    }
+    assert(steps==67 && portReads==1 && panelReads==68);
     stepRc=ETIMEDOUT; value=0;
     assert(run(nxbright,&write)==ETIMEDOUT);
     assert(!run(nxpanel,&read) && !strcmp(output,"DSI0"));

@@ -1,0 +1,128 @@
+"""Exercise the SSH-safe USB observation tool with a scripted sysctl."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
+SOURCE = (ROOT / "scripts/nx729j-usb-role.sh").read_text(encoding="utf8")
+READY = "ucsi=ready gen=6 version=0120 status=601a00cd age_ms=1"
+PORT = "typec st=2 data=unknown ucsi=1/601a00cd"
+QUERY = "-w kern.nxucsi_query=1"
+PROBE = "-w kern.nxprobe=2"
+
+
+@unittest.skipUnless(SHELL, "requires POSIX sh")
+class USBRoleTool(unittest.TestCase):
+    def run_tool(self, *args, **changes):
+        # Use shell functions only in this in-memory copy. No real sysctl
+        # invocation, privileged operation, filesystem state or delay.
+        mock = r"""
+uname() { echo "$platform_name"; }
+id() { echo "$uid_answer"; }
+stage=initial
+sleep() {
+    [ "$1" = 1 ] || exit 92
+    echo wait >&2
+    case "$stage" in initial) stage=window ;; first) stage=second ;; *) stage=third ;; esac
+}
+fake_sysctl() {
+    [ "$#" = 2 ] || exit 93
+    case "$*" in
+        '-n kern.nxucsi')
+            case "$stage" in
+                initial) [ "$initial" != absent ] || return 1; echo "$initial" ;;
+                window) echo "$next_window" ;;
+                first) echo "$first" ;;
+                second) echo "$second" ;;
+                third) echo "$third" ;;
+                after) echo "$after" ;;
+            esac ;;
+        '-n kern.nxtypec') echo "$port" ;;
+        '-n kern.nxalt') echo alt=offline ;;
+        '-n kern.nxucsi_query'|'-n kern.nxprobe') [ "$deny" != "$2" ] || return 1; echo 0 ;;
+        '-w kern.nxucsi_query=1') echo "$*" >&2; stage=first; [ "$deny" != query ] ;;
+        '-w kern.nxprobe=2') echo "$*" >&2; stage=after; [ "$deny" != probe ] ;;
+        *) echo unexpected >&2; exit 94 ;;
+    esac
+}
+"""
+        fixture = dict(platform_name="Darwin", uid_answer="0", initial="ucsi=idle gen=5",
+                       first=READY, second=READY, third=READY, after=READY, port=PORT, deny="")
+        fixture["next_window"] = "ucsi=idle gen=5 window_ms=4000"
+        fixture.update(changes)
+        proc = subprocess.run([SHELL, "-c", mock + SOURCE.replace("/usr/sbin/sysctl", "fake_sysctl"), "test", *args],
+                              env=dict(os.environ, **fixture), capture_output=True, text=True, timeout=15)
+        self.assertNotIn("unexpected", proc.stderr)
+        writes = [s for s in proc.stderr.splitlines() if s.startswith("-w ")]
+        return proc, writes
+
+    def test_default_cache_and_only_two_allowed_commands(self):
+        subprocess.run([SHELL, "-n"], input=SOURCE, text=True, check=True)
+        writes = [line.split("sysctl ", 1)[1].split(" >", 1)[0] for line in SOURCE.splitlines()
+                  if "sysctl -w" in line]
+        self.assertEqual(writes, [QUERY, PROBE])
+        for args in ((), ("status",)):
+            p, writes = self.run_tool(*args, initial="absent", uid_answer="501")
+            self.assertEqual((p.returncode, writes), (0, []))
+            self.assertIn("cached kern.nxucsi unavailable", p.stdout)
+            self.assertIn("cached kern.nxtypec " + PORT, p.stdout)
+            self.assertIn("cached kern.nxalt alt=offline", p.stdout)
+        for args in (("sample", "again"), ("",), ("start",)):
+            p, writes = self.run_tool(*args)
+            self.assertEqual((p.returncode, writes), (2, []))
+
+    def test_refuse_unsafe_initial_state(self):
+        invalid = ["absent", "ucsi=unknown gen=5", "ucsi=idle gen=-1", "ucsi=ready gen=5", "ucsi=idle gen=4294967295",
+                   "ucsi=idle gen=5 gen=6", "ucsi=idle gen=4294967296", "ucsi=idle gen=1\n" + READY]
+        invalid += [f"ucsi={phase} gen=5" for phase in ("offline", "pending", "running", "failed")]
+        for case in [{"uid_answer": "501"}, {"platform_name": "Linux"}, {"deny": "kern.nxucsi_query"},
+                     {"deny": "kern.nxprobe"}] + [{"initial": x} for x in invalid]:
+            with self.subTest(case=case):
+                p, writes = self.run_tool("sample", **case)
+                self.assertEqual((p.returncode, writes), (1, []), p.stderr)
+
+    def test_one_query_and_one_probe(self):
+        for case in [{}, {"initial": "ucsi=expired gen=5", "first": "ucsi=pending gen=5",
+                         "second": "ucsi=running gen=6", "after": READY.replace("ms=1", "ms=229")},
+                     {"initial": READY.replace("gen=6", "gen=5"), "port": PORT.replace("cd", "CD")}]:
+            with self.subTest(case=case):
+                p, writes = self.run_tool("sample", **case)
+                self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
+                self.assertIn("Snapshots agree on UCSI gen=6 status=601a00cd", p.stdout)
+                self.assertIn("enumeration remains unverified", p.stdout)
+
+    def test_wait_only_for_cached_battery_window(self):
+        p, writes = self.run_tool("sample", initial="ucsi=idle gen=5 window_ms=300")
+        self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
+        self.assertEqual(p.stderr.count("wait\n"), 1)
+        for other in ("ucsi=idle gen=6 window_ms=1000", "ucsi=failed gen=5 window_ms=4000",
+                      "ucsi=ready gen=5 window_ms=1 window_ms=2", "ucsi=idle gen=5 window_ms=6000"):
+            p, writes = self.run_tool("sample", initial="ucsi=idle gen=5 window_ms=0", next_window=other)
+            self.assertEqual((p.returncode, writes), (1, []), p.stderr)
+
+    def test_no_probe_after_failed_or_old_query(self):
+        busy = "ucsi=running gen=6"
+        for case in [{"initial": READY}, {"initial": "ucsi=idle gen=4"}, {"deny": "query"},
+                     {"first": READY + " status=01020304"},
+                     {"first": READY.replace("601a00cd", "abcd")}, {"first": "ucsi=failed gen=6"},
+                     {"first": busy, "second": busy, "third": busy}]:
+            with self.subTest(case=case):
+                p, writes = self.run_tool("sample", **case)
+                self.assertEqual((p.returncode, writes), (1, [QUERY]), p.stderr)
+                self.assertEqual(p.stderr.count("wait\n"), 6 if "third" in case else 0)
+
+    def test_reject_independent_or_stale_port_data(self):
+        for case in [{"deny": "probe"}, {"after": "ucsi=expired gen=6"}, {"after": READY.replace("gen=6", "gen=7")},
+                     {"after": READY.replace("00cd", "00ce")}, {"port": PORT.replace("st=2", "st=-7")},
+                     {"port": PORT.replace("ucsi=1", "ucsi=0")}, {"port": PORT.replace("00cd", "00ce")},
+                     {"port": "typec st=2"}, {"port": PORT + " ucsi=1/601a00cd"}]:
+            with self.subTest(case=case):
+                p, writes = self.run_tool("sample", **case)
+                self.assertEqual((p.returncode, writes), (1, [QUERY, PROBE]), p.stderr)
+                self.assertNotIn("Snapshots agree", p.stdout)
+                if "deny" not in case:
+                    self.assertIn("Cannot cross-check", p.stderr)

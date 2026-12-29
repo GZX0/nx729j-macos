@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Connector 1 on NX729J. UCSI 1.1/1.2 over PMIC_RTR_ADSP_APPS.
+// Layout: Linux drivers/usb/typec/ucsi/ucsi_glink.c, UniXNU QcomDwc3
+// 7c13943 QcomUcsi.h. No PPM reset, notifications enable, role change,
+// port reset, mux, VBUS, or controller commands. No automatic requests.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+namespace nx_ucsi {
+struct View {
+    enum Phase : unsigned { Offline, Idle, Running, Ready, Expired, Failed };
+    Phase phase = Offline;
+    uint32_t generation = 0, status = 0, version = 0, error = 0;
+    uint64_t sampled = 0;
+    static constexpr uint64_t validMs = 4000;
+    bool fresh(uint64_t now) const {
+        return phase == Ready && now >= sampled && now - sampled < validMs;
+    }
+    const char *name(uint64_t now) const {
+        switch (phase) {
+            case Idle: return "idle";
+            case Running: return "running";
+            case Ready: return fresh(now) ? "ready" : "expired";
+            case Expired: return "expired";
+            case Failed: return "failed";
+            default: return "offline";
+        }
+    }
+};
+
+// One ADSP worker owns each transaction. The transport has no request IDs.
+// Abandon further requests on protocol faults instead of accepting late replies.
+struct Query {
+    static constexpr unsigned owner = 32779, maxBytes = 64;
+    static constexpr uint64_t budgetMs = 4000;
+    enum Error : unsigned { Link = 1, Timeout, Protocol, Version, Occupied, Rejected, Send };
+    View view{};
+    bool running() const { return view.phase == View::Running; }
+    bool start(uint64_t now) {
+        if (running() || view.phase == View::Failed || view.generation == UINT32_MAX) return false;
+        view = {View::Running, view.generation + 1};
+        since = last = next = now;
+        step = Check;
+        candidate = 0;
+        return true;
+    }
+    void stop(Error error) {
+        view.phase = View::Failed;
+        view.status = 0;
+        view.error = error;
+    }
+    void invalidate() {
+        if (view.phase == View::Ready) { view.phase = View::Expired; view.status = 0; }
+    }
+    // Callback returns zero for queued, -1 for backpressure. Never send
+    // from a GLINK receive callback, or retry an already queued request.
+    template<class SendPacket>
+    void tick(uint64_t now, SendPacket send) {
+        if (!active(now) || now < next) return;
+        uint8_t packet[maxBytes] = {0x0b,0x80,0,0, 1,0,0,0, 0x11};
+        unsigned bytes = 12;
+        Step waiting;
+        switch (step) {
+            case Check: waiting = WaitCheck; break;
+            case Get: case Ack:
+                // GLINK WRITE_BUF carries the GET or its command-complete
+                // ACK. Never ack connector-change events or stale commands.
+                bytes = maxBytes;
+                packet[8] = 0x12;
+                packet[20] = step == Get ? 0x12 : 0x04;
+                packet[22] = step == Get ? 1 : 2;
+                waiting = step == Get ? WaitGet : WaitAck;
+                break;
+            case Read: waiting = WaitRead; break;
+            case Verify: waiting = WaitVerify; break;
+            default: return;
+        }
+        const int rc = send(packet, bytes);
+        if (!rc) step = waiting;
+        else if (rc != -1) stop(Send);
+        else next = now + 50;
+    }
+    // True means that the message belongs exclusively to UCSI.
+    bool receive(const uint8_t *p, unsigned n, uint64_t now) {
+        if (!p || n < 4 || word(p) != owner) return false;
+        if (n >= 12 && word(p+8) == 0x13) {
+            // A doorbell is never evidence of a data role.
+            invalidate();
+            // Once our ACK is queued, its completion can itself ring the
+            // doorbell. The final CCI must still be exactly ACK_COMPLETE
+            // with no pending connector change, error or other event.
+            if (running() && step == Ack) changed = true;
+            return true;
+        }
+        if (!active(now)) { invalidate(); return true; }
+        if (n < 12 || word(p+4) != 1) { stop(Protocol); return true; }
+        const bool write = step == WaitGet || step == WaitAck;
+        if (n != (write ? 16u : maxBytes) || word(p+8) != (write ? 0x12u : 0x11u) ||
+            word(p+n-4)) { stop(Protocol); return true; }
+        if (write) {
+            step = step == WaitGet ? Read : Verify;
+            next = now + 20;
+            return true;
+        }
+        const uint32_t version = word(p+12) & 0xffffu, cci = word(p+16);
+        if ((version != 0x110 && version != 0x120) ||
+            (step != WaitCheck && version != view.version)) { stop(Version); return true; }
+        constexpr uint32_t ack = 1u<<29, complete = 1u<<31;
+        if (step == WaitCheck) {
+            view.version = version;
+            if (cci && cci != ack) stop(Occupied);
+            else { step = Get; changed = false; }
+        } else if (step != WaitRead && step != WaitVerify) stop(Protocol);
+        else if (!cci || cci == (1u<<28)) {
+            step = step == WaitRead ? Read : Verify;
+            next = now + 50;
+        } else if (step == WaitRead) {
+            // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
+            // Reject change indications, error flags, and short responses.
+            const unsigned bytes = version == 0x120 ? 11 : 9;
+            if (cci != (complete | (bytes<<8))) stop(Rejected);
+            else {
+                candidate = word(p+28);
+                view.sampled = now;
+                step = Ack;
+            }
+        } else if (cci != ack) stop(Rejected);
+        else {
+            view.phase = changed ? View::Expired : View::Ready;
+            view.status = changed ? 0 : candidate;
+        }
+        return true;
+    }
+private:
+    enum Step { Check, WaitCheck, Get, WaitGet, Read, WaitRead, Ack, WaitAck, Verify, WaitVerify };
+    Step step = Check;
+    uint64_t since = 0, last = 0, next = 0;
+    uint32_t candidate = 0;
+    bool changed = false;
+    static uint32_t word(const uint8_t *p) {
+        return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
+    }
+    bool active(uint64_t now) {
+        if (!running()) return false;
+        if (now < last || now-since >= budgetMs) { stop(Timeout); return false; }
+        last = now;
+        return true;
+    }
+};
+} // namespace nx_ucsi

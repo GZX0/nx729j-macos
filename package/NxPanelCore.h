@@ -264,8 +264,9 @@ struct Session {
         if (int rc=send(io,getDbv)) return rc;
         return io.displayOn() ? 0 : EBUSY;
     }
-    template<class Bus> int step(Bus &io, int direction) {
-        if (direction < -1 || direction > 1) return EINVAL;
+    template<class Bus> int step(Bus &io, int direction, unsigned amount=32) {
+        if (direction < -1 || direction > 1 || amount<1 || amount>32 ||
+            (!direction && amount!=32)) return EINVAL;
         if (stopped) return EIO;
         if (!base && direction) return EAGAIN; // require an explicit baseline read first
         if (int rc=send(io,page0)) return rc;
@@ -279,7 +280,7 @@ struct Session {
             current=base=first;
         }
         if (received!=current) return stop(EIO);
-        const int target=direction ? int(current)+direction*32 : int(base);
+        const int target=direction ? int(current)+direction*int(amount) : int(base);
         if (target==int(current)) return 0;
         if (target<64 || target>3515 || target<int(base)-128 || target>int(base)+128 ||
             (target>2047 && target>int(base))) return ERANGE;

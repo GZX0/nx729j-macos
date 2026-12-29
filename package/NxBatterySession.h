@@ -31,6 +31,25 @@ struct Session {
         sample.listening = sample.listening && probe.connected() && timed() && probe.phase != Probe::Stopped;
         return sample;
     }
+    // Called only on the ADSP worker, after poll(true). A GET and its
+    // confirmation must fit strictly before the next battery refresh.
+    nx_ucsi::View connector(QcomGlink &link, bool requested) {
+        using namespace nx_ucsi;
+        auto &c = probe.connector;
+        const uint64_t now = clockMs ? clockMs() : 0;
+        if (report.phase != Sample::Complete || probe.phase != Probe::Done ||
+            !probe.connected() || link.broken || report.status < 0 || !clockMs ||
+            now < report.sampledMs) {
+            if (c.running() || requested) c.stop(nx_ucsi::Query::Link);
+            c.invalidate();
+            return c.view.phase == View::Failed ? c.view : View{};
+        }
+        if (requested && (now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
+                          !c.start(now))) c.stop(nx_ucsi::Query::Link);
+        probe.serviceConnector(link, now);
+        if (c.view.phase == View::Offline) c.view.phase = View::Idle;
+        return c.view;
+    }
     // Run on both sides of qcom_glink_poll. Only the second call may send.
     void poll(QcomGlink &link, bool after) {
         if (!timed()) return;

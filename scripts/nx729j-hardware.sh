@@ -4,6 +4,14 @@
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
+amount=32
+node=kern.nxbright
+if [ "$#" -eq 2 ]; then
+    case "$1" in up|down) ;; *) exit 2 ;; esac
+    case "$2" in [1-9]|[12][0-9]|3[0-2]) amount=$2 ;; *) exit 2 ;; esac
+    node=kern.nxbright_delta
+    set -- "$1"
+fi
 
 case "${1-}" in
     cached)
@@ -13,9 +21,12 @@ case "${1-}" in
         sysctl -n kern.nxtemp 2>/dev/null || :
         exit 0 ;;
     panel|port|temp|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|capture|down|up|restore" >&2; exit 2 ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
+if [ "$node" = kern.nxbright_delta ]; then
+    [ "$(sysctl -n "$node" 2>/dev/null)" = 0 ] || exit 1
+fi
 
 if [ "$1" = temp ]; then
     sysctl -w kern.nxprobe=3 >/dev/null
@@ -96,15 +107,16 @@ case "$1" in
         [ "$packets" -ge 5 ] || exit 1
         if [ "$1" = restore ] && [ "$current" -eq "$base" ]; then exit 0; fi
         case "$1" in
-            up) step=1; target=$((current+32)) ;;
-            down) step=-1; target=$((current-32)) ;;
+            up) step=1; target=$((current+amount)) ;;
+            down) step=-1; target=$((current-amount)) ;;
             restore) step=0; target=$base ;;
         esac
         [ "$target" -ge 64 ] && [ "$target" -le 3515 ] &&
             [ "$target" -le $((base+128)) ] && [ "$target" -ge $((base-128)) ] || exit 1
         [ "$target" -le 2047 ] || [ "$target" -le "$base" ] || exit 1 ;;
 esac
-if ! sysctl -w "kern.nxbright=$step" >/dev/null; then
+if [ "$node" = kern.nxbright_delta ]; then step=$((step*amount)); fi
+if ! sysctl -w "$node=$step" >/dev/null; then
     sysctl -n kern.nxpanel >&2 || :
     exit 1
 fi

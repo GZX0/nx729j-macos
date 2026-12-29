@@ -4,6 +4,8 @@
 #include "../package/NxBatterySession.h"
 #include "../package/NxBatteryState.h"
 #include <assert.h>
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -269,6 +271,8 @@ uint64_t timeMs() { return tick; }
 // Exercise the same session object and both transport callbacks used by XNU.
 struct Integration : Registry {
     Session live{};
+    uint8_t connectorPacket[64]{};
+    unsigned connectorPackets=0, connectorBytes=0;
     Fifo out, in;
     QcomGlink apps{}, remote{};
     QcomGlinkChannel *pmic;
@@ -284,6 +288,13 @@ struct Integration : Registry {
     }
     static void get(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t n) {
         auto &s = *static_cast<Integration *>(ctx);
+        if (n && data[0]==0x0b) {
+            assert(n==12 || n==64);
+            memcpy(s.connectorPacket,data,n);
+            ++s.connectorPackets;
+            s.connectorBytes=n;
+            return;
+        }
         constexpr uint8_t properties[] = {4, 0, 0, 7, 9, 12};
         uint8_t want[24] = {0x0a, 0x80, 0, 0, 1};
         assert((s.mode == 2 || s.gets < 2) && n == sizeof want);
@@ -365,6 +376,111 @@ struct Integration : Registry {
         assert(r.publishable() && !r.charging());
     }
 };
+// Use the same sysctl-to-worker handoff as the kernel. No actual phone,
+// boot parameters, or battery readings are used here.
+namespace bridge {
+struct IOLock { bool held=false; } guard;
+IOLock *nxBatteryLock=nullptr;
+static int mode=0;
+extern "C" int nx_battery_request(int start) { assert(!start); return mode; }
+static uint64_t nxBatteryClock() { return tick; }
+static void IOLockLock(IOLock *p) { assert(!p->held); p->held=true; }
+static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
+static nx_battery::Reading nxBatteryReading{};
+static Integration *fixture;
+#define gNxBattery (fixture->live)
+#define gGlink (fixture->apps)
+#include "../package/NxUcsiBridge.inc"
+#undef gGlink
+#undef gNxBattery
+
+static void test() {
+    Integration s(2);
+    fixture=&s;
+    char report[128]{};
+    auto check=[&](const char *prefix) {
+        int n=nx_ucsi_text(report,sizeof report);
+        assert(n>0 && !strncmp(report,prefix,strlen(prefix)) && !guard.held);
+    };
+    check("ucsi=offline gen=0");
+    assert(nx_ucsi_submit()==-ENOTSUP);
+    mode=3;
+    assert(nx_ucsi_submit()==-ENOTSUP);
+    nxBatteryLock=&guard;
+    s.notify(initialUp);
+    nxPortService();
+    assert(nx_ucsi_submit()==-EAGAIN);
+    s.complete();
+    nxBatteryReading=Reading::capture(s.live.report);
+    nxPortService();
+    check("ucsi=idle gen=0");
+    assert(!s.connectorPackets && !nx_ucsi_submit());
+    check("ucsi=pending gen=0");
+    assert(nx_ucsi_submit()==-EBUSY && !s.connectorPackets);
+    auto pump=[&]() { nxPortService(); s.pump(); };
+    auto expect=[&](unsigned count, unsigned command) {
+        uint8_t expected[64]={0x0b,0x80,0,0,1,0,0,0,0x11};
+        if (command) {
+            expected[8]=0x12;
+            expected[20]=command==1 ? 0x12 : 4;
+            expected[22]=uint8_t(command);
+        }
+        assert(s.connectorPackets==count && s.connectorBytes==(command ? 64u : 12u) &&
+               !memcmp(s.connectorPacket,expected,s.connectorBytes));
+    };
+    auto response=[&](unsigned n,uint32_t cci,uint32_t status=0) {
+        uint8_t p[64]={0x0b,0x80,0,0,1};
+        p[8]=n==16 ? 0x12 : 0x11;
+        if (n==64) {
+            p[12]=0x10; p[13]=1;
+            for(unsigned i=0;i<4;++i) {
+                p[16+i]=uint8_t(cci>>(8*i)); p[28+i]=uint8_t(status>>(8*i));
+            }
+        }
+        assert(!qcom_glink_send(&s.remote,s.pmic,p,n));
+        s.pump();
+        pump();
+    };
+    uint32_t generation=0,status=0;
+    pump(); expect(1,0);
+    check("ucsi=running gen=1");
+    assert(!nx_ucsi_connection(&generation,&status) && nx_ucsi_submit()==-EBUSY);
+    response(64,0); expect(2,1);
+    response(16,0); expect(2,1);
+    tick+=250; pump(); expect(3,0);
+    response(64,0x80000900,0x402b0000); expect(4,2);
+    assert(!nx_ucsi_connection(&generation,&status));
+    response(16,0); tick+=250; pump(); expect(5,0);
+    response(64,0x20000000);
+    check("ucsi=ready gen=1 version=0110 status=402b0000 age_ms=250");
+    assert(nx_ucsi_connection(&generation,&status) && generation==1 && status==0x402b0000);
+    uint8_t notice[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
+    assert(!qcom_glink_send(&s.remote,s.pmic,notice,sizeof notice));
+    s.pump(); pump();
+    check("ucsi=expired gen=1");
+    assert(!nx_ucsi_connection(&generation,&status));
+    tick=5000;
+    assert(nx_ucsi_submit()==-EAGAIN && !guard.held);
+    tick=Sample::refreshMs;
+    s.pump(); pump();
+    assert(nx_ucsi_submit()==-EAGAIN && s.gets==7);
+    s.complete();
+    nxBatteryReading=Reading::capture(s.live.report);
+    pump();
+    assert(!nx_ucsi_submit());
+    pump(); expect(6,0);
+    tick+=nx_ucsi::Query::budgetMs;
+    pump();
+    check("ucsi=failed gen=2");
+    response(64,0);
+    assert(nx_ucsi_submit()==-EIO && s.gets==12 && s.connectorPackets==6);
+    tick=2*Sample::refreshMs;
+    s.pump();
+    assert(s.gets==13 && !s.apps.broken && !s.remote.broken && !guard.held);
+    nxBatteryLock=nullptr;
+    fixture=nullptr;
+}
+} // namespace bridge
 void integrationTests() {
     Integration s;
     s.notify(initialUp, Session::client+1);
@@ -485,4 +601,5 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    bridge::test();
 }

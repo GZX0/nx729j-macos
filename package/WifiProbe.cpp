@@ -42,6 +42,7 @@
 extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" bool nx_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
@@ -2424,6 +2425,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
         mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
         port = nx_port_live::connectedSample([](uint32_t *generation, uint32_t *status) {
+            if (nx_ucsi_connection) return nx_ucsi_connection(generation, status);
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
             return nx_port_live::sampleMapped(arb, observer.va);

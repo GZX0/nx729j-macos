@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Include in one kernel translation unit. No boot hook. Only nx_panel_step
-// (root-only sysctl) initiates a transaction. Status never sends packets.
+// Include in one kernel translation unit. No boot hook. Only manual steps
+// (root-only sysctl) initiate a transaction. Status never sends packets.
 #pragma once
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -102,13 +102,19 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
     return n>0 && unsigned(n)<capacity ? n : 0;
 }
 
-extern "C" int nx_panel_step(int direction) {
-    if (direction < -1 || direction > 1) return EINVAL;
+static int nxPanelApply(int direction, unsigned amount) {
+    if (direction < -1 || direction > 1 || amount<1 || amount>32) return EINVAL;
     nx_panel::Claim lock;
     if (!lock.held) return EBUSY;
     nx_panel::Bus bus;
     auto &state=nx_panel::session;
     state.last=!nx_panel::profile() ? ENOTSUP : !bus.displayOn() ? EBUSY :
-               !bus.open() ? ENOMEM : state.step(bus,direction);
+               !bus.open() ? ENOMEM : state.step(bus,direction,amount);
     return state.last;
+}
+
+extern "C" int nx_panel_step(int direction) { return nxPanelApply(direction,32); }
+extern "C" int nx_panel_delta(int delta) {
+    if (!delta || delta < -32 || delta > 32) return EINVAL;
+    return nxPanelApply(delta<0 ? -1 : 1, unsigned(delta<0 ? -delta : delta));
 }

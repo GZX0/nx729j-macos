@@ -154,13 +154,15 @@ sysctl() {
         kern.nxtypec) echo 'typec st=2' ;;
         kern.nxalt) echo 'alt=unknown' ;;
         kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=$sent writes=$applied rx=22/4 gcc=1" ;;
-        kern.nxbright=*)
+        kern.nxbright_delta) [ "$bad" != 9 ] || return 1; echo 0 ;;
+        kern.nxbright=*|kern.nxbright_delta=*)
             echo "$2" >&2
             if [ "$base" = 0 ]; then
                 base=1023; level=$base; sent=5
             else
                 sent=$((sent+6)); applied=$((applied+1))
                 case "$2" in
+                    kern.nxbright_delta=*) delta=${2#*=}; level=$((level+delta)) ;;
                     *=0) level=$base ;;
                     *=-1) level=$((level-32)) ;;
                     *=1) level=$((level+32)) ;;
@@ -177,8 +179,10 @@ applied=0; sent=5
 if [ "$base" = 0 ]; then sent=0; fi
 if [ "$bad" = 5 ]; then sent=1; fi
 """
-        def check(action, expect, command="", base=1023, level=1023, gate="ready", bad=0):
-            r = subprocess.run([SHELL, "-c", fixture + tool, "test", action],
+        def check(action, expect, command="", base=1023, level=1023, gate="ready", bad=0, amount=None):
+            args = [] if amount is None else [amount]
+            node = "kern.nxbright=" if amount is None else "kern.nxbright_delta="
+            r = subprocess.run([SHELL, "-c", fixture + tool, "test", action, *args],
                                env=dict(os.environ, base=str(base), level=str(level), gate=gate, bad=str(bad)),
                                capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
@@ -188,7 +192,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
                 self.assertIn("TSENS st=partial", r.stdout)
             self.assertEqual("temp requested" in r.stderr, action == "temp")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
-                             ["kern.nxbright=" + command] if command else [])
+                             [node + command] if command else [])
         for action in ("port", "panel", "cached", "temp"):
             check(action, 0)
         for bad in (6, 7, 8):
@@ -203,6 +207,14 @@ if [ "$bad" = 5 ]; then sent=1; fi
         check("restore", 0, "0", level=991)
         check("up", 0, "1")
         check("down", 0, "-1")
+        check("down", 0, "-1", amount="1")
+        check("up", 0, "8", amount="8")
+        check("down", 0, "-32", amount="32")
+        check("down", 1, bad=9, amount="2")
+        check("up", 1, base=2047, level=2047, amount="1")
+        for amount in ("0","33","8+1","08","-1","1.0",""):
+            check("up", 2, amount=amount)
+        check("restore", 2, amount="2")
         check("down", 1, "-1", bad=1)
         for bad in (2, 3, 4):
             check("down", 1, "-1", bad=bad)

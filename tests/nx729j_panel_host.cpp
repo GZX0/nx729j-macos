@@ -334,6 +334,8 @@ int main() {
     Sample snap;
     assert(sample(m,snap) && !m.changes && snap.gate==Gate::Ready);
     assert(s.step(m,2)==EINVAL && !m.changes);
+    assert(s.step(m,1,0)==EINVAL && s.step(m,-1,33)==EINVAL && s.step(m,0,1)==EINVAL && !m.changes);
+    assert(s.step(m,-1,1)==EAGAIN && !m.changes);
     assert(s.step(m,1)==EAGAIN && s.step(m,-1)==EAGAIN && !m.changes);
     assert(!s.step(m,0) && s.base==1023 && s.current==1023 && s.writes==0);
     for (int i=0;i<4;++i) assert(!s.step(m,-1));
@@ -342,6 +344,14 @@ int main() {
     assert(!s.step(m,1) && m.level==1055);
     assert(!s.step(m,0) && m.level==1023);
     m.restored();
+    for (unsigned amount=1;amount<=32;++amount) {
+        Model variable;
+        Session v;
+        assert(!v.step(variable,0));
+        assert(!v.step(variable,-1,amount) && v.current==1023u-amount && v.writes==1);
+        assert(!v.step(variable,1,amount) && v.current==1023 && v.writes==2);
+        variable.restored();
+    }
     // Raw bit 31 is not the MDSS power acknowledgement. Both CFG samples
     // must report UP complete, even if the raw register still says ON.
     Model cfgOnly;
