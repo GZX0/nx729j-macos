@@ -68,8 +68,8 @@ read_status() {
         if (num(3,"err",0)) exit 1
         win=num(4,"window_ms",5000)
         if (state!="ready") {
-            if (NF!=4 || state!~/^(idle|renew|pending|domain|running)$/ ||
-                (state!="idle" && state!="renew" && win) ||
+            if (NF!=4 || state!~/^(idle|renew|pending|domain|registry|missing|running)$/ ||
+                (state!="idle" && state!="renew" && state!="missing" && win) ||
                 (state=="renew" && sent<6) || (state=="running" && !sent) ||
                 (state!="renew" && state!="running" && sent)) exit 1
             print state,win,0,0,0
@@ -153,7 +153,7 @@ read_status metadata
 if [ "$state" != ready ]; then
     waits=12
     while :; do
-        case "$state" in idle|renew) ;; *) stop "Discovery is already in progress." ;; esac
+        case "$state" in idle|renew|missing) ;; *) stop "Discovery is already in progress." ;; esac
         [ "$window" -lt 500 ] || break
         [ "$waits" -gt 0 ] || stop "No discovery window."
         waits=$((waits-1))
@@ -166,7 +166,8 @@ if [ "$state" != ready ]; then
         read_status metadata
         case "$state" in
             ready) break ;;
-            pending|domain|running) ;;
+            pending|domain|registry|running) ;;
+            missing) stop "Registry not ready. No device lookup or trial sent." ;;
             *) stop "Discovery did not start." ;;
         esac
         [ "$waits" -gt 0 ] || stop "No discovery result."

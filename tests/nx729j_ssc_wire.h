@@ -54,14 +54,14 @@ inline Bytes qmi(unsigned type,unsigned transaction,unsigned id,const Bytes &bod
     return p;
 }
 inline Bytes request(unsigned tx,unsigned kind,uint64_t sensor=0,unsigned processor=1) {
-    assert(kind<6);
+    assert(kind<6 || (kind==6 && tx==256 && !sensor));
     Bytes pb{},susp{},std{},inner{},tlv{},length{};
     pb.blob(1,suid(sensor?sensor:lookup));
     pb.byte(21); pb.fixed(sensor?1:512,4);
     susp.field(1,processor); susp.field(2,1);
     pb.blob(3,susp);
     if (!sensor) {
-        inner.text(1,types[kind]); inner.field(2,0); inner.field(3,1); std.blob(2,inner);
+        inner.text(1,kind==6?"registry":types[kind]); inner.field(2,0); inner.field(3,kind<6); std.blob(2,inner);
     }
     pb.blob(4,std);
     length.fixed(pb.n,2); length.add(pb.data,pb.n); tlv.tlv(1,length);
@@ -133,6 +133,11 @@ inline Bytes names(unsigned index,uint64_t id=0) {
     assert(index<6);
     Bytes ev{};
     ev.text(1,types[index],index&1);
+    if (id) ev.blob(2,suid(id));
+    return ev;
+}
+inline Bytes registry(uint64_t id=0x900) {
+    Bytes ev{}; ev.text(1,"registry");
     if (id) ev.blob(2,suid(id));
     return ev;
 }

@@ -23,12 +23,31 @@ constexpr QshSuid lookup={QSH_SUID_LOOKUP_LOW,QSH_SUID_LOOKUP_HIGH};
 // exclusively on the lookup SUID, never on the real proximity sensor.
 constexpr unsigned attrRequest=1, attrEvent=128, legacyLookupDone=769, apss=1;
 constexpr unsigned maxPayload=1000;
+constexpr uint16_t registryTx=0x100; // distinct from physical lookup transactions 1..12
 inline bool valid(QshSuid id) {
     return (id.low || id.high) && !qsh_suid_eq(id,lookup);
 }
 struct Packet {
     uint8_t data[160]{};
     uint32_t size=0;
+    bool makeRegistry() {
+        // sensors.ssc.so is_registry_up asks for "registry" without
+        // default_only. Unlike the Android service, do not subscribe or
+        // loop until it appears. A new attempt needs another manual pass.
+        size=0;
+        constexpr uint8_t name[]={'r','e','g','i','s','t','r','y'};
+        uint8_t inner[24]{},pb[128]{};
+        qshpb_writer w{};
+        qshpb_writer_init(&w,inner,sizeof inner);
+        qshpb_put_bytes(&w,1,name,sizeof name);
+        qshpb_put_bool(&w,2,0);
+        qshpb_put_bool(&w,3,0);
+        if (w.err!=QSHPB_OK) return false;
+        const auto n=qsh_pb_encode_client_req_proc(pb,sizeof pb,lookup,QSH_MSGID_SUID_REQ,inner,w.pos,apss);
+        if (!n || n>sizeof pb) return false;
+        size=uint32_t(qsh_qmi_encode_sns_req(data,sizeof data,registryTx,pb,uint16_t(n)));
+        return size!=0;
+    }
     bool make(uint16_t tx,unsigned index,const QshSuid *sensor=nullptr) {
         size=0;
         if (!tx || index>=Count || (sensor && !valid(*sensor))) return false;
@@ -166,6 +185,39 @@ bool events(const Message &m,QshSuid expected,Handler handler) {
     }
     return f.done() && source && count;
 }
+// All registry identities stay local to the metadata client. Never
+// authorize sampling one of these as a physical sensor.
+struct Registry {
+    QshSuid ids[4]{};
+    unsigned count=0;
+    bool contains(QshSuid id) const {
+        for (unsigned i=0;i<count;++i) if (qsh_suid_eq(ids[i],id)) return true;
+        return false;
+    }
+    bool parse(const Event &event) {
+        if (event.id!=QSH_MSGID_SUID_EVENT) return false;
+        Registry next{};
+        Fields f{};
+        f.reset(event.payload,event.length);
+        bool named=false;
+        while (f.next()) {
+            if (f.id==1) {
+                const uint8_t *name=nullptr;
+                size_t n=0;
+                if (named || !f.bytes(name,n) || !equals(name,n,"registry")) return false;
+                named=true;
+            } else if (f.id==2) {
+                QshSuid id{};
+                if (next.count==4 || !f.suid(id) || !valid(id) || next.contains(id)) return false;
+                next.ids[next.count++]=id;
+            } else if (!f.skip()) return false;
+        }
+        if (!named || !f.done()) return false;
+        *this=next;
+        return true;
+    }
+};
+
 struct Identity {
     QshSuid sensor{};
     bool present=false;

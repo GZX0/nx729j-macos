@@ -66,7 +66,8 @@ class ManualSensors(unittest.TestCase):
 
     def test_one_explicit_session(self):
         rows = [START.replace("5000", "0"), START, "sensors=pending sent=0 err=0 window_ms=0",
-                "sensors=domain sent=0 err=0 window_ms=0", "sensors=running sent=4 err=0 window_ms=0", META,
+                "sensors=domain sent=0 err=0 window_ms=0", "sensors=registry sent=0 err=0 window_ms=0",
+                "sensors=running sent=4 err=0 window_ms=0", META,
                 IDLE.replace("5000","0"), IDLE]
         for phase in ("pending", "arming", "collecting", "stopping", "closing"):
             active = int(phase!="pending")
@@ -86,6 +87,9 @@ class ManualSensors(unittest.TestCase):
         self.assertEqual(self.simulate(["discover"], [META], ok=True), [META])
         renew = "sensors=renew sent=7 err=0 window_ms=5000"
         self.simulate(["discover"], [renew, META], [0], True)
+        missing = "sensors=missing sent=0 err=0 window_ms=0"
+        self.simulate(["read","light"], [START, missing], [0])
+        self.simulate(["discover"], [missing, missing.replace("ms=0", "ms=4000"), META], [0], True)
         self.simulate(["read","proximity"], [META, result(1), result(2)], [1034], True)
         self.simulate(["read","light"], [META, result(1)])
         self.simulate(["read","light"], [META, IDLE], [1025], reject="kern.nxsample_query=1025")

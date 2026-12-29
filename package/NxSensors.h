@@ -44,7 +44,7 @@ struct Survey {
         return true;
     }
     static constexpr uint64_t budgetMs=4000, replyMs=1000, ageMs=30000;
-    enum Phase : unsigned { Offline, Idle, Running, Complete, Stopped };
+    enum Phase : unsigned { Offline, Idle, Running, Complete, Stopped, Missing };
     enum Error : unsigned { None, Unavailable, Link, Timeout, Refused, Invalid, WrongClient, Collision, Protection };
     struct View {
         Phase phase=Offline;
@@ -54,13 +54,15 @@ struct Survey {
         Model model[Count]{};
         uint64_t sampled=0;
         unsigned round=0;
-        bool renewable=false;
+        bool renewable=false, registryAsked=false;
         bool canRenew(uint64_t now) const {
-            return renewable && phase==Complete && round<rounds-1 && now>=sampled && now-sampled>=ageMs;
+            return renewable && (phase==Complete || phase==Missing) && round<rounds-1 &&
+                   now>=sampled && now-sampled>=(phase==Missing?1000:ageMs);
         }
         bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
         const char *state(uint64_t now) const {
-            if (phase==Running && !sent) return "domain";
+            if (phase==Running && !sent) return registryAsked?"registry":"domain";
+            if (phase==Missing) return "missing";
             return phase==Idle?"idle":phase==Running?"running":phase==Stopped?"failed":
                    phase==Complete?(live(now)?"ready":canRenew(now)?"renew":"expired"):"offline";
         }
@@ -68,7 +70,8 @@ struct Survey {
     bool running() const { return view.phase==Running; }
     uint32_t localPort() const { return client+view.round*stride; }
     void domainClosed(bool clean) {
-        view.renewable=clean && metadataClosed && view.phase==Complete && view.round<rounds-1;
+        view.renewable=clean && metadataClosed && (view.phase==Complete || view.phase==Missing) &&
+                       view.round<rounds-1;
     }
     // Check the old and new identities before discarding any state. Only
     // the ADSP worker can start a new, explicitly requested round.
@@ -89,7 +92,8 @@ struct Survey {
     // against a later endpoint or reuse a retired port for a new pass.
     template<class Send>
     void release(const QcomQrtr &q,Send send) {
-        if (!view.sent || retired || (view.phase!=Complete && view.phase!=Stopped)) return;
+        if (!view.registryAsked || retired ||
+            (view.phase!=Complete && view.phase!=Stopped && view.phase!=Missing)) return;
         retired=true;
         Endpoint current{};
         if (!current.find(q,peer.node,localPort()) || !(current==peer)) return;
@@ -119,7 +123,7 @@ struct Survey {
     void receive(uint64_t now,uint32_t node,uint32_t port,const uint8_t *data,unsigned bytes) {
         if (!running() || !waiting || node!=peer.node || port!=peer.port || !inTime(now)) return;
         Message message{};
-        if (!Message::parse(data,bytes,view.sent,message)) { stop(Invalid); return; }
+        if (!Message::parse(data,bytes,view.sent?view.sent:registryTx,message)) { stop(Invalid); return; }
         if (message.identified) {
             if (identified && message.client!=clientId) { stop(WrongClient); return; }
             identified=true;
@@ -128,6 +132,18 @@ struct Survey {
         if (message.reply) {
             if (reply) { stop(Invalid); return; }
             reply=true;
+        } else if (!view.sent) {
+            Registry next=registry;
+            bool found=reported;
+            const bool ok=events(message,lookup,[&](const Event &event) {
+                if (event.id==legacyLookupDone) return !event.length;
+                if (found || !next.parse(event)) return false;
+                found=true;
+                return true;
+            });
+            if (!ok) { stop(Invalid); return; }
+            registry=next;
+            reported=found;
         } else {
             // The lookup service may finish discovery after this client
             // has advanced to the sensor's attribute request. A standalone
@@ -174,7 +190,7 @@ struct Survey {
             return view;
         }
         if (bound && !(provider==peer)) { stop(Link); return view; }
-        if (view.phase==Complete) {
+        if (view.phase==Complete || view.phase==Missing) {
             if (now<last) stop(Timeout);
             else last=now;
             return view;
@@ -193,13 +209,22 @@ struct Survey {
         // The registration and first UP share the original four-second
         // budget. Never submit a lookup before this client's UP.
         if (!domainReady) {
-            if (view.sent) stop(Protection);
+            if (view.registryAsked) stop(Protection);
             return view;
         }
         if (waiting) {
             if (!reply || !reported) return view;
             waiting=false;
-            if (identity.present && !attributes) {
+            if (!view.sent) {
+                if (!registry.count) {
+                    // Explicit empty lookup. Do not claim six missing
+                    // devices. Close both clients before any manual renewal.
+                    view.phase=Missing;
+                    view.sampled=now;
+                    return view;
+                }
+            } else if (identity.present && !attributes) {
+                if (registry.contains(identity.sensor)) { stop(Collision); return view; }
                 for (unsigned i=0;i<index;++i) {
                     if (qsh_suid_eq(known[i],identity.sensor)) { stop(Collision); return view; }
                 }
@@ -232,7 +257,9 @@ struct Survey {
             }
         }
         Packet p{};
-        if (view.sent>=Count*2 || !p.make(uint16_t(view.sent+1),index,attributes?&identity.sensor:nullptr)) {
+        const bool first=!view.registryAsked;
+        if (view.sent>=Count*2 || !(first?p.makeRegistry():
+            p.make(uint16_t(view.sent+1),index,attributes?&identity.sensor:nullptr))) {
             stop(Invalid); return view;
         }
         // The 4 s overall limit does not move. Start the per-reply timer
@@ -241,7 +268,8 @@ struct Survey {
         const int rc=sendClient(*router,localPort(),peer.port,p.data,p.size,send);
         if (rc==QcomGlinkAgain) return view;
         if (rc!=QcomGlinkOk) { stop(Refused); return view; }
-        ++view.sent;
+        if (first) view.registryAsked=true;
+        else ++view.sent;
         sentAt=now;
         waiting=true;
         reply=reported=false;
@@ -275,6 +303,7 @@ private:
     unsigned index=0;
     uint64_t start=0,last=0,sentAt=0,clientId=0;
     Identity identity{};
+    Registry registry{};
     Attributes attr{};
     QshSuid known[Count]{};
     uint32_t rates[Count]{};
@@ -295,8 +324,12 @@ private:
     void stop(Error error) {
         if (view.phase==Stopped) return;
         const auto sent=view.sent;
+        const auto asked=view.registryAsked;
+        const auto round=view.round;
         view={};
         view.phase=Stopped;
+        view.round=round;
+        view.registryAsked=asked;
         view.error=error;
         view.sent=sent;
         waiting=false;

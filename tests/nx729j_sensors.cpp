@@ -11,8 +11,8 @@ struct Rig {
     QcomQrtr ap{}, adsp{};
     uint64_t now=500;
     Bytes wire{};
-    unsigned count=0;
-    bool reject=false;
+    unsigned count=0,registries=0;
+    bool reject=false,autoRegistry=true;
     static int toAdsp(void *arg,const uint8_t *data,uint32_t n) {
         auto &r=*static_cast<Rig *>(arg);
         return r.reject?-1:qcom_qrtr_receive(&r.adsp,data,n);
@@ -26,7 +26,11 @@ struct Rig {
         assert(port==24 && from==1 && client==0x5202);
         r.wire.n=0;
         r.wire.add(data,n);
-        ++r.count;
+        if (n>=7 && qsh_rd16(data+1)==256) {
+            const auto expected=request(256,6);
+            assert(expected.n==n && !memcmp(expected.data,data,n));
+            ++r.registries;
+        } else ++r.count;
     }
     static void receive(void *arg,QcomQrtr *,uint32_t port,uint32_t from,uint32_t client,
                         const uint8_t *data,uint32_t n) {
@@ -51,9 +55,16 @@ struct Rig {
         assert(poll().phase==Survey::Idle && !count);
     }
     Survey::View poll(bool request=false,bool window=true,bool online=true) {
-        return s.poll(&ap,2,now,online,window,request,true,[&](const uint8_t *p,uint32_t n) {
+        const auto before=registries;
+        auto v=s.poll(&ap,2,now,online,window,request,true,[&](const uint8_t *p,uint32_t n) {
             return toAdsp(this,p,n)?QcomGlinkNotOpen:QcomGlinkOk;
         });
+        if (autoRegistry && before!=registries) {
+            assert(registries==1 && v.registryAsked && !v.sent && !count);
+            send(ack(256)); send(report(lookup,768,registry()));
+            return poll();
+        }
+        return v;
     }
     void send(const Bytes &b,unsigned port=24) {
         unsigned before=count;
@@ -90,6 +101,51 @@ struct Rig {
         assert(s.view.eligible==63);
     }
 };
+
+void registryLookup() {
+    for (unsigned i=0;i<17;++i) {
+        Rig r; r.autoRegistry=false;
+        auto v=r.poll(true);
+        assert(!strcmp(v.state(r.now),"registry") && v.registryAsked && !v.sent &&
+               !r.count && r.registries==1);
+        Bytes data=registry();
+        switch (i) {
+            case 0: data=registry(0); break;
+            case 1: data.blob(2,suid(0x901)); break;
+            case 2: data.blob(2,suid(0x900)); break;
+            case 3: data.blob(2,suid(lookup)); break;
+            case 4: data=names(0,10); break;
+            case 5: data.text(1,"registry"); break;
+            case 6: data.blob(2,suid(0)); break;
+            case 7: for (unsigned j=0;j<4;++j) data.blob(2,suid(200+j)); break;
+            case 8: --data.n; break;
+            case 9: r.send(ack(1)); r.stopped(Survey::Invalid); continue;
+            case 10: r.send(ack(256)); r.now+=1000; r.stopped(Survey::Timeout); continue;
+            case 11: r.send(report(0x901,768,data)); r.stopped(Survey::Invalid); continue;
+            case 12: r.send(ack(256,99)); r.send(report(lookup,768,data)); r.stopped(Survey::WrongClient); continue;
+            case 13: r.send(report(lookup,768,data)); break;
+            case 14: r.send(report(lookup,769,{})); break;
+            case 15: r.send(ack(256)); break;
+            case 16: r.send(ack(256)); r.send(ack(256)); r.stopped(Survey::Invalid); continue;
+        }
+        r.send(report(lookup,768,data));
+        if ((i>=2 && i<=8) || i==13) { r.stopped(Survey::Invalid); continue; }
+        if (i!=15) {
+            assert(!r.poll().sent && !r.count);
+            r.send(ack(256));
+        }
+        v=r.poll();
+        if (!i) {
+            assert(v.phase==Survey::Missing && !v.sent && !v.done && !v.present && !r.count);
+            assert(!v.live(r.now) && !v.canRenew(r.now+5000));
+        } else {
+            r.check(1,0);
+            if (i==15) { r.send(ack(256)); r.stopped(Survey::Invalid); continue; }
+            r.answer(report(lookup,768,names(0,i==1?0x901:0x900)),true);
+            r.stopped(Survey::Collision);
+        }
+    }
+}
 
 void surveyAll() {
     for (unsigned bits=0;bits<64;++bits) {
@@ -336,6 +392,6 @@ void permissions() {
 #include "nx729j_ssc_burst.inc"
 } // namespace
 int main() {
-    surveyAll(); failures(); malformed(); compatibility(); permissions();
+    registryLookup(); surveyAll(); failures(); malformed(); compatibility(); permissions();
     decodeTests(); physicalConfigTests(); sampleTests(); burstFaults();
 }

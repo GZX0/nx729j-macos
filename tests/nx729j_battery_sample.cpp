@@ -516,7 +516,7 @@ static void sensors() {
     assert(nx_sensors_submit()==-ENOTSUP);
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<32;++fault) {
+    for (unsigned fault=0;fault<35;++fault) {
         Integration s(2);
         fixture=&s;
         SensorWire m(s);
@@ -532,14 +532,15 @@ static void sensors() {
         auto send=[&](const Bytes &p,unsigned port=42) {
             assert(!qcom_qrtr_send_data(&s.dsp,port,1,0x5202,p.data,p.n));
         };
-        struct Ssc { unsigned count=0; Bytes last{}; } peer;
+        struct Ssc { unsigned count=0,registryCalls=0; Bytes last{}; } peer;
         auto receive=[](void *ctx,QcomQrtr *,uint32_t local,uint32_t from,uint32_t port,
                         const uint8_t *p,uint32_t n) {
             auto &s=*static_cast<Ssc *>(ctx);
             assert(!guard.held && from==1 && local==42 && port==0x5202);
             s.last.n=0;
             s.last.add(p,n);
-            ++s.count;
+            if (n>=7 && qsh_rd16(p+1)==256) ++s.registryCalls;
+            else ++s.count;
         };
         s.notify(initialUp);
         s.complete();
@@ -688,6 +689,34 @@ static void sensors() {
         }
         pump();
         assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+        check("sensors=registry sent=0 err=0 window_ms=0");
+        const auto reg=request(256,6);
+        assert(!peer.count && peer.registryCalls==1 && peer.last.n==reg.n &&
+               !memcmp(peer.last.data,reg.data,reg.n));
+        if (fault==34) {
+            tick+=1000; pump();
+            check("sensors=failed sent=0 err=3 window_ms=0");
+            assert(m.listeners==1 && m.lookups==1 && !peer.count && nx_sensors_submit()==-EIO);
+            continue;
+        }
+        send(ack(256)); pump();
+        assert(!peer.count && peer.registryCalls==1 && nx_trial_submit(1)==-EBUSY);
+        if (fault>=32) {
+            if (fault==33) gClientCount=0;
+            send(report(fake_ssc::lookup,768,registry(0))); pump();
+            gClientCount=1;
+            check("sensors=missing sent=0 err=0 window_ms=0");
+            assert(nx_sensors_submit()==-EAGAIN && nx_trial_submit(1)==-EAGAIN);
+            tick+=1000; pump();
+            assert(nxSensorsView.canRenew(tick)==(fault==32) && !peer.count && s.live.timed());
+            if (fault==32) {
+                s.sensorRound=1;
+                assert(!nx_sensors_submit()); pump();
+                assert(nxSensorsView.round==1 && s.sensorsOpened==2 && !peer.count);
+            }
+            continue;
+        }
+        send(report(fake_ssc::lookup,768,registry())); pump();
         check("sensors=running sent=1 err=0 window_ms=0");
         assert(peer.count==1 && s.gets==6 && s.messages==1);
         assert(!m.lookups && !m.listeners && (fault!=23 || s.sensorsAck==1));
@@ -799,6 +828,7 @@ static void sensorTrials() {
             packet[12]=42; // from the DSP's registered service, not a dynamic client
             assert(!qcom_glink_send(&s.remote,remote,packet,n)); pump();
         };
+        send(ack(256)); send(report(fake_ssc::lookup,768,registry()));
         for (unsigned k=0;k<6;++k) {
             send(ack(2*k+1)); send(report(fake_ssc::lookup,768,names(k,100+k)));
             send(ack(2*k+2));
@@ -932,7 +962,9 @@ static void sensorRenewal() {
                           const uint8_t *data,uint32_t n) {
             auto &peer=*static_cast<Service *>(ctx);
             assert(!guard.held && p==42 && node==1 && src==0x5202+16*fixture->sensorRound);
-            assert(n>=7 && qsh_rd16(data+1)==1+peer.count%7);
+            assert(n>=7);
+            if (qsh_rd16(data+1)==256) { assert(peer.count==fixture->sensorRound*7); return; }
+            assert(qsh_rd16(data+1)==1+peer.count%7);
             ++peer.count;
         };
         assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,&peer));
@@ -960,6 +992,14 @@ static void sensorRenewal() {
                 assert(peer.count==round*7);
             }
             s.notifySensor(initialUp); pump();
+            assert(peer.count==round*7 && nxSensorsView.registryAsked && !nxSensorsView.sent);
+            if (round) {
+                send(ack(256),base-16);
+                send(report(fake_ssc::lookup,768,registry()),base-16);
+                assert(peer.count==round*7 && !nxSensorsView.sent);
+            }
+            send(report(fake_ssc::lookup,768,registry()),base);
+            send(ack(256),base);
             assert(peer.count==round*7+1);
             if (round) {
                 send(ack(1),base-16);

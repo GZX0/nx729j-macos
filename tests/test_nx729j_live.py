@@ -790,6 +790,7 @@ class HardwareReports(unittest.TestCase):
         for state, sent, code, window in (("offline", 0, 0, 0), ("idle", 0, 0, 5000), ("pending", 0, 0, 0),
                                           ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0),
                                           ("domain", 0, 0, 0), ("failed", 0, 8, 0),
+                                          ("registry", 0, 0, 0), ("missing", 0, 0, 0), ("missing", 0, 0, 4000),
                                           ("renew", 6, 0, 0), ("renew", 12, 0, 5000)):
             data = f"sensors={state} sent={sent} err={code} window_ms={window}".encode()
             self.assertEqual(live["hardware_report"](data, "sensors"), data.decode())
@@ -797,6 +798,8 @@ class HardwareReports(unittest.TestCase):
                b"sensors=failed sent=1 err=0 window_ms=0", b"sensors=pending sent=1 err=0 window_ms=0",
                b"sensors=renew sent=5 err=0 window_ms=1", b"sensors=renew sent=6 err=1 window_ms=5000",
                b"sensors=expired sent=6 err=0 window_ms=5000",
+               b"sensors=registry sent=1 err=0 window_ms=0", b"sensors=registry sent=0 err=0 window_ms=10",
+               b"sensors=missing sent=1 err=0 window_ms=5000", b"sensors=missing sent=0 err=3 window_ms=0",
                b"sensors=domain sent=1 err=0 window_ms=0", b"sensors=domain sent=0 err=0 window_ms=5000"]
         for key, values in ((b"ready", [b"running", b"expired"]), (b"sent=11", [b"sent=12", b"sent=13"]),
                             (b"done=3f", [b"done=3e"]), (b"available=1d", [b"available=3d"]),

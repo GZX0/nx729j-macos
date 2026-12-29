@@ -96,7 +96,7 @@ struct Session {
             !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now,nowSend,sensors.view.round))
             sensors.lostDomain();
         if (healthy) sensors.release(*router,nowSend);
-        if (sensorPd.active() && (sensors.view.phase==Survey::Stopped ||
+        if (sensorPd.active() && (sensors.view.phase==Survey::Stopped || sensors.view.phase==Survey::Missing ||
             (sensors.view.phase==Survey::Complete && !sensors.view.live(now)))) {
             const bool closed=sensorPd.end(*router,nowSend);
             sensors.domainClosed(up && closed && burst.clean());
