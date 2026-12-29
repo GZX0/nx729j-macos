@@ -30,6 +30,14 @@
 
 [DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。尚未在手机上订阅新事件、读取 EDID、执行链路训练或输出视频。下一轮应分别核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
 
+## DP 与 HDMI 扩展坞选模
+
+覆盖层片段 24 和 36 的 DPTX0 位于 0xae90000，像素时钟上限均为 675000 kHz。两份 AUX_CFG0…9 的值与现有 QMP 表一致。硬件路径为 DP Alt Mode，经带转换芯片的扩展坞才是 HDMI 输出。
+
+[红魔的模式选择](../package/NxDpMode.h)在原有 EDID 详细时序之外识别 69 个 CTA 视频编号，参照 [Linux 6.18.66 的 CTA 时序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/gpu/drm/drm_edid.c#L760)。仅采用逐行、可容纳的 RGB 模式。排除只支持 4:2:0 的视频块。对无下游设备的转换器、无有效时序或带宽不足的链路不强制 1080p60。训练候选受接收端上限和端口分配共同约束。USB3 共存时最多用两条通道，降速时重选时序。保留原平板配置的默认回退行为。
+
+已在主机上验证 EDID、DPCD 和选模逻辑。当前手机默认不启动平板 DP 工作线程，不启用 AUX 或外接屏。尚需 PMIC 协商、QMP 共用资源交接、AUX 实读、训练和外屏扫描输出验证。
+
 ## PM8550B 的 eUSB2 中继
 
 [红魔专用路径](../package/NxEusb2.h)使用 SID 7 的 0xfd00。新版 ROM 的覆盖层第 14 项中，片段 19 引用片段 2。厂商 `repeater-qti-pmic-eusb2.ko` 将 `qcom,param-override-seq` 按值、偏移处理。与 [Linux 6.18.66 的通用配置](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c#L66-L70)对照如下。

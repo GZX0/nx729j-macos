@@ -1124,7 +1124,8 @@ static inline void sheng_dp_edid_parse_dtd(struct ShengDpEdidInfo *info, const u
     sheng_dp_edid_add_mode(info, &m);
 }
 
-static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct ShengDpEdidInfo *out)
+static inline int sheng_dp_edid_parse_modes(const uint8_t *edid, uint32_t len, struct ShengDpEdidInfo *out,
+                                            int allow_fhd_fallback)
 {
     if (!out) return 0;
     memset(out, 0, sizeof(*out));
@@ -1199,7 +1200,7 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
         }
     }
 
-    if (out->mode_count == 0u) {
+    if (allow_fhd_fallback && out->mode_count == 0u) {
         struct ShengDpTiming fhd;
         memset(&fhd, 0, sizeof(fhd));
         fhd.pixel_clock_khz = 148500u;
@@ -1209,6 +1210,11 @@ static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct 
         sheng_dp_edid_add_mode(out, &fhd);
     }
     return 1;
+}
+
+static inline int sheng_dp_edid_parse(const uint8_t *edid, uint32_t len, struct ShengDpEdidInfo *out)
+{
+    return sheng_dp_edid_parse_modes(edid, len, out, 1);
 }
 
 static inline int sheng_dp_dpu_plan_mode(const struct ShengDpTiming *m,

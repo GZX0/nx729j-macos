@@ -24,3 +24,16 @@ class BoardIO(unittest.TestCase):
 
     def test_dp_route(self):
         self.exercise("dp_route")
+
+    def test_dp_modes(self):
+        self.exercise("dp_modes")
+
+    def test_legacy_dp_core(self):
+        for lang, std in (("c", "c11"), ("c++", "c++17")):
+            with self.subTest(lang=lang), tempfile.TemporaryDirectory() as folder:
+                cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+                exe = Path(folder) / ("dp.exe" if os.name == "nt" else "dp")
+                subprocess.run([*cc, "-x", lang, "-std=" + std, "-Wall", "-Wextra", "-Werror",
+                                ROOT / "package/tests/sheng_dp_core_host.c", "-o", exe], check=True,
+                               cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
+                subprocess.run([exe], cwd=folder, check=True, timeout=15)

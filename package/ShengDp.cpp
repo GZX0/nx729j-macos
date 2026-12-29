@@ -18,6 +18,9 @@
 #include "ShengDp.h"
 #include "ShengDpCore.h"
 #include "ShengQmpDpTables.h"
+#ifdef NX729J_PANEL
+#include "NxDpMode.h"
+#endif
 
 #ifdef __APPLE__
 #define SHENG_DP_RO_CONST __attribute__((section("__DATA_CONST,__const")))
@@ -653,7 +656,11 @@ bool dpReadEdidBlock(ShengDpState *st, unsigned blk, uint8_t out[128]) {
     const uint8_t seg = static_cast<uint8_t>(blk / 2u);
     const uint8_t baseOff = static_cast<uint8_t>((blk & 1u) * 128u);
     for (unsigned off = 0; off < 128u; off += 16u) {
+#ifdef NX729J_PANEL
+        if (seg > 0u && !dpI2cWriteByte(st, 0x30u, seg, true)) return false;
+#else
         if (seg > 0u) (void)dpI2cWriteByte(st, 0x30u, seg, true);
+#endif
         if (!dpI2cWriteByte(st, 0x50u, static_cast<uint8_t>(baseOff + off), true)) return false;
         if (!dpI2cReadChunk(st, 0x50u, out + off, 16u)) return false;
     }
@@ -834,6 +841,10 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
 
 bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool enableTpg, bool sendVideo) {
     if (!st->snap.trained || !st->dpMmio.va) return false;
+#ifdef NX729J_PANEL
+    if (!nx_dp_mode::advertised(st->snap.edid,m) ||
+        !nx_dp_mode::fits(m,st->snap.link_lanes,st->snap.link_rate_khz)) return false;
+#endif
     const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
     const uintptr_t p0  = st->dpMmio.va + SHENG_DP_P0_OFF;
 
@@ -1217,6 +1228,13 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
 
 bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool enableTpg, bool sendVideo) {
     if (!st->snap.dpcd_ok) return false;
+#ifdef NX729J_PANEL
+    if (st->snap.dpcd.downstream_present && !st->snap.sink_count) return false;
+    ShengDpTiming mode{};
+    if (!nx_dp_mode::train(st->snap.edid,st->snap.dpcd,fourLane,st->modeIdx,
+            [&](uint32_t rate, uint8_t lanes) { return dpTrainAt(st,rate,lanes,reverse); },
+            mode)) return false;
+#else
     const uint8_t phyMaxLanes = fourLane ? 4u : 2u;
     const uint8_t availLanes = (st->snap.dpcd.max_lanes < phyMaxLanes) ? st->snap.dpcd.max_lanes : phyMaxLanes;
     const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : 270000u;
@@ -1262,6 +1280,7 @@ bool trainAndStartLocked(ShengDpState *st, bool fourLane, bool reverse, bool ena
     if (mode.pixel_clock_khz > sheng_dp_max_pclk_for_link(st->snap.link_rate_khz, st->snap.link_lanes)) {
         (void)sheng_dp_pick_best_mode(&st->snap.edid, st->snap.link_lanes, st->snap.link_rate_khz, &mode);
     }
+#endif
     const bool ok = dpProgramStream(st, mode, enableTpg, sendVideo);
     IOLog("sheng dp: trained %u/%uln map=%x mode=%ux%u@%u tpg=%u rdy=%u(%x)\n",
           st->snap.link_rate_khz, st->snap.link_lanes, st->laneMap,
@@ -1368,12 +1387,21 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     clearSinkInfo(st);
 
     if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
+#ifdef NX729J_PANEL
+        st->snap.dpcd_ok = nx_dp_mode::caps(st->dpcdRaw,st->snap.dpcd);
+#else
         st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
+#endif
         uint8_t sc = 0u;
         if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
     }
 
     memset(st->edidRaw, 0, sizeof(st->edidRaw));
+#ifdef NX729J_PANEL
+    if (!st->snap.dpcd_ok || !hpdHigh ||
+        (st->snap.dpcd.downstream_present && !st->snap.sink_count)) return false;
+    st->modeIdx=SHENG_DP_MAX_MODES;
+#endif
     if (dpReadEdidBlock(st, 0u, st->edidRaw)) {
         uint32_t total = 128u;
         unsigned ext = st->edidRaw[126];
@@ -1383,7 +1411,11 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
             total = (b + 1u) * 128u;
         }
         st->snap.edid_bytes = total;
+#ifdef NX729J_PANEL
+        if (nx_dp_mode::parse(st->edidRaw,total,st->snap.edid)) {
+#else
         if (sheng_dp_edid_parse(st->edidRaw, total, &st->snap.edid)) {
+#endif
             st->snap.stage = 5u;
         }
     }
@@ -1393,7 +1425,11 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
           st->snap.dpcd.max_link_rate_khz, st->snap.dpcd.max_lanes,
           st->snap.edid.valid, st->snap.edid.name[0] ? st->snap.edid.name : st->snap.edid.mfg,
           st->snap.edid.mode_count);
+#ifdef NX729J_PANEL
+    return st->snap.dpcd_ok && st->snap.edid.valid && st->snap.edid.mode_count;
+#else
     return st->snap.dpcd_ok != 0u;
+#endif
 }
 
 void dpWorker(void *param, wait_result_t) {
