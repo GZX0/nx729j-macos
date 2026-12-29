@@ -737,6 +737,25 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^Unexpected power sensor report. Raw output withheld.$"):
                 decode(sample, "power")
 
+    def test_pmic_alarms_and_limits(self):
+        row = (b"PMALARM page=10a st=2 rev=02/00 ctl=80 status=20 stage=1 cfg=30/50/70 trip_mc=110000/130000/150000"
+               b" page=70a st=2 rev=01/00 ctl=80 status=70 stage=3 cfg=03 trip_mc=105000/125000/155000"
+               b" page=70c st=2 rev=01/01 ctl=80 status=01 stage=1 cfg=04/08 trip_mc=125000/na/160000 applied=0")
+        self.check_cache("alarms", "/usr/sbin/sysctl -n kern.nxalarms", row)
+        for ok in [row.replace(b"30/50/70 trip_mc=110000/130000/150000", b"40/50/70 trip_mc=na"),
+                   b"PMALARM page=10a st=-1 page=70a st=0 page=70c st=0 applied=0",
+                   b"PMALARM page=10a st=-2 page=70a st=-3 page=70c st=0 applied=0",
+                   b"PMALARM page=10a st=1 rev=02/00 ctl=00 page=70a st=-4 page=70c st=-5 applied=0"]:
+            self.assertEqual(live["hardware_report"](ok+b"\n","alarms"),ok.decode())
+        for bad in [row+b"\nbad", row[:-1], row.replace(b"10a",b"70a"), row.replace(b"stage=1",b"stage=2"),
+                    row.replace(b"st=2",b"st=1"), row.replace(b"st=2",b"st=0"), row.replace(b"80 status",b"00 status"),
+                    row.replace(b"30/50/70",b"30/50"), row.replace(b"30/50/70",b"ff/50/70"),
+                    row.replace(b"110000",b"110"), row.replace(b"155000",b"160000"), row.replace(b"125000/na",b"125000/0"),
+                    row.replace(b"status=01",b"status=ff"), row.replace(b"cfg=04/08",b"cfg=00/08"),
+                    b"PMALARM page=10a st=-3 page=70a st=-4 page=70c st=0 applied=0"]:
+            with self.assertRaisesRegex(ValueError, "^Unexpected thermal alarm report. Raw output withheld.$"):
+                live["hardware_report"](bad, "alarms")
+
     def test_bcl_recomputes_monitor_values(self):
         row = b"BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0"
         self.check_cache("bcl", "/usr/sbin/sysctl -n kern.nxbcl", row)

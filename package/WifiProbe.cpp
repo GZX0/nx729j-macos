@@ -34,6 +34,7 @@
 #include "NxScpq.h"
 #include "NxAdc.h"
 #include "NxBcl.h"
+#include "NxPmicAlarm.h"
 #include "NxFanSense.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"

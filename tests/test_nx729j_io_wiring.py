@@ -94,6 +94,9 @@ class Retail(unittest.TestCase):
             "xo-therm": "044", "skin-msm-therm": "144", "cam-flash-therm": "145", "wlan-therm": "146",
             "pa-therm-1": "147", "rear-tof-therm": "148", "usb-therm": "747", "wls-therm": "749"})
         self.assertFalse(result["thermistors"]["hardware_sampled"])
+        self.assertEqual(result["pmic_alarms"], {
+            "pm8550":{"ppid":"10a","adc":"103"}, "pm8550b":{"ppid":"70a","adc":"703"},
+            "pm8550b_lite":{"ppid":"70c","adc":"718"}})
         self.assertEqual(result["bcl"], {"pm8550b_ppid":"747", "ibat_channels":[0,1],
                                          "pmic7_threshold":True, "qg_5a":False, "ccm":False,
                                          "nvmem_scale":False, "sampled":False})
@@ -109,6 +112,17 @@ class Retail(unittest.TestCase):
         self.reject(smem, "hwlocks", props(*smem.cells("hwlocks")[:1], 2), True)
         self.reject(self.base.get("/soc/hwlock"), "syscon", props(0, 0, 0x1000), True)
         self.reject(self.base.get("/soc/syscon@1f40000"), "reg", props(0x1f41000, 0x20000), True)
+
+    def test_alarm_channels(self):
+        frag=wire["fragment"]
+        a = self.overlay.get(frag(2)+"/qcom,pm8550b@7/pm8550b-temp-alarm-lite@c00")
+        self.reject(a, "reg", props(0xa00))
+        self.reject(a, "interrupts", props(7,0xa,0,3))
+        self.reject(a, "io-channels", props(a.cells("io-channels")[0],0x703))
+        adc = self.overlay.get(frag(8)+"/qcom,pmk8550@0/vadc@9000/pm8550_die_temp")
+        self.reject(adc,"qcom,pre-scaling",props(1,3))
+        normal=self.overlay.get(frag(3)+"/pm8550b_tz")
+        self.reject(self.overlay.get(frag(3)+"/pm8550b_lite_tz"),"thermal-sensors",normal.properties["thermal-sensors"])
 
     def test_thermistor_mux(self):
         frag = wire["fragment"]

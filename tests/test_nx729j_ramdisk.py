@@ -69,7 +69,12 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
-        self.assertEqual(len(report["matched_modules"]), 13)
+        self.assertEqual(len(report["matched_modules"]), 14)
+        self.assertEqual(report["alarms"], {"gen2_stages":[0,1,1,2,2,3,3,3],
+                                            "dac_max_mc":[119375,159375,159375], "lite_hw_trips":2})
+        self.assertEqual(report["fan"], {"period_ns":40000,"duty_step_ns":8000,"gate_ns":500000000,
+                                         "raw_multiplier":40, "display_offsets":[13000,16000,19000],
+                                         "calibrated_ppr":None})
         self.assertIn("qti_battery_charger", report["matched_modules"])
         self.assertEqual(report["pmic_get"], {
             "capacity_rounding": "nearest", "temperature_scale": 100, "usb_temperature": [50, 10],

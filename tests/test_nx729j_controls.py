@@ -71,6 +71,9 @@ class DesktopControls(unittest.TestCase):
     def test_bcl(self):
         self.compile_run("nx729j_bcl.cpp", cases=range(20))
 
+    def test_pmic_alarm(self):
+        self.compile_run("nx729j_pmic_alarm.cpp", cases=range(64))
+
     def test_ucsi(self):
         self.compile_run("nx729j_ucsi.cpp")
 

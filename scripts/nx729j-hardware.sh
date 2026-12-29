@@ -29,6 +29,7 @@ case "${1-}" in
         sysctl -n kern.nxpdc6 2>/dev/null || :
         sysctl -n kern.nxcharge 2>/dev/null || :
         sysctl -n kern.nxusbsupply 2>/dev/null || :
+        sysctl -n kern.nxalarms 2>/dev/null || :
         sysctl -n kern.nxaudio 2>/dev/null || :
         sysctl -n kern.nxbt 2>/dev/null || :
         sysctl -n kern.nxaccessory 2>/dev/null || :
@@ -42,8 +43,8 @@ case "${1-}" in
         sysctl -n kern.nxsensors 2>/dev/null || :
         sysctl -n kern.nxsample 2>/dev/null || :
         exit 0 ;;
-    panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|soc|bcl|supply|input|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|resources|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|soc|bcl|supply|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|soc|bcl|supply|alarms|input|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|resources|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|soc|bcl|supply|alarms|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then
@@ -110,6 +111,11 @@ if [ "$1" = input ]; then
     done
 fi
 
+if [ "$1" = alarms ]; then
+    sysctl -w kern.nxprobe=18 >/dev/null
+    sysctl -n kern.nxalarms
+    exit 0
+fi
 if [ "$1" = supply ]; then
     sysctl -w kern.nxprobe=17 >/dev/null
     sysctl -n kern.nxusbsupply

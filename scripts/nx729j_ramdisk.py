@@ -10,6 +10,7 @@ import struct
 
 
 MODULES = {
+    "qcom-spmi-temp-alarm": "1e4fad7b36cfb30135eab9905248ab96d64c0625fb1b04878a5aff335de148d6",
     "qti_battery_charger": "af3dc1324c1732569b4a8d7f3dcd39b7481af4778d3d4176f5fe8d93df9e31bd",
     "bcl_pmic5": "02b3326d68a7b3fe1d30406cb99aa4fc655842ae56cde64cc67c3be2306b4064",
     "qcom-pdc": "720c185c8be0114a9aa2d422e0dd9e45902bc7db14723d1910463b7159d62a75",
@@ -135,6 +136,37 @@ def power_profile(bc):
             "fields": fields}
 
 
+def alarms_profile(image):
+    tables = ((0x680,"12q",(90,110,140,95,115,145,100,120,150,105,125,155)),
+              (0x6e0,"12q",(105,125,145,110,130,150,115,135,155,120,140,160)),
+              (0x7d0,"4q",(115,125,135,145)), (0x7f0,"4q",(135,145,160,175)))
+    for pos, fmt, values in tables:
+        require(struct.unpack_from("<"+fmt,image,pos)==tuple(v*1000 for v in values),
+                "review PMIC thermal alarm thresholds")
+    stages = struct.unpack_from("<8I",image,0x810)
+    maximum = struct.unpack_from("<3q",image,0x830)
+    require(stages==(0,1,1,2,2,3,3,3) and maximum==(119375,159375,159375),
+            "review PMIC thermal stages and DAC")
+    return {"gen2_stages":list(stages), "dac_max_mc":list(maximum), "lite_hw_trips":2}
+
+
+def fan_profile(image):
+    # Only for the exact A17 module above. Read the sample window, raw
+    # pulse scale and the high-gear display corrections separately.
+    def word(pos):
+        return struct.unpack_from("<I",image,pos)[0]
+    def imm(pos):
+        return (word(pos)>>5)&0xffff
+    duration = imm(0x3ed8) | imm(0x3edc)<<16
+    floor = [imm(p) for p in (0x2f88,0x2fb0,0x2fc0)]
+    require(duration==500000000 and floor==[13000,16000,19000] and imm(0x3d2c)==2 and
+            (word(0x2f70),word(0x2f74),word(0x3000))==(0x0b080908,0x531d7114,0x1a9482d4) and
+            imm(0x327c)==8000 and imm(0x3284)==40000 and word(0x3288)==0x1b087e68,
+            "review fan timer, falling edges and display correction")
+    return {"period_ns":40000, "duty_step_ns":8000, "gate_ns":duration,
+            "raw_multiplier":40, "display_offsets":floor, "calibrated_ppr":None}
+
+
 def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
@@ -185,6 +217,8 @@ def verify(files):
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
     return {"matched_modules": sorted(files), "thermistor_table_sha256": TABLE_HASH,
             "pmic_get": power_profile(files["qti_battery_charger"]),
+            "alarms": alarms_profile(files["qcom-spmi-temp-alarm"]),
+            "fan": fan_profile(files["soc_fan"]),
             "bcl": {"ibat_ua_per_code": ibat, "vbat_uv_per_code": vbat, "threshold_major": 4},
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,

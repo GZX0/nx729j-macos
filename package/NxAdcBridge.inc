@@ -45,6 +45,11 @@ extern "C" int nx_bcl_observe(char *text,unsigned size,bool (*awake)(void)) {
         return nx_bcl::sample(arb,read,ready);
     });
 }
+extern "C" int nx_alarm_observe(char *text,unsigned size,bool (*awake)(void)) {
+    return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
+        return nx_alarm::sample(arb,read,ready);
+    });
+}
 extern "C" int nx_supply_observe(char *text,unsigned size,bool (*awake)(void)) {
     return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
         return nx_scpq::supply(arb,read,ready);

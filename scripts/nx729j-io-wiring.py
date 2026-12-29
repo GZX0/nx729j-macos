@@ -357,6 +357,35 @@ def thermistors(o):
     require(not o.get(fragment(14) + "/xo-therm").properties, "review XO thermal overlay")
 
 
+PMIC_ALARMS = ((0, "pm8550", 1, 0x0a, 0x103), (2, "pm8550b", 7, 0x0a, 0x703),
+               (2, "pm8550b_lite", 7, 0x0c, 0x718))
+
+
+def check_alarms(o):
+    adc = fragment(8) + PMK_PATH + "/vadc@9000"
+    for frag, name, sid, pid, chan in PMIC_ALARMS:
+        o.external(f"/fragment@{frag}", "target", "spmi_bus")
+        o.external(f"/fragment@{frag+1}", "target", "thermal_zones")
+        dev = name.removesuffix("_lite")
+        lite = "-lite" if pid==12 else ""
+        base = fragment(frag)+f"/qcom,{dev}@{sid}"
+        path = base+f"/{dev}-temp-alarm{lite}@{pid:x}00"
+        n = o.get(path)
+        require(o.get(base).cells("reg")==[sid,0] and n.cells("reg")==[pid<<8] and
+                n.strings("compatible")==["qcom,spmi-temp-alarm"] and
+                n.cells("interrupts")==[sid,pid,0,3] and n.cells("#thermal-sensor-cells")==[0] and
+                n.strings("io-channel-names")==["thermal"] and n.cells("io-channels")[1:]==[chan],
+                "review PMIC alarm "+name)
+        o.local(path, "io-channels", [adc])
+        label = name+"_die_temp"
+        probe = o.get(adc+"/"+label)
+        require(probe.strings("label")==[label] and probe.cells("reg")==[chan] and
+                probe.cells("qcom,pre-scaling")==[1,1], "review die temperature ADC input "+label)
+        zone = fragment(frag+1)+"/"+name+"_tz"
+        o.local(zone,"thermal-sensors",[path])
+        require(len(o.get(zone).cells("thermal-sensors"))==1, "review alarm zone "+zone)
+
+
 BCL_PATH = "/qcom,pm8550b@7/bcl@4700"
 BCL_ZONES = ("pm8550b-ibat-lvl0", "pm8550b-ibat-lvl1")
 
@@ -407,6 +436,7 @@ def check_overlay(root):
     check_audio(o)
     check_accessories(o)
     thermistors(o)
+    check_alarms(o)
     bcl_profile(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
@@ -816,6 +846,8 @@ def check(boot, table, qmp=None):
                     "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False,
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
             "socinfo": {"smem_base": "0x81d00000", "bytes": 0x200000, "hwlock": 3, "sampled": False},
+            "pmic_alarms": {name:{"ppid":f"{sid:x}{pid:02x}", "adc":f"{chan:03x}"}
+                            for _,name,sid,pid,chan in PMIC_ALARMS},
             "bcl": {"pm8550b_ppid": "747", "ibat_channels": [0, 1], "pmic7_threshold": True,
                     "qg_5a": False, "ccm": False, "nvmem_scale": False, "sampled": False},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],

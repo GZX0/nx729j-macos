@@ -76,6 +76,7 @@ HARDWARE_QUERIES = {
     "bcl": "/usr/sbin/sysctl -n kern.nxbcl",
     "power": "/usr/sbin/sysctl -n kern.nxpower",
     "supply": "/usr/sbin/sysctl -n kern.nxusbsupply",
+    "alarms": "/usr/sbin/sysctl -n kern.nxalarms",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -422,6 +423,56 @@ def _power_report(data):
     elif field == 7:
         value = str(int(bool(raw)))
     return f"{line} {label}={value}"
+
+
+def _alarm_report(data):
+    """Check the cached PMIC alarm stage and thresholds, never guess a temperature."""
+    error = "Unexpected thermal alarm report. Raw output withheld."
+    row = data.removesuffix(b"\n")
+    if len(row)>=512 or not row.startswith(b"PMALARM page=") or not row.endswith(b" applied=0"):
+        raise ValueError(error)
+    fields = row.removesuffix(b" applied=0").split(b" page=")[1:]
+    if len(fields) != 3:
+        raise ValueError(error)
+    stop = False
+    for page, field in zip((b"10a", b"70a", b"70c"), fields):
+        match = re.fullmatch(rb"([0-9a-f]{3}) st=(-[1-8]|[012])"
+                             rb"(?: rev=([0-9a-f]{2})/([0-9a-f]{2}) ctl=([0-9a-f]{2}))?"
+                             rb"(?: status=([0-9a-f]{2}) stage=([0-3])"
+                             rb" cfg=([0-9a-f]{2}(?:/[0-9a-f]{2}){0,2}) trip_mc=([na0-9/]+))?", field)
+        if not match or match[1] != page:
+            raise ValueError(error)
+        st = int(match[2])
+        if ((st==0) != stop or (st>0) != bool(match[3]) or (st==2) != bool(match[6])):
+            raise ValueError(error)
+        if st<=0:
+            stop = stop or st in (-1,-3,-7,-8)
+            continue
+        major, minor, ctl = (int(match[i],16) for i in (3,4,5))
+        if 255 in (major,minor,ctl) or (st==2) != bool(ctl&128):
+            raise ValueError(error)
+        if st==1:
+            continue
+        lite = page==b"70c"
+        raw = int(match[6],16)
+        stage = (raw&1) if lite else (0,1,1,2,2,3,3,3)[(raw>>4)&7]
+        cfg = [int(x,16) for x in match[8].split(b"/")]
+        if (len(cfg)!=(2 if lite else 3 if major>=2 else 1) or raw==255
+                or 255 in cfg or stage!=int(match[7])):
+            raise ValueError(error)
+        if lite:
+            warn = (115,125,135,145)[(cfg[0]>>2)&3]*1000
+            cut = (135,145,160,175)[(cfg[1]>>2)&3]*1000
+            limit = f"{warn}/na/{cut}" if warn<cut else "na"
+        elif major>=2:
+            good = cfg[0]<=63 and cfg[0]<cfg[1]<cfg[2]<=127
+            limit = "/".join(str(80000+x*625) for x in cfg) if good else "na"
+        else:
+            start = (90,110,140) if major else (105,125,145)
+            limit = "/".join(str(1000*(c+5*(cfg[0]&3))) for c in start)
+        if match[9]!=limit.encode("ascii"):
+            raise ValueError(error)
+    return row.decode("ascii")
 
 
 def _bcl_report(data):
@@ -979,6 +1030,8 @@ def hardware_report(data, mode):
         return _charge_flags(data)
     if mode == "supply":
         return _supply_report(data)
+    if mode == "alarms":
+        return _alarm_report(data)
     if mode == "charge":
         return _charge_report(data)
     if mode == "adc":
