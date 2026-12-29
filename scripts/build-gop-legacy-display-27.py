@@ -580,8 +580,15 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      KEYBOARD_DIR / 'KeyboardCover.o', keyboard_late])
 hid_probe = ROOT / 'kits/sheng/HidInputProbe.cpp'
 compile_cpp(hid_probe, OUT / 'HidInputProbe.o')
-input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o'] + \
-    [SRC / (stem + '.o') for stem in ('TouchProbe', 'ButtonProbe', 'GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
+buttons_obj = SRC / 'ButtonProbe.o'
+if MACOS:
+    # Only link the observer on NX729J. The upstream object also owns
+    # PMIC interrupts and PDC enable bank 0 on the tablet.
+    buttons_obj = OUT / 'NxButtonProbe.o'
+    compile_cpp(ROOT / 'kits/sheng/ButtonProbe.cpp', buttons_obj, ('-DNX729J_BUTTONS=1',))
+input_objects = [hid_late, keyboard_late, OUT / 'hid-bindings.o', OUT / 'hid-addresses.o', OUT / 'HidInputProbe.o',
+                 SRC / 'TouchProbe.o', buttons_obj] + \
+    [SRC / (stem + '.o') for stem in ('GeniSpi', 'NvtProtocol', 'NvtTouchCore', 'NvtFirmware')]
 if MACOS:
     mouse_late = KEYBOARD_DIR / 'NxTouchMouse.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func',

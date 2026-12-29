@@ -14,41 +14,59 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#if defined(NX729J_BUTTONS) && (!defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX)
+#error NX729J buttons require the macOS observer
+#endif
+#ifndef NX729J_BUTTONS
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
 #endif
+#endif
 extern "C" {
 #include "BootResetCore.h"
+#ifndef NX729J_BUTTONS
 #include "ShengSleep.h"
+#endif
 }
 
+#ifndef NX729J_BUTTONS
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
+#endif
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
 
 namespace {
-constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
+constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kCnfg = 0xc42d000;
 constexpr uint32_t kPonPpid = 0x013, kGpioPpid = 0x18d;
 constexpr uint8_t kPowerBit = 1u << 7, kResinBit = 1u << 6, kGpioBit = 1u << 0;
+constexpr uint8_t kRtSts = 0x10;
+#ifndef NX729J_BUTTONS
+// PDC1 shares the PDC v3.0 enable word with the ADSP watchdog (pin 6).
+// Do not even link the tablet writer or the PMIC interrupt ACK on NX.
+constexpr uint64_t kChnls = 0xc500000, kIntr = 0xc4c0000, kPdc = 0xb220000;
 constexpr uint32_t kAccEnable = 0x100, kIrqStatus = 0x104, kIrqClear = 0x108;
-constexpr uint8_t kRtSts = 0x10, kSetType = 0x11, kPolHigh = 0x12, kPolLow = 0x13, kLatchedClr = 0x14, kEnSet = 0x15;
+constexpr uint8_t kSetType = 0x11, kPolHigh = 0x12, kPolLow = 0x13, kLatchedClr = 0x14, kEnSet = 0x15;
 constexpr uint32_t kPdcPin = 1, kSpi = 481, kPdcVersion = 0x1000, kPdcCfg = 0x110, kPdcEnableBank = 0x10;
+#endif
 // Report 2 bits (NativeHidInput): 1 Power, 2 Volume Increment, 3 Volume Decrement.
 constexpr uint32_t kReportPower = 1u << 1, kReportVolumeUp = 1u << 2, kReportVolumeDown = 1u << 3;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
-Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
+Window gCore, gCnfg, gObs;
 br_arbiter gArb;
 int gPon = -1, gGpio = -1;
 uint32_t gApids;
-volatile uint32_t gEvents;
 void (*volatile gSink)(void *, uint32_t);
+#ifndef NX729J_BUTTONS
+Window gChn, gIntr, gPdc;
+volatile uint32_t gEvents;
 // Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
 int gSwallowPower;
 // Set with it: the thread asks the power manager for user activity once, which makes the wake a full one (the press itself is not reported).
 int gWakeUserActive;
+#endif
 void *volatile gSinkContext;
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -58,7 +76,6 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     w.va = w.map ? reinterpret_cast<volatile uint32_t *>(w.map->getVirtualAddress()) : nullptr;
     return w.va != nullptr;
 }
-volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * (uint32_t)apid + reg) / 4;}
 void fail(int step, int error) {native_buttons_stats[8] = error; native_buttons_stats[0] = -step;}
 
 // The APID that serves ppid with its interrupts owned by this EE, as the mainline driver chooses it; -1 when there is none.
@@ -72,6 +89,8 @@ int findApid(uint32_t ppid) {
     }
     return found;
 }
+#ifndef NX729J_BUTTONS
+volatile uint32_t *apidReg(int apid, uint32_t reg) {return gChn.va + (BR_CHNL_APID_STRIDE * (uint32_t)apid + reg) / 4;}
 // Both edges of the given interrupt bits, latched state cleared, then enabled in the peripheral. A command that ends with an error is
 // retried with the whole sequence: the peripheral answers NACK while its power state settles (kbd2: the PON reads failed this way once
 // at boot, kbd1 the same code succeeded). Returns 0, or (step << 2) | rc of the last failure, step 1..8 within the sequence.
@@ -242,6 +261,7 @@ void buttonsThread(void *, wait_result_t) {
         seen = gEvents;
     }
 }
+#endif
 }  // namespace
 
 // Platform sleep (ShengSleep.cpp), on the boot core alone with interrupts masked: whether the power key was pressed, by its arbiter
@@ -249,6 +269,9 @@ void buttonsThread(void *, wait_result_t) {
 // wake, and the thread does not report it or its release. Every other status behind the line, the volume keys' included, is cleared
 // as buttonsIrq does, so that the line drops while the system sleeps on.
 extern "C" int sheng_buttons_sleep_check(void) {
+#ifdef NX729J_BUTTONS
+    return 0;
+#else
     if (native_buttons_stats[0] != 3 || gPon < 0) return 0;
     int wake = 0;
     for (uint32_t word = 0; word * 32 < gApids; ++word) {
@@ -274,6 +297,7 @@ extern "C" int sheng_buttons_sleep_check(void) {
         __atomic_store_n(&gWakeUserActive, 1, __ATOMIC_RELEASE);
     }
     return wake;
+#endif
 }
 
 extern "C" void native_buttons_set_sink(void (*sink)(void *, uint32_t), void *context) {
@@ -293,12 +317,14 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
 }
 
 extern "C" void sheng_buttons_probe(void) {
+#ifndef NX729J_BUTTONS
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("buttons", &enabled, sizeof enabled) || enabled != 1 || native_buttons_stats[0]) return;
     native_buttons_stats[0] = 1;
     thread_t thread = nullptr;
     if (kernel_thread_start(buttonsThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
     else fail(7, -12);
+#endif
 }
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX

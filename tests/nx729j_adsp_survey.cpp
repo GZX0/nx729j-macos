@@ -152,7 +152,7 @@ bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
         const char *raw = effectiveArg(name);
         if (!raw) return false;
         *value = unsigned(strtoul(raw, nullptr, 0));
-    } else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch")) *value = 2;
+    } else if (!strcmp(name, "battery") || !strcmp(name, "nx-touch") || !strcmp(name, "buttons")) *value = 2;
     else *value = 0;
     return true;
 }
@@ -609,12 +609,14 @@ void activeProfile() {
     assert(nxAdspIsolated());
     const char *keys[] = {"wifi", "nx-dma", "nx-wcn-power", "nx-acm", "nx-rails", "als",
                 "audio", "cam", "usb", "cpufreq", "memory-outside", "bluetooth", "sheng-video",
-                "nx-rsc-owner", "nx-touch", "keyboard", "gpu-pool", "platform-sleep"};
+                "nx-rsc-owner", "nx-touch", "buttons", "keyboard", "gpu-pool", "platform-sleep"};
     for (const char *key : keys) {
         badKey = key;
         badValue = 1;
         assert(!nxAdspIsolated());
     }
+    badKey = "buttons"; badValue = UINT32_MAX;
+    assert(!nxAdspIsolated());
     badKey = "battery"; badValue = 1;
     assert(nxAdspIsolated());
     badValue = 3;

@@ -1412,6 +1412,7 @@ bool nxAdspIsolated() {
     for (const char *key : conflicts)
         if (PE_parse_boot_argn(key, &value, sizeof value) && value) return false;
     if (!PE_parse_boot_argn("nx-touch", &value, sizeof value) || value != 2 ||
+        !PE_parse_boot_argn("buttons", &value, sizeof value) || value != 2 ||
         !PE_parse_boot_argn("battery", &value, sizeof value) || (value != 1 && value != 2)) return false;
     return true;
 }
