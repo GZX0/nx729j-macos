@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
+#include "NxDpRoute.h"
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
 using NxInputView = nx_battery::UsbInput::View;
@@ -75,6 +76,29 @@ static int nxManualSubmit(NxManual kind) {
 extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
 extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(NxManual::Current); }
 extern "C" int nx_pan_submit(void) { return nxManualSubmit(NxManual::Notifications); }
+extern "C" int nx_altmode_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return 0;
+    nx_alt::Sample a{};
+    NxPan::View pan{};
+    nx_ucsi::View port{};
+    bool pending = false;
+    if (auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        a = nxAltReading;
+        pan = nxPanView;
+        port = nxPortView;
+        pending = nxPortPending || nxPanPending;
+        IOLockUnlock(lock);
+    }
+    const auto now = nxBatteryClock();
+    const int n = a.format(buf, bytes, now, snprintf);
+    if (n<=0 || !a.fresh(now)) return n;
+    const auto target = nx_dp_switch::Target::select(a,pan,port,pending,now);
+    const int more = snprintf(buf+n, bytes-size_t(n), " aux_target=%s gate=%s gen=%u applied=0",
+                              nx_dp_switch::name(target.path),target.reason,target.generation);
+    if (more<=0 || size_t(more)>=bytes-size_t(n)) { buf[0]=0; return 0; }
+    return n+more;
+}
 extern "C" int nx_pan_text(char *buf, size_t size) {
     NxPan::View v{};
     bool online = false, pending = false;

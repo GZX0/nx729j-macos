@@ -1425,17 +1425,6 @@ extern "C" uint64_t nx_battery_copy(nx_battery::Reading *out) {
     return now;
 }
 
-extern "C" int nx_altmode_text(char *buf, size_t bytes) {
-    if (!buf || !bytes) return 0;
-    nx_alt::Sample s{};
-    if (IOLock *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
-        IOLockLock(lock);
-        s = nxAltReading;
-        IOLockUnlock(lock);
-    }
-    return s.format(buf, bytes, nxBatteryClock(), snprintf);
-}
-
 extern "C" int nx_battery_text(char *buf, size_t bytes) {
     nx_battery::Reading r{};
     nx_battery_copy(&r);

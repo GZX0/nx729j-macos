@@ -578,12 +578,17 @@ static void subscriptions() {
         }
         assert(s.acks==1 && nx_pan_submit()==-EALREADY);
         check("pan=listening wait=1 notices=1 confirmed=0 err=0");
+        char aux[512]{};
+        assert(nx_altmode_text(aux,sizeof aux)>0 && strstr(aux,"aux_target=unknown gate=ack") && !guard.held);
         dp[14]=0; remote(dp,sizeof dp);
         assert(s.acks==1 && !nxAltReading.hpd && !nxAltReading.mux);
         remote(ack,12);
         assert(s.acks==2);
         remote(ack,16);
         check("pan=listening wait=0 notices=2 confirmed=2 err=0");
+        int n=nx_altmode_text(aux,sizeof aux);
+        assert(n>0 && strstr(aux,"aux_target=isolated gate=no-dp") && !guard.held);
+        assert(!nx_altmode_text(aux,size_t(n)) && !aux[0]);
         if(fault==4) {
             nxBatteryInterrupted();
             check("pan=failed wait=0 notices=2 confirmed=2 err=1");

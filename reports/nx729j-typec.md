@@ -16,7 +16,17 @@
 
 新版 HyperOS4 的 7 个基础树均有 `i2c@988000/fsa4480@42`。DTBO 第 14 项的 `__fixups__.fsa4480` 指向片段 24、36 的 DP AUX 切换器，`__fixups__.tlmm` 另指向片段 61 的 `nubia,usb_switch_dp`。该节点指定 GPIO90 为使能，GPIO91 为模式。GPIO90 在平板的音频驱动上用作功放复位。两机虽有相同的 FSA4480 地址，外部控制线路不能照搬。
 
-待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。只有方向和归属均符合时才读 GPIO11 输入和 GPIO90/91 输出锁存位。复用为 PHY 等功能时显示 na，插拔期间读数有变化时丢弃整组。不会拉高使能、配置开关、开启 VBUS 或启动 PHY。
+已核对原机 `msm_drm.ko` 的 `dp_altmode_notify`、`dp_aux_configure_aux_switch` 和 `dp_switch_event`。实际 AUX 切换经过红魔的两根 GPIO。该模块注册了 FSA4480 通知，在上述路径未调用 `fsa4480_switch_event`。按设备树的 phandle 直接沿用小米平板的 FSA4480 和 PS5169 操作会遗漏这一步。对应模块 SHA-256 为 `1737d40adf97779c3b33c317c90ae6ba38699fc8cd997a4b396eca9374e976fc`。
+
+| 通知 | GPIO90 | GPIO91 | 含义 |
+| --- | --- | --- | --- |
+| 正插，方向 0 | 0 | 0 | normal |
+| 反插，方向 1 | 0 | 1 | reverse |
+| 断开 | 1 | 保持 | isolated |
+
+待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。仅当方向和归属符合要求时读 GPIO11 输入和 GPIO90/91 输出锁存位。GPIO11 复用为 PHY 等功能时显示 na，仍可单独判断开关。插拔期间读数有变化时丢弃整组。这里只查询 `aux_latch`，不接管引脚。
+
+[开关时序](../package/NxDpRoute.h)在同一把锁下取得通知和角色样本。`kern.nxalt` 的 `aux_target` 仅给出目标方向。需已确认端口通知、未过期的 UCSI、DP Alt Mode 伙伴和 PD 模式一致。允许从供电 Hub 受电。没有 USB 数据功能的纯 DP 适配器可以单独判断。HPD 低时不能读显示器。切换过程先隔离、后换向、再接通，每步复查归属与回读，失去归属立即停止。预先由固件接通的开关不能直接接管。此时序只做了主机模拟，当前没有给它分配可写引脚。`applied=0` 表示本驱动没有执行切换。缓存分次采集，切勿仅凭数值相同判断本次插入成功。
 
 [DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。尚未在手机上订阅新事件、读取 EDID、执行链路训练或输出视频。下一轮应分别核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
 

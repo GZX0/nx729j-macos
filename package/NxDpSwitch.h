@@ -4,6 +4,7 @@
 // No direction changes, FSA4480 transactions, VBUS, PHY or DP programming.
 #pragma once
 #include <stdint.h>
+#include "NxDpRoute.h"
 #ifdef KERNEL
 #include <libkern/libkern.h>
 #include <sys/errno.h>
@@ -14,15 +15,6 @@
 
 namespace nx_dp_switch {
 constexpr unsigned pins[] = {11, 90, 91};
-
-// Input for orientation, output latches for EN and MODE. Neither the
-// latch nor the DT flag establishes an active display link or HPD.
-constexpr bool gpio(uint32_t cfg, bool output) {
-    constexpr unsigned ownership = 3u << 11, strong = 1u << 13;
-    if ((cfg & ownership) && (cfg & ownership) != ownership) return false;
-    if ((cfg & strong) && (cfg & 3) != 3) return false;
-    return (cfg & ~(ownership | strong | 0x1c3u)) == (output ? 0x200u : 0u);
-}
 
 template<class Window, class Busy>
 int snapshot(char *out, unsigned size, Busy busy) {
@@ -58,10 +50,11 @@ int snapshot(char *out, unsigned size, Busy busy) {
         if (after != before) { changed=true; break; }
     }
     if (busy()) return -EBUSY;
+    const auto aux = decode(gpio(cfg[1],true),levels[1],gpio(cfg[2],true),levels[2]);
     const int n = changed ? snprintf(out, size, "DPSW st=changed applied=0") :
         snprintf(out, size, "DPSW st=%s cfg11=%08x cfg90=%08x cfg91=%08x "
-                 "in11=%s en_latch=%s mode_latch=%s applied=0",
-                 partial ? "partial" : "stable", cfg[0], cfg[1], cfg[2], bits[0], bits[1], bits[2]);
+                 "in11=%s en_latch=%s mode_latch=%s aux_latch=%s applied=0",
+                 partial ? "partial" : "stable", cfg[0], cfg[1], cfg[2], bits[0], bits[1], bits[2],name(aux));
     if (n<=0 || unsigned(n)>=size) { out[0]=0; return -EOVERFLOW; }
     return n;
 }

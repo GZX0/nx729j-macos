@@ -29,6 +29,7 @@ case "${1-status}" in
         cached kern.nxtypec
         cached kern.nxalt
         cached kern.nxpan
+        cached kern.nxdpsw
         exit 0 ;;
     sample) ;;
     *) usage ;;

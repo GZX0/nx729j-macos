@@ -1,0 +1,26 @@
+"""Local MMIO and protocol simulations. No kernel build or device connection."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("zig")
+
+
+@unittest.skipUnless(CXX, "requires a C++17 compiler")
+class BoardIO(unittest.TestCase):
+    def exercise(self, name):
+        with tempfile.TemporaryDirectory() as folder:
+            cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            exe = Path(folder) / ("board.exe" if os.name == "nt" else "board")
+            subprocess.run([*cc, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", ROOT / "package",
+                            ROOT / f"tests/nx729j_{name}.cpp", "-o", exe], check=True,
+                           cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
+            subprocess.run([exe], cwd=folder, check=True, timeout=15)
+
+    def test_dp_route(self):
+        self.exercise("dp_route")
