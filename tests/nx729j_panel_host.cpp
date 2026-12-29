@@ -5,99 +5,9 @@
 #include "../package/NxPanelCore.h"
 using namespace nx_panel;
 
-struct Model {
-    uint32_t r[128]{}, first=0, second=0, gccValue=1;
-    uint32_t rawPower=0x80000000, cfgBefore=0x10000, cfgAfter=0x10000;
-    uint32_t blank=0, swaps[16]{};
-    unsigned ccFault=0, reads=0, gccReads=0, ccReads=0, changes=0, pushes=0;
-    unsigned prepared=0, triggered=0, blankDuringSetup=0, blankAfterTrigger=0, blankOnWait=0;
-    unsigned cfgReads=0;
-    unsigned level=1023, readCount=0, corruptOn=0;
-    unsigned frameWaits=0, releaseAt=0;
-    bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false, powerLossAfterTrigger=false;
-    Model() {
-        swaps[7]=swaps[11]=1;
-        r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
-        r[regLanes/4]=0x1f0f;
-        r[regClock/4]=0x23f; r[regDma/4]=0x10000000; r[regLength/4]=36;
-        r[regIrq/4]=0x02000301; // unrelated masks and frame status, stale CMD
-    }
-    bool displayOn() const { return desktopActive(&blank,swaps); }
-    unsigned blankFrames() const { return swaps[8]; }
-    void sleepMs(unsigned) { assert(false); } // no delay for a normal reply
-    uint32_t gcc() { ++gccReads; return gccValue; }
-    uint32_t cc(unsigned off) {
-        ++ccReads;
-        if (off==0x9000) return rawPower;
-        if (off==0x9004) return (++cfgReads & 1u) ? cfgBefore : cfgAfter;
-        if (off==ccFault) return 0;
-        return 1;
-    }
-    uint32_t rd(Reg reg) { ++reads; return r[reg/4]; }
-    void wait(unsigned us) {
-        if (us!=50) return;
-        assert(!changes);
-        ++frameWaits;
-        if (frameWaits==blankOnWait) blank=1;
-        if (frameWaits==releaseAt) {
-            r[regStatus/4]=0;
-            r[regLanes/4]=0x1f0f;
-        }
-    }
-    void wr(Reg reg, uint32_t v) {
-        // A trigger without a completion must not be followed by FIFO reset,
-        // retargeting, acknowledgement or another trigger.
-        assert(!triggered || (!noDone && !busyForever));
-        ++changes;
-        switch (reg) {
-        case regIrq:
-            assert((v&~(done|bta))==0x02000200);
-            r[reg/4]&=~(v&(done|bta));
-            return;
-        case regReset:
-            if (v) pushes=0;
-            break;
-        case regPush:
-            assert(r[regTpg/4]==tpgFifo && pushes<2);
-            (pushes++ ? second:first)=v;
-            return;
-        case regGo:
-            assert(displayOn());
-            ++triggered;
-            assert(v==1 && r[regTpg/4]==0x30006 && pushes==2 && r[regDma/4]==0x14000000);
-            if (first==0xc0390003) {
-                assert(r[regLength/4]==8 && (second&0xff0000ff)==0xff000051);
-                level=(second&0xff00)|((second>>16)&255);
-                assert(level>=64 && level<=3515);
-            } else {
-                assert(r[regLength/4]==4 && !second);
-                if (first==0xa0060052) {
-                    ++readCount;
-                    r[regRxCtrl/4]=4u<<16;
-                    r[regRx/4]=(badType?0x21000000u:0x22000000u) |
-                            ((level+(corruptOn==readCount))<<8) | 0x53;
-                    r[regIrq/4]|=bta;
-                } else assert(first==0x80370002 || first==0x801500fe);
-            }
-            if (!noDone) r[regIrq/4]|=done;
-            if (busyForever) r[regStatus/4]=2;
-            if (gateAfterTrigger) gccValue=0;
-            if (powerLossAfterTrigger) cfgBefore=0x8000;
-            if (triggered==blankAfterTrigger) blank=1;
-            break;
-        case regTpg:
-            if (v==tpgFifo && ++prepared==blankDuringSetup) blank=1;
-            break;
-        case regRxCtrl: case regDma: case regLength: break;
-        default: assert(false);
-        }
-        r[reg/4]=v;
-    }
-    void restored() const {
-        assert(!r[regTpg/4] && !r[regReset/4] && r[regDma/4]==0x10000000 &&
-               r[regLength/4]==36 && r[regIrq/4]==0x02000300);
-    }
-};
+#include "nx729j_panel_model.h"
+using nx_panel_test::Model;
+using nx_panel_test::Admission;
 
 // Reproduce the boundary between the first DBV reply and second max-return
 // request. Both cases have three GO writes, a 4-byte length and a loaded TPG.
@@ -430,31 +340,6 @@ static void displayGuard() {
     }
 }
 
-// Insert a frame edge at the initial admission sample or at the final
-// STATUS/lane check, before the FIFO for a selected packet has been loaded.
-struct Admission : Model {
-    unsigned after=7, sampleAt=2, samples=0, edgeStatus=0, edgeLanes=0x1f00;
-    bool wake=false, edgeRead=false;
-    Reg change=regVersion;
-    uint32_t mask=0;
-    Admission() { level=2048; }
-    uint32_t rd(Reg reg) {
-        if (triggered==after && !r[regTpg/4]) {
-            if (reg==regVersion && samples==sampleAt) {
-                r[change/4]^=mask;
-                if (wake) ++swaps[8];
-            }
-            // sample() reads lanes first. The immediate check reads STATUS first.
-            if (reg==regLanes && !edgeRead && (sampleAt==1 ? samples==0 : samples==2)) {
-                edgeRead=true;
-                return edgeLanes;
-            }
-            if (reg==regStatus && ++samples==sampleAt) return edgeStatus;
-        }
-        return Model::rd(reg);
-    }
-};
-
 static void admissionRace() {
     for (unsigned sampleAt=1;sampleAt<=2;++sampleAt) {
         for (unsigned at=5;at<=10;++at) {
@@ -462,17 +347,18 @@ static void admissionRace() {
             m.sampleAt=sampleAt; m.after=at;
             assert(!s.step(m,0));
             const int result=s.slider(m,1900,0);
-            assert(!s.fired && !strcmp(s.phase,"admit") && s.packets==at);
-            assert(s.admissionLanes==0x1f00 && m.r[regLanes/4]==0x1f0f);
             m.restored();
             if (at<9) {
+                assert(!s.fired && !strcmp(s.phase,"admit") && s.packets==at);
+                assert(s.admissionLanes==0x1f00 && m.r[regLanes/4]==0x1f0f && !s.rechecks);
                 assert(result==EAGAIN && !s.stopped && !s.writes && s.current==2048);
                 if (at==7) assert(s.command==getDbv && !s.status && s.target==Session::absent);
                 assert(!s.slider(m,1900,0) && s.current==1920 && s.writes==1 && s.packets==at+6);
                 m.restored();
             } else {
-                assert(result==EBUSY && s.stopped && s.writes==1 && s.current==2048 && m.level==1920);
-                assert(s.slider(m,1900,0)==EIO && s.packets==at && s.writes==1);
+                assert(!result && !s.stopped && s.writes==1 && s.current==1920 && m.level==1920);
+                assert(s.rechecks==1 && s.packets==11 && m.triggered==11 && m.readCount==4);
+                assert(s.first==1920 && s.observed==1920 && !s.retries);
             }
         }
     }
@@ -488,6 +374,29 @@ static void admissionRace() {
     const Hazard hazards[]={{regTpg,1},{regDma,1},{regLength,4},{regIrq,done},{regIrq,bta},
                             {regRxCtrl,4u<<16},{regIrq,2},{regTrig,16},{regAck,1},
                             {regStatus,2},{regLanes,0x10000},{regClock,1}};
+    // Failures between the 0x51 and its readback never enter the work
+    // loop's retry path. Count every GO, not only a confirmed 0x51.
+    for (unsigned at=9;at<=10;++at) for (unsigned stage=1;stage<=2;++stage) {
+        auto lost=[&](Admission &m) {
+            Session s;
+            m.sampleAt=stage; m.after=at;
+            assert(!s.step(m,0));
+            assert(s.slider(m,1900,0)==EBUSY && s.stopped && !s.rechecks);
+            assert(!s.fired && s.writes==1 && m.level==1920 && s.current==2048);
+            assert(m.triggered==at && s.packets==at && s.observed==Session::absent);
+            assert(s.slider(m,1900,0)==EIO && s.packets==at && s.writes==1);
+        };
+        for (auto fault:hazards) {
+            Admission m; m.change=fault.reg; m.mask=fault.mask; lost(m);
+        }
+        Admission dark; dark.wake=true; lost(dark);
+        Admission busy; busy.finalRace=true; lost(busy);
+        Admission transaction; transaction.edgeStatus=2; lost(transaction);
+        Admission manual; Session step;
+        manual.after=at; manual.sampleAt=stage;
+        assert(!step.step(manual,0));
+        assert(step.step(manual,-1)==EBUSY && step.stopped && !step.rechecks && step.writes==1);
+    }
     for (auto fault:hazards) {
         Admission m; Session s;
         assert(!s.step(m,0));

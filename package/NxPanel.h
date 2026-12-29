@@ -106,23 +106,23 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
         snprintf(digits,sizeof digits,"%u",value);
         return digits;
     };
-    char target[6],observed[6],first[6],delayed[6],clocks[160];
+    char target[6],observed[6],first[6],delayed[6],clocks[192];
     const int nc=snprintf(clocks,sizeof clocks,
-        "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x",
-        s.gcc,s.power,s.cfg,s.cfg2,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc);
+        "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x version=%x ctrl=%x",
+        s.gcc,s.power,s.cfg,s.cfg2,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl);
     auto report=[&](const char *clockInfo) {
         return snprintf(out,capacity,
             "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
-            "%s version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
+            "%s stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
             "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x "
-            "phase=%s cmd=%x fired=%u txn=%x admit_lanes=%x target=%s observed=%s first=%s delayed=%s retries=%u",
+            "phase=%s cmd=%x fired=%u txn=%x admit_lanes=%x target=%s observed=%s first=%s delayed=%s retries=%u edges=%u",
             gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
             state.base,state.current,state.packets,state.writes,state.response,state.count,
-            clockInfo,s.version,s.ctrl,s.status,s.irq,s.trigger,s.dma,s.length,s.tpg,
+            clockInfo,s.status,s.irq,s.trigger,s.dma,s.length,s.tpg,
             s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes,
             state.phase,state.command,unsigned(state.fired),state.status,state.admissionLanes,
             dbv(state.target,target),dbv(state.observed,observed),
-            dbv(state.first,first),dbv(state.delayed,delayed),state.retries);
+            dbv(state.first,first),dbv(state.delayed,delayed),state.retries,state.rechecks);
     };
     // Keep transaction evidence even when unusually wide register values
     // and counters would overrun the fixed 512-byte sysctl snapshot.

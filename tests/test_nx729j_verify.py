@@ -22,7 +22,7 @@ sysctl() {
         kern.nxalt) echo 'alt=offline port=0 events=0' ;;
         kern.nxucsi) echo 'ucsi=offline gen=0 version=0000 err=0 window_ms=0' ;;
         kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
-        kern.nxpanel) echo 'DSI0 gate=ready stopped=0 rc=16 verified=1735 writes=25 cmd=private phase=admit fired=0 retries=24' ;;
+        kern.nxpanel) echo 'DSI0 gate=ready stopped=0 rc=16 verified=1735 writes=25 cmd=private phase=admit fired=0 retries=24 edges=2' ;;
         kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched'; echo private ;;
         *) return 1 ;;
     esac
@@ -60,7 +60,7 @@ class Snapshot(unittest.TestCase):
                      "nodes AppleUSBXHCI unavailable", "cached nxalt alt=offline", "cached nxucsi ucsi=offline",
                      "cached nxdpsw DPSW st=changed applied=0",
                      'panel "NXPanelDeferrals" 2', 'panel "NXPanelError" 16', "cached nxbt bt: state=done",
-                     "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25"):
+                     "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25", "retries=24 edges=2"):
             self.assertIn(part, p.stdout)
         self.assertNotRegex(p.stdout + p.stderr, "private|forbidden|incomplete")
 

@@ -135,20 +135,23 @@ template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
 // scanout (STATUS=0, active data lanes). Only defer before loading this
 // packet. Confirm idle or MDP activity independently, with unchanged
 // controller ownership. A command, DMA, BTA, ULPS or fault cannot qualify.
-template<class Bus> bool frameBoundary(Bus &io, const Sample &s) {
+template<class Bus> bool frameBoundary(Bus &io, const Sample &s, Sample *confirmedIdle=nullptr) {
     if (!frameActive(s) && (s.status || (s.lanes&0x11f0fu)!=0x1f00u)) return false;
     if ((s.irq&(done|bta)) || (s.rxCtrl && s.rxCtrl!=(4u<<16))) return false;
     Sample check;
-    if (!sample(io,check) && (check.gate!=Gate::Busy || !frameActive(check))) return false;
-    return check.ctrl==s.ctrl && check.trigger==s.trigger && check.dma==s.dma &&
-           check.length==s.length && check.rxCtrl==s.rxCtrl &&
-           !((s.irq^check.irq)&(~irqEvents|done|bta));
+    if (!sample(io,check) && (confirmedIdle || check.gate!=Gate::Busy || !frameActive(check))) return false;
+    if (check.ctrl!=s.ctrl || check.trigger!=s.trigger || check.dma!=s.dma ||
+        check.length!=s.length || check.rxCtrl!=s.rxCtrl ||
+        ((s.irq^check.irq)&(~irqEvents|done|bta))) return false;
+    if (confirmedIdle) *confirmedIdle=check;
+    return true;
 }
 
 struct Session {
     unsigned base=0, current=0, packets=0, writes=0, response=0, count=0;
     // All 16 bits, including zero, are meaningful when diagnosing a reply.
-    // Only packets, writes and retries are cumulative transaction counters.
+    // Rechecks count recovered read admissions, never repeated GO writes.
+    unsigned rechecks=0;
     static constexpr unsigned absent=UINT32_MAX;
     unsigned target=absent, observed=absent, first=absent, delayed=absent, retries=0;
     // Keep the transaction context distinct from the next status sample.
@@ -159,26 +162,45 @@ struct Session {
     bool stopped=false;
 
     int stop(int rc) { stopped=true; return rc; }
-    template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0, bool defer=false) {
+    template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0, bool defer=false,
+                                 const uint32_t *verifyEpoch=nullptr) {
         Sample s;
         const bool reading=cmd==getDbv;
         phase="admit";
         command=cmd;
         fired=false;
         if (reading) response=count=0; // never attribute an earlier 0x52 to this request
-        if (!acquireIdle(io,s)) {
+        auto finalSample=[&]() {
+            status=s.status=io.rd(regStatus);
+            admissionLanes=s.lanes=io.rd(regLanes);
+            return io.displayOn();
+        };
+        auto admit=[&]() -> int {
+            if (acquireIdle(io,s)) {
+                if (!finalSample()) return EBUSY;
+                if (idle(s)) return 0;
+            } else if (s.gate!=Gate::Busy) {
+                status=s.status;
+                admissionLanes=s.lanes;
+                return s.gate==Gate::Display ? EBUSY : ENOTSUP;
+            }
             status=s.status;
             admissionLanes=s.lanes;
-            if (defer && s.gate==Gate::Busy && frameBoundary(io,s)) return EAGAIN;
-            return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
-        }
+            if (defer) return frameBoundary(io,s) ? EAGAIN : EBUSY;
+            // After a slider write we cannot return EAGAIN to the ramp.
+            // For the unissued 0x37/0x52 only, permit one immediately
+            // idle resample on a frame edge, then repeat the last check.
+            // No FIFO is loaded, no sleep and no command is replayed.
+            if (!verifyEpoch || (cmd!=maxTwo && !reading) || !io.displayOn() ||
+                io.blankFrames()!=*verifyEpoch || !frameBoundary(io,s,&s) ||
+                !finalSample() || !idle(s) || io.blankFrames()!=*verifyEpoch) return EBUSY;
+            ++rechecks;
+            return 0;
+        };
+        if (const int rc=admit()) return rc;
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        status=s.status=io.rd(regStatus);
-        admissionLanes=s.lanes=io.rd(regLanes);
-        if (!io.displayOn()) return EBUSY;
-        if (!idle(s)) return defer && frameBoundary(io,s) ? EAGAIN : EBUSY;
         phase="load";
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
@@ -282,10 +304,10 @@ struct Session {
         phase="idle";
         return 0;
     }
-    template<class Bus> int read(Bus &io, bool defer=false) {
+    template<class Bus> int read(Bus &io, bool defer=false, const uint32_t *verifyEpoch=nullptr) {
         observed=absent;
-        if (int rc=send(io,maxTwo,0,defer)) return rc;
-        if (int rc=send(io,getDbv,0,defer)) return rc;
+        if (int rc=send(io,maxTwo,0,defer,verifyEpoch)) return rc;
+        if (int rc=send(io,getDbv,0,defer,verifyEpoch)) return rc;
         if (!io.displayOn()) return EBUSY;
         observed=received;
         return 0;
@@ -293,7 +315,7 @@ struct Session {
     // Some panels may latch DBV at a frame boundary. A complete 0x52
     // returning the previous verified level permits ONE extra read pair.
     // Never leave a loaded FIFO over the sleep, or replay the 0x51.
-    template<class Bus> int checkDelayed(Bus &io, uint32_t blanks) {
+    template<class Bus> int checkDelayed(Bus &io, uint32_t blanks, bool sliderRead) {
         phase="settle";
         Sample before, after;
         auto ready=[&](Sample &s) {
@@ -309,7 +331,7 @@ struct Session {
             before.rxCtrl!=after.rxCtrl || ((before.irq^after.irq)&~irqEvents))
             return stop(EIO);
         ++retries;
-        if (int rc=read(io)) return stop(rc);
+        if (int rc=read(io,false,sliderRead?&blanks:nullptr)) return stop(rc);
         delayed=observed;
         return 0;
     }
@@ -361,10 +383,10 @@ private:
         target=unsigned(requested);
         observed=absent; // A pre-write value is not evidence of a post-write sample.
         if (int rc=send(io,longThree,target,defer)) return rc;
-        if (int rc=read(io)) return stop(rc);
+        if (int rc=read(io,false,level?&blanks:nullptr)) return stop(rc);
         first=observed;
         if (first==current) {
-            if (int rc=checkDelayed(io,blanks)) return rc;
+            if (int rc=checkDelayed(io,blanks,level!=0)) return rc;
         }
         if (observed!=target) { phase="mismatch"; return stop(EIO); }
         if (!io.displayOn() || io.blankFrames()!=blanks) { phase="blank"; return stop(EBUSY); }

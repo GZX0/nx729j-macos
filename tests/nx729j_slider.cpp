@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "NxSlider.h"
 #include "NxPanelCore.h"
+#include "nx729j_panel_model.h"
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
@@ -21,11 +22,11 @@ static void diagnostic() {
     state.last=INT32_MIN;
     state.stopped=state.fired=true;
     state.base=state.current=state.packets=state.writes=state.count=state.response=UINT32_MAX;
-    state.status=state.command=state.admissionLanes=state.retries=UINT32_MAX;
+    state.status=state.command=state.admissionLanes=state.retries=state.rechecks=UINT32_MAX;
     state.target=state.observed=state.first=state.delayed=0xffff;
     const int n=format(out,sizeof out,state,s);
     assert(n>0 && n<512 && int(strlen(out))==n && strstr(out,"clocks=omitted"));
-    assert(strstr(out,"admit_lanes=ffffffff") && strstr(out,"delayed=65535 retries=4294967295"));
+    assert(strstr(out,"admit_lanes=ffffffff") && strstr(out,"delayed=65535 retries=4294967295 edges=4294967295"));
 }
 
 using IOReturn=int;
@@ -34,6 +35,8 @@ constexpr unsigned kMaxLevel=2047, kMaxNits=500;
 static int native_backlight_stats[16], failure, moveError;
 static unsigned moves, dbv=2048, epoch=1;
 static bool on=false, blankDuringMove=false;
+static nx_panel_test::Admission *controller;
+static nx_panel::Session *panel;
 static void (*duringEpoch)(), (*duringMove)();
 static bool nx_panel_epoch(uint32_t *id) {
     *id=epoch;
@@ -43,6 +46,12 @@ static bool nx_panel_epoch(uint32_t *id) {
 }
 static int nx_panel_move(unsigned goal, uint32_t id, unsigned *actual) {
     assert(on && id==epoch);
+    if (controller) {
+        assert(panel && id==controller->blankFrames());
+        const int rc=goal?panel->slider(*controller,goal,id):panel->step(*controller,0);
+        if (!rc) *actual=dbv=panel->current;
+        return rc;
+    }
     if (duringMove) { auto f=duringMove; duringMove=nullptr; f(); }
     if (blankDuringMove) ++epoch;
     if (moveError) return moveError;
@@ -127,8 +136,74 @@ static void interleavings() {
     on=false; moves=0; dbv=2048;
 }
 
+static void dragOnPanel() {
+    // Reproduce the observed count and final DBV, without claiming the
+    // unseen intermediate brightness levels were present on the phone.
+    Mock service;
+    nx_panel_test::Admission bus;
+    nx_panel::Session state;
+    bus.after=UINT32_MAX;
+    controller=&bus; panel=&state;
+    epoch=0; on=true;
+    for (unsigned i=0;i<7;++i) service.nxService();
+    assert(service.published && state.packets==5 && state.base==2048 && !state.writes);
+    for (unsigned i=1;i<=25;++i) {
+        assert(service.send(nx_slider::scale(2048-313*i/25))==kIOReturnSuccess);
+        service.nxService();
+        assert(state.writes==i && !service.nxArmed && !service.nxFailed);
+    }
+    assert(dbv==1735 && state.current==1735 && state.packets==155);
+    auto edge=[&](unsigned packet,unsigned check) {
+        bus.after=bus.triggered+packet;
+        bus.edgeRead=false;
+        bus.samples=0;
+        bus.sampleAt=check;
+    };
+    // STATUS=0 with the data lanes still active just before 0x52.
+    edge(2,2);
+    assert(!service.send(nx_slider::scale(1700)));
+    service.nxService();
+    assert(service.nxDeferrals==1 && service.nxArmed && state.writes==25 && !state.fired);
+    assert(state.command==nx_panel::getDbv && state.current==1735 && !state.status);
+    // A newer target replaces the deferred command. Inject the same
+    // edge on its post-write read. It must not enqueue a second write.
+    edge(5,1);
+    assert(!service.send(nx_slider::scale(1792)));
+    service.nxService();
+    assert(state.writes==26 && state.rechecks==1 && dbv==1792 && !service.nxArmed);
+    assert(!state.stopped && !service.nxFailed && !service.nxInbox.pending());
+    assert(service.publishedLevels==26 && state.packets==163 && bus.triggered==163);
+    // Alternate post-write packet and sample order across both ramps.
+    for (unsigned sweep=0;sweep<80;++sweep) {
+        const unsigned goal=sweep%2?2048:1024;
+        assert(!service.send(nx_slider::scale(goal)));
+        unsigned steps=0;
+        while (service.nxArmed) {
+            assert(++steps<=8);
+            edge(4+(steps&1),1+((steps>>1)&1));
+            const auto writes=state.writes;
+            service.nxService();
+            assert(state.writes==writes+1 && state.rechecks==state.writes-25);
+            assert(state.packets==7+6*state.writes && state.packets==bus.triggered);
+            assert(!service.nxFailed && !state.stopped && !state.retries);
+            bus.restored();
+        }
+        assert(dbv==goal && state.current==goal && bus.level==goal);
+    }
+    assert(state.writes==664 && state.rechecks==639 && service.publishedLevels==664);
+    edge(4,2); bus.finalRace=true;
+    assert(!service.send(100));
+    service.nxService();
+    assert(state.stopped && service.nxFailed && failure==EBUSY);
+    assert(state.writes==665 && service.publishedLevels==664 && !service.nxArmed);
+    assert(dbv==2048 && state.current==2048 && bus.level==1920);
+    assert(service.send(100)==kIOReturnNotReady && state.writes==665);
+    controller=nullptr; panel=nullptr; failure=0; on=false; epoch=1;
+}
+
 int main() {
     diagnostic();
+    dragOnPanel();
     interleavings();
     Mock m;
     assert(m.send(100)==kIOReturnNotReady);

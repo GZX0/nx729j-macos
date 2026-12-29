@@ -55,7 +55,7 @@ do
         NR==1 && /^[a-zA-Z0-9_:-]+( [a-zA-Z0-9_]+=[a-zA-Z0-9_+.\/-]+)+$/ {
             printf "cached %s %s", k, $1
             for (i=2; i<=NF; ++i)
-                if (k!="nxpanel" || $i~/^(rc|verified|writes|phase|fired|stopped|retries|admit_lanes)=/) printf " %s", $i
+                if (k!="nxpanel" || $i~/^(rc|verified|writes|phase|fired|stopped|retries|admit_lanes|edges)=/) printf " %s", $i
             print ""
         }'
 done
