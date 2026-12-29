@@ -6,7 +6,7 @@
 enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
        NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_CHARGE_READ = 8,
        NX_AUDIO_READ = 9, NX_BT_READ = 10, NX_ACCESSORY_READ = 11,
-       NX_DP_SWITCH_READ = 12, NX_LAST_READ = NX_DP_SWITCH_READ,
+       NX_DP_SWITCH_READ = 12, NX_BUSES_READ = 13, NX_LAST_READ = NX_BUSES_READ,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
 static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
@@ -33,7 +33,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
   int (*const readers[])(char *, unsigned) = {nx_panel_status, nx_port_status, nx_tsens_status,
                                               nx_fan_status, nx_adsp_status, nx_game_status, nx_pdc_status,
                                               nx_charge_status, nx_audio_status, nx_bt_audit_status,
-                                              nx_accessory_status, nx_dp_switch_status};
+                                              nx_accessory_status, nx_dp_switch_status, nx_buses_status};
   _Static_assert(sizeof readers / sizeof *readers == NX_LAST_READ, "probe dispatch mismatch");
   int (*sample)(char *, unsigned) = readers[which - 1];
   if (!sample) return ENOTSUP;
@@ -155,7 +155,10 @@ SYSCTL_PROC(_kern, OID_AUTO, nxsample, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_altmode_snapshot, "A", d_nx_alt);
-static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan pins/PWM, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6, 8 SCPQ, 9 audio pins, 10 Bluetooth firmware, 11 shoulder/motor/RGB pins, 12 DP switch pins)";
+static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan pins/PWM, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6, 8 SCPQ, 9 audio pins, 10 Bluetooth firmware, 11 shoulder/motor/RGB pins, 12 DP switch pins, 13 I2C pads/GCC)";
+static const char d_nx_buses[] BDE_DC = "Last manual NX729J I2C pad and clock sample. No engine access";
+SYSCTL_PROC(_kern, OID_AUTO, nxbuses, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_BUSES_READ,
+            nx_hw_snapshot, "A", d_nx_buses);
 static const char d_nx_dpsw[] BDE_DC = "Last manual NX729J TLMM 11, 90 and 91 sample. No role, switch or PHY changes";
 SYSCTL_PROC(_kern, OID_AUTO, nxdpsw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_DP_SWITCH_READ,
             nx_hw_snapshot, "A", d_nx_dpsw);

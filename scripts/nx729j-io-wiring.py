@@ -271,7 +271,17 @@ def check_accessories(o):
 def accessory_routes(t, overlay):
     """Check the peer sharing each engine, including the second I2C4 overlay."""
     gcc = t.symbol("gcc").scalar("phandle")
-    checked, paths = [], []
+    hub = "/soc/qcom,qupv3_i2c_geni_se@9c0000"
+    bridge = t.get(hub)
+    # The vendor lists the *same* physical S_AHB branch for both names.
+    # I2C2 with FSA4480/RTC6226 is an unrelated, enabled shared client.
+    require(bridge.strings("compatible") == ["qcom,geni-se-qup"]
+            and bridge.cells("reg") == [0x9c0000, 0x2000]
+            and bridge.strings("clock-names") == ["m-ahb", "s-ahb"]
+            and bridge.cells("clocks") == [gcc, 90, gcc, 90]
+            and [n for n in bridge.children if n.enabled()] == [t.get(hub+"/i2c@988000")],
+            "review shared I2C hub clocks and clients")
+    checked, paths = [], [hub]
     for se, addr, irq, clock, pin, fragments in (
             (8, 0x880000, 373, 111, 56, (76,)), (3, 0x98c000, 467, 76, 22, (75,)),
             (4, 0x990000, 468, 78, 4, (62, 72)), (5, 0x994000, 469, 80, 6, (64,))):

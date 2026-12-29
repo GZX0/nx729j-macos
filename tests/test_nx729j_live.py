@@ -668,7 +668,14 @@ class HardwareReports(unittest.TestCase):
         audio = b"AUDIO st=stable cfg=241/200/000/283/081 level=1/0/1/1/0 applied=0"
         dp = (b"DPSW st=stable cfg11=00000000 cfg90=00000200 cfg91=00001a03 in11=1 en_latch=1 "
               b"mode_latch=0 aux_latch=isolated applied=0")
-        for mode, row in (("accessory", accessory), ("audio", audio), ("dpsw", dp)):
+        buses = (b"BUSES st=stable cfg=00001807/00000007/00000807/00002007/00003807/00000007/00000007/00000003 "
+                 b"votes=3ff off=100 mux=5 gates=b applied=0")
+        for wrong in (buses.replace(b"00000003", b"ffffffff"), buses.replace(b"00000807", b"00001807"),
+                      buses.replace(b"3ff", b"7ff"), buses.replace(b"3ff", b"3df"), buses.replace(b"off=100", b"off=000"),
+                      buses.replace(b"mux=5", b"mux=f"), buses.replace(b"gates=b", b"gates=3")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](wrong, "buses")
+        for mode, row in (("accessory", accessory), ("audio", audio), ("dpsw", dp), ("buses", buses)):
             self.check_cache(mode, "/usr/sbin/sysctl -n kern.nx" + mode, row)
             for bad in (row + b"\nprivate", row + b"\n\n", row[:-1], row[:-1] + b"1", b"x"*257):
                 with self.assertRaisesRegex(ValueError, "Raw output withheld"):

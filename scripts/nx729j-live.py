@@ -70,6 +70,7 @@ HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
+    "buses": "/usr/sbin/sysctl -n kern.nxbuses",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -386,7 +387,21 @@ def _pin_report(data, mode):
     raw = data.removesuffix(b"\n")
     word = rb"([0-9a-f]{8})"
     level = rb"(na|0|1)"
-    if mode == "accessory":
+    if mode == "buses":
+        m = re.fullmatch(rb"BUSES st=stable cfg=" + b"/".join([word]*8) +
+                         rb" votes=([0-3][0-9a-f]{2}) off=([0-3][0-9a-f]{2}) "
+                         rb"mux=([0-9a-f]) gates=([0-9a-f]) applied=0", raw)
+        if not m or b"ffffffff" in m.groups():
+            raise ValueError(error)
+        fields = [int(v, 16) for v in m.groups()]
+        pads = [v in (7, 0x1807, 0x2007, 0x3807) for v in fields[:8]]
+        on = fields[8] & ~fields[9]
+        required = (31, 32+64+128, 32+64+256, 32+64+512)
+        mux = sum(1 << i for i in range(4) if all(pads[i*2:i*2+2]))
+        gates = sum(1 << i for i, mask in enumerate(required) if on & mask == mask)
+        if fields[10:] != [mux, gates]:
+            raise ValueError(error)
+    elif mode == "accessory":
         # These are only configurations. Even an input with the expected
         # mux and direction provides no evidence of a button press.
         pins = (b"62", b"63", b"9", b"61", b"8", b"60", b"14")
@@ -793,7 +808,7 @@ def hardware_report(data, mode):
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "game":
         return _game_report(data)
-    if mode in ("accessory", "audio", "dpsw"):
+    if mode in ("accessory", "audio", "dpsw", "buses"):
         return _pin_report(data, mode)
     message = "Unexpected ADSP report. Raw output withheld."
     match = mode == "adsp" and len(data) <= 512 and _ADSP_STATUS.fullmatch(data)

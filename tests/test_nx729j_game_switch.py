@@ -24,10 +24,12 @@ class GameSwitch(unittest.TestCase):
                             ROOT / "tests/nx729j_game_switch.cpp", "-o", exe],
                            cwd=folder, env=env, check=True)
             lines = subprocess.check_output([exe], cwd=folder, timeout=10).splitlines()
-        self.assertEqual(len(lines), 8)
+        self.assertEqual(len(lines), 19)
         parse = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["hardware_report"]
-        for line in lines:
+        for line in lines[:8]:
             self.assertEqual(parse(line, "accessory"), line.decode())
+        for line in lines[8:]:
+            self.assertEqual(parse(line, "buses"), line.decode())
 
 
 if __name__ == "__main__":

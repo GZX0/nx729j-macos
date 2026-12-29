@@ -49,6 +49,20 @@
 
 配置稳定本身无法证明 GPIO 归属、复位电平、肩键按压、马达运行、灯光状态或芯片在线。此路径不读电平、IRQ 或 I²C，不执行硬件写入。模拟测试逐项核对七个地址以及全部 14 个读取位置上的故障和中断，已验证出错停止和映射回收。[SSH 读取工具](../scripts/nx729j-live.py) 的 `--hardware accessory` 仅接受完整缓存或已核对的变化记录，不启动采样。
 
+## 共享总线
+
+在包含 [NxAccessoryPads.h](../package/NxAccessoryPads.h) 的内核上，`sudo sh scripts/nx729j-hardware.sh buses` 单独请求 `kern.nxprobe=13`。只接受原生桌面配置及明确的 `audio=0 adsp=0`。SSH 选项 `--hardware buses` 只读取已有的 `kern.nxbuses` 缓存并复算两组掩码。此版尚未在手机运行。
+
+按上表顺序观察 8 个 GPIO 的复用配置和 10 个 GCC 时钟分支。两组寄存器按正序及逆序各读一次，共 40 次，忽略无关投票。映射不足、读到全一、选定位变化、休眠或原温控驱动占用都使本次结果失效并清除旧缓存。不会读串行引擎、申请时钟或切换引脚。
+
+| 缓存字段 | 含义 |
+| --- | --- |
+| `mux` | 低位到高位依次对应 SE8、Hub 3、4、5。每对引脚同时满足功能 1、2 mA、上拉及 TLMM 归属检查才置位。 |
+| `votes`、`off` | 位 0–4 为 QUP2 核心、从 AHB、主 AHB、双倍频核心和 SE0。位 5–9 为 I²C Hub 从 AHB、核心和 SE3、4、5。 |
+| `gates` | 按四条总线分别检查 `01f`、`0e0`、`160`、`260`。所有相关投票均可见且均不报 OFF 才置位。 |
+
+七份厂商基础树将 Hub 的两个 AHB 名称指向同一个 GCC 90，Hub 2 上另有 FSA4480 和 RTC6226。QUP2 的公共分支还服务蓝牙。未观察到 OFF 不能证明实际频率、引擎协议、供电稳定或软件持有权，不能据此发送事务或关闭共享时钟。
+
 ## 验证范围
 
 `python -B -m unittest discover -s tests -p test_nx729j_game_switch.py -v` 覆盖全部 16 位引脚配置组合、单轮及跨轮变化、两侧肩键寄存器顺序与短读、两侧马达同地址消歧。主机 SSH 解析见 [HardwareReports](../tests/test_nx729j_live.py)。新代码仅通过主机模拟。肩键采样尚无真机总线提供者，未接入拨键查询、HID 或震动。原有触控、电源和音量键路径保持不变。

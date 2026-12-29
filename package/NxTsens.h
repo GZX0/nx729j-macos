@@ -5,6 +5,7 @@
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
 #include "NxGameSwitch.h"
+#include "NxAccessoryPads.h"
 #include "NxDpSwitch.h"
 #ifdef KERNEL
 #include <sys/errno.h>
@@ -199,6 +200,20 @@ extern "C" int nx_accessory_status(char *text, unsigned size) {
     text[0] = 0;
     if (!nx_tsens::profile()) return -ENOTSUP;
     return nx_game::accessoryStatus<nx_tsens::Region>(text,size,[]() {
+        return native_thermal_info[0] || readSleeping();
+    });
+}
+
+// The active audio/DSP profiles may change shared pins and clocks.
+extern "C" int nx_buses_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    char dsp[3] = {}, audio[3] = {};
+    if (!nx_tsens::profile() ||
+        !PE_parse_boot_arg_str("adsp", dsp, sizeof dsp) || dsp[0]!='0' || dsp[1] ||
+        !PE_parse_boot_arg_str("audio", audio, sizeof audio) || audio[0]!='0' || audio[1])
+        return -ENOTSUP;
+    return nx_pads::snapshot<nx_tsens::Region>(text,size,[]() {
         return native_thermal_info[0] || readSleeping();
     });
 }

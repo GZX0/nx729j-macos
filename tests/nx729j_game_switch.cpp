@@ -6,10 +6,17 @@
 
 static volatile uint32_t native_thermal_info[9];
 static bool asleep, badProfile;
+static unsigned badBusArg;
 static bool readSleeping() { return asleep; }
 static bool PE_parse_boot_arg_str(const char *key, char *dst, int n) {
     if (badProfile && !strcmp(key, "buttons")) return false;
     const char *v = "0";
+    if (!strcmp(key,"adsp") || !strcmp(key,"audio")) {
+        const bool dsp=!strcmp(key,"adsp");
+        if (badBusArg==(dsp?1u:2u)) return false;
+        if (badBusArg==(dsp?3u:4u)) v="2";
+        if (badBusArg==(dsp?5u:6u)) v="00";
+    }
     if (!strcmp(key,"buttons") || !strcmp(key,"nx-touch")) v = "2";
     if (!strcmp(key,"nx-panel")) v = "4";
     if (!strcmp(key,"wifi")) v = "5";
@@ -28,7 +35,12 @@ struct IOMemoryMap {
     void release() { assert(live); --live; }
 };
 static bool accessories;
-static IOMemoryMap regs[7];
+static bool buses;
+static IOMemoryMap regs[14];
+static constexpr uint64_t busPages[] = {
+    0xf138000,0xf139000,0xf116000,0xf117000,0xf104000,0xf105000,0xf106000,0xf107000,
+    0x117000,0x11e000,0x123000,0x123100,0x123300,0x152000
+};
 static constexpr uint64_t accessoryAddresses[] = {
     0xf13e000,0xf13f000,0xf109000,0xf13d000,0xf108000,0xf13c000,0xf10e000
 };
@@ -36,8 +48,8 @@ struct IODeviceMemory {
     unsigned i;
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
-        assert(!refs && opened < (accessories ? 7u : 2u) && size == 0x100);
-        assert(pa == (accessories ? accessoryAddresses[opened] : (opened ? 0xf155000 : 0xf111000)));
+        assert(!refs && opened < (buses ? 14u : accessories ? 7u : 2u) && size == 0x100);
+        assert(pa == (buses ? busPages[opened] : accessories ? accessoryAddresses[opened] : (opened ? 0xf155000 : 0xf111000)));
         mem.i = opened++;
         ++refs;
         return &mem;
@@ -66,7 +78,8 @@ static void IOSleep(unsigned ms) {
 
 static void reset() {
     assert(!refs && !live);
-    asleep = badProfile = accessories = false;
+    asleep = badProfile = accessories = buses = false;
+    badBusArg=0;
     native_thermal_info[0] = opened = fail = shortMap = pauses = action = 0;
     memset(regs, 0, sizeof regs);
     regs[0].words[0] = regs[1].words[0] = 3;
@@ -220,8 +233,78 @@ static void triggers() {
     }
 }
 
+struct Pad {
+    static unsigned windows,reads,invalidAt,changeAt,irrelevant;
+    uint64_t pa=0;
+    bool open(uint64_t p) {
+        assert(windows<14 && p==busPages[windows++]); pa=p; return true;
+    }
+    uint32_t read(unsigned off) {
+        static const uint64_t order[]={0x152010,0x152008,0x1233d4,0x1233d0,0x1233cc,0x123004,
+            0x11e004,0x123140,0x123144,0x117058,0x117074,0x117090};
+        const unsigned k=reads<20?reads:39-reads;
+        assert(windows==14 && reads<40 && pa+off==(k<8?busPages[k]:order[k-8]));
+        ++reads;
+        if (invalidAt==reads) return UINT32_MAX;
+        if (changeAt==reads) return k<8?0x800u:k==8?8u:k==9?128u:0x80000000u;
+        if (irrelevant==reads && k>=8) return k==8?0x400u:k==9?0x1000u:2u;
+        return 0;
+    }
+};
+unsigned Pad::windows,Pad::reads,Pad::invalidAt,Pad::changeAt,Pad::irrelevant;
+
+static void busQuery() {
+    char text[512];
+    reset(); buses=true;
+    assert(nx_buses_status(nullptr,512)==-EINVAL && nx_buses_status(text,1)==-EINVAL);
+    badProfile=true;
+    assert(nx_buses_status(text,512)==-ENOTSUP && !*text && !opened);
+    badProfile=false;
+    for (badBusArg=1;badBusArg<=6;++badBusArg)
+        assert(nx_buses_status(text,512)==-ENOTSUP && !*text && !opened);
+    for (unsigned i=1;i<=14;++i) {
+        reset(); buses=true; fail=i;
+        assert(nx_buses_status(text,512)==-EIO && !*text && opened==i && !live && !refs);
+        reset(); buses=true; shortMap=i;
+        assert(nx_buses_status(text,512)==-EIO && !*text && opened==i && !live && !refs);
+    }
+    reset(); buses=true;
+    assert(nx_buses_status(text,4)==-EOVERFLOW && !*text && !live && !refs);
+    for (unsigned i=0;i<=10;++i) {
+        reset(); buses=true;
+        for (unsigned k=0;k<8;++k) regs[k].words[0]=7;
+        regs[13].words[4]=0x41f;
+        regs[13].words[2]=0xf180;
+        constexpr unsigned page[]={12,12,12,10,9,11,11,8,8,8};
+        constexpr unsigned offset[]={0xd4,0xd0,0xcc,4,4,0x40,0x44,0x58,0x74,0x90};
+        if (i<10) regs[page[i]].words[offset[i]/4]=0x80000002u;
+        int n=nx_buses_status(text,512);
+        assert(n>0 && n==int(strlen(text)) && !live && !refs && !pauses && opened==14);
+        char expected[64];
+        const unsigned mask=i<5?14:i<7?1:i<10?15^(1u<<(i-6)):15;
+        snprintf(expected,sizeof expected,"votes=3ff off=%03x mux=f gates=%x applied=0",i<10?1u<<i:0,mask);
+        assert(strstr(text,expected)); puts(text);
+    }
+    for (unsigned v=0;v<65536;++v)
+        assert(nx_pads::matchesPad(v)==(v==7 || v==0x1807 || v==0x2007 || v==0x3807));
+    auto run=[&](unsigned invalid,unsigned change,unsigned busy,unsigned irrelevant=0) {
+        Pad::windows=Pad::reads=0; Pad::invalidAt=invalid; Pad::changeAt=change; Pad::irrelevant=irrelevant;
+        unsigned checks=0;
+        return nx_pads::snapshot<Pad>(text,512,[&](){ return ++checks==busy; });
+    };
+    for (unsigned k=1;k<=55;++k) {
+        assert(run(0,0,k)==-EBUSY && !*text && Pad::reads==(k<=14?0:k-15));
+        if (k<=40) {
+            assert(run(k,0,0)==-EIO && !*text && Pad::reads==k);
+            assert(run(0,k,0)==-EBUSY && !*text);
+            assert(run(0,0,0,k)>0 && Pad::reads==40 && strstr(text,"votes=000 off=000 mux=0 gates=0"));
+        }
+    }
+}
+
 int main() {
     accessoryQuery();
+    busQuery();
     triggers();
     char text[128];
     reset();

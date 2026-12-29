@@ -217,6 +217,10 @@ class Retail(unittest.TestCase):
             self.reject(motor, "reset-gpio", props(0xffffffff, 121, 0))
             self.reject(motor, "f0_pre", props(0))
         self.reject(self.base.symbol("L9B"), "regulator-min-microvolt", props(2800000), True)
+        hub = self.base.get("/soc/qcom,qupv3_i2c_geni_se@9c0000")
+        gcc = self.base.symbol("gcc").scalar("phandle")
+        self.reject(hub, "clocks", props(gcc, 90, gcc, 89), True)
+        self.reject(hub, "reg", props(0x8c0000, 0x2000), True)
         for name in ("qupv3_se8_i2c", "qupv3_hub_i2c3", "qupv3_hub_i2c4", "qupv3_hub_i2c5"):
             controller = self.base.nodes[self.base.get("/__symbols__").strings(name)[0]]
             self.reject(controller, "interrupts", props(0,1,4), True)
