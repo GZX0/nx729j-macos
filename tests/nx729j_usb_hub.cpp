@@ -8,7 +8,9 @@ enum Fault { ok, missingLease, stale, tablet, tablesDamaged, notHalted, stuckSta
              lostWire, detach, otherOc, changedPort, fatal, oldCompletion, badSlot, badPointer,
              badHigh, failed, timedOut, wrongEp, residual, eventData, shortData, wrongState,
              notHub, wrongProtocol, wrongPacket, staleCycle, flood, badPort, droppedStore, crcrZero,
-             badLength, noConfig, staleRing, slowTrain, dropTraining };
+             badLength, noConfig, staleRing, slowTrain, dropTraining, multiTT, noTT,
+             shortHeader, oldHeader, largeConfig, changedConfig, badEndpoint, outEndpoint,
+             badCompanion, changedBody, badAlternate, invalidPower, zeroConfig, excessIface };
 
 // The model publishes SID 0x40 using the same Wire ATOSNS fixture as
 // nx729j_usb_stream.cpp. Only the xHC side sees its separate 32 KiB view.
@@ -104,8 +106,8 @@ struct Bus : WireIo {
         assert(!mem.get(0x1fffc) && !mem.get(0x400c) && !mem.get(0x500c));
     }
     void commandEvent() {
-        assert(bells==1 || bells==2 || bells==3 || bells==5);
-        const unsigned off=0x3000+16*(bells==5?3:bells-1);
+        assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:7u));
+        const unsigned off=0x3000+16*(bells>3?3:bells-1);
         const unsigned cmd=mem.get(off+12);
         const unsigned type=(cmd>>10)&63;
         assert((cmd&1) && !mem.get(off+4) && !mem.get(off+8));
@@ -123,7 +125,7 @@ struct Bus : WireIo {
             mem.put(outCtx+stride,1);
             active=true;
         } else assert(!mem.get(off));
-        if (bells==5) active=false;
+        if (bells>3) active=false;
         if (bells==1) {
             if (fault==fatal) reg(op+4)|=0x1000;
             if (fault==lostWire) lease=false;
@@ -138,15 +140,46 @@ struct Bus : WireIo {
              (fault==failed?5u:1u)<<24,(slot<<24)|(33<<10)|unsigned(fault!=staleCycle));
     }
     void transferEvent() {
-        assert(bells==4 && active);
-        assert(mem.get(0x5000)==0x01000680 && mem.get(0x5004)==18u<<16);
-        assert(mem.get(0x5008)==8 && mem.get(0x500c)==0x30841);
-        assert(mem.get(0x5010)==0x90006000 && !mem.get(0x5014) && mem.get(0x5018)==18);
-        assert(mem.get(0x501c)==0x10c05 && mem.get(0x502c)==0x1021);
-        assert(!mem.get(0x5020) && !mem.get(0x5024) && !mem.get(0x5028));
+        assert(bells>=4 && bells<=6 && active);
+        const bool multi=fault==multiTT || fault==badAlternate;
+        const unsigned total=usb3?31:multi?41:25;
+        const unsigned off=0x5000+48*(bells-4), n=bells==4?18: bells==5?9:total;
+        assert(mem.get(off)==(bells==4?0x01000680u:0x02000680u) && mem.get(off+4)==n<<16);
+        assert(mem.get(off+8)==8 && mem.get(off+12)==0x30841);
+        assert(mem.get(off+16)==0x90006000 && !mem.get(off+20) && mem.get(off+24)==n);
+        assert(mem.get(off+28)==0x10c05 && mem.get(off+44)==0x1021);
+        assert(!mem.get(off+32) && !mem.get(off+36) && !mem.get(off+40));
+        for (unsigned j=0;j<41;++j) assert(!data[0x6000+j]);
+        if (bells!=4) {
+            assert(fault!=notHub);
+            uint8_t config[41]={
+                9,2,uint8_t(total),0,1,3,0,0xe0,50,
+                9,4,0,0,1,9,0,uint8_t(usb3?3:fault==noTT?0:1),0,
+                7,5,0x81,uint8_t(usb3?0x13:3),2,0,12,
+                6,0x30,0,0,2,0};
+            if (multi) {
+                for (unsigned i=9;i<25;++i) config[i+16]=config[i];
+                config[28]=1; config[32]=2;
+                if (fault==badAlternate) config[28]=0;
+            }
+            if (fault==largeConfig) config[3]=255;
+            if (fault==changedConfig && bells==6) config[5]=1;
+            if (fault==badEndpoint) config[21]=2;
+            if (fault==outEndpoint) config[20]=1;
+            if (fault==badCompanion) config[29]=3;
+            if (fault==invalidPower) config[8]=usb3?113:251;
+            if (fault==zeroConfig) config[5]=0;
+            if (fault==excessIface) config[4]=2;
+            if (fault==changedBody && bells==6) reg(selected)|=1u<<17;
+            for (unsigned j=0;j<n;++j) data[0x6000+j]=config[j];
+            push(0x90000000+off+32-(fault==oldHeader && bells==6?48:0),0,
+                 (fault==shortHeader?13u:1u)<<24,0x01018001);
+            return;
+        }
         mem.put(0x6000,usb3?0x03100112:0x02000112);
         mem.put(0x6004,usb3?0x09030009:0x40010009);
         data[0x6011]=1;
+        if (multi || fault==noTT) data[0x6006]=multi?2:0;
         if (fault==notHub) data[0x6004]=8;
         if (fault==wrongProtocol) data[0x6006]=usb3?1:3;
         if (fault==wrongPacket) data[0x6007]=usb3?64:9;
@@ -177,7 +210,7 @@ struct Bus : WireIo {
             } else assert(false);
             return !drop;
         } else if (off==db || off==db+4) {
-            assert(running && ++bells<=5);
+            assert(running && ++bells<=7);
             if (off==db) { assert(!v); commandEvent(); }
             else { assert(v==1); transferEvent(); }
             return !drop;
@@ -197,6 +230,7 @@ struct Bus : WireIo {
         assert(!probe.run().touched && before==nread+nwrite);
         assert((!r.touched && !nwrite) || (r.halted && !running) || r.result==Result::Retain);
         if (r.result!=Result::Hub && r.result!=Result::OtherDevice) assert(!r.linkMbps);
+        if (r.result!=Result::Hub) assert(!r.config.number && !r.config.maxMa && !r.config.endpoint);
         return r;
     }
 };
@@ -215,18 +249,30 @@ static void faults(unsigned id) {
         {wrongState,Result::Address}, {notHub,Result::OtherDevice}, {wrongProtocol,Result::Descriptor},
         {wrongPacket,Result::Descriptor}, {staleCycle,Result::Timeout}, {flood,Result::Unexpected},
         {badLength,Result::Descriptor}, {noConfig,Result::Descriptor}, {staleRing,Result::Busy},
-        {badPort,Result::Unexpected}, {droppedStore,Result::Busy}, {crcrZero,Result::Hub}
+        {badPort,Result::Unexpected}, {droppedStore,Result::Busy}, {crcrZero,Result::Hub},
+        {shortHeader,Result::Completion}, {oldHeader,Result::Unexpected},
+        {largeConfig,Result::Descriptor}, {changedConfig,Result::Descriptor},
+        {badEndpoint,Result::Descriptor}, {outEndpoint,Result::Descriptor},
+        {changedBody,Result::Port}, {invalidPower,Result::Descriptor}, {zeroConfig,Result::Descriptor},
+        {excessIface,Result::Descriptor}
     };
     for (auto c:cases) {
         Bus b(c.f,id);
         const Report r=b.run();
         assert(r.result==c.expected);
+        if (c.f==notHub) assert(b.bells==5 && r.completions==5 && !b.active);
+        if (c.f==largeConfig) assert(b.bells==5 && r.step==Step::ConfigHeader);
+        if (c.f==oldHeader) assert(b.bells==6 && r.step==Step::ConfigBody);
         if (c.f==lostWire || c.f==stuckStop) assert(!r.halted && r.touched);
     }
     if (id==3) {
+        assert(Bus(noTT,id).run().result==Result::Hub);
+        assert(Bus(multiTT,id).run().config.multiTt);
+        assert(Bus(badAlternate,id).run().result==Result::Descriptor);
         assert(Bus(noReset,id).run().result==Result::Timeout);
         assert(Bus(latePr,id).run().result==Result::Port);
     } else {
+        assert(Bus(badCompanion,id).run().result==Result::Descriptor);
         assert(Bus(notU0,id).run().result==Result::Port);
         assert(Bus(slowTrain,id).run().result==Result::Hub);
         assert(Bus(dropTraining,id).run().result==Result::Port);
@@ -317,13 +363,52 @@ static void geometry() {
     }
 }
 
+static void descriptors() {
+    uint8_t h[9]={9,2,31,0,1,1,0,0x80,112};
+    uint8_t body[31]={9,2,31,0,1,1,0,0x80,112, 9,4,0,0,1,9,0,3,0,
+                      7,5,0x81,3,2,0,16, 6,0x30,0,0,2,0};
+    HubConfig out{};
+    assert(HubConfig::parse(h,body,sizeof body,4,3,out) && out.maxMa==896);
+    for (unsigned n=0;n<=65535;++n) {
+        h[2]=uint8_t(n); h[3]=uint8_t(n>>8);
+        assert(HubConfig::size(h,4,3)==(n==31?31u:0u));
+        assert(HubConfig::size(h,3,1)==(n==25?25u:0u));
+        assert(HubConfig::size(h,3,2)==(n==41?41u:0u));
+    }
+    h[2]=31; h[3]=0;
+    for (unsigned n=0;n<64;++n)
+        assert(HubConfig::parse(h,body,n,5,3,out)==(n==31));
+    assert(!HubConfig::parse(h,nullptr,31,4,3,out) && !out.number && !out.endpoint);
+    for (unsigned i=0;i<9;++i) {
+        body[i]^=1;
+        assert(!HubConfig::parse(h,body,sizeof body,5,3,out));
+        body[i]^=1;
+    }
+    for (unsigned addr=0;addr<256;++addr) {
+        body[20]=uint8_t(addr);
+        assert(HubConfig::parse(h,body,sizeof body,4,3,out)==(addr>=0x81 && addr<=0x8f));
+    }
+    body[20]=0x81;
+    for (unsigned i=0;i<256;++i) {
+        body[24]=uint8_t(i);
+        assert(HubConfig::parse(h,body,sizeof body,4,3,out)==(i && i<=16));
+        body[24]=16; body[29]=uint8_t(i);
+        assert(HubConfig::parse(h,body,sizeof body,4,3,out)==(i && i<=2));
+        body[29]=2;
+    }
+}
+
 int main() {
+    descriptors();
     for (unsigned id=3;id<=5;++id) {
         for (unsigned j=0;j<4;++j) for (unsigned n=0;n<=25;++n) {
             Bus b(ok,id,j&1,j&2?32:64,n);
             const auto r=b.run();
             assert(r.result==Result::Hub && r.step==Step::Disable && r.halted);
-            assert(r.completions==5 && b.bells==5 && !b.active && b.resets==unsigned(id==3));
+            assert(r.completions==7 && b.bells==7 && !b.active && b.resets==unsigned(id==3));
+            assert(r.config.number==3 && r.config.protocol==(id==3?1u:3u) && !r.config.multiTt &&
+                   r.config.endpoint==0x81 && r.config.packet==2 && r.config.interval==12 &&
+                   r.config.selfPowered && r.config.remoteWake && r.config.maxMa==(id==3?100u:400u));
             assert(r.linkMbps==(id==3?480u:id==4?5000u:10000u));
         }
         faults(id);

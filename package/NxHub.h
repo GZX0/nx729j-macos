@@ -11,12 +11,14 @@ enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain
 };
-enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read, Disable };
+enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
+                  ConfigHeader, ConfigBody, Disable };
 struct Report {
     Result result=Result::Refused;
     Step step=Step::Lease;
     bool touched=false, halted=false;
     unsigned completions=0, linkMbps=0;
+    HubConfig config{};
 };
 
 // owned(window,plan) checks the SAME controller, SID, ASID, active SMMU
@@ -231,6 +233,15 @@ class Probe {
         mem.trb(off,arg,0,0,(type<<10)|extra);
         return submit(off,false,slot);
     }
+    bool descriptor(Step step, unsigned index, unsigned bytes, uint8_t *copy=nullptr) {
+        r.step=step;
+        if (!live()) return false;
+        if (!mem.request(index,bytes)) return fail(Result::Descriptor);
+        if (!submit(Area::setup(index),true,1)) return false;
+        io.fence();
+        if (copy) for (unsigned i=0;i<bytes;++i) copy[i]=mem.p[buffer+i];
+        return live();
+    }
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
@@ -254,15 +265,21 @@ class Probe {
         if (!command(Step::Address,11,1,iova(inCtx),1u<<24)) return false;
         io.fence();
         if (!mem.addressed(caps,root,speed)) return fail(Result::Address);
-        r.step=Step::Read;
-        if (!delay(2000)) return false;
-        mem.request();
-        if (!submit(control,true,1)) return false;
-        io.fence();
-        if ((mem.get(buffer)&65535)!=0x0112 || !mem.p[buffer+17]) return fail(Result::Descriptor);
-        const bool hub=mem.hub(speed);
-        if (!hub && mem.p[buffer+4]==9) return fail(Result::Descriptor);
+        if (!delay(2000) || !descriptor(Step::Read,0,18)) return false;
+        bool hub=false;
+        unsigned protocol=0;
+        if (!mem.device(speed,hub,protocol)) return fail(Result::Descriptor);
+        HubConfig config{};
+        if (hub) {
+            uint8_t header[HubConfig::headerBytes]{}, body[HubConfig::maxBytes]{};
+            if (!descriptor(Step::ConfigHeader,1,sizeof header,header)) return false;
+            const unsigned bytes=HubConfig::size(header,speed,protocol);
+            if (!bytes || bytes>sizeof body) return fail(Result::Descriptor);
+            if (!descriptor(Step::ConfigBody,2,bytes,body)) return false;
+            if (!HubConfig::parse(header,body,bytes,speed,protocol,config)) return fail(Result::Descriptor);
+        }
         if (!command(Step::Disable,10,1,0,1u<<24)) return false;
+        r.config=config;
         r.result=hub?Result::Hub:Result::OtherDevice;
         return true;
     }
@@ -298,6 +315,7 @@ public:
             if (!r.halted) r.result=Result::Retain;
             else if (done && live()) r.linkMbps=mbps(speed);
         }
+        if (!r.linkMbps) r.config={};
         return r;
     }
 };

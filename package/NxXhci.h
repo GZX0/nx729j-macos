@@ -5,6 +5,7 @@
 // The platform owner must install the restricted SID before selecting host.
 #pragma once
 #include "NxUsbStream.h"
+#include "NxHubConfig.h"
 
 namespace nx_usb::xhci {
 constexpr unsigned aperture = 0x8000; // excludes DWC3 globals and scratch
@@ -157,22 +158,35 @@ struct Area {
         return (state>>27)==2 && addr && addr<=127 && (get(outCtx+c.stride)&7)==1 &&
                ((get(outCtx+4)>>16)&255)==port && ((get(outCtx)>>20)&15)==speed;
     }
-    // Setup C bit stays clear until both following stages are visible.
-    void request() {
-        trb(control,0x01000680,18u<<16,8,(2u<<10)|(3u<<16)|64);
-        trb(control+16,iova(buffer),0,18,(3u<<10)|(1u<<16)|5); // IN, ISP
-        trb(control+32,0,0,0,(4u<<10)|33);                     // OUT, IOC
+    // Standard GET_DESCRIPTOR, index zero only. Every request fits one
+    // EP0 packet and gets its own three TRBs. A late completion for the
+    // preceding transfer must not match this status stage.
+    static unsigned setup(unsigned index) { return control+48*index; }
+    bool request(unsigned index,unsigned bytes) {
+        if (index>2 || (index==0 ? bytes!=18 : index==1 ? bytes!=9 :
+            (bytes!=25 && bytes!=31 && bytes!=HubConfig::maxBytes))) return false;
+        const unsigned off=setup(index);
+        for (unsigned i=0;i<HubConfig::maxBytes;++i) p[buffer+i]=0;
+        // Leave setup C clear until both following stages are visible.
+        trb(off,index?0x02000680:0x01000680,bytes<<16,8,(2u<<10)|(3u<<16)|64);
+        trb(off+16,iova(buffer),0,bytes,(3u<<10)|(1u<<16)|5);
+        trb(off+32,0,0,0,(4u<<10)|33);
+        return true;
     }
-    bool hub(unsigned speed) const {
-        // Read only class information; keep no identifiers, strings or serial.
+    bool device(unsigned speed,bool &hub,unsigned &protocol) const {
+        hub=false;
+        protocol=0;
         const uint32_t first=get(buffer), info=get(buffer+4);
-        const unsigned bcd=first>>16;
-        if ((first&65535)!=0x0112 || (info&65535)!=9 || p[buffer+17]!=1) return false;
-        const unsigned proto=(info>>16)&255;
-        if (speed==3) return (bcd==0x0200 || bcd==0x0201 || bcd==0x0210) &&
-                             (proto==1 || proto==2) && (info>>24)==64;
-        return (speed==4 || speed==5) && (bcd==0x0300 || bcd==0x0310 || bcd==0x0320) &&
-               (speed!=5 || bcd>=0x0310) && proto==3 && (info>>24)==9;
+        const unsigned bcd=first>>16, configs=p[buffer+17];
+        if ((first&65535)!=0x0112 || !configs) return false;
+        if ((info&255)!=9) return true; // no further requests to a non-hub
+        if ((info&65535)!=9 || configs!=1) return false;
+        protocol=(info>>16)&255;
+        if (speed==3) hub=(bcd==0x0200 || bcd==0x0201 || bcd==0x0210) &&
+                            protocol<=2 && (info>>24)==64;
+        else hub=(speed==4 || speed==5) && (bcd==0x0300 || bcd==0x0310 || bcd==0x0320) &&
+                  (speed!=5 || bcd>=0x0310) && protocol==3 && (info>>24)==9;
+        return hub;
     }
 };
 } // namespace nx_usb::xhci

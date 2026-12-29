@@ -46,7 +46,9 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 [xHCI 布局与能力](../package/NxXhci.h)按 Supported Protocol 定位同一接口的两个根端口，支持反向编号、32/64 字节上下文、0 至 25 个 4 KiB 暂存页。按 [Linux 6.18.66](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/host/xhci-hub.c) 的速率表识别 480、5000、10000 Mbps。只接受单通道对称 USB 3 速率，拒绝未知或双通道模式。USB 2.0 仅对已确认供电且稳定连接的根端口发起复位。USB 3 只等硬件训练到 U0，不触发复位。
 
-[一次性探测](../package/NxHub.h)用 SID 0x40 的独立 128 KiB 映射，单插槽、单事件段、轮询，无中断。依次进行 No Op、Enable Slot、Address Device、读取 18 字节设备描述符、Disable Slot 和停机。校验返回指针、周期位、槽、端点、设备地址、包长、Hub 类和协议。只报告速率、完成数和结果。未发 SetConfiguration，未供电下游端口，未注册 AppleUSBXHCI。插入代次改变时只允许停机，控制器归属丢失时停止访问。停机不能确认时标为 Retain，仍须固定所有 DMA 页。
+[一次性探测](../package/NxHub.h)用 SID 0x40 的独立 128 KiB 映射，单插槽、单事件段、轮询，无中断。依次进行 No Op、Enable Slot、Address Device、读取 18 字节设备描述符。仅对 Hub 再读 9 字节配置头和限定长度的配置体，最后 Disable Slot 和停机。三次控制传输使用独立 TRB，校验完成指针、周期位、槽、端点、地址和包长。插入代次改变时只允许停机，控制器归属丢失时停止访问。停机不能确认时标为 Retain，仍须固定所有 DMA 页。
+
+[配置解析](../package/NxHubConfig.h)只接受一个 Hub 接口。USB 2.0 高速模式检查 25 字节的无 TT 或单 TT 配置，或带第二种接口设置的 41 字节多 TT 配置。USB 3.x 检查 31 字节配置，要求中断 IN 端点和 SuperSpeed 附属描述符。两次读到的头必须逐字节一致。以 2 或 8 mA 为单位换算声明的最大取电量，仅代表设备的配置声明。没有读取设备名称或序列号。参照 [Linux 的 hub_probe 和 hub_configure](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/hub.c#L1860-L2016)，端口数和下游开关要等到设备配置完成后才能核实。当前未发 SET_CONFIGURATION，未向下游供电，未注册 AppleUSBXHCI。
 
 这些路径目前只在[本地寄存器模拟](../tests/nx729j_usb_hub.cpp)中运行。模拟通过已有的 Wire SMMU 测试建立专用映射，并逐次注入读写失败、拔线和归属丢失。真机仍缺少供电、路由、控制器和受限 DMA 的完整授权与接管，未把测试入口暴露给启动参数。不能据此宣称 macOS 已能使用 Hub、键鼠或 U 盘。
 
