@@ -172,10 +172,10 @@ static void triggers() {
         assert(match(motor[side],side ? Route{0x990000,0x5a,8,60} : Route{0x994000,0x5a,9,61}));
         assert(!match(motor[side],motor[1-side]));
         unsigned calls=0, shortAt=0;
-        uint32_t values[]={0x20001f00,0x101,0x1234u<<10,0xfffff800,0x101,0x20001f00};
+        uint32_t values[]={0x20226205,0x101,0x101,0x1234u<<10,0xfffff800,0x101,0x101,0x20226205};
         auto read = [&](Route dev, const uint8_t *index, uint8_t *out) {
-            const unsigned regs[]={0xff00,0x1a18,0x1a80,0x1a84,0x1a18,0xff00};
-            assert(calls<6 && match(dev,ref));
+            const unsigned regs[]={0xff00,0x1a00,0x1a18,0x1a80,0x1a84,0x1a18,0x1a00,0xff00};
+            assert(calls<8 && match(dev,ref));
             assert(regs[calls]==(unsigned(index[0])<<8|index[1]));
             for (unsigned i=0;i<4;++i) out[i]=uint8_t(values[calls]>>(24-8*i));
             return ++calls==shortAt ? 3 : 4;
@@ -185,23 +185,38 @@ static void triggers() {
         assert(sampleShoulder(side,motor[side],read).state==Shoulder::Unavailable && !calls);
         for (unsigned i=0;i<4;++i) {
             calls=0;
-            values[1]=values[4]=(i&1)|((i&2)<<7);
+            values[2]=values[5]=(i&1)|((i&2)<<7);
             auto result=sampleShoulder(side,ref,read);
-            assert(calls==6 && result.state==Shoulder::Ok && result.stage==(i>=2 ? 2 : i));
+            if (i==2) { assert(result.state==Shoulder::Invalid && !result.stage); continue; }
+            assert(calls==8 && result.state==Shoulder::Ok && result.stage==(i>=2 ? 2 : i));
             assert(result.baseline==0x1234 && result.diff==-2);
         }
-        for (unsigned i=1;i<=6;++i) {
+        for (unsigned i=1;i<=8;++i) {
             calls=0; shortAt=i;
             assert(sampleShoulder(side,ref,read).state==Shoulder::Unavailable && calls==i);
         }
-        calls=shortAt=0; values[1]=0;
+        calls=shortAt=0; values[2]=0;
         assert(sampleShoulder(side,ref,read).state==Shoulder::Changed);
-        calls=0; values[1]=values[4]=~0u;
+        calls=0; values[2]=values[5]=~0u;
         assert(sampleShoulder(side,ref,read).state==Shoulder::Invalid);
-        calls=0; values[5]=0;
-        assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==6);
-        calls=0; values[0]=0x001f0020;
-        assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==1);
+        calls=0; values[2]=values[5]=0; values[6]=0xff01;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Changed);
+        calls=0; values[1]=0xff01;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Ok);
+        for (unsigned i=0;i<256;++i) if (i!=1) {
+            calls=0; values[1]=0xff00|i;
+            assert(sampleShoulder(side,ref,read).state==Shoulder::Unconfigured && calls==2);
+        }
+        calls=0; values[1]=~0u;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Invalid && calls==2);
+        values[1]=values[6]=0x101;
+        const unsigned wrong[]={0,~0u,0x20226203,0x20226208,0x05622220,0x20001f00,0x001f0020};
+        for (auto value : wrong) {
+            calls=0; values[0]=0x20226205; values[7]=value;
+            assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==8);
+            calls=0; values[0]=value;
+            assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==1);
+        }
     }
 }
 

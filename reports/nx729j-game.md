@@ -22,7 +22,9 @@
 | 右马达 | 62 | Hub 4，0x990000，0x5a | IRQ 8，复位 60 |
 | RGB 灯效控制器 | 70、71 | I²C0，0x6a | 复位 14 |
 
-[同机肩键程序](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-triggers#L56-L90)和[分级按压逻辑](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-vmouse.c#L470-L490)给出了通道 0 的协议。新增独立的只读采样函数，按大端地址和大端数据解码，先后确认芯片 ID 为 0x20001f00，并在读取基线和差值的前后核对 STAT0。位 0 对应接触，位 8 对应深按。读数不一致、长度不足或芯片身份不符时不生成有效状态。GPIO 中断电平不能代替状态寄存器。
+[同机肩键程序](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-triggers#L56-L90)按大端地址和大端数据解码。已纠正先前依据项目说明采用的 ID。移植包的 `aw9620x.ko`（SHA-256 前缀 `3fa75b4f2f044682`）在 `aw9620x_read_chipid` 从 0xff00 读取 4 字节，分别识别 0x20226203、0x20226205 和 0x20226208。[同机程序的检查条件](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-vmouse#L382-L384)和两份配置指向 AW96205，所以只匹配 **0x20226205**。说明中记载的 0x20001f00 恰好等于该包两份应用固件在偏移 72 的小端首字。实机若返回这个值仍须核对启动状态，不能据此放行。
+
+只读采样前后复查身份、SCANCTRL0 和 STAT0。两个覆盖节点均选择通道 0。扫描掩码低 8 位须等于 1，目标机电源和工作模式须另行确认。按 `aw9620x_irq_handle_func` 提取的阈值 0 和 8，0x000 为松开，0x001 为接触，0x101 为深按，单独出现 0x100 时拒绝。基线和差值按有符号 Q10 解码。读数变化、短读、未配置或型号不符均不生成有效按键。不读会清除中断的 0x4410，不写唤醒、扫描、校准或工作模式。GPIO 中断电平不能代替状态寄存器。
 
 [同机 Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L814-L850)将两颗马达驱动标为 AW86927。厂商设备树包含多种马达参数，右侧还与两颗 TFA 功放共用总线。当前只核对完整路由，未执行复位、波形下载、增益或升压操作。下一步需确认 I²C 控制器的时钟、引脚和独占访问，再分别核对芯片身份及机型校准。
 

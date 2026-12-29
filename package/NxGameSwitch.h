@@ -161,7 +161,11 @@ int accessoryStatus(char *text, unsigned size, Busy busy) {
 // the clear-on-read IRQ source. The caller must already own a configured
 // bus and an active sensor. No transport is opened by the switch query.
 struct Shoulder {
-    enum State { Unavailable, Identity, Changed, Invalid, Ok } state = Unavailable;
+    enum State { Unavailable, Identity, Changed, Invalid, Ok, Unconfigured } state = Unavailable;
+    // aw9620x.ko aw9620x_read_chipid and nx-vmouse _init_chip. The value
+    // 0x20001f00 quoted in the README also occurs as the first little-endian
+    // word of the FW payload. It is not one of the vendor's chip IDs.
+    static constexpr uint32_t chip = 0x20226205;
     unsigned stage = 0; // 0 released, 1 contact, 2 firm. Only valid for Ok.
     int baseline = 0, diff = 0;
 };
@@ -180,14 +184,22 @@ Shoulder sampleShoulder(unsigned side, Route route, Read read) {
                 uint32_t(data[2])<<8 | data[3];
         return true;
     };
-    uint32_t id, before, base, diff, after;
+    uint32_t id, scan, before, base, diff, after, endScan;
     if (!get(0xff00,id)) return {};
-    if (id != 0x20001f00) return {Shoulder::Identity};
+    if (id != Shoulder::chip) return {Shoulder::Identity};
+    if (!get(0x1a00,scan)) return {};
+    // Both vendor SAR nodes select channel 0 and both register tables
+    // specify 0x101. AOT may affect bits 8..15. Do not initiate a scan.
+    if (scan == ~0u) return {Shoulder::Invalid};
+    if ((scan & 255u) != 1u) return {Shoulder::Unconfigured};
     if (!get(0x1a18,before) || !get(0x1a80,base) || !get(0x1a84,diff) ||
-        !get(0x1a18,after) || !get(0xff00,id)) return {};
-    if (id != 0x20001f00) return {Shoulder::Identity};
-    if (before != after) return {Shoulder::Changed};
-    if (before == ~0u || base == ~0u) return {Shoulder::Invalid};
+        !get(0x1a18,after) || !get(0x1a00,endScan) || !get(0xff00,id)) return {};
+    if (id != Shoulder::chip) return {Shoulder::Identity};
+    if (before == ~0u || after == ~0u || endScan == ~0u || base == ~0u) return {Shoulder::Invalid};
+    if (before != after || scan != endScan) return {Shoulder::Changed};
+    // aw9620x_irq_handle_func accepts threshold pairs 0, 1 and 3.
+    // Threshold 2 alone is inconsistent and must not cause a firm press.
+    if ((before & 0x101u)==0x100u) return {Shoulder::Invalid};
     return {Shoulder::Ok, (before & 0x100) ? 2u : before & 1u, signedQ10(base), signedQ10(diff)};
 }
 } // namespace nx_game
