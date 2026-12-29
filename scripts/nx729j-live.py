@@ -47,6 +47,7 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
           ("en0", "active", "ipv4", "ipv6"))
 
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
+TEMPERATURE_QUERY = "/usr/sbin/sysctl -n kern.nxtemp"
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
@@ -94,9 +95,47 @@ def battery_report(data, mode):
     return b"\n".join(readings).decode("ascii")
 
 
-def report_query(wifi, wifi_link, battery, board_report=False):
-    if sum((wifi, wifi_link, battery is not None, board_report)) > 1:
+def temperature_report(data):
+    """Validate the last admin-triggered snapshot and label it as cached."""
+    message = "Unexpected TSENS report. Raw output withheld."
+    if not data or len(data) > 512:
+        raise ValueError(message)
+    names = ("cpu", "gpu", "cpu0_2", "cpu3_6", "cpu7", "ddr")
+    values = b" ".join(name.encode() + rb"=(na|-?[0-9]{1,4})" for name in names)
+    masks = b" ".join(key + rb"=([0-9a-f]{1,4}/[0-9a-f]{1,4}/[0-9a-f]{1,4})"
+                      for key in (b"valid", b"enabled", b"alarm"))
+    m = re.fullmatch(rb"TSENS st=(ok|partial) units=dC " + values +
+                     rb" mapped=([0-7]) ready=([0-7]) " + masks +
+                     rb" v=[0-9a-f]{1,8}/[0-9a-f]{1,8}/[0-9a-f]{1,8}\n?", data)
+    if not m:
+        raise ValueError(message)
+    nums = [None if item == b"na" else int(item) for item in m.groups()[1:7]]
+    mapped, ready = int(m[8]), int(m[9])
+    valid, enabled, alarm = [[int(n, 16) for n in m[i].split(b"/")] for i in (10, 11, 12)]
+    wanted = [0xffe0, 0x020e, 0x01fe]
+    if not any(valid) or ready & ~mapped or (m[1] == b"ok") != (valid == wanted):
+        raise ValueError(message)
+    for i in range(3):
+        if (alarm[i] & ~valid[i] or valid[i] & ~enabled[i] or enabled[i] & ~wanted[i] or
+                (valid[i] and not ready & (1 << i))):
+            raise ValueError(message)
+    present = (valid[0] or valid[1] & 14, valid[2], valid[1] & 14, valid[0] & 0x1fe0,
+               valid[0] & 0xe000, valid[1] & 0x200)
+    if any(bool(group) != (n is not None) or (n is not None and not -400 <= n <= 1500)
+           for n, group in zip(nums, present)):
+        raise ValueError(message)
+    if nums[0] != max((n for n in nums[2:5] if n is not None), default=None):
+        raise ValueError(message)
+    readings = " ".join(f"{name}=na" if n is None else f"{name}={n / 10:.1f}C"
+                        for name, n in zip(names, nums))
+    return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}"
+
+
+def report_query(wifi, wifi_link, battery, board_report=False, temperature=False):
+    if sum((wifi, wifi_link, battery is not None, board_report, temperature)) > 1:
         raise ValueError("Request one report per connection.")
+    if temperature:
+        return TEMPERATURE_QUERY
     if battery is not None:
         if battery not in BATTERY_QUERIES:
             raise ValueError("Unknown battery report.")
@@ -241,12 +280,14 @@ def command(host):
             "-o", "ConnectTimeout=30", host, "/bin/sh -s"]
 
 
-def collect(host=None, *, wifi=False, wifi_link=False, battery=None):
-    query = report_query(wifi, wifi_link, battery)
+def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False):
+    query = report_query(wifi, wifi_link, battery, temperature=temperature)
     probe = query + "\n" if query else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL if wifi_link or battery else None,
+                          stderr=subprocess.DEVNULL if wifi_link or battery or temperature else None,
                           check=True, timeout=90 if host else 30)
+    if temperature:
+        return temperature_report(proc.stdout)
     if battery:
         return battery_report(proc.stdout, battery)
     if wifi_link:
@@ -328,9 +369,10 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
     return row + b"\n"
 
 
-def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False, battery=None):
+def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False, battery=None,
+            temperature=False):
     """Pin one session to the verified key. Reports request one fixed command."""
-    query = report_query(wifi, wifi_link, battery, board_report)
+    query = report_query(wifi, wifi_link, battery, board_report, temperature)
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
@@ -354,12 +396,15 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or battery else {}
+            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or battery or temperature else {}
             result = subprocess.run([*args, "-n", target, query],
                                     cwd=known.parent, stdout=subprocess.PIPE,
                                     timeout=90 if via_usbmux is not None else 120, **quiet)
             if result.returncode:
                 return result.returncode
+            if temperature:
+                print(temperature_report(result.stdout))
+                return 0
             if battery:
                 print(battery_report(result.stdout, battery))
                 return 0
@@ -387,6 +432,8 @@ def main(argv=None):
                              "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
+    report.add_argument("--temperature", action="store_true",
+                        help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",
                         help="only read WCN7850 counters (kern.wcn) and exit, without opening a shell prompt")
     report.add_argument("--wifi-link", action="store_true",
@@ -401,14 +448,15 @@ def main(argv=None):
     if args.connect is not None:
         try:
             return connect(args.connect, args.fingerprint, args.via_usbmux,
-                           wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery)
+                           wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery, temperature=args.temperature)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
             link = "USBMux forward" if args.via_usbmux is not None else "LAN"
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
-        print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery))
+        print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery,
+                      temperature=args.temperature))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 

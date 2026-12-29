@@ -30,9 +30,36 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 
 在两项菜单日常版，系统设为闲置 10 分钟关闭显示器、关闭系统休眠。通过 SSH 读取 `sysctl -n kern.nxinput`，看到 `display off` 从 0 变为 1、`blank` 从 0 变为 1，期间 `reports` 一直是 2。SSH 保持连接。这能确认系统已提交空白帧，面板实际供电和电源键动作要另测。
 
-后续源码追加 `power down=… up=… wake_requests=…`。前两项是去抖后的电源键状态变化次数，采样丢失时也可能产生保护性松开。第三项表示向 macOS 请求点亮显示器的次数。只有显示驱动报告关闭、系统处于运行状态且能取得电源管理服务时才会请求。唤醒按键保持到松开，避免刚点亮就向系统再发一次电源事件。亮屏时沿用原有 HID 报告，不延长按键，不开启平台休眠。
+2026-12-29，日常版开机约 13 小时 49 分钟后，手机仍可通过 SSH 登录。机主在闲置熄屏后只按了一次电源键，确认画面恢复。驱动的按键上报数从 2 到 4，`display off` 从 1 到 0，触摸帧数保持 86，Data 读写错误均为 0。亮屏后机主分别试了短按和长按，都未实现主动熄屏。后续仍由闲置超时熄屏。保留原有唤醒 HID 路径，不启用深度休眠。
 
-复测时对照按键前后的计数。亮屏短按检查按下和松开是否各加一，单独记录系统行为。闲置熄屏后再按一次，检查请求是否加一，`display off` 是否回到 0，画面、触摸和 SSH 是否恢复。音量键及辅助键盘组合操作不应改变电源键计数。以上新代码尚未在手机验证。
+[68ef14f](https://github.com/GZX0/nx729j-macos/commit/68ef14fd3bf0be8c46c7210aee9822f5ea4ed1ff) 在 `kern.nxinput` 中追加 `power down=… up=… sleep_taps=…`。前两项为去抖后的状态变化次数，丢失采样时也可能触发保护性松开。第三项只统计亮屏时 30 至 500 毫秒内完成的短按。放开前熄屏、混合音量键、上报错误和采样中断都会取消本次请求。驱动保留全部原始 HID 路径，`kern.nxtaps` 只读序号一秒后失效。
+
+登录用户可选用[显示电源键助手](../scripts/nx729j-display-key.c)。它检查当前控制台用户，每 150 毫秒读取一次序号，得到新请求后再等 100 毫秒核对，调用一次 `/usr/bin/pmset displaysleepnow`。不使用输入监控，不读键盘，不改锁屏密码、系统睡眠或面板亮度。旧内核无对应节点时自动退出。已在旧内核实测辅助程序签名和 `--check`，未启用登录项。
+
+在开发机用 Zig 0.14.1 构建。也可用 macOS 的 clang 编译相同源文件。只传输生成的程序和 [登录脚本](../scripts/nx729j-login-key.sh)，放在手机端同一目录。
+
+```sh
+zig cc -std=c11 -O2 -target aarch64-macos scripts/nx729j-display-key.c -o nx729j-display-key
+```
+
+在手机端以桌面用户运行以下命令。只有 `check` 显示 `kern.nxtaps=supported` 且当前用户拥有桌面时才会安装。
+
+```sh
+codesign --verify ./nx729j-display-key
+sh nx729j-login-key.sh check
+sh nx729j-login-key.sh install
+launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
+```
+
+验证单按熄屏后 SSH 仍在线，再短按一次点亮。点亮不能触发第二次熄屏。音量键和双键辅助键盘应保持原有功能。若需撤回，执行 `sh "$HOME/Library/Application Support/NX729J/DisplayKey/login.sh" remove`。该命令只移除本助手，保留缩放登录项。
+
+### 芯片温度与电池资源
+
+对应[合并构建](https://github.com/GZX0/nx729j-macos/actions/runs/52426386371)。手机端用 `sudo sh scripts/nx729j-hardware.sh temp` 触发一次 TSENS 只读采样。以普通用户读取 `sysctl -n kern.nxtemp` 或在电脑上用 `python scripts/nx729j-live.py --ssh USER@HOST --temperature` 查看上次缓存。普通读取不会重复采集。采样失败会丢弃本次缓存。
+
+按红魔设备树，仅读取已启用的 CPU、GPU 和 DDR 通道。检查 TSENS 版本、传感器有效位和前后控制字，拒绝总线全 1 或越界的温度。原始单位为十分之一摄氏度，`cpu` 和 `gpu` 各为本轮所在组最高读数。缺失时为 `na`，`partial` 表示部分通道未通过检查。只读温度无法提供风扇调节或持续过热保护，也不能代替电池温度。
+
+在联网电池模式下，交接前会重读 XO、LCX、LMX、LP0、SH0、MC0 和 ACV，资源缺失或无效时在接管无线供电前中止。可通过 `kern.nxbat_db` 查看资源清单。资源存在仍需核对 XO 使能、带宽请求和 PDC6，不能据此启动 DSP。
 
 ### 硬件控制版本
 
@@ -107,13 +134,14 @@ osascript -l JavaScript nx729j-display.js status
 | 动作 | 行为 |
 | --- | --- |
 | `cached` | 只看最近的缓存，无需 sudo |
+| `temp` | 一次性读取 TSENS，不启动调频或控温服务 |
 | `panel` | 只读 DSI0、时钟和电源域状态，不发包 |
 | `capture` | 屏幕亮起并确认门控就绪后，选页并连续两次读回亮度，禁止写入固定默认值 |
 | `down` 或 `up` | 仅基准有效才可按 32 个硬件码小步调节，限基准上下 128 码，并回读确认 |
 | `restore` | 回到本轮保存的亮度，核对读回值 |
 | `port` | 单次读 PM8550B 的 CC 方向、插拔和 VBUS 检测，并附上可用的 UCSI 和 DP 状态 |
 
-首测先读 `panel`。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一级再恢复。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
+首测先读 `panel`。若 `gate=display`，先确认桌面已出图并亮屏。仅在亮屏、`gate=ready stopped=0` 时进行 `capture`。正常首读应有 `rc=0 rx=22/4`，且 `base` 等于 `verified`、`writes=0`。确认基准至少 96 后，先降一级再恢复。若超时、出现黑屏、读回不一致或 `stopped=1`，停止操作并重启。异常后无法保证亮度或控制器已恢复。此功能通过 DCS 0x51 调节 OLED，尚未接入系统滑块。
 
 USB 查询不启动 DWC3，不改端口角色或供电。没有 UCSI 消息时数据角色显示 `unknown`。DP 的 active/inactive 表示本地驱动状态。不要由此推断已经支持 Hub、外接显示或 PD 充电。
 

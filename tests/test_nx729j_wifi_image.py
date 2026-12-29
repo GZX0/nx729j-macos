@@ -41,6 +41,24 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_online_includes_xnu_fallback(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        online = pack["simple_r5_menu"](base, online=True)
+        full = pack["edit_r5_menu"](base, battery="online", native_hidpi=False, ssh_on_boot=False)
+        defaults = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 board-clock=7 thermal=1 gpu-pool=0\0"
+        check = pack["check_online_defaults"]
+        check(defaults, online)
+        check(defaults, full)
+        for bad in [b"", defaults + defaults, defaults[:-1], defaults[:-1] + b" keyboard=0\0",
+                    defaults[:-1] + b" gpu-pool=0\0", defaults.replace(b"gpu-pool=0", b"gpu-pool=1")]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                check(bad, online)
+        for bad in [online.replace(b"thermal=0 ", b""), online.replace(b"adsp=2", b"adsp=0"),
+                    online.replace(b"wifi=5", b"wifi=5 gpu-pool=0"), online.replace(b"usb=0", b"usb=0 usb=0"),
+                    pack["simple_r5_menu"](base, online=False)]:
+            with self.assertRaises(ValueError):
+                check(defaults, bad)
+
     def test_cli_passes_native_hidpi_and_keeps_original_default(self):
         main = pack["main"]
         for native in (False, True):

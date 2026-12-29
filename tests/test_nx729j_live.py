@@ -386,6 +386,37 @@ class ForwardedUsbMux(unittest.TestCase):
         self.assertFalse(files[0].parent.exists())
 
 
+class Temperatures(unittest.TestCase):
+    full = (b"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409 "
+            b"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0 v=20000000/20000000/20000000")
+    partial = (b"TSENS st=partial units=dC cpu=402 gpu=na cpu0_2=402 cpu3_6=310 cpu7=na ddr=-10 "
+               b"mapped=7 ready=3 valid=1fe0/206/0 enabled=ffe0/206/0 alarm=0/0/0 v=20000000/20000000/0")
+
+    def test_snapshot_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = self.full
+            self.assertEqual(live["collect"](TARGET, temperature=True),
+                             "cached TSENS ok cpu=40.3C gpu=50.8C cpu0_2=40.3C cpu3_6=31.2C cpu7=31.5C ddr=40.9C alarm=1000/0/0")
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxtemp\n")
+            with self.assertRaises(ValueError):
+                live["collect"](TARGET, temperature=True, battery="resources")
+            self.assertEqual(run.call_count, 1)
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.side_effect = [subprocess.CompletedProcess([], 0, reply) for reply in (ROW, KEYGEN, self.partial)]
+            self.assertEqual(live["main"](["--connect", TARGET, "--fingerprint", PRINT, "--temperature"]), 0)
+            self.assertEqual(run.call_args.args[0][-1], "/usr/sbin/sysctl -n kern.nxtemp")
+            self.assertIn("gpu=na", out.getvalue())
+            self.assertIn("ddr=-1.0C", out.getvalue())
+
+    def test_reject_inconsistent_readings(self):
+        for bad in [b"", self.full + b"\nprivate", self.full.replace(b"cpu=403", b"cpu=401"),
+                    self.full.replace(b"gpu=508", b"gpu=1501"), self.full.replace(b"ready=7", b"ready=4"),
+                    self.full.replace(b"alarm=1000", b"alarm=1001"), self.partial.replace(b"partial", b"ok"),
+                    self.partial.replace(b"gpu=na", b"gpu=0"), self.partial.replace(b"ddr=-10", b"ddr=na")]:
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["temperature_report"](bad)
+
+
 class BatteryReports(unittest.TestCase):
     inventory = (b"cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=invalid "
                  b"LP0=missing SH0=present MC0=present ACV=present power=unknown pdc6=unchecked")

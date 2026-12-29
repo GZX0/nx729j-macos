@@ -187,6 +187,39 @@ def check_battery_kernel(kernel, mode="sample"):
                 "kernel lacks the online GPU pool policy fix. Omit --battery online for normal Wi-Fi")
 
 
+def check_online_defaults(kernel, menu):
+    """Verify the effective profile, including the XNU fallback absent from kern.bootargs."""
+    anchor = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
+    start = kernel.find(anchor)
+    require(start >= 0 and kernel.find(anchor, start + 1) < 0, "missing or ambiguous built-in arguments")
+    end = kernel.find(b"\0", start, start + 4096)
+    require(end > start, "unterminated built-in arguments")
+    def parse(tokens):
+        values = {}
+        for token in tokens.split():
+            key, _, value = token.partition("=")
+            require(key and key not in values, "ambiguous online arguments")
+            values[key] = value
+        return values
+    defaults = parse(kernel[start:end].decode("ascii"))
+    entries = [e["args"] for e in tomllib.loads(menu.decode("ascii"))["entry"]
+               if "nx-co=1" in e.get("args", "").split()]
+    require(len(entries) == 1, "expected one online entry")
+    explicit = parse(entries[0])
+    require("gpu-pool" not in explicit and defaults.get("gpu-pool") == "0",
+            "requires an unmodified disabled GPU pool default")
+    effective = {**defaults, **explicit}
+    blocked = set(("nx-batt-ps adsp-fw nx-lfw nx-kiwi nx-rails nx-acm nx-acm-preflight bluetooth "
+                   "nx-rsc-owner fingerprint keyboard backlight dp data-reset autoreset native-ufs-probe").split())
+    require(blocked.isdisjoint(effective), "conflicting built-in or menu arguments for online battery")
+    expected = parse("nx-co=1 adsp=2 battery=2 als=0 audio=0 wifi=5 nx-dma=1 nx-wcn-power=1 ethernet=1 "
+                     "native-ufs-root=1 native-ufs-coherent=0 data-persist=2 nx-touch=2 buttons=2 gpu-addon=1 "
+                     "usb=0 cam=0 cpufreq=0 cpufreq-boost=0 thermal=0 thermal-level=0 board-clock=0 "
+                     "platform-sleep=0 dpu-scanout=0 memory-outside=0 sheng-video=0 log=1 log-audio=1")
+    require(effective.get("nx-panel") in ("3", "4") and expected.items() <= effective.items(),
+            "online boot arguments fail Wi-Fi and ADSP admission")
+
+
 def battery_entry(record, mode):
     """Derive one opt-in test from the working large landscape profile."""
     require(mode in BATTERY_MODES, "unknown battery mode")
@@ -584,6 +617,8 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
     else:
         menu = edit_menu(menu, revision=revision, battery=battery, ssh_on_boot=ssh_on_boot,
                          native_hidpi=native_hidpi)
+    if battery == "online":
+        check_online_defaults(kernel, menu)
     print("source kernel SHA256", digest)
     kernel = prepare_kernel(raw, old, kernel, test_only, from_r5=from_r5)
     del old

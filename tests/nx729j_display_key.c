@@ -1,0 +1,121 @@
+// Run the full helper loop against a synthetic console, clock and kernel.
+#include <assert.h>
+#include <errno.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#define uid_t unsigned
+#define pid_t int
+#define stat mock_stat
+#define S_ISCHR(mode) ((mode) == 1)
+#undef CLOCK_MONOTONIC_RAW
+#define CLOCK_MONOTONIC_RAW 4
+#define clock_gettime_nsec_np mock_clock
+struct stat { unsigned st_uid, st_mode; };
+enum { Other = 1, Late = 2, Missing = 4, BadSize = 8, Denied = 16, FailSpawn = 32 };
+struct sample { uint32_t seq; int flags; };
+static const struct sample *samples;
+static unsigned count, index_read, uid = 501, effective = 501, actions, waits;
+static int flags;
+static uint64_t now;
+#define getuid() uid_for_test()
+#define geteuid() effective
+static unsigned uid_for_test(void) { return uid; }
+
+static int sysctlbyname(const char *name, void *data, size_t *len, void *newp, size_t n) {
+    assert(!strcmp(name, "kern.nxtaps") && *len == 4 && !newp && !n);
+    if (index_read == count) { errno = ENOENT; return -1; }
+    struct sample s = samples[index_read++];
+    flags = s.flags;
+    if (flags & Missing) { errno = ENOTSUP; return -1; }
+    if (flags & Denied) { errno = EACCES; return -1; }
+    if (flags & Late) now += 700000000ull;
+    if (flags & BadSize) *len = 1;
+    memcpy(data, &s.seq, *len);
+    return 0;
+}
+
+static int stat(const char *path, struct stat *st) {
+    assert(!strcmp(path, "/dev/console"));
+    st->st_uid = (flags & Other) ? 502 : 501;
+    st->st_mode = 1;
+    return 0;
+}
+
+static uint64_t clock_gettime_nsec_np(int clock) {
+    assert(clock == CLOCK_MONOTONIC_RAW);
+    return now;
+}
+
+#define nanosleep mock_nanosleep
+static int nanosleep(const struct timespec *duration, struct timespec *unused) {
+    (void)unused;
+    long ns = duration->tv_nsec;
+    assert(!duration->tv_sec && (ns == 150000000 || ns == 100000000 || ns == 50000000));
+    now += ns;
+    return 0;
+}
+
+static int posix_spawn(int *pid, char *path, void *a, void *b, char **args, char **env) {
+    assert(!strcmp(path, "/usr/bin/pmset") && !strcmp(args[0], path));
+    assert(!strcmp(args[1], "displaysleepnow") && !args[2] && !env[0] && !a && !b);
+    assert(uid == 501 && effective == uid && !(flags & Other));
+    ++actions;
+    *pid = 12;
+    return (flags & FailSpawn) ? EIO : 0;
+}
+
+static int waitpid(int pid, int *status, int options) {
+    assert(pid == 12 && !status && !options);
+    ++waits;
+    return pid;
+}
+
+#define main agent
+#include "DisplayKey.inc"
+#undef main
+
+static int run(const struct sample *s, unsigned len, char *arg) {
+    char *args[] = {"agent", arg, NULL};
+    samples = s;
+    count = len;
+    index_read = actions = waits = 0;
+    now = 0;
+    return agent(arg ? 2 : 1, args);
+}
+
+#define RUN(...) run((struct sample[]){__VA_ARGS__}, \
+                     sizeof((struct sample[]){__VA_ARGS__}) / sizeof(struct sample), NULL)
+#define S(n) {n, 0}
+
+int main(void) {
+    const struct sample probe[] = {S(8), S(9), S(9)};
+    assert(!run(NULL, 0, NULL) && !actions && !now);
+    assert(!RUN({0, Missing}) && !actions && !now);
+    assert(!run(NULL, 0, "--check") && !actions && !now);
+    assert(!run(probe, 3, "--check") && index_read == 1 && !actions && !now);
+    assert(run(probe, 3, "--sleep") && !index_read);
+    assert(RUN({1, BadSize}) && !actions);
+    assert(RUN({1, Denied}) && !actions);
+    uid = effective = 0;
+    assert(run(probe, 3, NULL) && !index_read);
+    uid = 501;
+    assert(run(probe, 3, NULL) && !index_read);
+    effective = uid;
+
+    assert(!RUN(S(7), S(7), S(0), S(7), S(6), S(6)) && !actions && now == 900000000);
+    assert(!RUN(S(0), S(1), S(1), S(1), S(2), S(2)) && actions == 2 && waits == 2);
+    assert(now == 600000000);
+    assert(!RUN(S(UINT32_MAX), S(0), S(1), S(1)) && actions == 1);
+    assert(!RUN(S(0), S(1), S(0), S(1), S(1)) && !actions);
+    assert(!RUN(S(0), S(1), S(2), S(2), S(2)) && actions == 1);
+    assert(!RUN(S(0), {1, Late}, S(1)) && !actions);
+    assert(!RUN(S(0), S(1), {1, Late}, S(1)) && !actions);
+    assert(!RUN(S(0), {1, Other}, S(2), S(2)) && !actions);
+    assert(!RUN(S(0), S(1), {1, Other}, S(2), S(2)) && !actions);
+    assert(!RUN(S(0), S(1), {1, Denied}, S(1), S(1)) && !actions);
+    assert(!RUN(S(0), S(1), {1, FailSpawn}, S(1), S(1)) && actions == 1 && !waits);
+    return 0;
+}
