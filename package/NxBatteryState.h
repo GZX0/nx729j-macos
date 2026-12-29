@@ -26,7 +26,8 @@ struct Reading {
     // current as the tablet gauge does. Do not estimate remaining time.
     bool publishable() const {
         if (percent < 0 || percent > 100 || (usb != 0 && usb != 1) ||
-            status < 1 || status > 4 || uv < 1000 || ua == INT32_MIN || deciC == INT32_MIN)
+            status < 1 || status > 4 || uv < 1000 || uv == INT32_MAX ||
+            ua == INT32_MIN || ua == INT32_MAX || deciC == INT32_MIN || deciC == INT32_MAX)
             return false;
         // STATUS and CURRENT_NOW come from separate GETs. A cable transition
         // can split them across two power states. Do not publish contradictory

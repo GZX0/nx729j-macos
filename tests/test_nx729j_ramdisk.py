@@ -69,7 +69,13 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
-        self.assertEqual(len(report["matched_modules"]), 12)
+        self.assertEqual(len(report["matched_modules"]), 13)
+        self.assertIn("qti_battery_charger", report["matched_modules"])
+        self.assertEqual(report["pmic_get"], {
+            "capacity_rounding": "nearest", "temperature_scale": 100, "usb_temperature": [50, 10],
+            "fields": {"cycles": [48, 15], "pmic_raw": [48, 32], "smb1_raw": [48, 33],
+                       "smb2_raw": [48, 34], "series_delta_raw": [48, 35],
+                       "usb_present": [50, 15], "usb_type_raw": [50, 11]}})
         self.assertIn("bcl_pmic5", report["matched_modules"])
         self.assertEqual(report["bcl"], {"ibat_ua_per_code": [78127, 93753],
                                           "vbat_uv_per_code": 49827, "threshold_major": 4})

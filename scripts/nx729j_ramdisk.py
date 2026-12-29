@@ -10,6 +10,7 @@ import struct
 
 
 MODULES = {
+    "qti_battery_charger": "af3dc1324c1732569b4a8d7f3dcd39b7481af4778d3d4176f5fe8d93df9e31bd",
     "bcl_pmic5": "02b3326d68a7b3fe1d30406cb99aa4fc655842ae56cde64cc67c3be2306b4064",
     "qcom-pdc": "720c185c8be0114a9aa2d422e0dd9e45902bc7db14723d1910463b7159d62a75",
     "socinfo": "28beb4209cddb932d9b521190ffead5da6f8b9f2920f855bf14f379a667d41d2",
@@ -91,6 +92,49 @@ def selected(data):
     raise ValueError("too many archive entries")
 
 
+def power_profile(bc):
+    # Current A17 qti_battery_charger.ko only. Linux power_supply property
+    # numbers are the table VALUES. The PMIC GLINK property is the INDEX.
+    def u32(p):
+        return struct.unpack_from("<I", bc, p)[0]
+    def imm(p):
+        return u32(p) >> 5 & 65535
+    require((imm(0x521c), imm(0x5224), imm(0x5254), imm(0x5258)) == (36, 0x30, 16, 0x32),
+            "review battery and USB property counts and GET opcodes")
+    batt = struct.unpack_from("<36I", bc, 0x3be0)
+    usb = struct.unpack_from("<16I", bc, 0x3b38)
+    require(batt[:16] == (0, 2, 3, 1, 46, 0, 14, 12, 8, 17, 33, 34, 51, 6, 28, 7)
+            and usb[:11] == (4, 12, 8, 17, 16, 37, 0, 64, 0, 0, 51), "review supply property maps")
+    for fetch, length, reply in ((0xb24c, 0xb260, 0x6fa8), (0xb65c, 0xb674, 0x6e48)):
+        require(imm(fetch) == 32778 and imm(fetch+8) == 1 and imm(length) == 24
+                and u32(reply) == 0xf10062bf and u32(reply+8) == 0xb9401684
+                and u32(reply+12) == 0xb9400e83 and u32(reply+32) == 0xb9401288,
+                "review PMIC GET owner, length and reply fields")
+    # Branch table in battery_psy_get_prop selects a percentage rounded
+    # with +50 then /100, and both TEMP branches do signed rounding by 10.
+    targets = struct.unpack_from("<40i", bc, 0xbf8 + 0x234)
+    require((targets[46-33], targets[51-33]) == (0x38, 0x74)
+            and (u32(0xb2d8), u32(0xb2e0)) == (0x1100c908, 0xd365fd08)
+            and (imm(0xb2cc) | imm(0xb2d0) << 16) == 0x51eb851f
+            and (u32(0xb690), u32(0xb6a4), u32(0xb6a8), u32(0xb6c4)) ==
+                (0x7100ce9f, u32(0xb308), u32(0xb314), u32(0xb32c)), "review A17 capacity or TEMP scale")
+    # Each class attribute selects the index used for both GET and cache.
+    # Preserve the three private temperatures and series delta as raw data.
+    fields = {}
+    for label, start, expected, source, load in (
+            ("cycles", 0x7c5c, 15, 0x30, 0x74), ("pmic_raw", 0x7e6c, 32, 0x30, 0x74),
+            ("smb1_raw", 0x7dbc, 33, 0x30, 0x74), ("smb2_raw", 0x7d0c, 34, 0x30, 0x74),
+            ("series_delta_raw", 0x7bac, 35, 0x30, 0x74), ("usb_present", 0x8d78, 15, 0x32, 0x74),
+            ("usb_type_raw", 0x9ac0, 11, 0x32, 0x64)):
+        prop = imm(start+0x1c)
+        require(prop == expected and (u32(start+load) >> 10 & 4095) == prop and
+                u32(start+0x44) == (0xb9415409 if source == 0x30 else 0xb9418409),
+                "review A17 GET for " + label)
+        fields[label] = [source, prop]
+    return {"capacity_rounding": "nearest", "temperature_scale": 100, "usb_temperature": [0x32, 10],
+            "fields": fields}
+
+
 def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
@@ -140,6 +184,7 @@ def verify(files):
     require(hashlib.sha256(table).hexdigest() == TABLE_HASH and
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
     return {"matched_modules": sorted(files), "thermistor_table_sha256": TABLE_HASH,
+            "pmic_get": power_profile(files["qti_battery_charger"]),
             "bcl": {"ibat_ua_per_code": ibat, "vbat_uv_per_code": vbat, "threshold_major": 4},
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,

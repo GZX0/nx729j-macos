@@ -234,7 +234,7 @@ void sampleTests() {
     s.replyFromDsp(false, 10001);
     assert(s.gets == 1 && s.view().capacity == -1 && s.view().usbOnline == -1);
     s.replyFromDsp(false, 5099);
-    assert(s.gets == 2 && s.view().capacity == 50 && s.view().usbOnline == -1);
+    assert(s.gets == 2 && s.view().capacity == 51 && s.view().usbOnline == -1);
     s.replyFromDsp(true, 1);
     assert(s.view().phase == Sample::Complete && s.view().usbOnline == 1);
     s.now += Sample::validityMs;
@@ -397,7 +397,7 @@ struct Integration : Registry {
         property(7, 3980000); property(9, -120000); property(12, 2325);
         assert(live.report.phase == Sample::Complete);
         auto r = Reading::capture(live.report);
-        assert(r.publishable() && r.usb && !r.charging() && r.percent == 50);
+        assert(r.publishable() && r.usb && !r.charging() && r.percent == 51);
         assert(r.millivolts() == 3980 && r.milliamps() == -120 && r.deciC == 233);
         assert(r.fresh(r.sampledMs + Sample::validityMs - 1, Sample::validityMs).publishable());
         const auto old = r.fresh(r.sampledMs + Sample::validityMs, Sample::validityMs);
@@ -1561,7 +1561,7 @@ void integrationTests() {
     uint8_t reply[24] = {0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x30, 0, 0, 0, 4, 0, 0, 0, 0xeb, 0x13};
     assert(!qcom_glink_send(&s.remote, s.pmic, reply, sizeof reply));
     s.pump();
-    assert(s.gets == 2 && s.live.report.capacity == 50 && s.live.report.usbOnline == -1);
+    assert(s.gets == 2 && s.live.report.capacity == 51 && s.live.report.usbOnline == -1);
     reply[8] = 0x32; reply[12] = 0; reply[16] = 1; reply[17] = 0;
     assert(!qcom_glink_send(&s.remote, s.pmic, reply, sizeof reply));
     s.pump();
@@ -1619,7 +1619,7 @@ void periodicTests() {
                v.sampledMs == previous.sampledMs && v.usbOnline == previous.usbOnline);
         s.property(12, 2425);
         assert(s.gets == base + 6 && v.phase == Sample::Complete && s.messages == 1);
-        assert(v.capacity == 50 + int(round) && v.usbOnline == 1 && v.status == states[round]);
+        assert(v.capacity == 51 + int(round) && v.usbOnline == 1 && v.status == states[round]);
         assert(v.charging == (states[round] == 0 ? -1 : int(states[round] == 1)));
         assert(v.sampledMs == received && v.voltageUv == 4012000 + int(round) * 1000 &&
                v.currentUa == -123456 && v.temperatureDeciC == 243);
@@ -1641,7 +1641,7 @@ void periodicTests() {
         const uint8_t ids[] = {4, 0, 0, 7, 9, 12};
         const int32_t values[] = {4100, 0, 2, 4010000, 430000, -50};
         for (unsigned j = 0; j < i; ++j) stalled.property(ids[j], values[j], j == 1);
-        assert(stalled.gets == 7 + i && stalled.live.report.capacity == 50);
+        assert(stalled.gets == 7 + i && stalled.live.report.capacity == 51);
         tick += Sample::requestMs;
         stalled.property(ids[i], values[i], i == 1);
         withdrawn(stalled);

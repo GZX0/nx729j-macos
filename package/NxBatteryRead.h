@@ -51,7 +51,8 @@ inline bool request(Query query, uint8_t *out, size_t length) {
 }
 
 // Match the pending GET. Capacity is in hundredths of a percent on the
-// wire. Linux truncates to whole percent and treats USB online as a bool.
+// wire. NX729J A17 qti_battery_charger.ko battery_psy_get_prop rounds
+// to nearest percent. Keep the charge state independent of rounding.
 // USB presence alone does not establish that the battery is charging.
 inline bool reply(Query pending, const uint8_t *data, size_t length, uint32_t *value) {
     detail::Property p;
@@ -63,9 +64,12 @@ inline bool reply(Query pending, const uint8_t *data, size_t length, uint32_t *v
     switch (pending) {
         case Query::Capacity:
             if (raw > 10000) return false;
-            *value = raw / 100;
+            *value = (raw + 50) / 100;
             break;
-        case Query::UsbOnline: *value = uint32_t(raw != 0); break;
+        case Query::UsbOnline:
+            if (raw >= INT32_MAX) return false;
+            *value = uint32_t(raw != 0);
+            break;
         case Query::UsbVoltage:
             if (raw >= INT32_MAX) return false; // zero is valid on an empty port
             *value = raw;
@@ -79,18 +83,18 @@ inline bool reply(Query pending, const uint8_t *data, size_t length, uint32_t *v
             *value = raw;
             break;
         case Query::Voltage:
-            if (!raw || raw > INT32_MAX) return false;
+            if (!raw || raw >= INT32_MAX) return false;
             *value = raw; // microvolts
             break;
         case Query::Current:
-            if (raw == uint32_t(INT32_MIN)) return false;
+            if (raw == uint32_t(INT32_MIN) || raw == INT32_MAX) return false;
             *value = raw; // signed microamps, retain the firmware's polarity
             break;
         case Query::Temperature: {
             // Signed hundredths of a degree to tenths, nearest as in
             // qcom_battmgr. Exclude the unavailable sentinel and widen
             // before rounding to avoid overflowing a signed word.
-            if (raw == uint32_t(INT32_MIN)) return false;
+            if (raw == uint32_t(INT32_MIN) || raw == INT32_MAX) return false;
             const int64_t t = int32_t(raw);
             *value = uint32_t((t + (t < 0 ? -5 : 5)) / 10);
             break;

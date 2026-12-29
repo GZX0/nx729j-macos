@@ -86,6 +86,10 @@ void detailMessages() {
         memset(response + 16, 0, 4);
         response[19] = 0x80;
         reject(example.query, response, sizeof response);
+        memset(response+16, 0xff, 4);
+        response[19] = 0x7f;
+        reject(example.query, response, sizeof response);
+        memset(response+16, 0, 4);
         if (usb) {
             memset(response+16, 0xff, 4);
             if (example.query == Query::UsbVoltage) reject(example.query, response, sizeof response);
@@ -222,7 +226,7 @@ void passiveAltMode() {
     pair.send(wire);
     assert(!strcmp(alt.state(19), "usb") && !alt.svid && !alt.hpd && !alt.pin);
     pair.send(usbReply);
-    assert(pair.probe.capacity == 50 && pair.probe.online == 1 && pair.dsp.rx_data == 2);
+    assert(pair.probe.capacity == 51 && pair.probe.online == 1 && pair.dsp.rx_data == 2);
     pair.close();
     assert(!alt.listening && !alt.fresh(19) && !strcmp(alt.state(19), "offline"));
 }
@@ -342,11 +346,11 @@ void exchange(bool online) {
     pair.send(bad);
     assert(!pair.gotUsb && pair.probe.capacity == -1 && pair.probe.online == -1);
     pair.send(capacityReply);
-    assert(pair.probe.capacity == 50 && pair.gotUsb && pair.probe.online == -1);
+    assert(pair.probe.capacity == 51 && pair.gotUsb && pair.probe.online == -1);
     memcpy(bad, capacityReply, bytes);
     bad[16] = bad[17] = 0;
     pair.send(bad);  // A late capacity reply cannot replace a completed sample.
-    assert(pair.probe.capacity == 50 && pair.probe.online == -1);
+    assert(pair.probe.capacity == 51 && pair.probe.online == -1);
     uint8_t usb[24];
     memcpy(usb, usbReply, bytes);
     usb[16] = uint8_t(online);
@@ -354,7 +358,7 @@ void exchange(bool online) {
     usb[16] ^= 1;
     pair.send(usb);
     pair.run(256);
-    assert(pair.probe.capacity == 50 && pair.probe.online == int(online));
+    assert(pair.probe.capacity == 51 && pair.probe.online == int(online));
     assert(pair.dsp.rx_data == 2);
 }
 
@@ -374,7 +378,7 @@ void interrupted() {
     assert(silent.dsp.rx_data == 1 && silent.probe.capacity == -1 && silent.probe.online == -1);
     silent.send(capacityReply);
     silent.run(256);
-    assert(silent.dsp.rx_data == 2 && silent.probe.capacity == 50 && silent.probe.online == -1);
+    assert(silent.dsp.rx_data == 2 && silent.probe.capacity == 51 && silent.probe.online == -1);
     silent.close();
     silent.run();
     silent.send(usbReply);
@@ -399,13 +403,13 @@ void interrupted() {
     assert(delayed.gotCapacity && delayed.dsp.rx_data == 1);
     delayed.send(capacityReply);
     delayed.send(usbReply);
-    assert(delayed.dsp.rx_data == 2 && delayed.probe.capacity == 50 && delayed.probe.online == 1);
+    assert(delayed.dsp.rx_data == 2 && delayed.probe.capacity == 51 && delayed.probe.online == 1);
 }
 }  // namespace
 
 int main() {
     using namespace nx_battery;
-    check(Query::Capacity, capacityGet, capacityReply, 50);  // 50.99%, truncated.
+    check(Query::Capacity, capacityGet, capacityReply, 51);  // 50.99%, rounded as in A17.
     check(Query::UsbOnline, usbGet, usbReply, 1);
     detailMessages();
     uint8_t message[24];
@@ -414,17 +418,24 @@ int main() {
     for (unsigned raw = 0; raw <= 10000; ++raw) {
         message[16] = uint8_t(raw);
         message[17] = uint8_t(raw >> 8);
-        assert(reply(Query::Capacity, message, bytes, &value) && value == raw / 100);
+        assert(reply(Query::Capacity, message, bytes, &value) && value == raw / 100 + (raw % 100 >= 50));
     }
-    ++message[16];  // 100.01% must fail before truncation.
+    ++message[16];  // 100.01% must fail before rounding.
     reject(Query::Capacity, message, bytes);
     memset(message + 16, 0xff, 4);
     reject(Query::Capacity, message, bytes);
     memcpy(message, usbReply, bytes);
     message[16] = 0;
     assert(reply(Query::UsbOnline, message, bytes, &value) && value == 0);
-    message[19] = 0x80;
+    message[16] = 2;
     assert(reply(Query::UsbOnline, message, bytes, &value) && value == 1);
+    message[16] = 0;
+    message[19] = 0x80;
+    reject(Query::UsbOnline, message, bytes);
+    memset(message+16, 0xff, 4);
+    reject(Query::UsbOnline, message, bytes);
+    message[19] = 0x7f;
+    reject(Query::UsbOnline, message, bytes);
     exchange(false);
     exchange(true);
     passiveAltMode();

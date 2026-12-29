@@ -660,7 +660,7 @@ sh /var/ngpu/rm8
 
 [0a7f893](https://github.com/GZX0/nx729j-macos/commit/0a7f89383d07e0b7f27bdc6378446ef6c8cc1b25) 的电量探测代码晚于上述横屏版。参考 [NX729J Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109)、[该机型补丁](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/patches/0003-power-supply-qcom_battmgr-nx729j-bypass-charging.patch)及 [Linux 6.18.66 的 SM8550 电池驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/supply/qcom_battmgr.c)。平板的电池服务会配置充电电流、热管理等参数。新版 NX729J 的 macOS 构建给 `AdspProbe` 和 `BatteryProbe` 同时定义 `NX729J_ADSP`，跳过平板电池服务。
 
-[一次性采样](../package/NxBatteryProbe.h)要求显式选择 `adsp=2` 和 `battery=1`，现有横屏菜单没有这个组合。启动 ADSP 本身会改变硬件状态，仍需独立验证。GLINK 上的采样只被动接收 `PMIC_RTR_ADSP_APPS` 通道打开事件。电池读数有效后才发出 USB 在线查询。[消息检查](../package/NxBatteryRead.h)限定两种 GET，按 24 字节小端协议核对回复，电量按百分之一为单位并截断到整数。断开后不重发，无回复时不等待或重试。没有充电设置、通知订阅或电源服务发布。
+[一次性采样](../package/NxBatteryProbe.h)要求显式选择 `adsp=2` 和 `battery=1`，现有横屏菜单没有这个组合。启动 ADSP 本身会改变硬件状态，仍需独立验证。GLINK 上的采样只被动接收 `PMIC_RTR_ADSP_APPS` 通道打开事件。电池读数有效后才发出 USB 在线查询。[消息检查](../package/NxBatteryRead.h)对这两次 GET 按 24 字节小端协议核对回复。原先沿用 Linux 的整数截断，后续源码按红魔 A17 `qti_battery_charger.ko` 的 `battery_psy_get_prop` 先检查百分之一单位的原始值在 0 至 10000，再加 50 除以 100 取整数。只根据状态码 4 报告充满。断开后不重发，无回复时不等待或重试。没有充电设置、通知订阅或电源服务发布。
 
 `NXBAT registered=1` 表示已注册接收通道。`phase=3` 等待电量，`phase=5` 等待 USB 状态，`phase=6` 表示两项都有读数，`phase=7` 表示提前停止。读数为 -1 表示未知。USB 在线不能证明正在充电。[主机测试](../tests/nx729j_battery_host.cpp)用两端实际的 GLINK 实现和内存 FIFO 验证消息与断线行为，尚无红魔 DSP 的实测读数。
 
