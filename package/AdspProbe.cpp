@@ -1348,6 +1348,11 @@ struct NxAdspInventory {
             for (unsigned j = 0; j < i; ++j)
                 if (addresses[j] == addresses[i]) rc = result[j] = QcomRpmhCorrupt;
         }
+        // ACV may lack bandwidth scaling fields. Only a unique BCM
+        // address qualifies, and presence still says nothing about power.
+        constexpr unsigned acv = 6;
+        if (!result[acv] && !nx_wcn::uniqueBcmAddress(db, kCmdDbSize, addresses[acv]))
+            result[acv] = QcomRpmhCorrupt;
     }
     const char *status(unsigned i) const {
         if (!result[i]) return "present";

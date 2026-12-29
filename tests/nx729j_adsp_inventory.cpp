@@ -79,10 +79,65 @@ static void fixture() {
         put16(entry(i) + 20, i ? 8 : 0); // XO has no ARC level list.
         put16(entry(i) + 22, i * 8);
         if (i < 3) put16(aux(i) + 2, 128);
+        else if (i == 6) db[aux(i) + 6] = 1; // ACV fixture from ShengGmuVotesHostTests.c
         else { put32(aux(i), 1000); put16(aux(i) + 4, 16); } // zero high half of unit
     }
 }
+static void acvMetadata() {
+    NxAdspInventory inv{};
+    fixture();
+    const unsigned vcd = aux(6) + 6;
+    constexpr unsigned domains[] = {0, 1, 9, 10, 255};
+    for (unsigned id : domains) {
+        db[vcd] = uint8_t(id);
+        inv.inspect(db);
+        assert(inv.result[6] == (id < 10 ? QcomRpmhOk : QcomRpmhCorrupt));
+        assert(inv.admissionError() == (id < 10 ? 0 : -EINVAL));
+    }
+    fixture();
+    put32(aux(6), 1000); put16(aux(6) + 4, 16);
+    inv.inspect(db);
+    assert(!inv.admissionError()); // a populated scale is also legal
+    for (unsigned fault = 0; fault < 10; ++fault) {
+        fixture();
+        if (fault == 0) put16(entry(6) + 20, 0);
+        if (fault == 1) put16(entry(6) + 20, 7);
+        if (fault == 2) put16(entry(6) + 20, 9);
+        if (fault == 3) db[vcd + 1] = 1; // unknown layout
+        if (fault == 4) put32(entry(6) + 16, 0x5001a);
+        if (fault == 5) put32(entry(6) + 16, 0x40018);
+        if (fault == 6) put32(entry(6) + 16, 0);
+        if (fault == 7) {
+            // Move the entire BCM table. Only the ACV offset points past the reservation.
+            memcpy(db + 144 + 0xffff, db + aux(0), 7 * 8);
+            put16(28, 0xffff); put16(entry(6) + 22, 0xffff);
+        }
+        if (fault >= 8) {
+            put16(30, 5);
+            memcpy(db + entry(7), db + entry(6), 24);
+            if (fault == 8) memcpy(db + entry(7), "ALIAS", 5); // same address
+            else put32(entry(7) + 16, 0x50020); // same name
+        }
+        inv.inspect(db);
+        assert(inv.result[6] == QcomRpmhCorrupt && inv.admissionError() == -EINVAL);
+        for (unsigned i = 0; i < 6; ++i) assert(!inv.result[i]);
+    }
+    fixture();
+    db[entry(6) + 3] = 'X';
+    inv.inspect(db);
+    assert(inv.result[6] == QcomRpmhMissing && inv.admissionError() == -ENOENT);
+    assert(nx_wcn::checkEntry(db, sizeof db, "ACVX", nx_wcn::Bcm) == QcomRpmhCorrupt);
+    memcpy(db + entry(6), "SN7", 4);
+    assert(nx_wcn::checkEntry(db, sizeof db, "SN7", nx_wcn::Bcm) == QcomRpmhCorrupt);
+    fixture();
+    assert(nx_wcn::checkEntry(db, aux(6) + 7, "ACV", nx_wcn::Bcm) == QcomRpmhCorrupt);
+    for (unsigned i = 3; i < 6; ++i) memset(db + aux(i), 0, 6);
+    inv.inspect(db);
+    for (unsigned i = 3; i < 6; ++i) assert(inv.result[i] == QcomRpmhCorrupt);
+    assert(!inv.result[6] && inv.admissionError() == -EINVAL);
+}
 int main() {
+    acvMetadata();
     NxAdspInventory inv{};
     for (unsigned i = 0; i < 7; ++i) {
         fixture();

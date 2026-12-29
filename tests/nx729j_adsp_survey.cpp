@@ -565,6 +565,7 @@ static void onlineDatabase() {
         if (i == 0) continue; // bi_tcxo_div2 needs no voltage level list.
         put16(entry + 20, 8); put16(entry + 22, uint16_t(i * 8));
         if (i < 3) put16(aux + 2, 0x180);
+        else if (i == 6) aux[6] = 1; // ACV enable mask, zero unit/width
         else { put32(aux, 1000); put16(aux + 4, 16); }
     }
 }
@@ -619,7 +620,7 @@ static void onlineProfile() {
     assert(maps == 2 && releases == 1 && !claims && !native_adsp_stats[0]);
     // A previous good inventory must never authorize a handoff. Each
     // terminal failure leaves Wi-Fi alone and publishes the new report.
-    for (unsigned fault = 0; fault < 11; ++fault) {
+    for (unsigned fault = 0; fault < 12; ++fault) {
         onlineDatabase();
         uint8_t *xo = dbBytes + 144;
         if (fault < 7) xo[24 * fault] = 'z'; // missing individual dependency
@@ -627,12 +628,14 @@ static void onlineProfile() {
         if (fault == 8) put32(xo + 16, 0x30004); // XO aliases LCX
         if (fault == 9) memcpy(xo + 24, xo, 24); // repeated XO, missing LCX
         if (fault == 10) put16(dbBytes + 144 + 256 + 3 * 8 + 4, 0); // LP0 width
+        if (fault == 11) dbBytes[144 + 256 + 6 * 8 + 6] = 10; // invalid ACV VCD
         const int error = fault < 7 ? -ENOENT : -EINVAL;
         const unsigned count = maps;
         assert(nx_battery_request(1) == error && nx_battery_request(0) == 4);
         assert(native_adsp_stats[0] == -StRails && native_adsp_stats[1] == error);
         assert(nx_battery_request(1) == -EALREADY && nx_battery_db_text(report, sizeof report) > 0);
-        assert(strstr(report, fault < 7 ? "=missing" : fault == 10 ? "LP0=invalid" : "xo.lvl=invalid"));
+        assert(strstr(report, fault < 7 ? "=missing" : fault == 10 ? "LP0=invalid" :
+                             fault == 11 ? "ACV=invalid" : "xo.lvl=invalid"));
         assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
         assert(maps == count + 1 && releases == maps - (failAt ? 1 : 0));
         nxOnlineState = 0;
