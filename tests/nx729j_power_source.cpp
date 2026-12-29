@@ -120,6 +120,14 @@ int main() {
     nx_power_source_start();
     assert(ticks == 3 && !attached && !registrations && !notifications);
     ticks = 0; delayed = false;
+    // In the standalone profile, loss during attach must be handled just
+    // like the manual online profile, before the first powerd notification.
+    loseWhenAttaching = true;
+    nx_power_source_start();
+    assert(ticks == 4 && attached == 1 && !registrations && !notifications);
+    assert(withdrawals == 1 && releases == 1 && !classes);
+    ticks = attached = withdrawals = releases = 0;
+    loseWhenAttaching = false;
     nx_power_source_start();
     assert(ticks == 10 && attached == 1 && notifications == 3 && registrations == 1);
     assert(withdrawals == 1 && releases == 1);
@@ -142,7 +150,9 @@ int main() {
     }
     current.phase = 6; current.usb = 0;
     assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
-    current.usb = 1; age = Reading::maxAgeMs;
+    current.usb = 1; current.ua = -188000;
+    assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
+    current.ua = 38000; age = Reading::maxAgeMs;
     assert(nx_battery_publish(-1) == 0 && nx_battery_publish(1) == -EAGAIN);
     age = 0;
     assert(nx_battery_publish(0) == -EALREADY && nx_battery_publish(2) == -EINVAL);

@@ -339,13 +339,29 @@ struct Integration : Registry {
         assert(r.fresh(r.sampledMs + Sample::validityMs - 1, Sample::validityMs).publishable());
         const auto old = r.fresh(r.sampledMs + Sample::validityMs, Sample::validityMs);
         assert(!old.publishable() && old.phase == Sample::Expired && old.percent == -1 && old.usb == -1);
+        // The PMIC can keep USB online both while bypassing a full pack
+        // and while discharging. Validate the signed current independently.
+        r.ua = 0;
+        assert(r.publishable() && !r.charging() && r.milliamps() == 0);
+        r.status = 2; r.ua = -188000; r.uv = 8840000;
+        assert(r.publishable() && !r.charging() && r.milliamps() == -188);
+        r.status = 1;
+        assert(!r.publishable() && r.ua == -188000); // unplugged between GETs
+        r.ua = -1000;
+        assert(!r.publishable());
+        r.ua = -999;
+        assert(r.publishable() && r.milliamps() == 0);
+        r.status = 2; r.ua = 1000;
+        assert(!r.publishable());
+        r.ua = 999;
+        assert(r.publishable() && r.milliamps() == 0);
         r.status = 1; r.ua = 38000; r.uv = 8900000;
         assert(r.publishable() && r.charging() && r.milliamps() == 38 && r.millivolts() == 8900);
         r.usb = 0;
         assert(!r.publishable());
         r.status = 0;
         assert(!r.publishable());
-        r.status = 2; r.percent = 0;
+        r.status = 2; r.percent = 0; r.ua = -38000;
         assert(r.publishable() && !r.charging());
     }
 };

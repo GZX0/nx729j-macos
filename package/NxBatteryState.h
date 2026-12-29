@@ -25,9 +25,17 @@ struct Reading {
     // can report discharge with USB attached. Never invert the signed
     // current as the tablet gauge does. Do not estimate remaining time.
     bool publishable() const {
-        return percent >= 0 && percent <= 100 && (usb == 0 || usb == 1) &&
-               status >= 1 && status <= 4 && (status != 1 || usb == 1) &&
-               uv >= 1000 && ua != INT32_MIN && deciC != INT32_MIN;
+        if (percent < 0 || percent > 100 || (usb != 0 && usb != 1) ||
+            status < 1 || status > 4 || uv < 1000 || ua == INT32_MIN || deciC == INT32_MIN)
+            return false;
+        // STATUS and CURRENT_NOW come from separate GETs. A cable transition
+        // can split them across two power states. Do not publish contradictory
+        // directions at IOPMPowerSource's mA precision. Zero is inconclusive.
+        // NX729J: KFCheems/nx729j-mainline-linux@fcd3787, docs/
+        // BYPASS_CHARGING_REVERSE_ENG.md (USB online, -188/0/+38 mA).
+        if (status == 1) return usb == 1 && milliamps() >= 0;
+        if (status == 2) return milliamps() <= 0;
+        return true;
     }
     bool charging() const { return status == 1; }
     int millivolts() const { return uv / 1000; }

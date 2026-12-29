@@ -104,13 +104,11 @@ static void nxPowerThread(void *manual, wait_result_t) {
             }
             // Class initialization and attachment may sleep. Resample to
             // avoid publishing a stale reading after a disconnect or timeout.
-            if (manual) {
-                const auto check = nx_battery_copy(&r);
-                if (check < last || check - last >= nx_battery::Reading::maxAgeMs ||
-                    r.sampledMs < last || !r.publishable() ||
-                    !nx_publish::change(nx_publish::Starting, nx_publish::Live)) break;
-                last = r.sampledMs;
-            }
+            const auto check = nx_battery_copy(&r);
+            if (check < last || check - last >= nx_battery::Reading::maxAgeMs ||
+                r.sampledMs < last || r.sampledMs > check || !r.publishable() ||
+                (manual && !nx_publish::change(nx_publish::Starting, nx_publish::Live))) break;
+            last = r.sampledMs;
             source->apply(r);
             source->registerService();
         } else source->apply(r);
