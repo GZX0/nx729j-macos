@@ -164,7 +164,13 @@ void pin(unsigned gpio,uint32_t cfg,int output=-1) {
     native_bluetooth_ibs[7]=native_bluetooth_ibs[7]+1;
     __atomic_store_n(&bt.rx_wake,1u,__ATOMIC_RELEASE);wake(nullptr);
 }
-void disarmRxWake(){bt.tlmm.va[(kRx*4096+8)/4]&=~1u;bt.tlmm.va[(kRx*4096+12)/4]=0;pin(kRx,uartPinConfig(kRx,true));}
+void disarmRxWake() {
+#if !defined(NX729J_WCN) || !NX729J_WCN
+    bt.tlmm.va[(kRx*4096+8)/4]&=~1u;
+    bt.tlmm.va[(kRx*4096+12)/4]=0;
+    pin(kRx,uartPinConfig(kRx,true));
+#endif
+}
 bool serialClock(bool enabled) {
     if(!sm8550_geni_uart14_vote(bt.gcc.va+0x52010/4,enabled))return false;
     if(!enabled){bt.clocked=false;return true;}
@@ -236,6 +242,13 @@ int quiesce() {
     }
 }
 int clockVote(void *,bool enabled) {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // No shared TLMM summary handler on this board. Never arm/clear
+    // GPIO79 or claim to have a wake path. QBT keeps its clock vote on
+    // when clock(false) returns busy, and can still process in-band sleep.
+    if (!enabled) return -EBUSY;
+    return bt.clocked && !bt.gated ? 0 : -EIO;
+#else
     if(enabled) {
         if(!bt.gated)return 0;
         if(!serialClock(true))return -EIO;
@@ -255,6 +268,7 @@ int clockVote(void *,bool enabled) {
     bt.gated=true;
     if(!serialClock(false)){bt.gated=false;disarmRxWake();qbt_geni_resume(&bt.geni);return -EIO;}
     return 0;
+#endif
 }
 int setRate(void *,uint32_t baud) {
     int e=quiesce();if(e)return e;
@@ -719,6 +733,11 @@ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_
 #endif
 }
 extern "C" void sheng_bt_sleep_quiesce(void) {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // NX requires platform-sleep=0. Never enqueue the tablet's forced
+    // clock stop or park a worker without a qualified RX wake source.
+    return;
+#else
     if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;
     const uint32_t already = __atomic_exchange_n(&bt.sleep_requested, 1u, __ATOMIC_ACQ_REL);
     const uint32_t seq = already ? __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE)
@@ -728,6 +747,7 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
         if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
         IOSleep(5);
     }
+#endif
 }
 extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);

@@ -4,6 +4,7 @@ import argparse,hashlib,json,os,subprocess,sys
 from pathlib import Path
 p=argparse.ArgumentParser(description=__doc__)
 p.add_argument('component',type=Path);p.add_argument('output',type=Path);p.add_argument('--tree',type=Path,required=True)
+p.add_argument('--nx729j',type=Path,help='NX729J board sources for the macOS WCN7850 adapter')
 a=p.parse_args();component=a.component.resolve();tree=a.tree.resolve();out=a.output.resolve();out.mkdir(parents=True,exist_ok=True)
 subprocess.run([sys.executable,component/'tools/prepare-linux.py'],check=True)
 record=tree/'build/sheng-source-storage/BootDiagExport.command.json'
@@ -13,6 +14,9 @@ soc=tree/'kits/Sm8550Platform'
 # The front end the OS's bluetoothd uses: the UART.SK kernel control on iPadOS, the serial device /dev/cu.BLTH on macOS.
 front='src/qbt_tty.c' if os.environ.get('UNIXNU_XNU_TARGET')=='macosx' else 'src/qbt_transport.c'
 sources=[component/f for f in ('src/qbt_core.c','src/qbt_linux.c','src/qbt_geni.c',front,'out/linux/btqca.c')]
+if a.nx729j:
+    if front!='src/qbt_tty.c':p.error('NX729J requires the macOS UART front end')
+    sources.append(a.nx729j.resolve()/'NxBtCommand.c')
 sources += [soc/f for f in ('Sm8550GeniUart.c','Sm8550Gcc.c','Sm8550QupDma.c')]
 objects=[]
 for source in sources:
@@ -20,6 +24,8 @@ for source in sources:
     if '-MF' in cc:cc[cc.index('-MF')+1]=str(obj.with_suffix('.d'))
     cc += ['-I'+str(d) for d in (component/'include',component/'src',component/'shim',component/'out/linux',soc,tree/'kits/ArmSmmu4K')]
     cc += ['-Wno-sign-compare']
+    if a.nx729j and source==component/'src/qbt_linux.c':
+        cc += ['-Dqbt_command=nx_bt_command']
     (out/(source.stem+'.command.json')).write_text(json.dumps(cc,indent=2)+'\n')
     result=subprocess.run(cc,cwd=cwd,text=True,capture_output=True)
     (out/(source.stem+'.log')).write_text(result.stdout+result.stderr)

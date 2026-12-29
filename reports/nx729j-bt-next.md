@@ -80,3 +80,13 @@
 4. 原有版本解析器与补丁选择器共同验证 product 0x19、SoC 0x40170200 和 ROM 0x0200。握手不读取或下发文件，不查板号，也不进入 3.2 Mbaud。FC00/23 须等到后续补丁实际加载后执行。
 
 [内存测试](../tests/nx729j_bt_fifo.inc)覆盖 20 处分包边界和整包、接收长度 0 至 24、逐字节修改、逐次撤销权限和总线故障、超时和清理失败。主机测试通过。当前没有手机端的 FC00/19 回应，蓝牙扫描、配对和音频仍待适配。
+
+## WCN7850 引导联测
+
+在电脑上用 [QcaBluetooth 2e10ce0](https://github.com/UniXNU/QcaBluetooth/tree/2e10ce0cb3282d24ba511dc3ac11b9d108ec2073) 和其 [Linux 锁定文件](https://github.com/ianchb/sm8550-mainline/blob/1fb56e66091e71160d7c7f8e13b065d5b6ab8b8c/drivers/bluetooth/btqca.c) 运行完整引导。UART 和控制器使用[内存模拟](../tests/nx729j_bt_stack.cpp)。FAT、文件校验、板级回调、H4 重组、IBS、Linux 选择逻辑和分段下载均使用实际代码。源镜像为只读，改动仅在传输副本中。
+
+联测复现了一个兼容问题。Linux 的板号读取只检查最小长度，6 字节的异常回包也能通过，读取失败仍可能尝试通用文件。[红魔命令检查](../package/NxBtCommand.c)限制版本为 15 字节，校验 product、SoC、ROM 后才允许切速，板号回包必须恰好 5 字节并有对应的 A17 配置。未识别、超时和异常包都终止会话。构建脚本只在 NX 的 qbt_linux.c 引用处引入检查，保留原库和 Linux 源码。
+
+测试遍历 45 个合法板号、17 种分包、15 类故障、3 个未知板号和两处摘要读取失败。逐段检查 220428 字节补丁，验证 NVM 副本只按预期调整标签 17 和 27。模拟空闲后再次收发 HCI 命令并关闭。红魔没有平板的接收唤醒处理器，因此空闲时不写 GPIO79 唤醒寄存器、不关串口时钟，保留带内休眠。停用平台休眠入口。真正的睡眠与唤醒电流仍待实测。
+
+上述测试使用本地 `NX729J_BT_IMAGE` 和备好 `out/linux` 的 `QCA_BLUETOOTH_DIR`，运行 [test_nx729j_bt_stack.py](../tests/test_nx729j_bt_stack.py)。[启动路径](../package/BluetoothProbe.cpp)的红魔资源入口仍拒绝平板 DMA。未确认独占的 SE6、中断、供电和硬件版本前，不能认为实机已经接通 HCI、完成扫描或配对。

@@ -734,7 +734,8 @@ board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT /
                                                                 *(['--nx729j'] if MACOS else [])],
                                                                     text=True).splitlines() if line.startswith('OBJ ')]
 board_objects += [Path(line.split(' ', 1)[1]) for line in run(['python3', ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH,
-    board_dir / 'qca-bluetooth', '--tree', ROOT], text=True).splitlines() if line.startswith('OBJ ')]
+    board_dir / 'qca-bluetooth', '--tree', ROOT, *(['--nx729j', KITS] if MACOS else [])],
+    text=True).splitlines() if line.startswith('OBJ ')]
 input_objects += board_objects
 # USB device mode: the native SM8550 subclass of the original AppleUSBXDCI of this fileset.
 usb_abi = json.loads(Path(__file__).resolve().with_name(f'usb-xdci-{BUILD}.json').read_text())
@@ -1209,7 +1210,7 @@ if MACOS:
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h', 'NxSensorRoutes.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h', 'NxBatteryState.h', 'NxPowerSource.inc',
                                         'NxPowerSensors.h',
-                                        'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtStorage.h', 'NxBtSession.h', 'NxUartClock.h',
+                                        'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtCommand.c', 'NxBtStorage.h', 'NxBtSession.h', 'NxUartClock.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxAltMode.h', 'NxAltNotify.h',
                                         'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc', 'NxSensorRequest.h',

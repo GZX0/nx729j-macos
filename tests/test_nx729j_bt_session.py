@@ -52,10 +52,19 @@ struct Pins {
         return 1;
     }
 };
-struct { struct { Pins va; } tlmm; } bt;
-""" + function("int resources()") + "\n" + function("uint32_t linePins()") + """
+struct { struct { Pins va; } tlmm; bool clocked, gated; } bt;
+""" + function("int resources()") + "\n" + function("uint32_t linePins()") + "\n" + function(
+            "void disarmRxWake()") + "\n" + function("int clockVote(") + "\n" + function(
+            'extern "C" void sheng_bt_sleep_quiesce(void) {') + """
 int main() {
     assert(resources() == -ENOTSUP && !reads);
+    for (unsigned r=0;r<4;++r) {
+        bt.clocked=bool(r&1); bt.gated=bool(r&2);
+        disarmRxWake();
+        sheng_bt_sleep_quiesce();
+        assert(clockVote(nullptr,false)==-EBUSY && !reads);
+        assert(clockVote(nullptr,true)==(r==1?0:-EIO) && !reads);
+    }
     assert(linePins() == 31 && reads == 5);
 }
 """)
