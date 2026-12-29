@@ -32,6 +32,17 @@ struct Target {
 };
 struct Survey {
     static constexpr uint32_t client=0x5202;
+    // Eight client ports per manual round. Keep 0x5201 permanently
+    // separate for charger_pd. No port is ever reused on this boot.
+    static constexpr unsigned stride=16, rounds=16;
+    static_assert(client+(rounds-1)*stride+Count+1<QCOM_QRTR_PORT_CTRL);
+    static constexpr bool freePorts(const QcomQrtr &q,unsigned round) {
+        if (round>=rounds || q.local_count>QCOM_QRTR_MAX_LOCAL) return false;
+        const auto base=client+round*stride;
+        for (unsigned i=0;i<q.local_count;++i)
+            if (q.local[i].port>=base && q.local[i].port<=base+Count+1) return false;
+        return true;
+    }
     static constexpr uint64_t budgetMs=4000, replyMs=1000, ageMs=30000;
     enum Phase : unsigned { Offline, Idle, Running, Complete, Stopped };
     enum Error : unsigned { None, Unavailable, Link, Timeout, Refused, Invalid, WrongClient, Collision, Protection };
@@ -42,14 +53,36 @@ struct Survey {
         unsigned primary=0, eligible=0, incompatible=0, driKnown=0, dri=0;
         Model model[Count]{};
         uint64_t sampled=0;
+        unsigned round=0;
+        bool renewable=false;
+        bool canRenew(uint64_t now) const {
+            return renewable && phase==Complete && round<rounds-1 && now>=sampled && now-sampled>=ageMs;
+        }
         bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
         const char *state(uint64_t now) const {
             if (phase==Running && !sent) return "domain";
             return phase==Idle?"idle":phase==Running?"running":phase==Stopped?"failed":
-                   phase==Complete?(live(now)?"ready":"expired"):"offline";
+                   phase==Complete?(live(now)?"ready":canRenew(now)?"renew":"expired"):"offline";
         }
     } view{};
     bool running() const { return view.phase==Running; }
+    uint32_t localPort() const { return client+view.round*stride; }
+    void domainClosed(bool clean) {
+        view.renewable=clean && metadataClosed && view.phase==Complete && view.round<rounds-1;
+    }
+    // Check the old and new identities before discarding any state. Only
+    // the ADSP worker can start a new, explicitly requested round.
+    bool renew(const QcomQrtr &q,uint32_t node,uint64_t now) {
+        if (!view.canRenew(now)) return false;
+        Endpoint current{};
+        const auto next=view.round+1;
+        if (!current.find(q,node,localPort()) || !(current==peer) || !freePorts(q,next)) {
+            stop(Link); return false;
+        }
+        *this={};
+        view.round=next;
+        return true;
+    }
     void lostDomain() { if (bound) stop(Protection); }
     // Only the manual metadata port. All lookup requests opted out
     // of updates, and no stream uses this port. Never retry a close
@@ -59,8 +92,8 @@ struct Survey {
         if (!view.sent || retired || (view.phase!=Complete && view.phase!=Stopped)) return;
         retired=true;
         Endpoint current{};
-        if (!current.find(q,peer.node) || !(current==peer)) return;
-        (void)sendClient(q,client,0,nullptr,0,send);
+        if (!current.find(q,peer.node,localPort()) || !(current==peer)) return;
+        metadataClosed=sendClient(q,localPort(),0,nullptr,0,send)==QcomGlinkOk;
     }
     // Only the owner may consume this. Never put SUIDs in text or a sysctl.
     bool target(uint64_t now,unsigned kind,Target &out) const {
@@ -135,13 +168,17 @@ struct Survey {
               bool domainReady,Send send) {
         if (view.phase==Stopped) return view;
         Endpoint provider{};
-        if (!healthy || !router || !provider.find(*router,adspNode)) {
+        if (!healthy || !router || !provider.find(*router,adspNode,localPort())) {
             if (bound) stop(Link);
             else view={};
             return view;
         }
         if (bound && !(provider==peer)) { stop(Link); return view; }
-        if (view.phase==Complete) return view;
+        if (view.phase==Complete) {
+            if (now<last) stop(Timeout);
+            else last=now;
+            return view;
+        }
         if (!bound) {
             view.phase=Idle;
             // A lost scheduling window before submission has no side effects.
@@ -201,7 +238,7 @@ struct Survey {
         // The 4 s overall limit does not move. Start the per-reply timer
         // only after the FIFO accepted DATA. On Again there is no DATA
         // and no reply to match yet, so retry exactly the same transaction.
-        const int rc=sendClient(*router,client,peer.port,p.data,p.size,send);
+        const int rc=sendClient(*router,localPort(),peer.port,p.data,p.size,send);
         if (rc==QcomGlinkAgain) return view;
         if (rc!=QcomGlinkOk) { stop(Refused); return view; }
         ++view.sent;
@@ -217,13 +254,13 @@ private:
         bool operator==(const Endpoint &e) const {
             return node==e.node && port==e.port && instance==e.instance;
         }
-        bool find(const QcomQrtr &q,uint32_t expected) {
+        bool find(const QcomQrtr &q,uint32_t expected,uint32_t local) {
             if (!q.send || !q.hello_sent || !q.hello_received || q.remote_node!=expected ||
                 !expected || expected==q.local_node || expected==QCOM_QRTR_NODE_BROADCAST ||
                 // A saturated registry cannot rule out a second SSC that
                 // was dropped by the underlying fixed-size service table.
                 q.remote_count>=QCOM_QRTR_MAX_REMOTE || q.local_count>QCOM_QRTR_MAX_LOCAL) return false;
-            for (uint32_t i=0;i<q.local_count;++i) if (q.local[i].port==client) return false;
+            for (uint32_t i=0;i<q.local_count;++i) if (q.local[i].port==local) return false;
             for (uint32_t i=0;i<q.remote_count;++i) {
                 const auto &r=q.remote[i];
                 if (r.service!=QSH_SNS_CLIENT_SVC_ID) continue;
@@ -234,6 +271,7 @@ private:
         }
     } peer{};
     bool bound=false, waiting=false, attributes=false, reply=false, reported=false, identified=false, retired=false;
+    bool metadataClosed=false;
     unsigned index=0;
     uint64_t start=0,last=0,sentAt=0,clientId=0;
     Identity identity{};

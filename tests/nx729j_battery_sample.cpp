@@ -287,8 +287,9 @@ struct Integration : Registry {
     uint8_t storage[64] = {};
     unsigned messages = 0, gets = 0, mode;
     unsigned sensorsOpened=0, sensorsAck=0;
+    unsigned sensorRound=0;
     template<unsigned N> void notifySensor(const uint8_t (&frame)[N],unsigned source=21) {
-        assert(!qcom_qrtr_send_data(&dsp,source,1,0x5209,frame,N));
+        assert(!qcom_qrtr_send_data(&dsp,source,1,0x5209+sensorRound*16,frame,N));
     }
     void domainEvent(unsigned high,unsigned id=0x1234) {
         uint8_t frame[sizeof sensorEvent];
@@ -301,15 +302,15 @@ struct Integration : Registry {
     static void requestPd(void *ctx, QcomQrtr *, uint32_t local, uint32_t node, uint32_t port,
                           const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Integration *>(ctx);
-        if (port==0x5209) {
+        if (port==0x5209+s.sensorRound*16) {
             assert(local==21 && node==1 && s.mode==2 && length>=7 && !data[0]);
             if (data[3]==0x20) {
-                assert(!s.sensorsOpened && length==32 && data[5]==25 && data[1]==1 &&
+                assert(s.sensorsOpened==s.sensorRound && length==32 && data[5]==25 && data[1]==1 &&
                        !memcmp(data+7,listener+7,5) && data[12]==18 && !data[13] &&
                        !memcmp(data+14,"msm/adsp/sensor_pd",18));
                 ++s.sensorsOpened;
             } else {
-                assert(s.sensorsOpened==1 && length==33 && data[3]==0x23 && data[5]==26 &&
+                assert(s.sensorsOpened==s.sensorRound+1 && length==33 && data[3]==0x23 && data[5]==26 &&
                        data[7]==1 && data[8]==18 && !data[9] && !memcmp(data+10,"msm/adsp/sensor_pd",18) &&
                        data[28]==2 && data[29]==2 && !data[30] && data[31]==0x34 && data[32]==0x12);
                 ++s.sensorsAck;
@@ -470,11 +471,12 @@ struct SensorWire {
             const bool close=qsh_rd32(p+4)==QCOM_QRTR_DEL_CLIENT;
             if (close) assert(n>=44 && qsh_rd32(p+32)==QCOM_QRTR_DEL_CLIENT && qsh_rd32(p+36)==1);
             const auto port=qsh_rd32(p+(close?40:12));
-            if (port==0x5202 || port==0x5209) {
-                if (close) assert(++(port==0x5202?t.lookups:t.listeners)==1);
+            const auto round=fixture->sensorRound;
+            if (port==0x5202+16*round || port==0x5209+16*round) {
+                if (close) assert(++(port==0x5202+16*round?t.lookups:t.listeners)==1+round);
                 assert(!qcom_qrtr_receive(&fixture->dsp,p,n));
             } else {
-                assert(nx_qsh::Burst::client(port));
+                assert(nx_qsh::Burst::client(port,round));
                 t.sent.n=0; t.sent.add(p,n); ++trials;
             }
         };
@@ -895,6 +897,143 @@ static void sensorTrials() {
         assert(s.gets==6 && s.messages==1 && !s.inputs && !s.enables && trials==3);
     }
     nxBatteryLock=nullptr; mode=0; gClientCount=0;
+}
+
+// Use a new notifier, metadata and data port each round. Include actual
+// PMIC refreshes and inject old PD / metadata / sample traffic after renewal.
+static void sensorRenewal() {
+    using namespace fake_ssc;
+    nxBatteryLock=&guard; mode=3;
+    for (unsigned fault=0;fault<9;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxSensorsView={}; nxTrialView={}; nxTrialPending=0;
+        nxPanPending=nxPortPending=nxInputPending=nxSensorsPending=false;
+        SensorWire wire(s);
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
+        char text[512]{};
+        auto meta=[&](const char *prefix) {
+            assert(nx_sensors_text(text,sizeof text)>0);
+            if (strstr(text,prefix)!=text)
+                fprintf(stderr,"fault=%u round=%u expected %s, got %s\n",fault,s.sensorRound,prefix,text);
+            assert(strstr(text,prefix)==text);
+        };
+        s.notify(initialUp); s.complete();
+        s.host.remote_node=2;
+        struct Service { unsigned count=0; } peer;
+        auto discovery=[](void *ctx,QcomQrtr *,uint32_t p,uint32_t node,uint32_t src,
+                          const uint8_t *data,uint32_t n) {
+            auto &peer=*static_cast<Service *>(ctx);
+            assert(!guard.held && p==42 && node==1 && src==0x5202+16*fixture->sensorRound);
+            assert(n>=7 && qsh_rd16(data+1)==1+peer.count%7);
+            ++peer.count;
+        };
+        assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,&peer));
+        pump();
+        auto send=[&](const Bytes &b,unsigned dest) {
+            assert(!qcom_qrtr_send_data(&s.dsp,42,1,dest,b.data,b.n)); pump();
+        };
+        for (unsigned round=0;round<16;++round) {
+            s.sensorRound=round;
+            const auto base=0x5202+16*round;
+            assert(!nx_sensors_submit() && nx_sensors_submit()==-EBUSY);
+            meta("sensors=pending sent=0 err=0 window_ms=0");
+            pump();
+            if (round && fault==1) {
+                assert(s.sensorsOpened==1 && nxSensorsView.phase==NxSensors::Stopped);
+                assert(nx_sensors_submit()==-EIO); break;
+            }
+            assert(s.sensorsOpened==round+1 && nxSensorsView.round==round);
+            meta("sensors=domain");
+            if (round) {
+                // A late UP from the old notifier must not bypass registration.
+                assert(!qcom_qrtr_send_data(&s.dsp,21,1,base-16+7,initialUp,sizeof initialUp));
+                pump();
+                meta("sensors=domain");
+                assert(peer.count==round*7);
+            }
+            s.notifySensor(initialUp); pump();
+            assert(peer.count==round*7+1);
+            if (round) {
+                send(ack(1),base-16);
+                send(report(fake_ssc::lookup,768,names(0,999)),base-16);
+                assert(peer.count==round*7+1 && nxSensorsView.sent==1);
+            }
+            send(ack(1),base); send(report(fake_ssc::lookup,768,names(0,100+round)),base);
+            send(ack(2),base); send(report(100+round,128,props(0,true)),base);
+            for (unsigned k=1;k<6;++k) {
+                send(ack(2+k),base);
+                if (k==5 && fault==2) gClients[0].count=1;
+                send(report(fake_ssc::lookup,768,names(k,0)),base);
+                gClients[0].count=0;
+            }
+            assert(nxSensorsView.live(tick) && nxSensorsView.eligible==1 && nxSensorsView.sent==7);
+            assert(nx_trial_text(text,sizeof text)>0 && strstr(text,"sample=idle kind=0 tried=00 options=01"));
+            assert(!nx_trial_submit(1)); pump();
+            assert(nxTrialView.phase==NxTrial::Arming && qsh_rd32(wire.sent.data+12)==base+1);
+            if (round) {
+                send(ack(1),base-15);
+                send(report(99+round,1025,reading(0)),base-15);
+                assert(nxTrialView.phase==NxTrial::Arming && !nxTrialView.count);
+            }
+            send(ack(1),base+1);
+            send(report(100+round,1025,reading(0)),base+1);
+            assert(nxTrialView.phase==NxTrial::Stopping);
+            if (fault==3) { tick+=1000; pump(); }
+            else {
+                if (fault==4) gClientCount=0;
+                send(ack(2),base+1);
+                gClientCount=1;
+            }
+            if (fault==3) {
+                assert(nxTrialView.uncertain && nx_sensors_submit()==-EIO);
+            } else {
+                assert(nxTrialView.fresh(tick) && nxTrialView.stopped && nxTrialView.closed==(fault!=4));
+                assert(nx_trial_submit(1)==-EALREADY && nx_sensors_submit()==-EALREADY);
+            }
+            const auto when=nxSensorsView.sampled;
+            for (unsigned i=1;i<=3;++i) {
+                tick=when+i*10000;
+                if (i==3 && fault==5) gClients[0].count=1;
+                if (i==3 && fault==6) s.domainEvent(0x1f);
+                pump();
+                assert(s.gets==6+round*18+(i-1)*6+1 && nxSensorsView.round==round);
+                if (i==3) assert(!nxSensorsView.live(tick));
+                gClients[0].count=0;
+                s.complete(); pump();
+            }
+            assert(!nxSensorsView.live(tick) && s.sensorsOpened==round+1);
+            assert(nx_trial_text(text,sizeof text)>0 && !strstr(text,"data="));
+            if ((fault>=2 && fault<=6) || round==15) {
+                assert(!nxSensorsView.canRenew(tick));
+                meta("sensors=expired sent=7 err=0 window_ms=0");
+                assert(nx_sensors_submit()==(fault==3?-EIO:-EALREADY));
+                break;
+            }
+            meta("sensors=renew sent=7 err=0 window_ms=5000");
+            assert(nxSensorsView.canRenew(tick));
+            for (unsigned i=0;i<8;++i) pump();
+            assert(s.sensorsOpened==round+1 && peer.count==(round+1)*7);
+            if (fault==1) assert(!qcom_qrtr_add_service(&s.host,123,1,base+16+6,discovery,&peer));
+            if (fault==7) {
+                // A backwards clock also stops the parent PMIC session.
+                --tick; pump(); meta("sensors=offline sent=0 err=0 window_ms=0");
+                assert(!s.live.timed() && nx_sensors_submit()==-EAGAIN); break;
+            }
+            if (fault==8) {
+                assert(!nx_sensors_submit()); tick+=1000; pump();
+                meta("sensors=renew sent=7 err=0 window_ms=4000");
+                assert(s.sensorsOpened==round+1); break;
+            }
+        }
+    }
+    nxBatteryLock=nullptr; nxSensorsView={}; nxTrialView={}; mode=0; gClientCount=0;
 }
 
 static void inputs() {
@@ -1488,4 +1627,5 @@ int main() {
     bridge::test();
     bridge::sensors();
     bridge::sensorTrials();
+    bridge::sensorRenewal();
 }

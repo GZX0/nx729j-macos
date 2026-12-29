@@ -73,6 +73,13 @@ struct Session {
         const bool window = healthy && !burst.view.running() && sensorWindow(link, now, sensors.running());
         using Guard=nx_qsh::SensorDomain;
         using Survey=nx_qsh::Survey;
+        // Do not reuse any notifier, query or trial port. No timer can
+        // start a round. A failed close or uncertain stop blocks renewal.
+        if (requested && window && !sensorPd.active() && burst.clean() &&
+            sensors.renew(*router,pd.peerNode(),now)) {
+            sensorPd={};
+            burst={};
+        }
         bool up=false;
         if (sensorPd.active()) {
             if (!healthy) sensorPd.interrupt();
@@ -86,12 +93,13 @@ struct Session {
         // Bind only after the SSC endpoint and the full sampling window
         // were checked. The first SSC request must wait for sensor_pd UP.
         if (sensors.running() && !sensorPd.active() &&
-            !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now,nowSend))
+            !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now,nowSend,sensors.view.round))
             sensors.lostDomain();
         if (healthy) sensors.release(*router,nowSend);
         if (sensorPd.active() && (sensors.view.phase==Survey::Stopped ||
             (sensors.view.phase==Survey::Complete && !sensors.view.live(now)))) {
-            sensorPd.end(*router,nowSend);
+            const bool closed=sensorPd.end(*router,nowSend);
+            sensors.domainClosed(up && closed && burst.clean());
         }
         return sensors.view;
     }
@@ -211,15 +219,15 @@ private:
                         const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Session *>(ctx);
         if (s.router != q || !q->hello_received || !s.pd.peerPort()) return;
-        if (port == nx_qsh::SensorDomain::client) {
+        if (port == s.sensorPd.localPort()) {
             s.sensorPd.receive(s.clockMs(),node,from,data,length);
             return;
         }
-        if (port == nx_qsh::Survey::client) {
+        if (port == s.sensors.localPort()) {
             s.sensors.receive(s.clockMs(), node, from, data, length);
             return;
         }
-        if (nx_qsh::Burst::client(port)) {
+        if (nx_qsh::Burst::client(port,s.sensors.view.round)) {
             s.burst.receive(s.clockMs(), port, node, from, data, length);
             return;
         }

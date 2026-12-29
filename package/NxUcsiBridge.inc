@@ -98,9 +98,10 @@ static int nxManualSubmit(NxManual kind, unsigned trial=0) {
         }
     }
     else if (kind == NxManual::Sensors) {
-        if (nxSensorsView.phase == NxSensors::Stopped) rc = -EIO;
-        else if (nxSensorsView.phase == NxSensors::Complete) rc = -EALREADY;
-        else if (nxSensorsView.phase != NxSensors::Idle || !nxPortWindow(now)) rc = -EAGAIN;
+        const bool renew = nxSensorsView.canRenew(now);
+        if (nxSensorsView.phase == NxSensors::Stopped || nxTrialView.uncertain) rc = -EIO;
+        else if (nxSensorsView.phase == NxSensors::Complete && !renew) rc = -EALREADY;
+        else if ((!renew && nxSensorsView.phase != NxSensors::Idle) || !nxPortWindow(now)) rc = -EAGAIN;
         else {
             nxPortRequestedAt = now;
             nxSensorsPending = true;
@@ -143,7 +144,7 @@ extern "C" int nx_trial_text(char *buf, size_t size) {
     const auto now = nxBatteryClock();
     if (auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lock);
-        v = nxTrialView;
+        if (!nxSensorsPending && nxSensorsView.phase!=NxSensors::Running) v = nxTrialView;
         pending = nxTrialPending;
         online = nxSensorsView.live(now);
         if (!nxManualBusy(true)) {
@@ -175,12 +176,12 @@ extern "C" int nx_sensors_text(char *buf, size_t size) {
         IOLockLock(lock);
         v = nxSensorsView;
         pending = nxSensorsPending;
-        if (v.phase == NxSensors::Idle && !nxManualBusy(true)) window = nxPortWindow(now);
+        if ((v.phase == NxSensors::Idle || v.canRenew(now)) && !nxManualBusy(true)) window = nxPortWindow(now);
         IOLockUnlock(lock);
     }
     if (pending || !v.live(now))
         return snprintf(buf, size, "sensors=%s sent=%u err=%u window_ms=%u",
-                        pending ? "pending" : v.state(now), v.sent, unsigned(v.error), window);
+                        pending ? "pending" : v.state(now), pending ? 0u : v.sent, unsigned(v.error), window);
     using nx_qsh::modelName;
     static_assert(nx_qsh::Count == 6, "Update cached sensor format for new sensor types");
     return snprintf(buf, size,
@@ -254,7 +255,10 @@ static void nxPortService() {
     if (expiredPort) nxPortView = {nx_ucsi::View::Expired, nxPortView.generation};
     if (expiredInput) nxInputView = {NxInputView::Expired, nxInputView.generation};
     if (takePan) nxPanView.state = NxPan::Enabling;
-    if (takeSensors) nxSensorsView.phase = NxSensors::Running;
+    if (takeSensors) {
+        nxSensorsView = {};
+        nxSensorsView.phase = NxSensors::Running;
+    }
     if (newTrial) {
         const auto tried = nxTrialView.attempted;
         nxTrialView = {};

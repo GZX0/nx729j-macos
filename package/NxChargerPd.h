@@ -43,6 +43,7 @@ template<PdTarget target> struct PdListener {
     uint32_t peerNode() const { return node; }
     uint32_t peerPort() const { return port; }
     bool failed() const { return stopped; }
+    bool ackOutstanding() const { return ackPending; }
     void stop() { stopped = true; }
     unsigned outages() const { return losses; }
     bool ready(uint64_t now) {

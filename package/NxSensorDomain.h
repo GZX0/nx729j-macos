@@ -13,11 +13,12 @@ class SensorDomain final {
     bool opened=false, sent=false, online=false, retired=false, invalid=false;
     uint64_t start=0;
     unsigned notices=0;
+    uint32_t local=client;
     bool correctPeer(const QcomQrtr &q,uint32_t node,uint32_t port) const {
         if (!q.send || !q.hello_sent || !q.hello_received || q.remote_node!=node || !node ||
             node==q.local_node || node==QCOM_QRTR_NODE_BROADCAST || !port || port>=QCOM_QRTR_PORT_CTRL ||
             q.local_count>QCOM_QRTR_MAX_LOCAL || q.remote_count>=QCOM_QRTR_MAX_REMOTE) return false;
-        for (unsigned i=0;i<q.local_count;++i) if (q.local[i].port==client) return false;
+        for (unsigned i=0;i<q.local_count;++i) if (q.local[i].port==local) return false;
         unsigned count=0;
         for (unsigned i=0;i<q.remote_count;++i) {
             const auto &r=q.remote[i];
@@ -31,7 +32,7 @@ class SensorDomain final {
     // generic queue. Retry inside the original listener deadline.
     template<class Send>
     bool flush(const QcomQrtr &q,Send send) {
-        const int rc=sendClient(q,client,listener.peerPort(),pending.data,pending.length,send);
+        const int rc=sendClient(q,local,listener.peerPort(),pending.data,pending.length,send);
         if (rc==QcomGlinkAgain) return true;
         if (rc!=QcomGlinkOk) { invalid=true; return false; }
         sent=true;
@@ -41,14 +42,17 @@ class SensorDomain final {
 
 public:
     static constexpr uint32_t client=0x5209;
-    static_assert(client>=Burst::firstPort+Count);
+    static_assert(client==Burst::firstPort+Count && Survey::stride>=Count+2);
+    uint32_t localPort() const { return local; }
     enum State { Waiting, Up, Lost };
     bool active() const { return opened && !retired; }
     bool deferred() const { return active() && pending.length; }
     void interrupt() { invalid=true; retired=true; pending={}; listener.stop(); }
     template<class Send>
-    bool begin(const QcomQrtr &q,uint32_t node,uint32_t port,uint64_t now,Send send) {
-        if (opened || retired || invalid || !correctPeer(q,node,port)) return false;
+    bool begin(const QcomQrtr &q,uint32_t node,uint32_t port,uint64_t now,Send send,unsigned round=0) {
+        if (opened || retired || invalid || !Survey::freePorts(q,round)) return false;
+        local=client+round*Survey::stride;
+        if (!correctPeer(q,node,port)) return false;
         if (!listener.begin(q,2,2,1,now,pending) || listener.peerNode()!=node ||
             listener.peerPort()!=port) return false;
         start=now;
@@ -56,7 +60,7 @@ public:
         if (!flush(q,send)) { interrupt(); return false; }
         return true;
     }
-    // Handle only replies to 0x5209. Delivery is on the ADSP thread.
+    // Handle only replies to this round's sensor domain port.
     // Never enqueue an acknowledgement recursively from a data callback.
     void receive(uint64_t now,uint32_t node,uint32_t port,const uint8_t *p,uint32_t bytes) {
         if (!active() || invalid || node!=listener.peerNode() || port!=listener.peerPort()) return;
@@ -91,11 +95,12 @@ public:
     // The QRTR port is never reused. DEL_CLIENT is best effort and is not
     // a positive receipt for a stream disable or the notifier's shutdown.
     template<class Send>
-    void end(const QcomQrtr &q,Send send) {
+    bool end(const QcomQrtr &q,Send send) {
         const bool close=active() && sent && correctPeer(q,listener.peerNode(),listener.peerPort());
+        const bool clean=close && online && !invalid && !pending.length &&
+                         !listener.failed() && !listener.outages() && !listener.ackOutstanding();
         interrupt();
-        if (!close) return;
-        (void)sendClient(q,client,0,nullptr,0,send);
+        return close && sendClient(q,local,0,nullptr,0,send)==QcomGlinkOk && clean;
     }
 };
 } // namespace nx_qsh

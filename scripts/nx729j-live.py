@@ -538,7 +538,7 @@ def _sensor_report(data):
     """Fixed names only. Never echo SUIDs, unfiltered NAME attributes or partial reports."""
     error = "Unexpected SSC metadata. Raw output withheld."
     m = len(data) <= 320 and re.fullmatch(
-        rb"sensors=(offline|idle|pending|domain|running|ready|expired|failed) sent=([0-9]|1[0-2])"
+        rb"sensors=(offline|idle|pending|domain|running|ready|renew|expired|failed) sent=([0-9]|1[0-2])"
         rb" err=([0-8]) window_ms=(0|[1-9][0-9]{0,3})"
         rb"(?: done=3f present=([0-3][0-9a-f]) available=([0-3][0-9a-f])"
         rb" physical=([0-3][0-9a-f]) primary=([0-3][0-9a-f]) stream=([0-3][0-9a-f]) change=([0-3][0-9a-f])"
@@ -550,10 +550,10 @@ def _sensor_report(data):
         raise ValueError(error)
     state = m[1]
     sent, code, window = map(int, m.groups()[1:4])
-    if (window > 5000 or (window and state != b"idle") or
+    if (window > 5000 or (window and state not in (b"idle", b"renew")) or
             (state == b"failed") != bool(code) or (state == b"ready") != bool(m[5]) or
             (state in (b"offline", b"idle", b"pending", b"domain") and sent) or
-            (state == b"running" and not sent) or (state == b"expired" and sent < 6)):
+            (state == b"running" and not sent) or (state in (b"renew", b"expired") and sent < 6)):
         raise ValueError(error)
     if state == b"ready":
         present, available, physical, primary, stream, change = (int(v, 16) for v in m.groups()[4:10])

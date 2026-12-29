@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Manual SSC check. At most one bounded trial per kind, each on a distinct
+// Manual SSC check. At most one trial per kind and discovery round, on a distinct
 // QRTR port. No boot-time requests. Never queue an enable behind other work.
 #pragma once
 #include "NxSensorSample.h"
@@ -37,7 +37,11 @@ struct Burst {
             }
         }
     } view{};
-    static bool client(uint32_t p) { return p>=firstPort && p<firstPort+Count; }
+    static bool client(uint32_t p,unsigned round=0) {
+        const auto base=firstPort+round*Survey::stride;
+        return round<Survey::rounds && p>=base && p<base+Count;
+    }
+    bool clean() const { return !closeLost && !view.running() && !view.uncertain; }
     static unsigned options(const Survey::View &v,const View &b,uint64_t now) {
         if (b.running() || b.uncertain || !v.live(now) || now-v.sampled>=Survey::ageMs-budgetMs) return 0;
         return v.eligible & ~b.attempted;
@@ -52,13 +56,15 @@ struct Burst {
     void discard() {
         if (view.running() || view.uncertain) return;
         const auto tried=view.attempted;
+        const bool debt=closeLost;
         *this={};
+        closeLost=debt;
         view.attempted=tried;
     }
 
     // Called only by the ADSP router. Never transmit in this callback.
     void receive(uint64_t now,uint32_t to,uint32_t node,uint32_t port,const uint8_t *data,unsigned size) {
-        if (!view.running() || view.phase==Closing || to!=firstPort+target.kind ||
+        if (!view.running() || view.phase==Closing || to!=local ||
             node!=target.node || port!=target.port) return;
         if (!inTime(now)) return;
         Message m{};
@@ -102,10 +108,14 @@ struct Burst {
             Target found{};
             if (!survey.target(now,request-1,found) || found.node!=q->remote_node) return view;
             const auto prior=view.attempted;
+            const bool debt=closeLost;
             *this={};
+            closeLost=debt;
             target=found;
+            local=firstPort+survey.view.round*Survey::stride+target.kind;
             view.kind=target.kind;
             view.attempted=prior|(1u<<target.kind);
+            if (!Survey::freePorts(*q,survey.view.round)) { fail(Refused,false); return view; }
             since=last=now;
             // Non-zero means no DATA packet was transmitted.
             const int rc=write(*q,1,send);
@@ -114,7 +124,8 @@ struct Burst {
             view.uncertain=true;
             return view;
         }
-        if (target.node!=q->remote_node || !q->hello_received || !q->hello_sent) {
+        if (target.node!=q->remote_node || !q->hello_received || !q->hello_sent ||
+            local!=firstPort+survey.view.round*Survey::stride+target.kind) {
             interrupt();
             return view;
         }
@@ -142,6 +153,7 @@ struct Burst {
             const int rc=write(*q,0,send);
             if (rc==QcomGlinkAgain && now>=since && now-since<budgetMs) return view;
             view.closed=rc==0;
+            if (!view.closed) closeLost=true;
             if (!view.stopped || view.error || !samples.count || now<samples.received ||
                 now-samples.received>=ageMs) {
                 fail(view.error?view.error:StopUnknown,!view.stopped);
@@ -161,6 +173,8 @@ private:
     Samples samples{};
     uint64_t since=0, last=0, disableAt=0, id=0;
     bool identified=false;
+    uint32_t local=0;
+    bool closeLost=false;
     void fail(Error e,bool uncertain) {
         view.phase=Failed;
         view.error=e;
@@ -206,7 +220,7 @@ private:
             length=uint32_t(qsh_qmi_encode_sns_req(qmi,sizeof qmi,uint16_t(tx),pb,uint16_t(n)));
             if (!length) return QcomGlinkArgument;
         }
-        return sendClient(q,firstPort+target.kind,tx?target.port:0,tx?qmi:nullptr,length,send);
+        return sendClient(q,local,tx?target.port:0,tx?qmi:nullptr,length,send);
     }
 };
 } // namespace nx_qsh
