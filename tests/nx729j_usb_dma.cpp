@@ -1,54 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "NxUsbDma.h"
-#include <assert.h>
-
-using namespace nx_usb::dma;
-constexpr uint64_t dataPa = UINT64_C(0x880000000), rootPa = UINT64_C(0x890000000);
-constexpr uint64_t sentinel = UINT64_C(0xace01234bad00000);
-// Windows COFF limits alignas to 8192. Align within the backing arrays.
-template<class T>
-static T *aligned(T *base) {
-    return base + ((-reinterpret_cast<uintptr_t>(base)) & 0x3fff) / sizeof(T);
-}
-static uint8_t backing[0x24000];
-static uint64_t pool[4096];
-static uint8_t *const data = aligned(backing);
-static uint64_t *const tables = aligned(pool);
-static const Window window{data, 0x20000, tables, 0x4000};
-static constexpr Function console{1, false};
-
-constexpr uint32_t cap(unsigned in, unsigned out) {
-    return ((in + out) << 12) | (in << 18) | 5;
-}
-struct Owner {
-    Grant grant{{nx_usb::Halted, 0xa00, 0, 7, 3, 0x33310000, 0x2000, 0x408002,
-                 0, 0x400000, cap(8, 8)}, 1, 0x40, 9, 0x1011, true, true, true};
-    uint64_t dataBase = dataPa, tableBase = rootPa;
-    unsigned reads = 0, snapshots = 0, bad = 0, defect = 0;
-    Grant *second = nullptr;
-    bool snapshot(Grant &g) {
-        if (++snapshots == bad && defect == 1) return false;
-        g = second && snapshots == 2 ? *second : grant;
-        return true;
-    }
-    bool page(const void *ptr, Page &p) {
-        const unsigned pos = reads++ % 36;
-        const auto va = reinterpret_cast<uintptr_t>(ptr);
-        const uintptr_t first = reinterpret_cast<uintptr_t>(pos < 32 ? window.data :
-                                                            reinterpret_cast<uint8_t *>(window.tables));
-        const unsigned offset = (pos % 32) * 4096;
-        assert(va == first + offset);
-        p = {(pos < 32 ? dataBase : tableBase) + offset, true, true, true};
-        if (reads == bad) {
-            if (defect == 2) return false;
-            if (defect == 3) p.pinned = false;
-            if (defect == 4) p.dedicated = false;
-            if (defect == 5) p.wbInnerShareable = false;
-            if (defect == 6) p.pa += 4096;
-        }
-        return true;
-    }
-};
+#include "nx729j_usb_fixture.h"
 
 static void reject(Owner o, Status why, Window w = window, Function f = console) {
     for (uint64_t &x : pool) x = sentinel;

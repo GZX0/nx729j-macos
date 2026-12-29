@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "NxHub.h"
+#include "nx729j_usb_fixture.h"
+using namespace nx_usb::xhci;
+
+enum Fault { ok, missingLease, stale, tablet, tablesDamaged, notHalted, stuckStart, stuckStop,
+             overcurrent, unplugged, noPower, wrongSpeed, notU0, noReset, lostCsc, latePr,
+             lostWire, detach, otherOc, changedPort, fatal, oldCompletion, badSlot, badPointer,
+             badHigh, failed, timedOut, wrongEp, residual, eventData, shortData, wrongState,
+             notHub, wrongProtocol, wrongPacket, staleCycle, flood, badPort, droppedStore, crcrZero,
+             badLength, noConfig, staleRing, slowTrain, dropTraining };
+
+// The model publishes SID 0x40 using the same Wire ATOSNS fixture as
+// nx729j_usb_stream.cpp. Only the xHC side sees its separate 32 KiB view.
+struct Bus : WireIo {
+    static constexpr unsigned op=0x40, ir=0x820, db=0x1000, ext=0x2000;
+    static constexpr unsigned port1=op+0x400, port2=port1+16;
+    uint32_t regs[0x8000/4]{};
+    Area mem{data};
+    Config cfg{};
+    Fault fault;
+    unsigned selected, companion, speed, root, stride, requestedPads;
+    unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
+    unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
+    bool cable=true, running=false, active=false, usb3;
+    Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2)
+        : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
+        assert(build(*this,window,console,cfg)==Status::Ok);
+        Stream stream(static_cast<WireIo &>(*this));
+        assert(stream.attach({1,2},window,cfg,true));
+        assert(stream.state()==StreamState::Mapped);
+        if (fault==tablesDamaged) tables[1024+5]^=0x1000;
+        if (fault==tablet) at(0x804)=0x80000000;
+        if (fault==missingLease) lease=false;
+        if (fault==stale) cable=false;
+        root=(usb3!=reverse)?2:1;
+        selected=root==1?port1:port2;
+        companion=root==1?port2:port1;
+        reg(0)=0x01100040; reg(4)=0x02000110; reg(8)=pads<<27;
+        reg(16)=(ext<<14)|(ctx==64?4:0); reg(20)=db; reg(24)=0x800;
+        reg(ext)=0x02000402; reg(ext+4)=0x20425355; reg(ext+8)=0x101+reverse; reg(ext+12)=3;
+        reg(ext+16)=0x03100002; reg(ext+20)=0x20425355; reg(ext+24)=0x20000102-reverse;
+        reg(ext+28)=7; reg(ext+32)=0x00050134; reg(ext+36)=0x000a4135;
+        reg(op+4)=fault==notHalted?0:1; reg(op+8)=1;
+        reg(selected)=0x020201|(usb3?2|speed<<10:7<<5);
+        reg(companion)=0x20201;
+        if (fault==overcurrent) reg(selected)|=8;
+        if (fault==unplugged) reg(selected)&=~1u;
+        if (fault==noPower) reg(selected)&=~512u;
+        if (fault==notU0) reg(selected)|=3u<<5;
+        if (fault==slowTrain || fault==dropTraining) reg(selected)=0x2e0;
+        if (fault==wrongSpeed && usb3) reg(selected)=(reg(selected)&~0x3c00u)|(6u<<10);
+        if (fault==otherOc) reg(companion)|=1u<<20;
+    }
+    uint32_t &reg(unsigned off) { assert(!(off&3) && off<sizeof regs); return regs[off/4]; }
+    bool owned(Window w,const Config &c) {
+        if (++calls==lostAt) lease=false;
+        return lease && w.data==data && w.tables==tables && c.generation==1 && c.sid==0x40 &&
+               c.ttbr0==cfg.ttbr0 && c.dataPa==cfg.dataPa && at(0x804)==0x80000040 &&
+               at(0xc04)==2 && at(cb)==0xc01027 && !at(cb+0x58);
+    }
+    bool current(uint32_t gen,Link link) {
+        assert(lease);
+        if (++epochs==goneAt) cable=false;
+        return cable && gen==11 && (link==Link::Usb3)==usb3;
+    }
+    void delayUs(unsigned us) {
+        assert(lease && us && us<=10000);
+        elapsed+=us;
+        if ((fault==slowTrain || fault==dropTraining) && elapsed==12000)
+            reg(selected)=fault==dropTraining?0x2e0:0x020203|(speed<<10);
+        else if (fault==dropTraining && elapsed>=3000) reg(selected)=0x2e1;
+        assert(elapsed<1500000);
+    }
+    void fence() { ++barriers; }
+    bool load32(unsigned off,uint32_t &v) {
+        assert(lease && (cable || off==op || off==op+4));
+        v=reg(off);
+        if (off==op+0x18 && fault==crcrZero) v=0;
+        if (off==op+0x18 && v && fault==staleRing) v^=4096;
+        return ++nread!=badRead;
+    }
+    void push(unsigned a,unsigned b,unsigned c,unsigned d) {
+        assert(event<256);
+        const unsigned e=0x4000+16*event++;
+        assert(!mem.get(e+12));
+        mem.trb(e,a,b,c,d);
+    }
+    void checkLayout() {
+        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==1);
+        assert(reg(op+0x18)==0x90003001 && !reg(op+0x1c));
+        assert(reg(ir+8)==1 && reg(ir+16)==0x90000900 && reg(ir+24)==0x90004000);
+        assert(!reg(ir) && !reg(ir+20) && !reg(ir+28));
+        assert(mem.get(0)==(requestedPads?0x90000800u:0u) && !mem.get(4));
+        assert(mem.get(8)==0x90002000 && mem.get(0x900)==0x90004000 && mem.get(0x908)==256);
+        for (unsigned i=0;i<requestedPads;++i) {
+            assert(mem.get(0x800+8*i)==0x90007000+4096*i && !mem.get(0x804+8*i));
+            assert(!mem.get(0x7000+4096*i));
+        }
+        assert(!mem.get(0x1fffc) && !mem.get(0x400c) && !mem.get(0x500c));
+    }
+    void commandEvent() {
+        assert(bells==1 || bells==2 || bells==3 || bells==5);
+        const unsigned off=0x3000+16*(bells==5?3:bells-1);
+        const unsigned cmd=mem.get(off+12);
+        const unsigned type=(cmd>>10)&63;
+        assert((cmd&1) && !mem.get(off+4) && !mem.get(off+8));
+        assert(type==(bells==1?23: bells==2?9: bells==3?11:10));
+        assert((cmd>>24)==unsigned(bells>=3));
+        if (bells==2) assert(((cmd>>16)&31)==(usb3?7:3));
+        if (bells==3) {
+            assert(mem.get(off)==0x90001000 && !mem.get(inCtx) && mem.get(inCtx+4)==3);
+            const unsigned slot=inCtx+stride, ep=slot+stride;
+            assert(mem.get(slot)==((1u<<27)|(speed<<20)) && mem.get(slot+4)==(root<<16));
+            assert(mem.get(ep+4)==((usb3?512u:64u)<<16|38) && mem.get(ep+8)==0x90005001);
+            assert(!mem.get(ep+12) && mem.get(ep+16)==8);
+            mem.put(outCtx,mem.get(slot)); mem.put(outCtx+4,mem.get(slot+4));
+            mem.put(outCtx+12,fault==wrongState?1:0x10000001);
+            mem.put(outCtx+stride,1);
+            active=true;
+        } else assert(!mem.get(off));
+        if (bells==5) active=false;
+        if (bells==1) {
+            if (fault==fatal) reg(op+4)|=0x1000;
+            if (fault==lostWire) lease=false;
+            if (fault==detach) cable=false;
+            if (fault==changedPort) reg(selected)|=1u<<17;
+            if (fault==timedOut) return;
+            for (unsigned i=0; i<(fault==flood?5u:2u); ++i)
+                push((fault==badPort?3:i?root:3-root)<<24,0,1u<<24,(34<<10)|1);
+        }
+        const unsigned slot=fault==badSlot?2:unsigned(bells!=1);
+        push(0x90000000+off+(fault==oldCompletion && bells==2?-16:0),fault==badHigh,
+             (fault==failed?5u:1u)<<24,(slot<<24)|(33<<10)|unsigned(fault!=staleCycle));
+    }
+    void transferEvent() {
+        assert(bells==4 && active);
+        assert(mem.get(0x5000)==0x01000680 && mem.get(0x5004)==18u<<16);
+        assert(mem.get(0x5008)==8 && mem.get(0x500c)==0x30841);
+        assert(mem.get(0x5010)==0x90006000 && !mem.get(0x5014) && mem.get(0x5018)==18);
+        assert(mem.get(0x501c)==0x10c05 && mem.get(0x502c)==0x1021);
+        assert(!mem.get(0x5020) && !mem.get(0x5024) && !mem.get(0x5028));
+        mem.put(0x6000,usb3?0x03100112:0x02000112);
+        mem.put(0x6004,usb3?0x09030009:0x40010009);
+        data[0x6011]=1;
+        if (fault==notHub) data[0x6004]=8;
+        if (fault==wrongProtocol) data[0x6006]=usb3?1:3;
+        if (fault==wrongPacket) data[0x6007]=usb3?64:9;
+        if (fault==badLength) data[0x6000]=8;
+        if (fault==noConfig) data[0x6011]=0;
+        push(fault==badPointer?0x90020000:0x90005020,0,((fault==shortData?13u:1u)<<24) |
+             unsigned(fault==residual),0x01008001|((fault==wrongEp?2:1)<<16)|(fault==eventData?4:0));
+    }
+    bool store32(unsigned off,uint32_t v) {
+        assert(lease && (cable || (off==op && !v)));
+        assert(off!=companion && barriers);
+        const bool drop=++nwrite==badWrite;
+        if (off==op) {
+            assert(v<=1);
+            if (v) checkLayout();
+            running=v!=0;
+            reg(op+4)=v?(fault==stuckStart?1:0):(fault==stuckStop?0:1);
+        } else if (off==selected) {
+            assert(running && (v&512) && !(v&~0x2203f0u));
+            if (v&16) {
+                assert(!usb3 && !resets++ && elapsed>=100000 && !(v&0x220000));
+                reg(selected)=fault==noReset?0x211:0x200203|((fault==wrongSpeed?1:3)<<10);
+            } else if (v&0x20000) {
+                if (fault!=lostCsc) reg(selected)&=~0x20000u;
+            } else if (v&0x200000) {
+                assert(!usb3);
+                if (fault!=latePr) reg(selected)&=~0x200000u;
+            } else assert(false);
+            return !drop;
+        } else if (off==db || off==db+4) {
+            assert(running && ++bells<=5);
+            if (off==db) { assert(!v); commandEvent(); }
+            else { assert(v==1); transferEvent(); }
+            return !drop;
+        } else {
+            assert(off==op+0x38 || off==op+0x30 || off==op+0x34 || off==op+0x18 ||
+                   off==op+0x1c || off==ir+8 || off==ir+16 || off==ir+20 || off==ir+24 || off==ir+28);
+            if (off==ir+24 && running) { assert((v&8) && (v&~8u)==reg(off)+16); v&=~8u; }
+            if (off==op+0x30 && fault==droppedStore) return true;
+        }
+        reg(off)=v;
+        return !drop;
+    }
+    Report run() {
+        Probe probe(*this,window,cfg,11,usb3?Link::Usb3:Link::Usb2);
+        const Report r=probe.run();
+        const unsigned before=nread+nwrite;
+        assert(!probe.run().touched && before==nread+nwrite);
+        assert((!r.touched && !nwrite) || (r.halted && !running) || r.result==Result::Retain);
+        if (r.result!=Result::Hub && r.result!=Result::OtherDevice) assert(!r.linkMbps);
+        return r;
+    }
+};
+
+static void faults(unsigned id) {
+    const struct Case { Fault f; Result expected; } cases[]={
+        {missingLease,Result::Refused}, {stale,Result::Refused}, {tablet,Result::Refused},
+        {tablesDamaged,Result::Refused}, {notHalted,Result::Busy}, {stuckStart,Result::Timeout},
+        {stuckStop,Result::Retain}, {overcurrent,Result::Overcurrent}, {unplugged,Result::Port},
+        {noPower,Result::Port}, {wrongSpeed,Result::Speed}, {lostCsc,Result::Port},
+        {lostWire,Result::Retain}, {detach,Result::Changed}, {otherOc,Result::Overcurrent},
+        {changedPort,Result::Port}, {fatal,Result::Controller}, {oldCompletion,Result::Unexpected},
+        {badSlot,Result::Unexpected}, {badPointer,Result::Unexpected}, {badHigh,Result::Unexpected},
+        {failed,Result::Completion}, {timedOut,Result::Timeout}, {wrongEp,Result::Unexpected},
+        {residual,Result::Unexpected}, {eventData,Result::Unexpected}, {shortData,Result::Completion},
+        {wrongState,Result::Address}, {notHub,Result::OtherDevice}, {wrongProtocol,Result::Descriptor},
+        {wrongPacket,Result::Descriptor}, {staleCycle,Result::Timeout}, {flood,Result::Unexpected},
+        {badLength,Result::Descriptor}, {noConfig,Result::Descriptor}, {staleRing,Result::Busy},
+        {badPort,Result::Unexpected}, {droppedStore,Result::Busy}, {crcrZero,Result::Hub}
+    };
+    for (auto c:cases) {
+        Bus b(c.f,id);
+        const Report r=b.run();
+        assert(r.result==c.expected);
+        if (c.f==lostWire || c.f==stuckStop) assert(!r.halted && r.touched);
+    }
+    if (id==3) {
+        assert(Bus(noReset,id).run().result==Result::Timeout);
+        assert(Bus(latePr,id).run().result==Result::Port);
+    } else {
+        assert(Bus(notU0,id).run().result==Result::Port);
+        assert(Bus(slowTrain,id).run().result==Result::Hub);
+        assert(Bus(dropTraining,id).run().result==Result::Port);
+    }
+    {
+        Bus b(ok,id);
+        b.cfg.sctlr^=1;
+        assert(b.run().result==Result::Refused && !b.nwrite && !b.nread);
+    }
+    Bus good(ok,id);
+    assert(good.run().result==Result::Hub);
+    for (unsigned i=1;i<=good.nread;++i) {
+        Bus b(ok,id); b.badRead=i;
+        assert(b.run().result!=Result::Hub);
+    }
+    for (unsigned i=1;i<=good.nwrite;++i) {
+        Bus b(ok,id); b.badWrite=i;
+        assert(b.run().result!=Result::Hub);
+    }
+    for (unsigned i=1;i<=good.calls;++i) {
+        Bus b(ok,id); b.lostAt=i;
+        const auto r=b.run();
+        assert(r.result!=Result::Hub);
+        if (b.nwrite && !r.halted) assert(r.result==Result::Retain);
+    }
+    for (unsigned i=1;i<=good.epochs;++i) {
+        Bus b(ok,id); b.goneAt=i;
+        const auto r=b.run();
+        assert(r.result!=Result::Hub && (!b.nwrite || r.halted));
+    }
+}
+
+static void geometry() {
+    constexpr unsigned e=Bus::ext;
+    const struct Bad { unsigned offset, word; } bad[]={
+        {0,0x00960040}, {0,0x01000002}, {4,0x3010110}, {4,0x02000010}, {4,0x02000100},
+        {8,26u<<27}, {8,1u<<21}, {16,0}, {16,0x1fff0000}, {16,0x4000000}, {16,0x2000000},
+        {20,0x1001}, {20,0x7ffc}, {20,0x800}, {24,0x812}, {24,0x20}, {24,0xffffffe0},
+        {e,0x2000102}, {e,0x2000002}, {e,1}, {e+4,0}, {e+8,0x102}, {e+8,0x100},
+        {e+8,0x201}, {e+8,0x10000101}, {e+16,0x02000002}, {e+16,0x03211002},
+        {e+24,0x20000101}, {e+24,0x20000103}, {e+32,0x000a4135}, {e+36,0x00050134},
+        {e+36,0x000a4175}, {e+36,0x00144135}, {e+36,0x00058135}
+    };
+    for (auto x:bad) {
+        Bus b;
+        b.reg(x.offset)=x.word;
+        const auto r=b.run();
+        assert(!r.touched && !b.nwrite && r.result==Result::Geometry);
+    }
+    // Explicit and implicit speed tables. A USB 3.0 companion cannot
+    // justify accepting a 10 Gb/s Port Speed ID on its own.
+    for (unsigned n=0;n<4;++n) {
+        Bus b(ok,5);
+        b.reg(e+24)=0x102;
+        b.reg(e+16)=0x03000002|((n==3?0x20:n==2?0x10:n)<<16);
+        assert(b.run().result==(n?Result::Hub:Result::Speed));
+    }
+    for (unsigned id=3;id<=5;++id) {
+        Bus b(ok,id);
+        b.reg(e)=0x02000502;
+        b.reg(e+8)=0x10000101;
+        for (unsigned i=40;i>=20;i-=4) b.reg(e+i)=b.reg(e+i-4);
+        b.reg(e+16)=0x01e00023;
+        assert(b.run().result==Result::Hub);
+    }
+}
+
+int main() {
+    for (unsigned id=3;id<=5;++id) {
+        for (unsigned j=0;j<4;++j) for (unsigned n=0;n<=25;++n) {
+            Bus b(ok,id,j&1,j&2?32:64,n);
+            const auto r=b.run();
+            assert(r.result==Result::Hub && r.step==Step::Disable && r.halted);
+            assert(r.completions==5 && b.bells==5 && !b.active && b.resets==unsigned(id==3));
+            assert(r.linkMbps==(id==3?480u:id==4?5000u:10000u));
+        }
+        faults(id);
+    }
+    geometry();
+}

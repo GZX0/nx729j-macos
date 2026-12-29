@@ -38,6 +38,16 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 [DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。尚未在手机上订阅新事件、读取 EDID、执行链路训练或输出视频。下一轮应分别核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
 
+## 受限的 USB Hub 枚举
+
+红魔不是仅有 USB 2.0 的机型。HyperOS4 的 7 份基础树均为 `maximum-speed = "super-speed-plus"`，覆盖层 14 未降速。USB 2.0 经独立 eUSB2 路径，USB 3.x 经 0x088e8000 的 SM8550 QMP 与 DP 共用高速通道。USB 2.0 最小 Linux PE 的限制仅适用于那个启动配置。实际连接速度要看端口训练结果。
+
+[xHCI 布局与能力](../package/NxXhci.h)按 Supported Protocol 定位同一接口的两个根端口，支持反向编号、32/64 字节上下文、0 至 25 个 4 KiB 暂存页。按 [Linux 6.18.66](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/host/xhci-hub.c) 的速率表识别 480、5000、10000 Mbps。只接受单通道对称 USB 3 速率，拒绝未知或双通道模式。USB 2.0 仅对已确认供电且稳定连接的根端口发起复位。USB 3 只等硬件训练到 U0，不触发复位。
+
+[一次性探测](../package/NxHub.h)用 SID 0x40 的独立 128 KiB 映射，单插槽、单事件段、轮询，无中断。依次进行 No Op、Enable Slot、Address Device、读取 18 字节设备描述符、Disable Slot 和停机。校验返回指针、周期位、槽、端点、设备地址、包长、Hub 类和协议。只报告速率、完成数和结果。未发 SetConfiguration，未供电下游端口，未注册 AppleUSBXHCI。插入代次改变时只允许停机，控制器归属丢失时停止访问。停机不能确认时标为 Retain，仍须固定所有 DMA 页。
+
+这些路径目前只在[本地寄存器模拟](../tests/nx729j_usb_hub.cpp)中运行。模拟通过已有的 Wire SMMU 测试建立专用映射，并逐次注入读写失败、拔线和归属丢失。真机仍缺少供电、路由、控制器和受限 DMA 的完整授权与接管，未把测试入口暴露给启动参数。不能据此宣称 macOS 已能使用 Hub、键鼠或 U 盘。
+
 ## DP 与 HDMI 扩展坞选模
 
 覆盖层片段 24 和 36 的 DPTX0 位于 0xae90000，像素时钟上限均为 675000 kHz。两份 AUX_CFG0…9 的值与现有 QMP 表一致。硬件路径为 DP Alt Mode，经带转换芯片的扩展坞才是 HDMI 输出。
