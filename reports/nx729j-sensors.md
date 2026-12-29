@@ -101,7 +101,19 @@ SSH 工具同时支持旧格式。新格式逐一对照有效位、每组最高�
 - 7 个基础 DTB 和 29 个覆盖层中，红魔专用开关和风扇同时出现在索引 14。该覆盖层为 Kalama MTP，板号 0x10008，SoC 选择器包含 519 和 536 的 v1、v2。不能把其他基础树支持的全部 SoC 号都当成这台手机。
 - vendor_a 的 /etc/sensors/config 共有 66 个 JSON。注册配置版本为 31。核对全部 66 个文件及 sns_reg_config 的组合摘要，并额外检查 11 个核心文件的字段，包含两个 MTP 特有配置和默认服务选择器，不使用小米设备的 persist。
 - 表中总线号和中断号属于传感器子系统。不能据此在应用处理器上申请同号 GPIO、GIC 或 I²C。方向为供应商配置中的安装方向。收到已经转换到设备坐标系的样本时不得再次翻转。
-- `--sensors` 同时核对 vendor_a 里 `sscrpcd sensorspd` 与 `sensors.qti` 的启动声明和程序条目，及 modem.img 的六份服务声明。未执行 Android 程序。换安装包后需重验。手机上的分区内容仍以实机为准。
+- `--sensors` 同时核对 vendor_a 里 `sscrpcd sensorspd` 与 `sensors.qti` 的启动声明、8 个 ELF 和 modem.img 的六份服务声明。换安装包后需重验。手机上的分区内容仍以实机为准。
+
+### 监听器与数据服务
+
+对本机 A17 包的八个固定文件，先比对 EROFS 压缩索引、块数和大小，解压后再比对程序摘要、架构和所需库。只在内存里读取，不执行二进制文件，也不放宽普通配置文件的大小上限。[离线测试](../tests/test_nx729j_vendor.py)逐个替换八份索引，并损坏首尾数据块。索引不一致时会在访问数据块前停止。
+
+| 原厂端 | 同包证据 | 与移植的关系 |
+| --- | --- | --- |
+| sscrpcd | 在 0x1188 调用 stat，0x1194 选择库名。检查 `/sys/kernel/boot_slpi` 成功时加载 libssc_default_listener.so，依赖 libsdsprpc.so。失败时加载 libadsp_default_listener.so，依赖 libadsprpc.so | 两者都导出 adsp_default_listener_start。导出名不足以选定 DSP |
+| sensors.ssc.so | 直接通道的首次初始化在 0x345c8 检查相同节点，成功时使用 sdsp，失败时使用 adsp。两个目标都指定 sensorspd | 仅限原厂直接通道。不能把 XNU 缺少 Linux sysfs 文件视为可用性证明 |
+| sensors.qti 与 sensors.ssc.so | 均依赖 libssc.so。后者使用 libqmi_cci.so 和 libqmi_encdec.so | 发现传感器时仍需核对 QMI 服务、保护域和 registry，不会因为监听器存在而跳过检查 |
+
+上述路径按 `ssc_clients` 返回，`selected` 保持为空。新代码没有指定手机使用哪个监听器。
 
 | 配置候选 | 用途 | 总线类型与实例 | slave_config | I3C 字段 | 中断号 | 备注 |
 | --- | --- | --- | --- | --- | --- | --- |

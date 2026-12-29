@@ -60,6 +60,46 @@ class RetailSensors(unittest.TestCase):
             raise unittest.SkipTest("lz4 is required for vendor_a sensor files")
         cls.files = D["read_sensor_files"](IMAGE, D["REQUIRED"])
 
+    def test_ssc_elves_reject_wrong_map_and_bytes(self):
+        read = D["_ssc_elf"]
+        with IMAGE.open("rb") as f:
+            fs = D["Vendor"](D["Sparse"](f))
+            for bad in ("", "sscrpcd", "../bin/sscrpcd", "lib64/libcdsprpc.so", "bin/sscrpcd\x00"):
+                with self.assertRaises(ValueError):
+                    read(fs, bad)
+            self.assertEqual(len(D["SSC_ELFS"]), 8)
+            for path,(size, blocks, _, _, _) in D["SSC_ELFS"].items():
+                folder, file = path.encode().split(b"/")
+                nid = fs.entries(fs.entries(fs.root)[folder][0])[file][0]
+                # The original data- and directory-reader bounds remain unchanged.
+                with self.assertRaises(ValueError):
+                    fs.inode(nid, False)
+                raw = fs.raw
+                trace = []
+                fault = None
+                def observe(off,n):
+                    trace.append((off,n))
+                    block = raw(off,n)
+                    if len(trace) == fault:
+                        return block[:-1]+bytes([block[-1]^0x01]) if n != 4096 else bytes(n)
+                    return block
+                fs.raw = observe
+                data = read(fs,path)
+                self.assertEqual(len(data), size)
+                self.assertTrue(D["_ssc_needed"](data))
+                for damaged in (data[:64],data[:54]+bytes(4)+data[58:]):
+                    with self.assertRaises(ValueError):
+                        D["_ssc_needed"](damaged)
+                count = len(trace)
+                self.assertEqual([n for _,n in trace[-blocks:]], [4096]*blocks)
+                for fault in (count-blocks, count-blocks+1, count):
+                    trace.clear()
+                    with self.subTest(path=path, fault=fault), self.assertRaises(ValueError):
+                        read(fs,path)
+                    if fault == count-blocks:
+                        self.assertEqual(len(trace),fault)  # never follow a changed map
+                fs.raw = raw
+
     def test_accessory_headers_and_damage(self):
         files = D["accessory_files"](IMAGE)
         out = D["parse_accessories"](files)
@@ -145,6 +185,9 @@ class RetailSensors(unittest.TestCase):
         self.assertEqual(p["catalog"], {"verified_json":66, "version":31,
                                          "mtp_json_by_soc":{"519":51,"536":50}, "applied":False})
         self.assertEqual(p["listeners"], ["sscrpcd sensorspd", "sensors.qti"])
+        self.assertEqual(p["ssc_clients"], {
+            "verified_elf": 8, "boot_slpi_present": "sdsp", "boot_slpi_absent": "adsp",
+            "data_client": "libssc.so", "selected": None, "executed": False})
         self.assertEqual(p["domains"]["msm/adsp/sensor_pd"], {"instance":74, "services":["tms/servreg"]})
         files = D["read_domains"](MODEM)
         self.assertEqual(len(files), 6)

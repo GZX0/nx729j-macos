@@ -486,6 +486,157 @@ def _parse_profiles(files):
             "selected_motion_chip": None, "shared_irq_numbers": [18, 84]}
 
 
+# The eight reviewed ELFs use a different EROFS layout from registry JSON.
+# Pin decoded size, physical clusters, lead-in, index map and decoded bytes.
+# The mapping is checked BEFORE following even the first physical block.
+SSC_ELFS = {
+    "bin/sscrpcd": (15240, 1, 0,
+        "871454e93ac91af6c664c084d198c6426b90749d187f860fba256ade165a19f9",
+        "0b28f0fdcc5d0a55cb51e4dac9ac8ed12c89d21a801ffc730c8fcb4d693840b3"),
+    "bin/sensors.qti": (84440, 11, 6,
+        "c480c38c9aaed8c9081093d75010c0d3c1682436726a595a42115e43f9129571",
+        "a10b5e6995ffe9d12ba5fae79cdbb5c903d3b61ce93e24435bd9c35af48b7bbc"),
+    "lib64/libadsp_default_listener.so": (19512, 2, 2,
+        "430044918f879f31d0b258ef066404ac32cb7d46962ee87e450c45071a61a25e",
+        "75a9e9029c290ed16fc8e30b71140228da109a1b0c985436b8e205e3d4e6ca19"),
+    "lib64/libssc_default_listener.so": (19512, 2, 2,
+        "7e06d447f8ee34fbc3e44a8d9432d54ee348844b70ca91857c2b2ed94c37fa3c",
+        "953972c9150fa6764963eab208d3500969ca63fe568d96f3a69563740928b267"),
+    "lib64/libadsprpc.so": (442520, 64, 6,
+        "983503126c523763f14b50c32e9469e6efd221fb4e443c9d576154668d3f92d5",
+        "25bf6938ba91653ed0d5e341d6060ac8186a04397dfb0bdcbe5ec97fd05cd37c"),
+    "lib64/sensors.ssc.so": (622048, 86, 2,
+        "b800ca0bd3b4cd6e974c2aa9c455be010b08ae4f45d92d47a698e18009eff667",
+        "1f1979fc2201a69ec57f73fbc110d75db165743bbe20e3f362402c9b2e01dd84"),
+    "lib64/libsdsprpc.so": (442536, 64, 6,
+        "fd606558ec3c210146754f0ae0cb24e7f75e271befd993c82426b451d04d153d",
+        "c2c996532f391d115528f2358609c454ce9c4b72e6c2d39c46c9d8c13af6ed83"),
+    "lib64/libssc.so": (113392, 15, 2,
+        "4bef36dc655796c90c26d91ebbcb26f8c927643c072354e5eb5073173a220b8b",
+        "c4c39be0e5657b385199364f74af4c02fe8257b650986d439fdc07655466e6b4"),
+}
+
+
+def _ssc_elf(fs, path):
+    check(path in SSC_ELFS, "unreviewed sensor executable")
+    expected, count, lead, map_sha, elf_sha = SSC_ELFS[path]
+    folder, name = path.encode("ascii").split(b"/")
+    root, kind = fs.entries(fs.root).get(folder, (0, 0))
+    check(kind == 2, "missing sensor client directory")
+    nid, kind = fs.entries(root).get(name, (0, 0))
+    check(kind == 1, "missing sensor client")
+    off = fs.meta + 32 * nid
+    header = fs.raw(off, 64)
+    fmt, xattrs, mode, _, size, high, blocks = struct.unpack_from("<HHHHIII", header)
+    check(fmt in (6, 7) and stat.S_ISREG(mode) and size == expected and
+          (fmt == 6 or high == 0) and blocks == count, "changed sensor client inode")
+    inline = off + (64 if fmt & 1 else 32) + (12 + (xattrs - 1) * 4 if xattrs else 0)
+    head = (inline + 7) & ~7
+    total = (size + 4095) // 4096
+    packed = max(0, (total - lead) // 16 * 16)
+    check((-(head + 8) % 32) // 4 == lead, "unexpected sensor index alignment")
+    index = fs.raw(head, 8 + ((4*total - 2*packed + 7) & ~7))
+    check(index[:8] == b"\0\0\0\0\1\0\0\0" and hashlib.sha256(index).hexdigest() == map_sha,
+          "review changed sensor index map")
+    start = 1 + struct.unpack_from("<I", index, 12)[0]
+    span(start * 4096, blocks * 4096, fs.size)
+    heads = []
+    for i in range(total):
+        # 16 compact 14-bit records per group. The ends are two 16-bit
+        # records per group. The last four bytes of each group are a base.
+        if lead <= i < lead + packed:
+            pos = 8 + 4*lead + 2*(i - lead)
+            group, step, width = 32, 2, 14
+        else:
+            pos = 8 + 4*i - (2*packed if i >= lead + packed else 0)
+            group, step, width = 8, 4, 16
+        inner = (head + pos) % group
+        first = pos - inner
+        check(first >= 8 and first + group <= len(index), "invalid sensor index")
+        word = int.from_bytes(index[first:first+group-4], "little") >> (width * (inner // step))
+        tag = (word >> 12) & 3
+        check(tag != 3, "invalid sensor cluster")
+        logical = 4096*i + (word & 4095)
+        if tag != 2 and logical < size:
+            heads.append((logical, tag))
+    check(len(heads) == blocks and heads[0][0] == 0, "invalid sensor block count")
+    try:
+        import lz4.block
+    except ImportError as exc:
+        raise ValueError("lz4 is needed for the sensor client audit") from exc
+    out = bytearray()
+    for i, (logical, compressed) in enumerate(heads):
+        length = (heads[i+1][0] if i+1 < blocks else size) - logical
+        check(len(out) == logical and 0 < length <= (32768 if compressed else 4096), "invalid sensor extent")
+        block = fs.raw((start+i)*4096, 4096)
+        try:
+            data = (lz4.block.decompress(block.lstrip(b"\0"), uncompressed_size=length)
+                    if compressed else block[:length])
+        except lz4.block.LZ4BlockError as exc:
+            raise ValueError("invalid sensor client block") from exc
+        check(len(data) == length, "short sensor block")
+        out.extend(data)
+    check(len(out) == expected and hashlib.sha256(out).hexdigest() == elf_sha and
+          out[:7] == b"\x7fELF\x02\x01\x01" and struct.unpack_from("<HH", out, 16) == (3, 183),
+          "review sensor client version")
+    return bytes(out)
+
+
+def _ssc_needed(elf):
+    """DT_NEEDED only, after matching a pinned arm64 ELF. No dynamic loading."""
+    offset = struct.unpack_from("<Q", elf, 32)[0]
+    width, count = struct.unpack_from("<HH", elf, 54)
+    check(width == 56 and 1 <= count <= 64, "unknown sensor program header")
+    span(offset, width*count, len(elf))
+    headers = list(struct.iter_unpack("<II6Q", elf[offset:offset+width*count]))
+    tables = [h for h in headers if h[0] == 2]
+    check(len(tables) == 1 and tables[0][5] % 16 == 0, "bad sensor dynamic table")
+    off, size = tables[0][2], tables[0][5]
+    span(off, size, len(elf))
+    entries = list(struct.iter_unpack("<qQ", elf[off:off+size]))
+    def one(tag):
+        values = [v for k, v in entries if k == tag]
+        check(len(values) == 1, "invalid sensor string table")
+        return values[0]
+    addr, size = one(5), one(10)
+    loc = [h[2]+addr-h[3] for h in headers if h[0] == 1 and h[3] <= addr and addr+size <= h[3]+h[5]]
+    check(len(loc) == 1, "invalid sensor table location")
+    span(loc[0], size, len(elf))
+    strings = elf[loc[0]:loc[0]+size]
+    libs = set()
+    for tag, pos in entries:
+        if tag != 1:
+            continue
+        end = strings.find(b"\0", pos, pos+160)
+        check(pos < end, "invalid sensor library name")
+        libs.add(strings[pos:end])
+    return libs
+
+
+def _ssc_clients(fs):
+    files = {path.split("/")[-1]: _ssc_elf(fs, path) for path in SSC_ELFS}
+    daemon, sensors = files["sscrpcd"], files["sensors.ssc.so"]
+    # sscrpcd selects a library after stat(). The HAL chooses its direct
+    # channel independently. A missing sysfs node on XNU is not evidence.
+    selector = b"/sys/kernel/boot_slpi\0"
+    check(selector in daemon and selector in sensors and b"adsp_default_listener_start\0" in daemon and
+          struct.unpack_from("<I", daemon, 0x1194)[0] == 0x9a9a0360 and
+          struct.unpack_from("<I", sensors, 0x345cc)[0] == 0x340004a0, "unexpected SSC selection")
+    for domain, listener in (("adsp", "libadsp_default_listener.so"), ("sdsp", "libssc_default_listener.so")):
+        rpc = "lib" + domain + "rpc.so"
+        check(listener.encode()+b"\0" in daemon and
+              b"createstaticpd:sensorspd&_dom=" + domain.encode()+b"\0" in sensors and
+              rpc.encode() in _ssc_needed(files[listener]) and
+              b"adsp_default_listener_start\0" in files[listener] and
+              b"sensorspd\0" in files[rpc] and b"adsp_listener_init2" in files[rpc],
+              "unexpected SSC wire provider")
+    check(all(b"libssc.so" in _ssc_needed(files[p]) for p in ("sensors.ssc.so", "sensors.qti")) and
+          {b"libqmi_cci.so", b"libqmi_encdec.so"} <= _ssc_needed(files["libssc.so"]),
+          "unexpected SSC data provider")
+    return {"verified_elf": len(files), "boot_slpi_present": "sdsp", "boot_slpi_absent": "adsp",
+            "data_client": "libssc.so", "selected": None, "executed": False}
+
+
 def _listeners(fs):
     """Check declarations only. Do not execute or copy Android services."""
     targets = {
@@ -619,5 +770,6 @@ def audit_images(super_image, modem_image):
                              "mtp_json_by_soc": {str(k): SENSOR_PACKS[k][0]-1 for k in packs},
                              "applied": False}
         result["listeners"] = _listeners(fs)
+        result["ssc_clients"] = _ssc_clients(fs)
     result["domains"] = parse_domains(read_domains(modem_image))
     return result
