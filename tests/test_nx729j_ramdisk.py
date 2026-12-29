@@ -1,0 +1,75 @@
+"""Negative fixtures and the optional owner-provided NX729J ramdisk."""
+import importlib.util
+import io
+import os
+from pathlib import Path
+import runpy
+import struct
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+ram = runpy.run_path(str(ROOT / "scripts/nx729j_ramdisk.py"))
+names = tuple(ram["MODULES"])
+LZ4 = importlib.util.find_spec("lz4") is not None
+
+
+def entry(name, data=b"", mode=0o100644, links=1):
+    fields = (1, mode, 0, 0, links, 0, len(data), 0, 0, 0, 0, len(name)+1, 0)
+    head = b"070701" + b"".join(b"%08x" % n for n in fields) + name + b"\0"
+    return head + bytes(-len(head) % 4) + data + bytes(-len(data) % 4)
+
+
+def image(raw):
+    header = bytearray(4096)
+    struct.pack_into("<8sII", header, 0, b"VNDRBOOT", 4, 4096)
+    struct.pack_into("<I", header, 2096, 2128)
+    struct.pack_into("<I", header, 24, len(raw) + 4)
+    return bytes(header) + b"\x02\x21\x4c\x18" + raw
+
+
+class VendorModules(unittest.TestCase):
+    def test_newc(self):
+        paths = [b"lib/modules/" + n.encode() + b".ko" for n in names]
+        data = bytearray(b"".join(entry(path, bytes([i])*65) for i, path in enumerate(paths)))
+        trailer = entry(b"TRAILER!!!")
+        files = ram["selected"](data + trailer)
+        self.assertEqual(files, {n: bytes([i])*65 for i, n in enumerate(names)})
+        with self.assertRaises(ValueError):
+            ram["verify"](files)
+        for bad in (data, data+trailer+b"\0", data+trailer[:-1], data+entry(paths[0])+trailer,
+                    entry(b"../a")+data+trailer, entry(b"a//b")+data+trailer,
+                    entry(b"a\0b")+data+trailer, b"070702"+data[6:]+trailer, trailer,
+                    b"070701"+b"f"*104+trailer, bytes(200), data[1:]):
+            with self.assertRaises(ValueError):
+                ram["selected"](bad)
+        tail = data[len(entry(paths[0], bytes(65))):]+trailer
+        for head in (entry(paths[0], bytes(65), links=2), entry(paths[0], bytes(65), mode=0o120777),
+                     entry(paths[0], bytes(63)), entry(paths[0], bytes(65))[:-1]+b"X"):
+            with self.assertRaises(ValueError):
+                ram["selected"](head+tail)
+
+    @unittest.skipUnless(LZ4, "requires lz4")
+    def test_legacy(self):
+        import lz4.block
+        raw = lz4.block.compress(b"test", store_size=False)
+        block = struct.pack("<I", len(raw)) + raw
+        packed = image(block * 2)
+        self.assertEqual(ram["archive"](io.BytesIO(packed)), b"testtest")
+        for bad in (packed[:4095], packed[:-1], packed[:4096]+b"oops"+packed[4100:],
+                    image(block+b"1"), image(block*33), image(b"\0"*10), image(b"\xff"*10),
+                    image(struct.pack("<I", 12)+b"\xff"*12)):
+            with self.assertRaises(ValueError):
+                ram["archive"](io.BytesIO(bad))
+
+    @unittest.skipUnless(LZ4 and os.environ.get("NX729J_ADSP_MODEM"), "requires HyperOS4 images")
+    def test_real(self):
+        path = Path(os.environ["NX729J_ADSP_MODEM"]).with_name("vendor_boot.img")
+        with path.open("rb") as f:
+            files = ram["selected"](ram["archive"](f))
+        report = ram["verify"](files)
+        self.assertFalse(report["hardware_sampled"])
+        self.assertEqual(report["scale_per_c"], 1024)
+        self.assertEqual(len(report["matched_modules"]), 9)
+        for name in names:
+            with self.assertRaisesRegex(ValueError, name):
+                ram["verify"]({**files, name: files[name][:-1]})

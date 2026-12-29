@@ -31,7 +31,7 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h",
                          "NxAdc.h", "NxAdcBridge.inc"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxWcnPower.h", "NxBtFifo.h",
-                         "NxAccessoryBus.h"} <= host)
+                         "NxAccessoryBus.h", "NxAdcConvert.h"} <= host)
         self.assertTrue(any(isinstance(n, ast.keyword) and n.arg == "nx729j_host_headers_sha256"
                             and isinstance(n.value, ast.DictComp)
                             and any(getattr(g.iter, "id", "") == "nx_host_headers" for g in n.value.generators)

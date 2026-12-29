@@ -20,6 +20,7 @@
 
 #include <stdint.h>
 #include "BootResetCore.h"
+#include "QcomAdc7Therm.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -78,8 +79,8 @@ enum {
 
     /* Scaling constants (qcom-vadc-common.h: SCALE_HW_CALIB_THERM_100K_PU_PM7). */
     SHENG_ADC5_USR_DATA_CHECK     = 0x8000u,
-    SHENG_ADC5_RATIO_MAX_ADC7     = 16384u, /* BIT(14) */
-    SHENG_ADC5_R_PU_100K          = 100000u,
+    SHENG_ADC5_RATIO_MAX_ADC7     = QCOM_ADC7_FULL,
+    SHENG_ADC5_R_PU_100K          = QCOM_ADC7_PULLUP,
 
     /* Bounded poll limits. */
     SHENG_ADC5_HS_RETRIES         = 150u,
@@ -143,57 +144,6 @@ struct sheng_adc5_board_therms {
     uint32_t faults;
 };
 
-struct sheng_adc5_map_pt {
-    int32_t r_ohm;
-    int32_t temp_mc;
-};
-
-/* Resistance-to-temperature LUT for 100k pull-up NTCG104EF104 (qcom-vadc-common.c adcmap7_100k). */
-static const struct sheng_adc5_map_pt kShengAdcmap7_100k[168] SHENG_ADC5_RO_CONST = {
-    { 4250657, -40960 }, { 3962085, -39936 }, { 3694875, -38912 }, { 3447322, -37888 },
-    { 3217867, -36864 }, { 3005082, -35840 }, { 2807660, -34816 }, { 2624405, -33792 },
-    { 2454218, -32768 }, { 2296094, -31744 }, { 2149108, -30720 }, { 2012414, -29696 },
-    { 1885232, -28672 }, { 1766846, -27648 }, { 1656598, -26624 }, { 1553884, -25600 },
-    { 1458147, -24576 }, { 1368873, -23552 }, { 1285590, -22528 }, { 1207863, -21504 },
-    { 1135290, -20480 }, { 1067501, -19456 }, { 1004155, -18432 }, {  944935, -17408 },
-    {  889550, -16384 }, {  837731, -15360 }, {  789229, -14336 }, {  743813, -13312 },
-    {  701271, -12288 }, {  661405, -11264 }, {  624032, -10240 }, {  588982,  -9216 },
-    {  556100,  -8192 }, {  525239,  -7168 }, {  496264,  -6144 }, {  469050,  -5120 },
-    {  443480,  -4096 }, {  419448,  -3072 }, {  396851,  -2048 }, {  375597,  -1024 },
-    {  355598,      0 }, {  336775,   1024 }, {  319052,   2048 }, {  302359,   3072 },
-    {  286630,   4096 }, {  271806,   5120 }, {  257829,   6144 }, {  244646,   7168 },
-    {  232209,   8192 }, {  220471,   9216 }, {  209390,  10240 }, {  198926,  11264 },
-    {  189040,  12288 }, {  179698,  13312 }, {  170868,  14336 }, {  162519,  15360 },
-    {  154622,  16384 }, {  147150,  17408 }, {  140079,  18432 }, {  133385,  19456 },
-    {  127046,  20480 }, {  121042,  21504 }, {  115352,  22528 }, {  109960,  23552 },
-    {  104848,  24576 }, {  100000,  25600 }, {   95402,  26624 }, {   91038,  27648 },
-    {   86897,  28672 }, {   82965,  29696 }, {   79232,  30720 }, {   75686,  31744 },
-    {   72316,  32768 }, {   69114,  33792 }, {   66070,  34816 }, {   63176,  35840 },
-    {   60423,  36864 }, {   57804,  37888 }, {   55312,  38912 }, {   52940,  39936 },
-    {   50681,  40960 }, {   48531,  41984 }, {   46482,  43008 }, {   44530,  44032 },
-    {   42670,  45056 }, {   40897,  46080 }, {   39207,  47104 }, {   37595,  48128 },
-    {   36057,  49152 }, {   34590,  50176 }, {   33190,  51200 }, {   31853,  52224 },
-    {   30577,  53248 }, {   29358,  54272 }, {   28194,  55296 }, {   27082,  56320 },
-    {   26020,  57344 }, {   25004,  58368 }, {   24033,  59392 }, {   23104,  60416 },
-    {   22216,  61440 }, {   21367,  62464 }, {   20554,  63488 }, {   19776,  64512 },
-    {   19031,  65536 }, {   18318,  66560 }, {   17636,  67584 }, {   16982,  68608 },
-    {   16355,  69632 }, {   15755,  70656 }, {   15180,  71680 }, {   14628,  72704 },
-    {   14099,  73728 }, {   13592,  74752 }, {   13106,  75776 }, {   12640,  76800 },
-    {   12192,  77824 }, {   11762,  78848 }, {   11350,  79872 }, {   10954,  80896 },
-    {   10574,  81920 }, {   10209,  82944 }, {    9858,  83968 }, {    9521,  84992 },
-    {    9197,  86016 }, {    8886,  87040 }, {    8587,  88064 }, {    8299,  89088 },
-    {    8023,  90112 }, {    7757,  91136 }, {    7501,  92160 }, {    7254,  93184 },
-    {    7017,  94208 }, {    6789,  95232 }, {    6570,  96256 }, {    6358,  97280 },
-    {    6155,  98304 }, {    5959,  99328 }, {    5770, 100352 }, {    5588, 101376 },
-    {    5412, 102400 }, {    5243, 103424 }, {    5080, 104448 }, {    4923, 105472 },
-    {    4771, 106496 }, {    4625, 107520 }, {    4484, 108544 }, {    4348, 109568 },
-    {    4217, 110592 }, {    4090, 111616 }, {    3968, 112640 }, {    3850, 113664 },
-    {    3736, 114688 }, {    3626, 115712 }, {    3519, 116736 }, {    3417, 117760 },
-    {    3317, 118784 }, {    3221, 119808 }, {    3129, 120832 }, {    3039, 121856 },
-    {    2952, 122880 }, {    2868, 123904 }, {    2787, 124928 }, {    2709, 125952 },
-    {    2633, 126976 }, {    2560, 128000 }, {    2489, 129024 }, {    2420, 130048 }
-};
-
 /* Locate PMK8550 ADC5_GEN3 SDAM 0 (PPID 0x090) in SPMI PMIC Arbiter v7.
  * Returns 0 on success (APID found and owned by a->ee); non-zero fail-closed otherwise:
  *   1 = unsupported arbiter version, 2 = invalid APID count, 3 = PPID not mapped, 4 = wrong EE owner. */
@@ -254,32 +204,10 @@ static inline int sheng_adc5_probe(struct sheng_adc5_dev *dev)
     return 0;
 }
 
-/* Scale raw 14-bit ratiometric ADC7 code via SCALE_HW_CALIB_THERM_100K_PU_PM7 (adcmap7_100k). */
+/* Preserve the original sheng ABI and the existing scaled values. */
 static inline int sheng_adc5_code_to_temp_mc(uint16_t adc_code, int32_t *temp_mc_out)
 {
-    if (!temp_mc_out) return -22;
-    if (adc_code == SHENG_ADC5_USR_DATA_CHECK || adc_code >= SHENG_ADC5_RATIO_MAX_ADC7) return -22;
-    const int64_t denom = (int64_t)SHENG_ADC5_RATIO_MAX_ADC7 - (int64_t)adc_code;
-    const int64_t resistance = ((int64_t)adc_code * (int64_t)SHENG_ADC5_R_PU_100K) / denom;
-    const unsigned count = (unsigned)(sizeof(kShengAdcmap7_100k) / sizeof(kShengAdcmap7_100k[0]));
-    unsigned i = 0;
-    while (i < count && (int64_t)kShengAdcmap7_100k[i].r_ohm > resistance) ++i;
-    if (i == 0u) {
-        *temp_mc_out = kShengAdcmap7_100k[0].temp_mc;
-    } else if (i >= count) {
-        *temp_mc_out = kShengAdcmap7_100k[count - 1u].temp_mc;
-    } else {
-        const int64_t x0 = kShengAdcmap7_100k[i - 1u].r_ohm;
-        const int64_t y0 = kShengAdcmap7_100k[i - 1u].temp_mc;
-        const int64_t x1 = kShengAdcmap7_100k[i].r_ohm;
-        const int64_t y1 = kShengAdcmap7_100k[i].temp_mc;
-        if (x1 == x0) {
-            *temp_mc_out = (int32_t)y0;
-        } else {
-            *temp_mc_out = (int32_t)(y0 + ((resistance - x0) * (y1 - y0)) / (x1 - x0));
-        }
-    }
-    return 0;
+    return qcom_adc7_code_to_q10(adc_code, temp_mc_out);
 }
 
 /* Wait for PBS handshake ready (HS == 0x01 && CONV_REQ == 0). */

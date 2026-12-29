@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify selected NX729J board routes in local HyperOS4 vendor_boot and dtbo images.
 
-Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE] [--qmp-header FILE] [--sensors] [--accessories]
+Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE] [--qmp-header FILE] [--sensors] [--accessories] [--drivers]
 DIRECTORY may contain images/ or the images themselves. FILE, when supplied,
 is the vendor_dlkm modules.load manifest. Does not mount, apply or flash images.
 """
@@ -780,6 +780,7 @@ def main():
     p.add_argument("--modules-load")
     p.add_argument("--sensors", action="store_true", help="also check vendor_a profiles, listeners (lz4) and modem.img service declarations")
     p.add_argument("--accessories", action="store_true", help="check paired AW96205 files, motor tables and TFA indexes (lz4)")
+    p.add_argument("--drivers", action="store_true", help="check vendor_boot module identities and ADC7 table (lz4)")
     p.add_argument("--qmp-header", help="pinned QcomQmpUsb3.h or the Linux 6.18.66 generated equivalent")
     args = p.parse_args()
     try:
@@ -802,6 +803,9 @@ def main():
             vendor = runpy.run_path(str(Path(__file__).with_name("nx729j_vendor.py")))
         if args.accessories:
             result["accessory_profiles"] = vendor["parse_accessories"](vendor["accessory_files"](root / "super.img"))
+        if args.drivers:
+            ramdisk = runpy.run_path(str(Path(__file__).with_name("nx729j_ramdisk.py")))
+            result["driver_profiles"] = ramdisk["audit"](root / "vendor_boot.img")
         if args.sensors:
             require(checked(root / "modem.img"), "missing local modem.img")
             result["sensor_profiles"] = vendor["audit_images"](root / "super.img", root / "modem.img")
