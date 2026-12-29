@@ -22,6 +22,10 @@ on:
         type: choice
         options: ["macos-27"]
         default: "macos-27"
+      screen_settings:
+        description: "Kernel target only. Test administrator display-delay preferences on NX729J"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -277,6 +281,7 @@ jobs:
         working-directory: device
         env:
           NX729J_KERNEL_ONLY: ${{ inputs.target == 'kernel' && '1' || '0' }}
+          NX729J_SCREEN_SETTINGS: ${{ inputs.target == 'kernel' && inputs.screen_settings && '1' || '0' }}
         run: |
           if [[ "${{ inputs.boot_runner == 'macos-15' || inputs.boot_runner == 'macos-15-intel' }}" == true ]]; then
             # Xcode 26.3 does not recognize this newer upstream diagnostic.

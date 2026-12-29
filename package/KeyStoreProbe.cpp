@@ -404,3 +404,10 @@ void native_keystore_probe(void) {
     native_keystore_checkpoint();
 }
 }
+
+#if defined(NX729J_SCREEN_SETTINGS) && !defined(NATIVE_AKS_HOST_TEST)
+#if !defined(SHENG_HAVE_AKS_KEYBAG_FILE) || !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
+#error "NX729J display delay requires Data mount validation"
+#endif
+#include "NxScreenSettings.inc"
+#endif

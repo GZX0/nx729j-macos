@@ -33,5 +33,11 @@ class DesktopControls(unittest.TestCase):
     def test_panel(self):
         self.compile_run("nx729j_panel_host.cpp")
 
+    def test_screen_preference(self):
+        self.compile_run("nx729j_screen_preference.cpp")
+
+    def test_screen_store(self):
+        self.compile_run("nx729j_screen_store.cpp")
+
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")

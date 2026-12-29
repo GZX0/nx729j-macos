@@ -423,14 +423,31 @@ extern "C" void boot_progress_stage(const char *) {}
 extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,unsigned) {return 0;}
 ''')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
-# The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
+DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)
+# Keep normal builds on the upstream service. Only the explicit NX729J
+# macOS test build compiles the checked, local copy of the settings API.
+screen_settings = os.environ.get('NX729J_SCREEN_SETTINGS', '0')
+require(screen_settings in ('0', '1'), 'NX729J_SCREEN_SETTINGS must be 0 or 1')
+require(screen_settings == '0' or MACOS, 'NX729J screen settings require macOS')
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
+events_dir = ROOT / 'drivers/AppleKeyStoreState'
+keystore_flags = ('-I', str(events_dir))
+if screen_settings == '1':
+    keystore_flags += ('-DNX729J_SCREEN_SETTINGS=1',)
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', keystore_flags)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
+events_object = keyevents / 'NativeKeyStoreEvents.o'
+if screen_settings == '1':
+    settings_tool = DEVICE / 'scripts/nx729j-screen-settings.py'
+    events_copy = OUT / 'NativeKeyStoreEvents.cpp'
+    run([sys.executable, settings_tool, events_dir / events_copy.name, events_copy])
+    events_object = OUT / 'NativeKeyStoreEvents.o'
+    compile_cpp(events_copy, events_object, keystore_flags)
+    keyevents = OUT
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
-     keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
+     events_object, keyevents_late])
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
@@ -438,7 +455,6 @@ run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--global
      gop / 'NativeGOPPresenter.o', gop_late])
 # Keyboard, buttons and touch, the iPadOS 17 drivers: their source-API objects (public IOHIDFamily headers, so every IOHIDDevice
 # virtual keeps its real name and pointer-authentication discriminator), linked against the original IOHIDDevice of this fileset.
-DEVICE = Path(os.environ.get('UNIXNU_DEVICE') or (ROOT / 'kits/sheng').resolve().parent)
 # The UniXNU checkout's copy: it reads the OS profile next to it.
 # The HID source is the tree's refer link (a clean pinned clone of the feed), not a hand-placed copy.
 print(run(['python3', ROOT / 'scripts/build-sheng-source-drivers.py', '--tree', ROOT, '--device', DEVICE], text=True), end='')
@@ -1181,6 +1197,9 @@ if stock_manifest:
     sources += [Path(stock_manifest).resolve()]
 if MACOS:
     sources += [DEVICE / 'scripts/nx729j-dwc3.py', usb_source, acm_tool, *sorted(acm_headers.iterdir())]
+if screen_settings == '1':
+    sources += [settings_tool, events_copy, KITS / 'NxScreenSettings.inc', KITS / 'NxScreenStore.h',
+                KITS / 'NxScreenPreference.h', KITS / 'NxScreenPolicy.h']
 sources += [USB / 'QcomDwc3.cpp', USB / 'QcomEusb2Phy.h', USB / 'QcomQmpUsb3.h', USB / 'QcomUcsi.h', ROOT / f'scripts/usb-xdci-{BUILD}.json', ROOT / f'scripts/usb-xhci-{BUILD}.json']
 
 
@@ -1192,7 +1211,7 @@ def source_name(path):
 
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
-    page_size=PAGE_SIZE,
+    page_size=PAGE_SIZE, nx729j_screen_settings=screen_settings == '1',
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
