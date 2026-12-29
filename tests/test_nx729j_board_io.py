@@ -28,6 +28,9 @@ class BoardIO(unittest.TestCase):
     def test_dp_modes(self):
         self.exercise("dp_modes")
 
+    def test_fan_pwm(self):
+        self.exercise("fan_pwm")
+
     def test_legacy_dp_core(self):
         for lang, std in (("c", "c11"), ("c++", "c++17")):
             with self.subTest(lang=lang), tempfile.TemporaryDirectory() as folder:

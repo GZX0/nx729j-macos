@@ -3,6 +3,7 @@
 // Optional separate PM8550 LPG3 observer. No IRQ, pin or power changes.
 #pragma once
 #include <stdint.h>
+#include "NxFanPwm.h"
 #if defined(NX729J_WCN) && NX729J_WCN
 #include "NxUsbObserver.h"
 #include "NxUsbSense.h"
@@ -42,6 +43,7 @@ struct Lpg {
     Pwm control{};
     unsigned kind = 0, dutyBp = 0;
     uint64_t periodNs = 0;
+    int match = -1;
     // PM8550 GPIO9 routes the configured PWM to the board. Keep the
     // observations independent: even a valid timer cannot prove routing.
     struct Route {
@@ -54,8 +56,14 @@ struct Lpg {
             return state==Ok && ctrl[0]==1 && ctrl[1]==0 && !(ctrl[3]&0x80) &&
                    (ctrl[4]&0x7f)==2 && !(ctrl[5]&0xfcu) && ctrl[6]==0x80;
         }
+        bool matchesBoard() const {
+            // output-high requests the LV/MV output inversion bit.
+            // PMIC_GPIO_STRENGTH_LOW (DT value 3) maps to register 1.
+            return func1() && ctrl[4]==0x82 && ctrl[5]==1;
+        }
     } route{};
     bool timing(unsigned clock, unsigned divider, unsigned value) {
+        periodNs=0; dutyBp=0; match=-1;
         const bool high = kind == 0x130c;
         if (!high && kind != 0x130b) return false;
         const unsigned source = clock & (high ? 7u : 3u);
@@ -68,6 +76,7 @@ struct Lpg {
         const uint64_t ticks = uint64_t(limit) * divs[divider >> 5] * (1u << (divider & 7));
         periodNs = (ticks * 1000000000ull + rates[source] - 1) / rates[source];
         dutyBp = (10000u * value + limit/2) / limit;
+        match = configuredGrade(kind,clock,divider,value);
         return true;
     }
 };
@@ -224,12 +233,13 @@ struct TachWindow {
 
     int rpm(uint32_t verifiedCfg) const {
         if (!complete || cfg != verifiedCfg || configuration(cfg) != State::Ok ||
-            calibratedPpr != 2 || !maxRpm || maxRpm > 0x7fffffffu ||
+            (calibratedPpr != 2 && calibratedPpr != 3) || !maxRpm || maxRpm > 0x7fffffffu ||
             fallingEdges < calibratedPpr || fallingEdges == ~0u ||
             elapsedUs < 500000 || elapsedUs == ~0u) return -1;
         const uint64_t pulsesPerMinute = uint64_t(fallingEdges) * 60000000;
         const uint64_t divisor = uint64_t(elapsedUs) * calibratedPpr;
-        if (pulsesPerMinute > uint64_t(maxRpm) * divisor) return -1;
+        // Avoid a potentially overflowing maxRpm*elapsedUs*3.
+        if ((pulsesPerMinute+divisor-1) / divisor > maxRpm) return -1;
         const uint64_t value = (pulsesPerMinute + divisor / 2) / divisor;
         return value ? int(value) : -1;
     }
@@ -271,9 +281,11 @@ struct Snapshot {
                                status, cfg, end, ready ? signal(level) : "na", signal(enabled), rpm);
         if (n > 0 && unsigned(n) < size) {
             if (lpg.state == Lpg::Absent) return n;
+            char grade[3] = "na";
+            if (lpg.match>=0 && lpg.match<=5) {grade[0]=char('0'+lpg.match);grade[1]=0;}
             const int m = enabled == 1 && lpg.periodNs ?
-                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=%u period_ns=%llu", lpg.kind,
-                         lpg.dutyBp, (unsigned long long)lpg.periodNs) :
+                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=%u period_ns=%llu timer_match=%s", lpg.kind,
+                         lpg.dutyBp, (unsigned long long)lpg.periodNs,grade) :
                 snprintf(text+n, size-n, " lpg=%d page=%03x reg=%02x duty_bp=na period_ns=na",
                          lpg.state, lpg.page, lpg.reg);
             if (m > 0 && unsigned(m) < size - n) {
@@ -282,9 +294,9 @@ struct Snapshot {
                 const unsigned used=unsigned(n+m);
                 const auto *v=pin.ctrl;
                 const int extra=pin.state==Lpg::Ok ?
-                    snprintf(text+used,size-used," pmgpio9=2 subtype=%02x ctrl=%02x/%02x/%02x/%02x/%02x/%02x/%02x func1=%u",
+                    snprintf(text+used,size-used," pmgpio9=2 subtype=%02x ctrl=%02x/%02x/%02x/%02x/%02x/%02x/%02x func1=%u route_match=%u",
                              pin.subtype,unsigned(v[0]),unsigned(v[1]),unsigned(v[2]),unsigned(v[3]),
-                             unsigned(v[4]),unsigned(v[5]),unsigned(v[6]),unsigned(pin.func1())) :
+                             unsigned(v[4]),unsigned(v[5]),unsigned(v[6]),unsigned(pin.func1()),unsigned(pin.matchesBoard())) :
                     snprintf(text+used,size-used," pmgpio9=%d func1=na",pin.state);
                 if (extra>0 && unsigned(extra)<size-used) return int(used)+extra;
             }

@@ -115,7 +115,7 @@ static void checkRoute() {
     char text[512];
     auto pin=decode(0x801,0,0x801);
     int n=pin.report(text,sizeof text,{},lpg);
-    assert(n>0 && strstr(text,"rpm=na") && strstr(text,"pmgpio9=2 subtype=12 ctrl=01/00/05/00/82/01/80 func1=1"));
+    assert(n>0 && strstr(text,"rpm=na") && strstr(text,"pmgpio9=2 subtype=12 ctrl=01/00/05/00/82/01/80 func1=1 route_match=1"));
     assert(pin.report(text,n,{},lpg)==-EOVERFLOW && !*text);
     const unsigned fields[]={4,5,7,8,9,10};
     for (auto j:fields) {
@@ -261,6 +261,10 @@ int main(int argc, char **) {
     // inferred from a single logic level or an LPG enable bit.
     const TachWindow counted{true, expected, 200, 500000, 2, 24000};
     assert(counted.rpm(expected) == 12000 && counted.rpm(0x19c3) < 0);
+    const TachWindow vendor{true,expected,200,500000,3,24000};
+    assert(vendor.rpm(expected)==8000);
+    const TachWindow large{true,expected,~0u-1,~0u-1,3,0x7fffffff};
+    assert(large.rpm(expected)==20000000);
     char text[96];
     assert(s.report(text, sizeof text, counted) > 0 && strstr(text, " rpm=12000"));
     auto invalidPin = decode(0x9c3, 1, 0x9c3);
@@ -270,7 +274,7 @@ int main(int argc, char **) {
     const TachWindow failed[] = {
         {}, {false, expected, 200, 500000, 2, 24000}, {true, expected, 0, 500000, 2, 24000},
         {true, expected, 200, 0, 2, 24000}, {true, expected, 200, 499999, 2, 24000},
-        {true, expected, 200, 500000, 0, 24000}, {true, expected, 200, 500000, 3, 24000},
+        {true, expected, 200, 500000, 0, 24000}, {true, expected, 200, 500000, 4, 24000},
         {true, expected, 200, 500000, 2, 0}, {true, expected, 401, 500000, 2, 24000},
         {true, expected, ~0u, 500000, 2, 24000}, {true, expected, 200, ~0u, 2, 24000},
         {true, expected, ~0u - 1, 500000, 2, 0x7fffffff}, {true, 0x801, 200, 500000, 2, 24000}
