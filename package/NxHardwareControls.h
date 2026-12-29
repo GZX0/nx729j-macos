@@ -183,7 +183,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxadsp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKE
 static const char d_nx_fan[] BDE_DC = "Last explicit NX729J fan tachometer pin observation";
 SYSCTL_PROC(_kern, OID_AUTO, nxfan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_FAN_READ,
             nx_hw_snapshot, "A", d_nx_fan);
-static const char d_nx_temp[] BDE_DC = "Last explicit NX729J CPU, GPU and DDR sample (tenths of a degree Celsius)";
+static const char d_nx_temp[] BDE_DC = "Last explicit NX729J TSENS sample, 16/16/9 zones in tenths of a degree Celsius";
 SYSCTL_PROC(_kern, OID_AUTO, nxtemp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_TSENS_READ,
             nx_hw_snapshot, "A", d_nx_temp);
 static const char d_nx_bright[] BDE_DC = "NX729J panel step (-1 down, 1 up, 0 capture or restore boot level)";

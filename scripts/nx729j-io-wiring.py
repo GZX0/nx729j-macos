@@ -455,6 +455,35 @@ def check_bluetooth(t, overlay):
                       (("/fragment@76", "qupv3_se8_i2c", i2c),))
 
 
+TSENS = (
+    ("aoss-0", *(f"cpuss-{i}" for i in range(4)), *(f"cpu-1-{i}" for i in range(11))),
+    ("aoss-1", *(f"cpu-0-{i}" for i in range(3)), *(f"nspss-{i}" for i in range(4)),
+     "video", "ddr", *(f"mdmss-{i}" for i in range(4)), "camera-0", "camera-1"),
+    ("aoss-2", *(f"gpuss-{i}" for i in range(8))),
+)
+
+
+def thermal_routes(t, overlay):
+    # Check the actual hardware index, not a zone's position in the tree.
+    # The three sensor banks are 16, 16 and 9. No PMIC ADC or trip writes.
+    paths = []
+    for bank, zones in enumerate(TSENS):
+        tm, srot = 0xc271000 + bank * 0x1000, 0xc222000 + bank * 0x1000
+        path = f"/soc/tsens{bank}@{tm:x}"
+        c = t.get(path)
+        paths.append(path)
+        require(c.strings("compatible") == ["qcom,tsens-v2"] and
+                c.cells("reg") == [tm, 0x1ff, srot, 0x1ff] and
+                c.scalar("#qcom,sensors") == len(zones) and c.scalar("#thermal-sensor-cells") == 1,
+                "review TSENS bank")
+        for slot, name in enumerate(zones):
+            zone = "/soc/thermal-zones/" + name
+            paths.append(zone)
+            require(t.get(zone).cells("thermal-sensors") == [c.scalar("phandle"), slot],
+                    "review thermal zone " + name)
+    unmodified_routes(t, overlay, paths)
+
+
 def sensor_routes(t, overlay):
     rpc = t.get("/soc/qcom,msm_fastrpc")
     channel = t.get("/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg")
@@ -479,6 +508,7 @@ def sensor_routes(t, overlay):
 def check_base(root, overlay, qmp=None):
     t = Tree(root)
     sensor_routes(t, overlay)
+    thermal_routes(t, overlay)
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
     for label in ("soc", "spmi_bus", "tlmm", "usb0", "apps_smmu", "eusb2_phy0", "usb_qmp_dp_phy",
                   "altmode", "ucsi", "fsa4480", "gcc_usb3_phy_gdsc", "VDD_MXA_LEVEL",
@@ -596,6 +626,8 @@ def check(boot, table, qmp=None):
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
+            "thermal": {"banks": list(map(len, TSENS)), "zones": sum(map(len, TSENS)),
+                        "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
                     "maximum_speed": "super-speed-plus", "negotiated_mbps": None, "qmp_entries": 165,
                     "qmp_checked_against_header": qmp is not None, "qmp_same_order": order,

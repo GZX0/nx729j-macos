@@ -76,6 +76,8 @@ class Retail(unittest.TestCase):
         with (IMAGES / "vendor_boot.img").open("rb") as boot, (IMAGES / "dtbo.img").open("rb") as table:
             result = wire["check"](boot, table)
         self.assertEqual([result[k] for k in ("base_dtbs", "dtbo_count", "nx729j_index")], [7, 29, 14])
+        self.assertEqual(result["thermal"], {"banks": [16, 16, 9], "zones": 41,
+                         "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False})
         self.assertFalse(result["fan"]["raise_voltage"] or result["runtime_checked"] or result["overlays_applied"])
         self.assertEqual(result["fan"]["ocp_ppid"], "1d0")
         self.assertEqual(result["usb"]["maximum_speed"], "super-speed-plus")
@@ -244,6 +246,15 @@ class Retail(unittest.TestCase):
         for i, suffix in ((20, "/port/endpoint"), (21, "/connector/port/endpoint")):
             ep = self.overlay.get(frag(i) + suffix)
             self.reject(ep, "remote-endpoint", props(ep.scalar("phandle")))
+
+    def test_all_thermal_banks_and_positions(self):
+        for i, group in enumerate(wire["TSENS"]):
+            c = self.base.get(f"/soc/tsens{i}@{0xc271000+i*0x1000:x}")
+            self.reject(c, "#qcom,sensors", props(len(group)-1), True)
+            self.reject(c, "reg", props(*reversed(c.cells("reg"))), True)
+            for j, name in enumerate(group):
+                d = self.base.get("/soc/thermal-zones/" + name)
+                self.reject(d, "thermal-sensors", props(c.scalar("phandle"), (j+1)%len(group)), True)
 
     def test_board_parameters(self):
         get, frag = self.overlay.get, wire["fragment"]

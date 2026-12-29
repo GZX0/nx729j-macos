@@ -155,8 +155,39 @@ static void dpSwitch() {
     overrideKey=nullptr;
 }
 
+static void zones() {
+    char text[512];
+    for (unsigned c=0;c<3;++c) {
+        for (unsigned s=0;s<(c==2?9u:16u);++s) {
+            // Each enabled channel independently, including banks with
+            // only AOSS/CPUSS and no CPU core or GPU available.
+            setup();
+            for (unsigned i=0;i<3;++i) regs[i].words[1]=1;
+            regs[c].words[1]|=1u<<(s+3);
+            regs[c+3].words[40+s]=word(700+c*100+s)|(1u<<18);
+            assert(nx_tsens_status(text,512)>0 && !live && !refs && strstr(text,"st=partial"));
+            puts(text);
+        }
+    }
+    for (int t=-400;t<=1500;t+=1900) {
+        setup();
+        for (unsigned c=0;c<3;++c) for (unsigned s=0;s<16;++s)
+            regs[3+c].words[40+s]=word(t)|(1u<<20);
+        const int n=nx_tsens_status(text,sizeof text);
+        assert(n>0 && n<512 && int(strlen(text))==n && strstr(text,"alarm=ffff/ffff/1ff"));
+        puts(text);
+        assert(nx_tsens_status(text,unsigned(n))==-EOVERFLOW && !*text && !live && !refs);
+        assert(nx_tsens_status(text,unsigned(n+1))==n);
+    }
+    setup();
+    regs[0].words[1]=regs[1].words[1]=1u;
+    regs[2].words[1]=1u|(0xfe00u<<3);
+    assert(nx_tsens_status(text,sizeof text)==-EIO && !*text && mapped==7 && !refs && !live);
+}
+
 int main() {
     dpSwitch();
+    zones();
     char text[512];
     setup();
     assert(nx_tsens_status(nullptr,512) == -EINVAL);
@@ -193,8 +224,9 @@ int main() {
     const int n = nx_tsens_status(text,512);
     assert(n > 0 && n == int(strlen(text)) && n < 512 && mapped == 63);
     assert(strstr(text,"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409"));
-    assert(strstr(text,"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0"));
+    assert(strstr(text,"mapped=7 ready=7 valid=ffff/ffff/1ff enabled=ffff/ffff/1ff alarm=1000/0/0"));
     assert(strstr(text,"cpu0=401 fan_curve=0/0 applied=0"));
+    puts(text);
     // A warmer CPU1 must not promote the CPU0 fan curve.
     regs[4].words[40+2] = word(901);
     regs[4].words[40+1] = word(551);
@@ -207,7 +239,8 @@ int main() {
     regs[0].words[0] = ~0u;
     regs[1].words[1] &= ~1u;
     assert(nx_tsens_status(text,512) > 0 && mapped == 39);
-    assert(strstr(text,"st=partial units=dC cpu=na gpu=508") && strstr(text,"mapped=7 ready=4 valid=0/0/1fe"));
+    assert(strstr(text,"st=partial units=dC cpu=na gpu=508") && strstr(text,"mapped=7 ready=4 valid=0/0/1ff"));
+    puts(text);
     setup();
     regs[3].words[40+15] = ~0u;
     regs[3].words[40+14] = word(-401);
@@ -216,7 +249,8 @@ int main() {
     regs[1].words[1] &= ~(1u << 6);
     for (unsigned i = 1; i <= 8; ++i) regs[5].words[40+i] = 524;
     assert(nx_tsens_status(text,512) > 0);
-    assert(strstr(text,"cpu=402 gpu=na") && strstr(text,"cpu7=na ddr=-10") && strstr(text,"valid=1fe0/206/0"));
+    assert(strstr(text,"cpu=402 gpu=na") && strstr(text,"cpu7=na ddr=-10") && strstr(text,"valid=1fff/fff7/1"));
+    puts(text);
     setup();
     fail = 1u << 0;
     shortMap = 1u << 4;

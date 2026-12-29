@@ -247,6 +247,56 @@ def battery_report(data, mode):
     return b"\n".join(readings).decode("ascii")
 
 
+def _temperature_zones(raw, valid, alarm, peaks, cpu0, message):
+    """Cross-check the ordered NX die sensors against the aggregate snapshot."""
+    layout = (
+        ("aoss-0", *(f"cpuss-{i}" for i in range(4)), *(f"cpu-1-{i}" for i in range(11))),
+        ("aoss-1", *(f"cpu-0-{i}" for i in range(3)), *(f"nspss-{i}" for i in range(4)),
+         "video", "ddr", *(f"mdmss-{i}" for i in range(4)), "camera-0", "camera-1"),
+        ("aoss-2", *(f"gpuss-{i}" for i in range(8))),
+    )
+    rows = raw.split(b"/")
+    if len(rows) != 3:
+        raise ValueError(message)
+    zones = []
+    readings, alarms = {}, []
+    for c, (bank, keys) in enumerate(zip(rows, layout)):
+        words = bank.split(b",")
+        if len(words) != len(keys):
+            raise ValueError(message)
+        values = []
+        for s, (label, word) in enumerate(zip(keys, words)):
+            if word == b"na":
+                value = None
+            elif re.fullmatch(rb"0|-?[1-9][0-9]{0,3}", word) and -400 <= int(word) <= 1500:
+                value = int(word)
+            else:
+                raise ValueError(message)
+            if bool(valid[c] & (1 << s)) != (value is not None):
+                raise ValueError(message)
+            if value is not None:
+                readings[label] = value
+            if alarm[c] & (1 << s):
+                alarms.append(label)
+            values.append(value)
+        zones.append(values)
+
+    def peak(values):
+        return max((n for n in values if n is not None), default=None)
+
+    high, low, graphics = zones
+    if (peaks != [peak(low[1:4]+high[5:]), peak(graphics[1:]), peak(low[1:4]), peak(high[5:13]),
+                  peak(high[13:]), low[9]] or low[1] != cpu0 or not readings):
+        raise ValueError(message)
+    label = max(readings, key=readings.get)
+    summary = [f"coverage={len(readings)}/41", f"hottest={label}@{readings[label]/10:.1f}C",
+               f"alarm_zones={','.join(alarms) if alarms else 'none'}"]
+    for group in ("aoss", "cpuss", "nspss", "mdmss", "video", "camera"):
+        n = peak(value for name, value in readings.items() if name.split("-")[0] == group)
+        summary.append(f"{group}=na" if n is None else f"{group}={n/10:.1f}C")
+    return " " + " ".join(summary)
+
+
 def temperature_report(data):
     """Validate the last admin-triggered snapshot and label it as cached."""
     message = "Unexpected TSENS report. Raw output withheld."
@@ -259,20 +309,24 @@ def temperature_report(data):
     m = re.fullmatch(rb"TSENS st=(ok|partial) units=dC " + values +
                      rb" mapped=([0-7]) ready=([0-7]) " + masks +
                      rb" v=[0-9a-f]{1,8}/[0-9a-f]{1,8}/[0-9a-f]{1,8}"
-                     rb"(?: cpu0=(na|-?[0-9]{1,4}) fan_curve=(na|[0-5]/[0-5]) applied=0)?\n?", data)
+                     rb"(?: cpu0=(na|-?[0-9]{1,4}) fan_curve=(na|[0-5]/[0-5]) applied=0"
+                     rb"(?: zones=([0-9,na/-]{1,204}))?)?\n?", data)
     if not m:
         raise ValueError(message)
     nums = [None if item == b"na" else int(item) for item in m.groups()[1:7]]
     mapped, ready = int(m[8]), int(m[9])
     valid, enabled, alarm = [[int(n, 16) for n in m[i].split(b"/")] for i in (10, 11, 12)]
-    wanted = [0xffe0, 0x020e, 0x01fe]
+    wanted = [0xffff, 0xffff, 0x01ff] if m[15] else [0xffe0, 0x020e, 0x01fe]
+    versions = [int(v, 16) for v in data.split(b" v=")[1].split()[0].split(b"/")]
     if not any(valid) or ready & ~mapped or (m[1] == b"ok") != (valid == wanted):
         raise ValueError(message)
     for i in range(3):
         if (alarm[i] & ~valid[i] or valid[i] & ~enabled[i] or enabled[i] & ~wanted[i] or
+                (enabled[i] and (not mapped & (1 << i) or versions[i] >> 28 != 2)) or
+                (ready & (1 << i) and not enabled[i]) or
                 (valid[i] and not ready & (1 << i))):
             raise ValueError(message)
-    present = (valid[0] or valid[1] & 14, valid[2], valid[1] & 14, valid[0] & 0x1fe0,
+    present = (valid[0] & 0xffe0 or valid[1] & 14, valid[2] & 0x1fe, valid[1] & 14, valid[0] & 0x1fe0,
                valid[0] & 0xe000, valid[1] & 0x200)
     if any(bool(group) != (n is not None) or (n is not None and not -400 <= n <= 1500)
            for n, group in zip(nums, present)):
@@ -296,6 +350,8 @@ def temperature_report(data):
         if m[14] != band.encode():
             raise ValueError(message)
         extra = f" cpu0={value} fan_curve={band} applied=0"
+        if m[15]:
+            extra += _temperature_zones(m[15], valid, alarm, nums, cpu0, message)
     return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}{extra}"
 
 

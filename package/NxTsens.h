@@ -13,10 +13,13 @@
 #endif
 
 namespace nx_tsens {
-// NX729J vendor DTS: 16/16/9 sensors. Only CPU3..7, CPU0..2 and DDR,
-// then GPUSS0..7. Never enumerate the rest of the IP's sensor slots.
-constexpr unsigned wanted[] = {0xffe0, 0x020e, 0x01fe};
+// 7/7 NX729J vendor DTBs. The three banks expose 16/16/9 named
+// thermal zones. Only read valid status registers for enabled sensors.
+// No trip, interrupt, calibration or DSP/ISP access is needed.
+constexpr unsigned slots[] = {16, 16, 9};
+constexpr unsigned wanted[] = {(1u<<slots[0])-1, (1u<<slots[1])-1, (1u<<slots[2])-1};
 static_assert(THERMAL_CONTROLLERS == 3 && THERMAL_SENSORS == 16, "unexpected TSENS layout");
+static_assert(THERMAL_TM_STATUS + 4u*THERMAL_SENSORS <= 0x100, "TM status outside window");
 
 static bool profile() {
     struct Setting { const char *key; char digit; };
@@ -59,6 +62,7 @@ struct Region {
 struct Snapshot {
     unsigned mapped = 0, ready = 0;
     unsigned version[3] = {}, enabled[3] = {}, valid[3] = {}, alarm[3] = {};
+    int16_t zone[THERMAL_CONTROLLERS][THERMAL_SENSORS]{};
     int32_t hottest[THERMAL_GROUPS];
     int32_t ddr = THERMAL_NONE, cpu0 = THERMAL_NONE;
     Snapshot() { for (auto &v : hottest) v = THERMAL_NONE; }
@@ -76,7 +80,7 @@ struct Snapshot {
         if (!enabled[c] || !tm.open(thermal_tm_base[c])) return;
         int32_t values[THERMAL_SENSORS];
         unsigned seen = 0, flags = 0;
-        for (unsigned s = 0; s < THERMAL_SENSORS; ++s) {
+        for (unsigned s = 0; s < slots[c]; ++s) {
             if (!(enabled[c] & (1u << s))) continue;
             for (unsigned n = 0; n < THERMAL_READ_TRIES; ++n) {
                 const uint32_t word = tm.read(THERMAL_TM_STATUS + 4u * s);
@@ -97,8 +101,9 @@ struct Snapshot {
         ready |= 1u << c;
         valid[c] = seen;
         alarm[c] = flags;
-        for (unsigned s = 0; s < THERMAL_SENSORS; ++s) {
+        for (unsigned s = 0; s < slots[c]; ++s) {
             if (!(seen & (1u << s))) continue;
+            zone[c][s] = int16_t(values[s]);
             auto &peak = hottest[thermal_group_of[c][s]];
             if (values[s] > peak) peak = values[s];
             if (c == 1 && s == 1) cpu0 = values[s];
@@ -134,7 +139,21 @@ struct Snapshot {
             complete ? "ok" : "partial", field[0], field[1], field[2], field[3], field[4], field[5],
             mapped, ready, valid[0], valid[1], valid[2], enabled[0], enabled[1], enabled[2],
             alarm[0], alarm[1], alarm[2], version[0], version[1], version[2], field[6], range);
-        return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
+        // Preserve hardware slot order and missing entries. Recompute
+        // all published group peaks independently in the SSH reader.
+        if (n <= 0 || unsigned(n) >= size) { text[0]=0; return -EOVERFLOW; }
+        unsigned at=unsigned(n);
+        for (unsigned c=0;c<THERMAL_CONTROLLERS;++c) {
+            for (unsigned s=0;s<slots[c];++s) {
+                const char *before=s ? "," : c ? "/" : " zones=";
+                const int bytes=(valid[c]&(1u<<s))
+                    ? snprintf(text+at,size-at,"%s%d",before,int(zone[c][s]))
+                    : snprintf(text+at,size-at,"%sna",before);
+                if (bytes<=0 || unsigned(bytes)>=size-at) { text[0]=0; return -EOVERFLOW; }
+                at+=unsigned(bytes);
+            }
+        }
+        return int(at);
     }
 };
 } // namespace nx_tsens
