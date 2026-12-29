@@ -138,11 +138,13 @@ struct Burst {
             return view;
         }
         inTime(now);
-        // A conflict on a different client must not prevent stopping
-        // this one. Keep the response deadline if ENABLE is in flight.
-        if (!Survey::freePorts(*q,survey.view.round) && !view.error &&
+        // A pending PMIC notification or a conflict on a different
+        // client must not prevent stopping this one. ENABLE may have
+        // already started a stream. On a healthy link wait only for its
+        // original response deadline, then send DISABLE if acknowledged.
+        // No further samples can be accepted once this error is latched.
+        if ((!room || !Survey::freePorts(*q,survey.view.round)) && !view.error &&
             (view.phase==Arming || view.phase==Collecting)) view.error=Busy;
-        if (!room && (view.phase==Arming || view.phase==Collecting)) abort(Busy);
         if (view.phase==Collecting) {
             const bool done=samples.count && (target.kind!=Accel || samples.posture.stable!=Posture::Unknown);
             if (done || view.error || now-since>=observeMs) {

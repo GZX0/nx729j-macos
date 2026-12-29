@@ -802,7 +802,7 @@ static void sensorTrials() {
     using namespace fake_ssc;
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<13;++fault) {
+    for (unsigned fault=0;fault<16;++fault) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
@@ -826,6 +826,12 @@ static void sensorTrials() {
         };
         assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,nullptr));
         pump();
+        uint8_t panReply[12]={0x0c,0x80,0,0,1,0,0,0,0x15};
+        if (fault>=13) {
+            assert(!nx_pan_submit()); pump();
+            assert(!qcom_glink_send(&s.remote,s.pmic,panReply,sizeof panReply)); pump();
+            assert(s.enables==1 && nxPanView.state==NxPan::Listening);
+        }
         assert(!nx_sensors_submit()); pump();
         assert(s.sensorsOpened==1);
         s.notifySensor(initialUp); pump();
@@ -885,6 +891,43 @@ static void sensorTrials() {
         checkWire(false);
         assert(nx_usb_input_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_trial_submit(1)==-EBUSY);
         check("sample=arming kind=1");
+        if (fault>=13) {
+            // PAN has priority while an ENABLE response is still in
+            // flight. Keep waiting for that specific reply, do not
+            // abandon an active stream or publish its first sample.
+            uint8_t dp[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff,0,1,3};
+            dp[20]=0xc4;
+            assert(!qcom_glink_send(&s.remote,s.pmic,dp,sizeof dp)); pump();
+            assert(nxPanView.waiting && s.acks==1 && s.gets==6 && trials==1);
+            assert(nxTrialView.phase==NxTrial::Arming && nxTrialView.error==NxTrial::Busy);
+            if (fault==13) {
+                assert(!qcom_glink_send(&s.remote,s.pmic,panReply,sizeof panReply)); pump();
+            }
+            send(report(100,1025,reading(0)),0x5203);
+            assert(!nxTrialView.count && trials==1);
+            tick+=fault==15?1000:999;
+            send(ack(1),0x5203);
+            if (fault==15) {
+                assert(trials==2 && nxTrialView.uncertain && !nxTrialView.stopped);
+                assert(nx_trial_submit(2)==-EBUSY && !nxTrialPending); // PAN reply is still due
+            } else {
+                assert(trials==2 && nxTrialView.phase==NxTrial::Stopping);
+                checkWire(true);
+                send(ack(2),0x5203);
+                assert(trials==3 && nxTrialView.stopped && !nxTrialView.uncertain);
+            }
+            assert(qsh_rd32(sent.data+4)==6 && nxTrialView.closed && s.acks==1);
+            check("sample=failed kind=1");
+            assert(!strstr(text,"data=") && nxTrialView.error==NxTrial::Busy);
+            if (fault!=13) {
+                assert(!qcom_glink_send(&s.remote,s.pmic,panReply,sizeof panReply)); pump();
+            }
+            assert(nxPanView.notices==1 && nxPanView.confirmed==1 && !nxPanView.waiting);
+            if (fault==15) assert(nx_trial_submit(2)==-EIO && !nxTrialPending);
+            tick=Sample::refreshMs; pump(); s.complete(); pump();
+            assert(s.gets==12 && s.enables==1 && s.acks==1 && !guard.held);
+            continue;
+        }
         if (fault==10 || fault==11) {
             // Even an identical NEW_SERVER after DEL_SERVER within
             // one worker tick must revoke the old client's identity.
