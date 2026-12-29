@@ -1,0 +1,78 @@
+--- a/ArmCpu.cpp
++++ b/ArmCpu.cpp
+@@ -1969,6 +1969,75 @@
+   return 0;
+ }
+
++// NX729J ADSP diagnostics, thread context only. Inspect just RSC, IPCC
++// and PDC6 in the existing distributor mapping. No IAR, mask or ACK.
++// A non-secure read can be RAZ. A clear group bit or zero IROUTER is
++// not evidence of ownership. This snapshot does not reserve an IRQ.
++static bool nxAdspIrqAwake (void)
++{
++  return __atomic_load_n (&gBootRegistered, __ATOMIC_ACQUIRE) == 1 && gGicShared == 1 &&
++         armcpu_gic_ready == 1 && gDist != 0 && gBootLogicalId < ARMCPU_SMP_SLOTS &&
++         (__atomic_load_n (&gCoreOnlineMask, __ATOMIC_ACQUIRE) & (1U << gBootLogicalId)) != 0 &&
++         !ml_is_quiescing () &&
++         (&sheng_system_sleeping == nullptr || !__atomic_load_n (&sheng_system_sleeping, __ATOMIC_ACQUIRE)) &&
++         !__atomic_load_n (&gSleepDeepPending, __ATOMIC_ACQUIRE) &&
++         !__atomic_load_n (&gSpiSleepPendingRestore, __ATOMIC_ACQUIRE) &&
++         !__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE);
++}
++
++extern "C" int armcpu_nx_adsp_irq (uint32_t intid, uint32_t *flags, uint64_t *route)
++{
++  if (flags != nullptr) { *flags = 0; }
++  if (route != nullptr) { *route = 0; }
++  if (!flags || !route || (intid != 37 && intid != 261 && intid != 518)) { return -1; }
++  if (!nxAdspIrqAwake ()) { return -2; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (lock == nullptr) { return -2; }
++  IOLockLock (lock);
++  int rc = -2;
++  do {
++    if (!nxAdspIrqAwake ()) { break; }
++    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++    if (used > ARMCPU_SPI_SLOTS) { break; }
++    uint32_t routes = 0;
++    for (uint32_t slot = 0; slot < used; ++slot) {
++      if (gSpi[slot].id == intid) { routes |= 1U << slot; }
++    }
++    if (routes != __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { break; }
++    // Software-pended IPIs bypass the normal handler table.
++    const bool ipi = gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + ARMCPU_SMP_SLOTS;
++    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < 2) { break; } // IPCC + RSC
++    const uint32_t word = 4 * (intid / 32), bit = 1U << (intid % 32);
++    const uint32_t cfg = 0xc00 + 4 * (intid / 16), edge = 2U << (2 * (intid % 16));
++    const uintptr_t base = gDist;
++    uint32_t first = 0, control = 0, capacity = 0;
++    uint64_t router = 0;
++    for (unsigned pass = 0; pass < 2; ++pass) {
++      if (!nxAdspIrqAwake () || gDist != base) { break; }
++      const uint32_t ctl = read32 (base, 0), typer = read32 (base, 4);
++      // RWP clear, Group 1 and affinity routing enabled, implemented SPI.
++      if ((ctl & 0x80000012U) != 0x12U || typer == 0xffffffffU ||
++          intid >= ((typer & 31U) + 1U) * 32U) { break; }
++      uint32_t value = routes || ipi ? 1U : 0U;
++      if (read32 (base, 0x100 + word) & bit) { value |= 2U; }
++      if (read32 (base, 0x200 + word) & bit) { value |= 4U; }
++      if (read32 (base, 0x300 + word) & bit) { value |= 8U; }
++      if (read32 (base, cfg) & edge) { value |= 16U; }
++      if (read32 (base, 0x80 + word) & bit) { value |= 32U; }
++      const uint64_t target = read64 (base, 0x6000 + 8 * intid);
++      if (target == gBootAffinity) { value |= 64U; } // exact, never IRM
++      if (target == ~0ULL || read32 (base, 0) != ctl || !nxAdspIrqAwake () || gDist != base) { break; }
++      if (!pass) {
++        first = value; router = target; control = ctl; capacity = typer;
++      } else if (value == first && target == router && ctl == control && typer == capacity) {
++        *flags = value; *route = target; rc = 0;
++      }
++    }
++  } while (false);
++  IOLockUnlock (lock);
++  return rc;
++}
++
+ // One text row of the statistics for a board log. Row 0, always there: the IPI totals, whether the scheduler got
+ // ml_cpu_init_completed, the idle latency the cores are registered with, and the firmware's PSCI answers. With diag=1 one more row
+ // per registered core follows, each list in the order of the ranges of ArmCpuCoreStats:

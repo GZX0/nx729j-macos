@@ -48,6 +48,27 @@ static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
 static int (*nx_tsens_status)(char *, unsigned);
 static int (*nx_fan_status)(char *, unsigned);
+static int (*nx_adsp_status)(char *, unsigned);
+static int (*nx_game_status)(char *, unsigned);
+static int (*nx_pdc_status)(char *, unsigned);
+static unsigned pdcReads;
+static int pdc(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++pdcReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"PDC6",4); return 4;
+}
+static unsigned gameReads;
+static int game(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++gameReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"GAME",4); return 4;
+}
+static unsigned adspReads;
+static int adsp(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++adspReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"ADSP",4); return 4;
+}
 static unsigned fanReads;
 static int fan(char *s,unsigned cap) {
     assert(!uid && cap==512); ++fanReads;
@@ -134,8 +155,46 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=5;
+    value=8;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=7;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_pdc_status=pdc;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxpdc6,&read)==ENOENT && !pdcReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !pdcReads && run(nxpdc6,&write)==EPERM);
+    assert(!run(nxprobe,&write) && pdcReads==1 && !adspReads);
+    assert(!run(nxpdc6,&read) && !strcmp(output,"PDC6") && pdcReads==1);
+    shortReport=-ENOTSUP;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxpdc6,&read)==ENOENT && pdcReads==2);
+    shortReport=0;
+    value=6;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_game_status=game;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxgame,&read)==ENOENT && !gameReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !gameReads && run(nxgame,&write)==EPERM);
+    assert(!run(nxprobe,&write) && gameReads==1);
+    uid=501;
+    assert(!run(nxgame,&read) && !strcmp(output,"GAME") && gameReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxgame,&read)==ENOENT && gameReads==2);
+    shortReport=0;
+    value=5;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_adsp_status=adsp;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxadsp,&read)==ENOENT && !adspReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !adspReads);
+    assert(!run(nxprobe,&write) && adspReads==1);
+    assert(!run(nxadsp,&read) && !strcmp(output,"ADSP") && adspReads==1);
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxadsp,&read)==ENOENT && adspReads==2);
+    shortReport=0;
     value=4;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_fan_status=fan;

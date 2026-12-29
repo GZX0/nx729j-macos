@@ -2,6 +2,7 @@
 """Read a macOS status report or open an interactive, fingerprint-verified SSH session."""
 import argparse
 import ipaddress
+from itertools import combinations
 from pathlib import Path
 import re
 import runpy
@@ -48,12 +49,18 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
 
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
 TEMPERATURE_QUERY = "/usr/sbin/sysctl -n kern.nxtemp"
+HARDWARE_QUERIES = {
+    "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
+    "game": "/usr/sbin/sysctl -n kern.nxgame",
+    "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
+}
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
     "input": "/usr/sbin/sysctl -n kern.nxusbinput",
     "resources": "/usr/sbin/sysctl -n kern.nxbat_db",
     "plan": "/usr/sbin/sysctl -n kern.nxbat_plan",
+    "bandwidth": "/usr/sbin/sysctl -n kern.nxbat_bw",
     "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
 }
 _SAMPLE = re.compile(
@@ -64,12 +71,79 @@ _PREVIOUS = re.compile(
     rb"st=-?[0-9]{1,10} err=-?[0-9]{1,10} qrtr=-?[0-9]{1,10}) (.+)")
 
 
+def _bandwidth_groups(line, name, size):
+    """Recover ordered VCD group sizes, or a preview error code."""
+    row = re.fullmatch(name + rb" rc=(0|-1|-2) count=([0-8]) domains=([0-8]) batches=([0-8]) "
+                       rb"max=([0-4]) commit=([0-9a-f]{2}) end=([0-9a-f]{2})", line)
+    if not row:
+        return None
+    rc, count, domains, batches, largest = map(int, row.groups()[:5])
+    commit, end = (int(v, 16) for v in row.groups()[5:])
+    if rc:
+        return rc if not any((count, domains, batches, largest, commit, end)) else None
+    if count != size or commit.bit_length() != size:
+        return None
+    # Each commit ends a domain. Pack whole domains into four slots in order.
+    groups, previous, used, expected = [], 0, 0, 0
+    for i in range(1, size + 1):
+        if commit & (1 << (i - 1)):
+            width = i - previous
+            if used + width > 4:
+                if width > 4:
+                    return None
+                expected |= 1 << (previous - 1)
+                used = 0
+            groups.append(width)
+            used += width
+            previous = i
+    expected |= 1 << (size - 1)
+    if (domains, batches, largest, end) != (len(groups), bin(expected).count("1"), max(groups), expected):
+        return None
+    return tuple(groups)
+
+
+def _bandwidth_preview(lines):
+    if len(lines) != 4 or lines[0] != b"bandwidth=preview slots=4 baseline=unknown applied=0":
+        return False
+    lpass = _bandwidth_groups(lines[1], b"lpass", 4)
+    scm = _bandwidth_groups(lines[2], b"scm", 7)
+    both = _bandwidth_groups(lines[3], b"both", 8)
+    if None in (lpass, scm, both) or lpass == -2:
+        return False
+    # LP0 plus the three shared links are checked first. A later invalid
+    # SCM-only row can be preceded by overflow only with >=2 LPASS links
+    # together, since at most three valid SCM-only links precede it.
+    if lpass == -1:
+        return both == -1
+    if scm == -1:
+        return both == -1 or (both == -2 and max(lpass) >= 2)
+    if scm == -2:
+        return both == -2
+    # BOTH adds only LP0 to SCM. It joins an existing domain or creates
+    # one. LPASS must fit in the same ordered domains, including LP0's.
+    for i in range(len(scm) + 1):
+        for new in (True, False):
+            if not new and i == len(scm):
+                continue
+            merged = scm[:i] + (1,) + scm[i:] if new else scm[:i] + (scm[i] + 1,) + scm[i+1:]
+            if both != (-2 if max(merged) > 4 else merged):
+                continue
+            for indices in combinations(range(len(merged)), len(lpass)):
+                if i in indices and all(n <= merged[j] for n, j in zip(lpass, indices)):
+                    return True
+    return False
+
+
 def battery_report(data, mode):
     """Emit only checked readings and resource labels. Never include a boot ID."""
     message = "Unexpected battery report. Raw output withheld."
     if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
         raise ValueError(message)
     lines = data.removesuffix(b"\n").split(b"\n")
+    if mode == "bandwidth":
+        if len(data) > 239 or not _bandwidth_preview(lines):
+            raise ValueError(message)
+        return b"\n".join(lines).decode("ascii")
     if mode == "input":
         # This is the USB input cache, not the cell voltage/current. Only
         # ready samples carry readings. A link can fail before the first GET.
@@ -178,13 +252,102 @@ def temperature_report(data):
     return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}"
 
 
-def report_query(wifi, wifi_link, battery, board_report=False, temperature=False, wifi_traffic=False):
-    if sum((wifi, wifi_link, battery is not None, board_report, temperature, wifi_traffic)) > 1:
+_ADSP_WORD = rb"(0|[1-9a-f][0-9a-f]{0,7})"
+_ADSP_STATUS = re.compile(
+    rb"ADSP rsc=([0-7][0-9a-f]) ipcc=([0-7][0-9a-f]) wdog=([0-7][0-9a-f]) "
+    rb"conflict=([0-7]) unknown=([0-7]) pdc6=unchecked drv2=(2|-[6-9]|-1[01]) "
+    rb"issues=(0|[1-9a-f][0-9a-f]{0,2}) irq=" + b"/".join([_ADSP_WORD] * 2) +
+    rb" wait=" + b"/".join([_ADSP_WORD] * 3) + rb" commands=(?:[3-9]|1[0-6]) xo=unknown applied=0\n?")
+
+
+_GAME_CONFIG = rb"([0-9a-f]{3}|[1-9a-f][0-9a-f]{3,7})"
+_GAME_STATUS = re.compile(
+    rb"GAME st=(ok|equal|config|changed|invalid) pos=(up|down|unknown) "
+    rb"gpio17=(0|1|na) gpio85=(0|1|na) cfg17=" + _GAME_CONFIG + rb" cfg85=" + _GAME_CONFIG + rb"\n?")
+
+
+def _game_report(data):
+    """Mirror NxGameSwitch.h. Only stable complementary GPIO inputs give a position."""
+    message = "Unexpected GAME report. Raw output withheld."
+    match = len(data) <= 512 and _GAME_STATUS.fullmatch(data)
+    if not match:
+        raise ValueError(message)
+    state, position, a, b = match.groups()[:4]
+    cfg17, cfg85 = int(match[5], 16), int(match[6], 16)
+    inputs = not (cfg17 | cfg85) & ~0x1c3
+    sentinel = 0xffffffff in (cfg17, cfg85)
+    if state in (b"ok", b"equal"):
+        if not inputs or b"na" in (a, b) or (state == b"equal") != (a == b):
+            raise ValueError(message)
+        expected = b"unknown" if a == b else b"down" if a == b"1" else b"up"
+        if position != expected:
+            raise ValueError(message)
+    else:
+        if (position, a, b) != (b"unknown", b"na", b"na"):
+            raise ValueError(message)
+        # A changed configuration may no longer be an input. All-ones
+        # always wins over a change; invalid level data requires inputs.
+        if ((state == b"invalid" and not (sentinel or inputs)) or
+                (state != b"invalid" and sentinel) or (state == b"config" and inputs)):
+            raise ValueError(message)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
+def hardware_report(data, mode):
+    """Validate the requested cached snapshot before showing any output."""
+    if mode == "pdc":
+        # Only a visible, inactive and unregistered Group 1 SPI. Boot
+        # affinity and edge configuration are independent observations.
+        if len(data) > 96 or not re.fullmatch(
+                rb"PDC6 version=3[0-9a-f]{4} type_bits=[02467] enable_bit=[01] wdog=[2367]0 applied=0\n?", data):
+            raise ValueError("Unexpected PDC6 report. Raw output withheld.")
+        return data.removesuffix(b"\n").decode("ascii")
+    if mode == "game":
+        return _game_report(data)
+    message = "Unexpected ADSP report. Raw output withheld."
+    match = mode == "adsp" and len(data) <= 512 and _ADSP_STATUS.fullmatch(data)
+    if not match:
+        raise ValueError(message)
+    flags = [int(value, 16) for value in match.groups()[:3]]
+    # NxAdspAudit.h: registered, enabled, pending or active indicate a
+    # conflict. Missing Group1 means ownership is unknown, independently.
+    conflict = sum(1 << i for i, value in enumerate(flags) if value & 0x0f)
+    unknown = sum(1 << i for i, value in enumerate(flags) if not value & 0x20)
+    if (conflict, unknown) != (int(match[4]), int(match[5])):
+        raise ValueError(message)
+    state = int(match[6])
+    issues, enable, status, *wait = (int(value, 16) for value in match.groups()[6:])
+    if 0xffffffff in (enable, status, *wait):
+        raise ValueError(message)
+    # NxWcnDrv2.h publishes only stable samples. The busy mask is the
+    # sole summary whose underlying control and status words stay private.
+    expected = issues & 0x70
+    expected |= sum(1 << i for i, value in enumerate(wait) if value)
+    if status:
+        expected |= 0x100
+    if (enable | status) & ~7:
+        expected |= 0x200
+    if enable & 4:
+        expected |= 0x400
+    if not enable & 1:
+        expected |= 0x800
+    priority = ((0x100, -6), (0x200, -7), (0x70, -8), (7, -9), (0x400, -10), (0x800, -11))
+    if expected != issues or state != next((s for mask, s in priority if expected & mask), 2):
+        raise ValueError(message)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
+def report_query(wifi, wifi_link, battery, board_report=False, temperature=False, wifi_traffic=False, hardware=None):
+    if sum((wifi, wifi_link, battery is not None, board_report, temperature, wifi_traffic, hardware is not None)) > 1:
         raise ValueError("Request one report per connection.")
     if wifi_traffic:
         return WIFI_TRAFFIC_QUERY
     if temperature:
         return TEMPERATURE_QUERY
+    if hardware is not None:
+        if hardware not in HARDWARE_QUERIES:
+            raise ValueError("Unknown hardware report.")
+        return HARDWARE_QUERIES[hardware]
     if battery is not None:
         if battery not in BATTERY_QUERIES:
             raise ValueError("Unknown battery report.")
@@ -417,14 +580,21 @@ def command(host):
             "-o", "ConnectTimeout=30", host, "/bin/sh -s"]
 
 
-def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False, wifi_traffic=False):
-    query = report_query(wifi, wifi_link, battery, temperature=temperature, wifi_traffic=wifi_traffic)
+def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False, wifi_traffic=False,
+            hardware=None):
+    query = report_query(wifi, wifi_link, battery, temperature=temperature, wifi_traffic=wifi_traffic, hardware=hardware)
+    if hardware and not host:
+        raise ValueError("Hardware cache requires --ssh or --connect.")
     if battery == "input" and not host:
         raise ValueError("USB input cache requires --ssh or --connect.")
+    if battery == "bandwidth" and not host:
+        raise ValueError("Bandwidth preview requires --ssh or --connect.")
     probe = query + "\n" if query else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL if wifi_link or wifi_traffic or battery or temperature else None,
+                          stderr=subprocess.DEVNULL if wifi_link or wifi_traffic or battery or temperature or hardware else None,
                           check=True, timeout=90 if host else 30)
+    if hardware:
+        return hardware_report(proc.stdout, hardware)
     if temperature:
         return temperature_report(proc.stdout)
     if battery:
@@ -511,9 +681,9 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
 
 
 def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False, battery=None,
-            temperature=False, wifi_traffic=False):
+            temperature=False, wifi_traffic=False, hardware=None):
     """Pin one session to the verified key. Reports request one fixed command."""
-    query = report_query(wifi, wifi_link, battery, board_report, temperature, wifi_traffic)
+    query = report_query(wifi, wifi_link, battery, board_report, temperature, wifi_traffic, hardware)
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
@@ -537,12 +707,15 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or wifi_traffic or battery or temperature else {}
+            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or wifi_traffic or battery or temperature or hardware else {}
             result = subprocess.run([*args, "-n", target, query],
                                     cwd=known.parent, stdout=subprocess.PIPE,
                                     timeout=90 if via_usbmux is not None else 120, **quiet)
             if result.returncode:
                 return result.returncode
+            if hardware:
+                print(hardware_report(result.stdout, hardware))
+                return 0
             if temperature:
                 print(temperature_report(result.stdout))
                 return 0
@@ -576,6 +749,8 @@ def main(argv=None):
                              "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
+    report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
+                        help="read the cached ADSP IRQ/RSC, PDC6 or game switch snapshot over SSH without probing hardware")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",
@@ -586,19 +761,21 @@ def main(argv=None):
                         help="read up to two logged samples per Wi-Fi stall, drop, TCP and worker counter")
     report.add_argument("--battery", choices=tuple(BATTERY_QUERIES),
                         help="read battery values, service state, cmd-db inventory/plan, previous boot records "
-                             "or the remote USB input cache without starting the DSP")
+                             "or remote USB input/bandwidth previews without starting the DSP")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
     if args.via_usbmux is not None and args.connect is None:
         parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
-    if args.battery == "input" and not (args.ssh or args.connect):
-        parser.error("--battery input requires --ssh or --connect")
+    if args.hardware and not (args.ssh or args.connect):
+        parser.error("--hardware requires --ssh or --connect")
+    if args.battery in ("input", "bandwidth") and not (args.ssh or args.connect):
+        parser.error(f"--battery {args.battery} requires --ssh or --connect")
     if args.connect is not None:
         try:
             return connect(args.connect, args.fingerprint, args.via_usbmux,
                            wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery, temperature=args.temperature,
-                           wifi_traffic=args.wifi_traffic)
+                           wifi_traffic=args.wifi_traffic, hardware=args.hardware)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -606,7 +783,7 @@ def main(argv=None):
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
         print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery,
-                      temperature=args.temperature, wifi_traffic=args.wifi_traffic))
+                      temperature=args.temperature, wifi_traffic=args.wifi_traffic, hardware=args.hardware))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 

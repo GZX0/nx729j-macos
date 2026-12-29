@@ -20,10 +20,13 @@ case "${1-}" in
         sysctl -n kern.nxalt 2>/dev/null || :
         sysctl -n kern.nxtemp 2>/dev/null || :
         sysctl -n kern.nxfan 2>/dev/null || :
+        sysctl -n kern.nxadsp 2>/dev/null || :
+        sysctl -n kern.nxgame 2>/dev/null || :
+        sysctl -n kern.nxpdc6 2>/dev/null || :
         sysctl -n kern.nxusbinput 2>/dev/null || :
         exit 0 ;;
-    panel|port|temp|fan|input|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    panel|port|temp|fan|adsp|game|pdc|input|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then
@@ -88,6 +91,27 @@ if [ "$1" = input ]; then
             *) exit 1 ;;
         esac
     done
+fi
+
+if [ "$1" = pdc ]; then
+    sysctl -w kern.nxprobe=7 >/dev/null
+    sysctl -n kern.nxpdc6
+    exit
+fi
+
+if [ "$1" = game ]; then
+    sysctl -w kern.nxprobe=6 >/dev/null
+    sysctl -n kern.nxgame
+    exit
+fi
+
+if [ "$1" = adsp ]; then
+    # Request only an IRQ and active-slot observation. No DSP launch.
+    sysctl -w kern.nxprobe=5 >/dev/null
+    sysctl -n kern.nxadsp
+    sysctl -n kern.nxbat_plan
+    sysctl -n kern.nxbat_bw
+    exit
 fi
 
 if [ "$1" = fan ]; then

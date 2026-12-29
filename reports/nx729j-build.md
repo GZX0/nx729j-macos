@@ -139,7 +139,26 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 
 [ADSP 电源事务](../package/AdspProbe.cpp)只使用 TCS1。原来的三项只读调查保持原范围，全 1 回读改报未知。实际发起事务前，还要求控制位、等待掩码、命令使能和本槽中断均已清空。核对两条供电请求的地址、数据和命令，再发触发信号。完成时先核对本槽中断、两条命令完成位和掩码，依次撤销触发和活动状态，清除本槽命令和等待掩码，最后仅确认自己的中断。遇到回读失败、其他中断抢占或超时，禁止重用未完成的事务。参见 [Linux RPMh RSC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c) 和[模拟丢写测试](../tests/nx729j_adsp_power.cpp)。真实硬件的寄存器回读尚未核验。
 
-[看门狗模型](../package/NxAdspWatchdog.h)按 [Linux PDC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 的 3.2 版本分界解码使能位。已模拟启动前、运行期间和清理时的事件竞争。尚未映射 PDC 或挂接真实中断，仍报告 `pdc6=unchecked`。须先核实中断归属和挂起状态。改变触发极性可能产生伪中断。
+[看门狗模型](../package/NxAdspWatchdog.h)按 [Linux PDC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 的 3.2 版本分界解码使能位。已模拟启动前、运行期间和清理时的事件竞争。当前真机没有映射 PDC 或挂接看门狗中断，资源清单仍报告 `pdc6=unchecked`。新源码的独立查询仅读取配置，不改变触发极性。
+
+### 下一版按需硬件查询
+
+2026-12-29 在现有两项菜单、启用 KeyStore 的手机上经 SSH 间隔约 8 分钟复查。触控从 2287 帧增至 2440 帧，两次坏帧和显示错误均为 0。按键有效采样从 881533 增至 924124，累计读取失败仍为 1。电源按下和松开各增加 1 次，熄屏请求累计仍为 1。此计数无法证明每次按压均触发了熄屏。自动熄屏仍为 10 分钟。当前内核没有下表新增接口，`kern.nxbat_start=0`，没有电量样本。
+
+下表适用于下次合并内核。手机端使用管理员身份执行 `sh scripts/nx729j-hardware.sh 操作名`，也可在已授权的 SSH 会话内执行。电脑端用 `python scripts/nx729j-live.py --ssh USER@HOST` 加表中参数查看缓存。旧内核只更新工具无法读到新寄存器。各操作互相独立，不会修改供电、启动 DSP、注册中断或发送按键。
+
+| 操作名 | 电脑端读取参数 | 检查内容 |
+| --- | --- | --- |
+| `adsp` | `--hardware adsp` | 前后对照 RSC、IPCC 和看门狗三路 GIC 状态，双读 DRV2 当前三个活动槽。此操作不映射 PDC。 |
+| `adsp` 同时列出 | `--battery plan` 和 `--battery bandwidth` 分开读 | 解析 cmd-db 副本，预览 LPASS、SCM 和合并请求。每批最多 4 条，同一时钟域不拆批。分组过宽为 −2，元数据不可用为 −1。 |
+| `pdc` | `--hardware pdc` | 仅在看门狗中断可见且空闲时，单独双读 PDC6。版本限 3.x。3.2 起读配置位 3，之前读使能组的位 6。只输出触发与使能位，不泄露相邻线路。 |
+| `game` | `--hardware game` | [竞技拨键](../package/NxGameSwitch.h)读取 GPIO17、85。至少 50 毫秒内分 6 次核对。稳定的 0/1 对应向上，1/0 对应向下。配置、接点或状态不确定时返回未知。未绑定快捷操作。 |
+
+[离线核对](../scripts/nx729j-adsp-irqs.py)在 HyperOS4 的 7 份基础设备树均确认应用处理器使用 DRV2，基址为 `0x17a20000`，TCS 偏移 `0xd00`，中断为 SPI 5。ADSP 的 `xo` 和 PCIe0 的 `pcie_ref_clk_src` 指向同一 RPMh 时钟 0。两个供电请求分别指向 `lcx.lvl`、`lmx.lvl`，请求均为 0x180。静态设备树不能给出运行时的其他使用者或供电档位。
+
+[中断检查](../patches/nx729j-armcpu.patch)的 `conflict`、`unknown` 从低到高分别表示 GIC 37、261、518。已注册、已使能、待处理或正在服务时标为冲突。无法确认 Group 1 时标为未知。注册表空位不足两路、系统处于休眠切换或读数改变时拒绝检查。启动线程会在固件等待后和注册前重读，再核对已注册两路的电平模式和使能位。快照没有预留中断。PDC6 的 `type_bits=6 enable_bit=1` 仅说明回读符合上升沿配置，看门狗处理尚未接入。零值也可能是访问受限。
+
+[共享请求模型](../package/NxAdspBandwidth.h)按 [Linux 时钟](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/clk-rpmh.c)合并普通和仅活动时钟请求，按[电源域](https://github.com/torvalds/linux/blob/v6.18/drivers/pmdomain/qcom/rpmhpd.c)保留其他用户的供电下限。模拟交接或退出时，若缺少任一相关基线，返回 −3 并丢弃整组结果。该模型没有接入硬件写入。实际基线、PDC6 继承状态、带宽及异常恢复仍需确认。不要依据 `applied=0` 的预览启动 DSP。
 
 ### USB 输入与电池电流
 

@@ -29,6 +29,7 @@ inline unsigned peakY(unsigned i, const nx_wcn::BcmData &data, uint32_t peak) {
 }
 
 struct Plan {
+    static constexpr int xoOn = 3; // clk-rpmh.c, bi_tcxo_div2 / bi_tcxo_div2_ao
     // -1 unavailable. Show both the vendor request and mainline proxy
     // index. The generic ARC helper clamps above maximum, so check again.
     int xo, vendor[2], maximum[2];
@@ -53,7 +54,7 @@ struct Plan {
             return rc;
         }
         // Reject aliases even when the other name is outside both routes.
-        if (!nx_wcn::uniqueBcmAddress(db, bytes, resource.address)) return QcomRpmhCorrupt;
+        if (!nx_wcn::uniqueAddress(db, bytes, nx_wcn::Bcm, resource.address)) return QcomRpmhCorrupt;
         link[i] = {int(peakY(i, data, UINT32_MAX)), int(data.vcd)};
         return QcomRpmhOk;
     }

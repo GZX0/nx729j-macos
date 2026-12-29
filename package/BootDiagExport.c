@@ -551,6 +551,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
 // This metadata is available even when the ADSP boot argument is zero.
 extern int nx_battery_db_text(char *, size_t) __attribute__((weak_import));
 extern int nx_battery_plan_text(char *, size_t) __attribute__((weak_import));
+extern int nx_battery_bw_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_db_status SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
@@ -578,6 +579,20 @@ static int nx_battery_plan_status SYSCTL_HANDLER_ARGS {
 static const char d_nx_battery_plan[] BDE_DC = "NX729J LPASS/SCM ARC and peak BCM calculation, no votes";
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_plan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_plan_status, "A", d_nx_battery_plan);
+
+static int nx_battery_bw_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_battery_bw_text) return ENOTSUP;
+  char text[320];
+  const int n = nx_battery_bw_text(text, sizeof text);
+  if (n < 0) return -n;
+  if (!n || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_battery_bw[] BDE_DC = "NX729J LPASS/SCM VCD grouping preview, no votes";
+SYSCTL_PROC(_kern, OID_AUTO, nxbat_bw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_battery_bw_status, "A", d_nx_battery_bw);
 
 // Read with "sysctl kern.rm8" from the on-screen keyboard. Only latched
 // numeric samples. No device I/O, user records, network IDs or log data.
@@ -929,6 +944,9 @@ extern int nx_panel_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_port_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_tsens_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_fan_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_adsp_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_game_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_pdc_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));

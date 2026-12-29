@@ -64,9 +64,10 @@ inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigne
 }
 
 // Include aliases under vendor names outside the observed resources.
-// BCM addresses are compared in full, unlike the related VRM registers.
-inline bool uniqueBcmAddress(const uint8_t *db, size_t bytes, uint32_t address) {
-    if (!db || bytes < 144 || (address >> 16) != Bcm || (address & 3u)) return false;
+// ARC and BCM addresses are compared in full, unlike VRM register groups.
+inline bool uniqueAddress(const uint8_t *db, size_t bytes, unsigned kind, uint32_t address) {
+    if (!db || bytes < 144 || (kind != Arc && kind != Bcm) ||
+        (address >> 16) != kind || (address & 3u)) return false;
     unsigned hits = 0;
     for (unsigned i = 0; i < 8; ++i) {
         const uint8_t *slave = db + 8 + 16 * i;

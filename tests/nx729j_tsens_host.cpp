@@ -54,6 +54,7 @@ struct IODeviceMemory {
     }
     void release() { assert(refs); --refs; }
 };
+static void IOSleep(unsigned) { assert(false); }
 #include "../package/NxTsens.h"
 
 static uint32_t word(int dC) { return THERMAL_STATUS_VALID | (uint32_t(dC) & 0xfffu); }

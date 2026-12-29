@@ -4,8 +4,9 @@
 #pragma once
 
 enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
+       NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_LAST_READ = NX_PDC_READ,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
-static char nx_hw_report[NX_FAN_READ][NX_REPORT_SIZE];
+static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
 
 static int nx_hw_action SYSCTL_HANDLER_ARGS {
@@ -25,10 +26,12 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
     if (value < -1 || value > 1) return EINVAL;
     if (!nx_panel_step || !nx_panel_status) return ENOTSUP;
     apply = nx_panel_step;
-  } else if (value < NX_PANEL_READ || value > NX_FAN_READ) return EINVAL;
+  } else if (value < NX_PANEL_READ || value > NX_LAST_READ) return EINVAL;
   const int which = apply ? NX_PANEL_READ : value;
-  int (*sample)(char *, unsigned) = which == NX_PANEL_READ ? nx_panel_status :
-      which == NX_PORT_READ ? nx_port_status : which == NX_TSENS_READ ? nx_tsens_status : nx_fan_status;
+  int (*const readers[])(char *, unsigned) = {nx_panel_status, nx_port_status, nx_tsens_status,
+                                              nx_fan_status, nx_adsp_status, nx_game_status, nx_pdc_status};
+  _Static_assert(sizeof readers / sizeof *readers == NX_LAST_READ, "probe dispatch mismatch");
+  int (*sample)(char *, unsigned) = readers[which - 1];
   if (!sample) return ENOTSUP;
   if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
   char *text = nx_hw_report[which - 1];
@@ -39,7 +42,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
   text[ok ? n : 0] = 0;
   __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
   if (rc) return rc;
-  if ((which == NX_TSENS_READ || which == NX_FAN_READ) &&
+  if (which >= NX_TSENS_READ &&
       (n == -EBUSY || n == -ENOTSUP || n == -EINVAL || n == -EOVERFLOW)) return -n;
   return ok ? 0 : EIO;
 }
@@ -47,7 +50,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
 static int nx_hw_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  if (arg2 < NX_PANEL_READ || arg2 > NX_FAN_READ) return EINVAL;
+  if (arg2 < NX_PANEL_READ || arg2 > NX_LAST_READ) return EINVAL;
   if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
   char text[NX_REPORT_SIZE];
   const size_t n = strlcpy(text, nx_hw_report[arg2 - 1], sizeof text);
@@ -110,7 +113,16 @@ SYSCTL_PROC(_kern, OID_AUTO, nxusbinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_altmode_snapshot, "A", d_nx_alt);
-static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan tach pin)";
+static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan tach pin, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6)";
+static const char d_nx_pdc[] BDE_DC = "Last manual NX729J PDC6 observation, no IRQ attach";
+SYSCTL_PROC(_kern, OID_AUTO, nxpdc6, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_PDC_READ,
+            nx_hw_snapshot, "A", d_nx_pdc);
+static const char d_nx_game[] BDE_DC = "Last manual NX729J game switch sample, no key events";
+SYSCTL_PROC(_kern, OID_AUTO, nxgame, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_GAME_READ,
+            nx_hw_snapshot, "A", d_nx_game);
+static const char d_nx_adsp[] BDE_DC = "NX729J last explicit ADSP interrupt and RSC snapshot, no startup";
+SYSCTL_PROC(_kern, OID_AUTO, nxadsp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_ADSP_READ,
+            nx_hw_snapshot, "A", d_nx_adsp);
 static const char d_nx_fan[] BDE_DC = "Last explicit NX729J fan tachometer pin observation";
 SYSCTL_PROC(_kern, OID_AUTO, nxfan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_FAN_READ,
             nx_hw_snapshot, "A", d_nx_fan);

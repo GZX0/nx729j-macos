@@ -23,7 +23,7 @@ def cells(*values):
     return struct.pack(f">{len(values)}I", *values)
 
 
-def tree(change=None):
+def tree(*changes):
     # Local phandles differ from the ROM. Include a nonzero PDC range base
     # and an inherited interrupt parent to exercise both translations.
     nodes = {
@@ -41,15 +41,35 @@ def tree(change=None):
         "/smp/in": {"qcom,entry-name": "slave-kernel", "phandle": 4,
                     "interrupt-controller": (), "#interrupt-cells": 2},
         "/smp/out": {"qcom,entry-name": "master-kernel", "phandle": 5, "#qcom,smem-state-cells": 1},
+        "/rsc": {"compatible": "qcom,rpmh-rsc", "label": "apps_rsc", "qcom,drv-count": 3,
+                 "reg-names": "drv-0\0drv-1\0drv-2",
+                 "reg": (0x17a00000, 0x10000, 0x17a10000, 0x10000, 0x17a20000, 0x10000),
+                 "interrupts": (0, 3, 4, 0, 4, 4, 0, 5, 4)},
+        "/rsc/drv": {"qcom,drv-id": 2, "qcom,tcs-offset": 0xd00},
+        "/rsc/drv/xo": {"compatible": "qcom,kalama-rpmh-clk", "#clock-cells": 1, "phandle": 6},
+        "/rsc/drv/other": {"compatible": "qcom,kalama-rpmh-clk", "#clock-cells": 1, "phandle": 7},
+        "/rsc/drv/cx": {"compatible": "qcom,rpmh-arc-regulator", "qcom,resource-name": "lcx.lvl"},
+        "/rsc/drv/cx/out": {"phandle": 8},
+        "/rsc/drv/mx": {"compatible": "qcom,rpmh-arc-regulator", "qcom,resource-name": "lmx.lvl"},
+        "/rsc/drv/mx/out": {"phandle": 9},
+        # Unrelated controllers, a disabled PCIe0, and clocks of mixed widths.
+        "/camera": {"compatible": "qcom,rpmh-rsc", "label": "cam_rsc"},
+        "/pcie1": {"compatible": "qcom,pci-msm", "cell-index": 1},
+        "/off": {"compatible": "qcom,pci-msm", "cell-index": 0, "status": "disabled"},
+        "/fixed": {"compatible": "fixed-clock", "#clock-cells": 0, "phandle": 10},
+        "/gcc": {"#clock-cells": 2, "phandle": 11},
+        "/pcie": {"compatible": "qcom,pci-msm", "cell-index": 0,
+                  "clock-names": "fixed\0pcie_ref_clk_src\0aux", "clocks": (10, 6, 0, 11, 6, 0)},
         "/adsp": {"compatible": "qcom,kalama-adsp-pas",
+                  "clock-names": "xo", "clocks": (6, 0), "reg-names": "mx\0cx",
+                  "cx-supply": 8, "cx-uV-uA": (384, 0), "mx-supply": 9, "mx-uV-uA": (384, 0),
                   "interrupt-names": "wdog\0fatal\0handover\0ready\0stop-ack\0shutdown-ack",
                   "interrupts-extended": (2, 6, 1, 4, 0, 0, 4, 2, 0, 4, 1, 0, 4, 3, 0, 4, 7, 0),
                   "qcom,smem-state-names": "stop", "qcom,smem-states": (5, 0)},
         "/adsp/glink-edge": {"qcom,remote-pid": 2, "interrupt-parent": 3,
                               "interrupts": (3, 0, 1), "mboxes": (3, 3, 0)},
     }
-    if change:
-        path, key, value = change
+    for path, key, value in changes:
         nodes[path][key] = value
     names = bytearray()
     tokens = bytearray()
@@ -95,6 +115,67 @@ class AdspIrqs(unittest.TestCase):
         self.assertEqual(result["wiring"]["ipcc"]["intid"], 261)
         self.assertEqual(result["wiring"]["slave_bits"]["ready"], 1)
         self.assertEqual(result["wiring"]["slave_bits"]["handover"], 2)
+
+    def test_named_rpmh_resources_and_variable_clock_cells(self):
+        reordered = tree(
+            ("/rsc", "reg-names", "drv-2\0drv-0\0drv-1"),
+            ("/rsc", "reg", (0x17a20000, 0x10000, 0x17a00000, 0x10000, 0x17a10000, 0x10000)),
+            ("/pcie", "clock-names", "aux\0fixed\0pcie_ref_clk_src"),
+            ("/pcie", "clocks", (11, 6, 0, 10, 7, 0)),
+            ("/adsp", "clock-names", "other\0xo"), ("/adsp", "clocks", (10, 7, 0)),
+        )
+        result = CHECK(io.BytesIO(image(tree(), reordered)))
+        self.assertEqual(result["wiring"]["rsc"], {"drv": 2, "base": 0x17a20000, "tcs_offset": 0xd00,
+                                                  "spi": 5, "intid": 37})
+        self.assertEqual(result["wiring"]["shared_xo"], {"controller": "qcom,kalama-rpmh-clk", "id": 0,
+                                                        "adsp": "xo", "pcie0": "pcie_ref_clk_src"})
+        self.assertEqual(result["wiring"]["rails"], {"cx": {"resource": "lcx.lvl", "request": [384, 0]},
+                                                    "mx": {"resource": "lmx.lvl", "request": [384, 0]}})
+        other_id = tree(("/adsp", "clocks", (6, 1)), ("/pcie", "clocks", (10, 6, 1, 11, 6, 0)))
+        with self.assertRaisesRegex(ValueError, "RPMh clock 0"):
+            CHECK(io.BytesIO(image(other_id)))
+
+    def test_wrong_rpmh_resources_rejected_in_last_tree(self):
+        good = tree()
+        for change in (
+            ("/rsc", "label", "cam_rsc"),
+            ("/camera", "label", "apps_rsc"),
+            ("/rsc", "qcom,drv-count", 2),
+            ("/rsc", "reg-names", "drv-2\0drv-1\0drv-0"),
+            ("/rsc", "reg-names", "drv-2\0drv-1\0drv-2"),
+            ("/rsc", "reg", (0x17a00000, 0x10000, 0x17a10000, 0x10000, 0x17a21000, 0x10000)),
+            ("/rsc", "interrupt-parent", 3),
+            ("/rsc", "interrupts", (0, 5, 4, 0, 4, 4, 0, 3, 4)),
+            ("/rsc", "interrupts", (0, 3, 4, 0, 4, 4, 0, 5, 1)),
+            ("/rsc/drv", "qcom,tcs-offset", 0xd04),
+            ("/rsc/drv", "qcom,drv-id", 1),
+            ("/rsc/drv", "status", "disabled"),
+            ("/pcie", "status", "disabled"),
+            ("/pcie", "cell-index", 1),
+            ("/pcie1", "cell-index", 0),
+            ("/pcie", "clock-names", "pcie_ref_clk_src\0fixed\0aux"),
+            ("/pcie", "clock-names", "pcie_ref_clk_src\0pcie_ref_clk_src\0aux"),
+            ("/pcie", "clocks", (10, 7, 0, 11, 6, 0)),  # same compatible, different provider
+            ("/pcie", "clocks", (10, 6, 1, 11, 6, 0)),  # same provider, different clock
+            ("/pcie", "clocks", (10, 6, 0, 11, 6)),
+            ("/pcie", "clocks", (10, 6, 0, 11, 6, 0, 10)),
+            ("/pcie", "clocks", (10, 6, 0)),
+            ("/fixed", "#clock-cells", 1),
+            ("/rsc/drv/xo", "compatible", "qcom,kalama-gcc"),
+            ("/rsc/drv/xo", "status", "disabled"),
+            ("/adsp", "clock-names", "xo_wrong"),
+            ("/adsp", "clocks", (6, 1)),
+            ("/adsp", "reg-names", "mx\0mx"),
+            ("/adsp", "cx-supply", 9),
+            ("/adsp", "mx-supply", 8),
+            ("/rsc/drv/cx", "compatible", "qcom,rpmh-vrm-regulator"),
+            ("/rsc/drv/cx", "qcom,resource-name", "cx.lvl"),
+            ("/rsc/drv/mx/out", "status", "disabled"),
+            ("/adsp", "mx-uV-uA", (384, 1)),
+            ("/adsp", "cx-uV-uA", (383, 0)),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "DTB 7"):
+                CHECK(io.BytesIO(image(*([good] * 6), tree(change))))
 
     def test_later_mismatch_is_not_silently_ignored(self):
         good = tree()

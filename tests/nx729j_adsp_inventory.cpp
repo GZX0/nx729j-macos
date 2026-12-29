@@ -7,6 +7,7 @@
 #include <string.h>
 #include "NxWcnRails.h"
 #include "NxAdspPlan.h"
+#include "NxAdspBandwidth.h"
 
 using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
@@ -44,7 +45,7 @@ static uint32_t rd(const Window &w, uint64_t at) {
 }
 #include "NxInventory.inc"
 
-struct Request { const void *newptr; char text[192]; };
+struct Request { const void *newptr; char text[320]; };
 static int capture(Request *req, const char *text, size_t size) {
     assert(!req->newptr && size <= sizeof req->text && size == strlen(text) + 1);
     memcpy(req->text, text, size);
@@ -52,6 +53,8 @@ static int capture(Request *req, const char *text, size_t size) {
 }
 static int (*provider)(char *, size_t);
 static int (*planProvider)(char *, size_t);
+static int (*bwProvider)(char *, size_t);
+#define nx_battery_bw_text bwProvider
 #define nx_battery_db_text provider
 #define nx_battery_plan_text planProvider
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, Request *req)
@@ -66,6 +69,7 @@ enum { CTLTYPE_STRING = 1, CTLFLAG_RD = 2, CTLFLAG_LOCKED = 4 };
 #include "NxInventorySysctl.inc"
 #undef nx_battery_db_text
 #undef nx_battery_plan_text
+#undef nx_battery_bw_text
 
 constexpr unsigned entry(unsigned i) { return 144 + 24 * i; }
 constexpr unsigned aux(unsigned i) { return 144 + 256 + 8 * i; }
@@ -190,6 +194,17 @@ int main() {
     plans();
     acvMetadata();
     NxAdspInventory inv{};
+    for (unsigned i = 0; i < 3; ++i) {
+        fixture();
+        // Alias with a different name, outside the ARC table.
+        put16(30, 5);
+        memcpy(db + entry(7), "other", 5);
+        put32(entry(7) + 16, 0x30000 + i * 4);
+        inv.inspect(db);
+        assert(inv.result[i] == QcomRpmhCorrupt && inv.admissionError() == -EINVAL);
+        if (!i) assert(inv.plan.xo == -1);
+        else assert(inv.plan.maximum[i - 1] == -1);
+    }
     for (unsigned i = 0; i < 7; ++i) {
         fixture();
         db[entry(i)] = 'z';
@@ -218,11 +233,14 @@ int main() {
     Request r{};
     assert(nxbat_db(&r) == ENOTSUP);
     assert(nxbat_plan(&r) == ENOTSUP);
+    assert(nxbat_bw(&r) == ENOTSUP);
+    bwProvider = nx_battery_bw_text;
     planProvider = nx_battery_plan_text;
     provider = nx_battery_db_text;
     r.newptr = &r;
     assert(nxbat_db(&r) == EPERM && !allocs);
     assert(nxbat_plan(&r) == EPERM && !allocs);
+    assert(nxbat_bw(&r) == EPERM && !allocs);
     r.newptr = nullptr;
     failAlloc = true;
     assert(nxbat_db(&r) == ENOMEM && !maps);
@@ -237,6 +255,13 @@ int main() {
         assert(!nxbat_plan(&r));
         assert(!strcmp(r.text, "cmd_db=plan xo=3 lcx=-1/1 lmx=-1/1 applied=0\n"
                        "LP0=16383@0 SH0=16383@0 MC0=16383@0 ACV=8@1 CE0=-1@-1 SN3=-1@-1 SN0=-1@-1 SH1=-1@-1"));
+        assert(!nxbat_bw(&r));
+        assert(!strcmp(r.text, "bandwidth=preview slots=4 baseline=unknown applied=0\n"
+                       "lpass rc=0 count=4 domains=2 batches=1 max=3 commit=0c end=08\n"
+                       "scm rc=-1 count=0 domains=0 batches=0 max=0 commit=00 end=00\n"
+                       "both rc=-1 count=0 domains=0 batches=0 max=0 commit=00 end=00"));
+        assert(nx_battery_bw_text(r.text, strlen(r.text)) == -EOVERFLOW);
+        assert(nx_battery_bw_text(nullptr, 0) == -EINVAL);
         assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);
         memset(db, 0, sizeof db); // second call must use the cached result
     }

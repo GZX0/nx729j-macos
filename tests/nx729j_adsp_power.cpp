@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "NxAdspLayout.h"
+#include "NxAdspAudit.h"
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"
@@ -104,9 +105,23 @@ int maskSpi(uint32_t spi, bool mask) {
     return 0;
 }
 auto armcpu_spi_mask = maskSpi;
-int attach(uint32_t spi, bool, void (*)(void *), void *, uint32_t *, uint64_t *) {
+#if NX729J_ADSP
+unsigned blockedIrq, badAttach, badFlags;
+int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
+    *flags = id == blockedIrq ? 0x22u : 0x20u;
+    *route = 0;
+    return 0;
+}
+#endif
+int attach(uint32_t spi, bool, void (*)(void *), void *, uint32_t *flags, uint64_t *) {
     ++attaches;
     assert(spi == 32 + 229 || spi == 32 + 5);
+#if NX729J_ADSP
+    assert(flags && !*flags);
+    *flags = spi == badAttach ? badFlags : 0xa003;
+#else
+    assert(!flags);
+#endif
     return spi == 32 + 229 ? ipccError : rscError;
 }
 auto armcpu_spi_attach = attach;
@@ -405,6 +420,24 @@ int main() {
     armcpu_spi_mask = nullptr;
     assert(!attachIrqs() && !attaches && !enables && !gIrq);
     reset();
+    for (unsigned id : nx_adsp::IrqSurvey::ids) {
+        blockedIrq = id;
+        assert(!attachIrqs() && !attaches && !enables && !gIrq && native_adsp_stats[1] == -16);
+        reset();
+    }
+    blockedIrq = 0;
+    const unsigned invalid[] = {0, 1, 2, 7, 0x10003, UINT32_MAX};
+    for (unsigned flag : invalid) {
+        badFlags = flag;
+        for (unsigned n = 0; n < 2; ++n) {
+            badAttach = n ? 37 : 261;
+            assert(!attachIrqs() && attaches == n + 1 && !enables && !gIrq && native_adsp_stats[1] == -5);
+            nxStop();
+            assert(masked == (n ? 3u : 1u) && !writes && !kicks);
+            reset();
+        }
+    }
+    badAttach = 0;
     ipccError = 31;
     assert(!attachIrqs() && !enables && !gIrq && attaches == 1 && native_adsp_stats[1] == 31);
     reset();

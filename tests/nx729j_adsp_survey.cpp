@@ -7,6 +7,8 @@
 #include <string.h>
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
+#include "NxAdspBandwidth.h"
+#include "NxAdspAudit.h"
 #include "NxWcnRails.h"
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
@@ -31,7 +33,23 @@ alignas(uint32_t) uint8_t dbBytes[kCmdDbSize];
 unsigned mode, maps, releases, failAt, logs, threads, tcsReads, opens, allocated;
 char logLine[160];
 static bool requestDuringRead;
+static uint32_t auditRsc[0x2000 / 4];
+static uint32_t pdcVer, pdcCfg, pdcBank;
+static unsigned pdcReads, flipAt;
+static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
+static bool requestDuringAudit;
 extern "C" int nx_battery_request(int);
+extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
+    assert(id == 37 || id == 261 || id == 518);
+    ++auditCalls;
+    if (requestDuringAudit) assert(nx_battery_request(1) == -EBUSY);
+    if (irqFault == id) return -2;
+    *flags = 0x60;
+    if (irqConflict == id) *flags = 0x60 | 2;
+    if (irqConflict == id + 1000) *flags = 0;
+    *route = changedAt == auditCalls ? 1u : 0u;
+    return 0;
+}
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
     assert(flags == (kIOMapInhibitCache | kIOMapReadOnly));
@@ -39,6 +57,8 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
+    else if (&w != &gRsc && base == 0x17a20000 && size == sizeof auditRsc) w.va = reinterpret_cast<uint8_t *>(auditRsc);
+    else if (base == 0xb220000 && size == 0x2000) w.va = reinterpret_cast<uint8_t *>(&pdcVer);
     else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) {
         if (requestDuringRead)
             assert(nx_battery_request(1) == -EBUSY && nx_battery_request(0) == 1);
@@ -52,6 +72,16 @@ void unmap(Window &w) {
     w = {};
 }
 uint32_t rd(const Window &w, uint64_t at) {
+    if (w.va == reinterpret_cast<uint8_t *>(&pdcVer)) {
+        assert(at == 0x1000 || at == 0x128 || (pdcVer < 0x30200 && at == 0x10));
+        const uint32_t word = at == 0x1000 ? pdcVer : at == 0x128 ? pdcCfg : pdcBank;
+        return word ^ (++pdcReads == flipAt ? 1u : 0u);
+    }
+    if (w.va == reinterpret_cast<uint8_t *>(auditRsc)) {
+        assert(at < sizeof auditRsc && !(at & 3));
+        ++auditReads;
+        return auditRsc[at / 4];
+    }
     if (&w == &gRsc && at) {
         assert(rsc[0] == 0x30000 && (at == 0xfc8 || at == 0xfcc || at == 0xd04));
         ++tcsReads;
@@ -98,8 +128,8 @@ static const char *effectiveArg(const char *key) {
     return value ? value : lookup(builtinArgs, key);
 }
 static bool PE_parse_boot_arg_str(const char *key, char *buf, size_t bytes) {
-    assert(online && !strcmp(key, "gpu-pool") && bytes >= 3);
-    const char *value = effectiveArg(key);
+    assert(online && bytes >= 3);
+    const char *value = !mode && !strcmp(key,"adsp") ? "0" : effectiveArg(key);
     if (!value) return false;
     size_t n = strcspn(value, " \t");
     if (n >= bytes) n = bytes - 1;
@@ -423,14 +453,24 @@ void preflight() {
     check(-5, QcomRpmhCorrupt, 12, 16, 2, -1);
     checkFixture();
     put32(dbBytes + lmx + 16, 0x30010);
-    check(-5, QcomRpmhCorrupt, 12, 16, -1, -1);
+    check(-4, QcomRpmhCorrupt, 12, 16, -1, -1);
+    checkFixture();
+    // Neither an unknown alias nor upper address bits may direct an
+    // offline or online power request to a different resource.
+    put16(dbBytes + 14, 3);
+    memcpy(dbBytes + lmx + 24, "xo.lvl", 6);
+    put32(dbBytes + lmx + 24 + 16, 0x30020);
+    check(-5, QcomRpmhCorrupt, 12, 16, 2, -1);
+    checkFixture();
+    put32(dbBytes + lcx + 16, 0xb0010);
+    check(-4, QcomRpmhCorrupt, 12, 16, -1, 3);
     checkFixture();
     put32(dbBytes + lcx + 16, 0x40010);
     check(-4, QcomRpmhCorrupt, 12, 16, -1, 3);
 }
 
 void activeChecks() {
-    for (unsigned fault = 0; fault < 9; ++fault) {
+    for (unsigned fault = 0; fault < 12; ++fault) {
         checkFixture();
         // A previous boot's successful report must never authorize writes.
         check(2, 0, 12, 16, 2, 3);
@@ -449,6 +489,7 @@ void activeChecks() {
         if (fault == 5) put16(dbBytes + levels + 12, 2);
         if (fault == 6) put32(dbBytes + lcx + 16, 0x40010);
         if (fault == 7) noMemory = true;
+        if (fault >= 9) irqConflict = nx_adsp::IrqSurvey::ids[fault - 9];
         native_adsp_stats[3] = -1;
         if (fault) {
             // The actual start path must return before any SMEM write,
@@ -463,10 +504,14 @@ void activeChecks() {
         }
         assert(opens == 2 && !closes && gDtbImage.file == dtb && gAdspImage.file == dsp);
         assert(!allocated && releases == maps && maps == (fault == 7 ? 0u : 1u));
-        if (!fault || fault == 8) {
+        if (!fault || fault >= 8) {
             assert(nx_adsp_preflight[0] == 2 && endpoints == 12);
             assert(gLcx.address == 0x30010 && gLmx.address == 0x30020);
             if (fault == 8) assert(native_adsp_stats[0] == -StFirmware && native_adsp_stats[1] == -114);
+            if (fault >= 9) {
+                assert(native_adsp_stats[0] == -StDoorbells && native_adsp_stats[1] == -16);
+                irqConflict = 0;
+            }
         } else {
             assert(nx_adsp_preflight[0] < 0 && !gLcx.address && !gLmx.address);
             assert(native_adsp_stats[0] == (fault <= 3 ? -StFirmware : -StRails));
@@ -571,6 +616,89 @@ static void onlineDatabase() {
     }
 }
 
+static void auditTests() {
+    char report[256];
+    assert(!claims && !threads && !routers && !native_adsp_stats[0]);
+    auditRsc[0] = 0x30000;
+    auditRsc[3] = (8u << 12) | (16u << 27);
+    auditRsc[0xd00/4] = 1;
+    auditRsc[0xd20/4] = 1;
+    auditRsc[0x1260/4] = 7;
+    auditRsc[0xd28/4] = auditRsc[0xfc8/4] = auditRsc[0x1268/4] = 1;
+    uint32_t before[0x2000/4];
+    memcpy(before, auditRsc, sizeof before);
+    assert(nx_adsp_status(nullptr,0) == -EINVAL);
+    touchSeen = false;
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !auditCalls && !maps);
+    touchSeen = true;
+    requestDuringAudit = true;
+    assert(nx_adsp_status(report,sizeof report)>0);
+    requestDuringAudit = false;
+    assert(!strcmp(report,"ADSP rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0 pdc6=unchecked "
+                   "drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16 xo=unknown applied=0"));
+    assert(maps==1 && releases==1 && auditCalls==6 && auditReads==32 && !nxAuditBusy);
+    assert(!memcmp(auditRsc,before,sizeof before));
+    irqFault=261;
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==1);
+    irqFault=0;
+    changedAt=auditCalls+6;
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==2 && releases==2);
+    irqConflict=518;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report,"conflict=4 unknown=0"));
+    irqConflict=1037;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report,"conflict=0 unknown=1"));
+    irqConflict=0;
+    auditRsc[0xd04/4]=UINT32_MAX;
+    assert(nx_adsp_status(report,sizeof report)==-EIO && !*report && maps==releases);
+    auditRsc[0xd04/4]=0;
+    assert(nx_adsp_status(report,3)==-EOVERFLOW && !nxAuditBusy);
+    assert(!pdcReads);
+    const unsigned beforeRsc = auditReads;
+    const unsigned blocked[] = {518, 1518};
+    for (unsigned conflict : blocked) {
+        irqConflict = conflict;
+        assert(nx_pdc_status(report, sizeof report) == -EBUSY && !pdcReads);
+    }
+    irqConflict = 0;
+    pdcVer = 0x30200; pdcCfg = 14;
+    requestDuringAudit = true;
+    assert(nx_pdc_status(report, sizeof report) > 0 && pdcReads == 4);
+    requestDuringAudit = false;
+    assert(!strcmp(report,"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"));
+    pdcVer = 0x30100; pdcBank = 0x80;
+    assert(nx_pdc_status(report, sizeof report) > 0 && pdcReads == 10);
+    assert(!strcmp(report,"PDC6 version=30100 type_bits=6 enable_bit=0 wdog=60 applied=0"));
+    pdcBank = 0x42;
+    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"enable_bit=1"));
+    for (unsigned offset = 4; offset <= 6; ++offset) {
+        flipAt = pdcReads + offset;
+        assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    }
+    pdcBank = UINT32_MAX;
+    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report);
+    pdcVer = 0x30201;
+    pdcCfg = 3;
+    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report);
+    pdcCfg = 6;
+    changedAt = auditCalls + 6;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    pdcVer = UINT32_MAX;
+    flipAt = pdcReads + 2;
+    assert(nx_pdc_status(report,sizeof report)==-ENOTSUP && pdcReads+1 == flipAt);
+    assert(maps == releases && auditReads == beforeRsc && !nxAuditBusy);
+    nxOnlineState=3;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report);
+    nxOnlineState=0;
+    mode=0;
+    if (lookup(menuArgs,"nx-panel")[0]=='4') assert(nx_adsp_status(report,sizeof report)>0);
+    else assert(nx_adsp_status(report,sizeof report)==-ENOTSUP);
+    mode=2;
+    nxOnlineState=1;
+    assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
+    maps=releases=0;
+}
+
 static void onlineProfile() {
     assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
     assert(nx_battery_request(2) == -EINVAL);
@@ -605,6 +733,7 @@ static void onlineProfile() {
     badKey = nullptr;
     run(2);
     assert(nx_battery_request(0) == 1 && !claims && !routers);
+    auditTests();
     touchSeen = false;
     assert(nx_battery_request(1) == -EAGAIN && !claims && !maps);
     touchSeen = true;
@@ -644,6 +773,18 @@ static void onlineProfile() {
         run(2);
     }
     onlineDatabase();
+    for (unsigned id : nx_adsp::IrqSurvey::ids) {
+        irqFault = id;
+        assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1);
+        irqFault = 0;
+        irqConflict = id;
+        assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1);
+        irqConflict = id+1000;
+        assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1);
+        irqConflict = 0;
+    }
+    assert(maps==releases && !nxAuditBusy);
+    maps=releases=0;
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
     assert(nx_battery_request(0) == 1 && releases == 1);

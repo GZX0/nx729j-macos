@@ -9,7 +9,7 @@
 | 输入       | Novatek 触摸、键盘套、USB 和蓝牙键鼠                    | GT9916R 直触、音量提示、桌面双音量快捷键、[电源键短按熄屏和唤醒](nx729j-build.md#电源键与显示器唤醒)均已实测。熄屏依赖登录助手，深度休眠待适配。 |
 | 网络       | WCN7850 双频 Wi-Fi、AWDL、USB 网卡，AirDrop 限所有人模式 | 自动连接 2.4 GHz 热点和 SSH 可用。[复测仍有间歇丢包](nx729j-build.md#无线链路复测)，暂缓调参。5 GHz、AWDL、AirDrop 未验证。 |
 | 蓝牙       | HCI、音频和 HID                                 | 新源码已能按控制器版本和板号从红魔固件中取文件。已用本地镜像和模拟回调验证，未启动控制器或配对                                                                        |
-| 电源       | 电量、充电管理、温控、休眠和电源键唤醒                         | 温度读取已验证。7 份基础设备树已核对，[两条带宽路径和通信中断恢复](nx729j-build.md#电池启动路径与中断恢复)通过模拟，TCS1 清理和[独立 USB 输入读数](nx729j-build.md#usb-输入与电池电流)已模拟。未启动 ADSP，暂无电量、充电状态、主动温控和深度休眠。 |
+| 电源       | 电量、充电管理、温控、休眠和电源键唤醒                         | 温度读取已验证。7 份基础设备树均显示 ADSP 与 PCIe0 共用 XO。[共享请求、中断和 PDC6 查询](nx729j-build.md#下一版按需硬件查询)、TCS1 清理和[独立 USB 输入读数](nx729j-build.md#usb-输入与电池电流)通过模拟。未启动 ADSP，暂无电量、充电状态、主动温控和深度休眠。 |
 | 声音       | 内置扬声器、SoundWire 麦克风                         | ADSP 尚未在此机启动，扬声器和麦克风关闭。红魔使用 WCD9385 和 TFA98xx，不能沿用小米 CS35L43 参数                                                        |
 | USB 和外接屏 | DWC3、OTG、USB-C DP 热插拔                       | 电脑直连时 CC1、CC2 均能识别受电。Hub 和空口读数不稳。已修正插拔期间沿用旧 UCSI 状态和误报角色一致的问题，待上机。未验证对外供电、USB 主机、DP 或 HDMI 输出。 |
 | 其他       | 视频硬解、环境光、可选指纹、虚拟摄像头及多项 Apple 服务             | 均未在此机验证。相机保持关闭，以前启用时曾在启动中黑屏。小米的虚拟摄像头也不能证明实体镜头可用                                                                        |
@@ -37,7 +37,7 @@
 | 部件 | 依据 | 移植和验证顺序 |
 | --- | --- | --- |
 | 电源键 | [红魔轮询](../package/NxButtonPoll.inc)通过 PMK8550 PON 采样，[按键过滤](../package/NxKeyFilter.h)去抖 20 ms。小米的[睡眠实现](macos-sleep-wake.md)还要求中断唤醒和平台休眠 | 短按熄屏与再按唤醒已验证。继续核对长按行为和多轮唤醒，保留硬件强制重启。侧键轮询和休眠中断分开验收。 |
-| 竞技拨键 | 厂商树 game_sw 使用 GPIO17 和 GPIO85，去抖 30 ms。[同机 Linux](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-gamesw.c#L225-L286) 使用 50 ms，按顺序读到 0/1 为竞技、1/0 为普通 | 先只读位置。两路相同则等待，首次采样只作基准。后续快捷操作与调频分开验证。 |
+| 竞技拨键 | 厂商树 game_sw 使用 GPIO17 和 GPIO85，去抖 30 ms。[同机 Linux](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/scripts/nx-gamesw.c#L225-L286) 使用 50 ms，按顺序读到 0/1 为竞技、1/0 为普通 | [只读采样](../package/NxGameSwitch.h)已模拟。配置异常、电平相同或发生变化时位置未知。待真机上下各拨一次核对，尚未绑定快捷操作。 |
 | 左右肩键 | [同机设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L814-L850)和厂商树指向两颗 AW9620x。左侧在 I²C8，0x12，IRQ 62。右侧在 I²C Hub 3，0x13，IRQ 63。新版移植包中两份 AW96205 配置均为 802 字节，内容一致 | 先分开验证两条总线的芯片 ID 和电容基线。必须读取芯片状态，不能将 IRQ 电平当作按键。再测试同时按下和交替松开。 |
 | 其他输入 | 厂商设备树列出 goodix,fingerprint 和 sec-nfc@27 | 目前只确认了器件线索。指纹需要系统认证接口，NFC 需要先确认总线和中断。 |
 

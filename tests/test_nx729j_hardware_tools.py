@@ -204,6 +204,14 @@ sysctl() {
         kern.nxprobe=1|kern.nxprobe=2) ;;
         kern.nxprobe=3) echo 'temp requested' >&2 ;;
         kern.nxprobe=4) echo 'fan requested' >&2 ;;
+        kern.nxprobe=5) echo 'adsp requested' >&2 ;;
+        kern.nxprobe=6) echo 'game requested' >&2 ;;
+        kern.nxprobe=7) echo 'pdc requested' >&2 ;;
+        kern.nxpdc6) echo 'PDC6 version=30200' ;;
+        kern.nxgame) echo 'GAME st=ok pos=up' ;;
+        kern.nxadsp) echo 'ADSP rsc=60' ;;
+        kern.nxbat_plan) echo 'cmd_db=plan' ;;
+        kern.nxbat_bw) echo 'bandwidth=preview' ;;
         kern.nxfan) echo 'FAN st=ok cfg=1c3 level=1 pwm_en=na rpm=na' ;;
         kern.nxusbinput) echo 'usb_input=offline gen=0 err=0 window_ms=0' ;;
         kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
@@ -256,11 +264,19 @@ if [ "$bad" = 5 ]; then sent=1; fi
                 self.assertIn("TSENS st=partial", r.stdout)
             self.assertEqual("temp requested" in r.stderr, action == "temp")
             self.assertEqual("fan requested" in r.stderr, action == "fan")
+            self.assertEqual("adsp requested" in r.stderr, action == "adsp")
+            self.assertEqual("game requested" in r.stderr, action == "game")
+            self.assertEqual("pdc requested" in r.stderr, action == "pdc")
+            self.assertEqual("PDC6 version=" in r.stdout, action in ("pdc", "cached"))
+            self.assertEqual("GAME st=ok" in r.stdout, action in ("game", "cached"))
+            self.assertEqual("ADSP rsc=60" in r.stdout, action in ("adsp", "cached"))
+            self.assertEqual("bandwidth=preview" in r.stdout, action == "adsp")
+            self.assertEqual("cmd_db=plan" in r.stdout, action == "adsp")
             self.assertEqual("rpm=na" in r.stdout, action in ("fan", "cached"))
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp", "fan"):
+        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc"):
             check(action, 0)
         for bad in (6, 7, 8):
             check("capture", 1, base=0, level=0, bad=bad)

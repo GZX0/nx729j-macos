@@ -4,6 +4,7 @@
 #pragma once
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
+#include "NxGameSwitch.h"
 #ifdef KERNEL
 #include <sys/errno.h>
 #else
@@ -138,6 +139,20 @@ extern "C" int nx_fan_status(char *text, unsigned size) {
     const auto pin = nx_fan::sample<nx_tsens::Region>();
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return pin.report(text, size);
+}
+
+// Called on demand from thread context, never from the thermal sampler.
+extern "C" int nx_game_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+    const auto pins = nx_game::sample<nx_tsens::Region>([](unsigned ms) {
+        IOSleep(ms);
+        return !native_thermal_info[0] && !readSleeping();
+    });
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+    return pins.report(text, size);
 }
 
 extern "C" int nx_tsens_status(char *text, unsigned size) {

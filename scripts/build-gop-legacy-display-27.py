@@ -1170,7 +1170,7 @@ if not MACOS:
 if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h',
-                                        'NxTypeC.h', 'NxPanel.h', 'NxPanelCore.h', 'NxTsens.h', 'NxFanSense.h',
+                                        'NxTypeC.h', 'NxPanel.h', 'NxPanelCore.h', 'NxTsens.h', 'NxFanSense.h', 'NxGameSwitch.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
@@ -1180,6 +1180,7 @@ if MACOS:
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxAltMode.h',
                                         'NxUcsi.h', 'NxUcsiBridge.inc', 'NxUsbInput.h', 'NxAdspWatchdog.h',
+                                        'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

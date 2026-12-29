@@ -502,6 +502,147 @@ class ForwardedUsbMux(unittest.TestCase):
         self.assertFalse(files[0].parent.exists())
 
 
+class HardwareReports(unittest.TestCase):
+    irq = b"ADSP rsc=60 ipcc=30 wdog=20 conflict=0 unknown=0 pdc6=unchecked "
+    drv2 = b"drv2=2 issues=0 irq=1/0 wait=0/0/0 commands=3 xo=unknown applied=0"
+
+    game_up = b"GAME st=ok pos=up gpio17=0 gpio85=1 cfg17=1c3 cfg85=000"
+
+    def test_adsp_cache_only_over_ssh(self):
+        self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
+
+    def test_pdc_cache_only_over_ssh(self):
+        sample = b"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"
+        self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)
+        for old, new in ((b"30200", b"00000"), (b"30200", b"40200"), (b"bits=6", b"bits=1"),
+                         (b"bit=1", b"bit=2"), (b"=60", b"=40"), (b"=60", b"=62"),
+                         (b"applied=0", b"applied=1"), (b"PDC6", b"secret\nPDC6")):
+            with self.assertRaisesRegex(ValueError, "Unexpected PDC6"):
+                live["hardware_report"](sample.replace(old, new), "pdc")
+
+    def test_game_cache_only_over_ssh(self):
+        self.check_cache("game", "/usr/sbin/sysctl -n kern.nxgame", self.game_up)
+        with patch("subprocess.run") as run, patch("sys.platform", "darwin"), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(ValueError):
+                live["collect"](hardware="game")
+            with self.assertRaises(SystemExit):
+                live["main"](["--hardware", "game"])
+            run.assert_not_called()
+
+    def test_game_reports(self):
+        for data in (
+                self.game_up,
+                b"GAME st=ok pos=down gpio17=1 gpio85=0 cfg17=080 cfg85=043",
+                b"GAME st=equal pos=unknown gpio17=0 gpio85=0 cfg17=001 cfg85=180",
+                b"GAME st=equal pos=unknown gpio17=1 gpio85=1 cfg17=0c2 cfg85=003",
+                b"GAME st=changed pos=unknown gpio17=na gpio85=na cfg17=000 cfg85=000",
+                b"GAME st=changed pos=unknown gpio17=na gpio85=na cfg17=200 cfg85=000",
+                b"GAME st=config pos=unknown gpio17=na gpio85=na cfg17=000 cfg85=004",
+                b"GAME st=config pos=unknown gpio17=na gpio85=na cfg17=fffffffe cfg85=000",
+                b"GAME st=invalid pos=unknown gpio17=na gpio85=na cfg17=000 cfg85=002",
+                b"GAME st=invalid pos=unknown gpio17=na gpio85=na cfg17=200 cfg85=ffffffff"):
+            for suffix in (b"", b"\n"):
+                self.assertEqual(live["hardware_report"](data + suffix, "game"), data.decode())
+
+    def test_reject_inconsistent_game_reports(self):
+        data = self.game_up
+        unknown = b"GAME st=changed pos=unknown gpio17=na gpio85=na cfg17=000 cfg85=000"
+        bad = [b"", b"banner\n" + data, data + b"\nprivate", data + b"\r\n", data + b"\n\n", data + b"\xff",
+               self.irq + self.drv2, data + b"x" * 512, unknown.replace(b"unknown", b"down"),
+               unknown.replace(b"na", b"0"), unknown.replace(b"changed", b"config"),
+               unknown.replace(b"changed", b"equal"), unknown.replace(b"000", b"ffffffff"),
+               unknown.replace(b"changed", b"invalid").replace(b"000", b"004"),
+               unknown.replace(b"changed", b"config").replace(b"000", b"ffffffff"),
+               b"GAME st=equal pos=down gpio17=1 gpio85=1 cfg17=000 cfg85=000",
+               b"GAME st=equal pos=unknown gpio17=1 gpio85=0 cfg17=000 cfg85=000",
+               b"GAME st=equal pos=unknown gpio17=1 gpio85=1 cfg17=000 cfg85=200"]
+        for key, values in ((b"st=ok", [b"st=busy", b"st=changed", b"st=invalid", b"st=config"]),
+                            (b"pos=up", [b"pos=down", b"pos=unknown"]), (b"gpio17=0", [b"gpio17=1", b"gpio17=na"]),
+                            (b"gpio85=1", [b"gpio85=0", b"gpio85=na"]), (b"1c3", [b"1C3", b"1c7", b"ffffffff"]),
+                            (b"000", [b"0", b"00", b"0000", b"100000000", b"004", b"200", b"400"])):
+            bad.extend(data.replace(key, value) for value in values)
+        for row in bad:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](row, "game")
+
+    def check_cache(self, mode, query, sample):
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.return_value.stdout = sample + b"\n"
+            live["main"](["--ssh", TARGET, "--hardware", mode])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["input"], query.encode() + b"\n")
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(out.getvalue(), sample.decode() + "\n")
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.side_effect = [subprocess.CompletedProcess([], 0, r) for r in (ROW, KEYGEN, sample)]
+            args = ["--connect", TARGET, "--fingerprint", PRINT, "--hardware", mode]
+            self.assertEqual(live["main"](args), 0)
+            self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(out.getvalue(), sample.decode() + "\n")
+
+    def test_no_local_or_mixed_queries_or_unfiltered_output(self):
+        with patch("subprocess.run") as run, patch("sys.platform", "darwin"), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(ValueError):
+                live["collect"](hardware="adsp")
+            with self.assertRaises(SystemExit):
+                live["main"](["--hardware", "adsp"])
+            for kwargs in (dict(hardware="nxprobe"), dict(hardware="adsp", temperature=True),
+                           dict(hardware="adsp", battery="plan"), dict(hardware="adsp", wifi=True)):
+                with self.assertRaises(ValueError):
+                    live["collect"](TARGET, **kwargs)
+                with self.assertRaises(ValueError):
+                    live["connect"](TARGET, PRINT, **kwargs)
+            run.assert_not_called()
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.return_value.stdout = self.irq + self.drv2 + b"\nprivate"
+            with self.assertRaises(SystemExit):
+                live["main"](["--ssh", TARGET, "--hardware", "adsp"])
+            run.assert_called_once()
+            self.assertEqual(out.getvalue(), "")
+
+    def test_adsp_gic_flags_and_drv2_priority(self):
+        for irq in (self.irq, b"ADSP rsc=00 ipcc=10 wdog=40 conflict=0 unknown=7 pdc6=unchecked ",
+                    b"ADSP rsc=01 ipcc=22 wdog=04 conflict=7 unknown=5 pdc6=unchecked ",
+                    b"ADSP rsc=28 ipcc=00 wdog=7f conflict=5 unknown=2 pdc6=unchecked "):
+            for drv2 in (self.drv2,
+                         b"drv2=-6 issues=f77 irq=fffffffe/80000000 wait=a/fffffffe/1 commands=16 xo=unknown applied=0",
+                         b"drv2=-6 issues=100 irq=3/1 wait=0/0/0 commands=4 xo=unknown applied=0",
+                         b"drv2=-7 issues=214 irq=9/0 wait=0/0/2 commands=5 xo=unknown applied=0",
+                         b"drv2=-8 issues=62 irq=3/0 wait=0/1/0 commands=6 xo=unknown applied=0",
+                         b"drv2=-9 issues=c01 irq=4/0 wait=1/0/0 commands=7 xo=unknown applied=0",
+                         b"drv2=-10 issues=c00 irq=4/0 wait=0/0/0 commands=9 xo=unknown applied=0",
+                         b"drv2=-11 issues=800 irq=2/0 wait=0/0/0 commands=10 xo=unknown applied=0"):
+                row = irq + drv2
+                self.assertEqual(live["hardware_report"](row + b"\n", "adsp"), row.decode())
+
+    def test_adsp_reject_inconsistent_irq_and_drv2_snapshots(self):
+        data = self.irq + self.drv2
+        bad = [b"", b"banner\n" + data, data + b"\n\n", data + b"\r\n", data + b"\xff", data + b"x" * 512]
+        for key, values in (
+                (b"rsc=60", [b"rsc=80", b"rsc=6", b"rsc=6A", b"rsc=61", b"rsc=40"]),
+                (b"ipcc=30", [b"ipcc=34", b"ipcc=10"]), (b"wdog=20", [b"wdog=28", b"wdog=00"]),
+                (b"conflict=0", [b"conflict=1", b"conflict=00"]), (b"unknown=0", [b"unknown=2"]),
+                (b"pdc6=unchecked", [b"pdc6=ok"]), (b"xo=unknown", [b"xo=on"]), (b"applied=0", [b"applied=1"]),
+                (b"commands=3", [b"commands=2", b"commands=17", b"commands=03"]),
+                (b"drv2=2", [b"drv2=-3", b"drv2=-6", b"drv2=1", b"drv2=02"]),
+                (b"issues=0", [b"issues=00", b"issues=8", b"issues=80", b"issues=100", b"issues=70"]),
+                (b"irq=1/0", [b"irq=01/0", b"irq=1/1", b"irq=0/0", b"irq=5/0", b"irq=9/0"]),
+                (b"wait=0/0/0", [b"wait=0/0/1", b"wait=00/0/0", b"wait=0/0/0/0"])):
+            bad.extend(data.replace(key, value) for value in values)
+        for fields in (b"drv2=-6 issues=300 irq=1/ffffffff wait=0/0/0",
+                       b"drv2=-7 issues=600 irq=ffffffff/0 wait=0/0/0",
+                       b"drv2=-9 issues=2 irq=1/0 wait=0/ffffffff/0",
+                       b"drv2=-8 issues=110 irq=1/1 wait=0/0/0",
+                       b"drv2=-9 issues=1 irq=1/0 wait=0/0/1",
+                       b"drv2=-10 issues=400 irq=4/0 wait=0/0/0",
+                       b"drv2=-6 issues=100 irq=1/8 wait=0/0/0"):
+            bad.append(self.irq + fields + b" commands=3 xo=unknown applied=0")
+        for row in bad:
+            with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](row, "adsp")
+
+
 class Temperatures(unittest.TestCase):
     full = (b"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409 "
             b"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0 v=20000000/20000000/20000000")
@@ -534,6 +675,10 @@ class Temperatures(unittest.TestCase):
 
 
 class BatteryReports(unittest.TestCase):
+    bandwidth = (b"bandwidth=preview slots=4 baseline=unknown applied=0\n"
+                 b"lpass rc=0 count=4 domains=3 batches=1 max=2 commit=0d end=08\n"
+                 b"scm rc=0 count=7 domains=3 batches=2 max=3 commit=64 end=44\n"
+                 b"both rc=0 count=8 domains=3 batches=3 max=3 commit=a4 end=a4")
     plan = (b"cmd_db=plan xo=3 lcx=-1/1 lmx=3/4 applied=0\n"
             b"LP0=16383@0 SH0=1@0 MC0=9@2 ACV=8@9 CE0=-1@-1 SN3=-2@-1 SN0=17@0 SH1=1@1")
     inventory = (b"cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=invalid "
@@ -551,6 +696,7 @@ class BatteryReports(unittest.TestCase):
             ("input", "/usr/sbin/sysctl -n kern.nxusbinput", self.usb_input, self.usb_input),
             ("resources", "/usr/sbin/sysctl -n kern.nxbat_db", self.inventory, self.inventory),
             ("plan", "/usr/sbin/sysctl -n kern.nxbat_plan", self.plan, self.plan),
+            ("bandwidth", "/usr/sbin/sysctl -n kern.nxbat_bw", self.bandwidth, self.bandwidth),
             ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
              self.row[self.row.index(b"seq="):]),
         ):
@@ -565,6 +711,82 @@ class BatteryReports(unittest.TestCase):
                 self.assertEqual(live["main"](args), 0)
                 self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
                 self.assertEqual(captured.getvalue(), expected.decode() + "\n")
+
+    def test_bandwidth_vcd_and_batch_layouts(self):
+        report = live["battery_report"]
+        for data in (
+                self.bandwidth,
+                self.bandwidth.split(b"\n")[0] + b"\n"
+                b"lpass rc=0 count=4 domains=2 batches=1 max=3 commit=0c end=08\n"
+                b"scm rc=0 count=7 domains=2 batches=2 max=4 commit=44 end=44\n"
+                b"both rc=0 count=8 domains=2 batches=2 max=4 commit=88 end=88",
+                self.bandwidth.split(b"\n")[0] + b"\n"
+                b"lpass rc=0 count=4 domains=4 batches=1 max=1 commit=0f end=08\n"
+                b"scm rc=0 count=7 domains=7 batches=2 max=1 commit=7f end=48\n"
+                b"both rc=0 count=8 domains=8 batches=2 max=1 commit=ff end=88"):
+            for suffix in (b"", b"\n"):
+                self.assertEqual(report(data + suffix, "bandwidth"), data.decode())
+
+    def test_bandwidth_preview_error_consistency(self):
+        header, lpass, scm, both = self.bandwidth.split(b"\n")
+        full = b"scm rc=0 count=7 domains=3 batches=2 max=4 commit=68 end=48"
+        all_split = b"lpass rc=0 count=4 domains=4 batches=1 max=1 commit=0f end=08"
+
+        def create(*rows):
+            parts = [header]
+            for name, row in zip((b"lpass", b"scm", b"both"), rows):
+                parts.append(row if isinstance(row, bytes) else
+                             name + b" rc=%d count=0 domains=0 batches=0 max=0 commit=00 end=00" % row)
+            return b"\n".join(parts) + b"\n"
+
+        report = live["battery_report"]
+        for rows in ((-1, -1, -1), (-1, scm, -1), (-1, -2, -1), (lpass, -1, -1),
+                     (lpass, -1, -2), (lpass, -2, -2), (lpass, full, -2)):
+            data = create(*rows)
+            self.assertEqual(report(data, "bandwidth"), data.decode().rstrip())
+        for rows in ((-2, -2, -2), (-1, -1, -2), (-1, scm, both), (lpass, -2, -1),
+                     (lpass, scm, -1), (lpass, scm, -2), (lpass, -1, both),
+                     (all_split, -1, -2), (lpass, full, both), (all_split, scm, both),
+                     (-3, -1, -1)):
+            with self.subTest(rows=rows), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                report(create(*rows), "bandwidth")
+        for field in (b"count", b"domains", b"batches", b"max", b"commit", b"end"):
+            data = create(-1, -1, -1).replace(field + b"=0", field + b"=1", 1)
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                report(data, "bandwidth")
+
+    def test_reject_malformed_bandwidth(self):
+        data = self.bandwidth
+        bad = [b"", b"banner\n" + data, data + b"\n\n", data + b"\r\n", data + b"\nprivate",
+               data + b"\xff", data.rsplit(b"\n", 1)[0], data + b"x" * 16384]
+        for before, after in ((b"preview", b"applied"), (b"slots=4", b"slots=8"),
+                              (b"unknown", b"known"), (b"applied=0", b"applied=1"),
+                              (b"scm", b"lpass"), (b"lpass", b"both"), (b"rc=0", b"rc=-1"),
+                              (b"count=4", b"count=04"), (b"count=7", b"count=8"),
+                              (b"domains=3", b"domains=4"), (b"batches=3", b"batches=2"),
+                              (b"max=2", b"max=3"), (b"0d", b"0D"), (b"0d", b"1d"),
+                              (b"0d", b"05"), (b"0d", b"d"), (b"end=44", b"end=64"),
+                              (b"commit=a4", b"commit=c1"), (b"end=a4", b"end=84")):
+            bad.append(data.replace(before, after, 1))
+        for malformed in bad:
+            with self.subTest(data=malformed[:239]), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["battery_report"](malformed, "bandwidth")
+
+    def test_bandwidth_remote_only_and_no_fallback(self):
+        with patch("subprocess.run") as run, patch("sys.platform", "darwin"), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(ValueError):
+                live["collect"](battery="bandwidth")
+            with self.assertRaises(SystemExit):
+                live["main"](["--battery", "bandwidth"])
+            run.assert_not_called()
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.return_value.stdout = self.bandwidth + b"\nprivate"
+            with self.assertRaises(SystemExit):
+                live["main"](["--ssh", TARGET, "--battery", "bandwidth"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxbat_bw\n")
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(out.getvalue(), "")
 
     def test_reject_bad_vote_plan(self):
         for before, after in ((b"xo=3", b"xo=4"), (b"3/4", b"5/4"), (b"3/4", b"3/-1"),

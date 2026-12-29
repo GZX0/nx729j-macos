@@ -25,6 +25,8 @@
 #if defined(NX729J_ADSP) && NX729J_ADSP
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
+#include "NxAdspBandwidth.h"
+#include "NxAdspAudit.h"
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
 #include "NxBatteryState.h"
@@ -54,6 +56,7 @@ void sheng_fw_close(void *handle);
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 #if defined(NX729J_ADSP) && NX729J_ADSP
 extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
+extern "C" int armcpu_nx_adsp_irq(uint32_t, uint32_t *, uint64_t *);
 #endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -880,23 +883,34 @@ bool nxDoorbellsAvailable() {
 }
 #endif
 bool attachIrqs() {
+    uint32_t *readback = nullptr;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (!nxDoorbellsAvailable()) return false;
+    uint32_t observed = 0;
+    readback = &observed;
 #else
     if (!armcpu_spi_attach) return false;
 #endif
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
-        rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, nullptr, nullptr);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {fail(StDoorbells, -16); return false;}
+#endif
+        rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, readback, nullptr);
         if (rc != kIOReturnNotReady || tries == 240) break;
         IOSleep(250);
     }
     if (rc) {fail(StDoorbells, rc); return false;}
 #if defined(NX729J_ADSP) && NX729J_ADSP
     nxIpccAttached = true;
+    // ArmCpu can register a handler even when a secure line ignores
+    // configuration writes. Keep the flag for cleanup, verify Group 1,
+    // enabled, level-triggered. Bits 8..15 are the selected priority.
+    if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
+    observed = 0;
     if (!nxDoorbellsAvailable()) return false;
 #endif
-    rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, nullptr, nullptr);
+    rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, readback, nullptr);
     if (rc) {
         native_adsp_stats[15] |= 0x80 << 16;
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -906,6 +920,7 @@ bool attachIrqs() {
     }
 #if defined(NX729J_ADSP) && NX729J_ADSP
     nxRscAttached = true;
+    if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
     if (nxBlocked()) {fail(StDoorbells, -16); return false;}
 #endif
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
@@ -986,7 +1001,11 @@ bool nxPrepareStart() {
     if (const int rc = survey()) {fail(StSurveyed, rc); return false;}
     __atomic_store_n(&nx_rsc_sample, nxRscState(uint32_t(native_adsp_stats[6])), __ATOMIC_RELEASE);
     if ((native_adsp_stats[4] & 1) && native_adsp_stats[3] != 0) {fail(StFirmware, -114); return false;}
-    return nxCanLoad() && nxDoorbellsAvailable();
+    if (!nxCanLoad() || !nxDoorbellsAvailable()) return false;
+    // Both isolated and deferred profiles reach this point. An earlier
+    // observation before loading the firmware cannot reserve the SPI.
+    if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {fail(StDoorbells, -16); return false;}
+    return true;
 }
 bool nxCanLoad() {
     if (nxBlocked()) {fail(StDoorbells, -16); return false;}
@@ -1236,7 +1255,8 @@ int nxCheckRail(const uint8_t *db, const char *name, QcomRpmhResource &rail, int
     const int rc = qcom_cmd_db_find(db, kCmdDbSize, name, &rail);
     if (rc) return rc;
     // Linux cmd_db_read_slave_id(), CMD_DB_HW_ARC.
-    if (((rail.address >> 16) & 7u) != 3u) return QcomRpmhCorrupt;
+    if (nx_wcn::checkEntry(db, kCmdDbSize, name, nx_wcn::Arc) ||
+        !nx_wcn::uniqueAddress(db, kCmdDbSize, nx_wcn::Arc, rail.address)) return QcomRpmhCorrupt;
     // The active path uses index 0 to release its vote. Require an off
     // corner and at least one nonzero corner in nondecreasing order.
     if (rail.level_count < 2 || rail.levels[0] != 0) return QcomRpmhNoLevel;
@@ -1265,10 +1285,6 @@ bool nxPreflight(bool active) {
             QcomRpmhResource lcx = {}, lmx = {};
             record(-4, nxCheckRail(db, "lcx.lvl", lcx, result[4]));
             record(-5, nxCheckRail(db, "lmx.lvl", lmx, result[5]));
-            if (result[4] >= 0 && result[5] >= 0 && lcx.address == lmx.address) {
-                result[4] = result[5] = -1;
-                record(-5, QcomRpmhCorrupt);
-            }
             if (active && result[0] == 2) {gLcx = lcx; gLmx = lmx;}
         }
         IOFreeData(db, kCmdDbSize);
@@ -1454,16 +1470,11 @@ struct NxAdspInventory {
             int &rc = result[i];
             rc = i ? nxCheckRail(db, names[i], resource, index[i])
                    : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
-            if (!rc) rc = nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc);
-            if (rc) continue;
-            if ((resource.address >> 16) != nx_wcn::Arc || (resource.address & 3u)) {
+            if (!i && !rc && (nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc) ||
+                !nx_wcn::uniqueAddress(db, kCmdDbSize, nx_wcn::Arc, resource.address)))
                 rc = QcomRpmhCorrupt;
-                continue;
-            }
-            for (unsigned j = 0; j < i; ++j)
-                if (rails[j].address == resource.address) rc = result[j] = QcomRpmhCorrupt;
         }
-        plan.xo = result[0] ? -1 : 3;
+        plan.xo = result[0] ? -1 : nx_adsp::Plan::xoOn;
         for (unsigned i = 0; i < 2; ++i) {
             plan.vendor[i] = plan.maximum[i] = -1;
             if (!result[i + 1]) plan.rail(i, rails[i + 1], index[i + 1]);
@@ -1536,6 +1547,27 @@ extern "C" int nx_battery_plan_text(char *buf, size_t bytes) {
                     b[0].y, b[0].vcd, b[1].y, b[1].vcd, b[2].y, b[2].vcd, b[3].y, b[3].vcd,
                     b[4].y, b[4].vcd, b[5].y, b[5].vcd, b[6].y, b[6].vcd, b[7].y, b[7].vcd);
 }
+
+extern "C" int nx_battery_bw_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return -EINVAL;
+    NxAdspInventory snapshot{};
+    if (const int rc = nxAdspResources(snapshot, false)) return rc;
+    using Schedule = nx_adsp::Bandwidth;
+    int n = snprintf(buf, bytes, "bandwidth=preview slots=%u baseline=unknown applied=0", Schedule::capacity);
+    if (n <= 0 || size_t(n) >= bytes) return -EOVERFLOW;
+    size_t pos = size_t(n);
+    constexpr Schedule::Client clients[] = {Schedule::Lpass, Schedule::Scm, Schedule::Both};
+    for (const auto who : clients) {
+        Schedule bw{};
+        const int rc = bw.preview(snapshot.plan, who);
+        const char *name = who == Schedule::Lpass ? "lpass" : who == Schedule::Scm ? "scm" : "both";
+        n = snprintf(buf + pos, bytes - pos, "\n%s rc=%d count=%u domains=%u batches=%u max=%u commit=%02x end=%02x",
+                     name, rc, bw.count, bw.domains, bw.batches, bw.maxGroup, bw.commitMask, bw.endMask);
+        if (n <= 0 || size_t(n) >= bytes - pos) return -EOVERFLOW;
+        pos += size_t(n);
+    }
+    return int(pos);
+}
 #endif
 
 static int launchAdsp(unsigned mode, bool clients) {
@@ -1561,12 +1593,18 @@ static int launchAdsp(unsigned mode, bool clients) {
 // does not touch the DSP. A successful claim lasts until reboot even if
 // creating the ADSP thread fails.
 static unsigned nxOnlineState;
+#include "NxAdspAudit.inc"
 extern "C" int nx_battery_request(int start) {
     if (!start) return int(__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE));
     if (start != 1) return -EINVAL;
     unsigned armed = 1;
     if (!__atomic_compare_exchange_n(&nxOnlineState, &armed, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return armed ? -EALREADY : -ENOTSUP;
+    NxAuditLease guard;
+    if (!guard.acquired) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return -EBUSY;
+    }
     if (!nx_online::allowed() || native_adsp_stats[0]) {
         __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
         return -EINVAL;
@@ -1581,6 +1619,12 @@ extern "C" int nx_battery_request(int start) {
         fail(StRails, error);
         __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
         return error;
+    }
+    // Discard a previous diagnostic snapshot. Refuse a busy or hidden
+    // line before sealing the other clients' power requests.
+    if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return -EBUSY;
     }
     const int claim = nx_wifi_adsp_claim();
     if (claim) {

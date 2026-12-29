@@ -328,11 +328,17 @@ if [ "$OS_ARG" = macos-27 ]; then
   FIX="$DEVICE/patches/nx729j-ufs.patch"
   GOP="$ROOT/drivers/GopFramebuffer"
   DISPLAY_FIX="$DEVICE/patches/nx729j-display.patch"
+  ARMCPU="$ROOT/drivers/ArmCpu"
+  IRQ_FIX="$DEVICE/patches/nx729j-armcpu.patch"
+  undo_irq=0
   undo_ufs=0
   undo_display=0
   restore_nx729j_drivers() {
-    if [ "$undo_display" = 1 ]; then git -C "$GOP" apply -R "$DISPLAY_FIX"; fi
-    if [ "$undo_ufs" = 1 ]; then git -C "$UFS" apply -R "$FIX"; fi
+    local rc=0
+    if [ "$undo_irq" = 1 ]; then git -C "$ARMCPU" apply -R "$IRQ_FIX" || rc=1; fi
+    if [ "$undo_display" = 1 ]; then git -C "$GOP" apply -R "$DISPLAY_FIX" || rc=1; fi
+    if [ "$undo_ufs" = 1 ]; then git -C "$UFS" apply -R "$FIX" || rc=1; fi
+    return "$rc"
   }
   trap restore_nx729j_drivers EXIT
   if git -C "$UFS" apply --check "$FIX" 2>/dev/null; then
@@ -347,6 +353,13 @@ if [ "$OS_ARG" = macos-27 ]; then
     undo_display=1
   elif ! git -C "$GOP" apply --reverse --check "$DISPLAY_FIX"; then
     echo "Incompatible GopFramebuffer display attachment" >&2
+    exit 1
+  fi
+  if git -C "$ARMCPU" apply --check "$IRQ_FIX" 2>/dev/null; then
+    git -C "$ARMCPU" apply "$IRQ_FIX"
+    undo_irq=1
+  elif ! git -C "$ARMCPU" apply --reverse --check "$IRQ_FIX"; then
+    echo "Incompatible ArmCpu SPI table for the NX729J ADSP observer" >&2
     exit 1
   fi
   TEST_DIR=$(mktemp -d)

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Check the ADSP interrupt wiring in every Kalama vendor_boot v4 base DTB.
+"""Check ADSP interrupts, shared clocks and supply requests in every Kalama base DTB.
 
 Usage: python scripts/nx729j-adsp-irqs.py path/to/images/vendor_boot.img
 Uses the sibling UniXNU checkout or UNIXNU_ROOT. No overlays are applied.
-Static wiring cannot establish live IRQ ownership, mask state or PAS readiness.
+Static wiring cannot establish live IRQ ownership, rail or clock state, or PAS readiness.
 """
 import json
 import os
@@ -60,12 +60,74 @@ def region(node):
     return physical(node.parent, address, length), length
 
 
+def named_clock(node, name, resolve):
+    # Even within one PCIe clock table some providers take no argument.
+    names, cells = node.strings("clock-names"), node.cells("clocks")
+    require(name in names and all(names) and len(names) == len(set(names)), "ambiguous clock names")
+    clocks = {}
+    pos = 0
+    for key in names:
+        require(pos < len(cells), "missing clock specifier")
+        controller = resolve(cells[pos])
+        width = controller.scalar("#clock-cells")
+        pos += 1
+        require(pos + width <= len(cells), "truncated clock specifier")
+        clocks[key] = (controller, cells[pos:pos + width])
+        pos += width
+    require(pos == len(cells), "unnamed clock specifier")
+    return clocks[name]
+
+
+def rpmh_resources(rsc, adsp, pcie, resolve):
+    # Vendor rpmh-rsc.c looks up the register window by name and the
+    # interrupt by DRV number. The three windows have separate SPIs.
+    drivers = [n for n in rsc.children if n.enabled() and n.cells("qcom,drv-id") == [2]]
+    require(len(drivers) == 1 and drivers[0].cells("qcom,tcs-offset") == [0xd00],
+            "wrong apps_rsc DRV2 or TCS offset")
+    drv = drivers[0]
+    names, windows = rsc.strings("reg-names"), registers(rsc)
+    require(rsc.cells("qcom,drv-count") == [3] and len(windows) == len(names) == 3
+            and set(names) == {"drv-0", "drv-1", "drv-2"}, "ambiguous apps_rsc windows")
+    address, length = windows[names.index("drv-2")]
+    base = physical(rsc.parent, address, length)
+    require((base, length) == (0x17a20000, 0x10000), "wrong apps_rsc DRV2 window")
+    irqs = rsc.cells("interrupts")
+    require(len(irqs) == 9 and irqs[6:] == [0, 5, 4], "wrong apps_rsc DRV2 interrupt")
+
+    xo, xo_id = named_clock(adsp, "xo", resolve)
+    ref, ref_id = named_clock(pcie, "pcie_ref_clk_src", resolve)
+    require(xo is ref and xo.parent is drv and "qcom,kalama-rpmh-clk" in xo.strings("compatible")
+            and xo_id == ref_id == [0], "ADSP and PCIe0 must share RPMh clock 0")
+
+    names = adsp.strings("reg-names")
+    require(len(names) == 2 and set(names) == {"cx", "mx"}, "wrong ADSP supply names")
+    rails = {}
+    for name, expected in (("cx", "lcx.lvl"), ("mx", "lmx.lvl")):
+        # The consumer references a regulator output, not its ARC parent.
+        arc = resolve(adsp.scalar(f"{name}-supply")).parent
+        request = adsp.cells(f"{name}-uV-uA")
+        require(arc is not None and arc.parent is drv and "qcom,rpmh-arc-regulator" in arc.strings("compatible")
+                and arc.strings("qcom,resource-name") == [expected] and request == [384, 0],
+                f"wrong ADSP {name} regulator or request")
+        rails[name] = {"resource": expected, "request": request}
+    return {"rsc": {"drv": 2, "base": base, "tcs_offset": drv.scalar("qcom,tcs-offset"),
+                    "spi": irqs[7], "intid": 32 + irqs[7]},
+            "shared_xo": {"controller": "qcom,kalama-rpmh-clk", "id": xo_id[0],
+                          "adsp": "xo", "pcie0": "pcie_ref_clk_src"},
+            "rails": rails}
+
+
 def route(root):
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "wrong SoC family")
-    handles, processors = {}, []
+    handles, processors, apps, pcie0 = {}, [], [], []
     for node in root.walk():
-        if "qcom,kalama-adsp-pas" in node.strings("compatible"):
+        compat = node.strings("compatible")
+        if "qcom,kalama-adsp-pas" in compat:
             processors.append(node)
+        if "qcom,rpmh-rsc" in compat and node.enabled() and node.strings("label") == ["apps_rsc"]:
+            apps.append(node)
+        if "qcom,pci-msm" in compat and node.enabled() and node.cells("cell-index") == [0]:
+            pcie0.append(node)
         keys = {"phandle", "linux,phandle"} & node.properties.keys()
         if keys:
             values = {node.scalar(key) for key in keys}
@@ -112,6 +174,9 @@ def route(root):
     gic = interrupt_parent(pdc)
     controller(gic, 3, "arm,gic-v3")
     require(region(gic)[0] == 0x17100000, "unexpected GIC")
+    require(len(apps) == 1 and interrupt_parent(apps[0]) is gic, "expected one apps_rsc on the same GIC")
+    require(len(pcie0) == 1, "expected one enabled PCIe0")
+    resources = rpmh_resources(apps[0], adsp, pcie0[0], resolve)
 
     slave = resolve(irqs["fatal"][0])
     controller(slave, 2)
@@ -143,7 +208,8 @@ def route(root):
         require(interrupt_parent(endpoint) is ipcc and endpoint.cells("interrupts") == [3, signal, 1]
                 and len(mailbox) == 3 and resolve(mailbox[0]) is ipcc and mailbox[1:] == [3, signal],
                 "wrong LPASS doorbell")
-    return {"wdog": {"pdc_pin": pin, "rising": True, "spi": matches[0], "intid": 32 + matches[0]},
+    return {**resources,
+            "wdog": {"pdc_pin": pin, "rising": True, "spi": matches[0], "intid": 32 + matches[0]},
             "ipcc": {"spi": 229, "intid": 261, "client": 3, "smp2p": 2, "glink": 0},
             "smem": smp.cells("qcom,smem"), "slave_bits": BITS.copy(), "stop_bit": stop[1]}
 
@@ -157,7 +223,7 @@ def check(stream):
             current = route(tree)
             require(wiring is None or current == wiring, "base DTBs disagree")
             wiring = current
-        except ValueError as exc:
+        except (ValueError, Error) as exc:
             raise ValueError(f"DTB {count}: {exc}") from exc
     return {"base_dtbs": count, "wiring": wiring, "overlays_applied": False, "runtime_checked": False}
 
