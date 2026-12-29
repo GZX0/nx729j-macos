@@ -569,6 +569,35 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 decode(current.replace(before, after), "charge")
 
+    def test_scpq_flags_are_independent_of_input_selection(self):
+        decode = live["hardware_report"]
+        phone = b"SCPQ st=2 phase=disabled path=usb chgr=87 en=00 ibat=05 dcdc=e2 usb=11"
+        self.assertEqual(decode(phone, "charge-flags"), phone.decode() +
+                         " chg_enable=0 chg_disable=0 zero_ibat=1 forced_zero=0 pre_term=1")
+        for bits in range(32):
+            en, ibat = (bits & 3) << 4, bits >> 2
+            row = phone.replace(b"en=00", b"en=%02x" % en).replace(b"ibat=05", b"ibat=%02x" % ibat)
+            result = decode(row+b"\n", "charge-flags")
+            self.assertEqual([int(pair.split("=")[-1]) for pair in result.split()[-5:]],
+                             [bits >> shift & 1 for shift in range(5)])
+        self.assertEqual(decode(b"SCPQ st=-8 page=000 reg=00", "charge-flags"), "SCPQ st=-8 page=000 reg=00")
+        for row in (phone+b"\nsecret", phone.replace(b"87", b"07"), phone.replace(b"05", b"ff")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                decode(row, "charge-flags")
+
+    def test_bt_runtime_without_tty_is_not_a_controller(self):
+        query = live["BT_RUNTIME_QUERY"]
+        for term in ("sysctl", "sudo", "ioreg", "qbt_power", "BlueTool", "system_profiler"):
+            self.assertNotIn(term, query)
+        self.assertEqual(query.replace(">/dev/null", "").count("/dev/"), 1)
+        self.assertIn("[ -c /dev/cu.BLTH ]", query)
+        row = b"BT staged=1 marker_match=1 daemon_match=1 running=1 cu_blth=0"
+        self.check_cache("bt-runtime", query, row)
+        for sample in (row.replace(b"staged=1", b"staged=0"), row + b"\nprivate",
+                       row.replace(b"=0", b"=2"), row.replace(b"running", b"controller")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](sample, "bt-runtime")
+
     def test_pdc_cache_only_over_ssh(self):
         sample = b"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)

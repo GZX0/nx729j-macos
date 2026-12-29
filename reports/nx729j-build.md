@@ -1,5 +1,20 @@
 # NX729J 构建与诊断
 
+## 2026-12-29 重新联网后的真机核对
+
+仍是 `bd4cf97`。通过 SSH 复核主机指纹和运行状态，未更新内核、重启或改 Wi-Fi。已有的只读探针由人工触发，缓存值只代表采样时刻。
+
+| 项目 | 本次读数 | 能确认的范围 |
+| --- | --- | --- |
+| 无线与显示 | `dma=2 st=17 ep=110717cb mhi=21 err=0`，接收计数 412889 → 413777，熄屏时 SSH 可以连接 | 无线在线，显示闲置时间仍为 10 分钟。未测吞吐和长时重连。 |
+| 温度与风扇 | CPU 分组最高 52.3°C、GPU 42.8°C、DDR 41.2°C，未见告警。GPIO174 两次配置均为 `0801` | 测速脚由外部 EGPIO 控制。不能据此判断是否在转。CPU 分组最大值不能替代 Linux 的 CPU0 单传感器温度。 |
+| Type-C 与充电 | `cc2 sink rp-3 sm=19 misc=ab`，`chgr=87 en=00 ibat=05 dcdc=e2 usb=11` | VBUS 存在，系统使用 USB 输入。SCPQ 阶段为禁用，零充电电流标志为 1，强制置零标志为 0。Rp 宣告不等于实测电流。无法据此认定直供模式、数据角色或链路速率。 |
+| 蓝牙 | `staged=1 marker_match=1 daemon_match=1 running=1 cu_blth=0` | 安装包中的运行标记和守护进程与 /usr/sbin 的文件一致。存在 bluetoothd 进程，未发布高通串口。通用 HCI 节点本身不代表控制器在线。 |
+| USB 与音频 | IOUSB 树只见根节点，未见 XHCI、USB 设备或音频设备 | 未实测 Hub、外屏或播放。 |
+| ADSP | `rsc=60 ipcc=60 wdog=60 drv2=-9 wait=1/0/7`，PDC6 v3.0 类型 4、使能 0，资源计划 `applied=0` | 计划的 8 个 BCM 请求与主机侧分组一致。未启动 ADSP，未改共享的使能寄存器和电源请求。 |
+
+在原有带指纹的 SSH 命令后用 `--hardware bt-runtime` 可比对两个安装文件、进程和字符设备是否存在。不会打开串口或读取会触发上电的 `kern.qbt_power_on`。用 `--hardware charge-flags` 可按 PM8550B 的 CHG_EN_STATUS 和 IBAT_STATUS 展开五个独立标志，沿用既有 `kern.nxcharge` 缓存，不写 PMIC。电池百分比、实际电流和外接电源类型仍需独立证据。
+
 ## 2026-12-29 控制中心亮度与电源菜单
 
 [构建 52481982891](https://github.com/GZX0/nx729j-macos/actions/runs/52481982891) 使用 `bd4cf97`。校验本地镜像后，通过 fastboot 仅写入 A 槽的 `boot_a`。发送、写入和重启成功，未对手机分区做字节回读。两项菜单、Data、原生 2×、自动联网及 SSH 均保留。

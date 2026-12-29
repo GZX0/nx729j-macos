@@ -49,11 +49,30 @@ FIELDS = (("touch_mouse", "touch_screen", "hid_interface", "hid_event_child"),
 
 WIFI_QUERY = "/usr/sbin/sysctl -n kern.wcn"
 TEMPERATURE_QUERY = "/usr/sbin/sysctl -n kern.nxtemp"
+# Inspect the union mount and node with stat only. The transport's
+# qbt_power_on sysctl *starts* the controller even when read. Do not
+# query that subtree, open the tty or ask bluetoothd to scan here.
+BT_RUNTIME_QUERY = """/bin/sh -c '
+set -eu
+src=/var/ngpu/sbin
+dst=/usr/sbin
+staged=0; marker=0; daemon=0; running=0; tty=0
+if [ -s "$src/QcaBluetooth.runtime" ] && [ -x "$src/bluetoothd" ]; then
+    staged=1
+    if /usr/bin/cmp -s "$src/QcaBluetooth.runtime" "$dst/QcaBluetooth.runtime"; then marker=1; fi
+    if /usr/bin/cmp -s "$src/bluetoothd" "$dst/bluetoothd"; then daemon=1; fi
+fi
+if /usr/bin/pgrep -x bluetoothd >/dev/null; then running=1; else [ "$?" = 1 ] || exit 1; fi
+if [ -c /dev/cu.BLTH ]; then tty=1; fi
+echo "BT staged=$staged marker_match=$marker daemon_match=$daemon running=$running cu_blth=$tty"
+'"""
 HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
     "charge": "/usr/sbin/sysctl -n kern.nxcharge",
+    "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
+    "bt-runtime": BT_RUNTIME_QUERY,
 }
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
@@ -356,8 +375,29 @@ def _charge_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _charge_flags(data):
+    # BOOT.MXF.2.5.1 pm_scpq_chgr_get_chgr_status(), PK. These are
+    # comparator / enable status bits, not an ADC reading or proof of
+    # battery bypass. Keep the original cache ABI and older path fixups.
+    report = _charge_report(data)
+    if not report.startswith("SCPQ st=2 "):
+        return report
+    fields = dict(part.split("=") for part in report.split()[1:])
+    en, ibat = int(fields["en"], 16), int(fields["ibat"], 16)
+    return (report + f" chg_enable={en >> 4 & 1} chg_disable={en >> 5 & 1}"
+            f" zero_ibat={ibat & 1} forced_zero={ibat >> 1 & 1} pre_term={ibat >> 2 & 1}")
+
+
 def hardware_report(data, mode):
-    """Validate the requested cached snapshot before showing any output."""
+    """Validate the requested observation before showing any output."""
+    if mode == "bt-runtime":
+        m = len(data) <= 96 and re.fullmatch(
+            rb"BT staged=([01]) marker_match=([01]) daemon_match=([01]) running=[01] cu_blth=[01]\n?", data)
+        if not m or (m[1] == b"0" and b"1" in (m[2], m[3])):
+            raise ValueError("Unexpected BT runtime report. Raw output withheld.")
+        return data.removesuffix(b"\n").decode("ascii")
+    if mode == "charge-flags":
+        return _charge_flags(data)
     if mode == "charge":
         return _charge_report(data)
     if mode == "pdc":
@@ -821,7 +861,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached ADSP, PDC6, SCPQ charger or game switch state over SSH without probing hardware")
+                        help="read cached ADSP, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",
