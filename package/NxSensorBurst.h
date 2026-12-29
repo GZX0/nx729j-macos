@@ -43,7 +43,8 @@ struct Burst {
     }
     bool clean() const { return !closeLost && !view.running() && !view.uncertain; }
     static unsigned options(const Survey::View &v,const View &b,uint64_t now) {
-        if (b.running() || b.uncertain || !v.live(now) || now-v.sampled>=Survey::ageMs-budgetMs) return 0;
+        if (b.running() || b.uncertain || (b.stopped && !b.closed) ||
+            !v.live(now) || now-v.sampled>=Survey::ageMs-budgetMs) return 0;
         return v.eligible & ~b.attempted;
     }
     void interrupt() {
@@ -103,7 +104,7 @@ struct Burst {
             return view;
         }
         if (!view.running()) {
-            if (!request || request>Count || !room ||
+            if (closeLost || !request || request>Count || !room ||
                 !(options(survey.view,view,now)&(1u<<(request-1)))) return view;
             Target found{};
             if (!survey.target(now,request-1,found) || found.node!=q->remote_node) return view;

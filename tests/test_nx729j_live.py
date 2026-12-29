@@ -783,6 +783,10 @@ class HardwareReports(unittest.TestCase):
                b" physical=1f primary=1f stream=1c change=03 hlos_bad=02 dri_known=03 dri=02"
                b" eligible=1d models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
         self.check_cache("sensors", query, row)
+        self.check_cache("sensors", query, row+b" round=16")
+        for bad in (b" round=0", b" round=01", b" round=17", b" round=16 extra"):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](row+bad, "sensors")
         for state, sent, code, window in (("offline", 0, 0, 0), ("idle", 0, 0, 5000), ("pending", 0, 0, 0),
                                           ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0),
                                           ("domain", 0, 0, 0), ("failed", 0, 8, 0),
@@ -813,6 +817,12 @@ class HardwareReports(unittest.TestCase):
         row = (b"sample=ready kind=3 tried=04 options=3b window_ms=2822 err=0 stopped=1 closed=1 uncertain=0"
                b" count=3 accuracy=3 data=-9810,0,0 axis=-x age_ms=80")
         self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", row)
+        current = row.replace(b" err=", b" round=1 err=")
+        self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", current)
+        for bad in (current.replace(b"round=1", b"round=0"), current.replace(b"round=1", b"round=17"),
+                    current.replace(b"closed=1", b"closed=0"), current.replace(b"-9810", b"-09810")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](bad, "sample")
         for data in (b"sample=offline kind=0 tried=00 options=00 window_ms=0 err=0 stopped=0 closed=0 uncertain=0",
                      b"sample=pending kind=1 tried=00 options=00 window_ms=0 err=0 stopped=0 closed=0 uncertain=0",
                      b"sample=failed kind=2 tried=03 options=00 window_ms=0 err=8 stopped=0 closed=1 uncertain=1",

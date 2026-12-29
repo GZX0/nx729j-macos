@@ -236,6 +236,16 @@ int main(void) {
     value=0; assert(run(nxsample_query,&write)==EINVAL && !trial);
     value=7; assert(run(nxsample_query,&write)==EINVAL && !trial);
     for (value=1;value<=6;++value) assert(run(nxsample_query,&write)==EBUSY && trial==(unsigned)value);
+    for (value=7;value<16384;++value) {
+        const unsigned bits=(unsigned)value;
+        const unsigned kind=bits%8, pass=bits/512, seen=bits/8%64;
+        trial=0;
+        if (pass>=1 && pass<=16 && kind>=1 && kind<=6 && !(seen & (1u<<(kind-1))))
+            assert(run(nxsample_query,&write)==EBUSY && trial==bits);
+        else assert(run(nxsample_query,&write)==EINVAL && !trial);
+    }
+    value=-1;
+    assert(run(nxsample_query,&write)==EINVAL && !trial);
     value=1;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;

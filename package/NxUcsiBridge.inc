@@ -2,6 +2,7 @@
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
 #include "NxQmp.h"
+#include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
 using NxInputView = nx_battery::UsbInput::View;
@@ -14,6 +15,7 @@ using NxSensors = nx_qsh::Survey;
 static NxSensors::View nxSensorsView{};
 static bool nxSensorsPending;
 using NxTrial = nx_qsh::Burst;
+static_assert(NxSensors::rounds==16 && nx_qsh::Count==6,"check guarded sensor request layout");
 static NxTrial::View nxTrialView{};
 static unsigned nxTrialPending;
 // Called with nxBatteryLock held. Preserve evidence of a possibly live
@@ -87,9 +89,16 @@ static int nxManualSubmit(NxManual kind, unsigned trial=0) {
     const bool input = kind == NxManual::Current;
     if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial)) rc = -EBUSY;
     else if (kind == NxManual::Trial) {
-        if (!trial || trial > nx_qsh::Count) rc = -EINVAL;
+        const auto request=trial;
+        trial=nx_trial_kind(request);
+        if (!nx_trial_request_valid(request)) rc = -EINVAL;
         else if (nxTrialView.uncertain) rc = -EIO;
         else if (nxTrialView.attempted & (1u << (trial-1))) rc = -EALREADY;
+        else if (nx_trial_round(request) &&
+                 (nx_trial_round(request)!=nxSensorsView.round+1 ||
+                  nx_trial_tried(request)!=nxTrialView.attempted ||
+                  (nxTrialView.phase!=NxTrial::Off && (nxTrialView.phase!=NxTrial::Ready ||
+                   !nxTrialView.stopped || !nxTrialView.closed || nxTrialView.error)))) rc = -EAGAIN;
         else if (!nxPortWindow(now) ||
                  !(NxTrial::options(nxSensorsView, nxTrialView, now) & (1u << (trial-1)))) rc = -EAGAIN;
         else {
@@ -139,13 +148,14 @@ extern "C" int nx_trial_submit(unsigned which) { return nxManualSubmit(NxManual:
 extern "C" int nx_trial_text(char *buf, size_t size) {
     if (!buf || !size) return 0;
     NxTrial::View v{};
-    unsigned pending = 0, window = 0, options = 0;
+    unsigned pending = 0, window = 0, options = 0, round = 0;
     bool online = false;
     const auto now = nxBatteryClock();
     if (auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
         IOLockLock(lock);
         if (!nxSensorsPending && nxSensorsView.phase!=NxSensors::Running) v = nxTrialView;
         pending = nxTrialPending;
+        if (!nxSensorsPending && nxSensorsView.phase==NxSensors::Complete) round=nxSensorsView.round+1;
         online = nxSensorsView.live(now);
         if (!nxManualBusy(true)) {
             options = NxTrial::options(nxSensorsView, v, now);
@@ -156,8 +166,8 @@ extern "C" int nx_trial_text(char *buf, size_t size) {
     const char *state = pending ? "pending" : v.phase == NxTrial::Off && !online ? "offline" : v.state(now);
     const unsigned kind = pending ? pending : v.kind < nx_qsh::Count ? v.kind+1 : 0;
     const int n = snprintf(buf, size, "sample=%s kind=%u tried=%02x options=%02x window_ms=%u"
-                           " err=%u stopped=%u closed=%u uncertain=%u", state, kind, v.attempted,
-                           options, window, pending ? 0 : unsigned(v.error), !pending && v.stopped ? 1u : 0u,
+                           " round=%u err=%u stopped=%u closed=%u uncertain=%u", state, kind, v.attempted,
+                           options, window, round, pending ? 0 : unsigned(v.error), !pending && v.stopped ? 1u : 0u,
                            !pending && v.closed ? 1u : 0u, !pending && v.uncertain ? 1u : 0u);
     if (n<=0 || size_t(n)>=size || pending || !v.fresh(now)) return n;
     const int more = snprintf(buf+n, size-size_t(n), " count=%u accuracy=%u data=%d,%d,%d axis=%s age_ms=%u",
@@ -187,12 +197,12 @@ extern "C" int nx_sensors_text(char *buf, size_t size) {
     return snprintf(buf, size,
                     "sensors=ready sent=%u err=0 window_ms=0 done=%02x present=%02x available=%02x"
                     " physical=%02x primary=%02x stream=%02x change=%02x hlos_bad=%02x dri_known=%02x dri=%02x"
-                    " eligible=%02x models=%s,%s,%s,%s,%s,%s age_ms=%u",
+                    " eligible=%02x models=%s,%s,%s,%s,%s,%s age_ms=%u round=%u",
                     v.sent, v.done, v.present, v.available, v.physical, v.primary, v.continuous, v.onChange,
                     v.incompatible, v.driKnown, v.dri, v.eligible,
                     modelName(v.model[0]), modelName(v.model[1]), modelName(v.model[2]),
                     modelName(v.model[3]), modelName(v.model[4]), modelName(v.model[5]),
-                    unsigned(now - v.sampled));
+                    unsigned(now - v.sampled),v.round+1);
 }
 extern "C" int nx_altmode_text(char *buf, size_t bytes) {
     if (!buf || !bytes) return 0;

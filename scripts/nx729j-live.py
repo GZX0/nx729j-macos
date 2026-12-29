@@ -582,7 +582,7 @@ def _sensor_report(data):
         rb" hlos_bad=([0-3][0-9a-f]) dri_known=([0-3][0-9a-f]) dri=([0-3][0-9a-f])"
         rb" eligible=([0-3][0-9a-f])"
         rb" models=((?:(?:stk3|lsm6|icm4|ak09|lps2|unknown),){5}(?:stk3|lsm6|icm4|ak09|lps2|unknown))"
-        rb" age_ms=(0|[1-9][0-9]{0,4}))?\n?", data)
+        rb" age_ms=(0|[1-9][0-9]{0,4})(?: round=([1-9]|1[0-6]))?)?\n?", data)
     if not m:
         raise ValueError(error)
     state = m[1]
@@ -616,27 +616,31 @@ def _sample_report(data):
     m = len(data) <= 256 and re.fullmatch(
         rb"sample=(offline|idle|pending|arming|collecting|stopping|closing|ready|expired|failed)"
         rb" kind=([0-6]) tried=([0-3][0-9a-f]) options=([0-3][0-9a-f]) window_ms=(0|[1-9][0-9]{0,3})"
+        rb"(?: round=([0-9]|1[0-6]))?"
         rb" err=([0-8]) stopped=([01]) closed=([01]) uncertain=([01])"
-        rb"(?: count=([1-9][0-9]?) accuracy=([1-3]) data=(-?[0-9]{1,9}),(-?[0-9]{1,9}),(-?[0-9]{1,9})"
-        rb" axis=(na|[+-][xyz]) age_ms=([0-9]{1,4}))?\n?", data)
+        rb"(?: count=([1-9][0-9]?) accuracy=([1-3]) data=(0|-?[1-9][0-9]{0,8}),(0|-?[1-9][0-9]{0,8}),(0|-?[1-9][0-9]{0,8})"
+        rb" axis=(na|[+-][xyz]) age_ms=(0|[1-9][0-9]{0,3}))?\n?", data)
     if not m:
         raise ValueError(error)
     state, kind = m[1], int(m[2])
     tried, options = int(m[3], 16), int(m[4], 16)
-    window, err, stopped, closed, uncertain = map(int, m.groups()[4:9])
+    window, epoch = int(m[5]), m[6]
+    err, stopped, closed, uncertain = map(int, m.groups()[6:10])
     active = state in (b"pending", b"arming", b"collecting", b"stopping", b"closing")
     bit = (1 << (kind - 1)) if kind else 0
     if (window > 5000 or (window and not options) or tried & options or (stopped and uncertain)
             or (state in (b"offline", b"idle")) != (kind == 0)
             or (kind and (state != b"pending") != bool(tried & bit))
             or ((active or uncertain or state == b"offline") and options)
-            or (state == b"ready") != bool(m[10]) or (state == b"failed" and not err)
+            or (epoch == b"0" and (state not in (b"offline", b"failed") or options))
+            or (epoch and stopped and not closed and options)
+            or (state == b"ready") != bool(m[11]) or (state == b"failed" and not err)
             or (state in (b"ready", b"expired") and (not stopped or err))
             or (state in (b"offline", b"idle", b"pending") and (stopped or closed or uncertain or err))):
         raise ValueError(error)
     if state == b"ready":
-        count, quality, x, y, z = map(int, m.groups()[9:14])
-        axis = m[15]
+        count, quality, x, y, z = map(int, m.groups()[10:15])
+        axis = m[16]
         if (count > 64 or (kind in (1, 2, 6) and (y or z))
                 or (kind == 1 and not 0 <= x <= 250000000) or (kind == 2 and x not in (0, 1))
                 or (kind == 6 and not 100000 <= x <= 1300000)

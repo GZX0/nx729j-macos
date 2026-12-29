@@ -2,6 +2,7 @@
 // Included by BootDiagExport.c. No probing on boot, sysctl -a, a size query,
 // a failed copyin/out, or an unprivileged request. Reads are cached only.
 #pragma once
+#include "NxSensorRequest.h"
 
 enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
        NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_CHARGE_READ = 8,
@@ -96,7 +97,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (arg2 == 4) {
-    if (value < 1 || value > 6) return EINVAL;
+    if (!nx_trial_request_valid((unsigned)value)) return EINVAL;
     if (!nx_trial_submit) return ENOTSUP;
     const int rc = nx_trial_submit((unsigned)value);
     return rc < 0 ? -rc : rc;
@@ -146,7 +147,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             nx_connector_query, "I", d_nx_sensors_query);
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3,
             nx_connector_snapshot, "A", d_nx_sensors);
-static const char d_nx_trial_query[] BDE_DC = "NX729J manual bounded SSC trial, one eligible sensor index (1..6)";
+static const char d_nx_trial_query[] BDE_DC = "NX729J manual SSC trial, kind 1..6 or round*512 + tried*8 + kind";
 static const char d_nx_trial[] BDE_DC = "NX729J cached individual SSC observation following a confirmed disable";
 SYSCTL_PROC(_kern, OID_AUTO, nxsample_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 4,
             nx_connector_query, "I", d_nx_trial_query);

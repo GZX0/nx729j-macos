@@ -738,7 +738,7 @@ static void sensors() {
         }
         check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
               " primary=00 stream=00 change=00 hlos_bad=00 dri_known=00 dri=00"
-              " eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
+              " eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0 round=1");
         assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
         assert(!m.listeners && m.lookups==1 && s.live.pollMs()==250);
         if (fault==18) {
@@ -888,7 +888,8 @@ static void sensorTrials() {
             assert(trials==3 && s.sensorsAck==1 && s.gets==6);
             continue;
         }
-        assert(nx_trial_submit(1)==-EALREADY && !nx_trial_submit(2));
+        assert(nx_trial_submit(1)==-EALREADY && nx_trial_submit(512+2)==-EAGAIN &&
+               nx_trial_submit(1024+8+2)==-EAGAIN && !nx_trial_submit(512+8+2));
         check("sample=pending kind=2");
         assert(!strstr(text,"data="));
         if (fault==6) nxBatteryInterrupted();
@@ -975,7 +976,16 @@ static void sensorRenewal() {
             }
             assert(nxSensorsView.live(tick) && nxSensorsView.eligible==1 && nxSensorsView.sent==7);
             assert(nx_trial_text(text,sizeof text)>0 && strstr(text,"sample=idle kind=0 tried=00 options=01"));
-            assert(!nx_trial_submit(1)); pump();
+            char stamp[32];
+            snprintf(stamp,sizeof stamp," round=%u ",round+1);
+            assert(strstr(text,stamp) && nx_sensors_text(text,sizeof text)>0);
+            stamp[strlen(stamp)-1]=0;
+            assert(strstr(text,stamp));
+            const auto self=(round+1)*512+1;
+            const auto other=(round?round:2)*512+1;
+            assert(nx_trial_submit(other)==-EAGAIN && nx_trial_submit(self+16)==-EAGAIN);
+            assert(nx_trial_submit(self+8)==-EINVAL && !nxTrialPending);
+            assert(!nx_trial_submit(self)); pump();
             assert(nxTrialView.phase==NxTrial::Arming && qsh_rd32(wire.sent.data+12)==base+1);
             if (round) {
                 send(ack(1),base-15);

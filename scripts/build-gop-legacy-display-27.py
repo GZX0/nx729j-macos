@@ -1209,7 +1209,7 @@ if MACOS:
                                         'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtStorage.h', 'NxBtSession.h', 'NxUartClock.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxAltMode.h', 'NxAltNotify.h',
-                                        'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc',
+                                        'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc', 'NxSensorRequest.h',
                                         'NxUcsi.h', 'NxUcsiBridge.inc', 'NxUsbInput.h', 'NxAdspWatchdog.h',
                                         'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc', 'NxPdc3.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',

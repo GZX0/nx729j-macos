@@ -36,6 +36,7 @@ case "${1-}" in
         sysctl -n kern.nxadc 2>/dev/null || :
         sysctl -n kern.nxusbinput 2>/dev/null || :
         sysctl -n kern.nxsensors 2>/dev/null || :
+        sysctl -n kern.nxsample 2>/dev/null || :
         exit 0 ;;
     panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|input|capture|down|up|restore) ;;
     *) echo "Usage: sh nx729j-hardware.sh cached|resources|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|buses|adc|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
