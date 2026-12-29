@@ -8,6 +8,7 @@ import hashlib
 from pathlib import Path
 import stat
 import struct
+import zlib
 
 
 def check(condition, message):
@@ -196,6 +197,159 @@ class Vendor:
             check(kind == 1, "missing sensor file " + name)
             out[name] = self.inode(target, False)
         return out
+
+
+ACCESSORY_FILES = ("tfa98xx.cnt", "haptic_ram.bin", "haptic_rtp.bin",
+                   *(f"aw9620x_{kind}_{side}.bin" for kind in ("reg", "fw", "bt") for side in (0, 1)))
+
+
+def accessory_files(image):
+    """Only the nine reviewed global files, no device-specific persist data."""
+    with Path(image).open("rb") as stream:
+        fs = Vendor(Sparse(stream))
+        directory, kind = fs.entries(fs.root).get(b"firmware", (0, 0))
+        check(kind == 2, "missing vendor firmware directory")
+        items = fs.entries(directory)
+        files = {}
+        for name in ACCESSORY_FILES:
+            nid, kind = items.get(name.encode("ascii"), (0, 0))
+            check(kind == 1, "missing accessory file " + name)
+            files[name] = fs.inode(nid, False)
+        return files
+
+
+def check_shoulder(blob, role):
+    """Review only. Never use header address 0x12 to choose the right bus."""
+    check(role in ("reg", "fw", "bt") and 72 <= len(blob) <= 8192, "unknown AW9620x file")
+    crc, header, kind, version, size, revision, model, reg, val, addr, *reserved = struct.unpack_from(
+        "<6I8s7I", blob)
+    check(crc == sum(blob[4:]) and header == 0x1000000 and version == 1 and size == len(blob)-60
+          and addr == 0x12 and not any(reserved), "invalid AW9620x header or checksum")
+    check((model, revision) == ((b"AW96208\0", 0x500) if role == "bt" else (b"AW96205\0", 0x60000)),
+          "review AW9620x chip tag")
+    if role == "reg":
+        count = struct.unpack_from("<I", blob, 60)[0]
+        check((kind, reg, val, count, size) == (0, 2, 4, 123, 4+6*123), "invalid AW96205 table size")
+        words = dict(struct.iter_unpack("<HI", blob[64:]))
+        check(len(words) == count and words.get(0x1a00) == 0x101 and words.get(0x4414) == 6
+              and not ({0xff00, 0xff10, 0x4408, 0x4410, 0x1a18, 0x1a80, 0x1a84} & words.keys()),
+              "review AW96205 scan, interrupt or command register")
+    else:
+        fields = struct.unpack_from("<3I", blob, 60)
+        check((kind, reg, val) == (0x21, 0, 0) and fields[2] == size-12 and
+              fields == ((0x1000100, 0x3800, 1968) if role == "bt" else (0x10001, 0, 6428)),
+              "review AW9620x image layout")
+        if role == "fw":
+            check(struct.unpack_from("<I", blob, 72)[0] == 0x20001f00, "review AW96205 firmware prefix")
+
+
+def check_haptics(blob):
+    """Two A17 RAM tables use inclusive big-endian waveform boundaries."""
+    check(21 <= len(blob) <= 8192, "invalid haptic RAM length")
+    checksum, base, tag = struct.unpack_from(">HHB", blob)
+    check(checksum == sum(blob[2:]) & 0xffff and base == 0x800 and tag in (1, 0x85),
+          "invalid haptic RAM header or checksum")
+    end = base+len(blob)-5
+    start = base+17
+    for first, last in struct.iter_unpack(">HH", blob[5:21]):
+        check(start == first <= last <= end, "invalid haptic waveform extent")
+        start = last+1
+    check(start == end+1, "incomplete haptic waveform table")
+    return tag
+
+
+def check_tfa(blob):
+    """Validate the A17 PM3 container indexes. No patch or calibration import."""
+    check(58 <= len(blob) <= 65536 and blob[:6] == b"PM3_01", "unrecognized TFA container")
+    size, crc = struct.unpack_from("<II", blob, 6)
+    check(size == len(blob) and zlib.crc32(blob[14:]) == crc, "invalid TFA length or CRC")
+    check(blob[16:24].rstrip(b"\0") == b"Nubia" and blob[32:40].rstrip(b"\0") == b"9874",
+          "review TFA container target")
+    ndev, nprof, live, p, q, marker = struct.unpack_from("<HHH3I", blob, 40)
+    check((ndev, nprof, live, marker) == (2, 20, 0, 0x06a5a5a5), "invalid TFA index counts")
+
+    def offset(ref, tag, length):
+        pos = ref & 0xffffff
+        check(ref >> 24 == tag and pos >= 58, "wrong TFA descriptor type or offset")
+        span(pos, length, size)
+        return pos
+
+    def name(ref):
+        pos = offset(ref, 3, 1)
+        end = blob.find(b"\0", pos, pos+64)
+        check(end > pos, "invalid TFA descriptor name")
+        return blob[pos:end]
+
+    common = None
+    cursor = 58
+    for dev, addr in zip((p, q), (0x35, 0x34)):
+        start = offset(dev, 0, 12)
+        count, bus, address, func, ident, label = struct.unpack_from("<BBBBII", blob, start)
+        check(start == cursor and bus == func == ident == 0 and address == addr and
+              name(label) == (b"P" if addr == 0x35 else b"Q"),
+              "unexpected TFA device or bus")
+        span(start+12, count*4, size)
+        entries = struct.unpack_from(f"<{count}I", blob, start+12)
+        cursor = start+12+4*count
+        check(all(x >> 24 in (1, 2, 5, 16) for x in entries), "unknown TFA device entry")
+        for ref in entries:
+            if ref >> 24 in (2, 16):
+                offset(ref, ref >> 24, 5 if ref >> 24 == 2 else 4)
+        patches = [x for x in entries if x >> 24 == 5]
+        check(len(patches) == 1, "review TFA patch count")
+        pos = offset(patches[0], 5, 50)
+        title, length = struct.unpack_from("<II", blob, pos)
+        data = blob[pos+8:pos+50]
+        check(name(title) == b"9874_dummy.patch" and length == 42 and data[:6] == b"PA1_00"
+              and struct.unpack_from("<HI", data, 6) == (42, zlib.crc32(data[12:]))
+              and data[20:28] == b"tfa9874\0" and data[36] == 0x74, "review TFA patch target")
+        profiles = [x for x in entries if x >> 24 == 1]
+        check(len(profiles) == nprof and (common is None or profiles == common),
+              "inconsistent TFA profile lists")
+        common = profiles
+    labels = [b"receiver", b"speaker", *(f"speaker_{i}dB".encode() for i in range(16, -1, -1)), b"calibrate.cal"]
+    messages = 0
+    for ref, label in zip(common, labels):
+        pos = offset(ref, 1, 8)
+        length, group, magic, text = struct.unpack_from("<BBHI", blob, pos)
+        check(cursor == pos and length and group == 0 and magic == 0x1234 and name(text) == label,
+              "unexpected TFA profile index")
+        cursor = pos+4*(length+1)
+        check(cursor <= size, "truncated TFA profile")
+        for (item,) in struct.iter_unpack("<I", blob[pos+8:cursor]):
+            if item == 0x11000085:
+                continue
+            if item >> 24 == 16:
+                offset(item, 16, 4)
+                continue
+            check(label == b"calibrate.cal", "review non-calibration TFA profile")
+            base = offset(item, 4, 8)
+            filename, size_msg = struct.unpack_from("<II", blob, base)
+            span(base+8, size_msg, size)
+            message = blob[base+8:base+8+size_msg]
+            check(name(filename).endswith(b".msg") and size_msg >= 12 and message[:6] == b"MG3_01" and
+                  struct.unpack_from("<HI", message, 6) == (size_msg, zlib.crc32(message[12:])),
+                  "invalid TFA calibration descriptor")
+            messages += 1
+    check(messages == 7 and blob[cursor:cursor+8] == struct.pack("<II", 0x06555555, 0),
+          "review TFA profile terminator")
+    # These are firmware container targets, not measured chip revisions.
+    return {"container": "Nubia 9874", "profile_count": nprof, "devices": ["0x35", "0x34"],
+            "revision_register": "0x03", "target_low_byte": "0x74", "chip_read": False}
+
+
+def parse_accessories(files):
+    check(set(files) == set(ACCESSORY_FILES), "incomplete accessory set")
+    for role in ("reg", "fw", "bt"):
+        pair = [files[f"aw9620x_{role}_{i}.bin"] for i in range(2)]
+        check(pair[0] == pair[1], "review unequal shoulder file pair")
+        check_shoulder(pair[0], role)
+    check(check_haptics(files["haptic_ram.bin"]) == 1 and check_haptics(files["haptic_rtp.bin"]) == 0x85,
+          "unexpected haptic image tag")
+    return {"checked_files": len(files), "tfa": check_tfa(files["tfa98xx.cnt"]),
+            "trigger": {"application": "AW96205", "boot_tag": "AW96208", "register_count": 123,
+                        "expected_id": "0x20226205", "channel_mask": 1},
+            "haptic": {"waveforms_per_table": 4, "base": "0x800"}, "programmed": False}
 
 
 def read_sensor_files(path, names):

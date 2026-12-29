@@ -201,6 +201,31 @@ class Retail(unittest.TestCase):
             finally:
                 sar.properties[key] = original
 
+    def test_accessory_channels_and_shared_routes(self):
+        frag = wire["fragment"]
+        for i, addr in ((75, 0x13), (76, 0x12)):
+            sensor = self.overlay.get(frag(i) + f"/aw9620x_sar@{addr:x}")
+            for key, v in (("reg", props(addr^1)), ("channel_use_flag", props(2)), ("sar-num", props(2)),
+                           ("irq-gpio", props(0xffffffff, 15, 0)), ("interrupts", props(15, 0)),
+                           ("pinctrl-2", sensor.properties["pinctrl-0"])):
+                self.reject(sensor, key, v)
+        for i, side in ((62, "r"), (64, "l")):
+            motor = self.overlay.get(frag(i) + f"/haptic_hv_{side}@5A")
+            self.reject(self.overlay.get(frag(i)), "qcom,clk-freq-out", props(400000))
+            self.reject(motor, "reg", props(0x35))
+            self.reject(motor, "irq-gpio", props(0xffffffff, 0, 0))
+            self.reject(motor, "reset-gpio", props(0xffffffff, 121, 0))
+            self.reject(motor, "f0_pre", props(0))
+        self.reject(self.base.symbol("L9B"), "regulator-min-microvolt", props(2800000), True)
+        for name in ("qupv3_se8_i2c", "qupv3_hub_i2c3", "qupv3_hub_i2c4", "qupv3_hub_i2c5"):
+            controller = self.base.nodes[self.base.get("/__symbols__").strings(name)[0]]
+            self.reject(controller, "interrupts", props(0,1,4), True)
+            self.reject(controller, "clocks", props(42,0), True)
+            self.reject(controller, "pinctrl-0", controller.properties["pinctrl-1"], True)
+            pad = self.base.get(f"/soc/pinctrl@f000000/{name}_pins/{name}_scl_active/mux")
+            self.reject(pad, "pins", b"gpio15\0", True)
+            self.reject(pad, "function", b"gpio\0", True)
+
     def test_both_audio_endpoints_and_shared_i2c4(self):
         get, frag = self.overlay.get, wire["fragment"]
         codec = get(frag(51) + "/wcd938x-codec")

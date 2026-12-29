@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Verify selected NX729J board routes in local HyperOS4 vendor_boot and dtbo images.
 
-Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE] [--qmp-header FILE] [--sensors]
+Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE] [--qmp-header FILE] [--sensors] [--accessories]
 DIRECTORY may contain images/ or the images themselves. FILE, when supplied,
 is the vendor_dlkm modules.load manifest. Does not mount, apply or flash images.
 """
@@ -19,6 +19,7 @@ ROM, require, Error = DT["ROM"], DT["require"], DT["Error"]
 UNKNOWN = 0xffffffff
 AUX = bytes.fromhex("2000 2413 28a4 2c00 300a 3426 380a 3c03 40b7 4403")
 RAILS = {
+    "L9B": ("ldob9", 2960000, 3008000),
     "L1E": ("ldoe1", 880000, 912000), "L3E": ("ldoe3", 1200000, 1200000),
     "L3F": ("ldof3", 880000, 912000), "pm_humu_l5": ("ldob5", 3104000, 3104000),
     "pm_humu_l15": ("ldob15", 1800000, 1800000), "pm_humu_l16": ("ldob16", 2800000, 2800000),
@@ -221,6 +222,88 @@ def check_audio(o):
             require(a.cells(key)[1:] == [pin, 0], "wrong TFA pin")
 
 
+def check_trigger(o, side):
+    number, label, addr, irq, index = ((76, "qupv3_se8_i2c", 0x12, 62, 1),
+                                       (75, "qupv3_hub_i2c3", 0x13, 63, 0))[side]
+    o.external(f"/fragment@{number}", "target", label)
+    block = o.get(fragment(number))
+    path = fragment(number) + f"/aw9620x_sar@{addr:x}"
+    sensor = o.get(path)
+    require(block.properties == {"status": b"ok\0"} and len(block.children) == 1 and not sensor.children
+            and sensor.strings("compatible") == [f"awinic,aw9620x_sar_{index}"] and sensor.cells("reg") == [addr]
+            and sensor.cells("sar-num") == [index] and sensor.cells("channel_use_flag") == [1]
+            and sensor.cells("interrupts") == [irq, 0] and sensor.cells("irq-gpio")[1:] == [irq, 0],
+            "wrong shoulder SAR route")
+    for key, target in ((f"vcc{index}-supply", "L9B"), ("irq-gpio", "tlmm"), ("interrupt-parent", "tlmm")):
+        o.external(path, key, target)
+    for i, state in enumerate(("default", "active", "suspend")):
+        pin = fragment(67) + f"/aw_int_{state}_sar{index}"
+        o.local(path, f"pinctrl-{i}", [pin])
+        require(o.get(pin + "/mux").strings("pins") == o.get(pin + "/config").strings("pins")
+                == [f"gpio{irq}"] and o.get(pin + "/mux").strings("function") == ["gpio"], "wrong SAR pin")
+
+
+def check_accessories(o):
+    for side, (i, name, hub, gpio) in enumerate(((64, "l", 5, 9), (62, "r", 4, 8))):
+        check_trigger(o, side)
+        o.external(f"/fragment@{i}", "target", f"qupv3_hub_i2c{hub}")
+        o.external(f"/fragment@{i+1}", "target", "tlmm")
+        node = fragment(i) + f"/haptic_hv_{name}@5A"
+        motor, bus = o.get(node), o.get(fragment(i))
+        require(bus.cells("qcom,clk-freq-out") == [1000000] and len(bus.children) == 1 and
+                motor.cells("reg") == [0x5a] and motor.strings("compatible") == [f"awinic,haptic_hv_{name}"]
+                and motor.cells("f0_pre") == [1700] and motor.properties.get("f0_cali_percent") == b"\x07",
+                "review haptic route and profile")
+        for key, pin in (("irq-gpio", gpio), ("reset-gpio", gpio + 52)):
+            o.external(node, key, "tlmm")
+            require(motor.cells(key)[1:] == [pin, 0], "wrong motor GPIO")
+        irq = fragment(i+1) + f"/gpio{gpio}_input_pull_up"
+        o.local(node, "pinctrl-0", [irq])
+        mux, cfg = o.get(irq+"/mux"), o.get(irq+"/config")
+        require(mux.strings("pins") == cfg.strings("pins") == [f"gpio{gpio}"] and
+                mux.strings("function") == ["gpio"] and cfg.properties.get("input-enable") == b"" and
+                cfg.properties.get("bias-pull-up") == b"", "wrong haptic input")
+    amp = o.get(fragment(72))
+    require(len(amp.children) == 2 and "qcom,clk-freq-out" not in amp.properties,
+            "review second overlay on shared I2C4")
+
+
+def accessory_routes(t, overlay):
+    """Check the peer sharing each engine, including the second I2C4 overlay."""
+    gcc = t.symbol("gcc").scalar("phandle")
+    checked, paths = [], []
+    for se, addr, irq, clock, pin, fragments in (
+            (8, 0x880000, 373, 111, 56, (76,)), (3, 0x98c000, 467, 76, 22, (75,)),
+            (4, 0x990000, 468, 78, 4, (62, 72)), (5, 0x994000, 469, 80, 6, (64,))):
+        wrapper = "qupv3_2_geni_se@8c0000" if se == 8 else "qupv3_i2c_geni_se@9c0000"
+        symbol = "qupv3_se8_i2c" if se == 8 else f"qupv3_hub_i2c{se}"
+        path = f"/soc/qcom,{wrapper}/i2c@{addr:x}"
+        require(t.get("/__symbols__").strings(symbol) == [path] and path in t.nodes,
+                "wrong accessory controller")
+        bus = t.nodes[path]
+        require(not bus.enabled() and not bus.children and bus.strings("compatible") == ["qcom,i2c-geni"]
+                and bus.cells("reg") == [addr, 0x4000] and bus.cells("interrupts") == [0, irq, 4]
+                and bus.cells("clocks") == [gcc, clock] + ([] if se == 8 else [gcc, 69])
+                and bus.strings("pinctrl-names") == ["default", "sleep"] and len(bus.cells("pinctrl-0")) == 2
+                and "qcom,clk-freq-out" not in bus.properties, "review accessory engine")
+        if se != 8:
+            require(all(bus.properties.get(k) == b"" for k in ("qcom,i2c-hub", "qcom,rtl_se"))
+                    and "dmas" not in bus.properties, "review I2C hub mode")
+        paths.append(path)
+        checked.extend((f"/fragment@{i}", symbol, path) for i in fragments)
+        for lane, line in enumerate(("sda", "scl")):
+            pinpath = f"/soc/pinctrl@f000000/{symbol}_pins/{symbol}_{line}_active"
+            paths.append(pinpath)
+            t.points(bus, "pinctrl-0", t.get(pinpath), lane)
+            mux, cfg = t.get(pinpath+"/mux"), t.get(pinpath+"/config")
+            fn = f"qup2_se0_l{lane}_mira" if se == 8 else f"i2chub0_se{se}_l{lane}"
+            require(mux.strings("function") == [fn] and mux.strings("pins") == cfg.strings("pins")
+                    == [f"gpio{pin+lane}"] and cfg.cells("drive-strength") == [2]
+                    and cfg.properties.get("bias-pull-up") == b"", "wrong accessory I2C pads")
+    paths.append(t.get("/__symbols__").strings("L9B")[0])
+    unmodified_routes(t, overlay, paths, checked)
+
+
 def check_overlay(root):
     for n in root.walk():
         require(not {"maximum-speed", "qcom,qmp-phy-reg-offset", "qcom,qmp-phy-init-seq", "dr_mode"}
@@ -239,6 +322,7 @@ def check_overlay(root):
             o.get(led).cells("reset-gpio")[1:] == [14, 0] and o.get(led).cells("reg") == [0x6a],
             "review fan LED interrupt and reset")
     check_audio(o)
+    check_accessories(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
         o.external(f"/fragment@{n}", "target", key)
@@ -436,21 +520,7 @@ def check_bluetooth(t, overlay):
             and gpi is t.get("/soc/qcom,gpi-dma@800000")
             and gpi.cells("iommus") == [t.symbol("apps_smmu").scalar("phandle"), 0x436, 0],
             "wrong QUP2 SE0 or GPI2 DMA")
-    overlay.external("/fragment@76", "target", "qupv3_se8_i2c")
-    block = overlay.get(fragment(76))
-    sar = fragment(76) + "/aw9620x_sar@12"
-    sensor = overlay.get(sar)
-    require(block.properties == {"status": b"ok\0"} and len(block.children) == 1 and not sensor.children
-            and sensor.strings("compatible") == ["awinic,aw9620x_sar_1"] and sensor.cells("reg") == [0x12]
-            and sensor.cells("interrupts") == [62, 0] and sensor.cells("irq-gpio")[1:] == [62, 0],
-            "wrong QUP2 SAR route")
-    for key, label in (("vcc1-supply", "L9B"), ("irq-gpio", "tlmm"), ("interrupt-parent", "tlmm")):
-        overlay.external(sar, key, label)
-    for i, state in enumerate(("default", "active", "suspend")):
-        pin = fragment(67) + f"/aw_int_{state}_sar1"
-        overlay.local(sar, f"pinctrl-{i}", [pin])
-        require(overlay.get(pin + "/mux").strings("pins") == overlay.get(pin + "/config").strings("pins")
-                == ["gpio62"], "wrong SAR pin")
+    check_trigger(overlay, 0)
     unmodified_routes(t, overlay, (wrapper, pinroot, sleep, bpath, wpath, "/soc/qcom,gpi-dma@800000"),
                       (("/fragment@76", "qupv3_se8_i2c", i2c),))
 
@@ -517,10 +587,7 @@ def check_base(root, overlay, qmp=None):
     require(t.symbol("soc") is t.get("/soc") and t.symbol("tlmm") is t.get("/soc/pinctrl@f000000")
             and t.symbol("spmi_bus") is t.get("/soc/qcom,spmi@c42d000"), "unexpected bus or TLMM")
     check_bluetooth(t, overlay)
-    hub = "/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@990000"
-    require(t.get("/__symbols__").strings("qupv3_hub_i2c4") == [hub] and hub in t.nodes
-            and t.nodes[hub].cells("reg") == [0x990000, 0x4000],
-            "wrong audio I2C controller")
+    accessory_routes(t, overlay)
     require(t.symbol("lpass_cdc") is t.get("/soc/spf_core_platform/lpass-cdc") and t.symbol("BOB1").enabled(),
             "wrong codec provider")
     for state, level in (("active", "high"), ("sleep", "low")):
@@ -621,6 +688,10 @@ def check(boot, table, qmp=None):
                           "shared_rails": ["L15B", "S4E", "S4G", "S6G"], "dma_ownership_checked": False},
             "qup2_peer": {"i2c_base": "0x880000", "gpi_dma_sid": "0x436", "sar_address": "0x12",
                           "sar_irq_gpio": 62, "overlay_fragment": 76},
+            "accessories": {"shoulder_sar": [1, 0], "shoulder_irq": [62, 63], "supply": "ldob9",
+                            "shoulder_buses": ["0x880000", "0x98c000"], "motor_buses": ["0x994000", "0x990000"],
+                            "sda_scl": [[56, 57], [22, 23], [6, 7], [4, 5]], "motor_irq": [9, 8],
+                            "motor_reset": [61, 60], "motor_bus_hz": 1000000, "shared_tfa_hub": 4},
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
                     "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False,
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
@@ -640,6 +711,7 @@ def main():
     p.add_argument("directory")
     p.add_argument("--modules-load")
     p.add_argument("--sensors", action="store_true", help="also check vendor_a profiles, listeners (lz4) and modem.img service declarations")
+    p.add_argument("--accessories", action="store_true", help="check paired AW96205 files, motor tables and TFA indexes (lz4)")
     p.add_argument("--qmp-header", help="pinned QcomQmpUsb3.h or the Linux 6.18.66 generated equivalent")
     args = p.parse_args()
     try:
@@ -657,9 +729,13 @@ def main():
                 qmp = qmp_header(stream.read(8192))
         with (root / "vendor_boot.img").open("rb") as boot, (root / "dtbo.img").open("rb") as table:
             result = check(boot, table, qmp)
-        if args.sensors:
-            require(checked(root / "super.img") and checked(root / "modem.img"), "missing local super.img or modem.img")
+        if args.sensors or args.accessories:
+            require(checked(root / "super.img"), "missing local super.img")
             vendor = runpy.run_path(str(Path(__file__).with_name("nx729j_vendor.py")))
+        if args.accessories:
+            result["accessory_profiles"] = vendor["parse_accessories"](vendor["accessory_files"](root / "super.img"))
+        if args.sensors:
+            require(checked(root / "modem.img"), "missing local modem.img")
             result["sensor_profiles"] = vendor["audit_images"](root / "super.img", root / "modem.img")
         if args.modules_load:
             path = ROM["local_path"](args.modules_load)

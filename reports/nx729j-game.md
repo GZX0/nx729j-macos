@@ -30,6 +30,17 @@
 
 ## 独立的引脚配置查询
 
+运行 `python scripts/nx729j-io-wiring.py <ROM目录> --accessories`，只读核对 7 份基础设备树、29 个覆盖项和 vendor_a 的 9 份文件。文件检查包括肩键三组镜像的成对一致性、123 个寄存器条目及地址冲突、两张马达表各四个波形的边界及校验和、双功放配置索引。检查不写设备或导出波形。肩键应用与寄存器表均标 AW96205，两份启动文件标 AW96208。两侧文件头的地址字段均为 0x12，右侧实际地址以设备树的 0x13 为准。不能按文件头分配总线或下发镜像。
+
+| 控制器 | SDA / SCL | 中断 SPI | 厂商时钟 ID | 同一控制器的器件 |
+| --- | --- | --- | --- | --- |
+| SE8，QUP2 SE0 | 56 / 57 | 373 | 111 | 左肩键，SAR 1 |
+| Hub 3 | 22 / 23 | 467 | 76、69 | 右肩键，SAR 0 |
+| Hub 4 | 4 / 5 | 468 | 78、69 | 右马达、0x34 与 0x35 功放 |
+| Hub 5 | 6 / 7 | 469 | 80、69 | 左马达 |
+
+两颗肩键共用 L9B，厂商范围 2.96–3.008 V。两条马达总线在 DTBO 14 声明 1 MHz，而同机 Linux 定义 400 kHz。SE8 声明 GPI DMA，三个 Hub 声明 RTL 且没有独立的 DMA 项。上述信息都不能证明运行时的时钟、所有权、供电或当前 FIFO 模式。
+
 [同机 Linux](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1080-L1086)使用 GPIO14 释放 AW22127 复位。厂商树片段 70 的 AW22xxx 节点也使用 GPIO14，片段 71 的正常和挂起状态均指向同一引脚。当前方案只观察配置，不采用 Linux 的输出高电平动作。
 
 在包含此改动的内核中，管理员可执行 `sudo sh scripts/nx729j-hardware.sh accessory`。该脚本通过 `kern.nxprobe=11` 单独调用 [nx_accessory_status](../package/NxTsens.h)。普通账户可执行 `sysctl -n kern.nxaccessory` 复查缓存。

@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import unittest
+import zlib
 
 D = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j_vendor.py"))
 IMAGE = Path(os.environ.get("NX729J_ADSP_MODEM", "missing")).with_name("super.img")
@@ -58,6 +59,44 @@ class RetailSensors(unittest.TestCase):
         except ImportError:
             raise unittest.SkipTest("lz4 is required for vendor_a sensor files")
         cls.files = D["read_sensor_files"](IMAGE, D["REQUIRED"])
+
+    def test_accessory_headers_and_damage(self):
+        files = D["accessory_files"](IMAGE)
+        out = D["parse_accessories"](files)
+        self.assertEqual(out["checked_files"], 9)
+        self.assertEqual(out["trigger"]["expected_id"], "0x20226205")
+        self.assertEqual(out["tfa"]["profile_count"], 20)
+        self.assertFalse(out["tfa"]["chip_read"] or out["programmed"])
+        self.assertEqual(out["haptic"]["waveforms_per_table"], 4)
+        for name, content in files.items():
+            for bad in (content[:-1], content+bytes(1), content[:19], bytes(8)+content[8:]):
+                with self.subTest(name=name, size=len(bad)), self.assertRaises(ValueError):
+                    D["parse_accessories"]({**files, name: bad})
+            with self.assertRaises(ValueError):
+                D["parse_accessories"]({k:v for k,v in files.items() if k != name})
+        # Internal damage must not pass even with a valid outer checksum.
+        for role, offsets in (("reg", (8, 20, 24, 32, 36, 40, 60, 64, 66)),
+                              ("bt", (24, 30, 60, 64, 68)), ("fw", (24, 60, 64, 68, 72))):
+            for off in offsets:
+                data = bytearray(files[f"aw9620x_{role}_0.bin"])
+                data[off] ^= 1
+                struct.pack_into("<I", data, 0, sum(data[4:]))
+                with self.subTest(role=role, off=off), self.assertRaises(ValueError):
+                    D["check_shoulder"](bytes(data), role)
+        for key in ("haptic_ram.bin", "haptic_rtp.bin"):
+            for off in range(2, 21):
+                data = bytearray(files[key])
+                data[off] ^= 1
+                struct.pack_into(">H", data, 0, sum(data[2:]) & 65535)
+                with self.subTest(image=key, off=off), self.assertRaises(ValueError):
+                    D["check_haptics"](bytes(data))
+        for off in (16,32,40,42,44,46,50,54,58,59,60,66,370,372,378,678,680,682,1578,1674,
+                    1903,1907,1919,1947,3204,3254):
+            data = bytearray(files["tfa98xx.cnt"])
+            data[off] ^= 1
+            struct.pack_into("<I", data, 10, zlib.crc32(data[14:]))
+            with self.subTest(amp=off), self.assertRaises(ValueError):
+                D["check_tfa"](bytes(data))
 
     def test_profile_conclusions(self):
         p = D["parse_profiles"](self.files)
