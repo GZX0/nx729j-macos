@@ -662,6 +662,25 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")
 
+    def test_fan_telemetry(self):
+        prefix = b"FAN st=egpio cfg=00000801 end=00000801 level=na pwm_en=1 rpm=na"
+        timer = b" lpg=2 kind=130b duty_bp=1905 period_ns=39375 timer_match=1 enable=84 timing=03/22/000c"
+        route = b" pmgpio9=2 subtype=12 ctrl=01/00/05/00/82/01/80 func1=1 route_match=1"
+        rail = b" l16b=2 ldo_sub=91 status=80 en_ctl=80 request_mv=2800 ready=1 shared=1 applied=0"
+        row = prefix + timer + route + rail
+        self.check_cache("fan", "/usr/sbin/sysctl -n kern.nxfan", row)
+        for old, new in ((b"egpio", b"ok"), (b"end=00000801", b"end=000001c3"), (b"level=na", b"level=0"),
+                         (b"pwm_en=1", b"pwm_en=0"), (b"rpm=na", b"rpm=12000"), (b"130b", b"130c"),
+                         (b"1905", b"1904"), (b"39375", b"39376"), (b"timer_match=1", b"timer_match=2"),
+                         (b"enable=84", b"enable=80"), (b"03/22", b"00/22"), (b"000c", b"0040"),
+                         (b"82/01", b"02/01"), (b"/05/", b"/ff/"), (b"func1=1", b"func1=0"),
+                         (b"ldo_sub=91", b"ldo_sub=95"), (b"en_ctl=80", b"en_ctl=00"), (b"2800", b"2801"),
+                         (b"2800", b"0"), (b"ready=1", b"ready=na"), (b"status=80", b"status=e0"),
+                         (b"shared=1", b"shared=0"), (b"applied=0", b"applied=1"), (route, b""), (rail,b""),
+                         (timer, b""), (b"lpg=2", b"lpg=2\nother")):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](row.replace(old,new), "fan")
+
     def test_uart14_clock_snapshot(self):
         prefix = b"bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched "
         pins = (b"pins=stable cfg76=00001804 cfg77=00001805 cfg78=00000007 cfg79=00000004"

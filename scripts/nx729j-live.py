@@ -74,6 +74,7 @@ HARDWARE_QUERIES = {
     "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
     "bt-runtime": BT_RUNTIME_QUERY,
     "bt": "/usr/sbin/sysctl -n kern.nxbt",
+    "fan": "/usr/sbin/sysctl -n kern.nxfan",
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
     "sample": "/usr/sbin/sysctl -n kern.nxsample",
 }
@@ -470,6 +471,107 @@ def _sample_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _fan_timing(kind, enabled, timer):
+    """Recompute duty, rounded-up period and Linux curve match from captured LPG words."""
+    if enabled & ~0xa6 or enabled & 6 == 6:
+        return False
+    if enabled & 0x86 != 0x84:
+        return timer is None
+    if not timer:
+        return False
+    duty, period, match, fields = timer
+    clock, divider, value = (int(v, 16) for v in fields.split(b"/"))
+    high = kind == b"130c"
+    source = clock & (7 if high else 3)
+    if (clock & ~(0x77 if high else 7) or divider & ~0x67 or not 1 <= source <= (4 if high else 3)):
+        return False
+    bits = 8 + (clock >> 4) if high else (9 if clock & 4 else 6)
+    limit = (1 << bits) - 1
+    rates = (0, 1024, 32768, 19200000, 76800000)
+    divisor = (1, 3, 5, 6)[divider >> 5] << (divider & 7)
+    ticks = limit * divisor * 10**9
+    if (value > limit or int(period) != -(-ticks // rates[source])
+            or int(duty) != (value * 10000 + limit // 2) // limit):
+        return False
+    grade = b"na"
+    if (clock, divider) == ((0x24, 0x20) if high else (3, 0x22)):
+        levels = (0, 204, 409, 614, 819, 1023) if high else (0, 12, 25, 38, 51, 63)
+        if value in levels:
+            grade = str(levels.index(value)).encode()
+    return match == grade
+
+
+def _fan_report(data):
+    """Accept cached observations only. Neither a timer nor a voltage request is a tachometer."""
+    error = "Unexpected PM8550 fan report. Raw output withheld."
+    if not data or len(data) > 512:
+        raise ValueError(error)
+    row = data.removesuffix(b"\n")
+    pin, _, tail = row.partition(b" lpg=")
+    m = re.fullmatch(rb"FAN st=([a-z]+) cfg=([0-9a-f]{8}) end=([0-9a-f]{8}) level=(na|[01]) pwm_en=(na|[01]) rpm=na", pin)
+    if not m:
+        raise ValueError(error)
+    cfg, end = int(m[2], 16), int(m[3], 16)
+    if 0xffffffff in (cfg, end):
+        raise ValueError(error)
+    if cfg != end:
+        state = b"changed"
+    elif cfg & ~0x3bff or cfg & 0x1800 == 0x1000:
+        state = b"unknown"
+    elif cfg & 0x1800 == 0x800:
+        state = b"egpio"
+    elif cfg & 0x3c:
+        state = b"mux"
+    elif cfg & 0x200:
+        state = b"output"
+    elif cfg & 0x2003 != 3:
+        state = b"pull"
+    else:
+        state = b"ok" if cfg & ~0x1800 == 0x1c3 else b"drive"
+    if state != m[1] or (state == b"ok") != (m[4] != b"na"):
+        raise ValueError(error)
+    if row == pin and m[5] == b"na":  # Original tach-only cache
+        return row.decode("ascii")
+    timer, _, route = tail.partition(b" pmgpio9=")
+    if re.fullmatch(rb"-[1-9] page=(000|101|1eb) reg=(00|04|05|4[12456]) duty_bp=na period_ns=na", tail):
+        if m[5] != b"na":
+            raise ValueError(error)
+        return row.decode("ascii")
+    t = re.fullmatch(rb"2 kind=(130[bc]) (?:duty_bp=na period_ns=na|duty_bp=([0-9]{1,5}) "
+                     rb"period_ns=([1-9][0-9]{0,13}) timer_match=(na|[0-5])) enable=([0-9a-f]{2})"
+                     rb"(?: timing=([0-9a-f]{2}/[0-9a-f]{2}/[0-9a-f]{4}))?", timer)
+    if not t or bool(t[2]) != bool(t[6]):
+        raise ValueError(error)
+    enable = int(t[5], 16)
+    if (m[5] != str(enable >> 7).encode() or
+            not _fan_timing(t[1], enable, (t[2], t[3], t[4], t[6]) if t[6] else None)):
+        raise ValueError(error)
+    if re.fullmatch(rb"-[1-8] func1=na", route):
+        return row.decode("ascii")
+    gpio, _, rail = route.partition(b" l16b=")
+    g = re.fullmatch(rb"2 subtype=1[0-3] ctrl=([0-9a-f]{2}(?:/[0-9a-f]{2}){6}) func1=([01]) route_match=([01])", gpio)
+    if not g:
+        raise ValueError(error)
+    v = [int(x,16) for x in g[1].split(b"/")]
+    func = (v[:2] == [1, 0] and v[3] < 128 and v[4] & 127 == 2 and v[5] <= 3 and v[6] == 128)
+    if (255 in v or (g[2] == b"1") != func or (g[3] == b"1") != (func and v[4:6] == [130, 1])):
+        raise ValueError(error)
+    if re.fullmatch(rb"-[1-8] ldo_sub=(?!ff)[0-9a-f]{2} ready=na shared=1 applied=0", rail):
+        return row.decode("ascii")
+    r = re.fullmatch(rb"2 ldo_sub=([0-9a-f]{2}) status=([0-9a-f]{2}) en_ctl=([0-9a-f]{2}) "
+                     rb"request_mv=([0-9]{1,4}) ready=(na|[01]) shared=1 applied=0", rail)
+    if not r:
+        raise ValueError(error)
+    subtype, status, en = (int(x, 16) for x in r.groups()[:3])
+    mv = int(r[4])
+    ready = b"na" if status & 0x60 or en & 127 or (status ^ en) & 128 else str(en >> 7).encode()
+    if (not (99 <= subtype <= 102 or 122 <= subtype <= 125 or 144 <= subtype <= 147 or subtype == 179)
+            or 255 in (status, en) or (mv == 0 and (status | en) & 128)
+            or (mv and (mv % 8 or not 1504 <= mv <= 3544)) or r[5] != ready):
+        raise ValueError(error)
+    return row.decode("ascii")
+
+
 def _bt_report(data):
     """Verify the one-shot firmware, pin, IRQ and clock snapshot without powering Bluetooth."""
     error = "Unexpected UART14 metadata. Raw output withheld."
@@ -521,6 +623,8 @@ def hardware_report(data, mode):
         return _sample_report(data)
     if mode == "bt":
         return _bt_report(data)
+    if mode == "fan":
+        return _fan_report(data)
     if mode == "bt-runtime":
         m = len(data) <= 96 and re.fullmatch(
             rb"BT staged=([01]) marker_match=([01]) daemon_match=([01]) running=[01] cu_blth=[01]\n?", data)
@@ -992,7 +1096,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached ADSP, SSC sensor metadata or trial, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
+                        help="read cached hardware observations (including PM8550 fan, SSC and UART14), or inspect BT runtime and tty presence over SSH")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

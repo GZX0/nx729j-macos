@@ -160,10 +160,11 @@ static void checkLpg() {
     auto s=wire.run();
     assert(s.state==Lpg::Ok && s.control.enabled()==1 && wire.calls==20);
     assert(s.dutyBp==5020 && s.periodNs==39844);
-    char text[180];
+    char text[512];
     const auto pin=decode(0x801,0,0x801);
     int n=pin.report(text,sizeof text,{},s);
     assert(n>0 && strstr(text,"level=na pwm_en=1 rpm=na lpg=2 kind=130c duty_bp=5020 period_ns=39844"));
+    assert(strstr(text,"timer_match=na enable=a4 timing=03/20/0080"));
     assert(pin.report(text,n,{},s)==-EOVERFLOW && !*text);
     wire.bytes[3]=wire.bytes[13]=0xb;
     wire.bytes[5]=wire.bytes[15]=7;
@@ -298,7 +299,62 @@ static void checkSupply() {
     assert(timeout.run().state==Lpg::Busy && !timeout.reads);
     assert(route.run().state==Lpg::Busy && !route.calls);
 }
+// Send real driver records to the desktop decoder, including observations
+// from each part of the chain where there is no reliable next component.
+static void records() {
+    char line[512]{};
+    const auto pin=decode(0x801,0,0x801);
+    auto emit=[&](const Lpg &lpg) {
+        const int n=pin.report(line,sizeof line,{},lpg);
+        assert(n>0 && n<512 && n==int(strlen(line)));
+        puts(line);
+    };
+    emit({});
+    for (unsigned i=0; i<20; ++i) {
+        Wire w;
+        w.errorAt=i;
+        emit(w.run());
+    }
+    for (unsigned kind=0x130b;kind<=0x130c;++kind) {
+        for (unsigned grade=0;grade<=5;++grade) {
+            const auto p=program(kind,grade);
+            FanRoute f;
+            for (unsigned pass=0;pass<20;pass+=10) {
+                auto *v=f.wire.bytes+pass;
+                v[3]=uint8_t(kind);
+                v[5]=p.clock;
+                v[6]=p.divider;
+                v[7]=uint8_t(p.ticks);
+                v[8]=uint8_t(p.ticks>>8);
+            }
+            auto lpg=f.wire.run();
+            assert(lpg.match==int(grade));
+            lpg.route=f.run();
+            lpg.rail=SupplyObserver(grade?3312:0,grade?128:0,grade?128:0).run();
+            emit(lpg);
+        }
+    }
+    FanRoute f;
+    auto lpg=f.wire.run();
+    lpg.route={Lpg::Denied};
+    emit(lpg);
+    lpg.route=f.run();
+    lpg.rail={Lpg::Timeout};
+    emit(lpg);
+    lpg.rail=SupplyObserver(2800,128,0).run();
+    emit(lpg);
+    constexpr unsigned idleControls[]={0,0x80,0x82};
+    for (unsigned v : idleControls) {
+        f.wire.disabled=true;
+        f.wire.bytes[4]=f.wire.bytes[14]=uint8_t(v);
+        auto idle=f.wire.run();
+        idle.route=lpg.route;
+        idle.rail=lpg.rail;
+        emit(idle);
+    }
+}
 int main(int argc, char **) {
+    if (argc==4) { records(); return 0; }
     if (argc>2) { checkSupply(); return 0; }
     if (argc>1) { checkRoute(); return 0; }
     checkLpg();

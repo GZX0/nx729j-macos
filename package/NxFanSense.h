@@ -44,6 +44,9 @@ struct Lpg {
     unsigned kind = 0, dutyBp = 0;
     uint64_t periodNs = 0;
     int match = -1;
+    // Preserve the actual timing words for independent host-side checks.
+    // No extra register reads. Publish only after both passes agree.
+    unsigned clockWord = 0, dividerWord = 0, valueWord = 0;
     // PM8550 GPIO9 routes the configured PWM to the board. Keep the
     // observations independent: even a valid timer cannot prove routing.
     struct Route {
@@ -87,6 +90,7 @@ struct Lpg {
     } rail{};
     bool timing(unsigned clock, unsigned divider, unsigned value) {
         periodNs=0; dutyBp=0; match=-1;
+        clockWord=dividerWord=valueWord=0;
         const bool high = kind == 0x130c;
         if (!high && kind != 0x130b) return false;
         const unsigned source = clock & (high ? 7u : 3u);
@@ -100,6 +104,9 @@ struct Lpg {
         periodNs = (ticks * 1000000000ull + rates[source] - 1) / rates[source];
         dutyBp = (10000u * value + limit/2) / limit;
         match = configuredGrade(kind,clock,divider,value);
+        clockWord=clock;
+        dividerWord=divider;
+        valueWord=value;
         return true;
     }
 };
@@ -364,8 +371,13 @@ struct Snapshot {
             char grade[3] = "na";
             if (lpg.match>=0 && lpg.match<=5) {grade[0]=char('0'+lpg.match);grade[1]=0;}
             const int m = enabled == 1 && lpg.periodNs ?
-                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=%u period_ns=%llu timer_match=%s", lpg.kind,
-                         lpg.dutyBp, (unsigned long long)lpg.periodNs,grade) :
+                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=%u period_ns=%llu timer_match=%s "
+                         "enable=%02x timing=%02x/%02x/%04x", lpg.kind, lpg.dutyBp,
+                         (unsigned long long)lpg.periodNs,grade,lpg.control.before,
+                         lpg.clockWord,lpg.dividerWord,lpg.valueWord) :
+                lpg.state == Lpg::Ok ?
+                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=na period_ns=na enable=%02x",
+                         lpg.kind,lpg.control.before) :
                 snprintf(text+n, size-n, " lpg=%d page=%03x reg=%02x duty_bp=na period_ns=na",
                          lpg.state, lpg.page, lpg.reg);
             if (m > 0 && unsigned(m) < size - n) {
