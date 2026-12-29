@@ -40,7 +40,7 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 ## 受限的 USB Hub 枚举
 
-红魔不是仅有 USB 2.0 的机型。HyperOS4 的 7 份基础树均为 `maximum-speed = "super-speed-plus"`，覆盖层 14 未降速。USB 2.0 经独立 eUSB2 路径，USB 3.x 经 0x088e8000 的 SM8550 QMP 与 DP 共用高速通道。USB 2.0 最小 Linux PE 的限制仅适用于那个启动配置。实际连接速度要看端口训练结果。
+[红魔 8 Pro 官方规格](https://eu.redmagic.gg/pages/redmagic-8-pro-specs)的 Ports 栏列出 USB 3.1、Type-C 和 DP，未注明 Gen 1 或 Gen 2。HyperOS4 的 7 份基础树均为 `maximum-speed = "super-speed-plus"`，覆盖层 14 未降速。USB 2.0 经独立 eUSB2 路径，USB 3.x 经 0x088e8000 的 SM8550 QMP 与 DP 共用高速通道。USB 2.0 最小 Linux PE 的限制仅适用于那个启动配置。实际连接速度要看端口训练结果。
 
 [xHCI 布局与能力](../package/NxXhci.h)按 Supported Protocol 定位同一接口的两个根端口，支持反向编号、32/64 字节上下文、0 至 25 个 4 KiB 暂存页。按 [Linux 6.18.66](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/host/xhci-hub.c) 的速率表识别 480、5000、10000 Mbps。只接受单通道对称 USB 3 速率，拒绝未知或双通道模式。USB 2.0 仅对已确认供电且稳定连接的根端口发起复位。USB 3 只等硬件训练到 U0，不触发复位。
 
