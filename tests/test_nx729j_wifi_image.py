@@ -105,6 +105,65 @@ class WifiImage(unittest.TestCase):
                   "--battery", "online"])
             self.assertEqual(calls, [dict(battery="online", keystore=False, ssh_on_boot=True,
                                           kernel_sha256=None, native_hidpi=True, simple_menu=True)])
+            main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore"])
+            self.assertEqual(calls[1], dict(battery=None, keystore=True, ssh_on_boot=True,
+                                            kernel_sha256=None, native_hidpi=True, simple_menu=True))
+
+    def test_simple_keystore_only_adds_registration(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        daily = pack["simple_r5_menu"](base, online=False)
+        result = pack["simple_r5_menu"](base, online=False, keystore=True)
+        self.assertEqual(result.count(b"offline-key-events=1"), 1)
+        self.assertEqual(result.replace(b" offline-key-events=1", b""), daily)
+        self.assertLessEqual(len(result), pack["CLUSTER"])
+        desktop, off = tomllib.loads(result.decode())["entry"]
+        full = pack["edit_r5_menu"](base, keystore=True, native_hidpi=True, ssh_on_boot=True)
+        items = tomllib.loads(full.decode())["entry"]
+        self.assertEqual(desktop, dict(items[4], id="xnu", title="macOS"))
+        self.assertEqual(off, items[-1])
+        self.assertEqual(len(desktop["args"]), 996)
+        self.assertTrue({"aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1",
+                         "adsp=0", "data-persist=2"} <= set(desktop["args"].split()))
+        self.assertNotIn(b"battery=", result)
+        self.assertNotIn(b"nx-co=", result)
+        self.assertNotIn(b"offline-keystore", result)
+        with self.assertRaisesRegex(ValueError, "excludes battery"):
+            pack["simple_r5_menu"](base, online=True, keystore=True)
+        with self.assertRaisesRegex(ValueError, "unexpected R5 menu"):
+            pack["simple_r5_menu"](base.replace(b"aks-keybag=1", b"aks-keybag=0"), online=False, keystore=True)
+        for bad in (b"offline-key-events=0", b"offline-key-events=1 passcode-reset=1",
+                    b"offline-key-events=1 aks-user-notfound=1", b"offline-key-events=1 battery=2"):
+            with self.subTest(bad=bad), patch.dict(pack["simple_r5_menu"].__globals__,
+                    edit_r5_menu=lambda *a, **kw: full.replace(b"offline-key-events=1", bad)):
+                with self.assertRaisesRegex(ValueError, "changed daily"):
+                    pack["simple_r5_menu"](base, online=False, keystore=True)
+
+    def test_simple_keystore_preflight(self):
+        default = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0"
+        check = pack["check_simple_keystore_kernel"]
+        check(default + b"\0")
+        for flag in (b"aks=1", b"aks-keybag=0", b"aks-data-identity=2", b"aks-screen-lock=1",
+                     b"passcode-reset=1", b"offline-key-events=1", b"offline-keystore=1", b"data-reset=1",
+                     b"nx-co=1", b"adsp=2", b"battery=2"):
+            with self.subTest(flag=flag), self.assertRaisesRegex(ValueError, "conflicting built-in"):
+                check(default + b" " + flag + b"\0")
+        for bad in (b"", default, (default + b"\0") * 2):
+            with self.assertRaises(ValueError):
+                check(bad)
+        build = pack["build"]
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "mock.img"
+            source.write_bytes(b"mock")
+            opts = dict(simple_menu=True, keystore=True, native_hidpi=True, ssh_on_boot=True)
+            with self.assertRaisesRegex(ValueError, "simple menu requires"):
+                build(source, source, **opts)
+            with patch.dict(build.__globals__, R5_SHA=pack["sha"](b"mock")):
+                for bad in (dict(native_hidpi=False), dict(ssh_on_boot=False), dict(battery="sample"),
+                            dict(battery="publish"), dict(battery="online")):
+                    with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "simple menu requires"):
+                        build(source, source, **{**opts, **bad})
+                with self.assertRaisesRegex(ValueError, "full kernel checks"):
+                    build(source, source, test_only=True, **opts)
 
     def test_native_hidpi_only_changes_display_and_networked_1x_fallback(self):
         raw = r5_source_menu()

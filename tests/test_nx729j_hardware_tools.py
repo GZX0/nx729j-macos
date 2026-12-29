@@ -12,6 +12,54 @@ NODE = os.environ.get("NODE") or shutil.which("node")
 
 
 class Controls(unittest.TestCase):
+    @unittest.skipUnless(NODE, "node for Accessibility Keyboard checks")
+    def test_keyboard_console_ownership_and_agent(self):
+        js = (ROOT / "scripts/nx729j-keyboard.js").read_text(encoding="utf8")
+        subprocess.run([NODE, "-e", js + """
+const assert = require('node:assert/strict');
+let uid = 501, owner = 501, effective = 501, enabled = false, active = false;
+let writes = 0, starts = 0, switchUser = false, persist = true;
+const ObjC = {import(){}, bindFunction(){}, unwrap:x=>x};
+const $ = {
+    getuid:()=>uid, geteuid:()=>effective,
+    NSFileManager:{defaultManager:{attributesOfItemAtPathError(path) {
+        assert.equal(path,"/dev/console");
+        return {objectForKey:()=>owner};
+    }}},
+    NSBundle:{bundleWithPath:()=>({load:true})},
+    NSRunningApplication:{runningApplicationsWithBundleIdentifier(name) {
+        assert.equal(name,"com.apple.inputmethod.AssistiveControl");
+        return {count:active?1:0};
+    }},
+    UAVirtualKeyboardIsEnabled:()=>enabled,
+    UAVirtualKeyboardSetEnabled(value) {
+        assert.equal(value,true); writes++; enabled=persist;
+        if (switchUser) owner=502;
+    },
+    NSThread:{sleepForTimeInterval(){}},
+    NSTask:{alloc:{init:{get launch(){
+        assert.equal(this.launchPath,"/bin/launchctl");
+        assert.deepEqual(this.arguments,["kickstart","gui/501/com.apple.AssistiveControl"]);
+        active=true; starts++;
+    },terminationStatus:0}}}
+};
+assert.equal(run([]),"keyboard enabled=0 agent=0");
+assert.equal(run(["status"]),"keyboard enabled=0 agent=0");
+assert.throws(()=>run(["hide"]));
+assert.throws(()=>run(["show","show"]));
+owner=502; assert.throws(()=>run(["show"]));
+owner=501; effective=0; assert.throws(()=>run(["show"]));
+uid=owner=0; assert.throws(()=>run(["show"]));
+assert.equal(writes+starts,0);
+uid=owner=effective=501; persist=false; assert.throws(()=>run(["show"]));
+persist=true; switchUser=true; assert.throws(()=>run(["show"]));
+assert.equal(starts,0);
+owner=501; switchUser=false; enabled=false; writes=0;
+assert.equal(run(["show"]),"keyboard enabled=1 agent=1");
+assert.equal(run(["show"]),"keyboard enabled=1 agent=1");
+assert.equal(writes,1); assert.equal(starts,1);
+"""], check=True)
+
     @unittest.skipUnless(SHELL, "requires sh")
     def test_port_enumeration_is_an_independent_count(self):
         tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
