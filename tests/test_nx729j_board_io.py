@@ -9,12 +9,45 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("zig")
 QMP = Path(os.environ.get("NX729J_DWC3", ROOT / "drivers/QcomDwc3/QcomDwc3.cpp")).with_name("QcomQmpUsb3.h")
+UFS = Path(os.environ.get("NX729J_UFS_SOURCE", ROOT / "drivers/ShengUfs"))
 
 
 @unittest.skipUnless(CXX, "requires a C++17 compiler")
 class BoardIO(unittest.TestCase):
     def exercise(self, name, extra=()):
         with tempfile.TemporaryDirectory() as folder:
+            if name in ("dp_display", "dp_buffers"):
+                source = (ROOT / "package/ShengDp.cpp").read_text(encoding="utf-8")
+                ext = (ROOT / "package/ShengExternalDisplay.cpp").read_text(encoding="utf-8")
+                def body(begin,end):
+                    i = source.index(begin)
+                    return source[i:source.index(end,i)]
+                pieces = (body("struct MmioWin {","// Keep static __DATA"),
+                          body("bool nxDpCurrent(","\n#endif"),
+                          body("void dpDpuProgramSspp(","void dpQuiesceLinkLocked("),
+                          body("bool dpDpuStartLocked(","bool trainAndStartLocked("),
+                          body("bool sheng_dp_is_ready(","bool sheng_dp_set_mode(") +
+                          body("bool sheng_dp_dpu_start(","uint32_t sheng_dp_dpu_frame_count(") +
+                          body("void notifyHotplugUnlocked(","void teardownDpLocked(") +
+                          body("void sheng_dp_set_hotplug_cb(","uint32_t sheng_dp_max_pclk_khz("),
+                          ext[ext.index("    void handleHotplugOnGate("):ext.index("    void publishBaselineLimits(")] +
+                          ext[ext.index("    IOReturn setDigitalOutMode("):ext.index("    bool validateSwap(")])
+                for i,piece in enumerate(pieces):
+                    (Path(folder)/f"nx_ext{i}.inc").write_text(piece,encoding="utf-8")
+                if name == "dp_buffers":
+                    parts=(ext[ext.index("constexpr unsigned kExtSmmuSlotBase"):ext.index("// [0]=conn")],
+                           ext[ext.index("    struct DirectSlot {"):ext.index("    struct SwapInfo {")] +
+                           ext[ext.index("    DirectSlot directSlots["):ext.index("    static constexpr unsigned kValidatedCap")] +
+                           ext[ext.index("    bool releaseScratch("):ext.index("    bool publishEdidProperties(")])
+                    for i,piece in enumerate(parts):
+                        (Path(folder)/f"nx_slots{i}.inc").write_text(piece,encoding="utf-8")
+                    if (UFS / "SmmuTakeover.h").is_file():
+                        layout=(UFS / "SmmuTakeover.h").read_text(encoding="utf-8")
+                        defs="\n".join(line for line in layout.splitlines()
+                                       if line.startswith("static constexpr uint32_t kDpuSmmu"))
+                        (Path(folder)/"nx_layout.inc").write_text(defs,encoding="utf-8")
+                        extra=(*extra,"-DNX_UFS_LAYOUT=1")
+                extra=(*extra,"-I",folder)
             cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
             exe = Path(folder) / ("board.exe" if os.name == "nt" else "board")
             subprocess.run([*cc, *extra, "-std=c++17", "-Wall", "-Wextra", "-Werror",
@@ -32,6 +65,15 @@ class BoardIO(unittest.TestCase):
 
     def test_dp_modes(self):
         self.exercise("dp_modes")
+
+    def test_external_display_switch(self):
+        self.exercise("dp_display", ("-DNX729J_PANEL=1",))
+        build=(ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
+        statement=build[build.index("compile_cpp(KITS / 'ShengExternalDisplay.cpp'"):build.index("ext_raw =")]
+        self.assertIn("-DNX729J_PANEL=1",statement)
+
+    def test_external_display_buffers(self):
+        self.exercise("dp_buffers", ("-DNX729J_PANEL=1",))
 
     def test_fan_pwm(self):
         self.exercise("fan_pwm")

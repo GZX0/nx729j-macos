@@ -103,7 +103,14 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 [红魔的模式选择](../package/NxDpMode.h)在原有 EDID 详细时序之外识别 69 个 CTA 视频编号，参照 [Linux 6.18.66 的 CTA 时序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/gpu/drm/drm_edid.c#L760)。仅采用逐行、可容纳的 RGB 模式。排除只支持 4:2:0 的视频块。对无下游设备的转换器、无有效时序或带宽不足的链路不强制 1080p60。训练候选受接收端上限和端口分配共同约束。USB3 共存时最多用两条通道，降速时重选时序。保留原平板配置的默认回退行为。
 
-已在主机上验证 EDID、DPCD 和选模逻辑。当前手机默认不启动平板 DP 工作线程，不启用 AUX 或外接屏。尚需 PMIC 协商、QMP 共用资源交接、AUX 实读、训练和外屏扫描输出验证。
+### 扩展坞、链路与显示服务
+
+- 按 [Linux 6.18.66 接收端能力和下游接口](https://github.com/gregkh/linux/blob/v6.18.66/drivers/gpu/drm/display/drm_dp_helper.c#L1179)读取 DPCD 基础与可选扩展能力。对转换器仅接受一个下游接收端，限制 RGB8 时钟。EDID 读取最多四块，支持 HDMI Forum 数量覆盖。遇到 I²C DEFER 时重新指定段和偏移。两次核对能力、EDID 与插入事件之后才发布。任何校验失败均撤销本次结果。
+- 按 [HDMI Forum 数据块](https://github.com/gregkh/linux/blob/v6.18.66/drivers/gpu/drm/drm_edid.c#L6225)与原 HDMI VSDB 解析 TMDS 限制。超过 340 MHz 需要 SCDC 声明。无 FRL、DSC 或 4:2:0。主机模拟的 165、300、600 MHz 三种组合分别可选 1080p60、4K30、4K60。最后一项还需足够的上游带宽。16 个模式位置饱和时保留 1、2、4 条通道和四档速率能用的最佳时序及低时钟回退。
+- [外接屏服务](../package/ShengExternalDisplay.cpp)只发布实际训练带宽内的模式。首次连接和变更分辨率先启动扫描，再更新尺寸与计时属性。就绪位超时先停扫描并关中断。若新时序失败，原链路仍有效时尝试恢复上一个模式，再失败则撤销外屏。拔线及休眠请求会阻止继续使用原有快照。
+- 固定的 [ShengUfs 布局](https://github.com/UniXNU/ShengUfs/blob/d9cdb02ce0f9a601224612cbbc791dc71c101801/SmmuTakeover.h#L204)有 16 个 64 MiB 窗口。内屏直扫使用 0–3，外屏直扫 4–6，临时帧 7，回写 12。外屏限制每帧 32 MiB。拒绝无映射地址、非本槽起点、跨度溢出及失败的接管状态。若撤销映射时 TLB 同步失败，保留相应缓冲并停用该槽至重启。此处理可能暂占内存，防止设备读到已回收页面。
+
+[主机模式测试](../tests/nx729j_dp_modes.cpp)、[切换与扫描测试](../tests/nx729j_dp_display.cpp)和[映射测试](../tests/nx729j_dp_buffers.cpp)分别覆盖解析与限速、驱动函数的连接及切换、内存固定及故障撤销。后两项抽取实际函数，硬件、IOKit 及部分周边函数均用替身。红魔 `dpBootArgLevel()` 仍返回 0，不启用平板 DP 线程、AUX 或外接屏。尚需 PMIC 协商、QMP 共用资源交接、显示 SMMU 接管、AUX 实读、训练和外屏扫描输出验证。
 
 ## PM8550B 的 eUSB2 中继
 

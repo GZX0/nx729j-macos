@@ -69,6 +69,10 @@ struct MmioWin {
 
 struct ShengDpState {
     IOLock *lock;
+#ifdef NX729J_PANEL
+    nx_dp_mode::Pending pending;
+    uint32_t sinkEvent;
+#endif
     MmioWin gcc39;
     MmioWin qmpPhy;
     MmioWin dispCc;
@@ -610,6 +614,9 @@ int dpAuxTransferOnce(ShengDpState *st, bool native, bool isRead, uint32_t addr,
 
 bool dpcdRead(ShengDpState *st, uint32_t addr, uint8_t *buf, uint8_t size) {
     for (unsigned tries = 0; tries < 10u; ++tries) {
+#ifdef NX729J_PANEL
+        if (!st->pending.quiet() || st->systemSleeping) return false;
+#endif
         const int rc = dpAuxTransferOnce(st, true, true, addr, buf, size, false, false);
         if (rc == static_cast<int>(size)) return true;
         if (rc == -3 && (tries == 3u || tries == 6u)) phyCalibrateAux(st);
@@ -635,6 +642,17 @@ bool dpcdWriteByte(ShengDpState *st, uint32_t addr, uint8_t v) {
     return dpcdWrite(st, addr, &v, 1u);
 }
 
+#ifdef NX729J_PANEL
+bool dpReadEdidBlock(ShengDpState *st,unsigned blk,uint8_t out[128]) {
+    return nx_dp_mode::eddc(blk,out,
+        [&](bool read,unsigned addr,uint8_t *buf,uint8_t n,bool hold) {
+            return dpAuxTransferOnce(st,false,read,addr,buf,n,false,hold);
+        },
+        [&]() { return st->pending.quiet() && !st->systemSleeping && st->snap.hpd_state &&
+                      st->phyAuxReady && st->auxClkOn; },
+        []() { IODelay(1500); });
+}
+#else
 bool dpI2cWriteByte(ShengDpState *st, uint8_t i2cAddr, uint8_t val, bool noStop) {
     for (unsigned tries = 0; tries < 8u; ++tries) {
         uint8_t b = val;
@@ -656,16 +674,13 @@ bool dpReadEdidBlock(ShengDpState *st, unsigned blk, uint8_t out[128]) {
     const uint8_t seg = static_cast<uint8_t>(blk / 2u);
     const uint8_t baseOff = static_cast<uint8_t>((blk & 1u) * 128u);
     for (unsigned off = 0; off < 128u; off += 16u) {
-#ifdef NX729J_PANEL
-        if (seg > 0u && !dpI2cWriteByte(st, 0x30u, seg, true)) return false;
-#else
         if (seg > 0u) (void)dpI2cWriteByte(st, 0x30u, seg, true);
-#endif
         if (!dpI2cWriteByte(st, 0x50u, static_cast<uint8_t>(baseOff + off), true)) return false;
         if (!dpI2cReadChunk(st, 0x50u, out + off, 16u)) return false;
     }
     return sheng_dp_edid_checksum_ok(out) != 0;
 }
+#endif
 
 // ---- Phase 2: SM8550 DPTX0 Link Training, MSA/TU/MVID, and P0 TPG ----
 
@@ -839,11 +854,17 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
     return eqOk;
 }
 
+#ifdef NX729J_PANEL
+bool nxDpCurrent(const ShengDpState *st) {
+    return st->pending.quiet() && !st->systemSleeping && st->sinkEvent==st->snap.alt_count &&
+           nx_dp_mode::trainedClock(st->snap)!=0;
+}
+#endif
+
 bool dpProgramStream(ShengDpState *st, const ShengDpTiming &m, bool enableTpg, bool sendVideo) {
     if (!st->snap.trained || !st->dpMmio.va) return false;
 #ifdef NX729J_PANEL
-    if (!nx_dp_mode::advertised(st->snap.edid,m) ||
-        !nx_dp_mode::fits(m,st->snap.link_lanes,st->snap.link_rate_khz)) return false;
+    if (!nxDpCurrent(st) || !nx_dp_mode::usable(st->snap,m)) return false;
 #endif
     const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
     const uintptr_t p0  = st->dpMmio.va + SHENG_DP_P0_OFF;
@@ -1042,6 +1063,10 @@ void dpQuiesceLinkLocked(ShengDpState *st, bool keepAux) {
 
 bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova, uint32_t stride, bool solidBlack) {
     if (st->systemSleeping || !st->snap.trained || !st->dpMmio.va) return false;
+#ifdef NX729J_PANEL
+    if (!nxDpCurrent(st) || !nx_dp_mode::usable(st->snap,mode) ||
+        !nx_dp_mode::frame(mode.h_active,mode.v_active,iova,stride)) return false;
+#endif
     if (!mapWin(st->mdss, SHENG_DPU_MDSS_BASE, SHENG_DPU_MDSS_SIZE)) return false;
 
     ShengDpDpuPlan plan;
@@ -1176,6 +1201,17 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     st->snap.mainlink_ready_raw = rd32(lnk, SHENG_DP_MAINLINK_READY);
 
     st->dpuActive = true;
+#ifdef NX729J_PANEL
+    if (!st->snap.mainlink_ready || !(st->snap.mainlink_ready_raw&1) || !nxDpCurrent(st)) {
+        // INTF_0 and the interrupt have already been armed. Undo them
+        // while their clocks are still live, before publishing any slot.
+        dpDpuStopLocked(st);
+        st->snap.mainlink_ready=0;
+        st->snap.active_mode_valid=0;
+        st->snap.stage=6u;
+        return false;
+    }
+#endif
     st->dpuDual = dual;
     st->dpuWidth = plan.width;
     st->dpuHeight = plan.height;
@@ -1197,6 +1233,10 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
     const uintptr_t m = st->mdss.va;
     const uint32_t w = width ? width : st->dpuWidth;
     const uint32_t h = height ? height : st->dpuHeight;
+#ifdef NX729J_PANEL
+    if (!nxDpCurrent(st) || w!=st->dpuWidth || h!=st->dpuHeight ||
+        !nx_dp_mode::frame(w,h,iova,stride)) return false;
+#endif
     const bool dual = st->dpuDual;
     const uint32_t sliceL = dual ? (w / 2u) : w;
     const uint32_t op = solidBlack ? 0x80400000u : 0x80000000u;
@@ -1309,6 +1349,12 @@ void notifyHotplugUnlocked(ShengDpState *st, bool connected) {
     IOLockLock(st->lock);
     const ShengDpHotplugCb cb = st->hotplugCb;
     void *ctx = st->hotplugCtx;
+#ifdef NX729J_PANEL
+    if (connected && (!cb || !nxDpCurrent(st) || !st->snap.active_mode_valid)) {
+        IOLockUnlock(st->lock);
+        return;
+    }
+#endif
     if ((connected && st->systemSleeping) || st->hotplugReported == connected) {
         IOLockUnlock(st->lock);
         return;
@@ -1386,22 +1432,24 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
     IOSleep(20);
     clearSinkInfo(st);
 
-    if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
 #ifdef NX729J_PANEL
-        st->snap.dpcd_ok = nx_dp_mode::caps(st->dpcdRaw,st->snap.dpcd);
+    st->modeIdx=SHENG_DP_MAX_MODES;
+    const auto event=st->snap.alt_count;
+    if (!nx_dp_mode::discover(st->snap,st->dpcdRaw,st->edidRaw,
+        [&](unsigned addr,uint8_t *out,uint8_t n) { return dpcdRead(st,addr,out,n); },
+        [&](unsigned block,uint8_t *out) { return dpReadEdidBlock(st,block,out); },
+        [&]() { return st->pending.quiet() && hpdHigh && st->snap.hpd_state && st->snap.alt_count==event &&
+                      !st->systemSleeping && st->phyAuxReady && st->auxClkOn; })) return false;
+    st->sinkEvent=event;
+    st->snap.stage=5u;
 #else
+    if (dpcdRead(st, 0x00000u, st->dpcdRaw, sizeof(st->dpcdRaw))) {
         st->snap.dpcd_ok = sheng_dp_dpcd_parse(st->dpcdRaw, &st->snap.dpcd) ? 1u : 0u;
-#endif
         uint8_t sc = 0u;
         if (dpcdRead(st, 0x00200u, &sc, 1u)) st->snap.sink_count = sc & 0x3fu;
     }
 
     memset(st->edidRaw, 0, sizeof(st->edidRaw));
-#ifdef NX729J_PANEL
-    if (!st->snap.dpcd_ok || !hpdHigh ||
-        (st->snap.dpcd.downstream_present && !st->snap.sink_count)) return false;
-    st->modeIdx=SHENG_DP_MAX_MODES;
-#endif
     if (dpReadEdidBlock(st, 0u, st->edidRaw)) {
         uint32_t total = 128u;
         unsigned ext = st->edidRaw[126];
@@ -1411,14 +1459,11 @@ bool runDpDiscoveryLocked(ShengDpState *st, bool fourLane, bool reverse, bool hp
             total = (b + 1u) * 128u;
         }
         st->snap.edid_bytes = total;
-#ifdef NX729J_PANEL
-        if (nx_dp_mode::parse(st->edidRaw,total,st->snap.edid)) {
-#else
         if (sheng_dp_edid_parse(st->edidRaw, total, &st->snap.edid)) {
-#endif
             st->snap.stage = 5u;
         }
     }
+#endif
 
     IOLog("sheng dp: phase1 lanes=%u rev=%u dpcd=%u(r%x/%u/%uln) edid=%u(%s %u modes)\n",
           fourLane ? 4u : 2u, reverse ? 1u : 0u, st->snap.dpcd_ok, st->snap.dpcd.rev,
@@ -1473,6 +1518,9 @@ void dpWorker(void *param, wait_result_t) {
         st->dirty = st->reprobeReq = st->diagProbeReq = st->teardownReq = false;
         st->tpgOnReq = st->tpgOffReq = st->toggleLaneMapReq = st->cycleModeReq = false;
         const ShengDpAltmodeEvent ev = st->alt;
+#ifdef NX729J_PANEL
+        const uint32_t event=st->snap.alt_count;
+#endif
         IOLockUnlock(st->lock);
 
         if (diagReq) {
@@ -1494,6 +1542,7 @@ void dpWorker(void *param, wait_result_t) {
             // (e.g. redundant PD power-role/contract notify while charging through a C2DP hub),
             // do NOT disturb the running QMP DP PHY PLL or DPU INTF_0 pipeline.
             bool skipReconfigure = false;
+#ifndef NX729J_PANEL
             if (active && ev.hpd_state != 0u && !reprobe && !tpgOn && !tpgOff && !toggleMap && !cycleMode) {
                 IOLockLock(st->lock);
                 if (st->appliedActive && st->appliedFourLane == (fourLane != 0) &&
@@ -1514,6 +1563,7 @@ void dpWorker(void *param, wait_result_t) {
                 }
                 IOLockUnlock(st->lock);
             }
+#endif
             if (skipReconfigure) {
                 IOSleep(100);
                 continue;
@@ -1532,6 +1582,12 @@ void dpWorker(void *param, wait_result_t) {
             }
 
             IOLockLock(st->lock);
+#ifdef NX729J_PANEL
+            if (!st->pending.quiet() || event!=st->snap.alt_count) {
+                IOLockUnlock(st->lock);
+                continue;
+            }
+#endif
             if (st->systemSleeping) {
                 IOLockUnlock(st->lock);
                 IOSleep(100);
@@ -1665,6 +1721,9 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
 
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (st && st->lock) {
+#ifdef NX729J_PANEL
+        st->pending.announce();
+#endif
         IOLockLock(st->lock);
         st->alt = ev;
         st->snap.alt_valid = 1u;
@@ -1676,6 +1735,9 @@ uint32_t sheng_dp_altmode_receive(const uint8_t *data, uint32_t length, uint8_t 
         st->snap.reverse = (ev.orientation == SHENG_DP_ORI_REVERSE) ? 1u : 0u;
         if (st->snap.stage < 2u) st->snap.stage = 2u;
         st->dirty = true;
+#ifdef NX729J_PANEL
+        st->pending.applied();
+#endif
         IOLockUnlock(st->lock);
     }
     return out ? sheng_dp_altmode_encode_pan_ack(out, ev.port_idx) : 0u;
@@ -1732,7 +1794,11 @@ bool sheng_dp_is_ready(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return false;
     IOLockLock(st->lock);
+#ifdef NX729J_PANEL
+    const bool ready = nxDpCurrent(st);
+#else
     const bool ready = st->snap.trained != 0u && st->snap.dp_active != 0u;
+#endif
     IOLockUnlock(st->lock);
     return ready;
 }
@@ -1742,6 +1808,9 @@ unsigned sheng_dp_get_edid(uint8_t *out, unsigned max_bytes) {
     if (!st || !st->lock || !out || !max_bytes) return 0u;
     IOLockLock(st->lock);
     unsigned n = st->snap.edid_bytes;
+#ifdef NX729J_PANEL
+    if (!nxDpCurrent(st) || n>max_bytes || n>sizeof(st->edidRaw)) n=0;
+#endif
     if (n > sizeof(st->edidRaw)) n = sizeof(st->edidRaw);
     if (n > max_bytes) n = max_bytes;
     if (n) memcpy(out, st->edidRaw, n);
@@ -1753,9 +1822,13 @@ unsigned sheng_dp_get_modes(struct ShengDpTiming *out, unsigned max_modes) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !out || !max_modes) return 0u;
     IOLockLock(st->lock);
+#ifdef NX729J_PANEL
+    unsigned n = nxDpCurrent(st) ? nx_dp_mode::publish(st->snap,out,max_modes) : 0;
+#else
     unsigned n = st->snap.edid.mode_count;
     if (n > max_modes) n = max_modes;
     for (unsigned i = 0; i < n; ++i) out[i] = st->snap.edid.modes[i];
+#endif
     IOLockUnlock(st->lock);
     return n;
 }
@@ -1764,7 +1837,11 @@ bool sheng_dp_get_active_mode(struct ShengDpTiming *out) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !out) return false;
     IOLockLock(st->lock);
+#ifdef NX729J_PANEL
+    const bool ok = nxDpCurrent(st) && st->snap.active_mode_valid && nx_dp_mode::usable(st->snap,st->snap.active_mode);
+#else
     const bool ok = st->snap.active_mode_valid != 0u;
+#endif
     if (ok) *out = st->snap.active_mode;
     IOLockUnlock(st->lock);
     return ok;
@@ -1798,7 +1875,13 @@ void sheng_dp_set_hotplug_cb(ShengDpHotplugCb cb, void *ctx) {
     IOLockLock(st->lock);
     st->hotplugCb = cb;
     st->hotplugCtx = ctx;
+#ifdef NX729J_PANEL
+    if (!cb) st->hotplugReported=false;
+#endif
     const bool alreadyReady = (cb != nullptr && !st->systemSleeping && st->dpLevel >= 3u &&
+#ifdef NX729J_PANEL
+                               nxDpCurrent(st) && st->snap.active_mode_valid &&
+#endif
                                st->snap.trained != 0u && st->snap.dp_active != 0u &&
                                !st->snap.tpg_enabled && !st->hotplugReported &&
                                sheng_dp_sink_ready_for_display(st->dpLevel, st->snap.dpcd_ok,
@@ -1813,9 +1896,13 @@ uint32_t sheng_dp_max_pclk_khz(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return 0u;
     IOLockLock(st->lock);
+#ifdef NX729J_PANEL
+    const uint32_t cap = nxDpCurrent(st) ? nx_dp_mode::trainedClock(st->snap) : 0u;
+#else
     const uint8_t lanes = st->snap.link_lanes ? st->snap.link_lanes : (st->snap.four_lane ? 4u : 2u);
     const uint32_t maxRate = st->snap.dpcd.max_link_rate_khz ? st->snap.dpcd.max_link_rate_khz : st->snap.link_rate_khz;
     const uint32_t cap = sheng_dp_max_pclk_for_link(maxRate, lanes);
+#endif
     IOLockUnlock(st->lock);
     return cap;
 }
@@ -1881,8 +1968,14 @@ bool sheng_dp_set_sink_power(bool on) {
 void sheng_dp_sleep_quiesce(void) {
     ShengDpState *st = __atomic_load_n(&gDp, __ATOMIC_ACQUIRE);
     if (!st || !st->lock) return;
+#ifdef NX729J_PANEL
+    st->pending.announce();
+#endif
     IOLockLock(st->lock);
     st->systemSleeping = true;
+#ifdef NX729J_PANEL
+    st->pending.applied();
+#endif
     st->wakePending = false;
     const bool reverse = st->snap.reverse != 0u;
     const bool sendSinkD3 = st->alt.hpd_state != 0u;

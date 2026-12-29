@@ -1096,7 +1096,7 @@ if MACOS:
     # Shares OriginalLegacyFramebufferABI.h and original-bindings.o with NativeLegacyDisplay; verify exact PAC vtable match.
     ext_obj = OUT / 'ShengExternalDisplay.o'
     compile_cpp(KITS / 'ShengExternalDisplay.cpp', ext_obj,
-                ('-Oz', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
+                ('-Oz', '-DNX729J_PANEL=1', '-I', str(OUT), '-I', str(ROOT / 'drivers/GopFramebuffer'), '-I', str(KITS)))
     ext_raw = ext_obj.read_bytes()
     ext_found = object_symbols(ext_raw)
     ext_vt = '__ZTV20ShengExternalDisplay'

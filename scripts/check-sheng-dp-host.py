@@ -85,7 +85,7 @@ for marker in ('sheng_dp_probe', 'sheng_external_display_static_init', 'sheng_ex
     if marker not in ldp_src:
         raise SystemExit(f'FAIL: LegacyDisplayProbe.cpp missing {marker!r}')
 
-# Verify Phase 3 DPU 9.0, INTF_0 IRQ, ShengExternalDisplay, and SMMU 8-slot invariants.
+# Verify Phase 3 DPU 9.0, INTF_0 IRQ, ShengExternalDisplay, and its slot layout.
 for marker in (
     'SHENG_DPU_CTL1',
     'SHENG_DPU_DMA4',
@@ -164,9 +164,14 @@ for marker in ('ShengExternalDisplay.cpp', '__ZTV20ShengExternalDisplay', '__GLO
 
 ufs_path = ROOT / 'drivers/ShengUfs/NativeUfs.cpp'
 if ufs_path.is_file():
-    ufs_src = ufs_path.read_text()
-    if 'kDpuSlots = 8' not in ufs_src:
-        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp missing kDpuSlots = 8')
+    ufs_src = ufs_path.read_text(encoding='utf-8')
+    layout = ufs_path.with_name('SmmuTakeover.h').read_text(encoding='utf-8')
+    if 'kDpuSlots = kDpuSmmuSlots' not in ufs_src or 'kDpuSlotBytes = kDpuSmmuSlotBytes' not in ufs_src:
+        raise SystemExit('FAIL: ShengUfs NativeUfs.cpp is not using the pinned slot layout')
+    for marker in ('kDpuSmmuWindow = 0x10000000U', 'kDpuSmmuSlots = 16U',
+                   'kDpuSmmuSlotBytes = 64U << 20', 'kDpuSmmuWritebackSlot = 12U'):
+        if marker not in layout:
+            raise SystemExit(f'FAIL: check DP slots against ShengUfs before using a different layout ({marker})')
 
 bde_src = (PACKAGE / 'BootDiagExport.c').read_text()
 for marker in ('unixnu_dp_status', 'unixnu_dp_ctrl', 'd_dp_status[] BDE_DC', 'd_dp_ctrl[] BDE_DC'):

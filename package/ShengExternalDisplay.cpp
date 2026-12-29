@@ -35,6 +35,9 @@
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef NX729J_PANEL
+#include "NxDpMode.h"
+#endif
 
 extern "C" {
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -90,12 +93,36 @@ constexpr uint64_t kExtColorID       = 200;
 constexpr uint64_t kExtTimingBase    = 2000;
 
 // Dedicated SM8550 DPU SMMU slots 4..7 (slots 0..3 remain exclusively for internal DSI).
-// Each slot is 32 MiB (8192 x 4 KiB pages, matching ShengUfs NativeUfs.cpp kDpuSlotBytes).
+// Up to 32 MiB per surface; the pinned ShengUfs slot stride is 64 MiB.
 constexpr unsigned kExtSmmuSlotBase = 4;
 constexpr unsigned kExtDirectSlots  = 3;    // slots 4, 5, 6 for zero-copy compositor IOSurfaces
 constexpr unsigned kExtScratchSlot  = 7;    // slot 7 for solid-black / RGhA conversion scratch
 constexpr unsigned kExtMaxModes     = SHENG_DP_MAX_MODES;
 constexpr unsigned kExtMaxPages     = 8192; // 32 MiB in 4 KiB pages (fits 3840x2160x4 = 33.18 MB)
+
+#ifdef NX729J_PANEL
+// The provider updates its page count even on a TLB sync failure. Retrying
+// a failed clear can then report success without issuing any invalidation.
+// Keep affected buffers pinned and isolate the slot until reboot, even if
+// the display object goes away and is recreated.
+static uint32_t gExtBlockedSlots;
+static bool extSlotAvailable(unsigned slot) {
+    return nx_dp_mode::window(slot) &&
+           !(__atomic_load_n(&gExtBlockedSlots,__ATOMIC_ACQUIRE) & (1u<<slot));
+}
+static bool extProviderReady() {
+    // Do not accept 0xdead0001/2 (takeover or allocation failed).
+    return &native_ufs_dpu_map && &native_ufs_dpu_state &&
+           (native_ufs_dpu_state&0xffffff00u)==0x80000000u;
+}
+static bool extClearSlot(unsigned slot) {
+    if (!extSlotAvailable(slot)) return false;
+    if (extProviderReady() && native_ufs_dpu_map(slot,nullptr,0)==nx_dp_mode::window(slot)) return true;
+    __atomic_fetch_or(&gExtBlockedSlots,1u<<slot,__ATOMIC_RELEASE);
+    IOLog("nx dp: SMMU slot %u clear failed, retaining buffer\n",slot);
+    return false;
+}
+#endif
 
 // [0]=conn [1]=w [2]=h [3]=hz [4]=timingId [5]=valOk [6]=valRej [7]=rejReason
 // [8]=flips [9]=retires [10]=vsync [11]=hotplugs
@@ -350,9 +377,29 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         return head != nullptr;
     }
 
+    bool releaseScratch() {
+#ifdef NX729J_PANEL
+        if (!extSlotAvailable(kExtScratchSlot)) return false;
+        if (scratchIova && !extClearSlot(kExtScratchSlot)) {
+            scratchIova=0;
+            return false;
+        }
+#else
+        if (scratchIova && &native_ufs_dpu_map) native_ufs_dpu_map(kExtScratchSlot,nullptr,0);
+#endif
+        scratchIova=0;
+        OSSafeReleaseNULL(scratchBuf);
+        return true;
+    }
+
     bool ensureScratch(uint32_t w, uint32_t h) {
         if (!w || !h) return false;
+#ifdef NX729J_PANEL
+        if (!extProviderReady() || !extSlotAvailable(kExtScratchSlot) ||
+            w>3840 || h>2160 || (w&1u)) return false;
+#else
         if (!&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) return false;
+#endif
         const uint32_t stride = (w * 4u + 63u) & ~63u;
         const uint32_t align  = (PAGE_SIZE > 16384u) ? static_cast<uint32_t>(PAGE_SIZE) : 16384u;
         const uint64_t bytes64 = (static_cast<uint64_t>(stride) * h + (align - 1u)) &
@@ -363,11 +410,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (scratchBuf && scratchIova && scratchBytes >= bytes && scratchW == w && scratchH == h) {
             return true;
         }
-        if (scratchIova) {
-            native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
-            scratchIova = 0;
-        }
-        OSSafeReleaseNULL(scratchBuf);
+        if (!releaseScratch()) return false;
 
         scratchBuf = IOBufferMemoryDescriptor::inTaskWithOptions(
             kernel_task, static_cast<IOOptionBits>(kIODirectionInOut), bytes, align);
@@ -396,10 +439,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             pageList[i] = pa;
         }
         const uint32_t iova = native_ufs_dpu_map(kExtScratchSlot, pageList, pageCount);
+#ifdef NX729J_PANEL
+        if (iova!=nx_dp_mode::window(kExtScratchSlot)) {
+            if (extClearSlot(kExtScratchSlot)) OSSafeReleaseNULL(scratchBuf);
+            return false;
+        }
+#else
         if (!iova) {
             OSSafeReleaseNULL(scratchBuf);
             return false;
         }
+#endif
         scratchIova   = iova;
         scratchBytes  = bytes;
         scratchStride = stride;
@@ -412,7 +462,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             DirectSlot &s = directSlots[k];
             if (s.surface) {
+#ifdef NX729J_PANEL
+                if (!extClearSlot(kExtSmmuSlotBase+k)) continue;
+#else
                 if (&native_ufs_dpu_map) native_ufs_dpu_map(kExtSmmuSlotBase + k, nullptr, 0);
+#endif
                 if (s.memory) {
                     s.memory->complete();
                     s.memory->release();
@@ -426,12 +480,19 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     int mapDirectSlot(OSObject *surface, IOMemoryDescriptor *memory) {
+#ifdef NX729J_PANEL
+        if (!pageList || !surface || !memory || !extProviderReady()) return -1;
+#else
         if (!pageList || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state >> 31)) {
             return -1;
         }
+#endif
         ++directClock;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (directSlots[k].surface == surface && directSlots[k].memory == memory) {
+#ifdef NX729J_PANEL
+                if (!extSlotAvailable(kExtSmmuSlotBase+k)) return -1;
+#endif
                 directSlots[k].used = directClock;
                 return static_cast<int>(k);
             }
@@ -439,6 +500,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         int pick = -1;
         for (unsigned k = 0; k < kExtDirectSlots; ++k) {
             if (static_cast<int>(k) == shownSlot || static_cast<int>(k) == pendingSlot) continue;
+#ifdef NX729J_PANEL
+            if (!extSlotAvailable(kExtSmmuSlotBase+k)) continue;
+#endif
             if (pick < 0 || !directSlots[k].surface ||
                 (directSlots[pick].surface && directSlots[k].used < directSlots[pick].used)) {
                 pick = static_cast<int>(k);
@@ -448,7 +512,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
         DirectSlot &slot = directSlots[pick];
         if (slot.surface) {
+#ifdef NX729J_PANEL
+            if (!extClearSlot(kExtSmmuSlotBase+static_cast<unsigned>(pick))) return -1;
+#else
             if (!native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), nullptr, 0)) return -1;
+#endif
             slot.memory->complete();
             OSSafeReleaseNULL(slot.memory);
             OSSafeReleaseNULL(slot.surface);
@@ -469,17 +537,33 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 ok = false;
                 break;
             }
-            for (IOByteCount at = 0; at < segLen && off + at < memLen; at += 4096u) {
+            if (segLen>memLen-off) segLen=memLen-off;
+            if (segLen>(1ULL << 36)-pa) { ok=false; break; }
+            for (IOByteCount at = 0; at < segLen; at += 4096u) {
                 if (count >= kExtMaxPages) { ok = false; break; }
                 pageList[count++] = pa + at;
             }
             off += segLen;
         }
         const uint32_t iova = ok ? native_ufs_dpu_map(kExtSmmuSlotBase + static_cast<unsigned>(pick), pageList, count) : 0u;
+#ifdef NX729J_PANEL
+        const unsigned index=kExtSmmuSlotBase+static_cast<unsigned>(pick);
+        if (!ok || iova!=nx_dp_mode::window(index)) {
+            if (!ok || extClearSlot(index)) {
+                memory->complete();
+            } else {
+                surface->retain();
+                memory->retain();
+                slot={surface,memory,0,directClock};
+            }
+            return -1;
+        }
+#else
         if (!iova) {
             memory->complete();
             return -1;
         }
+#endif
         surface->retain();
         memory->retain();
         slot.surface = surface;
@@ -495,6 +579,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         const uint32_t maxPclk = sheng_dp_max_pclk_khz();
 
         modeCount = 0;
+#ifdef NX729J_PANEL
+        if (!rawCount || !maxPclk) return false;
+#endif
         for (unsigned i = 0; i < rawCount && modeCount < kExtMaxModes; ++i) {
             const auto &m = raw[i];
             if (m.h_active < 320u || m.v_active < 240u || (m.h_active & 1u) ||
@@ -507,12 +594,16 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             modes[modeCount++] = m;
         }
         if (modeCount == 0u) {
+#ifdef NX729J_PANEL
+            return false; // never synthesize 1080p on this phone
+#else
             ShengDpTiming cur = {};
             if (sheng_dp_get_active_mode(&cur) && cur.h_active && cur.v_active) {
                 modes[modeCount++] = cur;
             } else {
                 modes[modeCount++] = ShengDpTiming{148500u, 1920, 280, 88, 44, 1080, 45, 4, 5, 60, 0, 0, 1};
             }
+#endif
         }
 
         activeModeIdx = 0;
@@ -858,7 +949,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             transferred = true;
             if (native_legacy_blank_state(masks[0], masks[1], masks[2]) &&
                 ensureScratch(activeWidth, activeHeight)) {
-                sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
+                const bool flipped=sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, true);
+#ifdef NX729J_PANEL
+                if (!flipped) { finishTransfer(request); return; }
+#else
+                (void)flipped;
+#endif
                 shownSlot = -1;
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
             }
@@ -888,8 +984,18 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 latchRequest = request;
                 latchStart = mach_absolute_time();
                 latchFrameCount = sheng_dp_dpu_frame_count();
-                sheng_dp_dpu_flip(directSlots[slotIdx].iova, static_cast<uint32_t>(srcStride),
-                                  activeWidth, activeHeight, false);
+                const bool flipped=sheng_dp_dpu_flip(directSlots[slotIdx].iova, static_cast<uint32_t>(srcStride),
+                                                     activeWidth, activeHeight, false);
+#ifdef NX729J_PANEL
+                if (!flipped) {
+                    latchRequest=nullptr;
+                    pendingSlot=-1;
+                    finishTransfer(request);
+                    return;
+                }
+#else
+                (void)flipped;
+#endif
                 __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                 if (latchTimer) latchTimer->setTimeoutUS(2000);
                 return;
@@ -927,7 +1033,17 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                     latchRequest = request;
                     latchStart = mach_absolute_time();
                     latchFrameCount = sheng_dp_dpu_frame_count();
-                    sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, false);
+                    const bool flipped=sheng_dp_dpu_flip(scratchIova, scratchStride, activeWidth, activeHeight, false);
+#ifdef NX729J_PANEL
+                    if (!flipped) {
+                        latchRequest=nullptr;
+                        OSSafeReleaseNULL(view);
+                        finishTransfer(request);
+                        return;
+                    }
+#else
+                    (void)flipped;
+#endif
                     __atomic_fetch_add(&gExtStats[8], 1u, __ATOMIC_RELAXED);
                     OSSafeReleaseNULL(view);
                     if (latchTimer) latchTimer->setTimeoutUS(2000);
@@ -968,22 +1084,32 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 IOLog("sheng ext: EDID properties failed\n");
                 return;
             }
-            installBootDimensions(activeWidth, activeHeight);
-            setProperty("DisplayWidth", activeWidth, 32);
-            setProperty("DisplayHeight", activeHeight, 32);
-            setProperty("DPTimingModeId", activeTimingID, 32);
-            native_legacy_set_refresh_properties(this);
+            const auto publishTiming=[&]() {
+                installBootDimensions(activeWidth, activeHeight);
+                setProperty("DisplayWidth", activeWidth, 32);
+                setProperty("DisplayHeight", activeHeight, 32);
+                setProperty("DPTimingModeId", activeTimingID, 32);
+                native_legacy_set_refresh_properties(this);
+            };
+#ifndef NX729J_PANEL
+            publishTiming();
+#endif
 
             bool dpuOk = false;
             if (ensureScratch(activeWidth, activeHeight)) {
                 dpuOk = sheng_dp_dpu_start(&activeMode, scratchIova, scratchStride, true);
+#ifndef NX729J_PANEL
             } else {
                 dpuOk = sheng_dp_dpu_start(&activeMode, 0u, activeWidth * 4u, true);
+#endif
             }
             if (!dpuOk) {
                 IOLog("sheng ext: DPU start failed %ux%u@%u\n", activeWidth, activeHeight, vsyncHz);
                 return;
             }
+#ifdef NX729J_PANEL
+            publishTiming();
+#endif
             connected = true;
             __atomic_store_n(&native_external_display_active, 1u, __ATOMIC_RELEASE);
             gExtStats[0] = 1;
@@ -1064,11 +1190,7 @@ public:
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_set_hotplug_cb(nullptr, nullptr);
         releaseDirectSlots();
-        if (scratchIova && &native_ufs_dpu_map) {
-            native_ufs_dpu_map(kExtScratchSlot, nullptr, 0);
-            scratchIova = 0;
-        }
-        OSSafeReleaseNULL(scratchBuf);
+        (void)releaseScratch();
         if (pageList) {
             IOFreeData(pageList, kExtMaxPages * sizeof(uint64_t));
             pageList = nullptr;
@@ -1224,26 +1346,34 @@ public:
                                    (m.v_active != activeHeight) || (m.refresh_hz != vsyncHz) ||
                                    (m.pixel_clock_khz != activeMode.pixel_clock_khz);
 
-        activeModeIdx  = idx;
-        activeMode     = m;
-        activeTimingID = timingID;
-        activeWidth    = m.h_active;
-        activeHeight   = m.v_active;
-        vsyncHz        = m.refresh_hz ? m.refresh_hz : 60u;
-        nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
+        const auto publish=[&]() {
+            activeModeIdx  = idx;
+            activeMode     = m;
+            activeTimingID = timingID;
+            activeWidth    = m.h_active;
+            activeHeight   = m.v_active;
+            vsyncHz        = m.refresh_hz ? m.refresh_hz : 60u;
+            nanoseconds_to_absolutetime(1000000000ull / vsyncHz, &vsyncInterval);
 
-        installBootDimensions(activeWidth, activeHeight);
-        setProperty("DisplayWidth", activeWidth, 32);
-        setProperty("DisplayHeight", activeHeight, 32);
-        setProperty("DPTimingModeId", activeTimingID, 32);
-        native_legacy_set_refresh_properties(this);
+            installBootDimensions(activeWidth, activeHeight);
+            setProperty("DisplayWidth", activeWidth, 32);
+            setProperty("DisplayHeight", activeHeight, 32);
+            setProperty("DPTimingModeId", activeTimingID, 32);
+            native_legacy_set_refresh_properties(this);
 
-        gExtStats[1] = activeWidth;
-        gExtStats[2] = activeHeight;
-        gExtStats[3] = vsyncHz;
-        gExtStats[4] = activeTimingID;
-
+            gExtStats[1] = activeWidth;
+            gExtStats[2] = activeHeight;
+            gExtStats[3] = vsyncHz;
+            gExtStats[4] = activeTimingID;
+        };
+#ifdef NX729J_PANEL
+        if (!connected || !dispClockReady() || !sheng_dp_is_ready()) return kIOReturnNotReady;
+        if (!timingChanged) return kIOReturnSuccess;
+        {
+#else
+        publish();
         if (connected && timingChanged && dispClockReady()) {
+#endif
             if (fenceTimer) fenceTimer->cancelTimeout();
             if (latchTimer) latchTimer->cancelTimeout();
             fenceFor = nullptr;
@@ -1267,11 +1397,26 @@ public:
             transferred = false;
             sheng_dp_dpu_stop();
             releaseDirectSlots();
+#ifdef NX729J_PANEL
+            const auto start=[&](const ShengDpTiming &mode) {
+                return ensureScratch(mode.h_active,mode.v_active) &&
+                       sheng_dp_dpu_start(&mode,scratchIova,scratchStride,true);
+            };
+            if (!start(m)) {
+                // No new timing has been published. Try the previous
+                // mode only on this still-live link, or report unplug.
+                if (!sheng_dp_is_ready() || !start(activeMode)) handleHotplugOnGate(false);
+                else armFallbackVsync();
+                return kIOReturnIOError;
+            }
+            publish();
+#else
             if (ensureScratch(activeWidth, activeHeight)) {
                 (void)sheng_dp_dpu_start(&activeMode, scratchIova, scratchStride, true);
             } else {
                 (void)sheng_dp_dpu_start(&activeMode, 0u, activeWidth * 4u, true);
             }
+#endif
             announcePowered(true);
             armFallbackVsync();
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
