@@ -40,13 +40,14 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
         if ((first.unknown() | first.conflict()) & 4u) return -EBUSY;
         nx_adsp::Pdc6 pin{};
         uint32_t ver = 0;
-        if (const int rc = nxReadPdc6(pin, ver)) return rc;
+        bool candidate = false;
+        if (const int rc = nxReadPdc6(pin, ver, &candidate)) return rc;
         if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last) || native_adsp_stats[0] ||
             gate != __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)) return -EBUSY;
         // Even a valid readback cannot rule out read-as-zero registers.
         // Do not export the other 31 pins in a legacy enable word.
-        const int n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x applied=0",
-                               ver, pin.trigger, pin.enabled, last.flags[2]);
+        const int n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x v30_reset=%u applied=0",
+                               ver, pin.trigger, pin.enabled, last.flags[2], unsigned(candidate));
         return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
     }
     if (!mapWindow(obs, kRscDrv, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {

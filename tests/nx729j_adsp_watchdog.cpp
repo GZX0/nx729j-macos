@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <assert.h>
 #include "../package/NxAdspWatchdog.h"
+#include "../package/NxPdc3.h"
 
 using nx_adsp::Pdc6;
 using nx_adsp::Watchdog;
@@ -55,7 +56,102 @@ static void advance(Watchdog &w, unsigned phase) {
     assert(w.allowHandover() == (phase >= 3) && w.allowClients() == (phase == 4));
 }
 
+namespace {
+using nx_adsp::Pdc3;
+struct Bank {
+    unsigned ver = 0x30000, cfg = 4, bits = 0x81;
+    unsigned reads = 0, writes = 0, checks = 0, change = 0, lost = 0, missed = 0;
+    bool phantom = false, running = false, revoked = false, parent = true;
+    bool owned() {
+        if (++checks == lost) revoked = true;
+        return !revoked;
+    }
+    bool stopped() { return !running; }
+    bool maskedQuiet(unsigned id) { assert(id == 518); return parent && !(phantom && writes); }
+    bool read(unsigned off, uint32_t &v) {
+        assert(!revoked && !running && parent);
+        if (++reads == change) bits ^= 2;
+        assert(off == 0x1000 || off == 0x128 || off == 0x10);
+        v = off == 0x1000 ? ver : off == 0x128 ? cfg : bits;
+        return true;
+    }
+    bool writeSync(unsigned off, uint32_t v) {
+        assert(!revoked && !running && parent && !(phantom && writes));
+        if (++writes == missed) return true; // lost store
+        if (off == 0x128) {
+            assert(!(bits & 64) && (v ^ cfg) == 2);
+            cfg = v;
+        } else {
+            assert(off == 0x10 && cfg == 6 && (v ^ bits) == 64);
+            bits = v;
+        }
+        return true;
+    }
+};
+void sharedBank() {
+    Bank good{};
+    Pdc3 c{};
+    assert(c.arm(good) == Pdc3::Armed && good.bits == 0xc1 && good.cfg == 6);
+    const unsigned armChecks = good.checks, armReads = good.reads;
+    good.bits ^= 0x80000002; // another pin changes between leases
+    assert(c.release(good) == Pdc3::Off && good.cfg == 4 && good.bits == 0x80000083);
+    assert(good.writes == 4);
+    for (unsigned i=0;i<9;++i) {
+        Bank b{};
+        if (i == 0) b.ver = 0x30200;
+        if (i == 1) b.cfg = 0x104;
+        if (i == 2) b.bits |= 64u;
+        if (i == 3) b.bits = ~64u;
+        if (i == 4) b.bits = UINT32_MAX;
+        if (i == 5) b.revoked = true;
+        if (i == 6) b.parent = false;
+        if (i == 7) b.running = true;
+        if (i == 8) b.cfg = 6;
+        c={};
+        assert(c.arm(b) != Pdc3::Armed && !b.writes);
+    }
+    for (unsigned n=1;n<=good.checks;++n) {
+        Bank b{};
+        b.lost = n;
+        c={};
+        if (n<=armChecks) assert(c.arm(b)!=Pdc3::Armed);
+        else assert(c.arm(b)==Pdc3::Armed && c.release(b)==Pdc3::Uncertain);
+        assert(b.revoked);
+    }
+    for (unsigned n=1;n<=good.reads;++n) {
+        Bank b{};
+        b.change=n;
+        c={};
+        const auto r=c.arm(b);
+        if (n<=armReads && n>3) assert(r!=Pdc3::Armed);
+        else {
+            assert(r==Pdc3::Armed);
+            const auto stop=c.release(b);
+            assert(stop == (n>armReads+3 ? Pdc3::Uncertain : Pdc3::Off));
+        }
+        assert(b.bits & 2);
+    }
+    for (unsigned n=1;n<=4;++n) {
+        Bank b{};
+        b.missed=n;
+        c={};
+        if (n<=2) assert(c.arm(b)==Pdc3::Uncertain);
+        else assert(c.arm(b)==Pdc3::Armed && c.release(b)==Pdc3::Uncertain);
+        assert(c.arm(b)==Pdc3::Uncertain && c.release(b)==Pdc3::Uncertain && b.writes==n);
+    }
+    Bank b{};
+    b.phantom=true;
+    c={};
+    assert(c.arm(b)==Pdc3::Uncertain && b.writes==1 && !(b.bits & 64));
+    b={}; c={};
+    assert(c.arm(b)==Pdc3::Armed);
+    b.running=true;
+    assert(c.release(b)==Pdc3::Uncertain && b.writes==2);
+}
+}
+
 int main() {
+    sharedBank();
     snapshots();
     rejected();
     // Inject the interrupt at each boundary, including inside attach

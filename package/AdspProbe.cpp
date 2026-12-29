@@ -28,6 +28,7 @@
 #include "NxAdspBandwidth.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxPdc3.h"
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
 #include "NxBatteryState.h"
@@ -205,11 +206,12 @@ void wake(uint32_t bits) {
 // ---- NX729J watchdog route, thread context only ----
 // Never reprogram a PDC trigger or clear a pending edge to pass admission.
 // Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
-int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver) {
+int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver, bool *candidate = nullptr) {
     using Pin = nx_adsp::Pdc6;
     Window obs{};
     pin = {};
     ver = 0;
+    if (candidate) *candidate = false;
     if (!mapWindow(obs, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
         unmap(obs);
         return -EIO;
@@ -224,6 +226,7 @@ int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver) {
     unmap(obs);
     if (!same) return -EBUSY;
     pin = Pin::decode(ver, cfg, bank);
+    if (candidate) *candidate = nx_adsp::Pdc3::candidate(ver, cfg, bank);
     return pin.trigger < 0 || pin.enabled < 0 ? -EIO : 0;
 }
 

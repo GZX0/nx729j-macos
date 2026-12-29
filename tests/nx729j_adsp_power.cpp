@@ -6,6 +6,7 @@
 #include <string.h>
 #include "NxAdspLayout.h"
 #include "NxAdspAudit.h"
+#include "NxPdc3.h"
 #include "QcomQmp.h"
 #include "QcomRpmh.h"
 #include "QcomScm.h"

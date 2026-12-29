@@ -546,6 +546,11 @@ class HardwareReports(unittest.TestCase):
     def test_pdc_cache_only_over_ssh(self):
         sample = b"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)
+        reset = b"PDC6 version=30000 type_bits=4 enable_bit=0 wdog=20 v30_reset=1 applied=0"
+        self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", reset)
+        for old, new in ((b"30000", b"30100"), (b"bits=4", b"bits=6"), (b"bit=0", b"bit=1")):
+            with self.assertRaisesRegex(ValueError, "Unexpected PDC6"):
+                live["hardware_report"](reset.replace(old, new), "pdc")
         for old, new in ((b"30200", b"00000"), (b"30200", b"40200"), (b"bits=6", b"bits=1"),
                          (b"bit=1", b"bit=2"), (b"=60", b"=40"), (b"=60", b"=62"),
                          (b"applied=0", b"applied=1"), (b"PDC6", b"secret\nPDC6")):

@@ -10,6 +10,7 @@
 #include "NxAdspBandwidth.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxPdc3.h"
 #include "NxWcnRails.h"
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
@@ -697,10 +698,15 @@ static void auditTests() {
     requestDuringAudit = true;
     assert(nx_pdc_status(report, sizeof report) > 0 && pdcReads == 4);
     requestDuringAudit = false;
-    assert(!strcmp(report,"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"));
+    assert(!strcmp(report,"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 v30_reset=0 applied=0"));
     pdcVer = 0x30100; pdcBank = 0x80;
     assert(nx_pdc_status(report, sizeof report) > 0 && pdcReads == 10);
-    assert(!strcmp(report,"PDC6 version=30100 type_bits=6 enable_bit=0 wdog=60 applied=0"));
+    assert(!strcmp(report,"PDC6 version=30100 type_bits=6 enable_bit=0 wdog=60 v30_reset=0 applied=0"));
+    pdcVer = 0x30000; pdcCfg = 4;
+    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"v30_reset=1 applied=0"));
+    pdcCfg = 0x104;
+    assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"v30_reset=0 applied=0"));
+    pdcCfg = 4;
     pdcBank = 0x42;
     assert(nx_pdc_status(report, sizeof report) > 0 && strstr(report,"enable_bit=1"));
     for (unsigned offset = 4; offset <= 6; ++offset) {
