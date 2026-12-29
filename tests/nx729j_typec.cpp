@@ -253,7 +253,7 @@ void repeater() {
     core[BR_APID_MAP / 4] = 0x170100;
     core[BR_APID_MAP / 4 + 767] = 0x1072b00;
     core[BR_APID_MAP / 4 + 9] = 0x7fd00;
-    unsigned calls = 0, change = 0, remap = 0;
+    unsigned calls = 0, change = 0, remap = 0, failAt = 0;
     uint8_t regs[] = {0x0b,0x0e,0x80,0x80,0x40,0x40};
     auto read = [&](int apid, uint8_t offset, uint8_t *value) {
         const unsigned step = calls++;
@@ -271,7 +271,7 @@ void repeater() {
         }
         if (change == calls) *value ^= 1;
         if (remap == calls) cnfg[9] = 3;
-        return 0;
+        return calls == failAt ? 2 : 0;
     };
     auto take = [&]() { calls = 0; return sample(a, read); };
     auto s = take();
@@ -280,6 +280,17 @@ void repeater() {
     char text[256]{};
     assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
     assert(strstr(text, "peer=rd-open src=08 eusb=forced rep=0b0e/80/80/40/40"));
+    failAt = 16;
+    auto failed = take();
+    assert(calls == 16 && failed.state == -4 && failed.failedPpid == 0x72b);
+    failAt = 21;
+    failed = take();
+    assert(calls == 21 && failed.state == 2 && is(failed.repeater.state, "error") &&
+           failed.failedPpid == 0x7fd);
+    failAt = 25;
+    failed = take();
+    assert(calls == 25 && failed.state == 2 && failed.failedPpid == 0x72b);
+    failAt = 0;
     regs[5] = 0;
     assert(is(take().repeater.state, "mixed"));
     regs[4] = 0;
@@ -312,6 +323,46 @@ void repeater() {
     assert(is(take().repeater.state, "changed"));
     change = 0; remap = 21;
     assert(is(take().repeater.state, "changed") && calls == 21);
+}
+
+void observerFailure() {
+    uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{}, obs[0x6000 / 4]{};
+    const br_arbiter a{core, cnfg, 0};
+    core[0] = 0x70000001;
+    core[BR_FEATURES / 4] = 768;
+    core[BR_APID_MAP / 4 + 23] = 0x170100;
+    core[BR_APID_MAP / 4 + 767] = 0x1072b00;
+    auto *ch = obs + 23 * BR_OBS_APID_STRIDE / 4;
+    char text[512]{};
+    // FAILED, DENIED and DROPPED all return 2. Preserve all the bits,
+    // including any upper bits. An error leaves the byte unchanged.
+    for (unsigned flags = 2; flags <= 14; flags += 2) {
+        const uint32_t status = 0x80000001u | flags;
+        ch[BR_STATUS / 4] = status;
+        uint8_t byte = 0xaa;
+        assert(br_read8(obs, &a, 23, 4, &byte) == 2 && byte == 0xaa);
+        ch[BR_CMD / 4] = 0;
+        const auto s = sampleMapped(a, obs);
+        assert(ch[BR_CMD / 4] == br_cmd(BR_OP_EXT_READL, 4, 0));
+        assert(s.state == -4 && s.attach == Status::Unknown && s.failedApid == 23 &&
+               s.failedPpid == 0x701 && s.failedReg == 4 && s.failedStatus == status);
+        ch[BR_STATUS / 4] = BR_STATUS_DONE;
+        const int n = nx_port_live::format(text, sizeof text, s, snprintf);
+        assert(n > 0 && strstr(text, "st=-4 attached=unknown") && !strstr(text, "mismatch="));
+        char expected[80];
+        snprintf(expected, sizeof expected, " spmi=%08x apid=23 ppid=701 reg=04", status);
+        assert(strstr(text, expected));
+        assert(nx_port_live::format(text, n, s, snprintf) == -1 && !text[0]);
+    }
+    // Equal return codes and byte semantics with and without a status sink.
+    uint32_t failure = 0;
+    uint8_t byte = 0;
+    ch[BR_RDATA0 / 4] = 0x51;
+    assert(!br_read8_status(obs, &a, 23, 4, &byte, &failure) && byte == 0x51 && !failure);
+    assert(!br_wait(ch));
+    ch[BR_STATUS / 4] = 0x84;
+    assert(br_read8_status(obs, &a, 23, 4, &byte, &failure) == 1 && failure == 0x84 && byte == 0x51);
+    assert(br_wait(ch) == 1);
 }
 
 void live() {
@@ -353,6 +404,7 @@ int main() {
     output();
     openPort();
     repeater();
+    observerFailure();
     live();
     return 0;
 }

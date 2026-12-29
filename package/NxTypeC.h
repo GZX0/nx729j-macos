@@ -31,6 +31,9 @@ struct Status {
     bool ucsiValid = false;
     uint32_t ucsi = 0;
     nx_usb::SenseMismatch mismatch{};
+    int failedApid = -1;
+    uint32_t failedPpid = 0, failedStatus = 0;
+    uint8_t failedReg = 0;
 };
 
 // Linux v6.18 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c:47-59,
@@ -100,7 +103,10 @@ inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::Sens
     auto byte = [&](const Channel &ch, uint8_t reg, uint8_t &value) {
         if (!layout(arb) || !cc.port.valid(arb) || !cc.revision.valid(arb) || !rep.valid(arb)) return false;
         const int rc = read(ch.apid, reg, &value);
-        if (rc) out.state = rc == 1 ? "timeout" : "error";
+        if (rc) {
+            out.state = rc == 1 ? "timeout" : "error";
+            s.failedPpid = (ch.map >> 8) & 0xfff;
+        }
         return !rc;
     };
     out.state = "changed";
@@ -155,11 +161,30 @@ inline Status sample(const br_arbiter &arb, Read read) {
     nx_usb::SenseChannels channels{};
     uint8_t src = 0;
     nx_usb::SenseMismatch why{};
-    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why);
+    uint32_t failedPpid = 0;
+    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why, &failedPpid);
     auto result = decode(raw, src);
+    result.failedPpid = failedPpid;
     if (raw.state == -7) result.mismatch = why;
     if (result.attach == Status::Attached) inspectRepeater(result, arb, channels, observe);
     return result;
+}
+
+// EE0 interactive observer only. Use the validated channel's saved PPID
+// and the exact status from br_wait_status. Neither needs a second access.
+inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer) {
+    int failedApid = -1;
+    uint8_t failedReg = 0;
+    uint32_t failure = 0;
+    auto s = sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
+        const int rc = br_read8_status(observer, &arb, apid, reg, out, &failure);
+        if (rc) { failedApid = apid; failedReg = reg; }
+        return rc;
+    });
+    s.failedApid = failedApid;
+    s.failedReg = failedReg;
+    s.failedStatus = failure;
+    return s;
 }
 
 // Optional snapshots from qcom_ucsi_connection and sheng_dp_is_active.
@@ -264,12 +289,17 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
         buf[0] = 0;
         return -1;
     }
-    if (s.state == -7) {
+    if (s.state == -7 || s.failedApid >= 0) {
         const auto &m = s.mismatch;
         const unsigned room = capacity - unsigned(n);
-        const int extra = m.field ?
-            print(buf + n, room, " mismatch=%s untrusted=%02x/%02x", m.field, m.before, m.after) :
-            print(buf + n, room, " mismatch=unknown untrusted=na");
+        int extra;
+        if (s.state != -7)
+            extra = print(buf + n, room, " spmi=%08x apid=%d ppid=%03x reg=%02x",
+                          s.failedStatus, s.failedApid, s.failedPpid, unsigned(s.failedReg));
+        else if (m.field)
+            extra = print(buf + n, room, " mismatch=%s untrusted=%02x/%02x", m.field, m.before, m.after);
+        else
+            extra = print(buf + n, room, " mismatch=unknown untrusted=na");
         if (extra < 0 || unsigned(extra) >= room) {
             buf[0] = 0;
             return -1;

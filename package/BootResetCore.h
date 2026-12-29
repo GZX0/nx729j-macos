@@ -50,21 +50,34 @@ static inline int br_find(const struct br_arbiter *a, struct br_found *f) {
   }
   return f->apid < 0 ? 3 : 0;
 }
-static inline int br_wait(volatile uint32_t *base) {
+// Optional observer diagnostics use the failing poll itself. Never read
+// STATUS again after DONE or once the original poll budget expires.
+static inline int br_wait_status(volatile uint32_t *base, uint32_t *failure) {
+  uint32_t s = 0;
   for (unsigned n = 0; n < BR_POLLS; ++n) {
-    uint32_t s = base[BR_STATUS / 4];
-    if (s & BR_STATUS_DONE) return (s & BR_STATUS_ERRORS) ? 2 : 0;
+    s = base[BR_STATUS / 4];
+    if (s & BR_STATUS_DONE) {
+      if (!(s & BR_STATUS_ERRORS)) return 0;
+      if (failure) *failure = s;
+      return 2;
+    }
   }
+  if (failure) *failure = s;
   return 1;
 }
+static inline int br_wait(volatile uint32_t *base) { return br_wait_status(base, 0); }
 // One byte of the peripheral through the observer channel of this EE. obs/chn point at the channel bases (not the apid's channel).
-static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t *value) {
+static inline int br_read8_status(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr,
+                                  uint8_t *value, uint32_t *failure) {
   volatile uint32_t *ch = obs + (BR_OBS_EE_STRIDE * a->ee + BR_OBS_APID_STRIDE * (uint32_t)apid) / 4;
   ch[BR_CMD / 4] = br_cmd(BR_OP_EXT_READL, byte_addr, 0);
-  int rc = br_wait(ch);
+  int rc = br_wait_status(ch, failure);
   if (rc) return rc;
   *value = (uint8_t)ch[BR_RDATA0 / 4];
   return 0;
+}
+static inline int br_read8(volatile uint32_t *obs, const struct br_arbiter *a, int apid, uint8_t byte_addr, uint8_t *value) {
+  return br_read8_status(obs, a, apid, byte_addr, value, 0);
 }
 static inline int br_write8(volatile uint32_t *chn, int apid, uint8_t byte_addr, uint8_t value) {
   volatile uint32_t *ch = chn + (BR_CHNL_APID_STRIDE * (uint32_t)apid) / 4;

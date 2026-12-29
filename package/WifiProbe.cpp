@@ -2426,9 +2426,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
         port = nx_port_live::connectedSample([](uint32_t *generation, uint32_t *status) {
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
-            return nx_port_live::sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
-                return br_read8(observer.va, &arb, apid, reg, out);
-            });
+            return nx_port_live::sampleMapped(arb, observer.va);
         }, sheng_dp_is_active && sheng_dp_is_active());
     }
     release(observer);

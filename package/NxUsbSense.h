@@ -89,8 +89,10 @@ struct SenseChannels {
 // channels respectively. Reading does not require write ownership.
 template<class Read>
 [[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr,
-                              uint8_t *sourceStatus = nullptr, SenseMismatch *why = nullptr) {
+                              uint8_t *sourceStatus = nullptr, SenseMismatch *why = nullptr,
+                              uint32_t *failedPpid = nullptr) {
     using namespace sense_detail;
+    if (failedPpid) *failedPpid = 0;
     if (why) *why = {};
     if (sourceStatus) *sourceStatus = 0;
     Sense result{};
@@ -112,7 +114,10 @@ template<class Read>
     auto byte = [&](const Channel &channel, uint8_t offset, uint8_t &value) {
         if (!layout(a, why) || !channel.valid(a, why)) return false;
         const int error = read(channel.apid, offset, &value);
-        if (error) result.state = error == 1 ? -3 : -4;
+        if (error) {
+            result.state = error == 1 ? -3 : -4;
+            if (failedPpid) *failedPpid = (channel.map >> 8) & 0xfff;
+        }
         return !error;
     };
     auto identity = [&](const Channel &channel, uint32_t &kind) {
