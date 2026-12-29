@@ -277,7 +277,7 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
     const char *attach = s.attach == Status::Attached ? "yes" :
                          s.attach == Status::Detached ? "no" : "unknown";
     const auto evidence = ccReport(s);
-    const int n = print(buf, capacity,
+    int n = print(buf, capacity,
         "typec st=%d attached=%s cc=%s power=%s vbus=%s data=%s dp=%s ucsi=%u/%08x "
         "model=%04x kind=%04x sink=%02x sm=%02x misc=%02x peer=%s src=%02x "
         "eusb=%s rep=%04x/%02x/%02x/%02x/%02x ccmode=%s term=%s",
@@ -289,6 +289,19 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
         buf[0] = 0;
         return -1;
     }
+    // Linux qcom_pmic_typec_port.c defines USBIN_LT_LV, VSAFE0V,
+    // VSAFE5V in SM[7:5]. MISC[7] was set for both open CC and a PC
+    // on this board. Expose its raw value, never a moisture diagnosis.
+    if (s.state == 2) {
+        const unsigned room = capacity - unsigned(n);
+        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u",
+                                s.raw.sm & 0xe0u, (s.raw.misc >> 7) & 1u);
+        if (extra < 0 || unsigned(extra) >= room) {
+            buf[0] = 0;
+            return -1;
+        }
+        n += extra;
+    }
     if (s.state == -7 || s.failedApid >= 0) {
         const auto &m = s.mismatch;
         const unsigned room = capacity - unsigned(n);
@@ -296,7 +309,15 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
         if (s.state != -7)
             extra = print(buf + n, room, " spmi=%08x apid=%d ppid=%03x reg=%02x",
                           s.failedStatus, s.failedApid, s.failedPpid, unsigned(s.failedReg));
-        else if (m.field)
+        else if (m.smPair) {
+            // Preserve the strict full-byte mismatch. Even an unchanged
+            // high mask is not a validated voltage or attachment sample.
+            const unsigned changed = (m.before ^ m.after) & 0xe0u;
+            extra = print(buf + n, room,
+                          " mismatch=sm untrusted=%02x/%02x sm_e0_xor=%02x sm_low_only=%u untrusted_misc=%02x/%02x",
+                          m.before, m.after, changed, unsigned(!changed && m.before != m.after),
+                          unsigned(m.miscEnd1), unsigned(m.miscStart2));
+        } else if (m.field)
             extra = print(buf + n, room, " mismatch=%s untrusted=%02x/%02x", m.field, m.before, m.after);
         else
             extra = print(buf + n, room, " mismatch=unknown untrusted=na");

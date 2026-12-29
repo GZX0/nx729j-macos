@@ -16,6 +16,10 @@ struct Sense {
 struct SenseMismatch {
     const char *field = nullptr;
     uint32_t before = 0, after = 0;
+    // On an SM mismatch only: the prior pass's closing MISC and this
+    // pass's opening MISC. There is no closing read on the failed pass.
+    bool smPair = false;
+    uint8_t miscEnd1 = 0, miscStart2 = 0;
 };
 
 // Candidate indications for a diagnostic trace. Validate the exact
@@ -144,8 +148,12 @@ template<class Read>
             !byte(tc, 0x06, rp) || (pass && !same(why, "rp", sink, rp)) ||
             (sourceStatus && (before & 0x59) == 0x49 &&
              (!byte(tc, 0x08, rd) || (pass && !same(why, "src", source, rd)))) ||
-            !byte(tc, 0x0a, voltage) || (pass && !same(why, "sm", sm, voltage)) ||
-            !byte(tc, 0x0b, after) || !same(why, pass ? "misc-end2" : "misc-end1", before, after) ||
+            !byte(tc, 0x0a, voltage)) return result;
+        if (pass && sm != voltage) {
+            if (why) *why = {"sm", sm, voltage, true, misc, before};
+            return result;
+        }
+        if (!byte(tc, 0x0b, after) || !same(why, pass ? "misc-end2" : "misc-end1", before, after) ||
             !layout(a, why) || !rev.valid(a, why) || !tc.valid(a, why)) return result;
         sink = rp;
         source = rd;

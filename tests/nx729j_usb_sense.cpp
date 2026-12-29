@@ -70,14 +70,17 @@ static void mismatch() {
         assert(s.state == -7 && traced.calls == m.count && portSignal(s) == P::Unknown);
         assert(!s.sink && !s.sm && !s.misc && why.field && !strcmp(why.field, m.field));
         assert(why.before == m.first && why.after == m.second);
+        const bool sm = !strcmp(m.field, "sm");
+        assert(why.smPair == sm && why.miscEnd1 == (sm ? 0x29 : 0) && why.miscStart2 == why.miscEnd1);
     }
     for (int rc = 0; rc <= 2; ++rc) {
         Fixture f;
         if (rc) { f.change = 14; f.error = rc; }
-        why = {"stale", 1, 2};
+        why = {"stale", 1, 2, true, 0x82, 0x82};
         const auto s = f.sample(&why);
         assert(s.state == (rc ? (rc == 1 ? -3 : -4) : 2));
         assert(!why.field && !why.before && !why.after);
+        assert(!why.smPair && !why.miscEnd1 && !why.miscStart2);
     }
 }
 

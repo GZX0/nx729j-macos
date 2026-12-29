@@ -189,6 +189,7 @@ void output() {
     assert(strstr(text, "model=5147 kind=02ae sink=02 sm=19 misc=a9"));
     assert(strstr(text, "peer=rp-3 src=00 eusb=unknown"));
     assert(strstr(text, "ccmode=sink term=rp-3") && !strstr(text, "mismatch="));
+    assert(strstr(text, "sm_e0=00 misc_bit7_raw=1"));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
     assert(nx_port_live::format(nullptr, 0, s, snprintf) < 0);
@@ -199,6 +200,16 @@ void output() {
     assert(strstr(text, "ccmode=sink term=rp-3"));
     assert(nx_port_live::format(text, sizeof text, decode(otg, 0xc8), snprintf) > 0);
     assert(strstr(text, "data=unknown") && strstr(text, "ccmode=source term=rd-open"));
+    assert(strstr(text, "sm_e0=20 misc_bit7_raw=0"));
+    for (unsigned value = 0xa9; value <= 0xab; value += 2) {
+        r = pc;
+        r.misc = value;
+        r.sm = 0x39;
+        assert(nx_port_live::format(text, sizeof text, decode(r), snprintf) > 0);
+        assert(strstr(text, "sm_e0=20 misc_bit7_raw=1"));
+        assert(strstr(text, value == 0xa9 ? "cc=cc1" : "cc=cc2"));
+        assert(!strstr(text, "water=") && !strstr(text, "moisture="));
+    }
 }
 
 void rejected(Status s, const char *detail) {
@@ -211,6 +222,8 @@ void rejected(Status s, const char *detail) {
     assert(n > 0 && unsigned(n) == strlen(text));
     assert(strstr(text, "st=-7 attached=unknown cc=unknown power=unknown vbus=unknown data=unknown"));
     assert(strstr(text, "ccmode=unknown term=unknown") && strstr(text, detail));
+    assert(!strstr(text, "sm_e0=") && !strstr(text, "misc_bit7_raw="));
+    if (!s.mismatch.smPair) assert(!strstr(text, "untrusted_misc=") && !strstr(text, "sm_low_only="));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
 }
@@ -222,25 +235,31 @@ void openPort() {
     core[BR_FEATURES / 4] = 768;
     core[BR_APID_MAP / 4] = 0x170100;
     core[BR_APID_MAP / 4 + 767] = 0x1072b00;
-    // Open CC with saved orientation. Simulate a change in only the
-    // lower state-machine bits. Neither observation establishes a role.
-    for (unsigned move = 0; move <= 1; ++move) {
+    // Open CC with a saved orientation. Reject every change, including
+    // 0xc3 -> 0xc2, and distinguish changes affecting SM[7:5].
+    for (unsigned move = 0; move <= 255; ++move) {
         unsigned calls = 0;
         const auto s = sample(a, [&](int id, uint8_t offset, uint8_t *value) {
             constexpr uint8_t off[] = {4, 5, 4, 5, 11, 6, 10, 11};
             constexpr uint8_t bytes[] = {0x51, 0x47, 2, 0xae, 0x82, 0, 0xc3, 0x82};
             const unsigned slot = calls % 8;
             assert(calls < 16 && id == (slot < 2 ? 0 : 767) && offset == off[slot]);
-            *value = (move && calls == 14) ? 0xc2 : bytes[slot];
+            *value = uint8_t(bytes[slot] ^ (calls == 14 ? move : 0));
             ++calls;
             return 0;
         });
         if (move) {
             assert(calls == 15);
-            rejected(s, "mismatch=sm untrusted=c3/c2");
+            char detail[128];
+            snprintf(detail, sizeof detail, "mismatch=sm untrusted=c3/%02x sm_e0_xor=%02x "
+                     "sm_low_only=%u untrusted_misc=82/82", 0xc3u ^ move, move & 0xe0u, unsigned(move < 32));
+            rejected(s, detail);
         } else {
             assert(calls == 16 && s.state == 2 && !s.mismatch.field);
             assert(is(ccReport(s).mode, "open") && s.attach == Status::Unknown);
+            char text[512]{};
+            assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
+            assert(strstr(text, "sm_e0=c0 misc_bit7_raw=1") && !strstr(text, "sm_low_only="));
         }
     }
 }
@@ -349,6 +368,7 @@ void observerFailure() {
         ch[BR_STATUS / 4] = BR_STATUS_DONE;
         const int n = nx_port_live::format(text, sizeof text, s, snprintf);
         assert(n > 0 && strstr(text, "st=-4 attached=unknown") && !strstr(text, "mismatch="));
+        assert(!strstr(text, "sm_e0=") && !strstr(text, "misc_bit7_raw="));
         char expected[80];
         snprintf(expected, sizeof expected, " spmi=%08x apid=23 ppid=701 reg=04", status);
         assert(strstr(text, expected));
