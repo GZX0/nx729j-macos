@@ -1,6 +1,6 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -1969,6 +1969,75 @@
+@@ -1969,6 +1969,79 @@
    return 0;
  }
 
@@ -41,7 +41,11 @@
 +    if (routes != __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { break; }
 +    // Software-pended IPIs bypass the normal handler table.
 +    const bool ipi = gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + ARMCPU_SMP_SLOTS;
-+    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < 2) { break; } // IPCC + RSC
++    // Recheck capacity during partial registration as well as before
++    // handoff. Registered lines are independently checked for conflicts.
++    const uint32_t ids[] = {37U, 261U, 518U};
++    unsigned need = 0; for (const uint32_t id : ids) { need += !__atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE); }
++    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < need) { break; }
 +    const uint32_t word = 4 * (intid / 32), bit = 1U << (intid % 32);
 +    const uint32_t cfg = 0xc00 + 4 * (intid / 16), edge = 2U << (2 * (intid % 16));
 +    const uintptr_t base = gDist;

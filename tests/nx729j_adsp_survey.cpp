@@ -39,13 +39,14 @@ static uint32_t pdcVer, pdcCfg, pdcBank;
 static unsigned pdcReads, flipAt;
 static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
 static bool requestDuringAudit;
+static bool mockAttached;
 extern "C" int nx_battery_request(int);
 extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     assert(id == 37 || id == 261 || id == 518);
     ++auditCalls;
     if (requestDuringAudit) assert(nx_battery_request(1) == -EBUSY);
     if (irqFault == id) return -2;
-    *flags = 0x60;
+    *flags = mockAttached ? (id == 518 ? 0x73 : 0x63) : 0x60;
     if (irqConflict == id) *flags = 0x60 | 2;
     if (irqConflict == id + 1000) *flags = 0;
     *route = changedAt == auditCalls ? 1u : 0u;
@@ -91,6 +92,7 @@ uint32_t rd(const Window &w, uint64_t at) {
     return *reinterpret_cast<volatile uint32_t *>(w.va + at);
 }
 #define IOLog(...) do { ++logs; snprintf(logLine, sizeof logLine, __VA_ARGS__); } while (0)
+#include "NxWatchdogRoute.inc"
 
 using thread_t = void *;
 using wait_result_t = int;
@@ -184,7 +186,11 @@ bool PE_parse_boot_argn(const char *arg, char *, size_t) { assert(!strcmp(arg, "
 void note(const char *, const char *) { abort(); }
 void kickSmp2p() { assert(inject); }
 void kickAop(void *) { abort(); }
-bool attachIrqs() { assert(inject); return true; }
+bool attachIrqs() {
+    assert(inject && !mockAttached);
+    mockAttached = true;
+    return nxWatchdog.confirm(nx_adsp::Pdc6::decode(0x30200, 14), 0, 518, 0xa007);
+}
 int sendLoadState() { assert(inject); return 0; }
 int vote(uint32_t cx, uint32_t mx) {
     assert(inject && cx == 2 && mx == 3);
@@ -198,13 +204,23 @@ int loadSegments(Image &, uint64_t base, uint64_t) {
     return 0;
 }
 bool scm(unsigned command, unsigned, unsigned pas, unsigned, unsigned) {
-    assert(inject == 3 && command == QCOM_SCM_PAS_AUTH_AND_RESET && pas == kPasDtb && !resets);
+    assert(inject >= 3 && command == QCOM_SCM_PAS_AUTH_AND_RESET && pas == (resets ? kPasAdsp : kPasDtb));
+    if (resets) {
+        assert(resets == 1 && nxWatchdog.state() == nx_adsp::Watchdog::Starting);
+        if (inject == 4) assert(nxWatchdog.edge());
+        if (inject == 5) return false;
+    }
     ++resets;
     return true;
 }
 bool scmOk(bool ok) { return ok; }
-template<class F> bool waitUntil(uint32_t, F) { abort(); }
-void absolutetime_to_nanoseconds(uint64_t, uint64_t *) { abort(); }
+template<class F> bool waitUntil(uint32_t ms, F done) {
+    assert(ms == 5000 && !done() && nxWatchdog.state() == nx_adsp::Watchdog::AwaitReady);
+    if (inject == 6) assert(nxWatchdog.edge() && done());
+    gSlave = kReady;
+    return done();
+}
+void absolutetime_to_nanoseconds(uint64_t in, uint64_t *out) { *out = in; }
 void readCrashReason() { abort(); }
 bool startGlink() { abort(); }
 bool nxBatteryTimed() { abort(); }
@@ -369,6 +385,10 @@ void firmware(uint8_t *data, uint32_t base, bool relocatable) {
 constexpr unsigned lcx = 144, lmx = lcx + 24, levels = 144 + 128;
 void checkFixture() {
     fixture();
+    pdcVer = 0x30200;
+    pdcCfg = 14;
+    mockAttached = false;
+    nxWatchdog = {};
     rsc[0] = 0x30000;
     rsc[0xfc8 / 4] = 1; rsc[0xfcc / 4] = 0; rsc[0xd04 / 4] = 0;
     noMemory = missingDtb = failHash = false;
@@ -504,7 +524,7 @@ void activeChecks() {
             gSlave = 0;
         }
         assert(opens == 2 && !closes && gDtbImage.file == dtb && gAdspImage.file == dsp);
-        assert(!allocated && releases == maps && maps == (fault == 7 ? 0u : 1u));
+        assert(!allocated && releases == maps && maps == (fault == 7 ? 0u : fault ? 1u : 2u));
         if (!fault || fault >= 8) {
             assert(nx_adsp_preflight[0] == 2 && endpoints == 12);
             assert(gLcx.address == 0x30010 && gLmx.address == 0x30020);
@@ -525,10 +545,12 @@ void activeChecks() {
 void delayedDoorbells() {
     // Simulate READY/HANDOVER arriving while no event callback can run.
     // A stale gSlave==0 must never authorize the following PAS reset.
-    for (inject = 1; inject <= 3; ++inject) {
+    for (inject = 1; inject <= 7; ++inject) {
         checkFixture();
+        memset(native_adsp_stats, 0, sizeof native_adsp_stats);
         mode = 2;
         gP2p = {};
+        gSlave = 0;
         opens = closes = copies = resets = 0;
         native_adsp_stats[3] = -1;
         remoteValue = &smem[part + 12 + 9];
@@ -537,14 +559,24 @@ void delayedDoorbells() {
         aoss[5] = aoss[10] = aoss[11] = aoss[12] = 0xffff;
         aoss[13] = 0x100; aoss[14] = 0x40;
         allowAlloc = true;
-        assert(!start());
+        assert(start() == (inject == 7));
         allowAlloc = false;
+        if (inject >= 4) {
+            assert(copies == 2 && resets == (inject == 5 ? 1u : 2u));
+            assert(nxWatchdog.tripped() == (inject == 4 || inject == 6));
+            assert(nxWatchdog.allowClients() == (inject == 7));
+            assert(native_adsp_stats[0] == (inject == 7 ? StReady : inject == 6 ? -StDoorbells : -StStarted));
+            assert(native_adsp_stats[1] == (inject == 5 ? -3 : inject == 7 ? 0 : -EIO));
+            release(gDtbImage); release(gAdspImage);
+            continue;
+        }
         assert(!gSlave && !gP2p.in && !gP2p.negotiated && copies == inject - 1 && resets == unsigned(inject == 3));
         assert(native_adsp_stats[0] == -StSmp2p && native_adsp_stats[1] == -114);
         assert(uint32_t(native_adsp_stats[3]) == *remoteValue);
         release(gDtbImage); release(gAdspImage);
     }
     inject = 0;
+    gSlave = 0;
     // Absence is distinct from a malformed or truncated inherited item.
     for (unsigned fault = 0; fault < 11; ++fault) {
         checkFixture();
@@ -790,12 +822,25 @@ static void onlineProfile() {
         irqConflict = 0;
     }
     assert(maps==releases && !nxAuditBusy);
+    // Refuse a regressing route or inaccessible PDC before claiming Wi-Fi.
+    flipAt = 0;
+    pdcVer = 0x30200;
+    for (pdcCfg = 0; pdcCfg < 16; ++pdcCfg) {
+        if (pdcCfg == 14) continue;
+        const int expected = (pdcCfg & 1) && (pdcCfg & 7) != 7 ? -EIO : -ENOTSUP;
+        assert(nx_battery_request(1) == expected && !claims && nx_battery_request(0) == 1);
+    }
+    pdcCfg = 14;
+    changedAt = auditCalls + 6;
+    assert(nx_battery_request(1) == -EBUSY && !claims && nx_battery_request(0) == 1);
+    flipAt = pdcReads + 4;
+    assert(nx_battery_request(1) == -EBUSY && !claims && maps == releases);
     maps=releases=0;
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
-    assert(nx_battery_request(0) == 1 && releases == 1);
+    assert(nx_battery_request(0) == 1 && releases == 2);
     claimResult = 0;
-    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 2);
+    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 4);
     sheng_adsp_probe();
     assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 2 && routers == 1);
     // A failed launch following a successful handoff is terminal too.

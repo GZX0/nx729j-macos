@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Feed the board IRQ, RPMh and load_state code simulated MMIO and deadlines.
 #include <assert.h>
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 #include "NxAdspLayout.h"
@@ -15,6 +16,18 @@ constexpr unsigned irqEnable = 0xd00 / 4, irqStatus = 0xd04 / 4, irqClear = 0xd0
 constexpr unsigned slotWait = 0xfc0 / 4, control = 0xfc4 / 4, status = 0xfc8 / 4, enable = 0xfcc / 4;
 constexpr unsigned cmd0 = 0xfe0 / 4, cmd1 = 0xff8 / 4, complete = 1u << 16;
 struct Window {} gRsc, gIpcc, gSmemW, gAoss, gMutex;
+#if NX729J_ADSP
+constexpr unsigned kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
+static const Window *pdc;
+static unsigned pdcVersion, pdcConfig, pdcMaps, pdcFail, pdcChange;
+bool mapWindow(Window &w, uint64_t base, uint64_t size, unsigned flags) {
+    assert(!pdc && base == 0xb220000 && size == 0x2000 && flags == 3);
+    if (++pdcMaps == pdcFail) return false;
+    if (pdcMaps == pdcChange) pdcConfig ^= 8;
+    pdc = &w;
+    return true;
+}
+#endif
 uint32_t rsc[0x1000 / 4], mailbox[0x400 / 4];
 QcomRscLayout gLayout;
 QcomQmp gQmp;
@@ -39,6 +52,12 @@ static bool slotWrite(unsigned reg) {
 }
 
 uint32_t rd(const Window &w, uint64_t at) {
+#if NX729J_ADSP
+    if (&w == pdc) {
+        assert(at == 0x1000 || at == 0x128 || (pdcVersion < 0x30200 && at == 0x10));
+        return at == 0x1000 ? pdcVersion : at == 0x128 ? pdcConfig : 64;
+    }
+#endif
     if (&w == &gIpcc) { assert(at == QCOM_IPCC_RECV_ID); return ipccId; }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
     const unsigned reg = unsigned(at / 4);
@@ -91,7 +110,13 @@ unsigned smpKicks;
 void kickSmp2p() { ++smpKicks; }
 volatile uint8_t *item(uint16_t, uint32_t *) { abort(); }
 void release(int &) { ++releases; }
-void unmap(Window &) {}
+void unmap(Window &w) {
+#if NX729J_ADSP
+    if (&w == pdc) pdc = nullptr;
+#else
+    (void)w;
+#endif
+}
 void IOLog(const char *, ...) {}
 bool scmOk(bool success) { return success; }
 bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) {
@@ -99,26 +124,44 @@ bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) 
     stopped[shutdowns++] = pas;
     return pas != pasError;
 }
+static void (*irqCallback)(void *);
+static bool cleanupEdge, maskError;
 int maskSpi(uint32_t spi, bool mask) {
-    assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc));
-    masked |= spi == 32 + kSpiIpcc ? 1u : 2u;
+    assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc || spi == 518));
+    masked |= spi == 32 + kSpiIpcc ? 1u : spi == 518 ? 4u : 2u;
+    if (spi == 518) {
+        if (cleanupEdge) irqCallback(nullptr);
+        if (maskError) return -1;
+    }
     return 0;
 }
 auto armcpu_spi_mask = maskSpi;
 #if NX729J_ADSP
 unsigned blockedIrq, badAttach, badFlags;
+static unsigned installed, routeErrorId, routeErrorBits, wdogError;
+static bool attachEdge;
 int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
-    *flags = id == blockedIrq ? 0x22u : 0x20u;
+    const unsigned bit = id == 37 ? 1u : id == 261 ? 2u : 4u;
+    *flags = installed & bit ? (id == 518 ? 0x73 : 0x63) : id == blockedIrq ? 0x22u : 0x20u;
+    if ((installed & bit) && id == routeErrorId) *flags ^= routeErrorBits;
     *route = 0;
     return 0;
 }
 #endif
-int attach(uint32_t spi, bool, void (*)(void *), void *, uint32_t *flags, uint64_t *) {
+int attach(uint32_t spi, bool edge, void (*callback)(void *), void *, uint32_t *flags, uint64_t *) {
     ++attaches;
-    assert(spi == 32 + 229 || spi == 32 + 5);
+    assert(spi == 32 + 229 || spi == 32 + 5 || spi == 518);
+    assert(edge == (spi == 518) && callback);
 #if NX729J_ADSP
     assert(flags && !*flags);
-    *flags = spi == badAttach ? badFlags : 0xa003;
+    *flags = spi == badAttach ? badFlags : edge ? 0xa007 : 0xa003;
+    if (edge) {
+        assert(installed == 3);
+        if (wdogError) return int(wdogError);
+        irqCallback = callback;
+        if (attachEdge) callback(nullptr);
+    }
+    installed |= spi == 37 ? 1u : spi == 261 ? 2u : 4u;
 #else
     assert(!flags);
 #endif
@@ -186,6 +229,14 @@ void reset() {
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
     nxSmp2pPaused = nxClientPending = false;
+    assert(!pdc);
+    nxWdogAttached = attachEdge = cleanupEdge = maskError = false;
+    nxWatchdog = {};
+    installed = routeErrorId = routeErrorBits = wdogError = 0;
+    pdcMaps = pdcFail = pdcChange = 0;
+    pdcVersion = 0x30200;
+    pdcConfig = 14;
+    irqCallback = nullptr;
     interruptions = 0;
     nxVoteInFlight = nxRscAttached = nxIpccAttached = false;
     nxBlockedSpi = 0;
@@ -276,6 +327,7 @@ void smpEvents() {
         reset();
         assert(attachIrqs());
         qcom_smp2p_init_out(&remote, incoming, 2, 0);
+        if (stage >= StStarted) assert(nxWatchdog.beginStart() && nxWatchdog.started());
         qcom_smp2p_init_out(&gP2p, outgoing, 0, 2);
         gP2p.in = incoming;
         nxCompleted = native_adsp_stats[0] = stage;
@@ -303,6 +355,7 @@ void smpEvents() {
         assert(!qcom_smp2p_add_entry(&remote, "slave-kernel"));
         assert(qcom_smp2p_update(&remote, 0, kReady, kReady));
         assert(!nxClientEvents(kEvSmp2p) && gSlave == kReady && gP2p.seen_entries == 1);
+        assert(nxWatchdog.ready());
         nxCompleted = native_adsp_stats[0] = StChannel;
         uint32_t saved[QCOM_SMP2P_ITEM_BYTES / 4];
         memcpy(saved, incoming, sizeof saved);
@@ -338,6 +391,82 @@ void smpEvents() {
         assert(!nxClientEvents(kEvSmp2p) && clears == 1);
         assert(nxClientEvents(kEvSend));
     }
+}
+void watchdogChecks() {
+    using W = nx_adsp::Watchdog;
+    // No IRQ claim if inherited PDC state is ambiguous. If it changes
+    // during registration, mask only lines that we actually registered.
+    for (unsigned n = 1; n <= 4; ++n) {
+        for (unsigned type = 0; type < 2; ++type) {
+            reset();
+            (type ? pdcChange : pdcFail) = n;
+            assert(!attachIrqs() && !gIrq && !enables && attaches == n - 1);
+            assert(native_adsp_stats[1] == (type ? -ENOTSUP : -EIO));
+            nxStop();
+            assert(!pdc && masked == (1u << (n - 1)) - 1 && !writes && !shutdowns && !kicks);
+        }
+    }
+    for (unsigned id : nx_adsp::IrqSurvey::ids) {
+        for (unsigned bit = 1; bit <= 64; bit <<= 1) {
+            reset();
+            routeErrorId = id;
+            routeErrorBits = bit;
+            assert(!attachIrqs() && !enables && native_adsp_stats[1] == -EBUSY);
+            nxStop();
+            assert(masked == (id == 261 ? 1u : id == 37 ? 3u : 7u));
+        }
+    }
+    reset();
+    wdogError = 33;
+    assert(!attachIrqs() && attaches == 3 && !enables && native_adsp_stats[1] == 33);
+    nxStop();
+    assert(masked == 3 && !irqCallback);
+    reset();
+    badAttach = 518; badFlags = 0xa003;
+    assert(!attachIrqs() && !enables && nxWatchdog.state() == W::Rejected);
+    nxStop();
+    assert(masked == 7 && !writes);
+    badAttach = 0;
+    reset();
+    attachEdge = true;
+    assert(!attachIrqs() && !enables && nxWatchdog.state() == W::EarlyEdge);
+    nxStop();
+    assert(masked == 7 && !shutdowns && !writes);
+    for (unsigned n = 0; n < 4; ++n) {
+        reset();
+        assert(attachIrqs() && irqCallback && gIrq);
+        if (n >= 1) assert(nxWatchdog.beginStart());
+        if (n >= 2) assert(nxWatchdog.started());
+        if (n == 3) assert(nxWatchdog.ready());
+        nxCompleted = native_adsp_stats[0] = n == 0 ? StDoorbells : n == 3 ? StChannel : StStarted;
+        irqCallback(nullptr);
+        assert(gPending == kEvWdog && !writes && !shutdowns && !masked && !nxBlocked());
+        gPending = 0;
+        irqCallback(nullptr);
+        assert(!gPending);
+        assert(!nxClientEvents(kEvWdog | kEvSmp2p | kEvGlink | kEvSend));
+        assert(native_adsp_stats[0] == -StDoorbells && !gHandedOver && !writes && !nxClientPending);
+        ack = true;
+        nxStop();
+        assert(nxWatchdog.state() == (n == 0 ? W::EarlyEdge : W::Fault));
+        assert(masked == 7 && shutdowns == (n ? 2u : 0u) && clears == (n ? 1u : 0u));
+        if (n) assert(stopped[0] == kPasAdsp && stopped[1] == kPasDtb);
+    }
+    reset();
+    pdcVersion = 0x30100; pdcConfig = 6;
+    assert(attachIrqs());
+    cleanupEdge = true;
+    pasError = kPasAdsp;
+    nxCompleted = StChannel;
+    nxStop();
+    assert(nxWatchdog.state() == W::CleanupEdge && !gPending && shutdowns == 1 && !writes && !kicks);
+    reset();
+    assert(attachIrqs());
+    maskError = true;
+    nxStop();
+    assert(nxWatchdog.state() == W::Cleanup);
+    irqCallback(nullptr);
+    assert(nxWatchdog.state() == W::CleanupEdge && !gPending);
 }
 void recovery() {
     for (int last = StDoorbells; last <= StChannel; ++last) {
@@ -395,7 +524,7 @@ void recovery() {
     const unsigned before = batteryStops;
     nxStop();
     assert(batteryStops == before + 1);
-    assert(masked == 3 && releases == 2 && !gIrq && shutdowns == 2 && clears == 1 && kicks == 1);
+    assert(masked == 7 && releases == 2 && !gIrq && shutdowns == 2 && clears == 1 && kicks == 1);
 }
 #endif
 int main() {
@@ -505,6 +634,7 @@ int main() {
     }
     voteChecks();
     smpEvents();
+    watchdogChecks();
     recovery();
 #else
     assert(!mailbox[16] && gQmp.state == QcomQmpOpen);

@@ -115,7 +115,18 @@ int main() {
     gSpiUsed = ARMCPU_SPI_SLOTS; reject(518);
     gSpiUsed = ARMCPU_SPI_SLOTS + 1; reject(518);
     assert(!reads && !routes);
-    gSpiUsed = ARMCPU_SPI_SLOTS - 2; check(0);
+    gSpiUsed = ARMCPU_SPI_SLOTS - 2; reject(518);
+    gSpiUsed = ARMCPU_SPI_SLOTS - 3; check(0);
+    // The remaining capacity check follows registration of IPCC, then RSC.
+    for (unsigned i = 0; i < 3; ++i) {
+        const unsigned id = i == 0 ? 261 : i == 1 ? 37 : 518;
+        gSpi[gSpiUsed].id = id;
+        gSpiRoutes[id] = 1U << gSpiUsed;
+        ++gSpiUsed;
+        reads = routes = 0;
+        check(i == 2 ? 1 : 0);
+        if (i < 2) { ++gSpiUsed; reject(518); --gSpiUsed; }
+    }
 
     for (const auto &l : lines) {
         line = l;

@@ -201,9 +201,58 @@ void wake(uint32_t bits) {
     thread_wakeup((event_t)&gPending);
 }
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// ---- NX729J watchdog route, thread context only ----
+// Never reprogram a PDC trigger or clear a pending edge to pass admission.
+// Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
+int nxReadPdc6(nx_adsp::Pdc6 &pin, uint32_t &ver) {
+    using Pin = nx_adsp::Pdc6;
+    Window obs{};
+    pin = {};
+    ver = 0;
+    if (!mapWindow(obs, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
+        unmap(obs);
+        return -EIO;
+    }
+    ver = rd(obs, Pin::versionOffset);
+    if (ver >> 16 != 3) { unmap(obs); return -ENOTSUP; }
+    const bool legacy = ver < Pin::perPinEnable;
+    const uint32_t cfg = rd(obs, Pin::configOffset);
+    const uint32_t bank = legacy ? rd(obs, Pin::bankOffset) : 0;
+    const bool same = rd(obs, Pin::versionOffset) == ver && rd(obs, Pin::configOffset) == cfg &&
+                      (!legacy || rd(obs, Pin::bankOffset) == bank);
+    unmap(obs);
+    if (!same) return -EBUSY;
+    pin = Pin::decode(ver, cfg, bank);
+    return pin.trigger < 0 || pin.enabled < 0 ? -EIO : 0;
+}
+
+int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr) {
+    nx_adsp::IrqSurvey first{}, last{};
+    if (!first.scan(armcpu_nx_adsp_irq) || !first.matches(attached)) return -EBUSY;
+    nx_adsp::Pdc6 pin{};
+    uint32_t version = 0;
+    if (const int rc = nxReadPdc6(pin, version)) return rc;
+    if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last)) return -EBUSY;
+    if (pin.trigger != 6 || pin.enabled != 1) return -ENOTSUP;
+    if (result) *result = pin;
+    return 0;
+}
+nx_adsp::Watchdog nxWatchdog{};
+bool nxWatchdogOK() {
+    if (!nxWatchdog.tripped()) return true;
+    if (native_adsp_stats[0] >= 0) fail(StDoorbells, -EIO);
+    return false;
+}
+#endif
+
 // ---- interrupts: acknowledge, record, wake ----
 #if defined(NX729J_ADSP) && NX729J_ADSP
-bool nxIpccAttached, nxRscAttached;
+bool nxIpccAttached, nxRscAttached, nxWdogAttached;
+constexpr uint32_t kEvWdog = 32;
+void nxWatchdogIrq(void *) {
+    if (nxWatchdog.edge()) wake(kEvWdog);
+}
 uint32_t nxBlockedSpi;
 // A foreign source on a level SPI would immediately retrigger. Quiesce
 // our GIC route, without consuming or masking the other client's request.
@@ -699,6 +748,7 @@ bool nxSmp2pPaused, nxClientPending;
 #endif
 void serviceSmp2p() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdogOK()) return;
     // Preserve evidence of a live peer until nxCanLoad rejects the launch.
     // An intervening zero must not make the inherited DSP look idle again.
     const bool started = native_adsp_stats[0] >= StStarted;
@@ -718,6 +768,7 @@ void serviceSmp2p() {
         native_adsp_stats[3] = -1;
         return;
     }
+    if (!nxWatchdogOK()) return;
     if (ring > 0) kickSmp2p();
 #else
     if (qcom_smp2p_service(&gP2p, "slave-kernel", &value, &changed)) kickSmp2p();
@@ -733,7 +784,7 @@ void serviceSmp2p() {
 #endif
     if ((value & kHandover) && !gHandedOver) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
-        if (native_adsp_stats[0] < StStarted) return;
+        if (native_adsp_stats[0] < StStarted || !nxWatchdog.allowHandover()) return;
         if (const int rc = vote(0, 0)) {fail(StRails, rc); return;}
         gHandedOver = true;
 #else
@@ -748,10 +799,11 @@ void serviceSmp2p() {
 // update. Hold that work, including timer-driven sends, until a real
 // inbound doorbell confirms the original slot. Never retry in a busy loop.
 bool nxClientEvents(uint32_t bits) {
+    if (!nxWatchdogOK()) return false;
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
-    if (native_adsp_stats[0] < 0) return false;
+    if (native_adsp_stats[0] < 0 || !nxWatchdogOK()) return false;
     if (bits & (kEvGlink | kEvSend)) nxClientPending = true;
-    if (nxSmp2pPaused || !nxClientPending) return false;
+    if (nxSmp2pPaused || !nxClientPending || !nxWatchdog.allowClients()) return false;
     nxClientPending = false;
     return true;
 }
@@ -761,6 +813,9 @@ void applyClients();
 void pumpSends();
 void serviceGlink() {
     if (!gGlinkStarted) return;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdogOK() || !nxWatchdog.allowClients()) return;
+#endif
     if (!gGlink.rx.data) {
         uint32_t size = 0;
         if (volatile uint8_t *rx = item(kItemGlinkRx, &size)) qcom_glink_set_rx(&gGlink, rx, size);
@@ -768,14 +823,18 @@ void serviceGlink() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const auto before = gNxBattery.report.phase;
     gNxBattery.poll(gGlink, false);
+    if (!nxWatchdogOK()) return;
 #endif
     qcom_glink_poll(&gGlink);
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdogOK()) return;
     gNxBattery.poll(gGlink, true);
+    if (!nxWatchdogOK()) return;
     const auto &view = gNxBattery.report;
     if (before != view.phase)
         nxStoreBattery(nx_battery::Reading::capture(view));
     nxPortService();
+    if (!nxWatchdogOK()) return;
     if (before != view.phase) {
         IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
     }
@@ -821,15 +880,24 @@ template <typename F> bool waitUntil(uint32_t ms, F done) {
 
 // ---- client glue (DSP thread side) ----
 void clientState(void *context, QcomGlinkChannel *, int up) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdog.allowClients()) return;
+#endif
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
     if (c->client.state) c->client.state(c->context, up);
 }
 void clientReceive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdog.allowClients()) return;
+#endif
     ShengAdspChannel *c = static_cast<ShengAdspChannel *>(context);
     if (c->client.receive) c->client.receive(c->context, data, length);
 }
 void applyClients() {
     if (!gGlinkStarted) return;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdog.allowClients()) return;
+#endif
     const QcomGlinkClient glue = {clientState, clientReceive};
     IOLockLock(gClientLock);
     for (unsigned i = 0; i < gClientCount; ++i) {
@@ -863,6 +931,9 @@ void pumpSends() {
             Message *m = &c.queue[c.head];
             IOLockUnlock(gClientLock);
             // Only this thread takes messages off the queue, so m stays valid while the lock is dropped for the send.
+#if defined(NX729J_ADSP) && NX729J_ADSP
+            if (!nxWatchdogOK() || !nxWatchdog.allowClients()) return;
+#endif
             const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
             noteChannel(c, rc, m->length);
             if (rc != QcomGlinkOk) break;
@@ -894,7 +965,7 @@ bool attachIrqs() {
     int rc = 0;
     for (unsigned tries = 0;; ++tries) {  // the GIC driver may not have started yet (as ButtonProbe found)
 #if defined(NX729J_ADSP) && NX729J_ADSP
-        if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {fail(StDoorbells, -16); return false;}
+        if (const int check = nxCheckIrqs(0)) {fail(StDoorbells, check); return false;}
 #endif
         rc = armcpu_spi_attach(32 + kSpiIpcc, false, ipccIrq, nullptr, readback, nullptr);
         if (rc != kIOReturnNotReady || tries == 240) break;
@@ -909,6 +980,7 @@ bool attachIrqs() {
     if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
     observed = 0;
     if (!nxDoorbellsAvailable()) return false;
+    if (const int check = nxCheckIrqs(2)) {fail(StDoorbells, check); return false;}
 #endif
     rc = armcpu_spi_attach(32 + kSpiRsc, false, rscIrq, nullptr, readback, nullptr);
     if (rc) {
@@ -922,6 +994,18 @@ bool attachIrqs() {
     nxRscAttached = true;
     if ((observed & ~0xff00u) != 3u) {fail(StDoorbells, -5); return false;}
     if (nxBlocked()) {fail(StDoorbells, -16); return false;}
+    if (const int check = nxCheckIrqs(3)) {fail(StDoorbells, check); return false;}
+    using Pin = nx_adsp::Pdc6;
+    observed = 0;
+    rc = armcpu_spi_attach(Pin::intid, true, nxWatchdogIrq, nullptr, readback, nullptr);
+    nxWdogAttached = !rc;
+    nx_adsp::Pdc6 pin{};
+    const int check = rc ? rc : nxCheckIrqs(7, &pin);
+    if (!nxWatchdog.confirm(pin, check, Pin::intid, observed)) {
+        fail(StDoorbells, check ? check : -EIO);
+        return false;
+    }
+    if (!nxWatchdogOK() || !nxDoorbellsAvailable()) return false;
 #endif
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
@@ -1004,10 +1088,11 @@ bool nxPrepareStart() {
     if (!nxCanLoad() || !nxDoorbellsAvailable()) return false;
     // Both isolated and deferred profiles reach this point. An earlier
     // observation before loading the firmware cannot reserve the SPI.
-    if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {fail(StDoorbells, -16); return false;}
+    if (const int rc = nxCheckIrqs(0)) {fail(StDoorbells, rc); return false;}
     return true;
 }
 bool nxCanLoad() {
+    if (!nxWatchdogOK()) return false;
     if (nxBlocked()) {fail(StDoorbells, -16); return false;}
     // A vote defers doorbells, and both image copies run synchronously.
     // Read the live inbound item even if no interrupt was serviced. Never
@@ -1043,9 +1128,12 @@ int nxReleasePower() {
     return 0;
 }
 void nxStop() {
+    nxWatchdog.beginCleanup();
+    const int masked = nxWdogAttached ? armcpu_spi_mask(nx_adsp::Pdc6::intid, true) : 0;
     nxBatteryStopped();
     gGlinkStarted = false;
     const int rc = nxReleasePower();
+    if (!masked) nxWatchdog.retire();
     // The platform registers handlers for the life of the kernel. Keep
     // their MMIO alive for a racing dispatch even after masking the SPI.
     if (nxRscAttached) (void)armcpu_spi_mask(32 + kSpiRsc, true);
@@ -1056,9 +1144,9 @@ void nxStop() {
     gSmem = {}; gPart = {};
     unmap(gMutex); unmap(gAoss); unmap(gSmemW);
     release(gDtbImage); release(gAdspImage);
-    IOLog("NXADSP exit stage=%d err=%d last=%d cleanup=%d spi=%u\n",
+    IOLog("NXADSP exit stage=%d err=%d last=%d cleanup=%d spi=%u watchdog=%u mask=%d\n",
           native_adsp_stats[0], native_adsp_stats[1], nxCompleted, rc,
-          __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE));
+          __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE), unsigned(nxWatchdog.state()), masked);
 }
 #endif
 
@@ -1152,6 +1240,8 @@ bool start() {
     stage(StLoaded);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (!nxCanLoad()) return false;
+    if (const int check = nxCheckIrqs(7)) {fail(StDoorbells, check); return false;}
+    if (!nxWatchdog.beginStart()) {fail(StDoorbells, -EIO); return false;}
 #endif
     const uint64_t began = mach_absolute_time();
     if (!scmOk(scm(QCOM_SCM_PAS_AUTH_AND_RESET, qcom_scm_args(1, 0, 0, 0), kPasAdsp, 0, 0))) {
@@ -1159,7 +1249,12 @@ bool start() {
     }
     stage(StStarted);
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0 || native_adsp_stats[0] < 0;});
+    // Record PAS success before looking at an IRQ concurrent with reset.
+    // Otherwise rollback could drop the rails beneath a running image.
+    if (!nxWatchdog.started()) {fail(StStarted, -EIO); return false;}
+    const bool ready = waitUntil(5000, [] {
+        return nxWatchdog.tripped() || (gSlave & (kReady | kFatal)) != 0 || native_adsp_stats[0] < 0;
+    });
 #else
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
 #endif
@@ -1167,12 +1262,15 @@ bool start() {
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     native_adsp_stats[8] = (int32_t)(ns / 1000000);
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (native_adsp_stats[0] < 0) return false;
+    if (native_adsp_stats[0] < 0 || !nxWatchdogOK()) return false;
 #endif
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
         return loadFailed(StReady, ready ? -5 : -60);
     }
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdog.ready()) {fail(StReady, -EIO); return false;}
+#endif
     release(dtb);
     release(adsp);  // the metadata may go once the images are authenticated
     stage(StReady);
@@ -1181,6 +1279,7 @@ bool start() {
 
 bool startGlink() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxWatchdogOK() || !nxWatchdog.allowClients()) return false;
     volatile uint8_t *desc = nullptr, *txf = nullptr;
     uint32_t size = 0;
     int rc = nxOutputItem(kItemGlinkDesc, 32, desc);
@@ -1634,9 +1733,9 @@ extern "C" int nx_battery_request(int start) {
     }
     // Discard a previous diagnostic snapshot. Refuse a busy or hidden
     // line before sealing the other clients' power requests.
-    if (!nx_adsp::IrqSurvey::available(armcpu_nx_adsp_irq)) {
+    if (const int irq = nxCheckIrqs(0)) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
-        return -EBUSY;
+        return irq;
     }
     const int claim = nx_wifi_adsp_claim();
     if (claim) {

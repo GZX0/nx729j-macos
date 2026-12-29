@@ -43,6 +43,21 @@ struct IrqSurvey {
         return bits;
     }
     bool clear() const { return valid && !unknown() && !conflict(); }
+    // While attaching the driver, retain the same admission conditions
+    // for unclaimed lines. Our installed lines must be enabled on the
+    // boot CPU with the expected trigger and no pending/active IRQ.
+    bool matches(unsigned attached) const {
+        if (!valid || unknown() || (attached & ~7u)) return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!(attached & (1u << i))) {
+                if (flags[i] & (Registered | Enabled | Pending | Active)) return false;
+                continue;
+            }
+            const unsigned expected = Group1 | Boot | Registered | Enabled | (i == 2 ? unsigned(Edge) : 0u);
+            if (flags[i] != expected) return false;
+        }
+        return true;
+    }
     template<class Read> static bool available(Read read) {
         IrqSurvey s{};
         return s.scan(read) && s.clear();

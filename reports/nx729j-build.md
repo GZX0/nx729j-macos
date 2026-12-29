@@ -230,7 +230,11 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 [ADSP 电源事务](../package/AdspProbe.cpp)只使用 TCS1。原来的三项只读调查保持原范围，全 1 回读改报未知。实际发起事务前，还要求控制位、等待掩码、命令使能和本槽中断均已清空。核对两条供电请求的地址、数据和命令，再发触发信号。完成时先核对本槽中断、两条命令完成位和掩码，依次撤销触发和活动状态，清除本槽命令和等待掩码，最后仅确认自己的中断。遇到回读失败、其他中断抢占或超时，禁止重用未完成的事务。参见 [Linux RPMh RSC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c) 和[模拟丢写测试](../tests/nx729j_adsp_power.cpp)。真实硬件的寄存器回读尚未核验。
 
-[看门狗模型](../package/NxAdspWatchdog.h)按 [Linux PDC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 的 3.2 版本分界解码使能位。已模拟启动前、运行期间和清理时的事件竞争。当前真机没有映射 PDC 或挂接看门狗中断，资源清单仍报告 `pdc6=unchecked`。新源码的独立查询仅读取配置，不改变触发极性。
+[看门狗](../package/NxAdspWatchdog.h)按 [Linux PDC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 的 3.2 版本分界解码使能位。已经接入[启动线程](../package/AdspProbe.cpp)，尚未上机。当前日常配置 `adsp=0` 不会挂接中断。独立查询仅读取配置，不改变触发极性。
+
+早前真机读到 PDC 3.0、触发位 4、使能位 0。当前准入会拒绝该组合。3.0 需要保护与其他 31 路共用的使能字。Linux 在屏蔽父中断后修改类型并清除可能出现的伪边沿。没有引脚和共享字的独占交接时，不写 PDC 或清除任何边沿。
+
+看门狗中断只锁存一次故障并唤醒线程。若复位成功与中断同时发生，先登记已启动的镜像，再执行逆序停止。故障优先于 SMP2P 就绪、供电交接和 GLINK 客户端。退出时屏蔽自己注册的中断，清理期间的边沿不作为停止确认。已模拟注册期间中断、同批就绪与故障、退出时屏蔽失败、认证和关停失败。
 
 ### 下一版按需硬件查询
 
@@ -247,7 +251,7 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 [离线核对](../scripts/nx729j-adsp-irqs.py)在 HyperOS4 的 7 份基础设备树均确认应用处理器使用 DRV2，基址为 `0x17a20000`，TCS 偏移 `0xd00`，中断为 SPI 5。ADSP 的 `xo` 和 PCIe0 的 `pcie_ref_clk_src` 指向同一 RPMh 时钟 0。两个供电请求分别指向 `lcx.lvl`、`lmx.lvl`，请求均为 0x180。静态设备树不能给出运行时的其他使用者或供电档位。
 
-[中断检查](../patches/nx729j-armcpu.patch)的 `conflict`、`unknown` 从低到高分别表示 GIC 37、261、518。已注册、已使能、待处理或正在服务时标为冲突。无法确认 Group 1 时标为未知。注册表空位不足两路、系统处于休眠切换或读数改变时拒绝检查。启动线程会在固件等待后和注册前重读，再核对已注册两路的电平模式和使能位。快照没有预留中断。PDC6 的 `type_bits=6 enable_bit=1` 仅说明回读符合上升沿配置，看门狗处理尚未接入。零值也可能是访问受限。
+[中断检查](../patches/nx729j-armcpu.patch)的 `conflict`、`unknown` 从低到高分别表示 GIC 37、261、518。已注册、已使能、待处理或正在服务时标为冲突。无法确认 Group 1 时标为未知。初始要求三个注册空位，每装好一路递减。系统处于休眠切换或读数改变时拒绝检查。交接 Wi-Fi 之前和固件等待后分别双读 PDC6，要求 `type_bits=6 enable_bit=1`。每次注册前后和 ADSP 复位前都复核 GIC，已取得的线路必须已使能、指向启动核心，RSC 和 IPCC 采用电平模式，看门狗采用边沿模式。快照没有预留中断。零值也可能是访问受限。
 
 [共享请求模型](../package/NxAdspBandwidth.h)按 [Linux 时钟](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/clk-rpmh.c)合并普通和仅活动时钟请求，按[电源域](https://github.com/torvalds/linux/blob/v6.18/drivers/pmdomain/qcom/rpmhpd.c)保留其他用户的供电下限。模拟交接或退出时，若缺少任一相关基线，返回 −3 并丢弃整组结果。该模型没有接入硬件写入。实际基线、PDC6 继承状态、带宽及异常恢复仍需确认。不要依据 `applied=0` 的预览启动 DSP。
 

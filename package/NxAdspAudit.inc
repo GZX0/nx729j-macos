@@ -37,26 +37,12 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     if (!first.scan(armcpu_nx_adsp_irq)) return -EBUSY;
     Window obs{};
     if (pdcOnly) {
-        using Pin = nx_adsp::Pdc6;
         if ((first.unknown() | first.conflict()) & 4u) return -EBUSY;
-        if (!mapWindow(obs, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
-            unmap(obs);
-            return -EIO;
-        }
-        // Only v3 has been reviewed here. Do not infer the layout from
-        // a default-zero or an inaccessible version register.
-        const uint32_t ver = rd(obs, Pin::versionOffset);
-        if (ver >> 16 != 3) { unmap(obs); return -ENOTSUP; }
-        const bool legacy = ver < Pin::perPinEnable;
-        const uint32_t cfg = rd(obs, Pin::configOffset);
-        const uint32_t bank = legacy ? rd(obs, Pin::bankOffset) : 0;
-        const bool same = rd(obs, Pin::versionOffset) == ver && rd(obs, Pin::configOffset) == cfg &&
-                          (!legacy || rd(obs, Pin::bankOffset) == bank);
-        unmap(obs);
-        if (!same || !last.scan(armcpu_nx_adsp_irq) || !first.same(last) || native_adsp_stats[0] ||
+        nx_adsp::Pdc6 pin{};
+        uint32_t ver = 0;
+        if (const int rc = nxReadPdc6(pin, ver)) return rc;
+        if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last) || native_adsp_stats[0] ||
             gate != __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)) return -EBUSY;
-        const auto pin = Pin::decode(ver, cfg, bank);
-        if (pin.trigger < 0 || pin.enabled < 0) return -EIO;
         // Even a valid readback cannot rule out read-as-zero registers.
         // Do not export the other 31 pins in a legacy enable word.
         const int n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x applied=0",

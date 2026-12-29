@@ -43,6 +43,10 @@ public:
     };
 
     State state() const { return State(__atomic_load_n(&word, __ATOMIC_ACQUIRE)); }
+    bool tripped() const {
+        const State s = state();
+        return s == EarlyEdge || s == Fault;
+    }
     bool confirm(const Pdc6 &pdc, int attachResult, unsigned id, uint32_t flags) {
         if (attachResult || !pdc.matches(id, flags)) {
             advance(Unchecked, Rejected);

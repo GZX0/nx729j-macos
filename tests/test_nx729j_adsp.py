@@ -73,6 +73,8 @@ class Adsp(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             # Use the actual board entry, mode dispatch and survey against
             # synthetic mappings and the production SMEM/SMP2P parsers.
+            (Path(folder) / "NxWatchdogRoute.inc").write_text(
+                block("// ---- NX729J watchdog route", "\n#endif"), encoding="utf-8")
             parts = (block("int allocItem(", "void readCrashReason("),
                      block("int survey()", "void service(uint32_t bits);"),
                      block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
@@ -130,7 +132,7 @@ class Adsp(unittest.TestCase):
             return source[start:source.index(end, start)]
 
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
-            parts = (block("// ---- interrupts: acknowledge", "// Waits for an event"),
+            parts = ("#if NX729J_ADSP", block("// ---- NX729J watchdog route", "// Waits for an event"),
                      "#if NX729J_ADSP", block("constexpr unsigned kNxTcs =", "// adsp=1 uses only inherited"), "#endif",
                      block("QcomRpmhResource gLcx,", "// ---- secure world calls ----"),
                      block("// ---- events ----", "void applyClients();"),
