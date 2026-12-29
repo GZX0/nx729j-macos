@@ -98,6 +98,34 @@ class RetailSensors(unittest.TestCase):
             with self.subTest(amp=off), self.assertRaises(ValueError):
                 D["check_tfa"](bytes(data))
 
+    def test_catalog(self):
+        with IMAGE.open("rb") as stream:
+            files = D["Vendor"](D["Sparse"](stream)).sensors()
+        self.assertEqual(len(files), 67)
+        packs = D["sensor_packs"](dict(reversed(list(files.items()))))
+        self.assertEqual({soc:len(data) for soc, data in packs.items()}, {519:131415, 536:128209})
+        for soc, pack in packs.items():
+            selected, offset = {}, 0
+            while offset < len(pack):
+                end = pack.index(b"\0", offset)
+                name = pack[offset:end].decode("ascii")
+                size, = struct.unpack_from("<I", pack, end+1)
+                self.assertNotIn(name, selected)
+                offset = end+5+size
+                selected[name] = pack[end+5:offset]
+                self.assertEqual(selected[name], files[name])
+            self.assertEqual(offset, len(pack))
+            self.assertEqual("kailua_akmlib.json" in selected, soc == 519)
+            self.assertNotIn("kailua_dynamic_sensors_template.json", selected)
+            self.assertEqual(len(selected), 52 if soc == 519 else 51)
+            self.assertTrue(set(D["REQUIRED"]) <= selected.keys())
+        for name, data in files.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                D["sensor_packs"]({**files, name: data[:-1]+bytes([data[-1]^1])})
+        for name in ("../soc.json", "backup.json", "sns_reg_config\x00"):
+            with self.assertRaises(ValueError):
+                D["sensor_packs"]({name if k=="sns_reg_config" else k:v for k,v in files.items()})
+
     def test_profile_conclusions(self):
         p = D["parse_profiles"](self.files)
         self.assertEqual(p["checked_files"], 11)
@@ -114,6 +142,8 @@ class RetailSensors(unittest.TestCase):
     @unittest.skipUnless(MODEM.is_file(), "requires local HyperOS4 modem.img")
     def test_protection_domains(self):
         p = D["audit_images"](IMAGE, MODEM)
+        self.assertEqual(p["catalog"], {"verified_json":66, "version":31,
+                                         "mtp_json_by_soc":{"519":51,"536":50}, "applied":False})
         self.assertEqual(p["listeners"], ["sscrpcd sensorspd", "sensors.qti"])
         self.assertEqual(p["domains"]["msm/adsp/sensor_pd"], {"instance":74, "services":["tms/servreg"]})
         files = D["read_domains"](MODEM)

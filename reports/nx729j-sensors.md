@@ -69,7 +69,7 @@ SSH 工具同时支持旧格式。新格式逐一对照有效位、每组最高�
 使用机主提供的 RM8Pro_HyperOS4_Release，运行 `python scripts/nx729j-io-wiring.py <目录> --sensors`。需要 Python 的 lz4 模块和原有的 UniXNU 设备树解析器。[读取器](../scripts/nx729j_vendor.py)只打开本机文件，不挂载镜像，不访问手机，不导出校准数据。不支持的镜像格式直接报错。
 
 - 7 个基础 DTB 和 29 个覆盖层中，红魔专用开关和风扇同时出现在索引 14。该覆盖层为 Kalama MTP，板号 0x10008，SoC 选择器包含 519 和 536 的 v1、v2。不能把其他基础树支持的全部 SoC 号都当成这台手机。
-- vendor_a 的 /etc/sensors/config 共有 66 个 JSON。注册配置版本为 31。逐一读取这 66 个文件及 sns_reg_config，与独立读取结果相同。持续检查复核其中 11 个相关文件，包含两个 MTP 特有配置和默认服务选择器，不使用小米设备的 persist。
+- vendor_a 的 /etc/sensors/config 共有 66 个 JSON。注册配置版本为 31。核对全部 66 个文件及 sns_reg_config 的组合摘要，并额外检查 11 个核心文件的字段，包含两个 MTP 特有配置和默认服务选择器，不使用小米设备的 persist。
 - 表中总线号和中断号属于传感器子系统。不能据此在应用处理器上申请同号 GPIO、GIC 或 I²C。方向为供应商配置中的安装方向。收到已经转换到设备坐标系的样本时不得再次翻转。
 - `--sensors` 同时核对 vendor_a 里 `sscrpcd sensorspd` 与 `sensors.qti` 的启动声明和程序条目，及 modem.img 的六份服务声明。未执行 Android 程序。换安装包后需重验。手机上的分区内容仍以实机为准。
 
@@ -187,7 +187,23 @@ sudo sh nx729j-sensors.sh read light proximity accel
 
 同机 [Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)提供了 ADSP 和外设连线依据。传感器识别另需高通 sensor_pd 和 SSC。对照本地 OnePlus Pad 2 Pro 的 Sm8750Sensors、平板 ShengAls 与红魔 ROM，仅复用协议。没有把其他机型的供电、GPIO、注册表、亮度曲线和校准表移到红魔。
 
-原厂通过 fastrpcglink-apps-dsp 通道访问 ADSP，设备树声明传感器保护域恢复支持。7 份基础树都声明 5 组 adsprpc-smd 客户端。第一组使用 0x1003/0x80 和 0x1063/0，后四组的 ID 依次递增。IOVA 池为 0x60000000 起、长 0x98000000。这个范围与其他设备各自的 IOVA 空间可以重叠，不能作为物理地址或独占权证明。节点 cb10 至 cb14 的编号也不能视为已分配的 SMMU 硬件上下文。后续需要确认服务实例、专属映射和本机的只读注册表来源。
+原厂通过 fastrpcglink-apps-dsp 通道访问 ADSP，设备树声明传感器保护域恢复支持。7 份基础树都声明 5 组 adsprpc-smd 客户端。第一组使用 0x1003/0x80 和 0x1063/0，后四组的 ID 依次递增。IOVA 池为 0x60000000 起、长 0x98000000。这个范围与其他设备各自的 IOVA 空间可以重叠，不能作为物理地址或独占权证明。节点 cb10 至 cb14 的编号也不能视为已分配的 SMMU 硬件上下文。后续需要确认服务实例、专属映射和手机本地配置的提供方式。
+
+## 只读配置文件
+
+[主机文件层](../package/NxSensorFiles.h)按完整平台字段选择配置。旧平板的 QRD、版本 14 及固定 SoC 修订不参与。脚本从机主提供的安装包读取原文件，按文件名排序，逐项拼接文件名、NUL、小端长度和原始字节。原始目录和两个候选分别校验 SHA-256。内容仅在本机内存中处理，仓库和内核镜像不含安装包的配置内容。
+
+| 候选 | 配置 JSON 数量 | 加上 sns_reg_config 和索引后的字节 |
+| --- | --- | --- |
+| 全目录 | 66 | 152916 |
+| MTP 519 | 51 | 131415 |
+| MTP 536 | 50 | 128209 |
+
+空配置条件的四个通用文件保留。其余文件的硬件平台和 SoC 编号须同时匹配。两个候选唯一的差别是 `kailua_akmlib.json` 只匹配 519。这不能单独确认磁力计的型号。
+
+只提供六个 `/sys/devices/soc0/` 选择字段、原始 `/vendor/etc/sensors/sns_reg_config` 和 `/vendor/etc/sensors/config` 下完全匹配的文件。版本 31 文件保留原来的输出和属性路径，实际不向这些路径提供访问。拒绝写入、搜索环境、校准数据、持久分区和路径别名。若 DSP 依赖写入配置才能继续，这一条路径会明确失败。域离线或平台变化后撤销句柄，必须重新加载匹配的目录。
+
+[FastRPC 主机测试](../tests/test_nx729j_sensor_files.py)用同一套反向调用分发函数测试四种 SoC 与修订组合、两种只读打开、逐文件分段比对、目录枚举、文件结束、关闭、拒绝修改和域断开。输出目录由只读回调提供。测试没有提交到 GLINK、接触 SMMU 或启动监听线程。
 
 ## 传感器 FastRPC 通道
 

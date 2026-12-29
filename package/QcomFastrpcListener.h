@@ -47,7 +47,7 @@ typedef struct {
     uint8_t  used;
     uint8_t  writable;
     uint8_t  dirty;
-    uint8_t  _pad;
+    uint8_t  eof;
     uint8_t *data;
     uint32_t len;
     uint32_t cap;
@@ -223,6 +223,7 @@ static inline int32_t qcom_flis_open_file(QcomFastrpcListener *l, const char *na
     const int ok = (!trunc && l->read_cb && l->read_cb(l->cb_ctx, name, &buf, &len) == 0);
     if (!ok && is_write) {
         l->files[slot].used = 1u;
+        l->files[slot].eof = 0u;
         l->files[slot].writable = 1u;
         l->files[slot].dirty = 0u;
         l->files[slot].data = NULL;
@@ -245,6 +246,7 @@ static inline int32_t qcom_flis_open_file(QcomFastrpcListener *l, const char *na
     }
 
     l->files[slot].used = 1u;
+    l->files[slot].eof = 0u;
     l->files[slot].writable = (uint8_t)is_write;
     l->files[slot].dirty = 0u;
     l->files[slot].data = buf;
@@ -259,12 +261,26 @@ static inline int32_t qcom_flis_open_file(QcomFastrpcListener *l, const char *na
     return FLIS_AEE_SUCCESS;
 }
 
-static inline int32_t qcom_flis_dispatch(
+/* Only direct, canonical file requests in the optional read-only view. No
+ * implicit search path, directory mutation, writable handles or DSP logs.
+ * The original dispatcher below retains its existing mode and ABI. */
+static inline int qcom_flis_ro_string(const FlisArg *a)
+{
+    if (!qcom_flis_is_cstr(a) || a->len < 2u || a->len > 160u) return 0;
+    for (uint32_t i = 0; i + 1u < a->len; ++i)
+        if (a->pv[i] < 0x20u || a->pv[i] > 0x7eu) return 0;
+    return 1;
+}
+
+static inline int32_t qcom_flis_dispatch_policy(
     QcomFastrpcListener *l, uint8_t *heap_va,
     uint32_t handle, uint32_t sc, uint32_t in_req_len,
-    uint32_t *out_prev_len)
+    uint32_t *out_prev_len, int read_only)
 {
+    if (!out_prev_len) return FLIS_AEE_EBADPARM;
     *out_prev_len = 0u;
+    if (!l || !heap_va || (read_only && (l->write_cb || l->log_cb || (sc & 0xe00000ffu))))
+        return FLIS_AEE_EBADPARM;
     const uint32_t mid     = (sc >> 24) & 0x1fu;
     const uint32_t inbufs  = (sc >> 16) & 0xffu;
     const uint32_t outbufs = (sc >> 8)  & 0xffu;
@@ -284,7 +300,7 @@ static inline int32_t qcom_flis_dispatch(
         args[i].len = blen;
         if (blen > 0u) {
             cur = (cur + 7u) & ~7u;
-            if (cur + blen > in_req_len) return FLIS_AEE_EBADPARM;
+            if (cur > in_req_len || blen > in_req_len - cur) return FLIS_AEE_EBADPARM;
             args[i].pv = in_base + cur;
             cur += blen;
         }
@@ -293,6 +309,28 @@ static inline int32_t qcom_flis_dispatch(
         if (cur + 4u > in_req_len) return FLIS_AEE_EBADPARM;
         args[inbufs + j].len = qcom_flis_r32(in_base + cur);
         cur += 4u;
+    }
+
+    if (read_only) {
+        if (cur != in_req_len) return FLIS_AEE_EBADPARM;
+        if (handle == FLIS_H_APPS_STD) {
+            if (mid == 0u || mid == 19u) {
+                const uint32_t p = mid == 0u ? 1u : 3u;
+                if (inbufs != p + 2u || !qcom_flis_ro_string(&args[p]) ||
+                    !qcom_flis_ro_string(&args[p + 1u])) return FLIS_AEE_EBADPARM;
+                const char *mode = (const char *)args[p + 1u].pv;
+                if (!qcom_flis_streq(mode, "r") && !qcom_flis_streq(mode, "rb")) return FLIS_AEE_EFILE;
+            } else if (mid == 22u || mid == 26u || mid == 31u) {
+                if (mid == 31u && (inbufs < 1u || args[0].len < 4u || qcom_flis_r32(args[0].pv) != 31u))
+                    return FLIS_AEE_EUNSUP;
+                if (inbufs != 2u || !qcom_flis_ro_string(&args[1])) return FLIS_AEE_EBADPARM;
+            } else if (mid != 3u && mid != 4u && mid != 8u && mid != 9u && mid != 10u &&
+                       mid != 11u && mid != 12u && mid != 13u && mid != 20u && mid != 27u && mid != 28u)
+                return FLIS_AEE_EUNSUP;
+        } else if (handle != FLIS_H_REMOTECTL || mid > 1u ||
+                   (!mid && (inbufs != 2u || !qcom_flis_ro_string(&args[1]) ||
+                             !qcom_flis_streq((const char *)args[1].pv, "apps_std"))))
+            return FLIS_AEE_EUNSUP;
     }
 
     uint8_t *out_base = heap_va + FLIS_PREV_OFF;
@@ -304,7 +342,7 @@ static inline int32_t qcom_flis_dispatch(
         ocs += 4u;
         if (blen > 0u) {
             ocs = (ocs + 7u) & ~7u;
-            if (ocs + blen > FLIS_PREV_CAP) return FLIS_AEE_EBADPARM;
+            if (ocs > FLIS_PREV_CAP || blen > FLIS_PREV_CAP - ocs) return FLIS_AEE_EBADPARM;
             args[inbufs + j].pv = out_base + ocs;
             for (uint32_t k = 0; k < blen; ++k) out_base[ocs + k] = 0;
             ocs += blen;
@@ -379,7 +417,9 @@ static inline int32_t qcom_flis_dispatch(
                 if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
                 FlisFile *f = &l->files[fd - 1u];
                 if (cap > args[2].len) cap = args[2].len;
+                if (read_only && cap < 2u) return FLIS_AEE_EBADPARM;
                 if (!f->data || f->pos >= f->len || cap == 0u) {
+                    f->eof = 1u;
                     if (args[2].pv && cap > 0u) args[2].pv[0] = 0;
                     qcom_flis_w32(args[1].pv, 1u);
                     return FLIS_AEE_SUCCESS;
@@ -392,6 +432,7 @@ static inline int32_t qcom_flis_dispatch(
                     if (ch == '\n') break;
                 }
                 if (args[2].pv) args[2].pv[n] = 0;
+                if (f->pos == f->len && n + 1u < cap && n && f->data[f->pos - 1u] != '\n') f->eof = 1u;
                 qcom_flis_w32(args[1].pv, 0u);
                 return FLIS_AEE_SUCCESS;
             }
@@ -400,6 +441,7 @@ static inline int32_t qcom_flis_dispatch(
         case 3u: /* fclose(fd) */
             if (inbufs >= 1u && args[0].pv && args[0].len >= 4u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
+                if (read_only && (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used)) return FLIS_AEE_EFILE;
                 if (fd >= 1u && fd <= FLIS_MAX_FILES && l->files[fd - 1u].used) {
                     FlisFile *f = &l->files[fd - 1u];
                     if (f->data && l->free_cb) l->free_cb(l->cb_ctx, f->data);
@@ -417,6 +459,7 @@ static inline int32_t qcom_flis_dispatch(
                 const uint32_t fd = qcom_flis_r32(args[0].pv + 0);
                 const uint32_t req = qcom_flis_r32(args[0].pv + 4);
                 if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
+                if (read_only && req > args[2].len) return FLIS_AEE_EBADPARM;
                 FlisFile *f = &l->files[fd - 1u];
                 const uint32_t rem = (f->pos < f->len) ? (f->len - f->pos) : 0u;
                 uint32_t n = (req < rem) ? req : rem;
@@ -426,6 +469,7 @@ static inline int32_t qcom_flis_dispatch(
                 }
                 f->pos += n;
                 const uint32_t eof = (f->pos >= f->len && n < req) ? 1u : 0u;
+                if (eof) f->eof = 1u;
                 qcom_flis_w32(args[1].pv + 0, n);
                 qcom_flis_w32(args[1].pv + 4, eof);
                 return FLIS_AEE_SUCCESS;
@@ -452,8 +496,9 @@ static inline int32_t qcom_flis_dispatch(
             return FLIS_AEE_EBADPARM;
 
         case 8u: /* ftell(fd, &pos) */
-            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[1].pv && args[1].len >= 4u) {
+            if (inbufs == 1u && outbufs == 1u && args[0].len >= 4u && args[1].pv && args[1].len >= 4u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
+                if (read_only && (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used)) return FLIS_AEE_EFILE;
                 const uint32_t pos = (fd >= 1u && fd <= FLIS_MAX_FILES && l->files[fd - 1u].used) ? l->files[fd - 1u].pos : 0u;
                 qcom_flis_w32(args[1].pv, pos);
                 return FLIS_AEE_SUCCESS;
@@ -468,6 +513,8 @@ static inline int32_t qcom_flis_dispatch(
                 if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
                 FlisFile *f = &l->files[fd - 1u];
                 int64_t np = (wh == 0u) ? (int64_t)off : (wh == 1u) ? ((int64_t)f->pos + off) : ((int64_t)f->len + off);
+                if (read_only && (wh > 2u || np < 0 || np > (int64_t)f->len)) return FLIS_AEE_EBADPARM;
+                f->eof = 0u;
                 if (np < 0) np = 0;
                 if (np > (int64_t)f->len) np = (int64_t)f->len;
                 f->pos = (uint32_t)np;
@@ -476,7 +523,7 @@ static inline int32_t qcom_flis_dispatch(
             return FLIS_AEE_EBADPARM;
 
         case 10u: /* flen(fd, &len64) */
-            if (inbufs == 1u && outbufs == 1u && args[0].pv && args[1].pv && args[1].len >= 8u) {
+            if (inbufs == 1u && outbufs == 1u && args[0].len >= 4u && args[1].pv && args[1].len >= 8u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
                 if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
                 qcom_flis_w64(args[1].pv, (uint64_t)l->files[fd - 1u].len);
@@ -487,13 +534,24 @@ static inline int32_t qcom_flis_dispatch(
         case 11u: /* rewind */
             if (inbufs == 1u && args[0].pv && args[0].len >= 4u) {
                 const uint32_t fd = qcom_flis_r32(args[0].pv);
-                if (fd >= 1u && fd <= FLIS_MAX_FILES && l->files[fd - 1u].used) l->files[fd - 1u].pos = 0;
+                if (fd >= 1u && fd <= FLIS_MAX_FILES && l->files[fd - 1u].used) {
+                    l->files[fd - 1u].pos = 0;
+                    l->files[fd - 1u].eof = 0u;
+                } else if (read_only) return FLIS_AEE_EFILE;
                 return FLIS_AEE_SUCCESS;
             }
             return FLIS_AEE_EBADPARM;
 
         case 12u: /* feof */
         case 13u: /* ferror */
+            if (read_only) {
+                if (inbufs != 1u || outbufs != 1u || args[0].len < 4u || args[1].len < 4u)
+                    return FLIS_AEE_EBADPARM;
+                const uint32_t fd = qcom_flis_r32(args[0].pv);
+                if (fd < 1u || fd > FLIS_MAX_FILES || !l->files[fd - 1u].used) return FLIS_AEE_EFILE;
+                qcom_flis_w32(args[1].pv, mid == 12u ? l->files[fd - 1u].eof : 0u);
+                return FLIS_AEE_SUCCESS;
+            }
             if (outbufs >= 1u && args[inbufs].pv && args[inbufs].len >= 4u) {
                 qcom_flis_w32(args[inbufs].pv, 0u);
             }
@@ -606,7 +664,8 @@ static inline int32_t qcom_flis_dispatch(
                     qcom_flis_w64(st + 0,  0ull);
                     qcom_flis_w64(st + 8,  1ull);
                     qcom_flis_w64(st + 16, 1ull);
-                    qcom_flis_w32(st + 24, is_dir ? 0x41edu : 0x81a4u);
+                    qcom_flis_w32(st + 24, read_only ? (is_dir ? 0x416du : 0x8124u) :
+                                                        (is_dir ? 0x41edu : 0x81a4u));
                     qcom_flis_w32(st + 28, 1u);
                     qcom_flis_w64(st + 32, 0ull);
                     qcom_flis_w64(st + 40, fsz);
@@ -630,6 +689,13 @@ static inline int32_t qcom_flis_dispatch(
 
     if (l->log_cb) l->log_cb(l->cb_ctx, "RPC_UNSUP", "", handle, sc);
     return FLIS_AEE_EUNSUP;
+}
+
+static inline int32_t qcom_flis_dispatch(
+    QcomFastrpcListener *l, uint8_t *heap_va,
+    uint32_t handle, uint32_t sc, uint32_t in_req_len, uint32_t *out_prev_len)
+{
+    return qcom_flis_dispatch_policy(l, heap_va, handle, sc, in_req_len, out_prev_len, 0);
 }
 
 #endif /* QCOM_FASTRPC_LISTENER_H */

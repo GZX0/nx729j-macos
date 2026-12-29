@@ -5,7 +5,9 @@ commands, image modifications or extraction onto disk. Unknown formats fail.
 """
 import bisect
 import hashlib
+import json
 from pathlib import Path
+import re
 import stat
 import struct
 import zlib
@@ -181,7 +183,7 @@ class Vendor:
                 out[name] = (child, kind)
         return out
 
-    def sensors(self, names):
+    def sensors(self, names=None):
         nid = self.root
         for part in (b"etc", b"sensors"):
             nid, kind = self.entries(nid).get(part, (0, 0))
@@ -190,6 +192,11 @@ class Vendor:
         config, kind = base.get(b"config", (0, 0))
         check(kind == 2, "missing sensor configuration")
         files = self.entries(config)
+        if names is None:
+            entries = sorted(k for k in files if k not in (b".", b".."))
+            check(len(entries) == 66 and all(re.fullmatch(rb"[a-z0-9_]{1,43}\.json", k) for k in entries),
+                  "review sensor configuration directory")
+            names = [k.decode("ascii") for k in entries] + ["sns_reg_config"]
         out = {}
         for name in names:
             folder = base if name == "sns_reg_config" else files
@@ -408,7 +415,6 @@ def parse_profiles(files):
 
 
 def _parse_profiles(files):
-    import json
     check(set(files) == set(REQUIRED), "incomplete sensor inputs")
     info = files["sns_reg_config"].decode("ascii").splitlines()
     check(info[0] == "version=31" and sum(line.startswith("version=") for line in info) == 1 and
@@ -534,7 +540,6 @@ def read_domains(image):
 
 
 def parse_domains(files):
-    import json
     check(files.keys() == DOMAINS.keys(), "missing service configuration")
     result = {}
     try:
@@ -564,10 +569,55 @@ def audit(path):
     return parse_profiles(read_sensor_files(path, REQUIRED))
 
 
+# Sensor files only. Include both name and length in each record to bind the
+# file boundaries. The input remains in memory, never in the kernel image.
+SENSOR_PACKS = {
+    0:   (67, 151159, "75d5d9ecbc454b0084633ec3fc749c55a79e5a3e738cb206c8a39d762f823794"),
+    519: (52, 130067, "87d10ffb10a255834dae358d4266399ddc750c3547bdbe866e901dd31173a1da"),
+    536: (51, 126884, "d53075132c57ea1523153f34bbd96dc58e26f0f527ccef76570cb9037861f242"),
+}
+
+
+def _sensor_pack(files, soc):
+    count, size, digest = SENSOR_PACKS[soc]
+    check(len(files) == count and all(isinstance(k, str) and
+          (k == "sns_reg_config" or re.fullmatch(r"[a-z0-9_]{1,43}\.json", k)) and
+          isinstance(v, bytes) and 0 < len(v) <= 16384 for k, v in files.items())
+          and sum(map(len, files.values())) == size, "review sensor file set")
+    blob = b"".join(k.encode("ascii") + b"\0" + struct.pack("<I", len(v)) + v
+                    for k, v in sorted(files.items()))
+    check(hashlib.sha256(blob).hexdigest() == digest, "review sensor catalog identity")
+    return blob
+
+
+def sensor_packs(files):
+    """Return the two offline candidates. A runtime identity is required to choose one."""
+    _sensor_pack(files, 0)
+    parse_profiles({k: files[k] for k in REQUIRED})
+    choices = {519: {}, 536: {}}
+    for name, body in files.items():
+        cfg = {} if name == "sns_reg_config" else json.loads(body, object_pairs_hook=unique)["config"]
+        check(isinstance(cfg, dict) and (not cfg or (cfg.keys() == {"hw_platform", "soc_id"} and
+              all(isinstance(values, list) and values and all(isinstance(x, str) and x for x in values)
+                  for values in cfg.values()))), "unsupported sensor selector")
+        for soc, selected in choices.items():
+            if not cfg or ("MTP" in cfg["hw_platform"] and str(soc) in cfg["soc_id"]):
+                selected[name] = body
+    check(choices[519].keys() - choices[536].keys() == {"kailua_akmlib.json"} and
+          choices[536].keys() <= choices[519].keys() and set(REQUIRED) <= choices[536].keys(),
+          "unexpected MTP configuration overlap")
+    return {soc: _sensor_pack(selected, soc) for soc, selected in choices.items()}
+
+
 def audit_images(super_image, modem_image):
     with Path(super_image).open("rb") as f:
         fs = Vendor(Sparse(f))
-        result = parse_profiles(fs.sensors(REQUIRED))
+        files = fs.sensors()
+        packs = sensor_packs(files)
+        result = parse_profiles({k: files[k] for k in REQUIRED})
+        result["catalog"] = {"verified_json": len(files)-1, "version": 31,
+                             "mtp_json_by_soc": {str(k): SENSOR_PACKS[k][0]-1 for k in packs},
+                             "applied": False}
         result["listeners"] = _listeners(fs)
     result["domains"] = parse_domains(read_domains(modem_image))
     return result
