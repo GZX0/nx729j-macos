@@ -53,6 +53,7 @@ HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
+    "charge": "/usr/sbin/sysctl -n kern.nxcharge",
 }
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
@@ -293,8 +294,34 @@ def _game_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _charge_report(data):
+    message = "Unexpected SCPQ report. Raw output withheld."
+    if len(data) > 128:
+        raise ValueError(message)
+    if re.fullmatch(rb"SCPQ st=-[1-8] page=(?:000|701|726|727|729) reg=(?:00|04|05|06|07|0a|0b|10)\n?", data):
+        return data.removesuffix(b"\n").decode("ascii")
+    match = re.fullmatch(rb"SCPQ st=2 phase=([a-z]+) path=([a-z]+) chgr=([0-9a-f]{2}) en=([0-9a-f]{2}) "
+                         rb"ibat=([0-9a-f]{2}) dcdc=([0-9a-f]{2}) usb=([0-9a-f]{2})\n?", data)
+    if not match:
+        raise ValueError(message)
+    raw = [int(part, 16) for part in match.groups()[2:]]
+    chgr, _, _, dcdc, usb = raw
+    phases = (b"inhibit", b"trickle", b"precharge", b"fullon", b"taper", b"termination", b"pause", b"disabled")
+    phase = b"fault" if chgr & 0x38 else b"unknown" if chgr & 0x40 else phases[chgr & 7]
+    path = b"unknown"
+    if chgr & 0x80 and dcdc & 0xfb == 0xe2 and usb & 15 == 1:
+        path = b"usb"
+    elif not chgr & 0x80 and dcdc & 0xf3 == 1 and not usb & 15:
+        path = b"battery"
+    if 255 in raw or (phase, path) != (match[1], match[2]):
+        raise ValueError(message)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def hardware_report(data, mode):
     """Validate the requested cached snapshot before showing any output."""
+    if mode == "charge":
+        return _charge_report(data)
     if mode == "pdc":
         # Only a visible, inactive and unregistered Group 1 SPI. Boot
         # affinity and edge configuration are independent observations.
@@ -750,7 +777,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read the cached ADSP IRQ/RSC, PDC6 or game switch snapshot over SSH without probing hardware")
+                        help="read cached ADSP, PDC6, SCPQ charger or game switch state over SSH without probing hardware")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

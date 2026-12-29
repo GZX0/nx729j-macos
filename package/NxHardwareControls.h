@@ -4,7 +4,8 @@
 #pragma once
 
 enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
-       NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_LAST_READ = NX_PDC_READ,
+       NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_CHARGE_READ = 8,
+       NX_LAST_READ = NX_CHARGE_READ,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
 static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
@@ -29,7 +30,8 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
   } else if (value < NX_PANEL_READ || value > NX_LAST_READ) return EINVAL;
   const int which = apply ? NX_PANEL_READ : value;
   int (*const readers[])(char *, unsigned) = {nx_panel_status, nx_port_status, nx_tsens_status,
-                                              nx_fan_status, nx_adsp_status, nx_game_status, nx_pdc_status};
+                                              nx_fan_status, nx_adsp_status, nx_game_status, nx_pdc_status,
+                                              nx_charge_status};
   _Static_assert(sizeof readers / sizeof *readers == NX_LAST_READ, "probe dispatch mismatch");
   int (*sample)(char *, unsigned) = readers[which - 1];
   if (!sample) return ENOTSUP;
@@ -113,7 +115,10 @@ SYSCTL_PROC(_kern, OID_AUTO, nxusbinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_L
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_altmode_snapshot, "A", d_nx_alt);
-static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan tach pin, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6)";
+static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan tach pin, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6, 8 SCPQ)";
+static const char d_nx_charge[] BDE_DC = "Last explicit PM8550B charger phase and input path, no gauge or current measurement";
+SYSCTL_PROC(_kern, OID_AUTO, nxcharge, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_CHARGE_READ,
+            nx_hw_snapshot, "A", d_nx_charge);
 static const char d_nx_pdc[] BDE_DC = "Last manual NX729J PDC6 observation, no IRQ attach";
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc6, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_PDC_READ,
             nx_hw_snapshot, "A", d_nx_pdc);

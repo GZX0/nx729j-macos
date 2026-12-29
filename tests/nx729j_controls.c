@@ -51,6 +51,13 @@ static int (*nx_fan_status)(char *, unsigned);
 static int (*nx_adsp_status)(char *, unsigned);
 static int (*nx_game_status)(char *, unsigned);
 static int (*nx_pdc_status)(char *, unsigned);
+static int (*nx_charge_status)(char *, unsigned);
+static unsigned chargeReads;
+static int charge(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++chargeReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"SCPQ",4); return 4;
+}
 static unsigned pdcReads;
 static int pdc(char *s, unsigned cap) {
     assert(!uid && cap==512); ++pdcReads;
@@ -155,8 +162,20 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=8;
+    value=9;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=8;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_charge_status=charge;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxcharge,&read)==ENOENT && !chargeReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !chargeReads && run(nxcharge,&write)==EPERM);
+    assert(!run(nxprobe,&write) && chargeReads==1 && !portReads);
+    assert(!run(nxcharge,&read) && !strcmp(output,"SCPQ") && chargeReads==1);
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxcharge,&read)==ENOENT && chargeReads==2);
+    shortReport=0;
     value=7;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_pdc_status=pdc;

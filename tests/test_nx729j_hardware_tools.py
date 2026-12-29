@@ -207,6 +207,8 @@ sysctl() {
         kern.nxprobe=5) echo 'adsp requested' >&2 ;;
         kern.nxprobe=6) echo 'game requested' >&2 ;;
         kern.nxprobe=7) echo 'pdc requested' >&2 ;;
+        kern.nxprobe=8) echo 'charge requested' >&2 ;;
+        kern.nxcharge) echo 'SCPQ st=2 phase=taper path=usb' ;;
         kern.nxpdc6) echo 'PDC6 version=30200' ;;
         kern.nxgame) echo 'GAME st=ok pos=up' ;;
         kern.nxadsp) echo 'ADSP rsc=60' ;;
@@ -267,6 +269,8 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("adsp requested" in r.stderr, action == "adsp")
             self.assertEqual("game requested" in r.stderr, action == "game")
             self.assertEqual("pdc requested" in r.stderr, action == "pdc")
+            self.assertEqual("charge requested" in r.stderr, action == "charge")
+            self.assertEqual("SCPQ st=2" in r.stdout, action in ("charge", "cached"))
             self.assertEqual("PDC6 version=" in r.stdout, action in ("pdc", "cached"))
             self.assertEqual("GAME st=ok" in r.stdout, action in ("game", "cached"))
             self.assertEqual("ADSP rsc=60" in r.stdout, action in ("adsp", "cached"))
@@ -276,7 +280,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc"):
+        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge"):
             check(action, 0)
         for bad in (6, 7, 8):
             check("capture", 1, base=0, level=0, bad=bad)

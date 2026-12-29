@@ -208,6 +208,7 @@ void output() {
         assert(nx_port_live::format(text, sizeof text, decode(r), snprintf) > 0);
         assert(strstr(text, "sm_e0=20 misc_bit7_raw=1"));
         assert(strstr(text, value == 0xa9 ? "cc=cc1" : "cc=cc2"));
+        assert(!strstr(text, "vconn_oc="));
         assert(!strstr(text, "water=") && !strstr(text, "moisture="));
     }
 }
@@ -222,10 +223,51 @@ void rejected(Status s, const char *detail) {
     assert(n > 0 && unsigned(n) == strlen(text));
     assert(strstr(text, "st=-7 attached=unknown cc=unknown power=unknown vbus=unknown data=unknown"));
     assert(strstr(text, "ccmode=unknown term=unknown") && strstr(text, detail));
-    assert(!strstr(text, "sm_e0=") && !strstr(text, "misc_bit7_raw="));
+    assert(!strstr(text, "sm_e0=") && !strstr(text, "misc_bit7_raw=") && !strstr(text, "vconn_oc="));
     if (!s.mismatch.smPair) assert(!strstr(text, "untrusted_misc=") && !strstr(text, "sm_low_only="));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
+}
+
+void vconnFault() {
+    uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{};
+    const br_arbiter a{core, cnfg, 0};
+    core[0] = 0x70000001;
+    core[BR_FEATURES / 4] = 768;
+    core[BR_APID_MAP / 4] = 0x170100;
+    core[BR_APID_MAP / 4 + 767] = 0x1072b00;
+    core[BR_APID_MAP / 4 + 9] = 0x7fd00;
+    // Even with an available repeater, valid PD status, both CC directions
+    // and independent VBUS_ERROR and MISC[7], do not infer either role.
+    for (unsigned flags = 0; flags <= 16; ++flags) {
+        const bool src = flags & 1, error = flags & 4;
+        const uint8_t misc = (src ? 0x6d : 0x2d) | (flags & 2) |
+                             (error ? 16 : 0) | (flags & 8 ? 128 : 0);
+        unsigned calls = 0;
+        auto s = sample(a, [&](int id, uint8_t offset, uint8_t *value) {
+            constexpr uint8_t off[] = {4, 5, 4, 5, 11, 6, 10, 11};
+            const uint8_t bytes[] = {0x51, 0x47, 2, 0xae, misc, uint8_t(src ? 0 : 2), 0x39, misc};
+            const unsigned slot = calls++ % 8;
+            assert(calls <= 16 && id == (slot < 2 ? 0 : 767) && offset == off[slot]);
+            *value = bytes[slot];
+            if (flags == 16 && calls == 13) *value ^= 4; // fault cleared mid-sample
+            return 0;
+        });
+        if (flags == 16) {
+            assert(calls == 13);
+            rejected(s, "mismatch=misc untrusted=2d/29");
+            continue;
+        }
+        assert(calls == 16 && s.state == 2 && s.raw.misc == misc && !s.src);
+        link(s, true, usb | (3u << 16) | (src ? source | (2u << 29) : (1u << 29)), false);
+        assert(s.attach == Status::Unknown && is(s.power, "unknown") && is(s.data, "unknown"));
+        assert(is(s.vbus, error ? "error" : "unknown") && is(s.repeater.state, "unknown"));
+        assert(is(ccReport(s).mode, "unknown") && is(ccReport(s).termination, "unknown"));
+        char text[512]{};
+        const int n = nx_port_live::format(text, sizeof text, s, snprintf);
+        assert(n > 0 && strstr(text, " vconn_oc=1") && !strstr(text, "mismatch="));
+        assert(nx_port_live::format(text, n, s, snprintf) < 0 && !*text);
+    }
 }
 
 void openPort() {
@@ -422,6 +464,7 @@ int main() {
     ccEvidence();
     invalid();
     output();
+    vconnFault();
     openPort();
     repeater();
     observerFailure();

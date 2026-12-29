@@ -70,7 +70,8 @@ class WifiImage(unittest.TestCase):
                 main(argv + (["--native-hidpi"] if native else []))
                 self.assertEqual(calls, [((Path("r5.img"), Path("xnu"), Path("out.img"), False),
                                           dict(battery="online", keystore=True, ssh_on_boot=True,
-                                               kernel_sha256="a" * 64, native_hidpi=native, simple_menu=False))])
+                                               kernel_sha256="a" * 64, native_hidpi=native, simple_menu=False,
+                                               screen_settings=False))])
 
     def test_simple_menu_preserves_exact_selected_args(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)
@@ -104,10 +105,40 @@ class WifiImage(unittest.TestCase):
             main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu",
                   "--battery", "online"])
             self.assertEqual(calls, [dict(battery="online", keystore=False, ssh_on_boot=True,
-                                          kernel_sha256=None, native_hidpi=True, simple_menu=True)])
+                                          kernel_sha256=None, native_hidpi=True, simple_menu=True,
+                                          screen_settings=False)])
             main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore"])
             self.assertEqual(calls[1], dict(battery=None, keystore=True, ssh_on_boot=True,
-                                            kernel_sha256=None, native_hidpi=True, simple_menu=True))
+                                            kernel_sha256=None, native_hidpi=True, simple_menu=True,
+                                            screen_settings=False))
+            main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore",
+                  "--screen-settings"])
+            self.assertEqual(calls[2], dict(calls[1], screen_settings=True))
+
+    def test_screen_settings_requires_simple_keystore(self):
+        for flags in ([], ["--keystore"], ["--simple-menu"]):
+            with self.subTest(flags=flags), self.assertRaisesRegex(ValueError,
+                    "--screen-settings requires --keystore --simple-menu"):
+                pack["main"](["unused.img", "kernel", "--screen-settings", "--native-hidpi",
+                              "--ssh-on-boot", *flags])
+
+    def test_screen_settings_requires_both_hooks_and_storage(self):
+        default = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0\0"
+        old = default + b"_native_aks_state_enabled\0unixnu_aks_diag\0AppleKeyStore\0"
+        markers = [b"_nx_screen_configure", b"_nx_screen_seconds",
+                   b"/private/var/.nx729j-screen-delay-v1", b"com.apple.private.admin.writeconfig"]
+        current = old + b"\0".join(markers) + b"\0"
+        check = pack["check_simple_keystore_kernel"]
+        check(old)
+        check(current)
+        check(current, screen_settings=True)
+        with self.assertRaisesRegex(ValueError, "screen_settings=true"):
+            check(old, screen_settings=True)
+        for marker in markers:
+            with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "screen settings support"):
+                check(current.replace(marker + b"\0", marker + b"_old\0"), screen_settings=True)
+        with self.assertRaisesRegex(ValueError, "conflicting built-in"):
+            check(current.replace(b"gpu-pool=0", b"adsp=2"), screen_settings=True)
 
     def test_simple_keystore_only_adds_registration(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)

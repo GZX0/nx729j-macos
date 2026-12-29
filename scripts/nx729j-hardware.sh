@@ -23,10 +23,11 @@ case "${1-}" in
         sysctl -n kern.nxadsp 2>/dev/null || :
         sysctl -n kern.nxgame 2>/dev/null || :
         sysctl -n kern.nxpdc6 2>/dev/null || :
+        sysctl -n kern.nxcharge 2>/dev/null || :
         sysctl -n kern.nxusbinput 2>/dev/null || :
         exit 0 ;;
-    panel|port|temp|fan|adsp|game|pdc|input|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    panel|port|temp|fan|adsp|game|pdc|charge|input|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|charge|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then
@@ -91,6 +92,12 @@ if [ "$1" = input ]; then
             *) exit 1 ;;
         esac
     done
+fi
+
+if [ "$1" = charge ]; then
+    sysctl -w kern.nxprobe=8 >/dev/null
+    sysctl -n kern.nxcharge
+    exit
 fi
 
 if [ "$1" = pdc ]; then

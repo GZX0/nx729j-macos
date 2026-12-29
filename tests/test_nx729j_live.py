@@ -511,6 +511,20 @@ class HardwareReports(unittest.TestCase):
     def test_adsp_cache_only_over_ssh(self):
         self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
 
+    def test_charge_cache_only_over_ssh(self):
+        sample = b"SCPQ st=2 phase=taper path=usb chgr=84 en=1f ibat=00 dcdc=e6 usb=01"
+        self.check_cache("charge", "/usr/sbin/sysctl -n kern.nxcharge", sample)
+        for row in (b"SCPQ st=-4 page=726 reg=06", b"SCPQ st=-8 page=000 reg=00",
+                    b"SCPQ st=2 phase=disabled path=battery chgr=07 en=20 ibat=03 dcdc=0d usb=00",
+                    b"SCPQ st=2 phase=fault path=unknown chgr=8c en=20 ibat=01 dcdc=e6 usb=03",
+                    b"SCPQ st=2 phase=unknown path=unknown chgr=40 en=00 ibat=01 dcdc=00 usb=00"):
+            self.assertEqual(live["hardware_report"](row+b"\n", "charge"), row.decode())
+        for row in (sample+b"\nprivate", sample+b"\r\n", b"SCPQ st=-4 page=726 reg=46",
+                    sample.replace(b"84", b"8c"), sample.replace(b"01", b"03"), sample.replace(b"e6", b"ee"),
+                    sample.replace(b"1f", b"ff"), sample.replace(b"taper", b"fullon"), b"x"*130):
+            with self.assertRaisesRegex(ValueError, "Unexpected SCPQ"):
+                live["hardware_report"](row, "charge")
+
     def test_pdc_cache_only_over_ssh(self):
         sample = b"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)

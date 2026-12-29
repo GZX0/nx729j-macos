@@ -40,6 +40,10 @@ constexpr unsigned revision = 0x701, port = 0x72b, count = 768;
 // its charger TYPE 2 and SCPQ_PK_TYPEC SUBTYPE 0xae. Reject other pages
 // before reading their status, even other charger subtypes.
 constexpr uint32_t typeC = 0x02ae;
+// BOOT.MXF.2.5.1@c60ac2f1 QcomPkg/Library/PmicLib/drivers/scpq/src/
+// pm_scpq_typec.c:99-104. Kohala's MISC bit 2 reports VCONN overcurrent,
+// independently of VBUS_ERROR (bit 4). Do not query SRC_STATUS on a fault.
+constexpr uint32_t vconnOc = 1u << 2;
 // Capture the first failed comparison at the point of use. In particular,
 // do not reread volatile map, ownership or status words to log failures.
 inline bool same(SenseMismatch *why, const char *field, uint32_t before, uint32_t after) {
@@ -146,7 +150,7 @@ template<class Read>
         uint8_t before = 0, after = 0, rp = 0, voltage = 0, rd = 0;
         if (!byte(tc, 0x0b, before) || (pass && !same(why, "misc", misc, before)) ||
             !byte(tc, 0x06, rp) || (pass && !same(why, "rp", sink, rp)) ||
-            (sourceStatus && (before & 0x59) == 0x49 &&
+            (sourceStatus && (before & (0x59u | vconnOc)) == 0x49 &&
              (!byte(tc, 0x08, rd) || (pass && !same(why, "src", source, rd)))) ||
             !byte(tc, 0x0a, voltage)) return result;
         if (pass && sm != voltage) {
@@ -186,7 +190,7 @@ template<class Read>
 // does not override an attached, debounced sink sample on Kohala.
 [[nodiscard]] inline PortSignal portSignal(const Sense &s) {
     if (s.state != 2 || s.model != sense_detail::model || s.kind != sense_detail::typeC ||
-        s.sm > 255) return PortSignal::Unknown;
+        s.sm > 255 || s.misc > 255 || (s.misc & sense_detail::vconnOc)) return PortSignal::Unknown;
     // 0x29/0x2b are the normal attached/debounced/VBUS states.
     // Ignore bit 7 here. On this PMIC it is a generic moisture-status
     // candidate, while the downstream moisture path exits once debounce

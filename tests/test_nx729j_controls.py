@@ -42,5 +42,8 @@ class DesktopControls(unittest.TestCase):
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")
 
+    def test_scpq(self):
+        self.compile_run("nx729j_scpq.cpp")
+
     def test_ucsi(self):
         self.compile_run("nx729j_ucsi.cpp")

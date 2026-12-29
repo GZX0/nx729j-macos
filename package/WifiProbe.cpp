@@ -31,6 +31,7 @@
 #include "NxUsbSense.h"
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
+#include "NxScpq.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
@@ -2480,6 +2481,42 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     release(config);
     release(core);
     return nx_port_live::format(text, capacity, port, snprintf);
+}
+
+// Use only the same EE0 observer aperture as the Type-C reader, after
+// Wi-Fi and touch initialization. The charger remains firmware-owned.
+extern "C" int nx_charge_status(char *text, unsigned capacity) {
+    if (!text || capacity < 2) return -EINVAL;
+    text[0] = 0;
+    struct Setting { const char *key; char value; };
+    constexpr Setting profile[] = {
+        {"wifi",'5'}, {"nx-dma",'1'}, {"nx-wcn-power",'1'}, {"nx-panel",'4'},
+        {"nx-touch",'2'}, {"native-ufs-root",'1'}, {"usb",'0'}, {"adsp",'0'},
+        {"platform-sleep",'0'}, {"board-clock",'0'}, {"thermal",'0'}
+    };
+    for (const auto &arg : profile) {
+        char value[3] = {};
+        if (!PE_parse_boot_arg_str(arg.key, value, sizeof value) ||
+            value[0] != arg.value || value[1]) return -ENOTSUP;
+    }
+    if (!__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_wcn_dma::ready() ||
+        !nx_touch_supply_ready()) return -EBUSY;
+    Window core{}, config{}, observer{};
+    constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
+    int rc = -EIO;
+    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
+        mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+        const br_arbiter arb{core.va, config.va, 0};
+        const auto snapshot = nx_scpq::sample(arb, [&](int apid, uint8_t reg, uint8_t *value) {
+            return br_read8(observer.va, &arb, apid, reg, value);
+        });
+        rc = snapshot.format(text, capacity, snprintf);
+        if (rc < 0) rc = -EOVERFLOW;
+    }
+    release(observer);
+    release(config);
+    release(core);
+    return rc;
 }
 
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and

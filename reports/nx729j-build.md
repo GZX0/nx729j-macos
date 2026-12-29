@@ -81,6 +81,8 @@ SSH 对照中，接收队列边界丢包、无接收缓冲区、输入阻塞均�
 
 本轮本地回归共 297 项通过。主机已用模拟文件系统测试保存、读回、拒绝错误权限、设备变更及读写异常。真机仍要验证调用进程权限、写入后立即读回、重启持久性和实际熄屏唤醒。手动锁定必须仍要求认证。系统设置里的保存操作单独验收。
 
+后续合并测试共 345 项通过。通过 SSH 核实原系统 `/usr/sbin/sysadminctl` 的签名标识为 `com.apple.sysadminctl`，含 `com.apple.private.admin.writeconfig`。现有内核的写入接口仍返回不支持。新构建的本地打包参数为 `--simple-menu --native-hidpi --ssh-on-boot --keystore --screen-settings`。最后一项检查两个写入和读取符号、存储路径与权限名，不会改变启动参数或用户设置。
+
 ### 电源键与显示器唤醒
 
 在两项菜单日常版，系统设为闲置 10 分钟关闭显示器、关闭系统休眠。通过 SSH 读取 `sysctl -n kern.nxinput`，看到 `display off` 从 0 变为 1、`blank` 从 0 变为 1，期间 `reports` 一直是 2。SSH 保持连接。这能确认系统已提交空白帧，面板实际供电和电源键动作要另测。
@@ -109,6 +111,23 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 ```
 
 验证单按熄屏后 SSH 仍在线，再短按一次点亮。点亮不能触发第二次熄屏。音量键和双键辅助键盘应保持原有功能。若需撤回，执行 `sh "$HOME/Library/Application Support/NX729J/DisplayKey/login.sh" remove`。该命令只移除本助手，保留缩放登录项。
+
+### PM8550B 供电路径与充电阶段
+
+主机已模拟验证，待真机确认。保留现有两项菜单、KeyStore 和 SSH，保持 `adsp=0 usb=0`。设备端管理员执行一次 `sh scripts/nx729j-hardware.sh charge`，或 `sysctl -w kern.nxprobe=8` 后读 `sysctl -n kern.nxcharge`。电脑端 `python scripts/nx729j-live.py --ssh USER@HOST --hardware charge` 仅读上次缓存，拔插后需重新采样。普通读取不访问硬件。
+
+[充电状态读取](../package/NxScpq.h)沿用 Type-C 的 EE0 只读通道。根据[设备树](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/qcom/pm8550b.dtsi#L35-L60)及 [Kohala 页类型](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/hw_module_type.h#L134-L141)，双读 SID 7 的型号、CHGR、DCDC、USBIN 类型和状态。只发读命令，保持电流限制、充电策略、旁路、VBUS 和中断锁存不变。一次超时会停用该组观察通道直至重启。
+
+| 字段 | 判断范围 |
+| --- | --- |
+| `st=2` | 两轮 26 次读取一致。负值时仅保留失败位置。−2 表示映射不可用，−3 超时，−4 通道报错，−5 型号不符，−6 无效字节，−7 采样变化，−8 观察通道忙或停用。 |
+| `phase` | [CHGR 0x2606](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_chgr.c#L267-L323) 低三位表示抑制、涓流、预充、主充、降流、终止、暂停或停用。位 3 为 PK 过流，位 4 为电池过压，位 5 为安全定时器到期，任一置位均报告故障。位 6 未确认。 |
+| `path` | [DCDC 0x270b](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_dcdc.c#L158-L171) 与 CHGR 输入有效位、[USBIN 0x2910](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Include/api/pmic/pm/pm_scpq_usb.h#L39-L51) 一致时，才区分 USB 与电池供电。冲突时保留 unknown。 |
+| `en`、`ibat` | 0x2607 充电使能状态与 0x260a 电流标志。后者低两位表示零电流和强制零电流。没有实际电流值。 |
+
+USB 供电时电池也可能未在充电。此读数不能证明充电功率、剩余容量或旁路策略，不能据此发布系统电量或对外送电。红魔的[外部电量计](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/docs/BYPASS_CHARGING_REVERSE_ENG.md)仍走 ADSP。BCL 监测页子型号与双电芯换算未确认，本版不读取该页。
+
+[Type-C 状态](../package/NxTypeC.h)对稳定读到的 [VCONN 过流位](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_typec.c#L99-L104)显示 `vconn_oc=1`，拒绝推断角色或读取中继。此前直连 `a9/ab` 与开路 `82` 均未置位。Hub 接入时的变化仍待查。
 
 ### 芯片温度与电池资源
 

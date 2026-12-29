@@ -947,6 +947,7 @@ extern int nx_fan_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_adsp_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_game_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_pdc_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_charge_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));

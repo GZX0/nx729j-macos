@@ -62,6 +62,9 @@ inline Status decode(const nx_usb::Sense &s, uint8_t src = 0) {
         r.vbus = "error";
         return r;
     }
+    // VCONN_OC alone does not establish a VBUS fault. Withhold both
+    // roles and leave the repeater untouched even if UCSI looks valid.
+    if (s.misc & nx_usb::sense_detail::vconnOc) return r;
     if ((s.misc & detected) && (!s.sm || (s.sm & 0xc0))) return r;
     if (!(s.misc & source) && nx_usb::portSignal(s) != nx_usb::PortSignal::Sink5V) return r;
     r.attach = Status::Attached;
@@ -234,7 +237,7 @@ struct CcReport {
 };
 
 inline CcReport ccReport(const Status &s) {
-    if (s.state != 2) return {};
+    if (s.state != 2 || (s.raw.misc & nx_usb::sense_detail::vconnOc)) return {};
     const auto &r = s.raw;
     constexpr unsigned attached = 1, orientation = 2, debounce = 8, error = 16,
                        detected = 32, source = 64, water = 128;
@@ -294,8 +297,9 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
     // on this board. Expose its raw value, never a moisture diagnosis.
     if (s.state == 2) {
         const unsigned room = capacity - unsigned(n);
-        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u",
-                                s.raw.sm & 0xe0u, (s.raw.misc >> 7) & 1u);
+        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u%s",
+                                s.raw.sm & 0xe0u, (s.raw.misc >> 7) & 1u,
+                                (s.raw.misc & nx_usb::sense_detail::vconnOc) ? " vconn_oc=1" : "");
         if (extra < 0 || unsigned(extra) >= room) {
             buf[0] = 0;
             return -1;

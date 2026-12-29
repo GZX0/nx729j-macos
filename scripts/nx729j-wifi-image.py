@@ -6,6 +6,7 @@ Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out ou
        --ssh-on-boot --native-hidpi --simple-menu
 Add --battery online only for the separate manual DSP experiment.
 Use --keystore alone with the two-item menu to test service registration.
+Add --screen-settings to require the kernel's optional display-delay writer.
 Booting that test may create or update software KeyStore files on Data.
 Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
@@ -199,7 +200,7 @@ def xnu_defaults(kernel):
     return kernel[start:end].decode("ascii")
 
 
-def check_simple_keystore_kernel(kernel):
+def check_simple_keystore_kernel(kernel, *, screen_settings=False):
     # Never combine the sole bootable entry with an implicit AKS policy,
     # reset path or battery experiment from an unrecognized XNU fallback.
     blocked = {"aks", "offline-keystore", "offline-key-events", "passcode-reset",
@@ -207,6 +208,15 @@ def check_simple_keystore_kernel(kernel):
     keys = {item.partition("=")[0] for item in xnu_defaults(kernel).split()}
     require(blocked.isdisjoint(keys) and not any(key.startswith("aks-") for key in keys),
             "conflicting built-in arguments for simple KeyStore test")
+    if screen_settings:
+        # The R5 AKS markers also exist on read-only builds. This fileset
+        # keeps external C symbols, including the two cross-object hooks.
+        # Require the separate persistence path and the writer entitlement
+        # too. This checks build contents only, never a user's settings.
+        required = (b"_nx_screen_configure\0", b"_nx_screen_seconds\0",
+                    b"/private/var/.nx729j-screen-delay-v1\0", b"com.apple.private.admin.writeconfig\0")
+        require(all(marker in kernel for marker in required),
+                "missing NX729J screen settings support. Build target=kernel with screen_settings=true")
 
 
 def check_online_defaults(kernel, menu):
@@ -597,7 +607,8 @@ def encode(header, prefix, dtb, raw):
 
 
 def build(source, kernel_file, output=None, test_only=False, *, battery=None, ssh_on_boot=False,
-          keystore=False, kernel_sha256=None, native_hidpi=False, simple_menu=False):
+          keystore=False, kernel_sha256=None, native_hidpi=False, simple_menu=False, screen_settings=False):
+    require(not screen_settings or (keystore and simple_menu), "--screen-settings requires --keystore --simple-menu")
     require(output is None or not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output is None or output.name == "rep-test-only.img",
             "test images require rep-test-only.img")
@@ -638,7 +649,7 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
         check_native_hidpi_kernel(kernel)
     if simple_menu:
         if keystore:
-            check_simple_keystore_kernel(kernel)
+            check_simple_keystore_kernel(kernel, screen_settings=screen_settings)
             print("KeyStore test only. Booting may create or update software KeyStore files on Data.")
         menu = simple_r5_menu(menu, online=battery == "online", keystore=keystore)
     elif from_r5:
@@ -697,6 +708,8 @@ def main(argv=None):
     parser.add_argument("--test-only", action="store_true", help="exercise packaging with a pre-DMA kernel")
     parser.add_argument("--keystore", action="store_true",
                         help="add an R5 AppleKeyStore test, or select it as the sole macOS entry with --simple-menu")
+    parser.add_argument("--screen-settings", action="store_true",
+                        help="require a screen_settings kernel with --keystore --simple-menu, without changing boot args")
     parser.add_argument("--native-hidpi", action="store_true",
                         help="use native 2480x1116 landscape with 2x and 1x networked desktops on R5")
     parser.add_argument("--simple-menu", action="store_true",
@@ -710,7 +723,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     build(args.source, args.kernel, args.output, args.test_only, battery=args.battery,
           ssh_on_boot=args.ssh_on_boot, keystore=args.keystore, kernel_sha256=args.kernel_sha256,
-          native_hidpi=args.native_hidpi, simple_menu=args.simple_menu)
+          native_hidpi=args.native_hidpi, simple_menu=args.simple_menu, screen_settings=args.screen_settings)
 
 
 if __name__ == "__main__":

@@ -153,7 +153,8 @@ static void signals() {
         assert(portSignal(y) == (b == 0xae ? P::Safe0V : P::Unknown));
         x = sink; y = empty;
         x.misc = y.misc = b;
-        assert(portSignal(x) == ((b & 0x79) == 0x29 ? P::Sink5V : P::Unknown));
+        const bool normal = b == 0x29 || b == 0x2b || b == 0xa9 || b == 0xab;
+        assert(portSignal(x) == (normal ? P::Sink5V : P::Unknown));
         assert(portSignal(y) == (b == 0 ? P::Safe0V : P::Unknown));
         x = sink; y = empty;
         x.sink = y.sink = b;
@@ -181,6 +182,10 @@ static void signals() {
     assert(portSignal(x) == P::Sink5V);
     x = sink;
     x.misc = 0x39;  // VBUS error
+    assert(portSignal(x) == P::Unknown);
+    x.misc = 0xad;  // VCONN overcurrent despite apparent VBUS and Rp
+    assert(portSignal(x) == P::Unknown);
+    x.misc = 0x129;
     assert(portSignal(x) == P::Unknown);
     x = sink;
     x.sm = 0x40;  // VSAFE0V
