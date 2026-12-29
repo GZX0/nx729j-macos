@@ -5,6 +5,9 @@
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/IOUserClient.h>
 #include <libkern/c++/OSBoolean.h>
+#if defined(IOKIT_ENABLE_SHARED_PTR)
+#include <libkern/c++/OSSharedPtr.h>
+#endif
 #include <sys/codesign.h>
 #include <sys/proc.h>
 #endif
@@ -50,10 +53,14 @@ struct Administrator {
             !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(proc)) return false;
         const char *identifier = csproc_get_identity(proc);
         if (!identifier || strcmp(identifier, "com.apple.sysadminctl") != 0) return false;
-        auto permission = IOUserClient::copyClientEntitlement(task, "com.apple.private.admin.writeconfig");
+        // OSPtr is a return-only alias in XNU. Store the result with the
+        // concrete ownership type selected for this translation unit.
+        constexpr const char *key = "com.apple.private.admin.writeconfig";
 #if defined(IOKIT_ENABLE_SHARED_PTR)
+        OSSharedPtr<OSObject> permission = IOUserClient::copyClientEntitlement(task, key);
         return permission.get() == kOSBooleanTrue;
 #else
+        OSObject *permission = IOUserClient::copyClientEntitlement(task, key);
         const bool accepted = permission == kOSBooleanTrue;
         OSSafeReleaseNULL(permission);
         return accepted;

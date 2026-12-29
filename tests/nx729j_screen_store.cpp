@@ -180,17 +180,38 @@ static bool platform=true, admin=true, permitted=true;
 static const char *tool="com.apple.sysadminctl";
 static bool csproc_get_platform_binary(int p) { assert(p==2); return platform; }
 static const char *csproc_get_identity(int p) { assert(p==2); return tool; }
-static int token;
-static int *const kOSBooleanTrue=&token;
-#define OSSafeReleaseNULL(p) ((p)=nullptr)
+using OSObject = int;
+static OSObject token, other;
+static OSObject *const kOSBooleanTrue=&token;
+static bool wrongValue;
+static unsigned references;
+static void drop(OSObject *ptr) {
+    if (ptr) { assert(references==1); --references; }
+}
+#if defined(IOKIT_ENABLE_SHARED_PTR)
+// The return type has no get(). A local must use the concrete owner.
+struct Returned { OSObject *ptr; };
+template<class T> struct OSSharedPtr {
+    T *ptr;
+    OSSharedPtr(Returned value):ptr(value.ptr) {}
+    OSSharedPtr(const OSSharedPtr &) = delete;
+    ~OSSharedPtr() { drop(ptr); }
+    T *get() const { return ptr; }
+};
+#else
+using Returned = OSObject *;
+#define OSSafeReleaseNULL(p) do { drop(p); (p)=nullptr; } while (0)
+#endif
 struct IOUserClient {
     static IOReturn clientHasPrivilege(int task, int privilege) {
         assert(task==1 && privilege==kIOClientPrivilegeAdministrator);
         return admin ? kIOReturnSuccess : kIOReturnNotPermitted;
     }
-    static int *copyClientEntitlement(int task, const char *key) {
+    static Returned copyClientEntitlement(int task, const char *key) {
         assert(task==1 && !strcmp(key,"com.apple.private.admin.writeconfig"));
-        return permitted ? kOSBooleanTrue : nullptr;
+        assert(!references);
+        references=unsigned(permitted);
+        return Returned{!permitted ? nullptr : wrongValue ? &other : kOSBooleanTrue};
     }
 };
 static const uint8_t delay[]={0x31,20,0x30,10,0x0c,2,'g','p',2,4,0x7f,0xff,0xff,0xff,
@@ -216,6 +237,7 @@ static void settings() {
     flags=0; denied(); flags=CS_VALID;
     platform=false; denied(); platform=true;
     permitted=false; denied(); permitted=true;
+    wrongValue=true; denied(); wrongValue=false;
     tool="example"; denied(); tool="com.apple.sysadminctl";
     panel=3; denied(); panel=4;
     native_keyevents_stage=0; denied(); native_keyevents_stage=3;
@@ -230,7 +252,7 @@ static void settings() {
     ++native_owner_data_device;
     assert(!nx_screen_seconds());
     native_owner_data_device=data;
-    assert(!testLock.busy);
+    assert(!testLock.busy && !references);
     balanced();
     fs=Vfs{};
 }

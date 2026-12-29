@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopControls(unittest.TestCase):
-    def compile_run(self, source, cpp=True):
+    def compile_run(self, source, cpp=True, extra=()):
         names = ("clang++", "g++", "zig") if cpp else ("clang", "gcc", "zig")
         tool = os.environ.get("CXX" if cpp else "CC") or next(
             (found for item in names if (found := shutil.which(item))), None)
@@ -22,7 +22,7 @@ class DesktopControls(unittest.TestCase):
             "-std=c11", "-Wno-unknown-pragmas", "-Wno-unused-parameter"]
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as work:
             exe = Path(work) / ("host.exe" if os.name == "nt" else "host")
-            subprocess.run([*compiler, *flags, "-UNDEBUG", "-O2", "-Wall", "-Wextra", "-Werror",
+            subprocess.run([*compiler, *flags, *extra, "-UNDEBUG", "-O2", "-Wall", "-Wextra", "-Werror",
                             "-I", ROOT / "package", ROOT / "tests" / source, "-o", exe],
                            env=dict(os.environ, TMP=work, TEMP=work), cwd=work, check=True)
             subprocess.run([exe], cwd=work, timeout=15, check=True)
@@ -38,6 +38,9 @@ class DesktopControls(unittest.TestCase):
 
     def test_screen_store(self):
         self.compile_run("nx729j_screen_store.cpp")
+
+    def test_screen_store_shared_ptr(self):
+        self.compile_run("nx729j_screen_store.cpp", extra=("-DIOKIT_ENABLE_SHARED_PTR=1",))
 
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")
