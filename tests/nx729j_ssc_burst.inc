@@ -316,6 +316,33 @@ void burstFaults() {
             assert(x.b.clean()==(stage==5));
         }
     }
+    // A successful stop is insufficient to publish if the release
+    // cannot be sent. A blocked transport may drain before the deadline.
+    for (unsigned fault=0;fault<3;++fault) {
+        SscTrial x;
+        assert(x.poll(1).phase==Burst::Arming);
+        x.send(ack(1)); x.send(report(100,1025,reading(0)));
+        assert(x.poll().phase==Burst::Stopping);
+        x.send(ack(2));
+        x.code=fault==0?QcomGlinkArgument:QcomGlinkAgain;
+        if (fault) {
+            assert(x.poll().phase==Burst::Closing && !x.b.view.count);
+            x.rig.now+=fault==1?4000:3999;
+            if (fault==2) x.code=0;
+        }
+        const auto v=x.poll();
+        assert(v.stopped && !v.uncertain);
+        if (fault==2) {
+            assert(v.closed && v.fresh(x.rig.now) && x.b.clean() && x.writes==3);
+            continue;
+        }
+        assert(v.phase==Burst::Failed && !v.count && !v.closed && !v.fresh(x.rig.now));
+        assert(!x.b.clean() && v.error==(fault?Burst::Timeout:Burst::ReleaseFailed));
+        const auto calls=x.calls;
+        x.b.discard();
+        assert(!Burst::options(x.rig.s.view,x.b.view,x.rig.now));
+        assert(x.poll(2).phase==Burst::Failed && x.calls==calls && x.writes==2);
+    }
     for (unsigned fault=0;fault<16;++fault) {
         SscTrial x;
         if (!fault) x.code=QcomGlinkAgain;

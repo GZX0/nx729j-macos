@@ -1079,8 +1079,15 @@ static void sensorRenewal() {
             }
             if (fault==3) {
                 assert(nxTrialView.uncertain && nx_sensors_submit()==-EIO);
+            } else if (fault==4) {
+                assert(!nxTrialView.fresh(tick) && nxTrialView.stopped && !nxTrialView.closed &&
+                       !nxTrialView.uncertain && nxTrialView.error==NxTrial::ReleaseFailed);
+                assert(nx_trial_text(text,sizeof text)>0 && !strstr(text,"data=") &&
+                       strstr(text,"sample=failed kind=1 tried=01 options=00 window_ms=0") &&
+                       strstr(text,"err=9 stopped=1 closed=0 uncertain=0"));
+                assert(nx_trial_submit(2)==-EAGAIN && nx_sensors_submit()==-EALREADY);
             } else {
-                assert(nxTrialView.fresh(tick) && nxTrialView.stopped && nxTrialView.closed==(fault!=4));
+                assert(nxTrialView.fresh(tick) && nxTrialView.stopped && nxTrialView.closed);
                 assert(nx_trial_submit(1)==-EALREADY && nx_sensors_submit()==-EALREADY);
             }
             const auto when=nxSensorsView.sampled;

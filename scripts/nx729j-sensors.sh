@@ -105,7 +105,7 @@ read_status() {
     action=="trial" {
         state=field(1,"sample"); which=num(2,"kind",6)
         tried=mask(3,"tried"); avail=mask(4,"options"); win=num(5,"window_ms",5000)
-        roundid=num(6,"round",16); err=num(7,"err",8)
+        roundid=num(6,"round",16); err=num(7,"err",9)
         stopped=num(8,"stopped",1); closed=num(9,"closed",1); uncertain=num(10,"uncertain",1)
         if (!roundid || err || (win && !avail) || (uncertain && stopped) ||
             (state=="idle")!=(which==0) || (which && (state!="pending")!=has(tried,2^(which-1)))) exit 1

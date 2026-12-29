@@ -940,6 +940,13 @@ class HardwareReports(unittest.TestCase):
         self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", row)
         current = row.replace(b" err=", b" round=1 err=")
         self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", current)
+        lost = b"sample=failed kind=3 tried=04 options=00 window_ms=0 round=1 err=9 stopped=1 closed=0 uncertain=0"
+        self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", lost)
+        for bad in (lost.replace(b"closed=0",b"closed=1"),lost.replace(b"stopped=1",b"stopped=0"),
+                    lost.replace(b"options=00",b"options=01"),
+                    current.replace(b"options=3b window_ms=2822",b"options=00 window_ms=0").replace(b"closed=1",b"closed=0")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](bad, "sample")
         for bad in (current.replace(b"round=1", b"round=0"), current.replace(b"round=1", b"round=17"),
                     current.replace(b"closed=1", b"closed=0"), current.replace(b"-9810", b"-09810")):
             with self.assertRaises(ValueError):

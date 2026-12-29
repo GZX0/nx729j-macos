@@ -809,7 +809,7 @@ def _sample_report(data):
         rb"sample=(offline|idle|pending|arming|collecting|stopping|closing|ready|expired|failed)"
         rb" kind=([0-6]) tried=([0-3][0-9a-f]) options=([0-3][0-9a-f]) window_ms=(0|[1-9][0-9]{0,3})"
         rb"(?: round=([0-9]|1[0-6]))?"
-        rb" err=([0-8]) stopped=([01]) closed=([01]) uncertain=([01])"
+        rb" err=([0-9]) stopped=([01]) closed=([01]) uncertain=([01])"
         rb"(?: count=([1-9][0-9]?) accuracy=([1-3]) data=(0|-?[1-9][0-9]{0,8}),(0|-?[1-9][0-9]{0,8}),(0|-?[1-9][0-9]{0,8})"
         rb" axis=(na|[+-][xyz]) age_ms=(0|[1-9][0-9]{0,3}))?\n?", data)
     if not m:
@@ -825,9 +825,10 @@ def _sample_report(data):
             or (kind and (state != b"pending") != bool(tried & bit))
             or ((active or uncertain or state == b"offline") and options)
             or (epoch == b"0" and (state not in (b"offline", b"failed") or options))
-            or (epoch and stopped and not closed and options)
+            or (stopped and not closed and options)
+            or (err == 9 and (state != b"failed" or not stopped or closed or uncertain))
             or (state == b"ready") != bool(m[11]) or (state == b"failed" and not err)
-            or (state in (b"ready", b"expired") and (not stopped or err))
+            or (state in (b"ready", b"expired") and (not stopped or not closed or err))
             or (state in (b"offline", b"idle", b"pending") and (stopped or closed or uncertain or err))):
         raise ValueError(error)
     if state == b"ready":

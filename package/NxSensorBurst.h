@@ -10,7 +10,8 @@ struct Burst {
     static constexpr uint32_t firstPort=Survey::client+1;
     static constexpr uint64_t budgetMs=4000, responseMs=1000, observeMs=2000, ageMs=10000;
     enum Phase : unsigned { Off, Arming, Collecting, Stopping, Closing, Ready, Failed };
-    enum Error : unsigned { None, Offline, Busy, Refused, Timeout, Invalid, Client, NoSample, StopUnknown };
+    enum Error : unsigned { None, Offline, Busy, Refused, Timeout, Invalid, Client, NoSample, StopUnknown,
+                            ReleaseFailed };
     struct View {
         Phase phase=Off;
         Error error=None;
@@ -22,7 +23,7 @@ struct Burst {
         uint64_t received=0;
         bool running() const { return phase>=Arming && phase<=Closing; }
         bool fresh(uint64_t now) const {
-            return phase==Ready && stopped && !error && !uncertain && count &&
+            return phase==Ready && stopped && closed && !error && !uncertain && count &&
                    now>=received && now-received<ageMs;
         }
         const char *state(uint64_t now) const {
@@ -60,11 +61,9 @@ struct Burst {
     // Once a new manual check is queued its caller must not see the
     // previous kind's sample after an unsent request expires.
     void discard() {
-        if (view.running() || view.uncertain) return;
+        if (view.running() || view.uncertain || closeLost) return;
         const auto tried=view.attempted;
-        const bool debt=closeLost;
         *this={};
-        closeLost=debt;
         view.attempted=tried;
     }
 
@@ -124,9 +123,7 @@ struct Burst {
             Target found{};
             if (!survey.target(now,request-1,found) || found.node!=q->remote_node) return view;
             const auto prior=view.attempted;
-            const bool debt=closeLost;
             *this={};
-            closeLost=debt;
             target=found;
             local=firstPort+survey.view.round*Survey::stride+target.kind;
             view.kind=target.kind;
@@ -168,7 +165,12 @@ struct Burst {
             const int rc=write(*q,0,send);
             if (rc==QcomGlinkAgain && now>=since && now-since<budgetMs) return view;
             view.closed=rc==0;
-            if (!view.closed) closeLost=true;
+            if (!view.closed) {
+                // DISABLE was acknowledged, but the local QRTR release
+                // was not sent. Do not publish, retry or reuse the port.
+                closeLost=true;
+                if (view.stopped && !view.error) view.error=ReleaseFailed;
+            }
             if (!view.stopped || view.error || !samples.count || now<samples.received ||
                 now-samples.received>=ageMs) {
                 fail(view.error?view.error:StopUnknown,!view.stopped);
