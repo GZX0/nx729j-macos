@@ -32,6 +32,7 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxScpq.h"
+#include "NxAdc.h"
 #include "NxFanSense.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
@@ -2561,6 +2562,8 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
     release(config);
     release(core);
 }
+
+#include "NxAdcBridge.inc"
 
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and
 // Goodix leave their wait masks programmed after disabling the commands.

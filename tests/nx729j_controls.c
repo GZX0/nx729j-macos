@@ -58,6 +58,13 @@ static int (*nx_bt_audit_snapshot)(char *, unsigned);
 static int (*nx_accessory_status)(char *, unsigned);
 static int (*nx_dp_switch_status)(char *, unsigned);
 static int (*nx_buses_status)(char *, unsigned);
+static int (*nx_adc_status)(char *, unsigned);
+static unsigned adcReads;
+static int adc(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++adcReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"ADC",3); return 3;
+}
 static unsigned busReads;
 static int buses(char *s, unsigned cap) {
     assert(!uid && cap==512); ++busReads;
@@ -251,8 +258,22 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=14;
+    value=15;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=14;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_adc_status=adc;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxadc,&read)==ENOENT && !adcReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !adcReads && run(nxadc,&write)==EPERM);
+    assert(!run(nxprobe,&write) && adcReads==1 && !busReads && !tempReads && !chargeReads);
+    uid=501;
+    assert(!run(nxadc,&read) && !strcmp(output,"ADC") && adcReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxadc,&read)==ENOENT && adcReads==2);
+    shortReport=0;
     value=13;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_buses_status=buses;

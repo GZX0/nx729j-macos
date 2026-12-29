@@ -90,6 +90,26 @@ class Retail(unittest.TestCase):
         self.assertEqual(result["audio"]["rx_id"], "240217010d00")
         self.assertEqual(result["audio"]["tx_id"], "230217010d00")
         self.assertIsNone(result["audio"]["amp_revision"])
+        self.assertEqual(result["thermistors"]["channels"], {
+            "xo-therm": "044", "skin-msm-therm": "144", "cam-flash-therm": "145", "wlan-therm": "146",
+            "pa-therm-1": "147", "rear-tof-therm": "148", "usb-therm": "747", "wls-therm": "749"})
+        self.assertFalse(result["thermistors"]["hardware_sampled"])
+
+    def test_thermistor_mux(self):
+        frag = wire["fragment"]
+        adc = frag(8) + "/qcom,pmk8550@0/vadc@9000"
+        self.reject(self.overlay.get(adc), "reg", props(0x9000, 0x7100))
+        self.reject(self.overlay.get(adc), "interrupts", props(0, 0x90, 1, 1, 0, 0x90, 1, 1))
+        for name, zone, channel in wire["THERMISTORS"]:
+            n = self.overlay.get(adc+"/"+name)
+            self.reject(n, "reg", props(channel ^ 1))
+            self.reject(n, "qcom,pre-scaling", props(1, 3))
+            self.reject(n, "qcom,hw-settle-time", props(20))
+            self.reject(n, "qcom,ratiometric", props(0))
+            self.reject(self.overlay.get(frag(12)+"/"+zone), "thermal-sensors",
+                        props(self.overlay.get(adc).scalar("phandle"), channel ^ 1))
+        self.reject(self.base.symbol("spmi_bus"), "qcom,ee", props(1), True)
+        self.reject(self.base.symbol("spmi_bus"), "reg", props(0xc42d000, 0x4000), True)
 
     @unittest.skipUnless(QMP.is_file(), "requires pinned QcomQmpUsb3.h")
     def test_linux_usb3_parameters(self):

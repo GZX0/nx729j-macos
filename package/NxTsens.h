@@ -161,6 +161,7 @@ struct Snapshot {
 
 #ifdef KERNEL
 extern "C" void nx_fan_lpg(nx_fan::Lpg *) __attribute__((weak_import));
+extern "C" int nx_adc_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 #endif
 // Only an explicit root request can observe GPIO174. Do not join the
 // periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
@@ -204,15 +205,39 @@ extern "C" int nx_accessory_status(char *text, unsigned size) {
     });
 }
 
-// The active audio/DSP profiles may change shared pins and clocks.
+// The active audio/DSP profiles may change shared pins, clocks or ADC usage.
+namespace nx_tsens {
+static bool passiveProfile() {
+    char dsp[3] = {}, audio[3] = {};
+    return profile() &&
+           PE_parse_boot_arg_str("adsp", dsp, sizeof dsp) && dsp[0]=='0' && !dsp[1] &&
+           PE_parse_boot_arg_str("audio", audio, sizeof audio) && audio[0]=='0' && !audio[1];
+}
+using Observer = int (*)(char *,unsigned,bool (*)(void));
+static int adcStatus(char *text,unsigned size,Observer observe) {
+    if (!text || size < 2) return -EINVAL;
+    text[0]=0;
+    if (!observe || !passiveProfile()) return -ENOTSUP;
+    auto available=[]() { return !native_thermal_info[0] && !readSleeping(); };
+    if (!available()) return -EBUSY;
+    const int rc=observe(text,size,available);
+    if (!available()) { text[0]=0; return -EBUSY; }
+    return rc;
+}
+} // namespace nx_tsens
+
+extern "C" int nx_adc_status(char *text,unsigned size) {
+#ifdef KERNEL
+    return nx_tsens::adcStatus(text,size,nx_adc_observe);
+#else
+    return nx_tsens::adcStatus(text,size,nullptr);
+#endif
+}
+
 extern "C" int nx_buses_status(char *text, unsigned size) {
     if (!text || size < 2) return -EINVAL;
     text[0] = 0;
-    char dsp[3] = {}, audio[3] = {};
-    if (!nx_tsens::profile() ||
-        !PE_parse_boot_arg_str("adsp", dsp, sizeof dsp) || dsp[0]!='0' || dsp[1] ||
-        !PE_parse_boot_arg_str("audio", audio, sizeof audio) || audio[0]!='0' || audio[1])
-        return -ENOTSUP;
+    if (!nx_tsens::passiveProfile()) return -ENOTSUP;
     return nx_pads::snapshot<nx_tsens::Region>(text,size,[]() {
         return native_thermal_info[0] || readSleeping();
     });

@@ -662,6 +662,25 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")
 
+    def test_adc_only_observes_status(self):
+        row = (b"ADC st=2 pmk=514a sdam=2e07 owner=5 bank0=01/00/00/00/00/00 "
+               b"bank1=00/01/86/01/00/00 flags=0/f applied=0")
+        self.check_cache("adc", "/usr/sbin/sysctl -n kern.nxadc", row)
+        for state, page, reg in ((1, 0, 0), (2, 0x90, 0), (3, 1, 5), (4, 0x91, 0xe5),
+                                 (5, 1, 4), (6, 0x90, 0x46), (7, 0x91, 0), (8, 0, 0)):
+            msg = f"ADC st=-{state} page={page:03x} reg={reg:02x} applied=0"
+            self.assertEqual(live["hardware_report"](msg.encode()+b"\n", "adc"), msg)
+        for bad in (row + b"\nprivate", row + b"\n\n", row[:-1], row[:-1] + b"1", b"x"*161,
+                    row.replace(b"514a", b"5147"), row.replace(b"2e07", b"2eff"), row.replace(b"2e", b"2E"),
+                    row.replace(b"owner=5", b"owner=8"), row.replace(b"0/f", b"0/7"), row.replace(b"86", b"ff"),
+                    row.replace(b"86", b"80"), row.replace(b"bank1", b"bank0"), row.replace(b"0/f", b"1/f"),
+                    *(b"ADC st=-" + part + b" applied=0" for part in
+                      (b"1 page=001 reg=00", b"2 page=000 reg=00", b"2 page=090 reg=04",
+                       b"3 page=001 reg=45", b"4 page=091 reg=5c", b"5 page=090 reg=46",
+                       b"6 page=091 reg=00", b"7 page=092 reg=00", b"8 page=000 reg=04"))):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](bad, "adc")
+
     def test_cached_pin_roles(self):
         accessory = (b"ACCESSORY st=stable gpio62=00000000 gpio63=00000000 gpio9=00000801 gpio61=00000200 "
                      b"gpio8=00000000 gpio60=00000200 gpio14=00000200 applied=0")

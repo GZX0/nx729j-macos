@@ -71,6 +71,7 @@ HARDWARE_QUERIES = {
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
+    "adc": "/usr/sbin/sysctl -n kern.nxadc",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -377,6 +378,42 @@ def _tlmm_gpio(cfg, output=False):
     """Match SM8550 ownership, GPIO mux, strong pull-up and direction."""
     return ((cfg & ~0x39c3) == (0x200 if output else 0)
             and (cfg & 0x1800) in (0, 0x1800) and (not cfg & 0x2000 or (cfg & 3) == 3))
+
+
+def _adc_report(data):
+    """Check the PMK pair without trusting the status classification or reading a result."""
+    error = "Unexpected ADC report. Raw output withheld."
+    if len(data) > 160:
+        raise ValueError(error)
+    raw = data.removesuffix(b"\n")
+    fail = re.fullmatch(rb"ADC st=-([1-8]) page=(000|001|090|091) reg=([0-9a-f]{2}) applied=0", raw)
+    if fail:
+        state, page, reg = (int(x, 16) for x in fail.groups())
+        if state in (1, 8):
+            valid = page == reg == 0
+        elif state == 2:
+            valid = page and reg == 0
+        elif state == 5:
+            valid = page and reg in (4, 5)
+        else:
+            valid = page and (reg in (4, 5) or (state == 7 and reg == 0) or
+                              (page != 1 and reg in (0x45, 0xe5, 0x46, 0x48, 0x49, 0x4a)))
+        if not valid:
+            raise ValueError(error)
+    else:
+        bank = b"/".join([rb"([0-9a-f]{2})"] * 6)
+        ok = re.fullmatch(rb"ADC st=2 pmk=514a sdam=2e([0-9a-f]{2}) owner=[0-7] bank0=" + bank +
+                          b" bank1=" + bank + rb" flags=([0-9a-f])/([0-9a-f]) applied=0", raw)
+        if not ok or b"ff" in ok.groups():
+            raise ValueError(error)
+        values = [int(x, 16) for x in ok.groups()[1:]]
+        for i in range(2):
+            hs, req, status, low, high, eoc = values[i*6:i*6+6]
+            bits = (int(hs != 1 or req != 0) | (2 if status & 0x80 else 0) |
+                    (4 if low or high or eoc or status & 1 else 0) | (8 if status & 0x7e else 0))
+            if bits != values[12+i]:
+                raise ValueError(error)
+    return raw.decode("ascii")
 
 
 def _pin_report(data, mode):
@@ -797,6 +834,8 @@ def hardware_report(data, mode):
         return _charge_flags(data)
     if mode == "charge":
         return _charge_report(data)
+    if mode == "adc":
+        return _adc_report(data)
     if mode == "pdc":
         # Only a visible, inactive and unregistered Group 1 SPI. Boot
         # affinity and edge configuration are independent observations.

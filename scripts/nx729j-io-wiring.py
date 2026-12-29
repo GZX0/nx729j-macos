@@ -314,6 +314,49 @@ def accessory_routes(t, overlay):
     unmodified_routes(t, overlay, paths, checked)
 
 
+THERMISTORS = (
+    ("pmk8550_xo_therm", "xo-therm", 0x044),
+    ("pm8550_msm_therm", "skin-msm-therm", 0x144),
+    ("pm8550_cam_flash_therm", "cam-flash-therm", 0x145),
+    ("pm8550_wlan_therm", "wlan-therm", 0x146),
+    ("pm8550_pa_therm_1", "pa-therm-1", 0x147),
+    ("pm8550_rear_tof_therm", "rear-tof-therm", 0x148),
+    ("pm8550b_usb_therm", "usb-therm", 0x747),
+    ("pm8550b_wls_therm", "wls-therm", 0x749),
+)
+PMK_PATH = "/qcom,pmk8550@0"
+
+
+def thermistors(o):
+    """Fixed ADC identities and thermal handles. Never infer a populated input."""
+    for i, target in ((8, "spmi_bus"), (12, "thermal_zones"), (14, "thermal_zones")):
+        o.external(f"/fragment@{i}", "target", target)
+    node = fragment(8) + PMK_PATH
+    pmk = o.get(node)
+    path = node + "/vadc@9000"
+    adc = o.get(path)
+    require(pmk.strings("compatible") == ["qcom,spmi-pmic"] and pmk.cells("reg") == [0, 0]
+            and adc.strings("compatible") == ["qcom,spmi-adc5-gen3"]
+            and adc.cells("reg") == [0x9000, 0x9100] and adc.cells("#thermal-sensor-cells") == [1]
+            and adc.strings("interrupt-names") == ["adc-sdam0", "adc-sdam1"]
+            and adc.cells("interrupts") == [0, 0x90, 1, 1, 0, 0x91, 1, 1],
+            "review NX729J ADC5 Gen3 SDAM")
+    require(len({n.scalar("reg") for n in adc.children}) == len(adc.children) == 35,
+            "unexpected or aliased ADC channel")
+    for label, zone, channel in THERMISTORS:
+        n = o.get(path + "/" + label)
+        require(n.strings("label") == [label] and n.cells("reg") == [channel]
+                and n.properties.get("qcom,ratiometric") == b"" and n.cells("qcom,hw-settle-time") == [200]
+                and n.cells("qcom,pre-scaling") == [1, 1] and n.cells("qcom,adc-tm-type") == [1]
+                and set(n.properties) == {"label", "reg", "qcom,ratiometric", "qcom,hw-settle-time",
+                                          "qcom,pre-scaling", "qcom,adc-tm-type"},
+                "review NX729J board thermistor " + zone)
+        sensor = fragment(12) + "/" + zone
+        o.local(sensor, "thermal-sensors", [path])
+        require(o.get(sensor).cells("thermal-sensors")[1:] == [channel], "wrong thermistor mapping")
+    require(not o.get(fragment(14) + "/xo-therm").properties, "review XO thermal overlay")
+
+
 def check_overlay(root):
     for n in root.walk():
         require(not {"maximum-speed", "qcom,qmp-phy-reg-offset", "qcom,qmp-phy-init-seq", "dr_mode"}
@@ -333,6 +376,7 @@ def check_overlay(root):
             "review fan LED interrupt and reset")
     check_audio(o)
     check_accessories(o)
+    thermistors(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
         o.external(f"/fragment@{n}", "target", key)
@@ -596,6 +640,18 @@ def check_base(root, overlay, qmp=None):
         t.symbol(label)
     require(t.symbol("soc") is t.get("/soc") and t.symbol("tlmm") is t.get("/soc/pinctrl@f000000")
             and t.symbol("spmi_bus") is t.get("/soc/qcom,spmi@c42d000"), "unexpected bus or TLMM")
+    controller = t.symbol("spmi_bus")
+    require(t.symbol("thermal_zones") is t.get("/soc/thermal-zones")
+            and controller.strings("compatible") == ["qcom,spmi-pmic-arb"]
+            and controller.cells("qcom,ee") == controller.cells("qcom,bus-id") == [0]
+            and controller.strings("reg-names") == ["cnfg", "core", "chnls", "obsrvr", "intr"]
+            and controller.cells("reg") == [0xc42d000, 0x4000, 0xc400000, 0x3000, 0xc500000,
+                                             0x400000, 0xc440000, 0x80000, 0xc4c0000, 0x10000]
+            and not controller.children, "review SPMI ownership or apertures")
+    spmi, zones = "/soc/qcom,spmi@c42d000", "/soc/thermal-zones"
+    unmodified_routes(t, overlay, [spmi+PMK_PATH] + [zones+"/"+z for _, z, _ in THERMISTORS],
+                      (("/fragment@8", "spmi_bus", spmi), ("/fragment@12", "thermal_zones", zones),
+                       ("/fragment@14", "thermal_zones", zones)))
     check_bluetooth(t, overlay)
     accessory_routes(t, overlay)
     require(t.symbol("lpass_cdc") is t.get("/soc/spf_core_platform/lpass-cdc") and t.symbol("BOB1").enabled(),
@@ -707,6 +763,8 @@ def check(boot, table, qmp=None):
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
+            "thermistors": {"sdam": ["090", "091"], "hw_settle_us": 200, "hardware_sampled": False,
+                            "channels": {zone: f"{channel:03x}" for _, zone, channel in THERMISTORS}},
             "thermal": {"banks": list(map(len, TSENS)), "zones": sum(map(len, TSENS)),
                         "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],

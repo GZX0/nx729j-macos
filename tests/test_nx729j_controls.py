@@ -11,7 +11,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class DesktopControls(unittest.TestCase):
-    def compile_run(self, source, cpp=True, extra=()):
+    def compile_run(self, source, cpp=True, extra=(), cases=()):
         names = ("clang++", "g++", "zig") if cpp else ("clang", "gcc", "zig")
         tool = os.environ.get("CXX" if cpp else "CC") or next(
             (found for item in names if (found := shutil.which(item))), None)
@@ -26,6 +26,8 @@ class DesktopControls(unittest.TestCase):
                             "-I", ROOT / "package", ROOT / "tests" / source, "-o", exe],
                            env=dict(os.environ, TMP=work, TEMP=work), cwd=work, check=True)
             subprocess.run([exe], cwd=work, timeout=15, check=True)
+            for case in cases:
+                subprocess.run([exe, str(case)], cwd=work, timeout=10, check=True)
 
     def test_controls(self):
         self.compile_run("nx729j_controls.c", cpp=False)
@@ -50,6 +52,10 @@ class DesktopControls(unittest.TestCase):
 
     def test_scpq(self):
         self.compile_run("nx729j_scpq.cpp")
+
+    def test_adc(self):
+        # Each observer timeout retires the shared guard until the next boot.
+        self.compile_run("nx729j_adc.cpp", cases=range(36))
 
     def test_ucsi(self):
         self.compile_run("nx729j_ucsi.cpp")

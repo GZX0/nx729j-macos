@@ -302,7 +302,38 @@ static void busQuery() {
     }
 }
 
+static void adcQuery() {
+    char text[512]{};
+    reset();
+    auto observer=[](char *s,unsigned cap,bool (*ready)()) {
+        assert(ready() && cap==512);
+        ++opened;
+        if (action==1) asleep=true;
+        if (action==2) native_thermal_info[0]=1;
+        assert(ready()==(action==0));
+        return snprintf(s,cap,"ADC");
+    };
+    auto run=[&]() { return nx_tsens::adcStatus(text,sizeof text,observer); };
+    assert(nx_adc_status(nullptr,512)==-EINVAL && nx_adc_status(text,1)==-EINVAL);
+    assert(nx_adc_status(text,sizeof text)==-ENOTSUP && !opened && !*text);
+    badProfile=true;
+    assert(run()==-ENOTSUP && !*text && !opened);
+    for (unsigned i=1;i<=6;++i) {
+        reset(); badBusArg=i;
+        assert(run()==-ENOTSUP && !*text && !opened);
+    }
+    for (unsigned i=1;i<=2;++i) {
+        reset(); action=i;
+        assert(run()==-EBUSY && !*text && opened==1);
+        assert(run()==-EBUSY && !*text && opened==1);
+    }
+    reset();
+    assert(run()==3 && !strcmp(text,"ADC") && opened==1);
+    reset();
+}
+
 int main() {
+    adcQuery();
     accessoryQuery();
     busQuery();
     triggers();
