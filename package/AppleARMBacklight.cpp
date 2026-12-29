@@ -56,8 +56,10 @@ extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+#ifndef NX729J_PANEL
 extern "C" void sheng_als_notify_manual(int32_t nits_16_16) __attribute__((weak_import));
 extern "C" void sheng_als_notify_display(int active) __attribute__((weak_import));
+#endif
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -445,7 +447,9 @@ class ShengBacklight : public IOService {
         const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
         if (displayOn) {
             __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+#ifndef NX729J_PANEL
             if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
+#endif
         }
         IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
               displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
@@ -476,7 +480,9 @@ class ShengBacklight : public IOService {
         if (message == kIOMessageSystemWillSleep) {
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
+#ifndef NX729J_PANEL
             if (&sheng_als_notify_display) sheng_als_notify_display(0);
+#endif
             IOLog("sheng backlight: system going to sleep, panel dark\n");
             if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
             return kIOReturnSuccess;
@@ -484,8 +490,10 @@ class ShengBacklight : public IOService {
         if (message == kIOMessageSystemWillNotSleep) {
             __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
             __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
+#ifndef NX729J_PANEL
             if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
+#endif
             IOLog("sheng backlight: sleep cancelled, restoring panel level\n");
             if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
             return kIOReturnSuccess;
@@ -969,7 +977,11 @@ OSDefineMetaClassAndStructors(ShengBacklight, IOService)
 #endif
 
 extern "C" void sheng_backlight_set_als(int32_t nits_16_16) {
+#ifdef NX729J_PANEL
+    (void)nits_16_16; // No tablet curve or bypass of the NX DSI owner's inbox.
+#else
     ShengBacklight::applyAls(nits_16_16);
+#endif
 }
 
 extern "C" uint64_t sheng_als_now_ms(void) {
@@ -979,9 +991,15 @@ extern "C" uint64_t sheng_als_now_ms(void) {
 }
 
 extern "C" int sheng_i2c_hub2_xfer(uint8_t addr, uint8_t reg, uint8_t *val, int is_write) {
+#ifdef NX729J_PANEL
+    // 0x988000 belongs to the NX FSA4480 / FM bus. No KTZ owner here.
+    (void)addr; (void)reg; (void)val; (void)is_write;
+    return -19;
+#else
     ShengBacklight *self = __atomic_load_n(&gBacklightInstance, __ATOMIC_ACQUIRE);
     if (!self || !val || addr == kAddress) return -19;
     return self->hub2Xfer(addr, reg, val, is_write != 0);
+#endif
 }
 
 // Re-applies the stored level on the backlight work loop when ShengPowerPolicy changes power mode (e.g. Low Power Mode).
@@ -993,11 +1011,13 @@ extern "C" void sheng_backlight_policy_refresh(void) {
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
 extern "C" void sheng_backlight_lid(bool closed) {
     __atomic_store_n(&gLidClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+#ifndef NX729J_PANEL
     if (&sheng_als_notify_display) {
         const int active = !closed && !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) &&
                            !__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
         sheng_als_notify_display(active);
     }
+#endif
     const bool waits = __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) || __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
     IOLog("sheng backlight: lid %s, panel %s\n", closed ? "closed" : "open",
           closed ? "dark" : waits ? "dark until the display shows frames" : "back to its level");
@@ -1013,7 +1033,9 @@ extern "C" void sheng_backlight_display(bool on) {
         __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
         if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+#ifndef NX729J_PANEL
         if (&sheng_als_notify_display) sheng_als_notify_display(0);
+#endif
         IOLog("sheng backlight: display off, panel dark\n");
         if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
         return;
@@ -1043,6 +1065,10 @@ extern "C" void nx_backlight_start() {
 }
 #endif
 extern "C" void sheng_backlight_start(void) {
+#ifdef NX729J_PANEL
+    // NX is started only via nx_backlight_start. Keep the tablet symbol inert.
+    return;
+#endif
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;
     wr(gGcc.va, kGccVote, rd(gGcc.va, kGccVote) | kVoteBits);

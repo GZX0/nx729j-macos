@@ -14,8 +14,9 @@ extern volatile int32_t native_qrtr_stats[16];
 extern char native_qrtr_text[96];
 
 /* Non-Mach-O hosts cannot rely on weak_import. */
-void sheng_als_attach(void) {}
-int sheng_als_enabled(void) { return 0; }
+/* Even if a legacy object is present it must not reach NX or own its hooks. */
+void sheng_als_attach(void) { assert(!NX729J_ADSP); }
+int sheng_als_enabled(void) { assert(!NX729J_ADSP); return 0; }
 void sheng_tftp_attach(void) { assert(0); }
 void sheng_fastrpc_start(void) { assert(0); }
 

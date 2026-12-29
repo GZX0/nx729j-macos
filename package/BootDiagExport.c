@@ -428,6 +428,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
   size_t at = 0;
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
   if (&native_als_stats) {
     static const char f_als[] BDE_DC =
       "als: m=%d st=%d n=%d:%d rx=%d err=%d smp=%d tx=%d mlux=%d sm=%d nits=%d upd=%d sup=%d man=%d on=%d txe=%d\n";
@@ -437,6 +438,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
                      a[8], a[9], a[10], a[11], a[12], a[13], a[14], a[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+#endif
   if (&native_qrtr_stats) {
     static const char f_qrtr[] BDE_DC =
       "qrtr: st=%d rx=%d data=%d bad=%d tx=%d ref=%d req=%d ans=%d node=%d svc=%d up=%d dn=%d unrt=%d last=%x\n";
@@ -451,6 +453,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
     int n = snprintf(text + at, sizeof text - at, f_qt, native_qrtr_text);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+#if !defined(XNU_TARGET_OS_OSX) || !XNU_TARGET_OS_OSX
   if (&native_tftp_stats) {
     static const char f_tftp[] BDE_DC =
       "tftp: att=%d rrq=%d wrq=%d srv=%d eno=%d rx=%d\n";
@@ -468,6 +471,7 @@ static int unixnu_als_diag SYSCTL_HANDLER_ARGS {
                      f[8], f[9], f[10], f[11], f[12], f[13], f[14], f[15]);
     if (n > 0) at += (size_t)n < sizeof text - at ? (size_t)n : sizeof text - at - 1;
   }
+#endif
 #pragma clang diagnostic pop
   if (!at) return ENOTSUP;
   text[at] = 0;

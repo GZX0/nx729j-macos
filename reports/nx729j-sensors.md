@@ -25,6 +25,8 @@
 
 ## 与其他设备的区别
 
+本地 macOS 构建脚本跳过 ShengFastRpc、ShengTftp 和 ShengAls，避免带入原平板注册表中的 50 份文件及它的 SMMU 初始化逻辑。iPadOS 路径保持原样。QRTR 在红魔上不发布未实现的注册表服务，旧的 ALS 启动参数也不取得电池客户端使用的回调。旧平板背光服务不能经共享入口操作 0x988000 总线或绕过亮度队列。当前手机仍是修改前的内核，这些变化尚待合并构建。
+
 同机 [Linux 项目](https://github.com/KFCheems/nx729j-mainline-linux/tree/fcd37871e01c5fca37d1fb2859a54469647ed132)提供了 ADSP 和外设连线依据。传感器识别另需高通 sensor_pd 和 SSC。对照本地 OnePlus Pad 2 Pro 的 Sm8750Sensors、平板 ShengAls 与红魔 ROM，仅复用协议。没有把其他机型的供电、GPIO、注册表、亮度曲线和校准表移到红魔。
 
 原厂通过 fastrpcglink-apps-dsp 通道访问 ADSP，设备树声明传感器保护域恢复支持。7 份基础树都声明 5 组 adsprpc-smd 客户端。第一组使用 0x1003/0x80 和 0x1063/0，后四组的 ID 依次递增。IOVA 池为 0x60000000 起、长 0x98000000。这个范围与其他设备各自的 IOVA 空间可以重叠，不能作为物理地址或独占权证明。节点 cb10 至 cb14 的编号也不能视为已分配的 SMMU 硬件上下文。后续需要确认服务实例、专属映射和本机的只读注册表来源。

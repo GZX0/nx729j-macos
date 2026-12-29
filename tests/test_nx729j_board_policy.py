@@ -14,6 +14,46 @@ CC = os.environ.get("CC") or shutil.which("clang") or shutil.which("gcc") or shu
 
 @unittest.skipUnless(CC, "C11 host compiler required")
 class BoardPolicy(unittest.TestCase):
+    def test_sensor_files_are_board_specific(self):
+        source = (ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
+        # Inspect just the build loop guards. No kernel objects or tools.
+        import ast
+        tree = ast.parse(source)
+        stems = {"ShengAls", "ShengFastRpc", "ShengTftp", "ShengQrtr"}
+        skipped = set()
+        for loop in tree.body:
+            if not isinstance(loop, ast.For):
+                continue
+            names = {n.value for n in ast.walk(loop.iter) if isinstance(n, ast.Constant)
+                     and isinstance(n.value, str)} & stems
+            for guard in loop.body:
+                if not isinstance(guard, ast.If) or not any(isinstance(n, ast.Continue) for n in guard.body):
+                    continue
+                condition = ast.unparse(guard.test)
+                if not names:
+                    continue
+                self.assertIn(condition, ("MACOS and stem == 'ShengFastRpc'",
+                                          "MACOS and stem in ('ShengAls', 'ShengTftp')"))
+                for name in names:
+                    if name in condition:
+                        skipped.add(name)
+        self.assertEqual(skipped, stems - {"ShengQrtr"})
+        self.assertIn("if not MACOS:\n    sources += [KITS / name for name in ('ShengAls.c'", source)
+
+    def test_nx_does_not_own_tablet_backlight_bus(self):
+        source = (ROOT / "package/AppleARMBacklight.cpp").read_text(encoding="utf-8")
+        def extract(symbol):
+            start = source.index(symbol + "(")
+            return source[start:source.index("\n}", start)+2]
+        level = extract("sheng_backlight_set_als")
+        xfer = extract("sheng_i2c_hub2_xfer")
+        start = extract("sheng_backlight_start")
+        self.assertIn("return;", start.split("#endif")[0])
+        self.build("#include <assert.h>\n#include <stdint.h>\n#define NX729J_PANEL 1\nvoid " + level +
+                   "\nint " + xfer + "\nint main(void) { uint8_t v=11; sheng_backlight_set_als(123);"
+                   "for (unsigned i=0; i<128; ++i) for (int w=0;w<=1;++w)"
+                   " assert(sheng_i2c_hub2_xfer(i,0,&v,w)==-19 && v==11); return 0; }\n")
+
     def build(self, fragment):
         compiler = [CC, "cc"] if Path(CC).stem == "zig" else [CC]
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
