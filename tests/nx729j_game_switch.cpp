@@ -142,6 +142,7 @@ static void accessoryQuery() {
     assert(n>0 && n==int(strlen(text)) && !refs && !live && !pauses);
     assert(!strcmp(text,"ACCESSORY st=stable gpio62=80001800 gpio63=80001801 gpio9=80001802 "
                         "gpio61=80001803 gpio8=80001804 gpio60=80001805 gpio14=80001806 applied=0"));
+    puts(text);
     reset(); accessories=true;
     assert(nx_accessory_status(text,4)==-EOVERFLOW && !*text && !refs && !live);
     auto run=[&](unsigned invalidAt,unsigned changeAt,unsigned busyAt) {
@@ -157,6 +158,7 @@ static void accessoryQuery() {
         if (i>7) {
             assert(run(0,i,15)>0 && AccessPin::reads==i && strstr(text,"st=changed") &&
                    strstr(text,"after=8000000") && !strstr(text,"st=stable"));
+            puts(text);
         }
     }
 }

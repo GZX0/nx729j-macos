@@ -22,7 +22,13 @@ class Tsens(unittest.TestCase):
                             "-fno-rtti", ROOT / "tests/nx729j_tsens_host.cpp", "-o", exe],
                            check=True, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
             records = subprocess.check_output([exe], cwd=folder, timeout=10).splitlines()
-        parse = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["temperature_report"]
+        live = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))
+        dp = [line for line in records if line.startswith(b"DPSW ")]
+        self.assertEqual(len(dp), 7)
+        for line in dp:
+            self.assertEqual(live["hardware_report"](line, "dpsw"), line.decode())
+        records = [line for line in records if line not in dp]
+        parse = live["temperature_report"]
         self.assertEqual(len(records), 46)
         reports = [parse(line) for line in records]
         names = ("aoss-0 cpuss-0 cpuss-1 cpuss-2 cpuss-3 cpu-1-0 cpu-1-1 cpu-1-2 cpu-1-3 cpu-1-4 "

@@ -15,7 +15,7 @@ static bool PE_parse_boot_arg_str(const char *key, char *out, unsigned size) {
 
 static unsigned cfg[] = {0x241, 0x200, 0, 0x283, 0x081};
 static unsigned io[] = {2, 1, 3, 3, 2};
-static unsigned opened, inputs, checks, stop, change;
+static unsigned opened, inputs, checks, stop, change, transfers;
 static bool busy() { return ++checks == stop; }
 struct Mock {
     unsigned i, reads = 0, samples = 0;
@@ -26,6 +26,7 @@ struct Mock {
         return change != 4 || i != 2;
     }
     unsigned read(unsigned off) {
+        ++transfers;
         if (off == 0) {
             ++reads;
             if (i == 1 && ((change == 1 && reads == 2) || (change == 2 && reads > 2))) return cfg[i] ^ 1;
@@ -42,11 +43,11 @@ int main() {
     using nx_audio::status;
     char buf[128];
     auto run = [&](unsigned n = sizeof buf) {
-        opened = inputs = checks = 0;
+        opened = inputs = checks = transfers = 0;
         buf[0] = '!';
         int rc = status<Mock>(buf, n, busy);
         if (rc < 0) assert(!buf[0]);
-        else assert(rc == int(strlen(buf)));
+        else { assert(rc == int(strlen(buf))); puts(buf); }
         return rc;
     };
     assert(status<Mock>(nullptr, 8, busy) == -EINVAL);
@@ -57,11 +58,15 @@ int main() {
     for (auto key : wrong) { bad = key; assert(run() == -ENOTSUP && !opened); }
     bad = nullptr;
     stop = 1; assert(run() == -EBUSY && !opened);
-    stop = 12; assert(run() == -EBUSY && inputs == 31);
+    for (stop=2; stop<=37; ++stop) {
+        assert(run()==-EBUSY && opened==(stop<=6 ? stop-2 : 5));
+        assert(transfers==(stop<=6 ? 0 : stop-7));
+    }
     stop = 0; assert(run() > 0 && inputs == 31);
     assert(!strcmp(buf, "AUDIO st=stable cfg=241/200/000/283/081 level=1/0/1/1/0 applied=0"));
     for (change = 1; change <= 3; ++change) {
-        assert(run() > 0 && strstr(buf, "st=changed") && strstr(buf, "level=na/na/na/na/na"));
+        assert(run() > 0 && !strcmp(buf, "AUDIO st=changed applied=0"));
+        assert(transfers==(change==1?6u:change==2?25u:17u));
     }
     assert(run() == -EIO && !inputs);
     change = 0;

@@ -36,7 +36,7 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 | 反插，方向 1 | 0 | 1 | reverse |
 | 断开 | 1 | 保持 | isolated |
 
-待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。仅当方向和归属符合要求时读 GPIO11 输入和 GPIO90/91 输出锁存位。GPIO11 复用为 PHY 等功能时显示 na，仍可单独判断开关。插拔期间读数有变化时丢弃整组。这里只查询 `aux_latch`，不接管引脚。
+待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。仅当方向和归属符合要求时读 GPIO11 输入和 GPIO90/91 输出锁存位。GPIO11 复用为 PHY 等功能时显示 na，仍可单独判断开关。插拔期间读数有变化时丢弃整组。电脑端使用 [SSH 读取工具](../scripts/nx729j-live.py) 的 `--hardware dpsw` 从缓存复算 `aux_latch`，核对低电平有效的使能位和方向，不接管引脚。
 
 [开关时序](../package/NxDpRoute.h)在同一把锁下取得通知和角色样本。`kern.nxalt` 的 `aux_target` 仅给出目标方向。需已确认端口通知、未过期的 UCSI、DP Alt Mode 伙伴和 PD 模式一致。允许从供电 Hub 受电。没有 USB 数据功能的纯 DP 适配器可以单独判断。HPD 低时不能读显示器。切换过程先隔离、后换向、再接通，每步复查归属与回读，失去归属立即停止。预先由固件接通的开关不能直接接管。此时序只做了主机模拟，当前没有给它分配可写引脚。`applied=0` 表示本驱动没有执行切换。缓存分次采集，切勿仅凭数值相同判断本次插入成功。
 

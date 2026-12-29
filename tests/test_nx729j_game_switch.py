@@ -1,5 +1,6 @@
 """Exercise the two TLMM inputs with mock mappings and a simulated clock."""
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -22,7 +23,11 @@ class GameSwitch(unittest.TestCase):
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++",
                             ROOT / "tests/nx729j_game_switch.cpp", "-o", exe],
                            cwd=folder, env=env, check=True)
-            subprocess.run([exe], check=True, cwd=folder, timeout=10)
+            lines = subprocess.check_output([exe], cwd=folder, timeout=10).splitlines()
+        self.assertEqual(len(lines), 8)
+        parse = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["hardware_report"]
+        for line in lines:
+            self.assertEqual(parse(line, "accessory"), line.decode())
 
 
 if __name__ == "__main__":

@@ -662,6 +662,39 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")
 
+    def test_cached_pin_roles(self):
+        accessory = (b"ACCESSORY st=stable gpio62=00000000 gpio63=00000000 gpio9=00000801 gpio61=00000200 "
+                     b"gpio8=00000000 gpio60=00000200 gpio14=00000200 applied=0")
+        audio = b"AUDIO st=stable cfg=241/200/000/283/081 level=1/0/1/1/0 applied=0"
+        dp = (b"DPSW st=stable cfg11=00000000 cfg90=00000200 cfg91=00001a03 in11=1 en_latch=1 "
+              b"mode_latch=0 aux_latch=isolated applied=0")
+        for mode, row in (("accessory", accessory), ("audio", audio), ("dpsw", dp)):
+            self.check_cache(mode, "/usr/sbin/sysctl -n kern.nx" + mode, row)
+            for bad in (row + b"\nprivate", row + b"\n\n", row[:-1], row[:-1] + b"1", b"x"*257):
+                with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                    live["hardware_report"](bad, mode)
+        legacy = b"AUDIO st=changed cfg=241/200/000/283/081 level=na/na/na/na/na applied=0"
+        self.assertEqual(live["hardware_report"](legacy, "audio"), "AUDIO st=changed applied=0")
+        for wrong in (audio.replace(b"241", b"041"), audio.replace(b"241", b"ffffffff"),
+                      audio.replace(b"241", b"a41"), audio.replace(b"241", b"0241"),
+                      audio.replace(b"241", b"2241"), audio.replace(b"stable", b"config"),
+                      legacy.replace(b"na/", b"1/", 1)):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](wrong, "audio")
+        for wrong in (accessory.replace(b"gpio9", b"gpio8"), accessory.replace(b"00000801", b"ffffffff"),
+                      b"ACCESSORY st=changed gpio=17 before=00000000 after=00000001 applied=0",
+                      b"ACCESSORY st=changed gpio=14 before=00000001 after=00000001 applied=0"):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](wrong, "accessory")
+        for wrong in (dp.replace(b"isolated", b"normal"), dp.replace(b"stable", b"partial"),
+                      dp.replace(b"00000000", b"00000200"), dp.replace(b"en_latch=1", b"en_latch=na"),
+                      dp.replace(b"00001a03", b"ffffffff"), dp.replace(b"en_latch=1", b"en_latch=0")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](wrong, "dpsw")
+        partial = dp.replace(b"stable", b"partial").replace(b"00001a03", b"00000800").replace(
+            b"mode_latch=0", b"mode_latch=na")
+        self.assertEqual(live["hardware_report"](partial, "dpsw"), partial.decode())
+
     def test_fan_telemetry(self):
         prefix = b"FAN st=egpio cfg=00000801 end=00000801 level=na pwm_en=1 rpm=na"
         timer = b" lpg=2 kind=130b duty_bp=1905 period_ns=39375 timer_match=1 enable=84 timing=03/22/000c"

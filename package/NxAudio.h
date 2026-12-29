@@ -54,17 +54,21 @@ int status(char *text, unsigned size, bool (*busy)()) {
     if (busy()) return -EBUSY;
     Window win[count];
     for (unsigned i = 0; i < count; ++i) {
+        if (busy()) return -EBUSY;
         if (!win[i].open(0x0f100000ull + 0x1000ull * pins[i].gpio)) return -EIO;
     }
     unsigned cfg[count] = {}, bit[count] = {};
     const char *level[count] = {};
     bool changed = false, mismatch = false;
-    for (unsigned pass = 0; pass < 2; ++pass) {
-        for (unsigned i = 0; i < count; ++i) {
+    // Bracket the whole set. Do not read the new owner's IO register
+    // after a configuration change, even if the new mux is also GPIO.
+    for (unsigned pass = 0; pass < 2 && !changed; ++pass) {
+        for (unsigned k = 0; k < count; ++k) {
+            const unsigned i = pass ? count-1-k : k;
             if (busy()) return -EBUSY;
             const unsigned before = win[i].read(0);
             if (before == ~0u) return -EIO;
-            if (pass && cfg[i] != before) changed = true;
+            if (pass && cfg[i] != before) { changed = true; break; }
             cfg[i] = before;
             // Allow pull and drive strength only. Never read IO for a
             // different mux, direction or extended GPIO owner.
@@ -72,23 +76,24 @@ int status(char *text, unsigned size, bool (*busy)()) {
                 mismatch = true;
                 level[i] = "na";
             } else {
+                if (busy()) return -EBUSY;
                 const unsigned io = win[i].read(4);
                 if (io & ~3u) return -EIO;
                 const unsigned sample = (io >> (pins[i].output ? 1 : 0)) & 1u;
-                if (pass && sample != bit[i]) changed = true;
+                if (pass && sample != bit[i]) { changed = true; break; }
                 bit[i] = sample;
                 level[i] = sample ? "1" : "0";
             }
+            if (busy()) return -EBUSY;
             const unsigned after = win[i].read(0);
             if (after == ~0u) return -EIO;
-            if (after != before) changed = true;
+            if (after != before) { changed = true; break; }
         }
     }
     if (busy()) return -EBUSY;
-    if (changed) for (auto &v : level) v = "na";
-    const int n = snprintf(text, size,
+    const int n = changed ? snprintf(text, size, "AUDIO st=changed applied=0") : snprintf(text, size,
         "AUDIO st=%s cfg=%03x/%03x/%03x/%03x/%03x level=%s/%s/%s/%s/%s applied=0",
-        changed ? "changed" : mismatch ? "config" : "stable",
+        mismatch ? "config" : "stable",
         cfg[0], cfg[1], cfg[2], cfg[3], cfg[4],
         level[0], level[1], level[2], level[3], level[4]);
     if (n <= 0 || unsigned(n) >= size) { text[0] = 0; return -EOVERFLOW; }

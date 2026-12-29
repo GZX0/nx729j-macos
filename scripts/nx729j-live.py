@@ -69,6 +69,9 @@ echo "BT staged=$staged marker_match=$marker daemon_match=$daemon running=$runni
 HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
+    "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
+    "audio": "/usr/sbin/sysctl -n kern.nxaudio",
+    "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
     "charge": "/usr/sbin/sysctl -n kern.nxcharge",
     "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
@@ -369,6 +372,77 @@ _GAME_STATUS = re.compile(
     rb"gpio17=(0|1|na) gpio85=(0|1|na) cfg17=" + _GAME_CONFIG + rb" cfg85=" + _GAME_CONFIG + rb"\n?")
 
 
+def _tlmm_gpio(cfg, output=False):
+    """Match SM8550 ownership, GPIO mux, strong pull-up and direction."""
+    return ((cfg & ~0x39c3) == (0x200 if output else 0)
+            and (cfg & 0x1800) in (0, 0x1800) and (not cfg & 0x2000 or (cfg & 3) == 3))
+
+
+def _pin_report(data, mode):
+    """Require an intact cached observation. No pin access or role changes."""
+    error = "Unexpected pin report. Raw output withheld."
+    if len(data) > 256:
+        raise ValueError(error)
+    raw = data.removesuffix(b"\n")
+    word = rb"([0-9a-f]{8})"
+    level = rb"(na|0|1)"
+    if mode == "accessory":
+        # These are only configurations. Even an input with the expected
+        # mux and direction provides no evidence of a button press.
+        pins = (b"62", b"63", b"9", b"61", b"8", b"60", b"14")
+        m = re.fullmatch(rb"ACCESSORY st=changed gpio=([1-9][0-9]?) before=" + word + b" after=" +
+                         word + b" applied=0", raw)
+        if m:
+            if m[1] not in pins or m[2] == m[3] or b"ffffffff" in m.groups():
+                raise ValueError(error)
+        else:
+            fields = b" ".join(b"gpio" + pin + b"=" + word for pin in pins)
+            m = re.fullmatch(b"ACCESSORY st=stable " + fields + b" applied=0", raw)
+            if not m or b"ffffffff" in m.groups():
+                raise ValueError(error)
+    elif mode == "audio":
+        if raw == b"AUDIO st=changed applied=0":
+            return raw.decode("ascii")
+        m = re.fullmatch(rb"AUDIO st=(stable|config|changed) cfg=" + b"/".join([_GAME_CONFIG]*5) +
+                         rb" level=" + b"/".join([level]*5) + rb" applied=0", raw)
+        if not m:
+            raise ValueError(error)
+        cfg = [int(x, 16) for x in m.groups()[1:6]]
+        bits = m.groups()[6:]
+        if 0xffffffff in cfg:
+            raise ValueError(error)
+        if m[1] == b"changed":
+            # Earlier builds kept a mixed set of configuration words.
+            if any(bit != b"na" for bit in bits):
+                raise ValueError(error)
+            return "AUDIO st=changed applied=0"
+        valid = [_tlmm_gpio(v, i in (0, 1, 3)) for i, v in enumerate(cfg)]
+        if valid != [b != b"na" for b in bits] or all(valid) != (m[1] == b"stable"):
+            raise ValueError(error)
+    elif mode == "dpsw":
+        if raw == b"DPSW st=changed applied=0":
+            return raw.decode("ascii")
+        m = re.fullmatch(rb"DPSW st=(stable|partial) cfg11=" + word + b" cfg90=" + word + b" cfg91=" +
+                         word + b" in11=" + level + b" en_latch=" + level + b" mode_latch=" + level +
+                         rb" aux_latch=(normal|reverse|isolated|unknown) applied=0", raw)
+        if not m:
+            raise ValueError(error)
+        cfg = [int(x, 16) for x in m.groups()[1:4]]
+        bits = m.groups()[4:7]
+        valid = [_tlmm_gpio(v, i != 0) for i, v in enumerate(cfg)]
+        if (0xffffffff in cfg or valid != [b != b"na" for b in bits]
+                or all(valid) != (m[1] == b"stable")):
+            raise ValueError(error)
+        # EN_N is active low. An isolated switch does not require MODE.
+        expected = b"isolated" if bits[1] == b"1" else b"unknown" if b"na" in bits[1:] else (
+            b"reverse" if bits[2] == b"1" else b"normal")
+        if m[8] != expected:
+            raise ValueError(error)
+    else:
+        raise ValueError(error)
+    return raw.decode("ascii")
+
+
 def _game_report(data):
     """Mirror NxGameSwitch.h. Only stable complementary GPIO inputs give a position."""
     message = "Unexpected GAME report. Raw output withheld."
@@ -377,11 +451,7 @@ def _game_report(data):
         raise ValueError(message)
     state, position, a, b = match.groups()[:4]
     cfg17, cfg85 = int(match[5], 16), int(match[6], 16)
-    def tlmm(cfg):
-        return (not cfg & ~0x39c3 and (cfg & 0x1800) in (0, 0x1800)
-                and (not cfg & 0x2000 or (cfg & 3) == 3))
-
-    inputs = tlmm(cfg17) and tlmm(cfg85)
+    inputs = _tlmm_gpio(cfg17) and _tlmm_gpio(cfg85)
     # Older kernels reported "config" for *all* high bits, even a
     # valid TLMM-owned shared pin. Never infer a position for that case.
     legacy_inputs = not (cfg17 | cfg85) & ~0x1c3
@@ -723,6 +793,8 @@ def hardware_report(data, mode):
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "game":
         return _game_report(data)
+    if mode in ("accessory", "audio", "dpsw"):
+        return _pin_report(data, mode)
     message = "Unexpected ADSP report. Raw output withheld."
     match = mode == "adsp" and len(data) <= 512 and _ADSP_STATUS.fullmatch(data)
     if not match:
@@ -1173,7 +1245,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached hardware observations (including PM8550 fan, SSC and UART14), or inspect BT runtime and tty presence over SSH")
+                        help="read cached pin, fan, SSC, UART14 or power state, or inspect BT runtime and tty presence over SSH")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

@@ -1,5 +1,6 @@
 """Exercise the NX729J pin observer and actual Sheng mode guard without MMIO."""
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -44,4 +45,9 @@ int main() {
             for file in [ROOT / "tests/nx729j_audio.cpp", ROOT / "tests/nx729j_wcd.cpp", source]:
                 exe = Path(folder) / (file.stem + (".exe" if os.name == "nt" else ""))
                 subprocess.run([*flags, file, "-o", exe], **opts)
-                subprocess.run([exe], timeout=10, **opts)
+                lines = subprocess.check_output([exe], timeout=10, cwd=folder).splitlines()
+                if file.name == "nx729j_audio.cpp":
+                    self.assertEqual(len(lines), 10)
+                    parse = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["hardware_report"]
+                    for line in lines:
+                        self.assertEqual(parse(line, "audio"), line.decode())

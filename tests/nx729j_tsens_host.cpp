@@ -133,15 +133,19 @@ static void dpSwitch() {
     regs[9].words[0]=0x1a03; regs[9].words[1]=1;
     assert(nx_dp_switch_status(text,512)>0 && mapped==0x380 && !refs && !live);
     assert(!strcmp(text,"DPSW st=stable cfg11=00000000 cfg90=00000200 cfg91=00001a03 in11=1 en_latch=1 mode_latch=0 aux_latch=isolated applied=0"));
+    puts(text);
     regs[8].words[1]=0;
     assert(nx_dp_switch_status(text,512)>0 && strstr(text,"aux_latch=normal"));
+    puts(text);
     regs[9].words[1]=2; regs[7].words[0]=4;
     assert(nx_dp_switch_status(text,512)>0 && strstr(text,"in11=na") && strstr(text,"aux_latch=reverse"));
+    puts(text);
     assert(nx_dp_switch_status(text,8)==-EOVERFLOW && !*text && !live);
     regs[7].words[0]=4; regs[8].words[0]=0xa00; regs[9].words[0]=0x2201;
     for (unsigned i=7;i<10;++i) regs[i].words[1]=~0u;
     assert(nx_dp_switch_status(text,512)>0 && strstr(text,"st=partial") &&
            strstr(text,"in11=na en_latch=na mode_latch=na aux_latch=unknown"));
+    puts(text);
     regs[7].words[0]=0;
     assert(nx_dp_switch_status(text,512)==-EIO && !*text && !refs && !live);
     regs[7].words[1]=0;
@@ -151,6 +155,7 @@ static void dpSwitch() {
         SwitchWindow::flip=i;
         assert(nx_dp_switch::snapshot<SwitchWindow>(text,512,[](){return false;})>0);
         assert(!strcmp(text,"DPSW st=changed applied=0"));
+        puts(text);
     }
     overrideKey=nullptr;
 }
