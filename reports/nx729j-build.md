@@ -135,6 +135,22 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 
 [SMP2P 处理](../package/QcomSmp2p.c)在启动前只观察状态。遇到非零值后，随后归零也无法覆盖已有证据。启动后固定已公布的 `slave-kernel` 槽位。头部异常、槽位消失或迁移时，暂停处理 GLINK，撤回电池和端口缓存并取消尚未发出的 UCSI 请求。收到原槽位的有效通知后才继续。若异常发生在两轮采样之间，等下一次完整采样。若有电池 GET 或 UCSI 请求在途，相应协议停止，避免误收迟到的回复。单次坏读不会触发 DSP 关机。主机已模拟这些路径，真机仍未启动 DSP。
 
+#### TCS1 清理和看门狗
+
+[ADSP 电源事务](../package/AdspProbe.cpp)只使用 TCS1。原来的三项只读调查保持原范围，全 1 回读改报未知。实际发起事务前，还要求控制位、等待掩码、命令使能和本槽中断均已清空。核对两条供电请求的地址、数据和命令，再发触发信号。完成时先核对本槽中断、两条命令完成位和掩码，依次撤销触发和活动状态，清除本槽命令和等待掩码，最后仅确认自己的中断。遇到回读失败、其他中断抢占或超时，禁止重用未完成的事务。参见 [Linux RPMh RSC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c) 和[模拟丢写测试](../tests/nx729j_adsp_power.cpp)。真实硬件的寄存器回读尚未核验。
+
+[看门狗模型](../package/NxAdspWatchdog.h)按 [Linux PDC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 的 3.2 版本分界解码使能位。已模拟启动前、运行期间和清理时的事件竞争。尚未映射 PDC 或挂接真实中断，仍报告 `pdc6=unchecked`。须先核实中断归属和挂起状态。改变触发极性可能产生伪中断。
+
+### USB 输入与电池电流
+
+以下接口属于待上机的新源码。只有在联网电池配置已手动启动、PMIC 服务在线、完成一轮六项读取并处于空闲窗口时，才允许管理员请求一组 USB 输入读数。没有后台轮询或自动启动。输入采样与 UCSI 互斥。
+
+- `sudo sh scripts/nx729j-hardware.sh input` 在同一会话等候可用窗口，向 `kern.nxusbinput_query` 提交一次请求。只接受下一代完整结果。
+- `sysctl -n kern.nxusbinput` 或 `python scripts/nx729j-live.py --ssh USER@HOST --battery input` 只查看缓存。新鲜结果包含输入电压 `uv` 和有符号输入电流 `ua`，单位分别为微伏和微安。从较早的电压回包起 4 秒失效。链路、超时、协议、发送错误分别对应 `err=1/2/3/4`。
+- [USB 输入采样](../package/NxUsbInput.h)依据 [qcom_battmgr](https://github.com/gregkh/linux/blob/v6.18.66/drivers/power/supply/qcom_battmgr.c) 的 USB GET 0x32，仅查询 ID 1 和 3。ID 0 留给原有电池轮询。UCSI、Alt Mode 或 USB 状态变化会撤回旧值。在途请求中断或超时后停用本类查询，防止迟到的回复污染下一次采样。没有向控制器发送充电设置、限流或供电切换命令。
+
+`kern.nxbat` 中的电压和电流测量电池侧。[红魔 Linux 的旁路供电记录](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/docs/BYPASS_CHARGING_REVERSE_ENG.md)显示，USB 可以在电池电流为零时继续供电。两次 GET 有时间差，不能据此确认 PD 合同、充电方向或直供状态。
+
 ### 硬件控制版本
 
 [84d6c6a](https://github.com/GZX0/nx729j-macos/commit/84d6c6aef498d64fb836c88b4b32b67af3fbcc52) 单独识别显示 AHB 自动门控。进入 DSI 事务前，若只有 [MDP 正在发帧](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl_hw_cmn.c#L1871-L1885)，最多等待 340 次、每次 50 微秒。每次重查时钟及总线状态，遇到其他占用或错误就退出，不改时钟。操作步骤见下文硬件测试。
@@ -159,6 +175,8 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 | 后续源码 | `kern.nxtypec` 的 `ccmode`、`term` | 按 [PMIC Type-C 状态掩码](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c#L24-L59) 解码 CC 电阻，不改变供电和数据角色判断。 |
 | 后续源码 | `sysctl -n kern.nxbat_db` 或 `--battery resources` | 只读固件资源表中的 XO、LCX、LMX、LP0、SH0、MC0、ACV。首次读取缓存检查结果。资源存在不能证明已供电、已分配带宽或 PDC6 已就绪。 |
 | 后续源码 | `sysctl -n kern.nxbat_plan` 或 `--battery plan` | 比对两档电源域索引、XO 和两条内存带宽路径。仅计算，不向硬件提交。 |
+| 后续源码 | `kern.nxusbinput` 或 `--battery input` | 读取[USB 输入采样](#usb-输入与电池电流)缓存。独立于电池电压、电流和 PD 协商。 |
+| 后续源码 | `kern.nxfan` | 读取[测速引脚](nx729j-fan.md)缓存。只有管理员显式请求才采样，不启动风扇。 |
 
 在旧内核上，手机直连电脑时识别出 CC2、受电角色和 VBUS。macOS 上述三类 USB 计数均为 0。GT9916R 直触服务 1 个，IOHIDInterface 3 个。没有 IOPMPowerSource、环境光传感器或蓝牙 UART 传输服务。系统显示了 IOBluetoothHCIController 类，尚不能证明控制器已加载固件。
 
@@ -221,7 +239,7 @@ osascript -l JavaScript nx729j-display.js status
 
 1. 工具先检查缓存及接口。若本轮剩余时间不足，会等下一次电池采样结束，最长等待 12 秒。只向 `kern.nxucsi_query` 提交一次，不重试。
 2. [协议实现](../package/NxUcsi.h)在原有 GLINK 通道上使用所有者 32779，先读邮箱。只处理空闲或已完成确认的 UCSI 1.1、1.2 邮箱。通过 WRITE_BUF 提交连接器 1 的 GET_CONNECTOR_STATUS 及该命令的完成确认，不发送角色交换、端口复位或电源控制命令。拒绝应答长度不符、连接器变化、超时和未归属的完成事件。协议失败后停用本次会话的后续查询。
-3. [查询结果](../package/NxUcsiBridge.inc)有效期为 4 秒。脚本仅在取得新一代结果后触发一次 `kern.nxprobe=2`，对照前后的代数、状态字和本地端口信息。如果读取期间出现状态变化，丢弃本轮结论。即使两份快照一致，仍须看 `data` 判定角色。主机控制器和外设能否枚举要另外验证。
+3. [查询结果](../package/NxUcsiBridge.inc)有效期为 4 秒。脚本仅在取得新一代结果后触发一次 `kern.nxprobe=2`，对照前后的代数、状态字和本地端口信息。如果读取期间出现状态变化，丢弃本轮结论。对于已连接端口，还要核对 CC、VBUS、供电方向、USB 能力和数据角色。允许 PD 受电主机和供电设备。若初始读取或发送前收到通知，放弃旧读数。回显的 UCSI 状态字不能单独证明双方一致。主机控制器和外设能否枚举要另外验证。
 4. 当 `st=-7 mismatch=sm` 时，`sm_e0_xor` 只显示电压状态位的变化。`sm_low_only=1` 表示仅低五位变化，仍拒绝该样本。`misc_bit7_raw` 仅保留原始位，无法单独据此判断进水或允许供电。
 
 目前只在内存模拟的 QRTR、GLINK 和 sysctl 环境验证上述交互。未确认真机固件会在不复位端口管理器的情况下接受查询。尚未启用 xHCI、对外供电或 DP 输出。
