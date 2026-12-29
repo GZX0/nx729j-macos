@@ -112,11 +112,14 @@ struct HubDetails {
     State port(unsigned id,unsigned speed,uint32_t raw) {
         if (!id || id>ports || id>maxPorts || (speed!=3 && speed!=4 && speed!=5))
             return State::Invalid;
+        // A new reading replaces this port only. In particular a detached
+        // socket, malformed response or fault cannot leave a stale bit set.
+        const uint32_t bit=1u<<id;
+        powered&=~bit; connected&=~bit; enabled&=~bit; changed&=~bit;
         const unsigned status=raw&65535, change=raw>>16;
         if ((status|change)&8) return State::Fault;
         if ((status&(speed==3?0xe0c0:0xe004)) || (change&(speed==3?0xffc0:0xff04)) ||
             (speed==3 && (status&0x600)==0x600) || ((status&3)==2)) return State::Invalid;
-        const uint32_t bit=1u<<id;
         if (status&(speed==3?0x100:0x200)) powered|=bit;
         if (status&1) connected|=bit;
         if (status&2) enabled|=bit;

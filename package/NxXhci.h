@@ -189,8 +189,10 @@ struct Area {
         return (get(outCtx+12)&0xf80000ff)==((3u<<27)|addr) &&
                ((get(outCtx+4)>>16)&255)==port && ((get(outCtx)>>20)&15)==speed &&
                (get(outCtx)>>27)==id && (get(outCtx+c.stride)&7)==1 &&
-               (get(ep)&7)==1 && ((get(ep+4)>>3)&7)==7 && (get(ep+4)>>16)==cfg.packet &&
-               (get(ep+8)&~15u)==iova(parked) && !get(ep+12);
+               (get(ep)&0xffffff07)==(((cfg.interval-1)<<16)|1u) &&
+               (get(ep+4)&0xffffff38)==((cfg.packet<<16)|(7u<<3)) &&
+               get(ep+8)==(iova(parked)|1u) && !get(ep+12) &&
+               (get(ep+16)>>16)==cfg.payload;
     }
     // Fixed request grammar for the explicit external-power survey. The two
     // allowed OUT requests set the approved configuration or undo it. No

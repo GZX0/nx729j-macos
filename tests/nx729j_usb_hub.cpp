@@ -403,11 +403,13 @@ static void descriptors() {
 enum class Defect {
     None, NoGrant, WrongId, Budget, VbusSource, BusPowered, AlreadySet, NoPower, LostPower,
     BadContext, BadConfig, Unplugged, WrongLength, WrongType, Changed, Capacity, BadStatus,
-    BadPort, HubOcp, PortOcp, LocalLost, Dropped, OldStatus, BadDisable, BadRelease
+    BadPort, HubOcp, PortOcp, LocalLost, Dropped, OldStatus, BadDisable, BadRelease,
+    Interval, Mult, MaxEsit, EsitHi, Burst, Cycle, FinalOcp, FinalPower, FinalConfig
 };
 struct Dock : Bus {
     unsigned ports, offset=0x5090, nextCmd=0x3030, classReads=0, snapshots=0, sets=0, releases=0;
     unsigned devConfig=0, portReads=0, denyAt=0, endpt;
+    unsigned changePort=0, flip=0;
     mutable unsigned checked=0;
     Defect defect;
     Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1)
@@ -428,14 +430,22 @@ struct Dock : Bus {
             assert(mem.get(nextCmd)==0x90001000 && !mem.get(0x1000) &&
                    mem.get(0x1004)==(1u|(1u<<id)));
             assert(mem.get(input)==((id<<27)|(speed<<20)) && mem.get(input+4)==(root<<16));
-            assert(mem.get(inputEp)==(11u<<16) && mem.get(inputEp+4)==((2u<<16)|62u));
+            const unsigned packet=ports>15?4:2;
+            assert(mem.get(inputEp)==(11u<<16) && mem.get(inputEp+4)==((packet<<16)|62u));
             assert(mem.get(inputEp+8)==0x90006401 && !mem.get(inputEp+12));
-            const unsigned bytes=(defect==Defect::Capacity && usb3)?1:2;
+            const unsigned bytes=(defect==Defect::Capacity && usb3)?1:packet;
             assert(mem.get(inputEp+16)==(bytes|(bytes<<16)));
             assert(!mem.get(0x640c) && mem.get(0x65f0)==0x90006400 && mem.get(0x65fc)==0x1803);
             mem.put(0x2000,mem.get(input)); mem.put(0x200c,0x18000001);
-            mem.put(output,defect==Defect::BadContext?0:1);
+            mem.put(output,mem.get(inputEp)|(defect==Defect::BadContext?0:1));
             mem.put(output+4,mem.get(inputEp+4)); mem.put(output+8,0x90006401);
+            mem.put(output+16,mem.get(inputEp+16));
+            if (defect==Defect::Interval) mem.put(output,mem.get(output)^(1u<<16));
+            if (defect==Defect::Mult) mem.put(output,mem.get(output)|(1u<<8));
+            if (defect==Defect::EsitHi) mem.put(output,mem.get(output)|(1u<<24));
+            if (defect==Defect::MaxEsit) mem.put(output+16,bytes);
+            if (defect==Defect::Burst) mem.put(output+4,mem.get(output+4)|(1u<<8));
+            if (defect==Defect::Cycle) mem.put(output+8,0x90006400);
         } else if (nextCmd==0x3040) {
             assert(type==12 && (ctrl&512) && !mem.get(nextCmd) && !devConfig && releases==1);
             mem.put(0x200c,0x10000001);
@@ -466,11 +476,13 @@ struct Dock : Bus {
             data[0x6000]=uint8_t(devConfig);
             if (defect==Defect::AlreadySet && !sets) data[0x6000]=1;
             if (defect==Defect::BadConfig && devConfig) data[0x6000]=2;
+            if (defect==Defect::FinalConfig && snapshots==2) data[0x6000]=0;
             if (defect==Defect::BadRelease && releases) data[0x6000]=3;
             break;
         case 0x80:
             assert(n==2);
             data[0x6000]=(defect==Defect::NoPower || (devConfig && defect==Defect::LostPower))?0:1;
+            if (defect==Defect::FinalPower && snapshots==2) data[0x6000]=0;
             break;
         case 0x30900:
             assert(!n && !devConfig && !sets++ && nextCmd==0x3040);
@@ -500,11 +512,16 @@ struct Dock : Bus {
             ++snapshots;
             if (defect==Defect::HubOcp) mem.put(0x6000,2u<<16);
             if (defect==Defect::LocalLost && snapshots==2) mem.put(0x6000,1);
+            if (defect==Defect::FinalOcp && snapshots==3) mem.put(0x6000,2);
             if (defect==Defect::BadStatus) mem.put(0x6000,4);
             break;
         case 0xa3:
-            assert(devConfig==3 && n==4 && index==++portReads && index<=ports && snapshots==1);
+            ++portReads;
+            assert(devConfig==3 && n==4 && index && index<=ports);
+            assert((snapshots==1 && index==portReads) ||
+                   (snapshots==2 && index==2*ports+1-portReads));
             mem.put(0x6000,(usb3?0x200:0x100)|(index==1?3:index==ports?0x10000:0));
+            if (snapshots==2 && changePort==index) mem.put(0x6000,mem.get(0x6000)^flip);
             if (defect==Defect::BadPort) mem.put(0x6000,2);
             if (defect==Defect::PortOcp && index==ports) mem.put(0x6000,8);
             break;
@@ -523,12 +540,13 @@ struct Dock : Bus {
                 if (bells>4 && defect==Defect::BusPowered) data[0x6007]=0x80;
                 if (bells==6) {
                     data[0x6014]=uint8_t(0x80|endpt);
+                    if (ports>15) data[0x6016]=4;
                     if (defect==Defect::Capacity && usb3) data[0x601d]=1;
                 }
             }
             return ok;
         }
-        assert(lease && cable && running && barriers && active && ++bells<=64);
+        assert(lease && cable && running && barriers && active && ++bells<=96);
         ++nwrite;
         if (off==db) { assert(!v); command(); }
         else { assert(v==1); controlRead(); }
@@ -552,11 +570,13 @@ struct Dock : Bus {
 static void survey() {
     for (unsigned id=3;id<=5;++id) {
         const bool ss=id>3;
-        for (unsigned n=1;n<=15;++n) {
-            Dock b(id,n,Defect::None,n&1?32:64,n);
+        const unsigned limit=ss?15:31;
+        for (unsigned n=1;n<=limit;++n) {
+            Dock b(id,n,Defect::None,n&1?32:64,1+(n-1)%15);
             const auto r=b.inspect();
             assert(r.result==Result::Hub && r.step==Step::Disable && r.halted && !r.configurationUnresolved);
-            assert(b.snapshots==2 && b.portReads==n && b.sets==1 && b.releases==1 && !b.active);
+            assert(b.snapshots==3 && b.portReads==2*n && b.sets==1 && b.releases==1 && !b.active);
+            assert(b.offset<=0x5ff0 && b.mem.get(0x5ff0)==0x90005000 && b.mem.get(0x5ffc)==0x1803);
             assert(r.completions==b.bells && b.classReads==(!ss && n>7?2u:1u));
             const auto &h=r.details;
             assert(h.ports==n && h.fixed==2 && h.powerGoodMs==50 && h.controllerMa==10 && h.compound);
@@ -566,7 +586,8 @@ static void survey() {
             assert(h.powered==(2u<<n)-2 && h.enabled==2 && h.connected==2 && h.changed==(n>1?1u<<n:0));
         }
         const Defect faults1[]={Defect::NoGrant,Defect::WrongId,Defect::Budget,Defect::VbusSource,
-                       Defect::BusPowered,Defect::AlreadySet,Defect::NoPower,Defect::BadContext};
+                       Defect::BusPowered,Defect::AlreadySet,Defect::NoPower,Defect::BadContext,
+                       Defect::Interval,Defect::Mult,Defect::MaxEsit,Defect::EsitHi,Defect::Burst,Defect::Cycle};
         for (auto f : faults1) {
             Dock b(id,8,f);
             const Report r=b.inspect();
@@ -582,7 +603,8 @@ static void survey() {
             assert(b.sets==1 && b.releases==1 && !r.configurationUnresolved);
         }
         const Defect faults3[]={Defect::LostPower,Defect::BadConfig,Defect::Unplugged,Defect::HubOcp,
-                       Defect::PortOcp,Defect::LocalLost,Defect::OldStatus,Defect::Dropped,Defect::BadRelease};
+                       Defect::PortOcp,Defect::LocalLost,Defect::OldStatus,Defect::Dropped,Defect::BadRelease,
+                       Defect::FinalOcp,Defect::FinalPower,Defect::FinalConfig};
         for (auto f : faults3) {
             Dock b(id,8,f);
             const Report r=b.inspect();
@@ -591,6 +613,28 @@ static void survey() {
             if (f==Defect::HubOcp || f==Defect::PortOcp) assert(r.result==Result::Overcurrent);
             if (f==Defect::Dropped) assert(r.result==Result::Timeout);
             if (f==Defect::OldStatus) assert(r.result==Result::Unexpected);
+        }
+        // Every socket, including port 31. A stale latched connection
+        // change on the last port is OK only if both reads agree.
+        for (unsigned p=1;p<=limit;++p) {
+            const unsigned mutations[]={p==1?3u:1u,ss?512u:256u,ss?96u:4u,16u,1u<<16,
+                                        ss?1u<<22:1u<<18,8u,8u<<16,0x8000u};
+            for (auto mask : mutations) {
+                Dock b(id,limit); b.changePort=p; b.flip=mask;
+                const auto r=b.inspect();
+                const bool oc=mask==8 || mask==(8u<<16);
+                assert(r.result==(oc?Result::Overcurrent:mask==0x8000?Result::Class:Result::PortChanged));
+                assert(r.step==Step::PortStatus && r.halted && r.configurationUnresolved==oc);
+                assert(b.portReads==2*limit+1-p && b.sets==1 && b.releases==unsigned(!oc));
+            }
+        }
+        const Defect finalFaults[]={Defect::FinalPower,Defect::FinalConfig,Defect::FinalOcp};
+        for (auto f : finalFaults) {
+            Dock b(id,8,f); b.changePort=8; b.flip=1;
+            const auto r=b.inspect();
+            assert(r.result==(f==Defect::FinalPower?Result::Power:
+                              f==Defect::FinalOcp?Result::Overcurrent:Result::Configuration));
+            assert(r.configurationUnresolved && !b.releases && b.portReads==9);
         }
         Dock good(id,8);
         assert(good.inspect().result==Result::Hub);
@@ -619,6 +663,11 @@ static void survey() {
     desc[2]=31;
     assert(HubDetails::parse(desc,sizeof desc,3,cfg,out) && out.fixed==(1u<<31));
     assert(out.port(31,3,0x10103)==HubDetails::State::Ok && out.powered==(1u<<31));
+    assert(out.port(31,3,0)==HubDetails::State::Ok && !out.powered && !out.enabled &&
+           !out.connected && !out.changed && out.fixed==(1u<<31));
+    assert(out.port(31,3,0x10103)==HubDetails::State::Ok);
+    assert(out.port(31,3,8)==HubDetails::State::Fault && !out.powered && !out.connected &&
+           !out.enabled && !out.changed);
     assert(out.port(32,3,0)==HubDetails::State::Invalid);
     assert(out.port(1,3,8u<<16)==HubDetails::State::Fault);
     assert(out.port(3,5,0x100)==HubDetails::State::Ok && !(out.powered&8));

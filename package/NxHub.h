@@ -12,7 +12,7 @@ namespace nx_usb::xhci {
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
-    Power, Configuration, Class
+    Power, Configuration, Class, PortChanged
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
                   ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
@@ -296,6 +296,9 @@ class Probe {
         if (v&0x10001) return fail(Result::Power);
         return !v || fail(Result::Class);
     }
+    bool boundary(const HubConfig &config) {
+        return powered(Step::HubStatus) && active(Step::HubStatus,config.number) && healthyHub();
+    }
     bool readClass(const HubConfig &config,HubDetails &details) {
         uint8_t head[12]{},body[HubDetails::maxBytes]{};
         const unsigned first=speed==3?9:12;
@@ -307,14 +310,32 @@ class Probe {
             for (unsigned i=0;i<first;++i) if (head[i]!=body[i]) return fail(Result::Class);
         }
         if (!HubDetails::parse(n>first?body:head,n,speed,config,details)) return fail(Result::Class);
-        if (!healthyHub()) return false;
-        for (unsigned i=1;i<=details.ports;++i) {
-            if (!query(Step::PortStatus,Query::Port,i,4)) return false;
-            const auto result=details.port(i,speed,mem.get(buffer));
-            if (result==HubDetails::State::Fault) return fail(Result::Overcurrent);
-            if (result!=HubDetails::State::Ok) return fail(Result::Class);
+        // Leave the link TRB untouched even on a 31-port HS hub. Budget
+        // three TRBs each for the initial descriptors (3), budget (2),
+        // select (3), class descriptor (2), boundaries (9), release (2).
+        static_assert(3*(21+2*HubDetails::maxPorts)<ringSize, "EP0 ring capacity");
+        uint32_t previous[HubDetails::maxPorts]{};
+        if (!boundary(config)) return false;
+        for (unsigned pass=0;pass<2;++pass) {
+            for (unsigned i=0;i<details.ports;++i) {
+                const unsigned id=pass?details.ports-i:i+1;
+                if (!query(Step::PortStatus,Query::Port,id,4)) return false;
+                const uint32_t raw=mem.get(buffer);
+                const auto state=details.port(id,speed,raw);
+                if (state==HubDetails::State::Fault) return fail(Result::Overcurrent);
+                if (state!=HubDetails::State::Ok) return fail(Result::Class);
+                // Compare *all* status and latched change bits. Never
+                // clear a change or call this a debounced connection.
+                if (pass && previous[id-1]!=raw) {
+                    if (!boundary(config)) return false;
+                    r.step=Step::PortStatus;
+                    return fail(Result::PortChanged);
+                }
+                previous[id-1]=raw;
+            }
+            if (!boundary(config)) return false;
         }
-        return healthyHub() && powered(Step::HubStatus) && active(Step::HubStatus,config.number);
+        return true;
     }
     bool survey(const HubConfig &config, uint32_t identity) {
         r.step=Step::Budget;
@@ -336,9 +357,9 @@ class Probe {
         const bool ok=readClass(config,details);
         const auto reason=r.result;
         const auto where=r.step;
-        // Class validation can fail after clean EP0 completion. Undo only
-        // that case or a clean survey. Never send after a transport fault.
-        if (!ok && reason!=Result::Class) return false;
+        // A malformed class descriptor or a downstream change does not
+        // poison EP0. Never send after lost power, authorization or IO.
+        if (!ok && reason!=Result::Class && reason!=Result::PortChanged) return false;
         if (!query(Step::Release,Query::Release,0,0) || !active(Step::Release,0)) return false;
         r.configurationUnresolved=false;
         if (!command(Step::Deconfigure,12,1,0,(1u<<24)|(1u<<9))) return false;
