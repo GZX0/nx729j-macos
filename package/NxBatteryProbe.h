@@ -6,6 +6,7 @@
 #include "NxAltNotify.h"
 #include "NxUcsi.h"
 #include "NxUsbInput.h"
+#include "NxPowerSensors.h"
 #include "QcomGlink.h"
 
 namespace nx_battery {
@@ -20,6 +21,7 @@ struct Probe {
     nx_alt::Subscription pan{};
     nx_ucsi::Query connector{};
     UsbInput input{};
+    PowerSensors power{};
 
     // Independent GLINK owner. Service ACKs across battery refreshes but
     // do not start a subscription from a refresh or unsolicited traffic.
@@ -30,6 +32,16 @@ struct Probe {
         }
         pan.tick(now, [&](const uint8_t *msg, unsigned n) {
             return qcom_glink_send(&link, channel, msg, n);
+        });
+    }
+
+    void servicePower(QcomGlink &link, uint64_t now) {
+        if (!periodic || phase!=Done || !connected() || link.broken || connector.running() || input.running()) {
+            power.offline();
+            return;
+        }
+        power.tick(now,[&](const uint8_t *msg,unsigned n) {
+            return qcom_glink_send(&link,channel,msg,n);
         });
     }
 
@@ -111,6 +123,7 @@ private:
             if (self.connector.running()) self.connector.stop(nx_ucsi::Query::Link);
             self.connector.invalidate();
             self.input.offline();
+            self.power.offline();
         } else if (self.phase == Opening) {
             self.phase = NeedCapacity;
             self.alt.listening = self.altClock != nullptr;
@@ -128,7 +141,10 @@ private:
             Notice bell{};
             if (self.connector.receive(data, length, now, &bell)) {
                 const auto &port = self.connector.view;
-                if (bell!=Notice::None) self.input.invalidate();
+                if (bell!=Notice::None) {
+                    self.input.invalidate();
+                    self.power.invalidate();
+                }
                 if (bell==Notice::Malformed || port.phase==nx_ucsi::View::Failed ||
                     (!outstanding && bell==Notice::None))
                     self.alt.withdraw(Alt::Frame);
@@ -139,6 +155,8 @@ private:
             }
             // A new USB supply report can arrive independently of PAN
             // and UCSI, even during the regular battery GET sequence.
+            if (length>=12 && detail::le32(data)==owner && detail::le32(data+8)==7)
+                self.power.invalidate();
             if (length>=12 && detail::le32(data)==owner && detail::le32(data+8)==7 &&
                 (length==12 || data[12]==0x32)) {
                 self.alt.withdraw(length==16 && detail::le32(data+4)==2 ? Alt::Change : Alt::Frame);
@@ -146,11 +164,13 @@ private:
                 self.connector.cableChanged();
                 return;
             }
-            if (self.periodic && self.input.receive(data, length, now)) return;
+            if (self.periodic && (self.input.receive(data, length, now) ||
+                                  self.power.receive(data,length,now))) return;
             if (self.alt.listening && length>=9 && detail::le32(data)==nx_alt::Subscription::owner &&
                 data[8]==0x16) {
                 if (length==32 && data[12]!=0) return; // unrelated physical port
                 self.input.invalidate();
+                self.power.invalidate();
                 self.connector.cableChanged();
                 if (self.alt.observe(data, length, now)) self.pan.observed(now);
                 else {

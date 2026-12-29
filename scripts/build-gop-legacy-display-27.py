@@ -1208,6 +1208,7 @@ if MACOS:
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h', 'NxSensorRoutes.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h', 'NxBatteryState.h', 'NxPowerSource.inc',
+                                        'NxPowerSensors.h',
                                         'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtStorage.h', 'NxBtSession.h', 'NxUartClock.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxAltMode.h', 'NxAltNotify.h',

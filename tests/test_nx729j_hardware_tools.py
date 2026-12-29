@@ -70,6 +70,73 @@ assert.equal(writes,1); assert.equal(starts,1);
 """], check=True)
 
     @unittest.skipUnless(SHELL, "requires sh")
+    def test_power_queries_are_single_and_fresh(self):
+        tool = (ROOT / "scripts/nx729j-power.sh").read_text(encoding="utf8")
+        fixture = r"""
+id() { echo "$uid_ans"; }
+uname() { echo "$platform_ans"; }
+stage=before
+sleep() {
+    [ "$1" = 1 ] || exit 97
+    case "$stage" in sent) stage=running ;; running) stage=done ;; esac
+}
+sysctl() {
+    case "$*" in
+        "-w kern.nxpower_query=$num") echo sent >&2; stage=sent; [ "$busy" = 0 ] ;;
+        "-n kern.nxpower")
+            case "$stage" in
+                before) echo "$initial" ;;
+                sent) echo "$pending" ;;
+                running) echo "$inflight" ;;
+                done) echo "$final" ;;
+            esac ;;
+        *) echo unexpected >&2; exit 98 ;;
+    esac
+}
+"""
+        command = self.mock_script(fixture, tool)
+        idle = "power=idle gen=1 field=0 blocked=00 err=0 window_ms=5000"
+        ready = "power=ready gen=2 field=1 blocked=00 raw=-155 age_ms=190 window_ms=0"
+        def run(ok=False, sent=True, args=("usb-temp",), num=1, **changes):
+            values = dict(uid_ans="0", platform_ans="Darwin", num=str(num), busy="0", initial=idle,
+                          pending=f"power=pending gen=1 field={num} blocked=00 err=0 window_ms=0",
+                          inflight=f"power=running gen=2 field={num} blocked=00 err=0 window_ms=0",
+                          final=ready.replace("field=1",f"field={num}").replace("-155","25"))
+            values.update(changes)
+            p = subprocess.run([*command, *args], text=True, env=dict(os.environ, **values),
+                               capture_output=True, timeout=10)
+            self.assertEqual(p.returncode == 0, ok, p.stderr)
+            self.assertNotIn("unexpected", p.stderr)
+            self.assertEqual(p.stderr.splitlines().count("sent"), int(sent))
+            self.assertEqual(p.stdout.strip(), values["final"] if ok else "")
+        for i,key in enumerate(("usb-temp","cycles","pmic","smb1","smb2","delta","usb-present","usb-type"),1):
+            run(ok=True, args=(key,), num=i)
+        for args in ((), ("1",), ("usb-temp","cycles"), ("force",)):
+            run(sent=False, args=args)
+        run(sent=False, uid_ans="501")
+        run(sent=False, platform_ans="Linux")
+        for bad in ("", idle.replace("5000","499"), idle.replace("5000","5001"),
+                    idle.replace("00 err","01 err"), idle.replace("gen=1","gen=4294967295"),
+                    idle.replace("idle","offline"), idle.replace("idle","ready"), idle+"\n",
+                    idle.replace("gen=1","gen=01"), idle.replace("err=0","err=3")):
+            run(sent=False, initial=bad)
+        run(ok=True, initial="power=failed gen=1 field=8 blocked=80 err=5 window_ms=5000",
+            pending="power=pending gen=1 field=1 blocked=80 err=0 window_ms=0",
+            inflight="power=running gen=2 field=1 blocked=80 err=0 window_ms=0",
+            final=ready.replace("blocked=00", "blocked=80"))
+        run(ok=True, final=ready)
+        run(busy="1")
+        run(pending="power=pending gen=2 field=1 blocked=00 err=0 window_ms=0")
+        run(inflight="power=running gen=2 field=7 blocked=00 err=0 window_ms=0")
+        for bad in (ready.replace("gen=2","gen=1"), ready.replace("age_ms=190","age_ms=4000"),
+                    ready.replace("field=1","field=7"), ready.replace("blocked=00","blocked=01"),
+                    ready.replace("-155","2147483647"), ready.replace("-155","-2147483648"),
+                    ready+"\nextra", ready.replace("raw=", " raw="), ready.replace("-155","-0"),
+                    "power=running gen=2 field=1 blocked=00 err=0 window_ms=0",
+                    "power=failed gen=2 field=1 blocked=01 err=3 window_ms=0"):
+            run(final=bad)
+
+    @unittest.skipUnless(SHELL, "requires sh")
     def test_usb_input_manual_window_and_generation(self):
         tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
         fixture = r"""
@@ -219,6 +286,7 @@ sysctl() {
         kern.nxsoc) [ "$1" = -n ] || exit 97; echo 'SOC fmt=19 applied=0' ;;
         kern.nxprobe=16) echo 'bcl requested' >&2 ;;
         kern.nxbcl) [ "$1" = -n ] || exit 97; echo 'BCL st=1 applied=0' ;;
+        kern.nxpower) [ "$1" = -n ] || exit 97; echo 'power=offline gen=0 field=0 blocked=00 err=0 window_ms=0' ;;
         kern.nxbuses) echo 'BUSES st=stable applied=0' ;;
         kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
         kern.nxaccessory) echo 'ACCESSORY st=stable applied=0' ;;
@@ -332,6 +400,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("soc requested" in r.stderr, action == "soc")
             self.assertEqual("bcl requested" in r.stderr, action == "bcl")
             self.assertEqual("BCL st=1" in r.stdout, action in ("bcl", "cached"))
+            self.assertEqual("power=offline" in r.stdout, action == "cached")
             self.assertEqual("SOC fmt=19" in r.stdout, action in ("soc", "cached"))
             self.assertEqual("ADC st=2" in r.stdout, action in ("adc", "cached"))
             self.assertEqual("BUSES st=stable" in r.stdout, action in ("buses", "cached"))

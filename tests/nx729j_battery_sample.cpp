@@ -280,6 +280,7 @@ struct Integration : Registry {
     uint8_t connectorPacket[64]{};
     unsigned connectorPackets=0, connectorBytes=0;
     unsigned inputs=0, lastInput=0;
+    unsigned powerReads=0, powerOp=0, powerId=0;
     unsigned enables=0, acks=0;
     Fifo out, in;
     QcomGlink apps{}, remote{};
@@ -342,6 +343,13 @@ struct Integration : Registry {
         constexpr uint8_t properties[] = {4, 0, 0, 7, 9, 12};
         uint8_t want[24] = {0x0a, 0x80, 0, 0, 1};
         assert((s.mode == 2 || s.gets < 2) && n == sizeof want);
+        if ((data[8]==0x30 && (data[16]==15 || (data[16]>=32 && data[16]<=35))) ||
+            (data[8]==0x32 && (data[16]==10 || data[16]==11 || data[16]==15))) {
+            want[8]=data[8]; want[16]=data[16];
+            assert(s.mode==2 && s.gets && !(s.gets%6) && !memcmp(data,want,n));
+            ++s.powerReads; s.powerOp=data[8]; s.powerId=data[16];
+            return;
+        }
         if (data[8] == 0x32 && (data[16] == 1 || data[16] == 3)) {
             want[8] = 0x32;
             want[16] = data[16];
@@ -1086,6 +1094,174 @@ static void sensorRenewal() {
     nxBatteryLock=nullptr; nxSensorsView={}; nxTrialView={}; mode=0; gClientCount=0;
 }
 
+static void powerSensors() {
+    char text[192];
+    auto check=[&](const char *value) {
+        const int n=nx_power_sensor_text(text,sizeof text);
+        assert(n>0 && n==int(strlen(text)) && !strncmp(text,value,strlen(value)) && !guard.held);
+    };
+    assert(!nx_power_sensor_text(nullptr,1) && !nx_power_sensor_text(text,0));
+    check("power=offline gen=0 field=0 blocked=00 err=0 window_ms=0");
+    assert(nx_power_sensor_submit(1)==-ENOTSUP);
+    mode=3;
+    nxBatteryLock=&guard;
+    using M=nx_battery::PowerSensors;
+    static_assert(M::budgetMs==4000 && M::bit(1)==1 && M::bit(8)==128 && !M::bit(9));
+    // Backpressure consumes no request. A send error retires only this ID.
+    M blocked;
+    assert(!blocked.start(9,0) && blocked.start(3,0));
+    blocked.tick(1,[](const uint8_t *,unsigned n){assert(n==24);return -1;});
+    assert(blocked.running());
+    blocked.tick(2,[](const uint8_t *,unsigned){return -2;});
+    assert(blocked.view.error==M::Send && blocked.view.blocked==4 && !blocked.start(3,3));
+    assert(blocked.start(4,4));
+    blocked.tick(3,[](const uint8_t *,unsigned){assert(false);return 0;});
+    assert(blocked.view.error==M::Timeout && blocked.view.blocked==12);
+    // A stale reply to a never-issued GET must not manufacture a failed
+    // generation. The field is still retired for the life of the PD.
+    M late;
+    late.queuedExpired(1);
+    const uint8_t unexpected[24]={10,128,0,0,1,0,0,0,0x32,0,0,0,10,0,0,0,20};
+    assert(late.receive(unexpected,sizeof unexpected,0));
+    assert(late.view.phase==M::View::Expired && !late.view.generation && late.view.blocked==1);
+    assert(!late.start(1,1) && late.start(2,1));
+    M end;
+    end.view.generation=UINT32_MAX-1;
+    assert(end.start(7,0));
+    end.invalidate();
+    assert(!end.start(8,1) && end.view.generation==UINT32_MAX);
+    constexpr unsigned ids[]={10,15,32,33,34,35,15,11};
+    constexpr int raw[]={-155,308,352,391,403,-7,1,128};
+    for (unsigned fault=0;fault<=13;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxPowerView={}; nxPowerPending=0;
+        nxInputView={}; nxInputPending=false;
+        nxPortView={}; nxPortPending=false;
+        nxPanView={}; nxPanPending=false;
+        nxBatteryReading={};
+        auto pump=[&]() { nxPortService(); s.pump(); };
+        s.notify(initialUp); pump();
+        assert(nx_power_sensor_submit(0)==-EINVAL && nx_power_sensor_submit(9)==-EINVAL);
+        assert(nx_power_sensor_submit(1)==-EAGAIN);
+        s.complete(); nxBatteryReading=Reading::capture(s.live.report); pump();
+        assert(!s.powerReads && s.gets==6);
+        check("power=idle gen=0 field=0 blocked=00 err=0 window_ms=5000");
+        if (!fault) {
+            for (unsigned f=1;f<=8;++f) {
+                assert(!nx_power_sensor_submit(f));
+                check("power=pending");
+                assert(!strstr(text,"raw="));
+                assert(nx_ucsi_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY &&
+                       nx_power_sensor_submit(f)==-EBUSY && nx_sensors_submit()==-EBUSY &&
+                       nx_pan_submit()==-EBUSY && nx_trial_submit(1)==-EBUSY);
+                pump(); pump();
+                check("power=running");
+                const bool usb=f==1 || f>6;
+                assert(s.live.pollMs()==20 && nxPowerView.generation==f && s.powerReads==f && s.gets==6);
+                assert(s.powerOp==(usb?50u:48u) && s.powerId==ids[f-1]);
+                assert(nx_usb_input_submit()==-EBUSY && nx_power_sensor_submit(f)==-EBUSY);
+                tick+=10;
+                s.property(uint8_t(ids[f-1]),raw[f-1],usb);
+                pump();
+                char expected[160];
+                snprintf(expected,sizeof expected,"power=ready gen=%u field=%u blocked=00 raw=%d age_ms=0 window_ms=%u",
+                         f,f,raw[f-1],5000-10*f);
+                check(expected);
+                assert(s.live.pollMs()==250 && !s.inputs && !s.connectorPackets && !s.enables);
+            }
+            tick+=4000;
+            check("power=expired gen=8 field=8");
+            assert(!strstr(text,"raw="));
+            tick=5000;
+            assert(nx_power_sensor_submit(4)==-EAGAIN);
+            tick=10000;
+            s.pump(); pump();
+            assert(s.gets==7 && s.powerReads==8);
+            continue;
+        }
+        assert(!nx_power_sensor_submit(1));
+        if (fault==1) {
+            tick=1000; pump();
+            check("power=expired gen=0 field=1");
+            assert(!s.powerReads && !nx_power_sensor_submit(1));
+        }
+        if (fault==2) {
+            nxBatteryInterrupted();
+            check("power=offline");
+            assert(!nxPowerPending && !s.powerReads && nx_power_sensor_submit(1)==-EAGAIN);
+            continue;
+        }
+        pump();
+        assert(s.powerReads==1);
+        if (fault==3) {
+            nxBatteryInterrupted();
+            check("power=failed gen=1 field=1 blocked=01 err=1");
+            s.property(10,995,true);
+            assert(!s.live.powerView().fresh(tick));
+            continue;
+        }
+        if (fault==4) {
+            tick=4000;
+            pump();
+            check("power=failed gen=1 field=1 blocked=01 err=2");
+            s.property(10,995,true); pump();
+        } else if (fault==5 || fault==6) {
+            s.property(10,fault==5?INT32_MIN:INT32_MAX,true); pump();
+        } else if (fault==7 || fault==8) {
+            uint8_t reply[24]={10,128,0,0,1,0,0,0,0x32,0,0,0,10,0,0,0,1,0,0,0,5};
+            assert(!qcom_glink_send(&s.remote,s.pmic,reply,fault==7?24:20));
+            s.pump(); pump();
+            if (fault==7) check("power=failed gen=1 field=1 blocked=01 err=5");
+        } else if (fault==9 || fault==10) {
+            const uint8_t notice[16]={10,128,0,0,2,0,0,0,7,0,0,0,0x32};
+            if (fault==10) s.property(10,2100,true);
+            assert(!qcom_glink_send(&s.remote,s.pmic,notice,sizeof notice));
+            s.pump(); pump();
+            if (fault==9) {
+                assert(nx_power_sensor_submit(2)==-EBUSY);
+                s.property(10,2100,true); pump();
+            }
+            check("power=expired gen=1 field=1");
+            assert(!strstr(text,"raw=") && !nx_power_sensor_submit(1));
+            continue;
+        } else if (fault==11) {
+            s.property(15,1,false); // wrong property, cannot complete USB TEMP
+            pump(); check("power=running gen=1 field=1 blocked=02");
+            s.property(10,-5,true);
+            pump(); check("power=ready gen=1 field=1 blocked=02 raw=-5");
+            assert(nx_power_sensor_submit(2)==-EIO && !nx_power_sensor_submit(7));
+            continue;
+        } else if (fault==12) {
+            s.property(10,2334,true); pump();
+            s.property(10,2334,true); pump(); // duplicate
+        } else if (fault==13) {
+            s.apps.broken=1; s.live.poll(s.apps,false);
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            assert(!nxPowerView.fresh(tick) && s.powerReads==1);
+            continue;
+        } else {
+            s.property(10,1000,true); pump();
+            check("power=ready gen=1 field=1 blocked=00 raw=1000");
+            continue;
+        }
+        check("power=failed gen=1 field=1 blocked=01");
+        assert(!strstr(text,"raw=") && nx_power_sensor_submit(1)==-EIO && !nx_power_sensor_submit(2));
+        pump();
+        assert(s.powerReads==2 && s.powerOp==48 && s.powerId==15);
+        s.property(15,200); pump();
+        check("power=ready gen=2 field=2 blocked=01 raw=200");
+        tick=10000; s.pump(); pump();
+        assert(s.gets==7 && s.powerReads==2);
+        s.complete(); pump();
+        assert(s.gets==12 && s.live.report.capacity==51 && s.powerReads==2);
+    }
+    nxPowerView={}; nxPowerPending=0;
+    nxInputView={}; nxPortView={}; nxBatteryReading={};
+    mode=0; nxBatteryLock=nullptr;
+}
+
 static void inputs() {
     char buf[160];
     auto check = [&](const char *prefix) {
@@ -1670,6 +1846,7 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    bridge::powerSensors();
     bridge::inputs();
     bridge::insertions();
     bridge::subscriptions();

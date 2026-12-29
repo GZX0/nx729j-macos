@@ -74,6 +74,7 @@ HARDWARE_QUERIES = {
     "adc": "/usr/sbin/sysctl -n kern.nxadc",
     "soc": "/usr/sbin/sysctl -n kern.nxsoc",
     "bcl": "/usr/sbin/sysctl -n kern.nxbcl",
+    "power": "/usr/sbin/sysctl -n kern.nxpower",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -380,6 +381,46 @@ def _tlmm_gpio(cfg, output=False):
     """Match SM8550 ownership, GPIO mux, strong pull-up and direction."""
     return ((cfg & ~0x39c3) == (0x200 if output else 0)
             and (cfg & 0x1800) in (0, 0x1800) and (not cfg & 0x2000 or (cfg & 3) == 3))
+
+
+def _power_report(data):
+    """One A17 PMIC property. Never expose a stale value or guess a unit."""
+    error = "Unexpected power sensor report. Raw output withheld."
+    m = len(data) <= 112 and re.fullmatch(
+        rb"power=(offline|idle|pending|running|ready|expired|failed) gen=(0|[1-9][0-9]{0,9})"
+        rb" field=([0-8]) blocked=([0-9a-f]{2})"
+        rb" (?:err=([0-5])|raw=(0|-?[1-9][0-9]{0,9}) age_ms=(0|[1-9][0-9]{0,3}))"
+        rb" window_ms=(0|[1-9][0-9]{0,3})\n?", data)
+    if not m:
+        raise ValueError(error)
+    phase, gen, field, blocked, window = m[1], int(m[2]), int(m[3]), int(m[4], 16), int(m[8])
+    refused = field and (blocked & (1 << (field - 1)))
+    if (gen > 0xffffffff or window > 5000 or
+            (field == 0) != (phase in (b"offline", b"idle")) or
+            (not gen and phase in (b"ready", b"running", b"failed")) or
+            (window and phase in (b"offline", b"pending", b"running")) or
+            (refused and phase in (b"pending", b"running", b"ready")) or
+            (phase == b"failed" and not refused) or
+            (phase == b"failed") != bool(int(m[5] or 0)) or
+            (phase == b"ready") != bool(m[6])):
+        raise ValueError(error)
+    line = data.removesuffix(b"\n").decode("ascii")
+    if phase != b"ready":
+        return line
+    raw = int(m[6])
+    if (int(m[7]) >= 4000 or not -0x80000000 < raw < 0x7fffffff or
+            (raw < 0 and field in (2, 7, 8))):
+        raise ValueError(error)
+    label = ("", "usb_temp_c", "cycles", "pmic_raw", "smb1_raw", "smb2_raw",
+             "series_delta_raw", "usb_present", "usb_type_raw")[field]
+    value = str(raw)
+    if field == 1:
+        tenth = (abs(raw) + 5) // 10
+        sign = "-" if raw < 0 and tenth else ""
+        value = f"{sign}{tenth // 10}.{tenth % 10}"
+    elif field == 7:
+        value = str(int(bool(raw)))
+    return f"{line} {label}={value}"
 
 
 def _bcl_report(data):
@@ -892,6 +933,8 @@ def hardware_report(data, mode):
         return _adc_report(data)
     if mode == "bcl":
         return _bcl_report(data)
+    if mode == "power":
+        return _power_report(data)
     if mode == "soc":
         error = "Unexpected socinfo report. Raw output withheld."
         m = len(data) <= 144 and re.fullmatch(

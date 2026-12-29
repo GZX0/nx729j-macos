@@ -36,6 +36,7 @@ case "${1-}" in
         sysctl -n kern.nxadc 2>/dev/null || :
         sysctl -n kern.nxsoc 2>/dev/null || :
         sysctl -n kern.nxbcl 2>/dev/null || :
+        sysctl -n kern.nxpower 2>/dev/null || :
         sysctl -n kern.nxusbinput 2>/dev/null || :
         sysctl -n kern.nxsensors 2>/dev/null || :
         sysctl -n kern.nxsample 2>/dev/null || :

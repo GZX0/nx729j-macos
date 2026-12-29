@@ -156,6 +156,8 @@ static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_submit)(void);
 static int (*nx_usb_input_text)(char *, size_t);
 static int (*nx_usb_input_submit)(void);
+static int (*nx_power_sensor_text)(char *, size_t);
+static int (*nx_power_sensor_submit)(unsigned);
 static int (*nx_sensors_submit)(void);
 static int (*nx_sensors_text)(char *, size_t);
 static int (*nx_trial_submit)(unsigned);
@@ -211,6 +213,20 @@ int main(void) {
     assert(run(nxusbinput_query,&write)==EINVAL && queries==1);
     value=1;
     assert(run(nxusbinput_query,&write)==EAGAIN && queries==2);
+    assert(!run(nxpower_query,&read) && run(nxpower_query,&write)==ENOTSUP);
+    assert(run(nxpower,&read)==ENOTSUP && queries==2 && !trial);
+    nx_power_sensor_text=alt; nx_power_sensor_submit=try_one;
+    uid=501;
+    assert(!run(nxpower,&read) && run(nxpower,&write)==EPERM);
+    assert(run(nxpower_query,&write)==EPERM && !trial);
+    uid=0;
+    for (value=-1; value<=9; ++value) {
+        trial=0;
+        if (value>=1 && value<=8)
+            assert(run(nxpower_query,&write)==EBUSY && trial==(unsigned)value);
+        else assert(run(nxpower_query,&write)==EINVAL && !trial);
+    }
+    value=1;
     assert(!run(nxpan_enable,&read) && run(nxpan_enable,&write)==ENOTSUP);
     assert(run(nxpan,&read)==ENOTSUP);
     nx_pan_submit=submit; nx_pan_text=alt;

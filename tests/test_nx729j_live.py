@@ -683,6 +683,38 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](bad, "soc")
 
+    def test_a17_power_sensor_cache(self):
+        row = b"power=idle gen=0 field=0 blocked=00 err=0 window_ms=5000"
+        self.check_cache("power", "/usr/sbin/sysctl -n kern.nxpower", row)
+        decode = live["hardware_report"]
+        for other in (row.replace(b"idle", b"offline").replace(b"5000", b"0"),
+                      b"power=expired gen=0 field=1 blocked=01 err=0 window_ms=1500",
+                      b"power=failed gen=25 field=8 blocked=81 err=5 window_ms=4999",
+                      b"power=pending gen=0 field=7 blocked=bf err=0 window_ms=0",
+                      b"power=running gen=4294967295 field=6 blocked=df err=0 window_ms=0"):
+            self.assertEqual(decode(other+b"\n", "power"), other.decode())
+        ready = "power=ready gen=4 field={} blocked=00 raw={} age_ms=3999 window_ms=250"
+        for n, raw, value in ((1, -155, "usb_temp_c=-1.6"), (1, -4, "usb_temp_c=0.0"),
+                              (1, 2865, "usb_temp_c=28.7"), (2, 0, "cycles=0"),
+                              (3, 401, "pmic_raw=401"), (4, -1, "smb1_raw=-1"),
+                              (5, 238, "smb2_raw=238"), (6, -9, "series_delta_raw=-9"),
+                              (7, 2, "usb_present=1"), (7, 0, "usb_present=0"), (8, 9, "usb_type_raw=9")):
+            msg = ready.format(n, raw)
+            self.assertEqual(decode(msg.encode()+b"\n", "power"), msg+" "+value)
+        base = ready.format(1, -155).encode()
+        bad = [base.replace(a, b) for a,b in (
+            (b"gen=4", b"gen=0"), (b"gen=4", b"gen=4294967296"), (b"blocked=00", b"blocked=01"),
+            (b"3999", b"4000"), (b"250", b"5001"), (b"ready", b"failed"), (b"field=1", b"field=0"),
+            (b"00", b"AA"), (b"raw=-155", b"raw=-0"), (b"gen=4", b"gen=04"))]
+        bad += [ready.format(f,x).encode() for f,x in ((2,-1),(7,-2),(8,-3),(3,-2147483648),(4,2147483647))]
+        for sample in bad + [base + b"\nsecret", base + b"\n\n", row.replace(b"err=0",b"err=1"),
+                             row.replace(b"idle",b"offline"), row.replace(b"idle",b"pending"),
+                             b"power=failed gen=1 field=7 blocked=20 err=3 window_ms=0",
+                             b"power=failed gen=1 field=7 blocked=40 err=0 window_ms=0",
+                             b"power=running gen=2 field=2 blocked=00 err=0 window_ms=50"]:
+            with self.assertRaisesRegex(ValueError, "^Unexpected power sensor report. Raw output withheld.$"):
+                decode(sample, "power")
+
     def test_bcl_recomputes_monitor_values(self):
         row = b"BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0"
         self.check_cache("bcl", "/usr/sbin/sysctl -n kern.nxbcl", row)

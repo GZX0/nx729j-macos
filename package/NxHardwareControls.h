@@ -97,6 +97,12 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   int value = 0;
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
+  if (arg2 == 5) {
+    if (value<1 || value>8) return EINVAL;
+    if (!nx_power_sensor_submit) return ENOTSUP;
+    const int rc = nx_power_sensor_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (arg2 == 4) {
     if (!nx_trial_request_valid((unsigned)value)) return EINVAL;
     if (!nx_trial_submit) return ENOTSUP;
@@ -114,7 +120,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
+  int (*snapshot)(char *, size_t) = arg2 == 5 ? nx_power_sensor_text :
+                                     arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
                                      arg2 == 2 ? nx_pan_text : arg2 == 1 ? nx_usb_input_text :
                                      arg2 == 0 ? nx_ucsi_text : NULL;
   if (!snapshot) return ENOTSUP;
@@ -136,6 +143,12 @@ SYSCTL_PROC(_kern, OID_AUTO, nxusbinput_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLA
             nx_connector_query, "I", d_nx_input_query);
 SYSCTL_PROC(_kern, OID_AUTO, nxusbinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1,
             nx_connector_snapshot, "A", d_nx_input);
+static const char d_nx_power_query[] BDE_DC = "One NX729J PMIC GET (1 USB TEMP, 2 cycles, 3 PMIC, 4/5 SMB, 6 series delta, 7 USB present, 8 USB type)";
+static const char d_nx_power[] BDE_DC = "Last optional NX729J A17 power sensor reply, signed raw word";
+SYSCTL_PROC(_kern, OID_AUTO, nxpower_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5,
+            nx_connector_query, "I", d_nx_power_query);
+SYSCTL_PROC(_kern, OID_AUTO, nxpower, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 5,
+            nx_connector_snapshot, "A", d_nx_power);
 static const char d_nx_pan_enable[] BDE_DC = "Subscribe to PMIC port 0 Alt Mode notifications until reboot (no role change)";
 static const char d_nx_pan[] BDE_DC = "NX729J cached Alt Mode subscription and ACK status";
 SYSCTL_PROC(_kern, OID_AUTO, nxpan_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2,

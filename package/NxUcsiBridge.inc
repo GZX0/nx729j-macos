@@ -8,6 +8,9 @@ static bool nxPortPending;
 using NxInputView = nx_battery::UsbInput::View;
 static NxInputView nxInputView{};
 static bool nxInputPending;
+using NxPower = nx_battery::PowerSensors;
+static NxPower::View nxPowerView{};
+static unsigned nxPowerPending;
 using NxPan = nx_alt::Subscription;
 static NxPan::View nxPanView{};
 static bool nxPanPending;
@@ -35,6 +38,8 @@ static void nxTrialWithdraw() {
 }
 static_assert(nx_battery::UsbInput::budgetMs == nx_ucsi::Query::budgetMs,
               "manual requests share the same scheduling window");
+static_assert(NxPower::budgetMs == nx_ucsi::Query::budgetMs && NxPower::UsbType == 8,
+              "power sensor requests share the same window and fixed ID range");
 static_assert(NxSensors::budgetMs == nx_ucsi::Query::budgetMs,
               "sensor discovery must finish before the next PMIC refresh");
 static uint64_t nxPortRequestedAt;
@@ -49,6 +54,8 @@ static void nxBatteryInterrupted() {
     nxPortView = port;
     nxInputPending = false;
     nxInputView = gNxBattery.inputView();
+    nxPowerPending = 0;
+    nxPowerView = gNxBattery.powerView();
     nxPanPending = false;
     nxPanView = gNxBattery.panView();
     nxSensorsPending = false;
@@ -67,11 +74,12 @@ static unsigned nxPortWindow(uint64_t now) {
     return unsigned(limit - (now - nxBatteryReading.sampledMs));
 }
 
-enum class NxManual { Connector, Current, Notifications, Sensors, Trial };
+enum class NxManual { Connector, Current, Notifications, Sensors, Trial, Power };
 // Requires nxBatteryLock. Never enqueue a sensor request while a PAN
 // notification or a command for a different client is outstanding.
 static bool nxManualBusy(bool sensors) {
     return nxPortPending || nxInputPending || nxPanPending || nxSensorsPending ||
+           nxPowerPending || nxPowerView.phase==NxPower::View::Running ||
            nxTrialPending || nxTrialView.running() ||
            nxPanView.state == NxPan::Enabling ||
            (sensors && (nxPanView.waiting ||
@@ -79,7 +87,7 @@ static bool nxManualBusy(bool sensors) {
            nxPortView.phase == nx_ucsi::View::Running ||
            nxInputView.phase == NxInputView::Running || nxSensorsView.phase == NxSensors::Running;
 }
-static int nxManualSubmit(NxManual kind, unsigned trial=0) {
+static int nxManualSubmit(NxManual kind, unsigned request=0) {
     if (nx_battery_request(0) != 3) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
@@ -87,10 +95,19 @@ static int nxManualSubmit(NxManual kind, unsigned trial=0) {
     IOLockLock(lock);
     int rc = 0;
     const bool input = kind == NxManual::Current;
-    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial)) rc = -EBUSY;
+    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial || kind == NxManual::Power)) rc = -EBUSY;
+    else if (kind == NxManual::Power) {
+        const unsigned field=request;
+        if (!NxPower::bit(field)) rc=-EINVAL;
+        else if ((nxPowerView.blocked&NxPower::bit(field)) || nxPowerView.generation==UINT32_MAX) rc=-EIO;
+        else if (!nxPortWindow(now) || nxPowerView.phase==NxPower::View::Offline) rc=-EAGAIN;
+        else {
+            nxPortRequestedAt=now;
+            nxPowerPending=field;
+        }
+    }
     else if (kind == NxManual::Trial) {
-        const auto request=trial;
-        trial=nx_trial_kind(request);
+        const unsigned trial=nx_trial_kind(request);
         if (!nx_trial_request_valid(request)) rc = -EINVAL;
         else if (nxTrialView.uncertain) rc = -EIO;
         else if (nxTrialView.attempted & (1u << (trial-1))) rc = -EALREADY;
@@ -142,6 +159,7 @@ static int nxManualSubmit(NxManual kind, unsigned trial=0) {
 }
 extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
 extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(NxManual::Current); }
+extern "C" int nx_power_sensor_submit(unsigned field) { return nxManualSubmit(NxManual::Power,field); }
 extern "C" int nx_pan_submit(void) { return nxManualSubmit(NxManual::Notifications); }
 extern "C" int nx_sensors_submit(void) { return nxManualSubmit(NxManual::Sensors); }
 extern "C" int nx_trial_submit(unsigned which) { return nxManualSubmit(NxManual::Trial, which); }
@@ -256,6 +274,8 @@ static void nxPortService() {
     const bool timely = now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const bool take = nxPortPending && timely;
     const bool takeInput = nxInputPending && timely;
+    const unsigned power = timely ? nxPowerPending : 0;
+    const unsigned expiredPower = timely ? 0 : nxPowerPending;
     const bool takePan = nxPanPending && timely;
     const bool takeSensors = nxSensorsPending && timely;
     const unsigned trial = timely ? nxTrialPending : 0;
@@ -264,6 +284,11 @@ static void nxPortService() {
     const bool expiredInput = nxInputPending && !timely;
     if (expiredPort) nxPortView = {nx_ucsi::View::Expired, nxPortView.generation};
     if (expiredInput) nxInputView = {NxInputView::Expired, nxInputView.generation};
+    if (nxPowerPending) {
+        nxPowerView = {power ? NxPower::View::Running : NxPower::View::Expired,
+                       nxPowerView.generation+unsigned(power!=0),nxPowerPending,nxPowerView.blocked};
+        nxPowerPending=0;
+    }
     if (takePan) nxPanView.state = NxPan::Enabling;
     if (takeSensors) {
         nxSensorsView = {};
@@ -287,16 +312,17 @@ static void nxPortService() {
     }
     nxPortPending = nxInputPending = nxPanPending = nxSensorsPending = false;
     IOLockUnlock(lock);
-    gNxBattery.expireQueued(expiredPort,expiredInput,newTrial);
+    gNxBattery.expireQueued(expiredPort,expiredInput,newTrial,expiredPower);
     auto pan = gNxBattery.notifications(gGlink, takePan);
     auto view = gNxBattery.connector(gGlink, take);
     auto input = gNxBattery.input(gGlink, takeInput);
+    auto powerView = gNxBattery.power(gGlink,power);
     auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
     auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
     auto alt = gNxBattery.altMode();
     IOLockLock(lock);
     if (nxBatteryReading.phase == nx_battery::Sample::Stopped) {
-        view = {}; input = {}; alt = {}; pan = {}; sensors = {};
+        view = {}; input = {}; alt = {}; pan = {}; sensors = {}; powerView = {};
         nxTrialWithdraw();
         sample = nxTrialView;
     }
@@ -305,9 +331,30 @@ static void nxPortService() {
     nxPanView = pan;
     nxPortView = view;
     nxInputView = input;
+    nxPowerView = powerView;
     nxSensorsView = sensors;
     nxTrialView = sample;
     IOLockUnlock(lock);
+}
+
+extern "C" int nx_power_sensor_text(char *buf,size_t size) {
+    if (!buf || !size) return 0;
+    const auto now=nxBatteryClock();
+    NxPower::View v{};
+    unsigned pending=0,window=0;
+    if (auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        pending=nxPowerPending;
+        v=nxPowerView;
+        if (!nxManualBusy(true) && v.phase!=NxPower::View::Offline) window=nxPortWindow(now);
+        IOLockUnlock(lock);
+    }
+    if (pending || !v.fresh(now))
+        return snprintf(buf,size,"power=%s gen=%u field=%u blocked=%02x err=%u window_ms=%u",
+                        pending?"pending":v.name(now),v.generation,pending?pending:v.field,
+                        v.blocked,pending?0u:v.error,window);
+    return snprintf(buf,size,"power=ready gen=%u field=%u blocked=%02x raw=%d age_ms=%u window_ms=%u",
+                    v.generation,v.field,v.blocked,v.raw,unsigned(now-v.sampled),window);
 }
 
 extern "C" int nx_usb_input_text(char *buf, size_t size) {

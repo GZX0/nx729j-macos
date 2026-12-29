@@ -34,7 +34,7 @@ struct Session {
     unsigned pollMs() const {
         if (!timed()) return 0;
         const auto &pan=probe.pan.view;
-        return probe.connector.running() || probe.input.running() ||
+        return probe.connector.running() || probe.input.running() || probe.power.running() ||
                pan.state==nx_alt::Subscription::Enabling ||
                (pan.state==nx_alt::Subscription::Listening && pan.notices!=pan.confirmed) ||
                sensors.running() || sensorPd.deferred() || burst.view.running() ? 20 : 250;
@@ -49,6 +49,7 @@ struct Session {
     nx_ucsi::View interrupted() {
         report = sample.interrupted();
         probe.input.offline();
+        probe.power.offline();
         probe.pan.disconnect();
         sensorPd.interrupt();
         sensors.interrupt();
@@ -62,6 +63,7 @@ struct Session {
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }
     UsbInput::View inputView() const { return probe.input.view; }
+    PowerSensors::View powerView() const { return probe.power.view; }
     nx_qsh::Survey::View sensorView() const { return sensors.view; }
     nx_qsh::Burst::View trialView() const { return burst.view; }
     // SSC is optional. It shares the router only on a separate client
@@ -113,10 +115,11 @@ struct Session {
     }
     // A queued request that aged out was never sent. Do not republish
     // the previous insertion's (still young) data when clearing pending.
-    void expireQueued(bool port, bool input, bool trial=false) {
+    void expireQueued(bool port, bool input, bool trial=false, unsigned power=0) {
         if (port) probe.connector.invalidate();
         if (input) probe.input.invalidate();
         if (trial) burst.discard();
+        if (power) probe.power.queuedExpired(power);
     }
     nx_alt::Subscription::View panView() const { return probe.pan.view; }
     nx_alt::Subscription::View notifications(QcomGlink &link, bool requested) {
@@ -126,11 +129,29 @@ struct Session {
             return panView();
         }
         if (requested && !sensors.running() && !burst.view.running() && windowValid(link, now) &&
-            !probe.connector.running() && !probe.input.running() &&
+            !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
             now - report.sampledMs < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
             probe.pan.start(now);
         probe.servicePan(link, now);
         return panView();
+    }
+    PowerSensors::View power(QcomGlink &link,unsigned requested) {
+        auto &p=probe.power;
+        const uint64_t now=clockMs?clockMs():0;
+        if (!windowValid(link,now) || !sensorLink(link,now)) {
+            p.offline();
+            return p.view;
+        }
+        const auto &pan=probe.pan.view;
+        const bool blocked=sensors.running() || burst.view.running() || probe.connector.running() ||
+                           probe.input.running() || pan.state==nx_alt::Subscription::Enabling ||
+                           pan.waiting || (pan.state==nx_alt::Subscription::Listening && pan.notices!=pan.confirmed);
+        if (requested && (blocked || now-report.sampledMs>=Sample::refreshMs-PowerSensors::budgetMs ||
+                          !p.start(requested,now))) p.queuedExpired(requested);
+        if (blocked && p.running()) p.invalidate();
+        probe.servicePower(link,now);
+        if (p.view.phase==PowerSensors::View::Offline) p.view.phase=PowerSensors::View::Idle;
+        return p.view;
     }
     UsbInput::View input(QcomGlink &link, bool requested) {
         auto &u = probe.input;
@@ -139,7 +160,7 @@ struct Session {
             u.offline();
             return u.view;
         }
-        if (requested && (sensors.running() || burst.view.running() || probe.connector.running() ||
+        if (requested && (sensors.running() || burst.view.running() || probe.connector.running() || probe.power.running() ||
                           now - report.sampledMs >= Sample::refreshMs - UsbInput::budgetMs ||
                           !u.start(now))) u.fail(UsbInput::Link);
         probe.serviceInput(link, now);
@@ -158,7 +179,7 @@ struct Session {
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
         }
-        if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
+        if (requested && (sensors.running() || burst.view.running() || probe.input.running() || probe.power.running() ||
                           now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
                           !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
@@ -201,7 +222,7 @@ private:
     bool sensorWindow(const QcomGlink &link, uint64_t now, bool running) const {
         static_assert(nx_qsh::Survey::budgetMs == nx_qsh::Burst::budgetMs, "SSC scheduling window");
         const auto &pan = probe.pan.view;
-        return windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
+        return windowValid(link, now) && !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
                pan.state != nx_alt::Subscription::Enabling && !pan.waiting &&
                (pan.state != nx_alt::Subscription::Listening || pan.notices == pan.confirmed) &&
                now - report.sampledMs < Sample::refreshMs - (running ? 0 : nx_qsh::Survey::budgetMs);
