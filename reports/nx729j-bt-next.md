@@ -67,3 +67,16 @@
 | `source` | 仅按 Linux 的 GPLL0 EVEN 配置和 M/N/D 字段辨认 7,372,800 或 51,200,000 Hz。0 表示未识别，不能断言输出为 0 Hz |
 
 对应 [SM8550 GCC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/clk/qcom/gcc-sm8550.c#L952-L987) 的 SE6 两种配置，M/N 分别为 384/15625 和 64/375。前者对应 115200 × 16 × 4，后者对应 3200000 × 16。主机测试核对了时钟字段变化、映射失败、错误 IRQ、无线状态丢失及输出截断。即使读到目标配置，仍缺 UART 的独占授权、实际波特率与控制器回应。
+
+## 初始版本握手
+
+[FIFO 版本查询](../package/NxBtFifo.h)是独立实现，只列入主机验证清单。没有给它接入内核寄存器窗口或用户命令。`BluetoothProbe.cpp` 仍拒绝启用旧平板的 DMA 和供电路径。必须先由板级资源管理者独占 UART14、保持无线电和时钟、确认串口中断已保留并屏蔽、证明 DMA 不在使用。仅有上述只读缓存不能满足条件。
+
+采用 [Linux 串口 FIFO](https://github.com/gregkh/linux/blob/v6.18.66/drivers/tty/serial/qcom_geni_serial.c#L758-L832)、[GENI 定义](https://github.com/gregkh/linux/blob/v6.18.66/include/linux/soc/qcom/geni-se.h#L78-L300)和 [btqca 版本响应](https://github.com/gregkh/linux/blob/v6.18.66/drivers/bluetooth/btqca.c#L16-L89)。
+
+1. 核对 SE6 的 UART 协议、FIFO 可用性、QUP 版本、收发深度、115200 8N1、CTS、自动 RFR、时钟、四字节小端打包。两次确认收发引擎和缓冲为空，无遗留中断。没有复位或清空其他客户端数据。
+2. 先启动接收，再以长度 5 发送唯一的 H4 命令 `01 00 fc 01 19`。收齐长度为 21 的 Command Complete，检查尾部静默和发送完成。等待预算 250 毫秒，撤销阶段另限 10 毫秒。每轮也限制轮询次数。
+3. 只取消自己发起的命令，核对取消回执、剩余字数和状态恢复。失去所有权立即停止访问。不能确认已经收尾时标记需要资源管理者介入，不公布版本，不重试。不会操作时钟、BT_EN、SW_CTRL、GSI、DMA 指针或共享复位。
+4. 原有版本解析器与补丁选择器共同验证 product 0x19、SoC 0x40170200 和 ROM 0x0200。握手不读取或下发文件，不查板号，也不进入 3.2 Mbaud。FC00/23 须等到后续补丁实际加载后执行。
+
+[内存测试](../tests/nx729j_bt_fifo.inc)覆盖 20 处分包边界和整包、接收长度 0 至 24、逐字节修改、逐次撤销权限和总线故障、超时和清理失败。主机测试通过。当前没有手机端的 FC00/19 回应，蓝牙扫描、配对和音频仍待适配。

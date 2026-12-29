@@ -524,8 +524,12 @@ static void checkAudit() {
 }
 #endif
 
+#if NX729J_WCN
+#include "nx729j_bt_fifo.inc"
+#endif
 int main() {
 #if NX729J_WCN
+    fifoTests();
     checkAudit();
     using T = nx_bt::Transport;
     const T::Data wlan{"qcom,wcn7850", sizeof "qcom,wcn7850"};
