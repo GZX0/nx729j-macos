@@ -222,6 +222,7 @@ sysctl() {
         kern.nxadsp) echo 'ADSP rsc=60' ;;
         kern.nxbat_plan) echo 'cmd_db=plan' ;;
         kern.nxbat_bw) echo 'bandwidth=preview' ;;
+        kern.nxio_plan) echo 'io=preview' ;;
         kern.nxfan) echo 'FAN st=ok cfg=1c3 level=1 pwm_en=na rpm=na' ;;
         kern.nxusbinput) echo 'usb_input=offline gen=0 err=0 window_ms=0' ;;
         kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
@@ -325,12 +326,13 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("GAME st=ok" in r.stdout, action in ("game", "cached"))
             self.assertEqual("ADSP rsc=60" in r.stdout, action in ("adsp", "cached"))
             self.assertEqual("bandwidth=preview" in r.stdout, action == "adsp")
+            self.assertEqual("io=preview" in r.stdout, action == "resources")
             self.assertEqual("cmd_db=plan" in r.stdout, action == "adsp")
             self.assertEqual("rpm=na" in r.stdout, action in ("fan", "cached"))
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw"):
+        for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw"):
             check(action, 0)
         for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)

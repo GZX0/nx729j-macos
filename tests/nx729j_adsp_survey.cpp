@@ -8,6 +8,7 @@
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxIoPlan.h"
 #include "NxAdspAudit.h"
 #include "NxWcnRails.h"
 #include "QcomRpmh.h"

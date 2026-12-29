@@ -1179,7 +1179,7 @@ if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h',
                                         'NxTypeC.h', 'NxScpq.h', 'NxPanel.h', 'NxPanelCore.h', 'NxSlider.h', 'NxTsens.h', 'NxFanSense.h', 'NxFanPwm.h', 'NxGameSwitch.h',
-                                        'NxAudio.h', 'NxDpSwitch.h', 'NxDpRoute.h', 'NxDpMode.h',
+                                        'NxAudio.h', 'NxDpSwitch.h', 'NxDpRoute.h', 'NxDpMode.h', 'NxIoPlan.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',

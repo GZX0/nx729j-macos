@@ -14,6 +14,10 @@ if [ "$#" -eq 2 ]; then
 fi
 
 case "${1-}" in
+    resources)
+        [ "$#" -eq 1 ] && [ "$(uname -s)" = Darwin ] || exit 2
+        sysctl -n kern.nxio_plan
+        exit 0 ;;
     cached)
         sysctl -n kern.nxpanel || :
         sysctl -n kern.nxtypec || :
@@ -31,7 +35,7 @@ case "${1-}" in
         sysctl -n kern.nxusbinput 2>/dev/null || :
         exit 0 ;;
     panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|input|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|resources|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then

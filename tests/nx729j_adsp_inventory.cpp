@@ -8,6 +8,7 @@
 #include "NxWcnRails.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxIoPlan.h"
 
 using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
@@ -45,7 +46,7 @@ static uint32_t rd(const Window &w, uint64_t at) {
 }
 #include "NxInventory.inc"
 
-struct Request { const void *newptr; char text[320]; };
+struct Request { const void *newptr; char text[384]; };
 static int capture(Request *req, const char *text, size_t size) {
     assert(!req->newptr && size <= sizeof req->text && size == strlen(text) + 1);
     memcpy(req->text, text, size);
@@ -54,6 +55,8 @@ static int capture(Request *req, const char *text, size_t size) {
 static int (*provider)(char *, size_t);
 static int (*planProvider)(char *, size_t);
 static int (*bwProvider)(char *, size_t);
+static int (*ioProvider)(char *, size_t);
+#define nx_io_plan_text ioProvider
 #define nx_battery_bw_text bwProvider
 #define nx_battery_db_text provider
 #define nx_battery_plan_text planProvider
@@ -70,6 +73,7 @@ enum { CTLTYPE_STRING = 1, CTLFLAG_RD = 2, CTLFLAG_LOCKED = 4 };
 #undef nx_battery_db_text
 #undef nx_battery_plan_text
 #undef nx_battery_bw_text
+#undef nx_io_plan_text
 
 constexpr unsigned entry(unsigned i) { return 144 + 24 * i; }
 constexpr unsigned aux(unsigned i) { return 144 + 256 + 8 * i; }
@@ -206,6 +210,86 @@ static void plans() {
     assert(p.link[LP0].y == -2 && p.link[SH0].y == -2 && inv.admissionError() == -EINVAL);
     assert(p.xo == -1 && p.vendor[0] == -1 && p.maximum[0] == -1);
 }
+static void boardIo() {
+    using namespace nx_io;
+    constexpr unsigned base=144+1024;
+    memset(db,0,sizeof db);
+    put32(4,QCOM_CMD_DB_MAGIC);
+    // Six VRMs + three ARC rails + XO + seven BCM entries.
+    constexpr unsigned starts[]={0,6,10,17};
+    constexpr unsigned kinds[]={4,3,5};
+    constexpr const char *arcs[]={"xo.lvl","mx.lvl","cx.lvl","mmcx.lvl"};
+    for(unsigned i=0;i<3;++i) {
+        const unsigned s=8+16*i;
+        put16(s,uint16_t(kinds[i])); put16(s+2,uint16_t(24*starts[i]));
+        put16(s+4,1024); put16(s+6,uint16_t(starts[i+1]-starts[i]));
+        for(unsigned j=starts[i];j<starts[i+1];++j) {
+            const char *key=i==0?rails[j]:i==1?arcs[j-6]:links[j-10];
+            memcpy(db+entry(j),key,strlen(key));
+            put32(entry(j)+16,(kinds[i]<<16)+j*16);
+            put16(entry(j)+22,uint16_t(j*16));
+            unsigned data=base+j*16;
+            if (i==0) {put16(entry(j)+20,4);db[data]=1;}
+            else if (j==6) continue;
+            else if (i==1) {
+                constexpr uint16_t levels[]={0,56,64,192,256,384};
+                put16(entry(j)+20,sizeof levels);
+                memcpy(db+data,levels,sizeof levels);
+            } else {
+                put16(entry(j)+20,8);
+                if(!Plan::mask(j-10)) {put32(data,1000000);put16(data+4,16);}
+                db[data+6]=uint8_t(j);
+            }
+        }
+    }
+    NxAdspInventory inv{};
+    reads=0;
+    assert(!nxAdspResources(inv,true) && reads==kCmdDbSize/4);
+    const auto &p=inv.ports;
+    assert(p.bcm==127 && p.vrm==63 && p.mx==5 && p.cx==4 && p.xo);
+    Request req{};
+    assert(!nxio_plan(&req));
+    assert(!strcmp(req.text,"io=preview vrm=3f bcm=7f xo=1 mx=5 cx=4 mmcx=1/2/3/4 baseline=unknown applied=0\n"
+          "SN2@10=240/700,1000/2500 SN0@11=240/700,1000/2500 SH1@12=0/1,0/1 SH0@13=60/700,250/2500 "
+          "MC0@14=240/2800,1000/10000 ACV@15=0/8,0/8 CN0@16=1/1,1/1"));
+    assert(nx_io_plan_text(req.text,strlen(req.text))==-EOVERFLOW && !req.text[0]);
+    Flow peers[Count]{};
+    for (auto &f:peers) {
+        assert(!p.active(Speed::High,peers).valid);
+        f.known=true;
+    }
+    auto idle=p.active(Speed::Off,peers);
+    assert(idle.valid && idle.row[CN0].x==1 && idle.row[CN0].y==1 &&
+           !idle.row[SN2].x && !idle.row[ACV].y && idle.row[MC0].x==1 && idle.row[SN0].y==1);
+    peers[MC0]={120000,1200000,true}; peers[ACV]=peers[MC0];
+    auto active=p.active(Speed::High,peers);
+    assert(active.valid && active.row[MC0].x==360 && active.row[MC0].y==4800);
+    idle=p.active(Speed::Off,peers);
+    assert(idle.row[MC0].x==120 && idle.row[MC0].y==4800 && idle.row[ACV].y==8);
+    peers[MC0]={UINT32_MAX,UINT32_MAX,true};
+    active=p.active(Speed::Super,peers);
+    assert(active.row[MC0].x==16383 && active.row[MC0].y==16383);
+    // Different names aliasing the same VRM include +4/+8.
+    Plan check{};
+    put32(entry(5)+16,0x40004); check.inspect(db,sizeof db);
+    assert((check.vrm&0x21)==0);
+    put32(entry(5)+16,0x40050); db[base+5*16]=2; check.inspect(db,sizeof db);
+    assert(check.vrm==31);
+    put16(base+7*16+10,256); check.inspect(db,sizeof db);
+    assert(check.mx==-1 && check.cx==4);
+    put16(base+9*16+6,0); check.inspect(db,sizeof db);
+    assert(check.mmcx[0]==-1);
+    db[base+16*16+7]=1; check.inspect(db,sizeof db);
+    assert(check.bcm==63 && !check.preview(Speed::Super).valid);
+    db[base+16*16+7]=0;
+    for (unsigned i=0;i<Count;++i) {
+        put16(entry(10+i)+20,6); check.inspect(db,sizeof db);
+        assert(check.bcm==(127u^(1u<<i)) && !check.preview(Speed::High).valid);
+        put16(entry(10+i)+20,8);
+    }
+    check.inspect(db,144); assert(!check.bcm && !check.vrm && !check.xo && check.cx<0);
+}
+
 int main() {
     plans();
     acvMetadata();
@@ -250,6 +334,8 @@ int main() {
     assert(nxbat_db(&r) == ENOTSUP);
     assert(nxbat_plan(&r) == ENOTSUP);
     assert(nxbat_bw(&r) == ENOTSUP);
+    assert(nxio_plan(&r) == ENOTSUP);
+    ioProvider = nx_io_plan_text;
     bwProvider = nx_battery_bw_text;
     planProvider = nx_battery_plan_text;
     provider = nx_battery_db_text;
@@ -257,6 +343,7 @@ int main() {
     assert(nxbat_db(&r) == EPERM && !allocs);
     assert(nxbat_plan(&r) == EPERM && !allocs);
     assert(nxbat_bw(&r) == EPERM && !allocs);
+    assert(nxio_plan(&r) == EPERM && !allocs);
     r.newptr = nullptr;
     failAlloc = true;
     assert(nxbat_db(&r) == ENOMEM && !maps);
@@ -278,6 +365,9 @@ int main() {
                        "both rc=-1 count=0 domains=0 batches=0 max=0 commit=00 end=00"));
         assert(nx_battery_bw_text(r.text, strlen(r.text)) == -EOVERFLOW);
         assert(nx_battery_bw_text(nullptr, 0) == -EINVAL);
+        assert(!nxio_plan(&r) && !strcmp(r.text,"io=preview vrm=00 bcm=38 xo=1 mx=-1 cx=-1 mmcx=-1/-1/-1/-1 baseline=unknown applied=0"));
+        assert(nx_io_plan_text(r.text,strlen(r.text))==-EOVERFLOW && !r.text[0]);
+        assert(nx_io_plan_text(nullptr,0)==-EINVAL);
         assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);
         memset(db, 0, sizeof db); // second call must use the cached result
     }
@@ -292,4 +382,5 @@ int main() {
     assert(!nxbat_plan(&r) && strstr(r.text, "applied=0 bcm=70071111\nLP0=16383@255 SH0=16383@0 MC0=16383@0 ACV=8@13 "));
     assert(!nxbat_bw(&r) && strstr(r.text, "lpass rc=0 count=4 domains=3 batches=1 max=2 commit=0e end=08"));
     assert(allocs == frees && frees == 3 && maps == 3 && reads == kCmdDbSize / 4 && releases == 2);
+    boardIo();
 }

@@ -556,6 +556,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
 extern int nx_battery_db_text(char *, size_t) __attribute__((weak_import));
 extern int nx_battery_plan_text(char *, size_t) __attribute__((weak_import));
 extern int nx_battery_bw_text(char *, size_t) __attribute__((weak_import));
+extern int nx_io_plan_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_db_status SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
@@ -597,6 +598,20 @@ static int nx_battery_bw_status SYSCTL_HANDLER_ARGS {
 static const char d_nx_battery_bw[] BDE_DC = "NX729J LPASS/SCM VCD grouping preview, no votes";
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_bw, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_bw_status, "A", d_nx_battery_bw);
+
+static int nx_io_plan_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_io_plan_text) return ENOTSUP;
+  char text[384];
+  const int n=nx_io_plan_text(text,sizeof text);
+  if (n<0) return -n;
+  if (!n || (size_t)n>=sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req,text,(size_t)n+1);
+}
+static const char d_nx_io_plan[] BDE_DC = "NX729J USB, DP and fan cmd-db metadata and HS/SS loads, no votes";
+SYSCTL_PROC(_kern, OID_AUTO, nxio_plan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_io_plan_status, "A", d_nx_io_plan);
 
 // Read with "sysctl kern.rm8" from the on-screen keyboard. Only latched
 // numeric samples. No device I/O, user records, network IDs or log data.

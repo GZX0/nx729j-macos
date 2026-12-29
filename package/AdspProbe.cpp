@@ -26,6 +26,7 @@
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxIoPlan.h"
 #include "NxAdspAudit.h"
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
@@ -1441,6 +1442,7 @@ extern "C" int nx_battery_text(char *buf, size_t bytes) {
 struct NxAdspInventory {
     int result[7];
     nx_adsp::Plan plan;
+    nx_io::Plan ports;
     void inspect(const uint8_t *db) {
         constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl"};
         QcomRpmhResource rails[3] = {};
@@ -1467,6 +1469,7 @@ struct NxAdspInventory {
             const int rc = plan.inspectLink(db, kCmdDbSize, i);
             if (i <= nx_adsp::ACV) result[3 + i] = rc;
         }
+        ports.inspect(db,kCmdDbSize);
     }
     const char *status(unsigned i) const {
         if (!result[i]) return "present";
@@ -1488,7 +1491,9 @@ struct NxAdspInventory {
 // with refreshes so a report cannot mix results from two inspections.
 static int nxAdspResources(NxAdspInventory &out, bool refresh) {
     static unsigned state; // 0 empty, 1 busy, 2 published
-    static NxAdspInventory cache;
+    // Aggregate initialization keeps the kernel path free of C++
+    // local-static initialization helpers (__cxa_guard_*).
+    static NxAdspInventory cache{};
     const unsigned previous = __atomic_exchange_n(&state, 1u, __ATOMIC_ACQ_REL);
     if (previous == 1) return -EBUSY;
     if (!previous || refresh) {
@@ -1507,6 +1512,29 @@ static int nxAdspResources(NxAdspInventory &out, bool refresh) {
     out = cache;
     __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
     return 0;
+}
+
+extern "C" int nx_io_plan_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return -EINVAL;
+    buf[0]=0;
+    NxAdspInventory snapshot{};
+    if (const int rc=nxAdspResources(snapshot,false)) return rc;
+    const auto &p=snapshot.ports;
+    const auto hs=p.preview(nx_io::Speed::High),ss=p.preview(nx_io::Speed::Super);
+    const int n=snprintf(buf,bytes,"io=preview vrm=%02x bcm=%02x xo=%u mx=%d cx=%d mmcx=%d/%d/%d/%d "
+                         "baseline=unknown applied=0",p.vrm,p.bcm,unsigned(p.xo),p.mx,p.cx,
+                         p.mmcx[0],p.mmcx[1],p.mmcx[2],p.mmcx[3]);
+    if (n<=0 || size_t(n)>=bytes) {buf[0]=0;return -EOVERFLOW;}
+    if (!hs.valid || !ss.valid) return n;
+    size_t pos=size_t(n);
+    for (unsigned i=0;i<nx_io::Count;++i) {
+        const int m=snprintf(buf+pos,bytes-pos,"%s%s@%u=%u/%u,%u/%u",i ? " " : "\n",
+                             nx_io::links[i],unsigned(p.info[i].vcd),unsigned(hs.row[i].x),
+                             unsigned(hs.row[i].y),unsigned(ss.row[i].x),unsigned(ss.row[i].y));
+        if (m<=0 || size_t(m)>=bytes-pos) {buf[0]=0;return -EOVERFLOW;}
+        pos+=size_t(m);
+    }
+    return int(pos);
 }
 
 extern "C" int nx_battery_db_text(char *buf, size_t bytes) {

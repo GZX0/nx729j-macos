@@ -52,6 +52,16 @@
 
 [DWC3 构建副本](../scripts/nx729j-dwc3.py)在持有独占的 EE0 通道后先验证芯片和归属。冷启动使用红魔值，热接管保留已知调谐，等待 RPTR_OK，再按主机或外设角色设置或清除两处 19.2 MHz 强制位。回读不符时退出。主机模拟覆盖冷启动、热切换、丢写、失去归属和超时。当前日常内核没有授权该控制器接管资源，启动前仍会停止。模拟结果不能证明 xHCI 已工作。
 
+## USB、DP、风扇共享资源
+
+[板级资源核对](../package/NxIoPlan.h)复用 ADSP 的只读 cmd-db 副本。新内核即使使用 `adsp=0` 也可以由 SSH 查询 `sysctl -n kern.nxio_plan`。不启动 DSP、不提交 RPMh 投票、不更改 Wi-Fi 或触摸资源。以下掩码描述表项有效性，不能证明电源已开启或可独占。
+
+* `vrm` 从低位到高位是 L1E、L3E、L15B、L5B、L3F、L16B。USB 要求低五位，DP 模拟电源使用掩码 13（十六进制），风扇另查位 5。全有效为 3f。不同名称若落入同一组电压、使能、模式寄存器，均不能采用。L16B 仍受共享负载限制。
+* `mx` 是原机覆盖层 VDD_MXA_LEVEL 的 384 档在 `mx.lvl` 中的索引。`cx` 是 256 档索引。`mmcx` 依次为 RBR、HBR、HBR2、HBR3 在 `mmcx.lvl` 的索引，对照 [SM8550 OPP](https://github.com/gregkh/linux/blob/v6.18.66/arch/arm64/boot/dts/qcom/sm8550.dtsi#L3811-L3830)。负一表示未能匹配，不能把最高档冒充缺失档位。
+* `bcm` 按 SN2、SN0、SH1、SH0、MC0、ACV、CN0 排列，全有效为 7f。后续行格式为 `名称@VCD=HS平均/峰值,SS平均/峰值`。这些是按各自单位折算的请求值。VCD 是分组标签。SH1、ACV、CN0 使用掩码，CN0 在活动桶保留双字段。
+
+按 [DWC3 参考请求](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/dwc3/dwc3-qcom.c#L46-L51)，HS 和 SS 内存通路分别为 240/700、1000/2500 MB/s，处理器至 USB 寄存器为 0/40 MB/s。依据 [互连聚合](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/bcm-voter.c#L61-L123)及 [SM8550 节点](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/sm8550.c)，平均值除通道数，峰值不除。模拟验证了其他客户端的平均请求累加、峰值取大、删除 USB 贡献后保留同路径客户端。真实客户端基线仍未知。预览不代表 TCS 可写，也不会改变 ADSP 准入。
+
 ## 已有真机数据
 
 `bd4cf97` 直连电脑时读到 PM8550B `5147/02ae`、`sink=02 sm=39 misc=ab`。CC2 检出 Rp 3 A，手机处于受电角色，检测到 VBUS。Rp 是对端宣告，不能作为实际电流或正在充电的证据。中继 `0b0e/80/80/00/00` 仅表示当时未强制主机时钟。UCSI 无有效快照，保持 `data=unknown`。本机 Linux [完整设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109-L141) 的 PMIC-GLINK 端口支持双电源和双数据角色，不能按固定外设处理。
