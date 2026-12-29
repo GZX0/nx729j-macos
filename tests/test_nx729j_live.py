@@ -326,6 +326,32 @@ class WifiTrafficProbe(unittest.TestCase):
 
 
 class InteractiveLan(unittest.TestCase):
+    def test_overlay_still_requires_a_single_pinned_peer(self):
+        for ip in ("100.64.0.1", "100.98.7.6", "100.127.255.254"):
+            target = "local_test@" + ip
+            row = ip.encode() + b" " + KEY + b"\n"
+            with self.subTest(ip=ip), patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()):
+                run.side_effect = [subprocess.CompletedProcess([], 0, x) for x in (row, KEYGEN, WIFI)]
+                self.assertEqual(live["connect"](target, PRINT, wifi=True), 0)
+                self.assertEqual(run.call_args_list[0].args[0][-1], ip)
+                args = run.call_args.args[0]
+                self.assertIn("StrictHostKeyChecking=yes", args)
+                self.assertEqual(args[-2:], [target, "/usr/sbin/sysctl -n kern.wcn"])
+            with patch("subprocess.run") as run, self.assertRaises(ValueError):
+                run.return_value.stdout = ROW
+                live["connect"](target, PRINT)
+            self.assertEqual(run.call_count, 1)
+            with patch("subprocess.run") as run, self.assertRaisesRegex(ValueError, "mismatch"):
+                run.side_effect = [subprocess.CompletedProcess([], 0, x)
+                                   for x in (row, KEYGEN.replace(b"x", b"y"))]
+                live["connect"](target, PRINT)
+            self.assertEqual(run.call_count, 2)
+        with patch("subprocess.run") as run:
+            for ip in ("100.63.255.255", "100.128.0.0", "100.64.0.0/10", "100.64.0.2:22"):
+                with self.subTest(ip=ip), self.assertRaises(ValueError):
+                    live["connect"]("local_test@" + ip, PRINT)
+            run.assert_not_called()
+
     def test_keyscan_comment_and_windows_retry_still_pin_the_host(self):
         banner = f"# {ADDRESS}:22 SSH-2.0-OpenSSH_10.5\n".encode()
         negotiation = subprocess.CalledProcessError(

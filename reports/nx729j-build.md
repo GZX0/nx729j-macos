@@ -918,6 +918,8 @@ Kiwi 和 SPMI 镜像的第 374 个附加文件是 [net](../scripts/nx729j-net.sh
 python scripts/nx729j-live.py --connect USER@LAN_IP --fingerprint SHA256:FULL_FINGERPRINT
 ```
 
+已连接 Tailscale 时，也可以把 `LAN_IP` 换成手机在 Tailscale 中显示的单个 IPv4 地址。电脑端支持 `100.64.0.0/10`，不会自动搜索设备、回退到旧热点地址或放宽 ED25519 指纹校验。手机上的 `net` 仍只列出局域网地址，指纹应与原先相同。Tailscale 在线、发现包可达、IP 隧道可达和 22 端口可用是四个不同的状态。可在电脑依次用 `tailscale ping --tsmp IP` 和 SSH 握手检查后两项。无需打开 Tailscale SSH，继续使用 macOS 的远程登录服务。
+
 #### USB 串口与 SSH
 
 ##### Linux v6.18 高速设备模式预检

@@ -664,7 +664,11 @@ def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature
     return "\n".join(lines)
 
 
-_LAN = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+# Tailscale uses RFC 6598 space. It is shared with carrier networks and
+# never proves device identity. Still pin the exact ED25519 key for each
+# explicit destination, without discovery or fallback to a previous IP.
+_DIRECT = tuple(map(ipaddress.IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+                                           "100.64.0.0/10")))
 _GIT_KEYSCAN = Path("C:/Program Files/Git/usr/bin/ssh-keyscan.exe")
 
 
@@ -690,8 +694,8 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
             address = ipaddress.IPv4Address(host)
         except ipaddress.AddressValueError:
             address = None
-        if address is None or not any(address in net for net in _LAN) or str(address) != host:
-            raise ValueError("Use a single private LAN IPv4 address from the phone.")
+        if address is None or not any(address in net for net in _DIRECT) or str(address) != host:
+            raise ValueError("Use a single LAN or Tailscale IPv4 address from the phone.")
     if not re.fullmatch(r"SHA256:[a-zA-Z0-9+/]{43}", fingerprint):
         raise ValueError("Copy the full SHA256 fingerprint shown by sh /var/ngpu/net.")
     # Never pass scan output directly to a known_hosts parser. Only one public
@@ -794,7 +798,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--ssh", metavar="USER@HOST", help="status over an existing verified key login")
-    mode.add_argument("--connect", metavar="USER@IP", help="interactive OpenSSH over LAN or an existing USBMux forward")
+    mode.add_argument("--connect", metavar="USER@IP", help="OpenSSH over LAN, Tailscale or an existing USBMux forward")
     parser.add_argument("--via-usbmux", metavar="PORT",
                         help="use an existing 127.0.0.1 forward (port 1-65535 except 22) with --connect USER@127.0.0.1. "
                              "Does not create the forward, pair devices or start services. USBMux is unverified on NX729J.")
@@ -830,7 +834,7 @@ def main(argv=None):
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
-            link = "USBMux forward" if args.via_usbmux is not None else "LAN"
+            link = "USBMux forward" if args.via_usbmux is not None else "LAN or Tailscale route"
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
         print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery,
