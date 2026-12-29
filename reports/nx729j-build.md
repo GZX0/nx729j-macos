@@ -56,6 +56,19 @@ python scripts/check-nx729j-boot.py nx729j-macos.img
 
 Wi-Fi 和 SSH 经重启、自动熄屏、接 Hub、空口和再直连均可用，质量有波动。电脑到手机一组丢 5/24 包，再直连后丢 3/10 包。手机到网关先有 10 包全收，另两组各 30 包丢 6 包和 10 包。抽样信号约 −29 dBm，频道 1，电脑上行频道 52，期间无线驱动扫描计数维持 10，DMA 失败数为 0。当前数据不足以判断是热点共存、节能、重试还是驱动调度引起。保留热点配置，后续按相同方向、包长和采样窗口对照。
 
+### 无线链路复测
+
+沿用 2.4 GHz 热点，未改变信道、节能、中断或扫描设置。当前可以自动连接，SSH 可用于在线开发。间歇性丢包保留为待查项，先推进电池和 USB-C。
+
+| 发起端与目标 | 成功回复 | 成功回复的延迟 |
+| --- | --- | --- |
+| 手机到网关，连续两组短测 | 各 6/7 | 均值分别为 108.7、44.9 ms |
+| 手机到网关，随后复测 | 30/30 | 均值 39.4 ms，最大值 98.4 ms |
+| 电脑到手机，间隔约 1 秒 | 29/30 | 中位数 40 ms，95 分位 97 ms，另有一次 4 秒超时 |
+| 电脑到手机，间隔参数 443 / 641 ms | 44/44、48/48 | 中位数分别为 35、36 ms，95 分位分别为 76、97 ms |
+
+SSH 对照中，接收队列边界丢包、无接收缓冲区、输入阻塞均读到 0，发送拒绝累计 9 次，前后未增加。扫描计数保持 12，信号约 −29 dBm。日志有去重和分时采样，无法逐包定位。最后两组按假设周期 100 TU（102.4 ms）计算，发送相位集中度约 0.09、0.03，估算回复相位集中度约 0.85、0.83。用 100 ms 对照，回复集中度约 0.04、0.05。此现象不能区分热点分时、终端节能或其他周期调度，实际信标间隔还未读到。
+
 ### 锁屏设置读写
 
 当前为同一 `68ef14f` 内核的两项菜单版，打包选项为 `--simple-menu --native-hidpi --ssh-on-boot --keystore`，不启用 DSP。仅写入启动槽 `boot_a`，保留现有 Data 和账户。首次注册后系统在 Data 新建身份文件，已检查属性，未读取内容。刷回旧版不会自动删除此文件。
@@ -105,6 +118,23 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 
 在联网电池模式下，交接前会重读 XO、LCX、LMX、LP0、SH0、MC0 和 ACV，资源缺失或无效时在接管无线供电前中止。可通过 `kern.nxbat_db` 查看资源清单。资源存在仍需核对 XO 使能、带宽请求和 PDC6，不能据此启动 DSP。
 
+### 电池启动路径与中断恢复
+
+新版 HyperOS4 的 `vendor_boot.img` 有 7 份基础设备树。运行 [离线检查器](../scripts/nx729j-adsp-irqs.py) 的命令为 `python scripts/nx729j-adsp-irqs.py path/to/images/vendor_boot.img`。7 份均通过。看门狗接 PDC 6 上升沿，经 SPI 486 到 GIC 中断 518。IPCC 走 SPI 229，LPASS 的 GLINK 与 SMP2P 分别用信号 0 和 2。SMEM 入站 443、出站 429。按名称核实 fatal、ready、handover、stop-ack 和 shutdown-ack 分别在位 0、1、2、3、7。该检查未叠加 DTBO，不能确认 PDC 配置、GIC 归属或运行时中断。
+
+新增 [带宽计算](../package/NxAdspPlan.h) 和 `kern.nxbat_plan`，与原来的 `kern.nxbat_db` 共用一份只读资源表。新内核上可以执行 `python scripts/nx729j-live.py --ssh USER@HOST --battery plan`。程序只返回数值和固定字段，无需启动 ADSP。
+
+| 输出 | 含义 |
+| --- | --- |
+| `xo` | [RPMh 时钟](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/clk-rpmh.c)中 XO 的目标值 3，无法验证为 −1 |
+| `lcx`、`lmx` | 两个索引依次对应厂商的 0x180 请求和[主线代理电源域](https://github.com/torvalds/linux/blob/v6.18/drivers/remoteproc/qcom_q6v5_pas.c)的最高档。−1 表示资源无效或不能满足请求 |
+| `LP0`、`SH0`、`MC0`、`ACV` | [ADSP 到内存](https://github.com/torvalds/linux/blob/v6.18/drivers/remoteproc/qcom_q6v5.c)所需的带宽资源 |
+| `CE0`、`SN3`、`SN0`、`SH1` | [SCM 调用](https://github.com/torvalds/linux/blob/v6.18/drivers/firmware/qcom/qcom_scm.c)所用的另一条路径，还共用 SH0、MC0、ACV。新增四项只供观察 |
+
+每项带宽以 `Y@VCD` 表示峰值编码和时钟域编号。按 [SM8550](https://github.com/torvalds/linux/blob/v6.18/drivers/interconnect/qcom/sm8550.c) 和 [BCM 算法](https://github.com/torvalds/linux/blob/v6.18/drivers/interconnect/qcom/bcm-voter.c)计算单个零平均、最大峰值请求。ACV 和 SH1 使用固定掩码 8 和 1。缺项为 `-1@-1`，无效为 `-2@-1`。计算拒绝地址重用、未知数据布局和越界域号。保留此前对无线交接的七项检查。新接口始终标记 `applied=0`，没有提交带宽或时钟请求。仍须解决共享资源的归属、按域提交与撤销、看门狗处理和异常恢复，不能据此直接启动 DSP。
+
+[SMP2P 处理](../package/QcomSmp2p.c)在启动前只观察状态。遇到非零值后，随后归零也无法覆盖已有证据。启动后固定已公布的 `slave-kernel` 槽位。头部异常、槽位消失或迁移时，暂停处理 GLINK，撤回电池和端口缓存并取消尚未发出的 UCSI 请求。收到原槽位的有效通知后才继续。若异常发生在两轮采样之间，等下一次完整采样。若有电池 GET 或 UCSI 请求在途，相应协议停止，避免误收迟到的回复。单次坏读不会触发 DSP 关机。主机已模拟这些路径，真机仍未启动 DSP。
+
 ### 硬件控制版本
 
 [84d6c6a](https://github.com/GZX0/nx729j-macos/commit/84d6c6aef498d64fb836c88b4b32b67af3fbcc52) 单独识别显示 AHB 自动门控。进入 DSI 事务前，若只有 [MDP 正在发帧](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/vendor/qcom/opensource/display-drivers/msm/dsi/dsi_ctrl_hw_cmn.c#L1871-L1885)，最多等待 340 次、每次 50 微秒。每次重查时钟及总线状态，遇到其他占用或错误就退出，不改时钟。操作步骤见下文硬件测试。
@@ -128,6 +158,7 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 | 后续源码 | `kern.nxpanel` 的 `cfg`、`cfg2` | 按 [SM8550 MDSS 电源域定义](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/dispcc-sm8550.c#L1626-L1633) 和 [上电完成位](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/gdsc.c#L60-L84)，在时钟采样前后查 0x9004。只有两次均完成上电且未报告掉电，才访问 DSI。 |
 | 后续源码 | `kern.nxtypec` 的 `ccmode`、`term` | 按 [PMIC Type-C 状态掩码](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c#L24-L59) 解码 CC 电阻，不改变供电和数据角色判断。 |
 | 后续源码 | `sysctl -n kern.nxbat_db` 或 `--battery resources` | 只读固件资源表中的 XO、LCX、LMX、LP0、SH0、MC0、ACV。首次读取缓存检查结果。资源存在不能证明已供电、已分配带宽或 PDC6 已就绪。 |
+| 后续源码 | `sysctl -n kern.nxbat_plan` 或 `--battery plan` | 比对两档电源域索引、XO 和两条内存带宽路径。仅计算，不向硬件提交。 |
 
 在旧内核上，手机直连电脑时识别出 CC2、受电角色和 VBUS。macOS 上述三类 USB 计数均为 0。GT9916R 直触服务 1 个，IOHIDInterface 3 个。没有 IOPMPowerSource、环境光传感器或蓝牙 UART 传输服务。系统显示了 IOBluetoothHCIController 类，尚不能证明控制器已加载固件。
 
@@ -551,9 +582,12 @@ python scripts/nx729j-rom-compare.py ROM_DIR NEXT_ROM_DIR
 ```sh
 python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --wifi
 python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --wifi-link
+python scripts/nx729j-live.py --connect USER@IP --fingerprint SHA256:FULL_FINGERPRINT --wifi-traffic
 ```
 
 `--wifi-link` 在手机上筛选最近两组中断、DMA、频率、信号、发送速率和线程计数，电脑再校验数值。也可用于已配置免交互登录的 `--ssh USER@HOST`。Windows 自带 OpenSSH 9.5 的 keyscan 遇到不支持的协商方法时，局域网模式尝试标准路径中的 Git for Windows 版本，仍要求同一主机指纹。使用 PowerShell 7 在 Windows 默认热点下运行 `./scripts/nx729j-hotspot.ps1 -Phone PHONE_IP` 可同时采样 ICMP 和接口双向速率。只连接一台客户端以减少流量干扰。统计按成功回复的系统 RTT 计算，超时单列。
+
+`--wifi-traffic` 可在已有无线日志上提取输入阻塞、收发缓冲、TCP 乱序、硬件发送结果、接收队列、线程和中断计数。每类独立保留最近两次完整记录及毫秒时间戳，缺行不按零处理。新内核还会从当前关联的唯一缓存条目中读取 `beacon_tu` 和 `dtim_period`，不发起扫描。DTIM 为 0 代表未知。电脑端通过 `-BeaconTu 100` 可选比较 100 TU 和 100 ms 两个周期。相位集中度是成功样本在指定周期内的平均向量长度，取值 0 至 1，越高越集中。估算回复时间为发包前时间加系统 RTT，误差包含本机调度和计时精度。
 
 后续 [ath12k 构建修正](../scripts/build-ath12k-wifi.py)只修改 NX729J 的 `dp_rx.c` 副本。空接收缓冲区上 `skb_pull` 无法前移数据指针，改用 `skb_reserve` 同时移动数据指针与尾指针，使 DMA 起点对齐到 128 字节。主机已覆盖分配、对齐和剩余长度。该改动尚未上机，不能用来解释 R5 的延迟改善。
 
