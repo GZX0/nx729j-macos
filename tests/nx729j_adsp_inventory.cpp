@@ -92,15 +92,22 @@ static void fixture() {
     }
 }
 static void acvMetadata() {
+    using Check = nx_wcn::BcmCheck;
     NxAdspInventory inv{};
     fixture();
     const unsigned vcd = aux(6) + 6;
-    constexpr unsigned domains[] = {0, 1, 9, 10, 255};
-    for (unsigned id : domains) {
+    for (unsigned id = 0; id < 256; ++id) {
         db[vcd] = uint8_t(id);
         inv.inspect(db);
         assert(inv.result[6] == (id < 10 ? QcomRpmhOk : QcomRpmhCorrupt));
         assert(inv.admissionError() == (id < 10 ? 0 : -EINVAL));
+        assert(inv.plan.link[nx_adsp::ACV].y == 8 && inv.plan.link[nx_adsp::ACV].vcd == int(id));
+        assert(inv.plan.check[nx_adsp::ACV] == (id < 10 ? Check::Ok : Check::PreviewOnly));
+        nx_wcn::BcmData output{123, 456, 9};
+        const int rc = nx_wcn::checkEntry(db, sizeof db, "ACV", nx_wcn::Bcm, &output);
+        assert(rc == inv.result[6]);
+        if (id >= 10) assert(output.unit == 123 && output.width == 456 && output.vcd == 9);
+        else assert(!output.unit && !output.width && output.vcd == id);
     }
     fixture();
     put32(aux(6), 1000); put16(aux(6) + 4, 16);
@@ -108,6 +115,7 @@ static void acvMetadata() {
     assert(!inv.admissionError()); // a populated scale is also legal
     for (unsigned fault = 0; fault < 10; ++fault) {
         fixture();
+        db[vcd] = 13; // Even preview must still reject every independent error.
         if (fault == 0) put16(entry(6) + 20, 0);
         if (fault == 1) put16(entry(6) + 20, 7);
         if (fault == 2) put16(entry(6) + 20, 9);
@@ -128,12 +136,17 @@ static void acvMetadata() {
         }
         inv.inspect(db);
         assert(inv.result[6] == QcomRpmhCorrupt && inv.admissionError() == -EINVAL);
+        const Check why = fault < 3 ? Check::Length : fault == 3 ? Check::Reserved :
+                          (fault == 4 || fault == 5 || fault == 8) ? Check::Address : Check::Record;
+        assert(inv.plan.check[nx_adsp::ACV] == why);
+        assert(inv.plan.link[nx_adsp::ACV].y == -2 && inv.plan.link[nx_adsp::ACV].vcd == -1);
         for (unsigned i = 0; i < 6; ++i) assert(!inv.result[i]);
     }
     fixture();
     db[entry(6) + 3] = 'X';
     inv.inspect(db);
     assert(inv.result[6] == QcomRpmhMissing && inv.admissionError() == -ENOENT);
+    assert(inv.plan.check[nx_adsp::ACV] == Check::Missing);
     assert(nx_wcn::checkEntry(db, sizeof db, "ACVX", nx_wcn::Bcm) == QcomRpmhCorrupt);
     memcpy(db + entry(6), "SN7", 4);
     assert(nx_wcn::checkEntry(db, sizeof db, "SN7", nx_wcn::Bcm) == QcomRpmhCorrupt);
@@ -141,7 +154,9 @@ static void acvMetadata() {
     assert(nx_wcn::checkEntry(db, aux(6) + 7, "ACV", nx_wcn::Bcm) == QcomRpmhCorrupt);
     for (unsigned i = 3; i < 6; ++i) memset(db + aux(i), 0, 6);
     inv.inspect(db);
-    for (unsigned i = 3; i < 6; ++i) assert(inv.result[i] == QcomRpmhCorrupt);
+    for (unsigned i = 3; i < 6; ++i) {
+        assert(inv.result[i] == QcomRpmhCorrupt && inv.plan.check[i - 3] == Check::Scale);
+    }
     assert(!inv.result[6] && inv.admissionError() == -EINVAL);
 }
 static void plans() {
@@ -181,7 +196,8 @@ static void plans() {
     put32(entry(8) + 16, 0x50024); // SN3 aliases SN0
     put16(entry(7) + 20, 9); // unknown CE0 layout
     inv.inspect(db);
-    for (unsigned i = CE0; i <= SH1; ++i) assert(p.link[i].y == -2 && p.link[i].vcd == -1);
+    for (unsigned i = CE0; i <= SN0; ++i) assert(p.link[i].y == -2 && p.link[i].vcd == -1);
+    assert(p.link[SH1].y == 1 && p.link[SH1].vcd == 10 && p.check[SH1] == nx_wcn::BcmCheck::PreviewOnly);
     assert(!inv.admissionError()); // SCM observation is independent
     db[aux(3) + 64 + 7] = 1;
     put32(entry(8) + 16, 0x50010); // alias on SH0
@@ -253,7 +269,7 @@ int main() {
         assert(!strcmp(r.text, "cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=present "
                        "LP0=present SH0=present MC0=present ACV=present power=unknown pdc6=unchecked"));
         assert(!nxbat_plan(&r));
-        assert(!strcmp(r.text, "cmd_db=plan xo=3 lcx=-1/1 lmx=-1/1 applied=0\n"
+        assert(!strcmp(r.text, "cmd_db=plan xo=3 lcx=-1/1 lmx=-1/1 applied=0 bcm=00001111\n"
                        "LP0=16383@0 SH0=16383@0 MC0=16383@0 ACV=8@1 CE0=-1@-1 SN3=-1@-1 SN0=-1@-1 SH1=-1@-1"));
         assert(!nxbat_bw(&r));
         assert(!strcmp(r.text, "bandwidth=preview slots=4 baseline=unknown applied=0\n"
@@ -265,4 +281,15 @@ int main() {
         assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);
         memset(db, 0, sizeof db); // second call must use the cached result
     }
+    // Refresh the simulated copy once. Only the preview accepts sparse
+    // labels. All three sysctls reuse that copy without any more reads.
+    fixture();
+    db[aux(3) + 6] = 255;
+    db[aux(6) + 6] = 13;
+    reads = 0;
+    assert(!nxAdspResources(inv, true) && inv.admissionError() == -EINVAL);
+    assert(!nxbat_db(&r) && strstr(r.text, "LP0=invalid SH0=present MC0=present ACV=invalid"));
+    assert(!nxbat_plan(&r) && strstr(r.text, "applied=0 bcm=70071111\nLP0=16383@255 SH0=16383@0 MC0=16383@0 ACV=8@13 "));
+    assert(!nxbat_bw(&r) && strstr(r.text, "lpass rc=0 count=4 domains=3 batches=1 max=2 commit=0e end=08"));
+    assert(allocs == frees && frees == 3 && maps == 3 && reads == kCmdDbSize / 4 && releases == 2);
 }

@@ -758,8 +758,8 @@ static void onlineProfile() {
         if (fault == 8) put32(xo + 16, 0x30004); // XO aliases LCX
         if (fault == 9) memcpy(xo + 24, xo, 24); // repeated XO, missing LCX
         if (fault == 10) put16(dbBytes + 144 + 256 + 3 * 8 + 4, 0); // LP0 width
-        if (fault == 11) dbBytes[144 + 256 + 6 * 8 + 6] = 10; // invalid ACV VCD
-        if (fault == 12) dbBytes[144 + 256 + 3 * 8 + 6] = 10; // invalid LP0 VCD
+        if (fault == 11) dbBytes[144 + 256 + 6 * 8 + 6] = 10; // preview-only ACV VCD
+        if (fault == 12) dbBytes[144 + 256 + 3 * 8 + 6] = 10; // preview-only LP0 VCD
         const int error = fault < 7 ? -ENOENT : -EINVAL;
         const unsigned count = maps;
         assert(nx_battery_request(1) == error && nx_battery_request(0) == 4);
@@ -767,6 +767,11 @@ static void onlineProfile() {
         assert(nx_battery_request(1) == -EALREADY && nx_battery_db_text(report, sizeof report) > 0);
         assert(strstr(report, fault < 7 ? "=missing" : (fault == 10 || fault == 12) ? "LP0=invalid" :
                              fault == 11 ? "ACV=invalid" : "xo.lvl=invalid"));
+        if (fault == 11 || fault == 12) {
+            assert(nx_battery_plan_text(report, sizeof report) > 0);
+            assert(strstr(report, fault == 11 ? "bcm=00071111" : "bcm=70001111"));
+            assert(strstr(report, fault == 11 ? "ACV=8@10" : "LP0=16383@10"));
+        }
         assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
         assert(maps == count + 1 && releases == maps - (failAt ? 1 : 0));
         nxOnlineState = 0;

@@ -210,10 +210,10 @@ def check_simple_keystore_kernel(kernel, *, screen_settings=False):
             "conflicting built-in arguments for simple KeyStore test")
     if screen_settings:
         # The R5 AKS markers also exist on read-only builds. This fileset
-        # keeps external C symbols, including the two cross-object hooks.
+        # keeps external C symbols, including the display policy hooks.
         # Require the separate persistence path and the writer entitlement
         # too. This checks build contents only, never a user's settings.
-        required = (b"_nx_screen_configure\0", b"_nx_screen_seconds\0",
+        required = (b"_nx_screen_configure\0", b"_nx_screen_seconds\0", b"_nx_screen_idle_delay\0",
                     b"/private/var/.nx729j-screen-delay-v1\0", b"com.apple.private.admin.writeconfig\0")
         require(all(marker in kernel for marker in required),
                 "missing NX729J screen settings support. Build target=kernel with screen_settings=true")

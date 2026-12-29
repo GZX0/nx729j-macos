@@ -1541,9 +1541,11 @@ extern "C" int nx_battery_plan_text(char *buf, size_t bytes) {
     if (const int rc = nxAdspResources(snapshot, false)) return rc;
     const auto &p = snapshot.plan;
     const auto *b = p.link;
-    return snprintf(buf, bytes, "cmd_db=plan xo=%d lcx=%d/%d lmx=%d/%d applied=0\n"
+    char codes[nx_adsp::LinkCount + 1] = {};
+    for (unsigned i = 0; i < nx_adsp::LinkCount; ++i) codes[i] = char('0' + unsigned(p.check[i]));
+    return snprintf(buf, bytes, "cmd_db=plan xo=%d lcx=%d/%d lmx=%d/%d applied=0 bcm=%s\n"
                     "LP0=%d@%d SH0=%d@%d MC0=%d@%d ACV=%d@%d CE0=%d@%d SN3=%d@%d SN0=%d@%d SH1=%d@%d",
-                    p.xo, p.vendor[0], p.maximum[0], p.vendor[1], p.maximum[1],
+                    p.xo, p.vendor[0], p.maximum[0], p.vendor[1], p.maximum[1], codes,
                     b[0].y, b[0].vcd, b[1].y, b[1].vcd, b[2].y, b[2].vcd, b[3].y, b[3].vcd,
                     b[4].y, b[4].vcd, b[5].y, b[5].vcd, b[6].y, b[6].vcd, b[7].y, b[7].vcd);
 }

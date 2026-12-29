@@ -57,6 +57,11 @@ struct Bus {
     bool displayOn() const {
         return desktopActive(&native_legacy_panel_off,native_legacy_swapstat);
     }
+    uint32_t blankFrames() const {
+        // Detect a blank and wake that both occurred while the caller slept.
+        // displayOn() already requires the weak swap statistics export.
+        return __atomic_load_n(&native_legacy_swapstat[8],__ATOMIC_ACQUIRE);
+    }
     bool open() {
         return global.map(0x124000,0x4000) && display.map(0xaf08000,0x4000) &&
                dsi.map(0xae94000,0x400);
@@ -69,6 +74,7 @@ struct Bus {
         __asm__ volatile("dsb sy" ::: "memory");
     }
     void wait(unsigned us) const { IODelay(us); }
+    void sleepMs(unsigned ms) const { IOSleep(ms); }
 };
 } // namespace nx_panel
 
@@ -88,17 +94,33 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
                               "mode","owner","fault","busy","ready"};
     static_assert(sizeof(gates)/sizeof(gates[0])==static_cast<unsigned>(nx_panel::Gate::Ready)+1,
                   "missing panel gate name");
-    const int n=snprintf(out,capacity,
-        "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
-        "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
-        "version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
-        "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x "
-        "phase=%s cmd=%x fired=%u txn=%x",
-        gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
-        state.base,state.current,state.packets,state.writes,state.response,state.count,
-        s.gcc,s.power,s.cfg,s.cfg2,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc,s.version,s.ctrl,s.status,
-        s.irq,s.trigger,s.dma,s.length,s.tpg,s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes,
-        state.phase,state.command,unsigned(state.fired),state.status);
+    auto dbv=[](unsigned value, char (&digits)[6]) -> const char * {
+        if (value>0xffff) return "na";
+        snprintf(digits,sizeof digits,"%u",value);
+        return digits;
+    };
+    char target[6],observed[6],first[6],delayed[6],clocks[160];
+    const int nc=snprintf(clocks,sizeof clocks,
+        "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x",
+        s.gcc,s.power,s.cfg,s.cfg2,s.ahb,s.mdp,s.pixel,s.byte0,s.intf,s.esc);
+    auto report=[&](const char *clockInfo) {
+        return snprintf(out,capacity,
+            "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
+            "%s version=%x ctrl=%x stat=%x irq=%x trig=%x dma=%x len=%x tpg=%x "
+            "ack=%x timeout=%x fifo=%x phy=%x clk=%x pll=%x lanes=%x "
+            "phase=%s cmd=%x fired=%u txn=%x target=%s observed=%s first=%s delayed=%s retries=%u",
+            gates[static_cast<unsigned>(s.gate)],unsigned(state.stopped),state.last,
+            state.base,state.current,state.packets,state.writes,state.response,state.count,
+            clockInfo,s.version,s.ctrl,s.status,s.irq,s.trigger,s.dma,s.length,s.tpg,
+            s.ack,s.timeout,s.fifo,s.phy,s.clock,s.pll,s.lanes,
+            state.phase,state.command,unsigned(state.fired),state.status,
+            dbv(state.target,target),dbv(state.observed,observed),
+            dbv(state.first,first),dbv(state.delayed,delayed),state.retries);
+    };
+    // Keep transaction evidence even when unusually wide register values
+    // and counters would overrun the fixed 512-byte sysctl snapshot.
+    int n=nc>0 && unsigned(nc)<sizeof clocks ? report(clocks) : 0;
+    if (n<=0 || unsigned(n)>=capacity) n=report("clocks=omitted");
     return n>0 && unsigned(n)<capacity ? n : 0;
 }
 

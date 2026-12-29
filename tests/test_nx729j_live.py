@@ -525,6 +525,17 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Unexpected SCPQ"):
                 live["hardware_report"](row, "charge")
 
+    def test_unplugged_phone_uv_only(self):
+        decode = live["hardware_report"]
+        phone = b"SCPQ st=2 phase=disabled path=unknown chgr=07 en=20 ibat=05 dcdc=01 usb=04"
+        self.assertEqual(decode(phone, "charge"), phone.decode() + " decoded_path=battery")
+        current = phone.replace(b"unknown", b"battery")
+        self.assertEqual(decode(current, "charge"), current.decode())
+        for before, after in ((b"07", b"87"), (b"01", b"e2"), (b"04", b"14"), (b"04", b"05"),
+                              (b"04", b"06"), (b"04", b"0c"), (b"20", b"ff")):
+            with self.assertRaises(ValueError):
+                decode(current.replace(before, after), "charge")
+
     def test_pdc_cache_only_over_ssh(self):
         sample = b"PDC6 version=30200 type_bits=6 enable_bit=1 wdog=60 applied=0"
         self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", sample)
@@ -801,6 +812,17 @@ class BatteryReports(unittest.TestCase):
             self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxbat_bw\n")
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
             self.assertEqual(out.getvalue(), "")
+
+    def test_bcm_reason_and_clock_domain_labels(self):
+        plan = self.plan.replace(b"applied=0", b"applied=0 bcm=70071200").replace(
+            b"16383@0", b"16383@255").replace(b"8@9", b"8@10")
+        report = live["battery_report"]
+        self.assertEqual(report(plan, "plan"), plan.decode())
+        for before, after in ((b"255", b"256"), (b"255", b"09"), (b"10", b"9"),
+                              (b"70071200", b"70072100"), (b"70071200", b"00071200"),
+                              (b"70071200", b"7007120"), (b"70071200", b"70070200")):
+            with self.assertRaises(ValueError):
+                report(plan.replace(before, after), "plan")
 
     def test_reject_bad_vote_plan(self):
         for before, after in ((b"xo=3", b"xo=4"), (b"3/4", b"5/4"), (b"3/4", b"3/-1"),

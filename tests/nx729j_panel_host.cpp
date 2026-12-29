@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // c++ -std=c++17 -Wall -Wextra -Werror tests/nx729j_panel_host.cpp
 #include <assert.h>
+#include <string.h>
 #include "../package/NxPanelCore.h"
 using namespace nx_panel;
 
@@ -22,6 +23,8 @@ struct Model {
         r[regIrq/4]=0x02000301; // unrelated masks and frame status, stale CMD
     }
     bool displayOn() const { return desktopActive(&blank,swaps); }
+    unsigned blankFrames() const { return swaps[8]; }
+    void sleepMs(unsigned) { assert(false); } // no delay for a normal reply
     uint32_t gcc() { ++gccReads; return gccValue; }
     uint32_t cc(unsigned off) {
         ++ccReads;
@@ -252,6 +255,109 @@ static void replyGuard() {
     assert(s.step(lost,0)==EIO && lost.triggered==9);
 }
 
+// Reproduce 0x0800 -> 0x07ff on the phone, including a first, well-formed
+// response which still reports 0x0800. Only this case permits a late read.
+struct Settling : Model {
+    enum Fault { None, WrongFirst, BadFirst, NoFirst, BeforeSleep, Blanked,
+                 BlankAndWake, Power, Busy, Owner, Config, Mask, ForeignDone,
+                 StaleCount, StillOld, WrongLate, BadLate, NoLate, BlankLate };
+    Fault fault=None;
+    unsigned previous=0, writeAt=0, writeCount=0, sleeps=0;
+    Settling() { level=2048; }
+    void sleepMs(unsigned ms) {
+        restored();
+        assert(ms>=17 && ms<=25 && displayOn() && triggered==writeAt+2);
+        assert(writeCount==++sleeps);
+        switch (fault) {
+        case Blanked: blank=1; break;
+        case BlankAndWake: ++swaps[8]; break;
+        case Power: cfgBefore=0x8000; break;
+        case Busy: r[regStatus/4]=2; break;
+        case Owner: r[regTpg/4]=tpgFifo; break;
+        case Config: r[regLength/4]^=4; break;
+        case Mask: r[regIrq/4]^=0x200; break;
+        case ForeignDone: r[regIrq/4]|=done; break;
+        case StaleCount: r[regRxCtrl/4]=8u<<16; break;
+        default: break;
+        }
+    }
+    void wr(Reg reg, uint32_t v) {
+        if (reg==regGo && first==longThree) {
+            previous=level;
+            writeAt=triggered+1;
+            ++writeCount;
+            if (previous==2048) assert(second==0xffff0751);
+        }
+        Model::wr(reg,v);
+        if (!writeAt) return;
+        if (reg==regIrq && triggered==writeAt+2 && fault==BeforeSleep)
+            cfgBefore=0x8000;
+        if (reg!=regGo || triggered<=writeAt) return;
+        const unsigned at=triggered-writeAt;
+        if (at==1 || at==3) { assert(first==maxTwo); return; }
+        if (at==2) {
+            assert(first==getDbv);
+            r[regRx/4]=0x22000053u | (previous<<8);
+            if (fault==WrongFirst) r[regRx/4]=0x22000053u; // DBV 0 is real
+            if (fault==BadFirst) r[regRx/4]=0x21080053u;
+            if (fault==NoFirst) r[regRxCtrl/4]=0;
+        } else if (at==4) {
+            assert(first==getDbv && sleeps==writeCount);
+            if (fault==StillOld) r[regRx/4]=0x22000053u | (previous<<8);
+            if (fault==WrongLate) r[regRx/4]=0x22ffff53u;
+            if (fault==BadLate) r[regRx/4]=0x2107ff53u;
+            if (fault==NoLate) r[regRxCtrl/4]=0;
+            if (fault==BlankLate) blank=1;
+        }
+    }
+};
+
+static void delayedVerification() {
+    constexpr unsigned na=Session::absent;
+    Model fast; Session now;
+    fast.level=2048;
+    assert(!now.step(fast,0) && now.observed==2048 && now.target==na);
+    assert(now.first==na && now.delayed==na && !now.retries);
+    assert(!now.step(fast,-1,1) && now.packets==11 && now.writes==1 && !now.retries);
+    assert(now.first==2047 && now.observed==2047 && now.target==2047 && now.delayed==na);
+    fast.restored();
+
+    Settling m; Session s;
+    assert(!s.step(m,0) && s.base==2048 && s.current==2048 && !m.sleeps);
+    assert(!s.step(m,-1,1) && s.packets==13 && s.writes==1 && s.retries==1);
+    assert(s.first==2048 && s.observed==2047 && s.target==2047 && s.delayed==2047);
+    assert(s.current==2047 && !s.stopped && m.writeCount==1 && m.sleeps==1);
+    assert(!strcmp(s.phase,"idle") && s.command==getDbv && s.response==0x22 && s.count==4);
+    m.restored();
+    assert(!s.step(m,0) && s.packets==21 && s.writes==2 && s.retries==2);
+    assert(s.first==2047 && s.observed==2048 && s.target==2048 && s.delayed==2048);
+    assert(s.current==2048 && !s.stopped && m.writeCount==2 && m.sleeps==2);
+    m.restored();
+
+    for (int i=Settling::WrongFirst;i<=Settling::BlankLate;++i) {
+        Settling f; Session p;
+        f.fault=Settling::Fault(i);
+        assert(!p.step(f,0));
+        assert(p.step(f,-1,1)!=0 && p.stopped && p.current==2048 && p.target==2047);
+        assert(p.writes==1 && f.writeCount==1);
+        const bool slept=i>=Settling::Blanked;
+        const bool retried=i>=Settling::StillOld;
+        assert(f.sleeps==unsigned(slept) && p.retries==unsigned(retried));
+        assert(p.packets==(retried ? 13u:11u) && p.packets==f.triggered);
+        if (i==Settling::WrongFirst) assert(p.first==0 && p.observed==0);
+        else if (i==Settling::BadFirst || i==Settling::NoFirst)
+            assert(p.first==na && p.observed==na);
+        else assert(p.first==2048);
+        if (i==Settling::StillOld) assert(p.delayed==2048 && p.observed==2048);
+        else if (i==Settling::WrongLate) assert(p.delayed==65535 && p.observed==65535);
+        else assert(p.delayed==na);
+        if (i==Settling::BadLate || i==Settling::NoLate || i==Settling::BlankLate)
+            assert(p.observed==na);
+        const unsigned changes=f.changes;
+        assert(p.step(f,0)==EIO && changes==f.changes && p.target==2047);
+    }
+}
+
 static void displayGuard() {
     Model dark; Session s; Sample state;
     assert(!desktopActive(nullptr,dark.swaps) && !desktopActive(&dark.blank,nullptr));
@@ -328,6 +434,7 @@ int main() {
     displayGuard();
     replyGuard();
     frameOverlap();
+    delayedVerification();
     static_assert(dbvWord(1023)==0xffff0351 && dbvWord(1024)==0xff000451);
     Model m;
     Session s;

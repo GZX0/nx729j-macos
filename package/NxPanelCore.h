@@ -132,6 +132,10 @@ template<class Bus> bool acquireIdle(Bus &io, Sample &s) {
 
 struct Session {
     unsigned base=0, current=0, packets=0, writes=0, response=0, count=0;
+    // All 16 bits, including zero, are meaningful when diagnosing a reply.
+    // Only packets, writes and retries are cumulative transaction counters.
+    static constexpr unsigned absent=UINT32_MAX;
+    unsigned target=absent, observed=absent, first=absent, delayed=absent, retries=0;
     // Keep the transaction context distinct from the next status sample.
     const char *phase="idle";
     uint32_t command=0, status=0;
@@ -260,34 +264,69 @@ struct Session {
         return 0;
     }
     template<class Bus> int read(Bus &io) {
+        observed=absent;
         if (int rc=send(io,maxTwo)) return rc;
         if (int rc=send(io,getDbv)) return rc;
-        return io.displayOn() ? 0 : EBUSY;
+        if (!io.displayOn()) return EBUSY;
+        observed=received;
+        return 0;
+    }
+    // Some panels may latch DBV at a frame boundary. A complete 0x52
+    // returning the previous verified level permits ONE extra read pair.
+    // Never leave a loaded FIFO over the sleep, or replay the 0x51.
+    template<class Bus> int checkDelayed(Bus &io, uint32_t blanks) {
+        phase="settle";
+        Sample before, after;
+        auto ready=[&](Sample &s) {
+            if (!io.displayOn() || io.blankFrames()!=blanks || !acquireIdle(io,s))
+                return false;
+            return io.blankFrames()==blanks && !(s.irq&(done|bta)) &&
+                   (!s.rxCtrl || s.rxCtrl==(4u<<16));
+        };
+        if (!ready(before)) return stop(EIO);
+        io.sleepMs(20); // At least one frame interval at 60 or 120 Hz.
+        if (!ready(after) || before.ctrl!=after.ctrl || before.trigger!=after.trigger ||
+            before.dma!=after.dma || before.length!=after.length ||
+            before.rxCtrl!=after.rxCtrl || ((before.irq^after.irq)&~irqEvents))
+            return stop(EIO);
+        ++retries;
+        if (int rc=read(io)) return stop(rc);
+        delayed=observed;
+        return 0;
     }
     template<class Bus> int step(Bus &io, int direction, unsigned amount=32) {
         if (direction < -1 || direction > 1 || amount<1 || amount>32 ||
             (!direction && amount!=32)) return EINVAL;
         if (stopped) return EIO;
+        target=observed=first=delayed=absent;
         if (!base && direction) return EAGAIN; // require an explicit baseline read first
         if (int rc=send(io,page0)) return rc;
         if (int rc=read(io)) return rc;
         if (!base) {
             // No fallback to the Linux default. Capture two consistent
             // 0x52 replies before even considering a brightness write.
-            unsigned first=received;
+            const unsigned initial=observed;
             if (int rc=read(io)) return rc;
-            if (received!=first || first<64 || first>3515) return stop(ERANGE);
-            current=base=first;
+            if (observed!=initial || initial<64 || initial>3515) return stop(ERANGE);
+            current=base=initial;
         }
-        if (received!=current) return stop(EIO);
-        const int target=direction ? int(current)+direction*int(amount) : int(base);
-        if (target==int(current)) return 0;
-        if (target<64 || target>3515 || target<int(base)-128 || target>int(base)+128 ||
-            (target>2047 && target>int(base))) return ERANGE;
-        if (int rc=send(io,longThree,unsigned(target))) return rc;
+        if (observed!=current) return stop(EIO);
+        const int requested=direction ? int(current)+direction*int(amount) : int(base);
+        if (requested==int(current)) return 0;
+        if (requested<64 || requested>3515 || requested<int(base)-128 || requested>int(base)+128 ||
+            (requested>2047 && requested>int(base))) return ERANGE;
+        target=unsigned(requested);
+        observed=absent; // A pre-write value is not evidence of a post-write sample.
+        const uint32_t blanks=io.blankFrames();
+        if (int rc=send(io,longThree,target)) return rc;
         if (int rc=read(io)) return stop(rc);
-        if (received!=unsigned(target)) return stop(EIO);
-        current=received;
+        first=observed;
+        if (first==current) {
+            if (int rc=checkDelayed(io,blanks)) return rc;
+        }
+        if (observed!=target) { phase="mismatch"; return stop(EIO); }
+        if (!io.displayOn() || io.blankFrames()!=blanks) { phase="blank"; return stop(EBUSY); }
+        current=observed;
         return 0;
     }
 private:

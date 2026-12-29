@@ -88,6 +88,17 @@ extern "C" uint32_t nx_screen_seconds(void) {
     return seconds;
 }
 
+// Only loginwindow's normal display timeout can use the previously
+// authorized whole-device grace period. Immediate/manual requests,
+// non-device handles and unavailable settings all keep the normal lock.
+extern "C" bool nx_screen_idle_delay(uint32_t selector, uint64_t handle) {
+    if (selector != 8 || (handle != uint64_t(-3) && handle != uint64_t(uint32_t(-3)))) return false;
+    auto proc = current_proc_EXTERNAL();
+    if (!proc || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(proc)) return false;
+    const char *name = csproc_get_identity(proc);
+    return name && strcmp(name, "com.apple.loginwindow") == 0 && nx_screen_seconds() == nx_screen::never;
+}
+
 extern "C" IOReturn nx_screen_configure(const uint64_t *inputs, uint32_t n, uint32_t outputs) {
     nx_screen::Administrator ops;
     switch (nx_screen::set(ops, inputs, n, outputs)) {

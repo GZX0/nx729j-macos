@@ -226,10 +226,37 @@ sysctl() {
             esac ;;
         kern.nxtypec) echo 'typec st=2' ;;
         kern.nxalt) echo 'alt=unknown' ;;
-        kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=$sent writes=$applied rx=22/4 gcc=1" ;;
+        kern.nxpanel)
+            done_fields="rx=22/4 cmd=a0060052 fired=1"
+            if [ "$base" = 0 ]; then done_fields="rx=0/0 cmd=0 fired=0"; fi
+            if [ "$bad" -ge 20 ]; then
+                seen=$level; goal=na; initial=na; late=na; retries=0
+                if [ "$base" = 0 ]; then seen=na; fi
+                if [ "$applied" -gt 0 ]; then
+                    goal=$level; initial=$level
+                    if [ "$bad" -ge 21 ]; then
+                        initial=$old; late=$level; retries=1
+                        if [ "$bad" != 22 ]; then sent=$((sent+2)); fi
+                        if [ "$bad" = 23 ]; then initial=713; fi
+                        if [ "$bad" = 24 ]; then late=$old; fi
+                        if [ "$bad" = 25 ]; then seen=$old; fi
+                    fi
+                fi
+                done_fields="$done_fields target=$goal observed=$seen first=$initial delayed=$late retries=$retries"
+            fi
+            case "$bad" in
+                10) phase=drain ;;
+                11) tpg=30006 ;;
+                12) done_fields="rx=22/4 cmd=80370002 fired=0" ;;
+                13) done_fields="$done_fields phase=idle" ;;
+                14) done_fields="rx=22/4" ;;
+                15) sent=11 ;;
+            esac
+            echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=$sent writes=$applied $done_fields gcc=1 stat=0 tpg=$tpg ack=0 timeout=0 phase=$phase txn=0" ;;
         kern.nxbright_delta) [ "$bad" != 9 ] || return 1; echo 0 ;;
         kern.nxbright=*|kern.nxbright_delta=*)
             echo "$2" >&2
+            old=$level
             if [ "$base" = 0 ]; then
                 base=1023; level=$base; sent=5
             else
@@ -244,11 +271,18 @@ sysctl() {
             if [ "$bad" = 2 ]; then sent=$((sent-1)); fi
             if [ "$bad" = 3 ]; then applied=0; fi
             if [ "$bad" = 4 ]; then sent="$sent packets=oops"; fi
-            if [ "$bad" = 1 ]; then level=996; fi ;;
+            if [ "$bad" = 1 ]; then level=996; fi
+            case "$bad" in
+                16) gate=busy ;;
+                17) gate=display ;;
+                18) phase=armed ;;
+                19) tpg=30006 ;;
+            esac ;;
         *) exit 90 ;;
     esac
 }
-applied=0; sent=5
+applied=0; sent=5; phase=idle; tpg=0
+if [ "$level" != "$base" ]; then applied=1; sent=11; fi
 if [ "$base" = 0 ]; then sent=0; fi
 if [ "$bad" = 5 ]; then sent=1; fi
 """
@@ -282,12 +316,15 @@ if [ "$bad" = 5 ]; then sent=1; fi
                              [node + command] if command else [])
         for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge"):
             check(action, 0)
-        for bad in (6, 7, 8):
+        for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)
             for action in ("down", "up", "restore"):
                 check(action, 1, bad=bad)
         check("capture", 0, "0", base=0, level=0)
         check("capture", 1, "0", base=0, level=0, bad=2)
+        for bad in (16, 17, 18, 19):
+            check("capture", 1, "0", base=0, level=0, bad=bad)
+            check("down", 1, "-1", bad=bad, amount="1")
         check("capture", 1, base=0, level=0, bad=5)
         check("capture", 1)
         check("restore", 0)
@@ -295,6 +332,9 @@ if [ "$bad" = 5 ]; then sent=1; fi
         check("up", 0, "1")
         check("down", 0, "-1")
         check("down", 0, "-1", amount="1")
+        check("capture", 0, "0", base=0, level=0, bad=20)
+        for bad in range(20,26):
+            check("down", 0 if bad<=21 else 1, "-1", base=2048, level=2048, bad=bad, amount="1")
         check("up", 0, "8", amount="8")
         check("down", 0, "-32", amount="32")
         check("down", 1, bad=9, amount="2")

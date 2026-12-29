@@ -122,10 +122,10 @@ class WifiImage(unittest.TestCase):
                 pack["main"](["unused.img", "kernel", "--screen-settings", "--native-hidpi",
                               "--ssh-on-boot", *flags])
 
-    def test_screen_settings_requires_both_hooks_and_storage(self):
+    def test_screen_settings_requires_all_hooks_and_storage(self):
         default = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0\0"
         old = default + b"_native_aks_state_enabled\0unixnu_aks_diag\0AppleKeyStore\0"
-        markers = [b"_nx_screen_configure", b"_nx_screen_seconds",
+        markers = [b"_nx_screen_configure", b"_nx_screen_seconds", b"_nx_screen_idle_delay",
                    b"/private/var/.nx729j-screen-delay-v1", b"com.apple.private.admin.writeconfig"]
         current = old + b"\0".join(markers) + b"\0"
         check = pack["check_simple_keystore_kernel"]

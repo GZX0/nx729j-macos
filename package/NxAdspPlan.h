@@ -34,6 +34,7 @@ struct Plan {
     // index. The generic ARC helper clamps above maximum, so check again.
     int xo, vendor[2], maximum[2];
     struct LinkData { int y, vcd; } link[LinkCount];
+    nx_wcn::BcmCheck check[LinkCount];
 
     void rail(unsigned i, const QcomRpmhResource &resource, int index) {
         maximum[i] = index;
@@ -42,21 +43,31 @@ struct Plan {
             vendor[i] = int(id);
     }
     int inspectLink(const uint8_t *db, size_t bytes, unsigned i) {
+        using Check = nx_wcn::BcmCheck;
         if (i >= LinkCount) return QcomRpmhArgument;
         link[i] = {-2, -1};
+        check[i] = Check::Record;
         QcomRpmhResource resource{};
-        nx_wcn::BcmData data{};
         const char *name = linkNames[i];
         int rc = qcom_cmd_db_find(db, bytes, name, &resource);
-        if (!rc) rc = nx_wcn::checkEntry(db, bytes, name, nx_wcn::Bcm, &data);
         if (rc) {
-            if (rc == QcomRpmhMissing) link[i].y = -1;
+            if (rc == QcomRpmhMissing) {
+                link[i].y = -1;
+                check[i] = Check::Missing;
+            }
             return rc;
         }
+        nx_wcn::BcmPreview preview{};
+        rc = nx_wcn::checkEntry(db, bytes, name, nx_wcn::Bcm, nullptr, &preview);
+        check[i] = preview.check;
+        if (rc && preview.check != Check::PreviewOnly) return rc;
         // Reject aliases even when the other name is outside both routes.
-        if (!nx_wcn::uniqueAddress(db, bytes, nx_wcn::Bcm, resource.address)) return QcomRpmhCorrupt;
-        link[i] = {int(peakY(i, data, UINT32_MAX)), int(data.vcd)};
-        return QcomRpmhOk;
+        if (!nx_wcn::uniqueAddress(db, bytes, nx_wcn::Bcm, resource.address)) {
+            check[i] = Check::Address;
+            return QcomRpmhCorrupt;
+        }
+        link[i] = {int(peakY(i, preview.data, UINT32_MAX)), int(preview.data.vcd)};
+        return rc; // PreviewOnly still fails admission.
     }
 };
 } // namespace nx_adsp

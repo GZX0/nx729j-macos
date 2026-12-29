@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare an NX729J-only source copy for the two display-timeout selectors."""
+"""Prepare an NX729J-only copy for the device-wide idle display policy."""
 import hashlib
 from pathlib import Path
 import sys
@@ -23,6 +23,7 @@ def adapt(text):
     edits = [
         ('extern "C" size_t native_aks_encode_config(',
          'extern "C" uint32_t nx_screen_seconds(void);\n'
+         'extern "C" bool nx_screen_idle_delay(uint32_t, uint64_t);\n'
          'extern "C" IOReturn nx_screen_configure(const uint64_t *, uint32_t, uint32_t);\n'
          'extern "C" size_t native_aks_encode_config('),
         ('    size_t total = entrySize("etp", 172800)',
@@ -30,6 +31,30 @@ def adapt(text):
          '    size_t total = entrySize("etp", 172800)'),
         ('entrySize("gp", 0)', 'entrySize("gp", seconds)'),
         ('putIntEntry(w, "gp", 0);', 'putIntEntry(w, "gp", seconds);'),
+        # Resolve the VFS-backed preference BEFORE the upstream keybag
+        # snapshot. Never carry an old bag state across a blocking read.
+        ('        case kSelLockDeviceNow: {\n'
+         '            const bool kbActive = keybagModeEnabled();',
+         '        case kSelLockDeviceNow: {\n'
+         '            const bool idleDelay = selector == kSelLockDevice && args->scalarInputCount == 1 &&\n'
+         '                args->scalarInput && !args->scalarOutputCount &&\n'
+         '                nx_screen_idle_delay(selector, args->scalarInput[0]);\n'
+         '            const bool kbActive = keybagModeEnabled();'),
+        # Apply grace only when scheduling a *new software* screen timeout.
+        # The upstream passcode-protected keybag branch ends before this
+        # site. Never clear a prior lock or modify the unlock handler.
+        ('            __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);\n'
+         '            rc = kIOReturnSuccess;\n'
+         '            break;\n'
+         '        }\n'
+         '        case kSelUnlockDevice: {',
+         '            if (!idleDelay || !snap.initialized || snap.corrupted || snap.hasPasscode) {\n'
+         '                __atomic_store_n(&gSoftDeviceLocked, 1u, __ATOMIC_RELEASE);\n'
+         '            }\n'
+         '            rc = kIOReturnSuccess;\n'
+         '            break;\n'
+         '        }\n'
+         '        case kSelUnlockDevice: {'),
         ('        case kSelGetConfiguration: {',
          '        case 30: {\n'
          '            if (args->structureInputSize || args->structureInputDescriptor ||\n'

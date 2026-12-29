@@ -242,7 +242,20 @@ static void settings() {
     panel=3; denied(); panel=4;
     native_keyevents_stage=0; denied(); native_keyevents_stage=3;
     assert(nx_screen_configure(off,3,0)==0 && nx_screen_seconds()==never);
+    assert(!nx_screen_idle_delay(8,off[0])); // preference writer is not loginwindow
+    tool="com.apple.loginwindow";
+    assert(nx_screen_idle_delay(8,off[0]) && nx_screen_idle_delay(8,uint32_t(-3)));
+    assert(!nx_screen_idle_delay(32,off[0]) && !nx_screen_idle_delay(9,off[0]));
+    assert(!nx_screen_idle_delay(8,uint64_t(-6)) && !nx_screen_idle_delay(8,501));
+    assert(!nx_screen_idle_delay(8,0x12fffffffdull));
+    platform=false; assert(!nx_screen_idle_delay(8,off[0])); platform=true;
+    flags=0; assert(!nx_screen_idle_delay(8,off[0])); flags=CS_VALID;
+    fs.fault=ReadError; assert(!nx_screen_idle_delay(8,off[0])); fs.fault=None;
+    assert(nx_screen_configure(on,3,0)==kIOReturnNotPermitted);
+    tool="com.apple.sysadminctl";
     assert(nx_screen_configure(on,3,0)==0 && nx_screen_seconds()==0);
+    tool="com.apple.loginwindow"; assert(!nx_screen_idle_delay(8,off[0]));
+    tool="com.apple.sysadminctl";
     fs.fault=SyncError;
     assert(nx_screen_configure(off,3,0)==kIOReturnError);
     fs.fault=None;

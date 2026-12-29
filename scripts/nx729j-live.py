@@ -175,18 +175,24 @@ def battery_report(data, mode):
         index = rb"(-1|[1-9]|1[0-5])"
         pair = index + b"/" + index
         match = len(lines) == 2 and re.fullmatch(
-            rb"cmd_db=plan xo=(?:3|-1) lcx=" + pair + b" lmx=" + pair + b" applied=0", lines[0])
+            rb"cmd_db=plan xo=(?:3|-1) lcx=" + pair + b" lmx=" + pair +
+            rb" applied=0(?: bcm=([0-7]{8}))?", lines[0])
         if not match or int(match[1]) > int(match[2]) or int(match[3]) > int(match[4]):
             raise ValueError(message)
         keys = (b"LP0", b"SH0", b"MC0", b"ACV", b"CE0", b"SN3", b"SN0", b"SH1")
         cells = lines[1].split(b" ")
         if len(cells) != len(keys):
             raise ValueError(message)
-        for name, cell in zip(keys, cells):
+        reasons = match[5]
+        for i, (name, cell) in enumerate(zip(keys, cells)):
+            reason = int(reasons[i:i+1]) if reasons else None
             if cell in (name + b"=-1@-1", name + b"=-2@-1"):
+                if reasons and (reason not in range(1, 7) or (reason == 1) != cell.endswith(b"=-1@-1")):
+                    raise ValueError(message)
                 continue
-            m = re.fullmatch(name + rb"=([1-9][0-9]{0,4})@[0-9]", cell)
-            if (not m or int(m[1]) > 16383 or (name == b"ACV" and m[1] != b"8")
+            m = re.fullmatch(name + rb"=([1-9][0-9]{0,4})@(0|[1-9][0-9]{0,2})", cell)
+            if (not m or int(m[1]) > 16383 or int(m[2]) > 255 or
+                    (reason or 0) != (7 if int(m[2]) >= 10 else 0) or (name == b"ACV" and m[1] != b"8")
                     or (name == b"SH1" and m[1] != b"1")):
                 raise ValueError(message)
         return b"\n".join(lines).decode("ascii")
@@ -311,8 +317,14 @@ def _charge_report(data):
     path = b"unknown"
     if chgr & 0x80 and dcdc & 0xfb == 0xe2 and usb & 15 == 1:
         path = b"usb"
-    elif not chgr & 0x80 and dcdc & 0xf3 == 1 and not usb & 15:
-        path = b"battery"
+    elif not chgr & 0x80 and dcdc & 0xf3 == 1:
+        if not usb & 15 or usb & 31 == 4:
+            path = b"battery"
+    # a3d35f4 returned unknown on a stable battery path with USBIN_UV.
+    # Keep the original kernel verdict visible alongside the host reading.
+    if (255 not in raw and phase == match[1] and match[2] == b"unknown" and
+            path == b"battery" and usb & 31 == 4):
+        return data.removesuffix(b"\n").decode("ascii") + " decoded_path=battery"
     if 255 in raw or (phase, path) != (match[1], match[2]):
         raise ValueError(message)
     return data.removesuffix(b"\n").decode("ascii")

@@ -62,7 +62,7 @@ static void layouts(const Plan &p) {
     for (unsigned fault = 0; fault < 10; ++fault) {
         Plan q = p;
         if (fault == 0) q.link[CE0].vcd = -1;
-        if (fault == 1) q.link[SH0].vcd = 10;
+        if (fault == 1) q.link[SH0].vcd = 256;
         if (fault == 2) q.link[LP0].y = 0;
         if (fault == 3) q.link[SN0].y = 0x4000;
         if (fault == 4) q.link[ACV].y = 1;
@@ -73,6 +73,33 @@ static void layouts(const Plan &p) {
         empty(b);
         if (!fault) assert(!b.preview(q, BW::Lpass)); // unrelated SCM link
     }
+}
+
+static void sparseLabels(Plan p) {
+    BW b;
+    BW::Baseline baseline{};
+    for (auto &load : baseline.link) load = {0, 0};
+    // Same group membership and ordering as fixture(), with labels
+    // well outside the supported set for online resource transitions.
+    for (auto &link : p.link) link.vcd = link.vcd == 1 ? 10 : link.vcd == 4 ? 13 : 255;
+    assert(!b.preview(p));
+    assert(b.count == 8 && b.domains == 3 && b.maxGroup == 3 && b.batches == 3);
+    assert(b.commitMask == 0xa4 && b.endMask == 0xa4);
+    const unsigned order[] = {SH0, CE0, SH1, MC0, ACV, SN0, LP0, SN3};
+    for (unsigned i = 0; i < LinkCount; ++i) {
+        assert(b.row[i].link == order[i] && b.row[i].vcd == unsigned(p.link[order[i]].vcd));
+    }
+    assert(b.transition(p, BW::Both, 0, baseline) == BW::Invalid);
+    empty(b);
+    assert(b.transition(p, 0, BW::Both, baseline) == BW::Invalid);
+    empty(b);
+    assert(b.preview(p, BW::Both, 2) == BW::TooWide);
+    empty(b);
+    // Exercise every insertion point with eight distinct descending IDs.
+    for (unsigned i = 0; i < LinkCount; ++i) p.link[i].vcd = 255 - int(i);
+    assert(!b.preview(p));
+    assert(b.domains == 8 && b.commitMask == 0xff && b.endMask == 0x88);
+    for (unsigned i = 0; i < LinkCount; ++i) assert(b.row[i].link == LinkCount - 1 - i);
 }
 
 static void transitions(const Plan &p) {
@@ -226,6 +253,7 @@ static void proxyChanges(Plan p) {
 int main() {
     const auto p = fixture();
     layouts(p);
+    sparseLabels(p);
     transitions(p);
     proxyChanges(p);
     grouping(p);

@@ -171,10 +171,21 @@ void decode() {
             for (unsigned u = 0; u < 255; ++u) {
                 s.usb = uint8_t(u);
                 const bool usb = valid && (d == 0xe2 || d == 0xe6) && (u & 15) == 1;
-                const bool battery = !valid && (d == 1 || d == 5 || d == 9 || d == 13) && !(u & 15);
+                const bool battery = !valid && (d == 1 || d == 5 || d == 9 || d == 13) &&
+                    (!(u & 15) || (u & 31) == 4);
                 assert(is(s.path(), usb ? "usb" : battery ? "battery" : "unknown"));
             }
         }
+    }
+    // NX729J PC -> unplugged -> PC observations. Disabled doesn't imply
+    // anything about the path. UV alone cannot choose a power source.
+    for (int i=0; i<3; ++i) {
+        Bus wire;
+        const uint8_t pc[] = {0x87,0,5,0xe2,0x11}, unplugged[] = {7,0x20,5,1,4};
+        for (unsigned j=0;j<5;++j)
+            wire.values[8+j] = wire.values[8+j+count] = (i==1 ? unplugged : pc)[j];
+        auto seen = wire.run();
+        assert(is(seen.phase(), "disabled") && is(seen.path(), i==1 ? "battery" : "usb"));
     }
     s.state = -1;
     s.chgr = 0x83;

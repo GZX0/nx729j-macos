@@ -11,7 +11,6 @@ struct Bandwidth {
     // The local qcom_rpmh_active_request helper accepts at most four
     // commands. This limit says nothing about available hardware slots.
     static constexpr unsigned capacity = 4;
-    static constexpr unsigned domainLimit = 10; // icc-rpmh.h MAX_VCD
     static constexpr int maxVote = 0x3fff;
     struct Load { int x = -1, y = -1; };
     // Pre-keepalive aggregate of *other* clients, in BCM units. A known
@@ -45,15 +44,30 @@ private:
         *this = {};
         if (!slots || slots > capacity || ((from | to) & ~Both) || (!base && !to)) return Invalid;
         const unsigned changed = from ^ to;
-        unsigned sizes[domainLimit]{};
+        // Linux v6.18 bcm-voter.c:42-47,157-193,280-310 sorts by the
+        // u8 label. MAX_VCD sizes a batch array, not a range of labels.
+        // At most LinkCount groups exist, even with sparse labels.
+        struct Group { unsigned id, size; } groups[LinkCount]{};
+        unsigned groupCount = 0;
         Load loads[LinkCount];
         for (unsigned i = 0; i < LinkCount; ++i) {
             if (!(changed & users(i))) continue;
             const auto &info = plan.link[i];
             const int mask = i == ACV ? 8 : i == SH1 ? 1 : 0;
-            if (info.vcd < 0 || unsigned(info.vcd) >= domainLimit || info.y <= 0 ||
+            if (info.vcd < 0 || info.vcd > UINT8_MAX || info.y <= 0 ||
                 info.y > maxVote || (mask && info.y != mask)) return Invalid;
-            if (++sizes[info.vcd] > slots) return TooWide;
+            const unsigned id = unsigned(info.vcd);
+            // Only the read-only preview accepts labels outside the
+            // existing transition policy. Never apply them to a release.
+            if (base && id >= nx_wcn::onlineVcdLimit) return Invalid;
+            unsigned at = 0;
+            while (at < groupCount && groups[at].id < id) ++at;
+            if (at == groupCount || groups[at].id != id) {
+                for (unsigned j = groupCount; j > at; --j) groups[j] = groups[j - 1];
+                groups[at] = {id, 0};
+                ++groupCount;
+            }
+            if (++groups[at].size > slots) return TooWide;
             Load load = base ? base->link[i] : Load{0, 0};
             if (load.x < -1 || load.y < -1 || load.x > maxVote || load.y > maxVote) return Invalid;
             if (load.x == -1 || load.y == -1) return UnknownBaseline;
@@ -72,9 +86,8 @@ private:
         // order by increasing VCD, keeping equal-domain entries together.
         // Pre-counting avoids splitting a domain or emitting an empty batch.
         unsigned used = 0;
-        for (unsigned vcd = 0; vcd < domainLimit; ++vcd) {
-            const unsigned n = sizes[vcd];
-            if (!n) continue;
+        for (unsigned g = 0; g < groupCount; ++g) {
+            const unsigned vcd = groups[g].id, n = groups[g].size;
             if (used + n > slots) {
                 endMask |= 1u << (count - 1);
                 used = 0;

@@ -21,8 +21,28 @@ inline uint16_t word(const uint8_t *p) { return uint16_t(p[0] | uint16_t(p[1]) <
 // name in the expected slave table. BCM data is not an ARC level array:
 // a zero high half of the 32-bit unit would end that array prematurely.
 struct BcmData { uint32_t unit; uint16_t width; uint8_t vcd; };
-inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigned kind, BcmData *bcm = nullptr) {
+// The eight single-digit results in kern.nxbat_plan follow linkNames.
+enum class BcmCheck : uint8_t {
+    Ok = 0, Missing = 1, Record = 2, Length = 3, Reserved = 4,
+    Scale = 5, Address = 6, PreviewOnly = 7
+};
+constexpr unsigned onlineVcdLimit = 10; // Existing NX729J handoff policy.
+struct BcmPreview {
+    BcmCheck check = BcmCheck::Record;
+    BcmData data{};
+};
+
+// The read-only preview can describe an otherwise valid out-of-policy
+// domain. Its data is separate from the strictly checked output, and the
+// return code for that entry remains QcomRpmhCorrupt.
+inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigned kind,
+                      BcmData *bcm = nullptr, BcmPreview *preview = nullptr) {
+    if (preview) *preview = {};
     if (!db || bytes < 144 || !name) return QcomRpmhArgument;
+    auto reject = [&](BcmCheck why) {
+        if (preview) preview->check = why;
+        return QcomRpmhCorrupt;
+    };
     const bool acv = kind == Bcm && name[0] == 'A' && name[1] == 'C' && name[2] == 'V' && !name[3];
     const bool sh1 = kind == Bcm && name[0] == 'S' && name[1] == 'H' && name[2] == '1' && !name[3];
     BcmData found{};
@@ -44,21 +64,28 @@ inline int checkEntry(const uint8_t *db, size_t bytes, const char *name, unsigne
             if (kind == Arc && ((length & 1) || length > 2 * QCOM_RPMH_MAX_LEVELS)) return QcomRpmhCorrupt;
             if (kind != Bcm) continue;
             const size_t aux = 144u + word(slave + 4) + word(entry + 22);
-            if (length < 8 || aux > bytes || length > bytes - aux) return QcomRpmhCorrupt;
+            if (aux > bytes || length > bytes - aux) return QcomRpmhCorrupt;
+            if (length < 8) return reject(BcmCheck::Length);
             // Linux v6.18 sm8550.c ACV and SH1 have masks 8 and 1. The mask
             // path in bcm-voter.c uses VCD grouping but never scales by
-            // unit or width. Only accept the known struct bcm_db layout
-            // and conservatively bound VCD by icc-rpmh.h MAX_VCD.
-            if (bcm || acv || sh1) {
-                constexpr unsigned maxVcd = 10;
-                if (length != 8 || db[aux + 6] >= maxVcd || db[aux + 7]) return QcomRpmhCorrupt;
+            // unit or width. Only accept the known struct bcm_db layout.
+            if (bcm || preview || acv || sh1) {
+                if (length != 8) return reject(BcmCheck::Length);
+                if (db[aux + 7]) return reject(BcmCheck::Reserved);
                 found = {word(db + aux) | uint32_t(word(db + aux + 2)) << 16, word(db + aux + 4), db[aux + 6]};
                 if (acv || sh1) continue;
             }
-            if (!(word(db + aux) | word(db + aux + 2)) || !word(db + aux + 4)) return QcomRpmhCorrupt;
+            if (!(word(db + aux) | word(db + aux + 2)) || !word(db + aux + 4)) return reject(BcmCheck::Scale);
         }
     }
-    if (!matches) return QcomRpmhMissing;
+    if (!matches) {
+        if (preview) preview->check = BcmCheck::Missing;
+        return QcomRpmhMissing;
+    }
+    // Publish only after the entire table was checked for duplicate names.
+    const bool blocked = found.vcd >= onlineVcdLimit;
+    if (preview) *preview = {blocked ? BcmCheck::PreviewOnly : BcmCheck::Ok, found};
+    if (blocked) return QcomRpmhCorrupt;
     if (bcm) *bcm = found;
     return QcomRpmhOk;
 }

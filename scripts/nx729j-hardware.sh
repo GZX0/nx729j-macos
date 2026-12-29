@@ -174,24 +174,56 @@ sysctl -w kern.nxprobe=1 >/dev/null
 state=$(sysctl -n kern.nxpanel)
 printf '%s\n' "$state"
 [ "$1" != panel ] || exit 0
-case "$state" in
-    "DSI0 gate=ready stopped=0 "*) ;;
-    *) echo "Panel not idle or session stopped. Nothing sent." >&2; exit 1 ;;
-esac
-
-# A repeated capture must never trigger the driver's other zero command
-# (restore). Discard ambiguous reports rather than assuming a counter is 0.
-field() {
-    printf '%s\n' "$1" | awk -v k="$2" -v limit="${3:-3515}" '{ for (i=1;i<=NF;i++) {
-        parts=split($i,p,"="); if(p[1]==k) {
-            ++n; if(parts!=2 || p[2]!~/^(0|[1-9][0-9]*)$/) bad=1; v=p[2]
-        }
-    } } END { if(bad || n!=1 || v>limit) exit 1; print v }'
+# A cached 0x52 response can survive a partial transaction. Check both the
+# live controller and the last transaction before and after each operation.
+# Legacy kernels without transaction fields still support the panel report.
+panel_values() {
+    printf '%s\n' "$1" | awk -v mode="$2" '
+        function number(s, top) { return s ~ /^(0|[1-9][0-9]*)$/ && s+0 <= top }
+        {
+            if (NR!=1 || $1!="DSI0") exit 1
+            for(i=2;i<=NF;i++) {
+                if(split($i,p,"=")!=2 || !length(p[2]) || p[1] in v) exit 1
+                v[p[1]]=p[2]
+            }
+            if(v["gate"]!="ready" || v["phase"]!="idle" ||
+               v["stopped"]!~/^0$/ || v["rc"]!~/^0$/ || v["stat"]!~/^0$/ ||
+               v["tpg"]!~/^0$/ || v["ack"]!~/^0$/ || v["timeout"]!~/^0$/ ||
+               v["txn"]!~/^0$/ || !number(v["base"],3515) || !number(v["verified"],3515) ||
+               !number(v["packets"],4294967295) || !number(v["writes"],4294967295)) exit 1
+            detail=("retries" in v)+("observed" in v)+("target" in v)+("first" in v)+("delayed" in v)
+            retries=0
+            if(detail) {
+                if(detail!=5 || !number(v["retries"],4294967295) || v["retries"]+0>v["writes"]+0) exit 1
+                retries=v["retries"]
+                if(mode=="capture") {
+                    if(v["observed"]!="na") exit 1
+                } else if(!number(v["observed"],3515) || v["observed"]!=v["verified"]) exit 1
+                if(v["writes"]+0==0) {
+                    if(v["target"]!="na" || v["first"]!="na" || v["delayed"]!="na") exit 1
+                } else {
+                    if(!number(v["target"],3515) || v["target"]!=v["verified"] ||
+                       !number(v["first"],3515) || v["first"]+0<64) exit 1
+                    if(v["delayed"]=="na") {
+                        if(v["first"]!=v["target"]) exit 1
+                    } else if(!retries || !number(v["delayed"],3515) || v["first"]==v["target"] ||
+                              v["delayed"]!=v["target"]) exit 1
+                }
+            }
+            if(mode=="capture") {
+                if(v["cmd"]!~/^0$/ || v["fired"]!~/^0$/ || v["rx"]!="0/0") exit 1
+            } else if(v["cmd"]!="a0060052" || v["fired"]!~/^1$/ || v["rx"]!="22/4" ||
+                      v["packets"]+0 != 5+6*v["writes"]+2*retries) exit 1
+            print v["base"],v["verified"],v["packets"],v["writes"],detail,retries,(detail?v["first"]:"na"),(detail?v["delayed"]:"na")
+        }'
 }
-base=$(field "$state" base)
-current=$(field "$state" verified)
-packets=$(field "$state" packets 4294967295)
-writes=$(field "$state" writes 4294967295)
+parsed=$(panel_values "$state" "$1") || {
+    echo "Panel or transaction not ready. Nothing sent." >&2
+    exit 1
+}
+read -r base current packets writes detail retries prior_first prior_delayed <<EOF
+$parsed
+EOF
 case "$1" in
     capture)
         [ "$base" -eq 0 ] && [ "$current" -eq 0 ] || exit 1
@@ -199,11 +231,6 @@ case "$1" in
         step=0 ;;
     up|down|restore)
         [ "$base" -ge 64 ] && [ "$current" -ge 64 ] || exit 1
-        case "$state" in
-            *" stopped=0 rc=0 "*" rx=22/4 "*) ;;
-            *) exit 1 ;;
-        esac
-        [ "$packets" -ge 5 ] || exit 1
         if [ "$1" = restore ] && [ "$current" -eq "$base" ]; then exit 0; fi
         case "$1" in
             up) step=1; target=$((current+amount)) ;;
@@ -221,20 +248,27 @@ if ! sysctl -w "$node=$step" >/dev/null; then
 fi
 after=$(sysctl -n kern.nxpanel)
 printf '%s\n' "$after"
-case "$after" in
-    "DSI0 gate="*" stopped=0 rc=0 "*" rx=22/4 "*) ;;
-    *) exit 1 ;;
-esac
-saved=$(field "$after" base)
-observed=$(field "$after" verified)
-sent=$(field "$after" packets 4294967295)
-applied=$(field "$after" writes 4294967295)
+parsed=$(panel_values "$after" completed) || {
+    echo "Panel result unverified. Stop and inspect the report before any other action." >&2
+    exit 1
+}
+read -r saved observed sent applied fields after_retries first delayed <<EOF
+$parsed
+EOF
+[ "$detail" -eq "$fields" ] || exit 1
 if [ "$1" = capture ]; then
     # Page select plus two independent max-return/DBV read pairs.
     [ "$saved" -ge 64 ] && [ "$observed" -eq "$saved" ] &&
         [ "$sent" -eq 5 ] && [ "$applied" -eq 0 ] || exit 1
 else
-    # Page select, read pair, one DCS write and a second read pair.
+    # Only an initial reply matching the pre-write level allows the
+    # driver to add one delayed read pair. Never repeat the write here.
+    extra=0
+    if [ "$delayed" != na ]; then
+        [ "$first" -eq "$current" ] && [ "$delayed" -eq "$target" ] || exit 1
+        extra=1
+    fi
     [ "$saved" -eq "$base" ] && [ "$observed" -eq "$target" ] &&
-        [ "$sent" -eq $((packets+6)) ] && [ "$applied" -eq $((writes+1)) ] || exit 1
+        [ "$after_retries" -eq $((retries+extra)) ] &&
+        [ "$sent" -eq $((packets+6+2*extra)) ] && [ "$applied" -eq $((writes+1)) ] || exit 1
 fi
