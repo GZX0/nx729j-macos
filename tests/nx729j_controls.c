@@ -56,6 +56,13 @@ static int (*nx_audio_status)(char *, unsigned);
 static int (*nx_bt_audit_status)(char *, unsigned);
 static int (*nx_bt_audit_snapshot)(char *, unsigned);
 static int (*nx_accessory_status)(char *, unsigned);
+static int (*nx_dp_switch_status)(char *, unsigned);
+static unsigned dpReads;
+static int dp_switch(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++dpReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"DPSW",4); return 4;
+}
 static unsigned accessoryReads;
 static int accessory(char *s, unsigned cap) {
     assert(!uid && cap==512); ++accessoryReads;
@@ -189,8 +196,22 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=12;
+    value=13;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=12;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_dp_switch_status=dp_switch;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxdpsw,&read)==ENOENT && !dpReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !dpReads && run(nxdpsw,&write)==EPERM);
+    assert(!run(nxprobe,&write) && dpReads==1 && !accessoryReads && !portReads);
+    uid=501;
+    assert(!run(nxdpsw,&read) && !strcmp(output,"DPSW") && dpReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxdpsw,&read)==ENOENT && dpReads==2);
+    shortReport=0;
     value=11;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_accessory_status=accessory;

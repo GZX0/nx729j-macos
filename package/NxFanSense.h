@@ -42,6 +42,19 @@ struct Lpg {
     Pwm control{};
     unsigned kind = 0, dutyBp = 0;
     uint64_t periodNs = 0;
+    // PM8550 GPIO9 routes the configured PWM to the board. Keep the
+    // observations independent: even a valid timer cannot prove routing.
+    struct Route {
+        int state = Absent;
+        unsigned subtype = 0;
+        uint8_t ctrl[7] = {};
+        bool func1() const {
+            // Output mode, VIN0, no DTEST, FUNC1 source, push-pull,
+            // master enabled. Report inversion and strength as raw bits.
+            return state==Ok && ctrl[0]==1 && ctrl[1]==0 && !(ctrl[3]&0x80) &&
+                   (ctrl[4]&0x7f)==2 && !(ctrl[5]&0xfcu) && ctrl[6]==0x80;
+        }
+    } route{};
     bool timing(unsigned clock, unsigned divider, unsigned value) {
         const bool high = kind == 0x130c;
         if (!high && kind != 0x130b) return false;
@@ -126,6 +139,57 @@ Lpg sampleLpg(const br_arbiter &arb, Read read) {
     }
     result.state = Lpg::Ok;
     return result;
+}
+
+// Linux v6.18 pinctrl-spmi-gpio.c LV/MV layout. This query is only
+// attempted after a successful LPG query. Never access the regulator
+// or the real-time input, interrupt, test or LPG sync registers.
+template<class Read>
+Lpg::Route sampleRoute(const br_arbiter &arb, Read read) {
+    using namespace nx_usb::sense_detail;
+    nx_usb::ObserverGuard guard;
+    if (!guard.ready()) return {Lpg::Busy};
+    if (!layout(arb)) return {Lpg::Layout};
+    constexpr unsigned pages[] = {0x101,0x190};
+    Channel channels[2]{};
+    for (unsigned i=0;i<2;++i) {
+        if (!channels[i].find(arb,pages[i]) || channels[i].owner==~0u) return {Lpg::Mapping};
+    }
+    if (channels[0].apid==channels[1].apid) return {Lpg::Mapping};
+    auto valid = [&] { return layout(arb) && channels[0].valid(arb) && channels[1].valid(arb); };
+    auto get = [&](unsigned i, uint8_t reg, uint8_t &byte) -> int {
+        if (!valid()) return Lpg::Changed;
+        const int rc=read(channels[i].apid,reg,&byte);
+        if (rc==1) { guard.poison(); return Lpg::Timeout; }
+        if (rc) return Lpg::Denied;
+        if (!valid()) return Lpg::Changed;
+        return byte==0xff ? Lpg::Invalid : 0;
+    };
+    Lpg::Route pin{};
+    for (unsigned pass=0;pass<2;++pass) {
+        for (unsigned i=0;i<2;++i) {
+            uint8_t type=0, sub=0;
+            if (int rc=get(i,4,type)) return {rc};
+            if (int rc=get(i,5,sub)) return {rc};
+            if (i==0 ? type!=0x51 || sub!=0x49 : type!=0x10 || sub<0x10 || sub>0x13)
+                return {Lpg::Identity};
+            if (i && pass && pin.subtype!=sub) return {Lpg::Changed};
+            if (i) pin.subtype=sub;
+        }
+        for (unsigned j=0;j<7;++j) {
+            uint8_t v=0;
+            if (int rc=get(1,uint8_t(0x40+j),v)) return {rc};
+            if (pass && pin.ctrl[j]!=v) return {Lpg::Changed};
+            pin.ctrl[j]=v;
+        }
+    }
+    for (unsigned i=0;i<2;++i) {
+        Channel end{};
+        if (!valid() || !end.find(arb,pages[i]) || end.apid!=channels[i].apid || !valid())
+            return {Lpg::Changed};
+    }
+    pin.state=Lpg::Ok;
+    return pin;
 }
 #endif
 
@@ -212,7 +276,18 @@ struct Snapshot {
                          lpg.dutyBp, (unsigned long long)lpg.periodNs) :
                 snprintf(text+n, size-n, " lpg=%d page=%03x reg=%02x duty_bp=na period_ns=na",
                          lpg.state, lpg.page, lpg.reg);
-            if (m > 0 && unsigned(m) < size - n) return n+m;
+            if (m > 0 && unsigned(m) < size - n) {
+                const auto &pin=lpg.route;
+                if (pin.state==Lpg::Absent) return n+m;
+                const unsigned used=unsigned(n+m);
+                const auto *v=pin.ctrl;
+                const int extra=pin.state==Lpg::Ok ?
+                    snprintf(text+used,size-used," pmgpio9=2 subtype=%02x ctrl=%02x/%02x/%02x/%02x/%02x/%02x/%02x func1=%u",
+                             pin.subtype,unsigned(v[0]),unsigned(v[1]),unsigned(v[2]),unsigned(v[3]),
+                             unsigned(v[4]),unsigned(v[5]),unsigned(v[6]),unsigned(pin.func1())) :
+                    snprintf(text+used,size-used," pmgpio9=%d func1=na",pin.state);
+                if (extra>0 && unsigned(extra)<size-used) return int(used)+extra;
+            }
         }
         text[0] = 0;
         return -EOVERFLOW;

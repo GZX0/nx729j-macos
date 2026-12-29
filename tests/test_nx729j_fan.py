@@ -23,6 +23,7 @@ class FanSense(unittest.TestCase):
                             ROOT / "tests/nx729j_fan_host.cpp", "-o", exe],
                            cwd=folder, env=env, check=True)
             subprocess.run([exe], check=True, cwd=folder, timeout=10)
+            subprocess.run([exe,"route"], check=True, cwd=folder, timeout=10)
 
 
 if __name__ == "__main__":

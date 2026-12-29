@@ -4,6 +4,7 @@
 #include "../package/NxBatteryRead.h"
 #include "../package/NxBatteryProbe.h"
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace {
@@ -191,7 +192,7 @@ void passiveAltMode() {
     uint8_t wire[32] = {0x0c,0x80,0,0, 2,0,0,0, 0x16,0,0x01,0xff,
                         0,1,2,0, 0,0,0,0, 0xc3};
     pair.send(wire, 31);
-    const unsigned bad[] = {0,4,8,10,12,14,20};
+    const unsigned bad[] = {0,4,8,12};
     for (unsigned i : bad) {
         wire[i] ^= 0x20;
         pair.send(wire);
@@ -207,6 +208,13 @@ void passiveAltMode() {
     wire[13] = 0; wire[14] = 3; wire[20] = 4;
     pair.send(wire);
     assert(alt.events == 2 && alt.orientation == 0 && alt.pin == 4 && !alt.hpd && !alt.irq);
+    assert(!strcmp(alt.state(19), "dp-hpd-low"));
+    wire[20] = 0xc4;
+    pair.send(wire);
+    assert(alt.events == 3 && alt.hpd && alt.irq && !strcmp(alt.state(19), "dp"));
+    wire[20] = 0x84; // IRQ without HPD invalidates the preceding high.
+    pair.send(wire);
+    assert(alt.events == 4 && !alt.fresh(19) && !strcmp(alt.state(19), "invalid") && !alt.hpd && !alt.irq);
     wire[13] = 0xff; wire[14] = 0; wire[20] = 0xc3;
     pair.send(wire);
     assert(!strcmp(alt.state(19), "disconnected") && alt.orientation == 2 && !alt.hpd && !alt.irq && !alt.pin);
@@ -217,6 +225,99 @@ void passiveAltMode() {
     assert(pair.probe.capacity == 50 && pair.probe.online == 1 && pair.dsp.rx_data == 2);
     pair.close();
     assert(!alt.listening && !alt.fresh(19) && !strcmp(alt.state(19), "offline"));
+}
+
+void altModeTransitions() {
+    using Event = nx_alt::Sample;
+    uint8_t frame[33] = {0x0c,0x80,0,0, 2,0,0,0, 0x16,0,0x01,0xff,
+                         0,1,2,0, 0,0,0,0, 0xc3};
+    Event s{};
+    char text[256];
+    auto output = [&](uint64_t now) {
+        const int n = s.format(text, sizeof text, now, snprintf);
+        assert(n > 0 && size_t(n) == strlen(text));
+        char exact[256];
+        assert(s.format(exact, n+1, now, snprintf) == n && !strcmp(text, exact));
+        assert(!s.format(exact, n, now, snprintf) && !exact[0]);
+    };
+    assert(!s.observe(frame, 32, 1) && !s.events && !s.format(nullptr, 1, 1, snprintf));
+    s.listening = true;
+    assert(s.observe(frame, 32, 1) && s.fresh(1));
+    assert(!s.observe(nullptr, 32, 2));
+    for (unsigned n=0; n <= 33; ++n) if (n != 32) assert(!s.observe(frame, n, 2));
+    constexpr unsigned unrelated[] = {0,1,2,3,4,5,6,7,8,12};
+    for (unsigned i : unrelated) {
+        frame[i] ^= 1;
+        assert(!s.observe(frame, 32, 2));
+        frame[i] ^= 1;
+    }
+    output(2);
+    assert(strstr(text,"events=1 age_ms=1 orientation=reverse") &&
+           strstr(text,"pin=3 hpd=1 irq_event=1 dp_mux_lanes=4"));
+    // Every extended-data value, both directions, both DP mux settings.
+    // Unassigned, legacy A/B, lane mismatches and IRQ alone cannot be
+    // presented as a live display or retain any old IRQ indication.
+    for (unsigned mode=2; mode<=3; ++mode) {
+        frame[14] = uint8_t(mode);
+        for (unsigned byte=0; byte<256; ++byte) {
+            frame[20] = uint8_t(byte);
+            const unsigned pin = byte & 63u;
+            const bool assigned = mode == 2 ? (pin == 3 || pin == 5) : (pin == 4 || pin == 6);
+            const bool irq = byte & 128u, hpd = byte & 64u;
+            const bool usable = assigned && (!irq || hpd);
+            for (unsigned reverse=0; reverse<=1; ++reverse) {
+                frame[13] = uint8_t(reverse);
+                assert(s.observe(frame,32,3) && s.fresh(3) == usable);
+                assert(!strcmp(s.state(3),usable ? hpd ? "dp" : "dp-hpd-low" : "invalid"));
+                output(3);
+                if (usable) {
+                    assert(s.orientation == reverse && s.pin == pin && s.hpd == hpd && s.irq == irq);
+                    assert(strstr(text,mode == 2 ? "dp_mux_lanes=4" : "dp_mux_lanes=2"));
+                } else {
+                    assert(!s.mux && !s.svid && !s.hpd && !s.irq && !s.pin && s.orientation == 2);
+                    assert(strstr(text, assigned ? "reason=irq" : "reason=pin") && !strstr(text,"hpd="));
+                }
+            }
+        }
+    }
+    frame[20] = 0xc4;
+    for (unsigned orientation=2; orientation<256; ++orientation) {
+        frame[13] = uint8_t(orientation);
+        assert(s.observe(frame,32,4) && !s.fresh(4) && s.problem == Event::Orientation);
+    }
+    frame[13] = 1;
+    for (unsigned mode=0; mode<256; ++mode) {
+        frame[14] = uint8_t(mode);
+        for (unsigned sid=0; sid<=1; ++sid) {
+            frame[10] = uint8_t(sid);
+            frame[11] = sid ? 0xff : 0;
+            frame[18] = 1; frame[19] = 0xff; // Body cannot select DP.
+            frame[20] = mode == 3 ? 0xc4 : 0xc3;
+            assert(s.observe(frame,32,5));
+            if (!mode) {
+                assert(!strcmp(s.state(5), "disconnected") && s.orientation == 2);
+            } else if (mode > 4) assert(s.problem == Event::Mux);
+            else if ((mode == 2 || mode == 3) != bool(sid)) assert(s.problem == Event::Svid);
+            else if (sid) {
+                assert(!strcmp(s.state(5),"dp") && s.hpd && s.irq);
+                continue;
+            } else assert(!strcmp(s.state(5), mode == 1 ? "usb" : "tunnel"));
+            assert(!s.pin && !s.hpd && !s.irq);
+        }
+    }
+    s.events = UINT32_MAX;
+    frame[14] = 2;
+    assert(s.observe(frame,32,6) && s.events == 1 && s.fresh(6));
+    assert(s.hpd && s.irq);
+    frame[20] = 0x43;
+    assert(s.observe(frame,32,7) && s.hpd && !s.irq);
+    output(7+Event::freshnessMs);
+    assert(!strcmp(text, "alt=expired port=0 events=2"));
+    output(6);
+    assert(!strstr(text,"hpd="));
+    s.listening=false;
+    output(7);
+    assert(!strcmp(text, "alt=offline port=0 events=2"));
 }
 
 void exchange(bool online) {
@@ -327,5 +428,6 @@ int main() {
     exchange(false);
     exchange(true);
     passiveAltMode();
+    altModeTransitions();
     interrupted();
 }

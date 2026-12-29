@@ -29,14 +29,15 @@ struct IOMemoryMap {
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
     void release() { assert(live); --live; }
 };
-static IOMemoryMap regs[7];
+static IOMemoryMap regs[10];
 struct IODeviceMemory {
     unsigned i;
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
-        assert(!refs && live < 2 && size == 0x100);
-        const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000,0xf1ae000};
-        for (unsigned i = 0; i < 7; ++i) if (pa == allowed[i]) {
+        assert(!refs && live < 3 && size == 0x100);
+        const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000,0xf1ae000,
+                                    0xf10b000,0xf15a000,0xf15b000};
+        for (unsigned i = 0; i < 10; ++i) if (pa == allowed[i]) {
             ++refs;
             mem.i = i;
             return &mem;
@@ -95,7 +96,63 @@ struct CheckedWindow {
 unsigned CheckedWindow::count, CheckedWindow::ctrlReads;
 bool CheckedWindow::change;
 
+struct SwitchWindow {
+    unsigned i=0, n=0, sample=0;
+    static unsigned flip;
+    bool open(uint64_t addr) {
+        i=unsigned((addr-0xf100000)/4096);
+        assert(i==11 || i==90 || i==91);
+        return true;
+    }
+    uint32_t read(unsigned off) {
+        assert(off==0 || off==4);
+        if (!off) {
+            ++n;
+            if (flip==1 && i==11 && n==2) return 1;
+            if (flip==2 && i==91 && n==3) return 0x201;
+            return i==11 ? 0 : 0x200;
+        }
+        ++sample;
+        return flip==3 && i==90 && sample==2 ? 2u : 0u;
+    }
+};
+unsigned SwitchWindow::flip;
+
+static void dpSwitch() {
+    char text[512];
+    setup();
+    overrideKey="dp"; overrideValue="1";
+    assert(nx_dp_switch_status(text,512)==-ENOTSUP && !mapped);
+    overrideKey="audio";
+    assert(nx_dp_switch_status(text,512)==-ENOTSUP && !mapped);
+    asleep=true; overrideKey=nullptr;
+    assert(nx_dp_switch_status(text,512)==-EBUSY && !mapped);
+    asleep=false;
+    overrideKey="dp"; overrideValue=nullptr;
+    regs[7].words[1]=1; regs[8].words[0]=0x200; regs[8].words[1]=2;
+    regs[9].words[0]=0x1a03; regs[9].words[1]=1;
+    assert(nx_dp_switch_status(text,512)>0 && mapped==0x380 && !refs && !live);
+    assert(!strcmp(text,"DPSW st=stable cfg11=00000000 cfg90=00000200 cfg91=00001a03 in11=1 en_latch=1 mode_latch=0 applied=0"));
+    assert(nx_dp_switch_status(text,8)==-EOVERFLOW && !*text && !live);
+    regs[7].words[0]=4; regs[8].words[0]=0xa00; regs[9].words[0]=0x2201;
+    for (unsigned i=7;i<10;++i) regs[i].words[1]=~0u;
+    assert(nx_dp_switch_status(text,512)>0 && strstr(text,"st=partial") &&
+           strstr(text,"in11=na en_latch=na mode_latch=na"));
+    regs[7].words[0]=0;
+    assert(nx_dp_switch_status(text,512)==-EIO && !*text && !refs && !live);
+    regs[7].words[1]=0;
+    shortMap=1u<<9;
+    assert(nx_dp_switch_status(text,512)==-EIO && !*text && !refs && !live);
+    for (unsigned i=1;i<=3;++i) {
+        SwitchWindow::flip=i;
+        assert(nx_dp_switch::snapshot<SwitchWindow>(text,512,[](){return false;})>0);
+        assert(!strcmp(text,"DPSW st=changed applied=0"));
+    }
+    overrideKey=nullptr;
+}
+
 int main() {
+    dpSwitch();
     char text[512];
     setup();
     assert(nx_tsens_status(nullptr,512) == -EINVAL);

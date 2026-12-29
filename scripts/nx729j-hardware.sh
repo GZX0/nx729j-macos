@@ -27,10 +27,11 @@ case "${1-}" in
         sysctl -n kern.nxaudio 2>/dev/null || :
         sysctl -n kern.nxbt 2>/dev/null || :
         sysctl -n kern.nxaccessory 2>/dev/null || :
+        sysctl -n kern.nxdpsw 2>/dev/null || :
         sysctl -n kern.nxusbinput 2>/dev/null || :
         exit 0 ;;
-    panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|input|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|input|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|adsp|game|pdc|charge|audio|bt|accessory|dpsw|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then
@@ -95,6 +96,12 @@ if [ "$1" = input ]; then
             *) exit 1 ;;
         esac
     done
+fi
+
+if [ "$1" = dpsw ]; then
+    sysctl -w kern.nxprobe=12 >/dev/null
+    sysctl -n kern.nxdpsw
+    exit
 fi
 
 if [ "$1" = accessory ]; then

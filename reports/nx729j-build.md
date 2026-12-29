@@ -28,7 +28,7 @@
 
 在已有可信 SSH 配置的终端运行 `ssh <设备别名> /bin/sh < scripts/nx729j-verify.sh`（支持标准输入重定向的 shell）。[复测脚本](../scripts/nx729j-verify.sh)也可在手机直接用 sh 运行。无需管理员权限，不触发硬件采样或常驻进程。`nodes` 仅统计系统已发布的设备，`cached` 是上次手动观察，未采样或旧内核缺少的接口会跳过。电池字段为 −1 表示未知。
 
-下次刷入对应新内核后，可分别运行 `sudo sh scripts/nx729j-hardware.sh audio`、`bt`、`fan` 或 `accessory`，每次只请求一项。当前真机不支持 9 至 11 号请求，旧的风扇请求仅支持测速引脚。
+下次刷入对应新内核后，可分别运行 `sudo sh scripts/nx729j-hardware.sh audio`、`bt`、`fan`、`accessory` 或 `dpsw`，每次只请求一项。当前真机不支持 9 至 12 号请求，旧的风扇请求仅支持测速引脚。
 
 ## 2026-12-29 普通熄屏、手动锁定与内屏调光
 

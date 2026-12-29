@@ -2548,9 +2548,12 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
     if (mapped(core, kSpmiCore, 0x3000, ro) && mapped(config, kSpmiCnfg, 0x4000, ro) &&
         mapped(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
-        *out = nx_fan::sampleLpg(arb, [&](int apid, uint8_t reg, uint8_t *value) {
+        const auto read = [&](int apid, uint8_t reg, uint8_t *value) {
             return br_read8(observer.va, &arb, apid, reg, value);
-        });
+        };
+        *out = nx_fan::sampleLpg(arb, read);
+        if (out->state == nx_fan::Lpg::Ok)
+            out->route = nx_fan::sampleRoute(arb, read);
     }
     release(observer);
     release(config);

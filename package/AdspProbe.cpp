@@ -1434,13 +1434,7 @@ extern "C" int nx_altmode_text(char *buf, size_t bytes) {
         s = nxAltReading;
         IOLockUnlock(lock);
     }
-    const uint64_t now = nxBatteryClock();
-    if (!s.fresh(now))
-        return snprintf(buf, bytes, "alt=%s port=0 events=%u", s.state(now), s.events);
-    const char *orientation = s.orientation == 0 ? "normal" : s.orientation == 1 ? "reverse" : "none";
-    return snprintf(buf, bytes, "alt=%s port=0 events=%u age_ms=%u orientation=%s svid=%04x mux=%u pin=%u hpd=%u irq=%u",
-                    s.state(now), s.events, unsigned(now - s.received), orientation, unsigned(s.svid),
-                    unsigned(s.mux), unsigned(s.pin), unsigned(s.hpd), unsigned(s.irq));
+    return s.format(buf, bytes, nxBatteryClock(), snprintf);
 }
 
 extern "C" int nx_battery_text(char *buf, size_t bytes) {

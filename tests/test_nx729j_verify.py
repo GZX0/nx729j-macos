@@ -19,6 +19,9 @@ sysctl() {
         kern.wcn) echo "dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=3 bss=8 frames=800"; echo private ;;
         kern.nxinput) printf 'touch err=0\nkeys err=0\ndisplay off=1\npower down=3 up=3\nprivate\n' ;;
         kern.nxbat) echo "phase=0 percent=-1 usb=-1 details=0" ;;
+        kern.nxalt) echo 'alt=offline port=0 events=0' ;;
+        kern.nxucsi) echo 'ucsi=offline gen=0 version=0000 err=0 window_ms=0' ;;
+        kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
         kern.nxpanel) echo 'DSI0 gate=ready stopped=0 rc=16 verified=1735 writes=25 cmd=private phase=admit fired=0 retries=24' ;;
         kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched'; echo private ;;
         *) return 1 ;;
@@ -29,6 +32,7 @@ ioreg() {
         *AppleARMBacklight*-l) printf '"NXPanelError" = 16\n"NXPanelDeferrals" = 2\n"Serial" = "private"\n' ;;
         *AppleARMBacklight*) echo '  +-o AppleARMBacklight  <class Test, id 1>' ;;
         *IOAudioDevice*) return 1 ;;
+        *AppleUSBXHCI*) echo 'invalid output' ;;
         *) return 0 ;;
     esac
 }
@@ -53,6 +57,8 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         for part in ("wcn dma=2", "percent=-1", "displaysleep_min=10", "displaykey=running",
                      "nodes AppleARMBacklight 1", "nodes IOAudioDevice unavailable", "nodes NxPowerSource 0",
+                     "nodes AppleUSBXHCI unavailable", "cached nxalt alt=offline", "cached nxucsi ucsi=offline",
+                     "cached nxdpsw DPSW st=changed applied=0",
                      'panel "NXPanelDeferrals" 2', 'panel "NXPanelError" 16', "cached nxbt bt: state=done",
                      "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25"):
             self.assertIn(part, p.stdout)

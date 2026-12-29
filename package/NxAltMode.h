@@ -14,39 +14,87 @@ struct Sample {
     uint16_t svid = 0;
     uint8_t orientation = 2, mux = 0, pin = 0, hpd = 0, irq = 0;
     bool listening = false;
+    enum Problem : uint8_t { None, Mux, Svid, Orientation, Assignment, Irq } problem = None;
 
     static uint32_t word(const uint8_t *p) {
         return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
     }
+    // True consumes a port-0 notification, including one that invalidates
+    // earlier evidence. The GLINK owner also discards its USB input sample.
     bool observe(const uint8_t *p, size_t length, uint64_t now) {
         // Accept the one physical connector only. SVID is the high half of
         // hdr.opcode, never infer DisplayPort from the body or a cable alone.
         if (!listening || !p || length != 32 || word(p) != 32780 || word(p + 4) != 2 ||
-            p[8] != 0x16 || p[12] != 0 || p[14] > 4) return false;
+            p[8] != 0x16 || p[12] != 0) return false;
         const uint16_t sid = uint16_t(word(p + 8) >> 16);
         const bool dp = p[14] == 2 || p[14] == 3;
-        if (dp && (sid != 0xff01 || (p[20] & 63u) > 6)) return false;
-        if (events != UINT32_MAX) ++events;
+        const unsigned assignment = p[20] & 63u;
+        // Linux v6.18 phy-qcom-qmp-combo.c: SM8550 mux states C/E
+        // select DP only, D/F share with USB. DPAM_HPD_OUT (0) is not
+        // a pin assignment. Legacy A/B are unsupported by that PHY.
+        // NO_CONN wins over residual orientation, assignments and HPD.
+        problem = None;
+        if (p[14] > 4) problem = Mux;
+        else if (p[14] && dp != (sid == 0xff01)) problem = Svid;
+        else if (p[14] && p[13] > 1) problem = Orientation;
+        else if ((p[14] == 2 && assignment != 3 && assignment != 5) ||
+                 (p[14] == 3 && assignment != 4 && assignment != 6)) problem = Assignment;
+        // Linux drivers/usb/typec/altmodes/displayport.c requires HPD
+        // high for an IRQ, including the first status update.
+        else if (dp && (p[20] & 0xc0u) == 0x80u) problem = Irq;
+        // serviceGlink publishes on a sequence change. Never saturate
+        // or wrap to zero (reserved for no-events) and hide a detach.
+        events = events == UINT32_MAX ? 1u : events + 1u;
         received = now;
+        if (problem != None) {
+            svid = mux = pin = hpd = irq = 0;
+            orientation = 2;
+            return true;
+        }
         svid = sid;
         mux = p[14];
         orientation = mux && p[13] <= 1 ? p[13] : 2;
         // MUX_NO_CONN with DP SVID also means disconnect. Do not retain HPD.
-        pin = dp ? p[20] & 63u : 0;
+        pin = dp ? uint8_t(assignment) : 0;
         hpd = dp ? (p[20] >> 6) & 1u : 0;
         irq = dp ? p[20] >> 7 : 0;
         return true;
     }
-    bool fresh(uint64_t now) const {
+    bool recent(uint64_t now) const {
         return listening && events && now >= received && now - received < freshnessMs;
     }
+    bool fresh(uint64_t now) const { return problem == None && recent(now); }
     const char *state(uint64_t now) const {
         if (!listening) return "offline";
         if (!events) return "no-events";
-        if (!fresh(now)) return "expired";
+        if (!recent(now)) return "expired";
+        if (problem != None) return "invalid";
         if (!mux) return "disconnected";
-        if (mux == 2 || mux == 3) return "dp";
+        if (mux == 2 || mux == 3) return hpd ? "dp" : "dp-hpd-low";
         return mux == 1 ? "usb" : "tunnel";
+    }
+    // This describes the last notification. Neither the mux lane count
+    // nor the HPD level establishes link training, EDID or video output.
+    template<class Print>
+    int format(char *buf, size_t bytes, uint64_t now, Print print) const {
+        if (!buf || !bytes) return 0;
+        int n;
+        if (!recent(now))
+            n = print(buf, bytes, "alt=%s port=0 events=%u", state(now), events);
+        else if (problem != None) {
+            const char *why = problem == Mux ? "mux" : problem == Svid ? "svid" :
+                              problem == Orientation ? "orientation" : problem == Assignment ? "pin" : "irq";
+            n = print(buf, bytes, "alt=invalid port=0 events=%u age_ms=%u reason=%s",
+                      events, unsigned(now - received), why);
+        } else {
+            const char *direction = orientation == 0 ? "normal" : orientation == 1 ? "reverse" : "none";
+            n = print(buf, bytes, "alt=%s port=0 events=%u age_ms=%u orientation=%s svid=%04x mux=%u "
+                      "pin=%u hpd=%u irq_event=%u dp_mux_lanes=%u", state(now), events, unsigned(now-received),
+                      direction, unsigned(svid), unsigned(mux), unsigned(pin), unsigned(hpd), unsigned(irq),
+                      mux == 2 ? 4u : mux == 3 ? 2u : 0u);
+        }
+        if (n <= 0 || size_t(n) >= bytes) { buf[0] = 0; return 0; }
+        return n;
     }
 };
 } // namespace nx_alt

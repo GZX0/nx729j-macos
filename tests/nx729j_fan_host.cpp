@@ -82,6 +82,77 @@ struct Wire {
     }
 };
 
+struct FanRoute {
+    Wire wire;
+    unsigned calls=0, fail=99, mutate=99;
+    uint8_t bytes[22]{};
+    FanRoute() {
+        wire.core[BR_APID_MAP/4+22]=0x19000;
+        constexpr uint8_t pass[]={0x51,0x49,0x10,0x12,1,0,5,0,0x82,1,0x80};
+        for (unsigned i=0;i<22;++i) bytes[i]=pass[i%11];
+    }
+    Lpg::Route run() {
+        calls=0;
+        return sampleRoute(wire.arb,[&](int id, uint8_t reg, uint8_t *out) {
+            nx_usb::ObserverGuard nested;
+            assert(!nested.ready());
+            const unsigned i=calls++, j=i%11;
+            assert(i<22 && id==(j<2?0:22));
+            assert(reg==(j<4 ? 4+(j&1) : 0x40+j-4));
+            if (i==fail) return wire.error;
+            if (i==mutate) wire.cfg[22]^=1;
+            *out=bytes[i];
+            return 0;
+        });
+    }
+};
+
+static void checkRoute() {
+    FanRoute r;
+    auto lpg=r.wire.run();
+    lpg.route=r.run();
+    assert(lpg.route.func1() && r.calls==22);
+    char text[512];
+    auto pin=decode(0x801,0,0x801);
+    int n=pin.report(text,sizeof text,{},lpg);
+    assert(n>0 && strstr(text,"rpm=na") && strstr(text,"pmgpio9=2 subtype=12 ctrl=01/00/05/00/82/01/80 func1=1"));
+    assert(pin.report(text,n,{},lpg)==-EOVERFLOW && !*text);
+    const unsigned fields[]={4,5,7,8,9,10};
+    for (auto j:fields) {
+        FanRoute other;
+        other.bytes[j]=other.bytes[j+11]=j==7?128:j==9?16:j==5?1:0;
+        auto sample=other.run();
+        assert(sample.state==Lpg::Ok && !sample.func1());
+    }
+    for (unsigned i=0;i<22;++i) {
+        FanRoute changed;
+        changed.mutate=i;
+        assert(changed.run().state==Lpg::Changed && changed.calls==i+1);
+        FanRoute denied;
+        denied.fail=i;
+        lpg.route=denied.run();
+        assert(lpg.route.state==Lpg::Denied && denied.calls==i+1 && !lpg.route.func1());
+        assert(pin.report(text,sizeof text,{},lpg)>0 && strstr(text,"pmgpio9=-4 func1=na") && !strstr(text,"ctrl="));
+        FanRoute invalid;
+        invalid.bytes[i]=0xff;
+        assert(invalid.run().state==Lpg::Invalid && invalid.calls==i+1);
+        FanRoute mismatch;
+        mismatch.bytes[i]^=1;
+        assert(mismatch.run().state<0);
+    }
+    FanRoute wrong;
+    wrong.bytes[3]=0x09;
+    assert(wrong.run().state==Lpg::Identity && wrong.calls==4);
+    FanRoute duplicate;
+    duplicate.wire.core[BR_APID_MAP/4+23]=0x19000;
+    assert(duplicate.run().state==Lpg::Mapping && !duplicate.calls);
+    FanRoute timeout;
+    timeout.wire.error=1;
+    timeout.fail=7;
+    assert(timeout.run().state==Lpg::Timeout && timeout.calls==8);
+    assert(timeout.run().state==Lpg::Busy && !timeout.calls);
+    // The fake bus alone is reset between independent timeout scenarios.
+}
 static void checkLpg() {
     Wire wire;
     { nx_usb::ObserverGuard held;
@@ -140,7 +211,8 @@ static void checkLpg() {
     Wire retired;
     assert(retired.run().state==Lpg::Busy && !retired.calls);
 }
-int main() {
+int main(int argc, char **) {
+    if (argc>1) { checkRoute(); return 0; }
     checkLpg();
     assert((tb_pin_cfg(0, 7) | 3u) == expected);
     check({false, 0, 0, 0}, 0, nullptr);

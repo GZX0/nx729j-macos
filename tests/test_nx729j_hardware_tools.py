@@ -211,6 +211,8 @@ sysctl() {
         kern.nxprobe=9) echo 'audio requested' >&2 ;;
         kern.nxprobe=10) echo 'bt requested' >&2 ;;
         kern.nxprobe=11) echo 'accessory requested' >&2 ;;
+        kern.nxprobe=12) echo 'dpsw requested' >&2 ;;
+        kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
         kern.nxaccessory) echo 'ACCESSORY st=stable applied=0' ;;
         kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched' ;;
         kern.nxaudio) echo 'AUDIO st=stable cfg=000/000/000/000/000 level=na/na/0/na/1 applied=0' ;;
@@ -313,6 +315,8 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("audio requested" in r.stderr, action == "audio")
             self.assertEqual("bt requested" in r.stderr, action == "bt")
             self.assertEqual("accessory requested" in r.stderr, action == "accessory")
+            self.assertEqual("dpsw requested" in r.stderr, action == "dpsw")
+            self.assertEqual("DPSW st=changed" in r.stdout, action in ("dpsw", "cached"))
             self.assertEqual("ACCESSORY st=stable" in r.stdout, action in ("accessory", "cached"))
             self.assertEqual("radio=untouched" in r.stdout, action in ("bt", "cached"))
             self.assertEqual("AUDIO st=stable" in r.stdout, action in ("audio", "cached"))
@@ -326,7 +330,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory"):
+        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw"):
             check(action, 0)
         for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)

@@ -31,7 +31,9 @@ for cls in AppleARMBacklight NativeAdrenoGpuPublished NxTouchScreen \
     IOUserAudioDevice AppleUSBXHCI IOUSBHostDevice NxPowerSource
 do
     if rows=$(ioreg -p IOService -r -c "$cls" -d 1 -w 0 2>/dev/null); then
-        printf '%s\n' "$rows" | awk -v c="$cls" '/<class / {n++} END {print "nodes", c, n+0}'
+        printf '%s\n' "$rows" | awk -v c="$cls" '
+            /<class / {n++} /[^[:space:]]/ {seen=1}
+            END {print "nodes", c, (seen && !n ? "unavailable" : n+0)}'
     else
         echo "nodes $cls unavailable"
     fi
@@ -42,7 +44,12 @@ ioreg -p IOService -r -c AppleARMBacklight -d 1 -w 0 -l 2>/dev/null | awk '
 
 # These sysctls may describe an earlier manual sample. Missing data on
 # older builds is normal. Never issue a probe to fill in a missing value.
-for key in nxpanel nxtypec nxcharge nxtemp nxfan nxgame nxaudio nxbt nxaccessory
+for key in nxalt nxucsi
+do
+    sysctl -n "kern.$key" 2>/dev/null | awk -v k="$key" '
+        NR==1 && /^(alt|ucsi)=[a-z0-9-]+( [a-z0-9_]+=[a-z0-9_\/-]+)+$/ {print "cached", k, $0}'
+done
+for key in nxpanel nxtypec nxcharge nxtemp nxfan nxgame nxaudio nxbt nxaccessory nxdpsw
 do
     sysctl -n "kern.$key" 2>/dev/null | awk -v k="$key" '
         NR==1 && /^[a-zA-Z0-9_:-]+( [a-zA-Z0-9_]+=[a-zA-Z0-9_+.\/-]+)+$/ {

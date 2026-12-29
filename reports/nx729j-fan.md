@@ -6,6 +6,10 @@
 
 ## PM8550 风扇 PWM
 
+同机 [Linux 风扇接线](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L70-L81)使用 LPG3 定时器、PM8550 GPIO9 输出和 TLMM GPIO174 测速。前两项均可在不接管测速脚的前提下查看配置。后续源码中，LPG3 读取成功后才会通过 EE0 单独确认 GPIO9 的身份和配置。使用 [LV/MV GPIO 寄存器布局](https://github.com/torvalds/linux/blob/v6.18/drivers/pinctrl/qcom/pinctrl-spmi-gpio.c#L29-L129)，要求 PM8550 型号 5149、PPID 190、类型 10、子类型 10 至 13（十六进制）。两次读取 0x40 至 0x46 必须一致。仅报告配置，`func1=1` 不代表电机正在转动。不同内核对驱动强度编码的约定有差异，保留原值。
+
+HyperOS4 的 7 份基础设备树均将 L16B 描述为 2.800 V，RTC6226 节点引用该电源。第 14 项 DTBO 的片段 68 放宽上限，片段 69 给风扇请求 3.312 V。设备树没有说明该负载实际是否装配或处于工作状态。确认共享负载与供电归属前不升压，也不把 OCP 通知的 PPID 当作调压寄存器地址。
+
 后续源码在[已有手动入口](../package/NxTsens.h)接入[独立观察通道](../package/WifiProbe.cpp)。仅在 ADSP 关闭、无线和触摸初始化完成、系统处于允许的开机配置时运行。使用 EE0 共用互斥，在 observer 命令寄存器发出逐字节 EXT_READL 请求，不映射 PMIC 写通道。读缓存不会重新采样。
 
 1. 按 [PM8550 设备树](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/qcom/pm8550.dtsi)、[型号表](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/socinfo.c)和本地 BOOT.MXF.2.5.1 的 `hw_module_type.h`，验证 SID 1 的 REVID 为 `5149`，LPG3 为 `130b` 或 `130c`。其他型号在读取控制字前停止。

@@ -1,5 +1,17 @@
 # NX729J 的 USB-C 角色识别
 
+## Hub 和外接屏
+
+新一轮 SSH 对照仍为电脑直连 CC2 受电，`ucsi=offline`、`alt=offline port=0 events=0`。IORegistry 未发现 AppleUSBXHCI 和 IOUSBHostDevice。此前接无外部供电 Hub 未获得稳定的 CC 结果。尚未确认手机对外供电，也未验证 USB 外设枚举或 DP 图像。
+
+红魔同机 [Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109-L141)在 PMIC GLINK 下定义双电源和双数据角色，方向输入为 TLMM 11。USB2 接 DWC3 和 PM8550B 中继，USB3 与 DP 共用 QMP PHY。端口角色协商、USB 主机枚举和 DP 链路训练需要分别验证。
+
+新版 HyperOS4 的 7 个基础树均有 `i2c@988000/fsa4480@42`。DTBO 第 14 项的 `__fixups__.fsa4480` 指向片段 24、36 的 DP AUX 切换器，`__fixups__.tlmm` 另指向片段 61 的 `nubia,usb_switch_dp`。该节点指定 GPIO90 为使能，GPIO91 为模式。GPIO90 在平板的音频驱动上用作功放复位。两机虽有相同的 FSA4480 地址，外部控制线路不能照搬。
+
+待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。只有方向和归属均符合时才读 GPIO11 输入和 GPIO90/91 输出锁存位。复用为 PHY 等功能时显示 na，插拔期间读数有变化时丢弃整组。不会拉高使能、配置开关、开启 VBUS 或启动 PHY。
+
+[DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。未向 PMIC 订阅新事件，也未读取 EDID、执行链路训练或输出视频。下一轮应依次核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
+
 ## 已有真机数据
 
 `bd4cf97` 直连电脑时读到 PM8550B `5147/02ae`、`sink=02 sm=39 misc=ab`。CC2 检出 Rp 3 A，手机处于受电角色，检测到 VBUS。Rp 是对端宣告，不能作为实际电流或正在充电的证据。中继 `0b0e/80/80/00/00` 仅表示当时未强制主机时钟。UCSI 无有效快照，保持 `data=unknown`。本机 Linux [完整设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109-L141) 的 PMIC-GLINK 端口支持双电源和双数据角色，不能按固定外设处理。

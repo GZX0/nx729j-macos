@@ -5,6 +5,7 @@
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
 #include "NxGameSwitch.h"
+#include "NxDpSwitch.h"
 #ifdef KERNEL
 #include <sys/errno.h>
 #else
@@ -170,6 +171,19 @@ extern "C" int nx_accessory_status(char *text, unsigned size) {
     text[0] = 0;
     if (!nx_tsens::profile()) return -ENOTSUP;
     return nx_game::accessoryStatus<nx_tsens::Region>(text,size,[]() {
+        return native_thermal_info[0] || readSleeping();
+    });
+}
+
+extern "C" int nx_dp_switch_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    char dp[3] = {}, audio[3] = {};
+    if (!nx_tsens::profile() ||
+        (PE_parse_boot_arg_str("dp", dp, sizeof dp) && (dp[0]!='0' || dp[1])) ||
+        !PE_parse_boot_arg_str("audio", audio, sizeof audio) || audio[0]!='0' || audio[1])
+        return -ENOTSUP;
+    return nx_dp_switch::snapshot<nx_tsens::Region>(text, size, []() {
         return native_thermal_info[0] || readSleeping();
     });
 }
