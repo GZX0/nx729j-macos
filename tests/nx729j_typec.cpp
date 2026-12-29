@@ -71,6 +71,8 @@ void partners() {
         link(s, true, usb | source | (1u << 16) | (2u << 29), false);
         const auto peer = v & ~0x20u;
         assert(is(s.data, peer == 4 || peer == 8 ? "host" : "unknown"));
+        assert((s.attach == Status::Attached) == (peer == 4 || peer == 8));
+        assert(is(s.power, peer == 4 || peer == 8 ? "source" : "unknown"));
         assert(is(s.peer, peer == 4 ? "rd-ra" : peer == 8 ? "rd-open" : peer == 1 ? "audio" :
                     peer == 2 ? "ra-open" : peer == 16 ? "debug" : "unknown"));
         const auto cc = ccReport(s);
@@ -112,6 +114,10 @@ void ccEvidence() {
         const bool strict = v == 2 || v == 4 || v == 8;
         assert((s.attach == Status::Attached) == strict);
         assert(is(s.power, strict ? "sink" : "unknown"));
+        assert(is(s.data, v == 2 ? "device" : "unknown"));
+        link(s, true, usb | (1u << 29) | (4u << 16), false);
+        assert(is(s.data, v == 4 ? "device" : "unknown"));
+        link(s, true, usb | (1u << 29) | (3u << 16), false);
         assert(is(s.data, strict ? "device" : "unknown"));
     }
     auto waiting = pc;
@@ -296,6 +302,10 @@ void openPort() {
             snprintf(detail, sizeof detail, "mismatch=sm untrusted=c3/%02x sm_e0_xor=%02x "
                      "sm_low_only=%u untrusted_misc=82/82", 0xc3u ^ move, move & 0xe0u, unsigned(move < 32));
             rejected(s, detail);
+            assert(s.openHint == (move == 1));
+            char text[512]{};
+            assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
+            assert(bool(strstr(text, " cc_open_hint=1")) == (move == 1));
         } else {
             assert(calls == 16 && s.state == 2 && !s.mismatch.field);
             assert(is(ccReport(s).mode, "open") && s.attach == Status::Unknown);
@@ -303,6 +313,25 @@ void openPort() {
             assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
             assert(strstr(text, "sm_e0=c0 misc_bit7_raw=1") && !strstr(text, "sm_low_only="));
         }
+    }
+    for (unsigned variant = 0; variant < 6; ++variant) {
+        // Reverse transition and independent invalidations. Do not
+        // reread any status byte even if only the low SM bit changed.
+        unsigned calls = 0;
+        auto s = sample(a, [&](int, uint8_t offset, uint8_t *value) {
+            constexpr uint8_t bytes[] = {0x51,0x47,2,0xae,0x82,0,0xc2,0x82};
+            *value = bytes[calls % 8];
+            if (calls == 14) *value = 0xc3;
+            if (offset == 6 && variant == 1) *value = 2;
+            if (offset == 11 && variant == 2) *value = 0xab;
+            if (offset == 11 && variant == 3) *value = 0x86;
+            if (offset == 10 && variant == 4) *value ^= 0x20;
+            if (offset == 10 && variant == 5) *value ^= 0x04;
+            ++calls;
+            return 0;
+        });
+        assert(calls == 15 && s.openHint == !variant);
+        rejected(s, "mismatch=sm");
     }
 }
 
@@ -315,13 +344,14 @@ void repeater() {
     core[BR_APID_MAP / 4 + 767] = 0x1072b00;
     core[BR_APID_MAP / 4 + 9] = 0x7fd00;
     unsigned calls = 0, change = 0, remap = 0, failAt = 0;
+    uint8_t rp = 0, rd = 8;
     uint8_t regs[] = {0x0b,0x0e,0x80,0x80,0x40,0x40};
     auto read = [&](int apid, uint8_t offset, uint8_t *value) {
         const unsigned step = calls++;
         assert(step < 32);
         if (step < 18) {
             constexpr uint8_t off[] = {4,5,4,5,11,6,8,10,11};
-            constexpr uint8_t bytes[] = {0x51,0x47,2,0xae,0x6b,0,8,0x20,0x6b};
+            const uint8_t bytes[] = {0x51,0x47,2,0xae,0x6b,rp,rd,0x20,0x6b};
             assert(apid == (step % 9 < 2 ? 0 : 767) && offset == off[step % 9]);
             *value = bytes[step % 9];
         } else {
@@ -341,6 +371,25 @@ void repeater() {
     char text[256]{};
     assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
     assert(strstr(text, "peer=rd-open src=08 eusb=forced rep=0b0e/80/80/40/40"));
+    // Source mode alone, accessories, and conflicting Rp/Rd never touch
+    // the repeater, even with apparent VBUS and a host UCSI response.
+    for (unsigned word = 0; word < 256; ++word) {
+        rd = uint8_t(word);
+        auto check = take();
+        const unsigned term = word & ~0x20u;
+        const bool normal = term == 4 || term == 8;
+        assert(calls == (normal ? 32u : 18u));
+        link(check, true, usb | source | (3u << 16) | (2u << 29), false);
+        assert(is(check.data, normal ? "host" : "unknown"));
+        assert(is(check.repeater.state, normal ? "forced" : "unknown"));
+    }
+    rd = 8;
+    rp = 2;
+    auto conflict = take();
+    link(conflict, true, usb | source | (3u << 16) | (2u << 29), false);
+    assert(calls == 18 && conflict.attach == Status::Unknown && is(conflict.power, "unknown") &&
+           is(conflict.data, "unknown") && is(conflict.repeater.state, "unknown"));
+    rp = 0;
     failAt = 16;
     auto failed = take();
     assert(calls == 16 && failed.state == -4 && failed.failedPpid == 0x72b);

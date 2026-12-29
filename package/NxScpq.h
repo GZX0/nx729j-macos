@@ -24,17 +24,21 @@ struct Snapshot {
                                          "taper","termination","pause","disabled"};
         return names[chgr & 7u];
     }
-    const char *path() const {
-        if (state != Ok) return "unknown";
+    int external() const {
+        if (state != Ok) return -1;
         // Require agreement between CHGR input-valid, DCDC power path
         // and USBIN real-time plugin/collapse/UV/OV. No WLS on this board.
-        if ((chgr & 0x80) && (dcdc & 0xfb) == 0xe2 && (usb & 15) == 1) return "usb";
+        if ((chgr & 0x80) && (dcdc & 0xfb) == 0xe2 && (usb & 15) == 1) return 1;
         // Unplugged NX729J: CHGR=07 DCDC=01 USBIN=04. With no input
         // valid, DCDC already on battery and PLUGIN clear, USBIN_UV alone
         // is expected. Never ignore collapse, OV, or a simultaneous GT_VT.
         if (!(chgr & 0x80) && (dcdc & 0xf3) == 1 &&
-            (!(usb & 15) || (usb & 31) == 4)) return "battery";
-        return "unknown";
+            ((usb & 31) == 0 || (usb & 31) == 4)) return 0;
+        return -1;
+    }
+    const char *path() const {
+        const int input = external();
+        return input == 1 ? "usb" : input == 0 ? "battery" : "unknown";
     }
     template<class Print> int format(char *out, unsigned cap, Print print) const {
         if (!out || !cap) return -1;
@@ -44,6 +48,26 @@ struct Snapshot {
             print(out, cap, "SCPQ st=%d page=%03x reg=%02x", state, page, reg);
         if (n <= 0 || unsigned(n) >= cap) { out[0] = 0; return -1; }
         return n;
+    }
+};
+
+// A manual observation expires quickly. Pack time and source together
+// so that concurrent policy readers never pair a new time with an old path.
+// No background PMIC reads. Nothing here changes the system power policy.
+struct InputCache {
+    uint64_t value = 0;
+    static constexpr uint64_t lifetimeMs = 4000;
+    void clear() { __atomic_store_n(&value, 0ull, __ATOMIC_RELEASE); }
+    void update(const Snapshot &s, uint64_t nowMs) {
+        const int input = s.external();
+        if (input < 0 || nowMs > (UINT64_MAX >> 2)) { clear(); return; }
+        __atomic_store_n(&value, (nowMs << 2) | unsigned(input + 1), __ATOMIC_RELEASE);
+    }
+    int read(uint64_t nowMs) const {
+        const uint64_t word = __atomic_load_n(&value, __ATOMIC_ACQUIRE);
+        const uint64_t stamp = word >> 2;
+        if (!word || nowMs < stamp || nowMs - stamp >= lifetimeMs) return -1;
+        return int(word & 3) - 1;
     }
 };
 

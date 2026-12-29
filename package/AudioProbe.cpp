@@ -52,6 +52,9 @@ extern "C" {
 #endif
 #include <libkern/OSKextLib.h>
 #include <mach/kmod.h>
+#if defined(NX729J_AUDIO) && NX729J_AUDIO
+#include "NxAudio.h"
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void native_audio_service_static_init(void) __asm__("__GLOBAL__sub_I_ShengAudioService.cpp");
@@ -2076,9 +2079,33 @@ extern "C" int sheng_audio_request(uint32_t selector) {
     return 0;
 }
 
+#if defined(NX729J_AUDIO) && NX729J_AUDIO
+extern "C" int nx_audio_status(char *text, unsigned size) {
+    struct Window {
+        Region tlmm;
+        bool open(uint64_t pa) {
+            return mapRegion(pa, 8, tlmm, kIOMapInhibitCache | kIOMapReadOnly) &&
+                tlmm.keep->getLength() >= (pa & (PAGE_SIZE - 1u)) + 8u;
+        }
+        uint32_t read(unsigned offset) const {
+            return *reinterpret_cast<const volatile uint32_t *>(tlmm.va + offset);
+        }
+    };
+    return nx_audio::status<Window>(text, size, []() -> bool {
+        return native_audio_stats[0] || native_mic_stats[0] || gAudioStorage;
+    });
+}
+#endif
+
 extern "C" void sheng_audio_probe(void) {
     unsigned mode = 0;
     if (!PE_parse_boot_argn("audio", &mode, sizeof mode) || !mode || mode > 15 || native_audio_stats[0]) return;
+#if defined(NX729J_AUDIO) && NX729J_AUDIO
+    // Sheng actively muxes GPIO121..124 as MI2S before opening ADSP.
+    // On NX729J these are the two TFA reset and interrupt pairs.
+    native_audio_stats[0] = -ENOTSUP;
+    return;
+#endif
     if (!gAudioStorage) gAudioStorage = static_cast<Audio *>(IOMallocType(Audio));
     if (!gAudioStorage) {fail(2); return;}
     gAudio.mode = mode;

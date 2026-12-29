@@ -531,6 +531,13 @@ class HardwareReports(unittest.TestCase):
         self.assertEqual(decode(phone, "charge"), phone.decode() + " decoded_path=battery")
         current = phone.replace(b"unknown", b"battery")
         self.assertEqual(decode(current, "charge"), current.decode())
+        for gt in (b"10", b"30", b"f0"):
+            old = current.replace(b"usb=04", b"usb=" + gt)
+            self.assertEqual(decode(old, "charge"), old.decode() + " decoded_path=unknown")
+            updated = old.replace(b"battery", b"unknown")
+            self.assertEqual(decode(updated, "charge"), updated.decode())
+            with self.assertRaises(ValueError):
+                decode(old.replace(b"01", b"e2"), "charge")
         for before, after in ((b"07", b"87"), (b"01", b"e2"), (b"04", b"14"), (b"04", b"05"),
                               (b"04", b"06"), (b"04", b"0c"), (b"20", b"ff")):
             with self.assertRaises(ValueError):
@@ -557,6 +564,9 @@ class HardwareReports(unittest.TestCase):
     def test_game_reports(self):
         for data in (
                 self.game_up,
+                b"GAME st=ok pos=up gpio17=0 gpio85=1 cfg17=1803 cfg85=39c3",
+                b"GAME st=config pos=unknown gpio17=na gpio85=na cfg17=1803 cfg85=39c3",
+                b"GAME st=config pos=unknown gpio17=na gpio85=na cfg17=803 cfg85=1000",
                 b"GAME st=ok pos=down gpio17=1 gpio85=0 cfg17=080 cfg85=043",
                 b"GAME st=equal pos=unknown gpio17=0 gpio85=0 cfg17=001 cfg85=180",
                 b"GAME st=equal pos=unknown gpio17=1 gpio85=1 cfg17=0c2 cfg85=003",
@@ -584,8 +594,10 @@ class HardwareReports(unittest.TestCase):
         for key, values in ((b"st=ok", [b"st=busy", b"st=changed", b"st=invalid", b"st=config"]),
                             (b"pos=up", [b"pos=down", b"pos=unknown"]), (b"gpio17=0", [b"gpio17=1", b"gpio17=na"]),
                             (b"gpio85=1", [b"gpio85=0", b"gpio85=na"]), (b"1c3", [b"1C3", b"1c7", b"ffffffff"]),
-                            (b"000", [b"0", b"00", b"0000", b"100000000", b"004", b"200", b"400"])):
+                            (b"000", [b"0", b"00", b"0000", b"100000000", b"004", b"200", b"400",
+                                      b"803", b"1003", b"1804", b"1a03", b"2001", b"3802", b"4003"])):
             bad.extend(data.replace(key, value) for value in values)
+        bad.append(data.replace(b"1c3", b"803").replace(b"000", b"1003"))
         for row in bad:
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")

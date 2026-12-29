@@ -129,6 +129,9 @@ struct Snapshot {
 };
 } // namespace nx_tsens
 
+#ifdef KERNEL
+extern "C" void nx_fan_lpg(nx_fan::Lpg *) __attribute__((weak_import));
+#endif
 // Only an explicit root request can observe GPIO174. Do not join the
 // periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
 extern "C" int nx_fan_status(char *text, unsigned size) {
@@ -138,7 +141,12 @@ extern "C" int nx_fan_status(char *text, unsigned size) {
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     const auto pin = nx_fan::sample<nx_tsens::Region>();
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
-    return pin.report(text, size);
+    nx_fan::Lpg lpg{};
+#ifdef KERNEL
+    if (pin.state != nx_fan::State::Invalid && nx_fan_lpg) nx_fan_lpg(&lpg);
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+#endif
+    return pin.report(text, size, {}, lpg);
 }
 
 // Called on demand from thread context, never from the thermal sampler.
@@ -153,6 +161,17 @@ extern "C" int nx_game_status(char *text, unsigned size) {
     });
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return pins.report(text, size);
+}
+
+// Separate manual snapshot. A game switch or temperature query cannot
+// sample accessory pins, and no user-space read starts a bus transaction.
+extern "C" int nx_accessory_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    return nx_game::accessoryStatus<nx_tsens::Region>(text,size,[]() {
+        return native_thermal_info[0] || readSleeping();
+    });
 }
 
 extern "C" int nx_tsens_status(char *text, unsigned size) {

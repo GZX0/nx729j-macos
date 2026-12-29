@@ -12,7 +12,7 @@ static volatile int32_t native_buttons_stats[10];
 static br_arbiter gArb;
 static int gPon, gGpio;
 static uint32_t gApids;
-static unsigned buttons, touch, threads, maps, live, failMap, ticks, delivered;
+static unsigned buttons, touch, threads, maps, live, failMap, ticks, delivered, terminated;
 static bool missing, threadFail;
 static uint32_t core[0x3000 / 4], cnfg[0x4000 / 4], obs[0x8000 / 4];
 struct Mapping { void release() { assert(live); --live; } };
@@ -49,6 +49,7 @@ static constexpr int KERN_SUCCESS = 0;
 static thread_t current_thread() { return &mapping; }
 static void thread_set_thread_name(thread_t, const char *) {}
 static void thread_deallocate(thread_t) {}
+static void thread_terminate(thread_t self) { assert(self == current_thread() && !live); ++terminated; }
 static int kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out) {
     ++threads;
     if (threadFail) return -1;
@@ -58,7 +59,8 @@ static int kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *out
 }
 
 // The first two samples still hold menu keys. A failed second read must
-// invalidate the whole sample. Seven failures recover, eight stop polling.
+// invalidate the whole sample. Also model a delayed GPIO completion,
+// successful recovery, seven failures and a permanent PON timeout.
 struct Reading { unsigned pon, gpio, expected; };
 static constexpr Reading samples[] = {
     {128,1,2}, {0,0,4}, {0,1,0}, {128,1,2}, {128,1,2}, {64,1,8},
@@ -67,25 +69,27 @@ static constexpr Reading samples[] = {
 static constexpr unsigned count = sizeof samples / sizeof samples[0];
 static constexpr unsigned second = 1023 * BR_OBS_APID_STRIDE / 4;
 static void IOSleep(unsigned ms) {
-    assert(ms == 10 && ticks < count + 16 && live == 3);
+    assert(ms == 10 && ticks < count + 19 && live == 3);
     const auto sample = ticks < count ? samples[ticks] : Reading{0,1,0};
     std::memset(obs, 0, sizeof obs);
     obs[BR_RDATA0 / 4] = sample.pon;
     obs[second + BR_RDATA0 / 4] = sample.gpio;
     // NACK from GPIO, followed by one valid sample, then PON timeout.
-    obs[BR_STATUS / 4] = ticks < count + 8 ? BR_STATUS_DONE : 0;
-    obs[second + BR_STATUS / 4] = ticks >= count && ticks < count + 7 ? 3u : 1u;
+    obs[BR_STATUS / 4] = ticks < count + 11 ? BR_STATUS_DONE : 0;
+    obs[second + BR_STATUS / 4] = ticks >= count && ticks < count + 2 ? 0u :
+        ticks >= count + 3 && ticks < count + 10 ? 3u : 1u;
     ++ticks;
 }
 extern "C" int nx_keys_sample(unsigned mask, bool valid) {
     assert(ticks == delivered + 3 && native_buttons_stats[0] == 5);
     ++delivered;
     const unsigned cmd = br_cmd(BR_OP_EXT_READL, 0x10, 0);
-    assert(obs[BR_CMD / 4] == cmd && !obs[BR_WDATA0 / 4]);
-    assert(obs[second + BR_CMD / 4] == (ticks <= count + 8 ? cmd : 0));
+    const bool waiting = ticks == count + 2 || ticks > count + 12;
+    assert(obs[BR_CMD / 4] == (waiting ? 0 : cmd) && !obs[BR_WDATA0 / 4]);
+    assert(obs[second + BR_CMD / 4] == (!waiting && ticks <= count + 11 ? cmd : 0));
     assert(!obs[second + BR_WDATA0 / 4]);
     if (ticks <= count) assert(valid && mask == samples[ticks - 1].expected);
-    else assert(valid == (ticks == count + 8) && mask == 0);
+    else assert(valid == (ticks == count + 3 || ticks == count + 11) && mask == 0);
     return 0;
 }
 
@@ -94,7 +98,7 @@ extern "C" int nx_keys_sample(unsigned mask, bool valid) {
 static void reset() {
     assert(!live && !gCore.va && !gCnfg.va && !gObs.va);
     for (auto &s : native_buttons_stats) s = 0;
-    threads = maps = failMap = ticks = delivered = 0;
+    threads = maps = failMap = ticks = delivered = terminated = 0;
     missing = threadFail = false;
     buttons = touch = 2;
     core[0] = BR_VERSION_V7_MIN;
@@ -113,7 +117,7 @@ int main() {
     assert(!maps && native_buttons_stats[0] == -10);
     for (unsigned i = 1; i <= 3; ++i) {
         reset(); failMap = i; nx_buttons_begin();
-        assert(maps == i && native_buttons_stats[0] == -11);
+        assert(maps == i && native_buttons_stats[0] == -11 && terminated == 1);
     }
     for (unsigned i = 0; i < 4; ++i) {
         reset();
@@ -125,9 +129,9 @@ int main() {
     reset(); missing = true; nx_buttons_begin();
     assert(maps == 2 && !ticks && native_buttons_stats[0] == -13);
     reset(); nx_buttons_begin(); nx_buttons_begin();
-    assert(threads == 1 && maps == 3 && !live && ticks == count + 16 && delivered == ticks - 2);
-    assert(native_buttons_stats[0] == -14 && native_buttons_stats[2] == int(count - 1));
+    assert(threads == 1 && terminated == 1 && maps == 3 && !live && ticks == count + 19 && delivered == ticks - 2);
+    assert(native_buttons_stats[0] == -14 && native_buttons_stats[2] == int(count));
     assert(native_buttons_stats[4] == 0 && native_buttons_stats[5] == 1023);
-    assert(native_buttons_stats[6] == 15 && native_buttons_stats[8] == 1);
+    assert(native_buttons_stats[6] == 17 && native_buttons_stats[8] == 1);
     assert(!native_buttons_stats[1] && !native_buttons_stats[7] && !native_buttons_stats[9]);
 }

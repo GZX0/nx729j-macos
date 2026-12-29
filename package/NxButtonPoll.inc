@@ -31,11 +31,28 @@ static bool prepare() {
 static void poll() {
     bool armed = false;
     unsigned errors = 0;
+    int pending = -1;
     for (;;) {
         IOSleep(10);
         uint8_t pon = 0, gpio = 0;
-        int rc = br_read8(gObs.va, &gArb, gPon, kRtSts, &pon);
-        if (!rc) rc = br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio);
+        int rc = 0;
+        // A timeout does not cancel an SPMI transfer. Wait for DONE on
+        // that same observer instead of submitting a second command over
+        // it. Discard the late data, then read both keys afresh. Never
+        // turn a delayed reply into a power tap or a volume chord.
+        if (pending >= 0) {
+            const unsigned offset = BR_OBS_APID_STRIDE * unsigned(pending) + BR_STATUS;
+            if (gObs.va[offset / 4] & BR_STATUS_DONE) pending = -1;
+            else rc = 1;
+        }
+        if (!rc) {
+            rc = br_read8(gObs.va, &gArb, gPon, kRtSts, &pon);
+            if (rc == 1) pending = gPon;
+        }
+        if (!rc) {
+            rc = br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio);
+            if (rc == 1) pending = gGpio;
+        }
         if (rc) {
             native_buttons_stats[6] = native_buttons_stats[6] + 1;
             native_buttons_stats[8] = rc;
@@ -70,6 +87,7 @@ static void run(void *, wait_result_t) {
     OSSafeReleaseNULL(gObs.map);
     OSSafeReleaseNULL(gCnfg.map);
     OSSafeReleaseNULL(gCore.map);
+    thread_terminate(current_thread());
 }
 } // namespace nxbuttons
 

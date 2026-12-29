@@ -281,7 +281,14 @@ def _game_report(data):
         raise ValueError(message)
     state, position, a, b = match.groups()[:4]
     cfg17, cfg85 = int(match[5], 16), int(match[6], 16)
-    inputs = not (cfg17 | cfg85) & ~0x1c3
+    def tlmm(cfg):
+        return (not cfg & ~0x39c3 and (cfg & 0x1800) in (0, 0x1800)
+                and (not cfg & 0x2000 or (cfg & 3) == 3))
+
+    inputs = tlmm(cfg17) and tlmm(cfg85)
+    # Older kernels reported "config" for *all* high bits, even a
+    # valid TLMM-owned shared pin. Never infer a position for that case.
+    legacy_inputs = not (cfg17 | cfg85) & ~0x1c3
     sentinel = 0xffffffff in (cfg17, cfg85)
     if state in (b"ok", b"equal"):
         if not inputs or b"na" in (a, b) or (state == b"equal") != (a == b):
@@ -295,7 +302,7 @@ def _game_report(data):
         # A changed configuration may no longer be an input. All-ones
         # always wins over a change; invalid level data requires inputs.
         if ((state == b"invalid" and not (sentinel or inputs)) or
-                (state != b"invalid" and sentinel) or (state == b"config" and inputs)):
+                (state != b"invalid" and sentinel) or (state == b"config" and legacy_inputs)):
             raise ValueError(message)
     return data.removesuffix(b"\n").decode("ascii")
 
@@ -318,8 +325,11 @@ def _charge_report(data):
     if chgr & 0x80 and dcdc & 0xfb == 0xe2 and usb & 15 == 1:
         path = b"usb"
     elif not chgr & 0x80 and dcdc & 0xf3 == 1:
-        if not usb & 15 or usb & 31 == 4:
+        if usb & 31 in (0, 4):
             path = b"battery"
+        elif (usb & 31 == 0x10 and 255 not in raw and phase == match[1] and match[2] == b"battery"):
+            # bd4cf97 and earlier ignored GT_VT if all lower bits were clear.
+            return data.removesuffix(b"\n").decode("ascii") + " decoded_path=unknown"
     # a3d35f4 returned unknown on a stable battery path with USBIN_UV.
     # Keep the original kernel verdict visible alongside the host reading.
     if (255 not in raw and phase == match[1] and match[2] == b"unknown" and

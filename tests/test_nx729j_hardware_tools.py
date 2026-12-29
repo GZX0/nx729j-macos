@@ -208,6 +208,12 @@ sysctl() {
         kern.nxprobe=6) echo 'game requested' >&2 ;;
         kern.nxprobe=7) echo 'pdc requested' >&2 ;;
         kern.nxprobe=8) echo 'charge requested' >&2 ;;
+        kern.nxprobe=9) echo 'audio requested' >&2 ;;
+        kern.nxprobe=10) echo 'bt requested' >&2 ;;
+        kern.nxprobe=11) echo 'accessory requested' >&2 ;;
+        kern.nxaccessory) echo 'ACCESSORY st=stable applied=0' ;;
+        kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched' ;;
+        kern.nxaudio) echo 'AUDIO st=stable cfg=000/000/000/000/000 level=na/na/0/na/1 applied=0' ;;
         kern.nxcharge) echo 'SCPQ st=2 phase=taper path=usb' ;;
         kern.nxpdc6) echo 'PDC6 version=30200' ;;
         kern.nxgame) echo 'GAME st=ok pos=up' ;;
@@ -304,6 +310,12 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("game requested" in r.stderr, action == "game")
             self.assertEqual("pdc requested" in r.stderr, action == "pdc")
             self.assertEqual("charge requested" in r.stderr, action == "charge")
+            self.assertEqual("audio requested" in r.stderr, action == "audio")
+            self.assertEqual("bt requested" in r.stderr, action == "bt")
+            self.assertEqual("accessory requested" in r.stderr, action == "accessory")
+            self.assertEqual("ACCESSORY st=stable" in r.stdout, action in ("accessory", "cached"))
+            self.assertEqual("radio=untouched" in r.stdout, action in ("bt", "cached"))
+            self.assertEqual("AUDIO st=stable" in r.stdout, action in ("audio", "cached"))
             self.assertEqual("SCPQ st=2" in r.stdout, action in ("charge", "cached"))
             self.assertEqual("PDC6 version=" in r.stdout, action in ("pdc", "cached"))
             self.assertEqual("GAME st=ok" in r.stdout, action in ("game", "cached"))
@@ -314,7 +326,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge"):
+        for action in ("port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory"):
             check(action, 0)
         for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)

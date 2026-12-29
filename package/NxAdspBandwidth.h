@@ -29,8 +29,9 @@ struct Bandwidth {
         return calculate(plan, 0, clients, nullptr, slots);
     }
 
-    // The caller supplies externally established client sets. Include the
-    // entire path of each changed client, retaining the other client's peak.
+    // Offline only. The caller supplies externally established client sets.
+    // Include the entire path of each changed client, retaining the other
+    // client's peak. This cannot grant hardware admission.
     int transition(const Plan &plan, unsigned from, unsigned to, const Baseline &base,
                    unsigned slots = capacity) {
         return calculate(plan, from, to, &base, slots);
@@ -57,9 +58,13 @@ private:
             if (info.vcd < 0 || info.vcd > UINT8_MAX || info.y <= 0 ||
                 info.y > maxVote || (mask && info.y != mask)) return Invalid;
             const unsigned id = unsigned(info.vcd);
-            // Only the read-only preview accepts labels outside the
-            // existing transition policy. Never apply them to a release.
-            if (base && id >= nx_wcn::onlineVcdLimit) return Invalid;
+            // VCD is an opaque u8 sort label. The actual board has LP0
+            // and ACV in domains 10 and 12. Simulate their handover only
+            // if the parser accepted the record layout and unique address.
+            // The separate online inventory still rejects PreviewOnly.
+            using Check = nx_wcn::BcmCheck;
+            const auto expected = id < nx_wcn::onlineVcdLimit ? Check::Ok : Check::PreviewOnly;
+            if (base && plan.check[i] != expected) return Invalid;
             unsigned at = 0;
             while (at < groupCount && groups[at].id < id) ++at;
             if (at == groupCount || groups[at].id != id) {

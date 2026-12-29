@@ -47,6 +47,13 @@ class BtSession(unittest.TestCase):
             pin_config = probe[pins:probe.index("\n}", pins) + 2]
             (Path(folder) / "Callbacks.inc").write_text(pin_config + "\n" + probe[start:end], encoding="utf-8")
             (Path(folder) / "BootCall.inc").write_text(probe[call:done] + "\n", encoding="utf-8")
+            transport = probe.index("nx_bt::Transport::Source nxTransport(")
+            (Path(folder) / "Transport.inc").write_text(probe[transport:probe.index("\n#endif", transport)]
+                                                         + "\n", encoding="utf-8")
+            audit = probe.index("namespace {\n// A separate executor")
+            dispatch = probe.index('extern "C" void sheng_bluetooth_probe(', audit)
+            (Path(folder) / "Audit.inc").write_text(probe[audit:probe.rindex("#endif", audit, dispatch)]
+                                                     + probe[dispatch:], encoding="utf-8")
             headers = Path(os.environ.get("QCA_BLUETOOTH_DIR", ROOT / "drivers/QcaBluetooth")) / "include"
             if not (headers / "qbt.h").is_file():
                 headers = Path(folder)

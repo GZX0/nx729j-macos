@@ -8,7 +8,7 @@ using namespace nx_adsp;
 using BW = Bandwidth;
 static_assert(LinkCount == 8);
 
-static Plan fixture() {
+static Plan fixture(bool phone = false) {
     uint8_t db[144 + 32 * LinkCount]{};
     const auto put = [&](unsigned off, uint32_t value, unsigned bytes) {
         assert(off + bytes <= sizeof db);
@@ -19,6 +19,9 @@ static Plan fixture() {
     put(12, LinkCount * 24, 2);
     put(14, LinkCount, 2);
     const unsigned vcd[] = {9, 1, 4, 4, 1, 9, 4, 1};
+    // bd4cf97 kern.nxbat_plan. Only the domain IDs and final votes
+    // reproduce the phone. Addresses and scaling fields are synthetic.
+    const unsigned board[] = {10, 1, 0, 12, 6, 3, 3, 1};
     for (unsigned i = 0; i < LinkCount; ++i) {
         const unsigned entry = 144 + i * 24, aux = 144 + LinkCount * 24 + i * 8;
         memcpy(db + entry, linkNames[i], strlen(linkNames[i]));
@@ -26,14 +29,20 @@ static Plan fixture() {
         put(entry + 20, 8, 2);
         put(entry + 22, i * 8, 2);
         if (i != ACV && i != SH1) {
-            put(aux, 1000000000, 4);
+            put(aux, phone ? 1000 : 1000000000, 4);
             put(aux + 4, 1, 2);
         }
-        put(aux + 6, vcd[i], 1);
+        put(aux + 6, phone ? board[i] : vcd[i], 1);
     }
     Plan p{};
-    for (unsigned i = 0; i < LinkCount; ++i) assert(!p.inspectLink(db, sizeof db, i));
-    assert(p.link[SH0].y == 268 && p.link[MC0].y == 1073 && p.link[CE0].y == 536);
+    for (unsigned i = 0; i < LinkCount; ++i) {
+        const int rc = p.inspectLink(db, sizeof db, i);
+        if (phone && (i == LP0 || i == ACV)) {
+            assert(rc == QcomRpmhCorrupt && p.check[i] == nx_wcn::BcmCheck::PreviewOnly);
+        } else assert(!rc && p.check[i] == nx_wcn::BcmCheck::Ok);
+        if (phone && i != ACV && i != SH1) assert(p.link[i].y == BW::maxVote);
+    }
+    if (!phone) assert(p.link[SH0].y == 268 && p.link[MC0].y == 1073 && p.link[CE0].y == 536);
     assert(p.link[ACV].y == 8 && p.link[SH1].y == 1);
     return p;
 }
@@ -79,8 +88,7 @@ static void sparseLabels(Plan p) {
     BW b;
     BW::Baseline baseline{};
     for (auto &load : baseline.link) load = {0, 0};
-    // Same group membership and ordering as fixture(), with labels
-    // well outside the supported set for online resource transitions.
+    // Mutating IDs alone cannot turn an Ok record into PreviewOnly.
     for (auto &link : p.link) link.vcd = link.vcd == 1 ? 10 : link.vcd == 4 ? 13 : 255;
     assert(!b.preview(p));
     assert(b.count == 8 && b.domains == 3 && b.maxGroup == 3 && b.batches == 3);
@@ -100,6 +108,48 @@ static void sparseLabels(Plan p) {
     assert(!b.preview(p));
     assert(b.domains == 8 && b.commitMask == 0xff && b.endMask == 0x88);
     for (unsigned i = 0; i < LinkCount; ++i) assert(b.row[i].link == LinkCount - 1 - i);
+}
+
+static void boardHandover() {
+    using PC = ProxyChange;
+    Plan p = fixture(true);
+    p.xo = 3;
+    p.maximum[0] = 7;
+    p.maximum[1] = 4;
+    constexpr PC::State off{0, false}, both{BW::Both, true}, retained{BW::Scm, false};
+    PC::Peers other{};
+    PC change;
+    other.xo = 0; other.xoActiveOnly = 3; other.lcx = 3; other.lmx = 2;
+    assert(change.transition(p, off, both, other) == BW::UnknownBaseline);
+    empty(change.bandwidth);
+    for (auto &load : other.traffic.link) load = {0, 0};
+    other.traffic.link[LP0] = {5, 12};
+    other.traffic.link[MC0] = {9, 21};
+    assert(!change.transition(p, off, both, other));
+    const auto &b = change.bandwidth;
+    assert(change.changed == 6 && b.count == 8 && b.domains == 6 && b.batches == 3);
+    assert(b.commitMask == 0xf5 && b.endMask == 0xc4);
+    assert(!change.transition(p, both, retained, other));
+    assert(change.after.xo == 3 && change.after.lcx == 3 && change.after.lmx == 2);
+    assert(b.count == 4 && b.commitMask == 15 && b.endMask == 8);
+    assert(b.row[0].link == MC0 && b.row[0].x == 9 && b.row[0].y == BW::maxVote);
+    assert(b.row[2].link == LP0 && b.row[2].x == 5 && b.row[2].y == 12);
+    assert(b.row[3].link == ACV && b.row[3].y == 8);
+    assert(!change.transition(p, retained, off, other));
+    assert(b.count == 7 && b.commitMask == 0x75 && b.endMask == 0x44);
+    assert(b.row[0].link == MC0 && b.row[0].x == 9 && b.row[0].y == 21);
+    assert(b.row[6].link == ACV && !b.row[6].y);
+    for (unsigned i = 0; i < LinkCount; ++i) {
+        Plan bad = p;
+        bad.check[i] = nx_wcn::BcmCheck::Address;
+        assert(change.transition(bad, off, both, other) == BW::Invalid);
+        empty(b);
+        assert(!change.changed);
+        auto missing = other;
+        missing.traffic.link[i] = {};
+        assert(change.transition(p, both, off, missing) == BW::UnknownBaseline);
+        empty(b);
+    }
 }
 
 static void transitions(const Plan &p) {
@@ -254,6 +304,7 @@ int main() {
     const auto p = fixture();
     layouts(p);
     sparseLabels(p);
+    boardHandover();
     transitions(p);
     proxyChanges(p);
     grouping(p);

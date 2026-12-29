@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // NX729J fan tachometer. One input level cannot establish rotation or speed.
-// A read-only TLMM window is sufficient. No IRQ, pin or power changes.
+// Optional separate PM8550 LPG3 observer. No IRQ, pin or power changes.
 #pragma once
 #include <stdint.h>
+#if defined(NX729J_WCN) && NX729J_WCN
+#include "NxUsbObserver.h"
+#include "NxUsbSense.h"
+#endif
 #ifdef KERNEL
 #include <libkern/libkern.h>
 #include <sys/errno.h>
@@ -23,10 +27,107 @@ struct Pwm {
     unsigned ppid = 0, offset = 0, before = 0, after = 0;
     int enabled() const {
         if (!valid || ppid != 0x1eb || offset != 0x46 || before != after ||
-            (before & ~0x86u) || (before & 6u) == 6u) return -1;
+            (before & ~0xa6u) || (before & 6u) == 6u) return -1;
         return (before >> 7) & 1u;  // LPG output only, irrespective of fan supply
     }
 };
+
+// Linux v6.18 leds-qcom-lpg.c lpg_pwm_get_state. Report only programmed
+// values, never infer output at the pin, fan supply or RPM from them.
+struct Lpg {
+    enum : int { Absent=0, Ok=2, Layout=-1, Mapping=-2, Timeout=-3, Denied=-4,
+                 Identity=-5, Invalid=-6, Changed=-7, Busy=-8, Profile=-9 };
+    int state = Absent;
+    unsigned page = 0, reg = 0;
+    Pwm control{};
+    unsigned kind = 0, dutyBp = 0;
+    uint64_t periodNs = 0;
+    bool timing(unsigned clock, unsigned divider, unsigned value) {
+        const bool high = kind == 0x130c;
+        if (!high && kind != 0x130b) return false;
+        const unsigned source = clock & (high ? 7u : 3u);
+        if (!source || source > (high ? 4u : 3u) || (clock & ~(high ? 0x77u : 7u)) ||
+            (divider & ~0x67u)) return false;
+        const unsigned bits = high ? 8 + (clock >> 4) : (clock & 4) ? 9 : 6;
+        const unsigned limit = (1u << bits) - 1;
+        if (value > limit) return false;
+        constexpr unsigned rates[] = {0,1024,32768,19200000,76800000}, divs[] = {1,3,5,6};
+        const uint64_t ticks = uint64_t(limit) * divs[divider >> 5] * (1u << (divider & 7));
+        periodNs = (ticks * 1000000000ull + rates[source] - 1) / rates[source];
+        dutyBp = (10000u * value + limit/2) / limit;
+        return true;
+    }
+};
+
+#if defined(NX729J_WCN) && NX729J_WCN
+// PM8550@1, pm8350c_pwm_data channel index 3, no access to PWM_SYNC,
+// latches, IRQ status, LUT or test registers. Read the enable first.
+template<class Read>
+Lpg sampleLpg(const br_arbiter &arb, Read read) {
+    using namespace nx_usb::sense_detail;
+    nx_usb::ObserverGuard guard;
+    if (!guard.ready()) return {Lpg::Busy};
+    if (!layout(arb)) return {Lpg::Layout};
+    constexpr unsigned pages[] = {0x101, 0x1eb};
+    Channel ch[2]{};
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!ch[i].find(arb, pages[i]) || ch[i].owner == ~0u) return {Lpg::Mapping, pages[i]};
+    }
+    if (ch[0].apid == ch[1].apid) return {Lpg::Mapping};
+    Lpg error{}, result{};
+    auto byte = [&](unsigned i, uint8_t reg, uint8_t &v) {
+        error = {Lpg::Changed, pages[i], reg};
+        if (!layout(arb) || !ch[0].valid(arb) || !ch[1].valid(arb)) return false;
+        const int rc = read(ch[i].apid, reg, &v);
+        if (rc) {
+            if (rc == 1) guard.poison();
+            error.state = rc == 1 ? Lpg::Timeout : Lpg::Denied;
+            return false;
+        }
+        return layout(arb) && ch[0].valid(arb) && ch[1].valid(arb);
+    };
+    uint8_t fields[5]{};
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        for (unsigned i = 0; i < 2; ++i) {
+            uint8_t type = 0, sub = 0;
+            if (!byte(i, 4, type) || !byte(i, 5, sub)) return error;
+            const unsigned id = unsigned(type) << 8 | sub;
+            if (i == 0 ? id != 0x5149 : (id != 0x130b && id != 0x130c))
+                return {Lpg::Identity, pages[i], 4};
+            if (i) {
+                if (pass && result.kind != id) return {Lpg::Changed, pages[i], 5};
+                result.kind = id;
+            }
+        }
+        auto stable = [&](unsigned index, uint8_t offset) {
+            uint8_t value = 0;
+            if (!byte(1, offset, value) || (pass && fields[index] != value)) return false;
+            fields[index] = value;
+            return true;
+        };
+        if (!stable(0, 0x46)) return error;
+        Pwm control{true, pages[1], 0x46, fields[0], fields[0]};
+        if (control.enabled() < 0) return {Lpg::Invalid, pages[1], 0x46};
+        if ((fields[0] & 0x86u) == 0x84u) {
+            if (!stable(1, 0x41) || !stable(2, 0x42) || !stable(3, 0x44) || !stable(4, 0x45))
+                return error;
+            uint8_t end = 0;
+            if (!byte(1, 0x46, end) || end != fields[0]) return error;
+            if (!result.timing(fields[1], fields[2], fields[3] | (unsigned(fields[4]) << 8)))
+                return {Lpg::Invalid, pages[1], 0x41};
+        }
+        if (pass) result.control.after = fields[0];
+        else result.control = control;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        Channel end{};
+        if (!layout(arb) || !end.find(arb, pages[i]) || end.apid != ch[i].apid || !ch[i].valid(arb))
+            return {Lpg::Changed, pages[i]};
+    }
+    result.state = Lpg::Ok;
+    return result;
+}
+#endif
 
 enum class State { Invalid, Changed, Foreign, Mux, Output, Pull, Drive, Unknown, Ok };
 
@@ -79,7 +180,7 @@ struct Snapshot {
         return value == 0 ? "0" : value == 1 ? "1" : "na";
     }
 
-    int report(char *text, unsigned size, TachWindow tach = {}) const {
+    int report(char *text, unsigned size, TachWindow tach = {}, Lpg lpg = {}) const {
         if (!text || !size) return -EINVAL;
         text[0] = 0;
         const char *status;
@@ -100,9 +201,19 @@ struct Snapshot {
         char rpm[12] = "na";
         if (speed >= 0) snprintf(rpm, sizeof rpm, "%d", speed);
         // Keep both raw words. Masking to ten bits silently hid EGPIO ownership.
+        const int enabled = lpg.state == Lpg::Absent ? pwmEnabled :
+                            lpg.state == Lpg::Ok ? lpg.control.enabled() : -1;
         const int n = snprintf(text, size, "FAN st=%s cfg=%08x end=%08x level=%s pwm_en=%s rpm=%s",
-                               status, cfg, end, ready ? signal(level) : "na", signal(pwmEnabled), rpm);
-        if (n > 0 && unsigned(n) < size) return n;
+                               status, cfg, end, ready ? signal(level) : "na", signal(enabled), rpm);
+        if (n > 0 && unsigned(n) < size) {
+            if (lpg.state == Lpg::Absent) return n;
+            const int m = enabled == 1 && lpg.periodNs ?
+                snprintf(text+n, size-n, " lpg=2 kind=%04x duty_bp=%u period_ns=%llu", lpg.kind,
+                         lpg.dutyBp, (unsigned long long)lpg.periodNs) :
+                snprintf(text+n, size-n, " lpg=%d page=%03x reg=%02x duty_bp=na period_ns=na",
+                         lpg.state, lpg.page, lpg.reg);
+            if (m > 0 && unsigned(m) < size - n) return n+m;
+        }
         text[0] = 0;
         return -EOVERFLOW;
     }

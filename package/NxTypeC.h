@@ -34,6 +34,9 @@ struct Status {
     int failedApid = -1;
     uint32_t failedPpid = 0, failedStatus = 0;
     uint8_t failedReg = 0;
+    // A mismatched SM pair can still carry negative CC evidence.
+    // This is printed only, never a role, detach or power decision.
+    bool openHint = false;
 };
 
 // Linux v6.18 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c:47-59,
@@ -67,12 +70,6 @@ inline Status decode(const nx_usb::Sense &s, uint8_t src = 0) {
     if (s.misc & nx_usb::sense_detail::vconnOc) return r;
     if ((s.misc & detected) && (!s.sm || (s.sm & 0xc0))) return r;
     if (!(s.misc & source) && nx_usb::portSignal(s) != nx_usb::PortSignal::Sink5V) return r;
-    r.attach = Status::Attached;
-    r.cc = (s.misc & cc2) ? "cc2" : "cc1";
-    r.power = (s.misc & source) ? "source" : "sink";
-    // VBUS_DETECT is not a voltage measurement or authorization to source.
-    if (s.misc & detected) r.vbus = "present";
-    else if ((s.sm & 0xe0) == 0xc0) r.vbus = "absent";
     if (s.misc & source) {
         // Linux v6.18 qcom_pmic_typec_port.c:35-42,390-415. SRC_HIGH_BATT
         // is independent. Do not turn an accessory or ambiguous bits into Rd.
@@ -84,9 +81,21 @@ inline Status decode(const nx_usb::Sense &s, uint8_t src = 0) {
         case 1: r.peer = "audio"; break;
         case 16: r.peer = "debug"; break;
         }
+        // SNK_SRC_MODE is the PMIC mode, not evidence that a USB
+        // peripheral is present. Ra alone can be just the cable. Debug
+        // and audio have separate terminations. Keep their raw evidence,
+        // but do not infer a USB source or inspect the repeater for them.
+        const unsigned rd = src & ~0x20u;
+        if ((rd != 4 && rd != 8) || (s.sink & 0x7fu)) return r;
     } else {
         r.peer = s.sink == 8 ? "rp-default" : s.sink == 4 ? "rp-1p5" : "rp-3";
     }
+    r.attach = Status::Attached;
+    r.cc = (s.misc & cc2) ? "cc2" : "cc1";
+    r.power = (s.misc & source) ? "source" : "sink";
+    // VBUS_DETECT is not a voltage measurement or authorization to source.
+    if (s.misc & detected) r.vbus = "present";
+    else if ((s.sm & 0xe0) == 0xc0) r.vbus = "absent";
     return r;
 }
 
@@ -156,9 +165,13 @@ inline Status sample(const br_arbiter &arb, Read read) {
         r.state = -8;
         return r;
     }
+    unsigned sinkReads = 0;
+    bool noRp = true;
     auto observe = [&](int apid, uint8_t reg, uint8_t *value) {
         const int rc = read(apid, reg, value);
         if (rc == 1) guard.poison();
+        // The only 0x06 in sensePort is the already requested SNK_STATUS.
+        if (!rc && reg == 0x06) { ++sinkReads; noRp &= *value == 0; }
         return rc;
     };
     nx_usb::SenseChannels channels{};
@@ -168,7 +181,16 @@ inline Status sample(const br_arbiter &arb, Read read) {
     const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why, &failedPpid);
     auto result = decode(raw, src);
     result.failedPpid = failedPpid;
-    if (raw.state == -7) result.mismatch = why;
+    if (raw.state == -7) {
+        result.mismatch = why;
+        // NX729J open port observations 0xc2 <-> 0xc3 with MISC=0x82.
+        // Stop at the original mismatch, before the second closing MISC.
+        // No extra access or normalisation of raw status. A floating hub
+        // with no visible Rd can produce this same pattern.
+        result.openHint = why.smPair && sinkReads == 2 && noRp &&
+            why.miscEnd1 == 0x82 && why.miscStart2 == 0x82 &&
+            (why.before ^ why.after) == 1 && (why.before & ~1u) == 0xc2;
+    }
     if (result.attach == Status::Attached) inspectRepeater(result, arb, channels, observe);
     return result;
 }
@@ -209,6 +231,10 @@ inline void link(Status &r, bool valid, uint32_t ucsi, bool dpActive) {
     // allows a power sink acting as a data host, or the opposite swap.
     const unsigned mode = (ucsi >> 16) & 7u;
     if (!mode || mode > 5) return;
+    // Reject stale/conflicting explicit Type-C current indications.
+    // UCSI 1.x modes 4/5 describe Rp 1.5 A/3 A. A PD contract supersedes
+    // Rp, and a source reports Rd instead. Neither is checked as a sink.
+    if (!source && ((mode == 4 && r.raw.sink != 4) || (mode == 5 && r.raw.sink != 2))) return;
     const unsigned partner = ucsi >> 29;
     if (partner == 1 && (!source || mode == 3)) r.data = "device"; // DFP partner
     if ((partner == 2 || partner == 4) && (source || mode == 3)) r.data = "host"; // UFP or cable + UFP
@@ -318,9 +344,9 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
             // high mask is not a validated voltage or attachment sample.
             const unsigned changed = (m.before ^ m.after) & 0xe0u;
             extra = print(buf + n, room,
-                          " mismatch=sm untrusted=%02x/%02x sm_e0_xor=%02x sm_low_only=%u untrusted_misc=%02x/%02x",
+                          " mismatch=sm untrusted=%02x/%02x sm_e0_xor=%02x sm_low_only=%u untrusted_misc=%02x/%02x%s",
                           m.before, m.after, changed, unsigned(!changed && m.before != m.after),
-                          unsigned(m.miscEnd1), unsigned(m.miscStart2));
+                          unsigned(m.miscEnd1), unsigned(m.miscStart2), s.openHint ? " cc_open_hint=1" : "");
         } else if (m.field)
             extra = print(buf + n, room, " mismatch=%s untrusted=%02x/%02x", m.field, m.before, m.after);
         else

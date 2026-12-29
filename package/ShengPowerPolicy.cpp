@@ -28,7 +28,9 @@ volatile int32_t sheng_power_policy_stats[4];
 }
 
 namespace {
+#ifndef NX729J_POWER
 volatile uint32_t gUserModeOverride = 0u;
+#endif
 volatile uint32_t gUserModeValue = SHENG_PM_AUTO;
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -70,12 +72,16 @@ void applySetting(uint32_t bit, OSObject *val) {
         ? (__atomic_fetch_or(&sheng_pm_settings_mask, bit, __ATOMIC_ACQ_REL) | bit)
         : (__atomic_fetch_and(&sheng_pm_settings_mask, ~bit, __ATOMIC_ACQ_REL) & ~bit);
     if (bit == SHENG_PM_BIT_SILENT_RUNNING || bit == SHENG_PM_BIT_PRO_MODE) {
+#ifdef NX729J_POWER
+        sheng_power_policy_set_mode(sheng_power_effective_mode(SHENG_PM_AUTO, false, mask), 0);
+#else
         const bool userOverride = __atomic_load_n(&gUserModeOverride, __ATOMIC_ACQUIRE) != 0u;
         if (!userOverride) {
             const uint32_t userMode = __atomic_load_n(&gUserModeValue, __ATOMIC_ACQUIRE);
             const uint32_t next = sheng_power_effective_mode(userMode, false, mask);
             sheng_power_policy_set_mode(next, 0);
         }
+#endif
     }
 }
 
@@ -149,10 +155,31 @@ extern "C" void sheng_power_policy_set_mode(uint32_t mode, int from_userspace) {
     if (!sheng_power_mode_valid(mode)) return;
     if (from_userspace) {
         __atomic_store_n(&gUserModeValue, mode, __ATOMIC_RELEASE);
+#ifndef NX729J_POWER
         __atomic_store_n(&gUserModeOverride, 1u, __ATOMIC_RELEASE);
+#endif
         __atomic_fetch_add(&sheng_power_policy_stats[2], 1, __ATOMIC_RELAXED);
     }
+#ifdef NX729J_POWER
+    // Auto releases an explicit override and immediately follows the
+    // current IORegistry policy. A delayed callback must not undo a
+    // newer manual choice. Recompute after any racing mode change.
+    uint32_t prev = __atomic_load_n(&sheng_power_mode, __ATOMIC_ACQUIRE);
+    for (;;) {
+        const uint32_t user = __atomic_load_n(&gUserModeValue, __ATOMIC_ACQUIRE);
+        const uint32_t mask = __atomic_load_n(&sheng_pm_settings_mask, __ATOMIC_ACQUIRE);
+        mode = sheng_power_effective_mode(user, user != SHENG_PM_AUTO, mask);
+        if (!__atomic_compare_exchange_n(&sheng_power_mode, &prev, mode, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+        // A change of source (e.g. Auto -> manual Low while already low)
+        // can leave the old effective value equal to prev.
+        if (user == __atomic_load_n(&gUserModeValue, __ATOMIC_ACQUIRE) &&
+            (user || mask == __atomic_load_n(&sheng_pm_settings_mask, __ATOMIC_ACQUIRE))) break;
+        prev = mode;
+    }
+#else
     const uint32_t prev = __atomic_exchange_n(&sheng_power_mode, mode, __ATOMIC_ACQ_REL);
+#endif
     if (prev != mode) {
         IOLog("sheng pm policy: mode %u -> %u (%s)\n", prev, mode, from_userspace ? "userspace" : "pmsetting");
         if (sheng_backlight_policy_refresh) sheng_backlight_policy_refresh();

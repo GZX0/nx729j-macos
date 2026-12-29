@@ -32,6 +32,7 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxScpq.h"
+#include "NxFanSense.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"
 #include "NxWifiDma.h"
@@ -2483,9 +2484,15 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     return nx_port_live::format(text, capacity, port, snprintf);
 }
 
+static nx_scpq::InputCache nxInputCache{};
+extern "C" int nx_power_input_cached(void) {
+    return nxInputCache.read(pBootNs() / 1000000);
+}
+
 // Use only the same EE0 observer aperture as the Type-C reader, after
 // Wi-Fi and touch initialization. The charger remains firmware-owned.
 extern "C" int nx_charge_status(char *text, unsigned capacity) {
+    nxInputCache.clear();
     if (!text || capacity < 2) return -EINVAL;
     text[0] = 0;
     struct Setting { const char *key; char value; };
@@ -2512,11 +2519,42 @@ extern "C" int nx_charge_status(char *text, unsigned capacity) {
         });
         rc = snapshot.format(text, capacity, snprintf);
         if (rc < 0) rc = -EOVERFLOW;
+        else nxInputCache.update(snapshot, pBootNs() / 1000000);
     }
     release(observer);
     release(config);
     release(core);
     return rc;
+}
+
+// Called only from nx_fan_status under the manual probe lock. No PMIC
+// write-channel mapping or WLAN/charger action. The observer command
+// register is the sole writable MMIO target, exclusively for EXT_READL.
+extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
+    if (!out) return;
+    *out = {nx_fan::Lpg::Profile};
+    char adsp[3] = {};
+    if (!PE_parse_boot_arg_str("adsp", adsp, sizeof adsp) || adsp[0] != '0' || adsp[1]) return;
+    *out = {nx_fan::Lpg::Busy};
+    if (!__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_wcn_dma::ready() ||
+        !nx_touch_supply_ready()) return;
+    Window core{}, config{}, observer{};
+    constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
+    auto mapped = [](Window &w, uint64_t pa, unsigned size, IOOptionBits mode) {
+        return mapWindow(w, pa, size, mode) && w.map->getLength() >= size &&
+               !(reinterpret_cast<uintptr_t>(w.va) & 3u);
+    };
+    *out = {nx_fan::Lpg::Mapping};
+    if (mapped(core, kSpmiCore, 0x3000, ro) && mapped(config, kSpmiCnfg, 0x4000, ro) &&
+        mapped(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+        const br_arbiter arb{core.va, config.va, 0};
+        *out = nx_fan::sampleLpg(arb, [&](int apid, uint8_t reg, uint8_t *value) {
+            return br_read8(observer.va, &arb, apid, reg, value);
+        });
+    }
+    release(observer);
+    release(config);
+    release(core);
 }
 
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and

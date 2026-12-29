@@ -23,6 +23,7 @@
 #include "AppsSmmuLock.h"
 #include "WcnPower.h"
 #if defined(NX729J_WCN) && NX729J_WCN
+#include <libkern/libkern.h>
 #include "NxBtSession.h"
 #include "NxBtStorage.h"
 #else
@@ -35,6 +36,9 @@ extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
 extern "C" int armcpu_spi_mask(uint32_t,bool);
 extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
+#if defined(NX729J_WCN) && NX729J_WCN
+extern "C" volatile uint32_t native_wifi_mhi[16];
+#endif
 extern "C" {
 volatile uint64_t native_bluetooth_stats[32];
 uint8_t native_bluetooth_boot_rx[512];
@@ -283,7 +287,7 @@ int bootWithFirmware(qbt *core, const uint8_t address[6]) {
         nx_bt_storage_close(&s);
         return opened ? -opened : -EINVAL;
     }
-    const int result = qbt_boot(core, 3200000, address);
+    const int result = qbt_boot(core, nx_bt::Transport::baud, address);
     const bool complete = finishFirmware();
     if (nxFirmware.session.failure() != NxBtOk)
         printf("[bluetooth firmware] part=%u result=%d\n",
@@ -297,6 +301,32 @@ int firmware(void *,const char *name,const uint8_t **data,size_t *size) {
 void firmwarePut(void *,const uint8_t *data,size_t size){sheng_bt_firmware_release(const_cast<uint8_t *>(data),size);}
 #endif
 void log(void *,int level,const char *line){if(level<=3 || bt.log)printf("[bluetooth] %s\n",line);}
+#if defined(NX729J_WCN) && NX729J_WCN
+nx_bt::Transport::Source nxTransport(IORegistryEntry *node) {
+    using Transport = nx_bt::Transport;
+    if (SM8550_UART14_BASE != 0x898000 || SM8550_UART14_INTID != 461 + 32)
+        return Transport::Invalid;
+    // Retain each property until resolve() has finished with the byte views.
+    // A retained registry entry alone cannot pin a replaced property.
+    auto data = [](OSObject *property) -> Transport::Data {
+        OSData *p = property ? OSDynamicCast(OSData, property) : nullptr;
+        if (!p) return {};
+        return {p->getBytesNoCopy(), p->getLength()};
+    };
+    IORegistryEntry *wlan = IORegistryEntry::fromPath("/arm-io/wlan", gIODTPlane);
+    OSObject *const properties[] = {
+        wlan ? wlan->copyProperty("compatible") : nullptr,
+        node ? node->copyProperty("compatible") : nullptr,
+        node ? node->copyProperty("transport-encoding") : nullptr,
+        node ? node->copyProperty("transport-speed") : nullptr
+    };
+    const auto source = Transport::resolve(data(properties[0]), node != nullptr,
+        data(properties[1]), data(properties[2]), data(properties[3]));
+    for (auto *property : properties) if (property) property->release();
+    if (wlan) wlan->release();
+    return source;
+}
+#endif
 bool address() {
     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
     OSData *id=chosen?OSDynamicCast(OSData,chosen->getProperty("unique-chip-id")):nullptr;
@@ -312,21 +342,32 @@ bool address() {
         for(unsigned i=0;i<6;i++)bt.address[i]=(uint8_t)(hash>>(i*8));
         bt.address[0]=(bt.address[0]&0xfe)|2;
         IORegistryEntry *node=IORegistryEntry::fromPath("/arm-io/bluetooth",gIODTPlane);
+#if defined(NX729J_WCN) && NX729J_WCN
+        uint32_t wire=nx_bt::Transport::encoding,baud=nx_bt::Transport::baud;
+        const bool valid=nxTransport(node)!=nx_bt::Transport::Invalid;
+#else
         OSData *encoding=node?OSDynamicCast(OSData,node->getProperty("transport-encoding")):nullptr;
         OSData *speed=node?OSDynamicCast(OSData,node->getProperty("transport-speed")):nullptr;
         uint32_t wire=0,baud=0;
         if(encoding && encoding->getLength()==4)memcpy(&wire,encoding->getBytesNoCopy(),4);
         if(speed && speed->getLength()==4)memcpy(&baud,speed->getBytesNoCopy(),4);
-        if(node && wire==1 && baud==3200000) {
+        const bool valid=node && wire==1 && baud==3200000;
+#endif
+        if(valid) {
             published=chosen->setProperty("mac-address-bluetooth0",bt.address,6) &&
-                node->setProperty("local-mac-address",bt.address,6);
+                (!node || node->setProperty("local-mac-address",bt.address,6));
             if(published && !bt.radio) {
                 IOService *radio=new IOService;
                 if(radio && radio->init()) {
                     radio->setName("bluetooth");
                     published=radio->setProperty("device_type","bluetooth") &&
+#if defined(NX729J_WCN) && NX729J_WCN
+                        radio->setProperty("transport-encoding",&wire,sizeof wire) &&
+                        radio->setProperty("transport-speed",&baud,sizeof baud) &&
+#else
                         radio->setProperty("transport-encoding",encoding) &&
                         radio->setProperty("transport-speed",speed) &&
+#endif
                         radio->setProperty("local-mac-address",bt.address,6);
                     IOService *provider=IOService::getPlatform();
                     if(published && provider && radio->attach(provider)) {
@@ -697,13 +738,198 @@ int processSeen(struct proc *process,void *found) {
         IOSleep(2000);
     }
 }
+#if defined(NX729J_WCN) && NX729J_WCN && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+namespace {
+// A separate executor, not a Bluetooth power state. No MAC publication,
+// TTY, UART access, DMA, IRQ or WCN votes. Only after verifying all files,
+// inspect the five TLMM configuration words. Never read GPIO levels.
+struct NxBtPins {
+    enum State { Skipped, Unmapped, Invalid, Changed, Stable } state;
+    uint32_t cfg[5];
+    unsigned egpio, claimed, unknown;
+
+    template<class Read> void sample(Read read) {
+        constexpr unsigned pins[] = {76, 77, 78, 79, 81};
+        uint32_t first[5], second[5];
+        for (unsigned i = 0; i < 5; ++i) first[i] = read(pins[i]);
+        barrier();
+        for (unsigned i = 0; i < 5; ++i) second[i] = read(pins[i]);
+        for (unsigned i = 0; i < 5; ++i) {
+            if (first[i] != second[i]) { state = Changed; return; }
+            if (first[i] == UINT32_MAX) { state = Invalid; return; }
+        }
+        // Linux pinctrl-sm8550.c PINGROUP and msm_pinmux_set_mux.
+        // Only a shared pad with EGPIO_PRESENT and EGPIO_ENABLE set
+        // indicates a TLMM claim. Preserve every bit even if unfamiliar.
+        constexpr unsigned present = 1u << 11, enable = 1u << 12, strong = 1u << 13;
+        for (unsigned i = 0; i < 5; ++i) {
+            cfg[i] = first[i];
+            const unsigned share = first[i] & (present | enable);
+            // SM8550 bit 13 only makes sense with bias pull-up (bits 1:0 = 3).
+            if ((first[i] & ~(0x3ffu | present | enable | strong)) || share == enable ||
+                ((first[i] & strong) && (first[i] & 3u) != 3u))
+                unknown |= 1u << i;
+            else if (share == present) egpio |= 1u << i;
+            else if (share == (present | enable)) claimed |= 1u << i;
+        }
+        state = Stable;
+    }
+
+    void capture() {
+        // Same 16 KiB-aligned base as the wifi=1 observer. End at the
+        // last byte of GPIO81 CFG. GPIO80 (WLAN_EN) is never sampled.
+        constexpr unsigned stride = 0x1000, span = (81 - 76) * stride + sizeof(uint32_t);
+        state = Unmapped;
+        IODeviceMemory *memory = IODeviceMemory::withRange(0xf100000 + 76 * stride, span);
+        if (!memory) return;
+        IOMemoryMap *mapping = memory->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        memory->release();
+        if (!mapping) return;
+        const auto address = mapping->getVirtualAddress();
+        if (address && !(address & 3u) && mapping->getLength() >= span) {
+            const auto *base = reinterpret_cast<const volatile uint32_t *>(address);
+            sample([&](unsigned pin) { return base[(pin - 76) * stride / sizeof(uint32_t)]; });
+        }
+        mapping->release();
+    }
+
+    int format(char *text, unsigned size) const {
+        if (state != Stable)
+            return snprintf(text, size, " pins=%s", state == Skipped ? "skipped" :
+                state == Unmapped ? "unmapped" : state == Changed ? "changed" : "invalid");
+        return snprintf(text, size,
+            " pins=stable cfg76=%08x cfg77=%08x cfg78=%08x cfg79=%08x cfg81=%08x"
+            " egpio=%02x claimed=%02x unknown=%02x",
+            cfg[0], cfg[1], cfg[2], cfg[3], cfg[4], egpio, claimed, unknown);
+    }
+};
+
+struct NxBtAudit {
+    enum : uint32_t { Idle, Running, Done };
+    uint32_t state;
+    unsigned source, files;
+    int check, error;
+    NxBtPins pins;
+} nxAudit;
+
+// Private mount only. Bound further reads, never cancel an in-flight UFS
+// transaction. Keep the async thread off the sysctl and probe locks.
+struct NxBtBudget {
+    FatRead read;
+    void *context;
+    uint64_t deadline;
+    unsigned remaining;
+    bool expired;
+    static int limited(void *opaque, uint64_t offset, void *out, size_t bytes) {
+        auto &b = *static_cast<NxBtBudget *>(opaque);
+        if (!b.remaining || nowNs(nullptr) >= b.deadline) {
+            b.expired = true;
+            return EIO;
+        }
+        --b.remaining;
+        return b.read(b.context, offset, out, bytes);
+    }
+};
+
+bool nxBtReady() {
+    return native_gpu_addon_stage >= 1 && native_wifi_stats[0] == 17 &&
+           native_wifi_stats[15] == 0x110717cb && native_wifi_mhi[0] == 21 &&
+           sheng_wcn_power_owners() == (1u << SHENG_WCN_WLAN);
+}
+
+int nxBtVerify() {
+    if (!nxBtReady()) return EBUSY;
+    IORegistryEntry *node = IORegistryEntry::fromPath("/arm-io/bluetooth", gIODTPlane);
+    nxAudit.source = unsigned(nxTransport(node));
+    if (node) node->release();
+    if (nxAudit.source == nx_bt::Transport::Invalid) return ENODEV;
+    NxBtStorage storage{};
+    const uint64_t deadline = nowNs(nullptr) + 5000000000ULL;
+    int result = nx_bt_storage_open(&storage);
+    if (!result && (!storage.volume || !storage.volume->read)) result = EIO;
+    if (!result) {
+        auto &v = *storage.volume;
+        NxBtBudget budget{v.read, v.context, deadline, 2048, false};
+        v.read = NxBtBudget::limited;
+        v.context = &budget;
+        nxAudit.check = nx_bt_inventory(&v, storage.hash, storage.scratch, storage.capacity, &nxAudit.files);
+        v.read = budget.read;
+        v.context = budget.context;
+        if (budget.expired || nowNs(nullptr) >= deadline) result = ETIMEDOUT;
+        else if (nxAudit.check != NxBtOk) result = EIO;
+    }
+    nx_bt_storage_close(&storage);
+    return result;
+}
+
+void nxBtAudit(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "nx729j-bt-audit");
+    nxAudit.check = -1;
+    nxAudit.error = nxBtVerify();
+    if (!nxAudit.error && nxAudit.check == NxBtOk && nxAudit.files == 46 && nxBtReady())
+        nxAudit.pins.capture();
+    __atomic_store_n(&nxAudit.state, NxBtAudit::Done, __ATOMIC_RELEASE);
+    thread_terminate(current_thread());
+}
+}
+
+extern "C" int nx_bt_audit_snapshot(char *text, unsigned capacity) {
+    if (!text || capacity < 2) return -EINVAL;
+    text[0] = 0;
+    const auto state = __atomic_load_n(&nxAudit.state, __ATOMIC_ACQUIRE);
+    if (state == NxBtAudit::Idle) return -ENOENT;
+    // Once Done, the sole writer has published an immutable result.
+    const int n = state == NxBtAudit::Running ?
+        snprintf(text, capacity, "bt: state=running radio=untouched") :
+        snprintf(text, capacity, "bt: state=done transport=%u files=%u check=%d errno=%d radio=untouched",
+                 nxAudit.source, nxAudit.files, nxAudit.check, nxAudit.error);
+    if (n <= 0 || unsigned(n) >= capacity) return -EOVERFLOW;
+    if (state == NxBtAudit::Running) return n;
+    const int added = nxAudit.pins.format(text + n, capacity - unsigned(n));
+    if (added <= 0 || unsigned(added) >= capacity - unsigned(n)) {
+        text[0] = 0;
+        return -EOVERFLOW;
+    }
+    return n + added;
+}
+
+extern "C" int nx_bt_audit_status(char *text, unsigned capacity) {
+    if (!text || capacity < 256) return -EINVAL;
+    auto exact = [](const char *name, char digit) {
+        char buf[3] = {};
+        return PE_parse_boot_arg_str(name, buf, sizeof buf) && buf[0] == digit && !buf[1];
+    };
+    char radio[3] = {};
+    if ((PE_parse_boot_arg_str("bluetooth", radio, sizeof radio) && (radio[0] != '0' || radio[1])) ||
+        !exact("wifi", '5') || !exact("nx-wcn-power", '1') || !exact("nx-dma", '1') ||
+        !exact("adsp", '0') || !exact("platform-sleep", '0') || !exact("native-ufs-root", '1'))
+        return -ENOTSUP;
+    if (__atomic_load_n(&nxAudit.state, __ATOMIC_ACQUIRE) != NxBtAudit::Idle)
+        return nx_bt_audit_snapshot(text, capacity);
+    if (native_gpu_addon_stage < 1 || native_wifi_stats[0] != 17 || native_wifi_mhi[0] != 21)
+        return -EBUSY;
+    uint32_t idle = NxBtAudit::Idle;
+    if (__atomic_compare_exchange_n(&nxAudit.state, &idle, NxBtAudit::Running, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        thread_t thread = nullptr;
+        if (kernel_thread_start(nxBtAudit, nullptr, &thread) == KERN_SUCCESS)
+            thread_deallocate(thread);
+        else {
+            nxAudit.check = -1;
+            nxAudit.error = EAGAIN;
+            __atomic_store_n(&nxAudit.state, NxBtAudit::Done, __ATOMIC_RELEASE);
+        }
+    }
+    return nx_bt_audit_snapshot(text, capacity);
+}
+#endif
 extern "C" void sheng_bluetooth_probe(void) {
     unsigned enabled=0;
     if(!PE_parse_boot_argn("bluetooth",&enabled,sizeof(enabled)) || !enabled)return;
 #if defined(NX729J_WCN) && NX729J_WCN
     // No NX729J controller bring-up yet. Stop before publishing an address or
     // starting the sheng worker, which configures DMA before voting for power.
-    // Only the wifi=1 observer samples the UART pins, through TLMM.
+    // The manual audit reads TLMM configuration separately, after verification.
     native_bluetooth_stats[1]=(uint64_t)(int64_t)-ENOTSUP;
     native_bluetooth_stats[0]=3;
 #else

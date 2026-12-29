@@ -27,13 +27,17 @@ struct IOMemoryMap {
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
     void release() { assert(live); --live; }
 };
-static IOMemoryMap regs[2];
+static bool accessories;
+static IOMemoryMap regs[7];
+static constexpr uint64_t accessoryAddresses[] = {
+    0xf13e000,0xf13f000,0xf109000,0xf13d000,0xf108000,0xf13c000,0xf10e000
+};
 struct IODeviceMemory {
     unsigned i;
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
-        assert(!refs && opened < 2 && size == 0x100);
-        assert(pa == (opened ? 0xf155000 : 0xf111000));
+        assert(!refs && opened < (accessories ? 7u : 2u) && size == 0x100);
+        assert(pa == (accessories ? accessoryAddresses[opened] : (opened ? 0xf155000 : 0xf111000)));
         mem.i = opened++;
         ++refs;
         return &mem;
@@ -62,7 +66,7 @@ static void IOSleep(unsigned ms) {
 
 static void reset() {
     assert(!refs && !live);
-    asleep = badProfile = false;
+    asleep = badProfile = accessories = false;
     native_thermal_info[0] = opened = fail = shortMap = pauses = action = 0;
     memset(regs, 0, sizeof regs);
     regs[0].words[0] = regs[1].words[0] = 3;
@@ -72,7 +76,7 @@ static void reset() {
 // Reject even a read of an IRQ register or the data of a non-GPIO pin.
 struct Pin {
     static unsigned count, corruptAt;
-    static bool mux;
+    static uint32_t bad;
     bool first;
     bool open(uint64_t pa) {
         assert(pa == 0xf111000 || pa == 0xf155000);
@@ -80,20 +84,128 @@ struct Pin {
         return true;
     }
     uint32_t read(unsigned off) const {
-        const unsigned step = count++ % 6;
-        assert(first == !(step & 1) && off == (step == 2 || step == 3 ? 4u : 0u));
-        if (mux) {
+        const unsigned step = count++ % 10;
+        const bool a[] = {true,false,true,false,false,true,false,true,true,false};
+        assert(first == a[step] && off == (step % 4 >= 2 ? 4u : 0u));
+        if (bad) {
             assert(!off);
-            return first ? 3 : 7;
+            return first ? 3 : bad;
         }
         if (count == corruptAt) return off ? 1u - unsigned(first) : 0x43u;
         return off ? unsigned(first) : 3u;
     }
 };
 unsigned Pin::count, Pin::corruptAt;
-bool Pin::mux;
+uint32_t Pin::bad;
+
+// A window with no writes and a strict read log. Refuse even an
+// IN_OUT read and inject faults in every position of both passes.
+struct AccessPin {
+    static unsigned mapped, reads, invalidAt, changeAt;
+    unsigned index;
+    bool open(uint64_t pa) {
+        assert(mapped<7 && pa==accessoryAddresses[mapped]);
+        index=mapped++;
+        return true;
+    }
+    uint32_t read(unsigned offset) const {
+        assert(mapped==7 && !offset && reads<14 && index==(reads<7 ? reads : 13-reads));
+        ++reads;
+        if (invalidAt==reads) return ~0u;
+        return index | (changeAt==reads ? 0x80000000u : 0);
+    }
+};
+unsigned AccessPin::mapped, AccessPin::reads, AccessPin::invalidAt, AccessPin::changeAt;
+
+static void accessoryQuery() {
+    reset();
+    char text[512];
+    accessories=true;
+    assert(nx_accessory_status(nullptr,512)==-EINVAL && nx_accessory_status(text,1)==-EINVAL);
+    badProfile=true;
+    assert(nx_accessory_status(text,512)==-ENOTSUP && !*text && !opened);
+    badProfile=false;
+    asleep=true;
+    assert(nx_accessory_status(text,512)==-EBUSY && !*text && !opened);
+    asleep=false;
+    native_thermal_info[0]=1;
+    assert(nx_accessory_status(text,512)==-EBUSY && !*text && !opened);
+    for (unsigned i=1;i<=7;++i) {
+        reset(); accessories=true; fail=i;
+        assert(nx_accessory_status(text,512)==-EIO && !*text && opened==i && !live && !refs);
+        reset(); accessories=true; shortMap=i;
+        assert(nx_accessory_status(text,512)==-EIO && !*text && opened==i && !live && !refs);
+    }
+    reset(); accessories=true;
+    for (unsigned i=0;i<7;++i) regs[i].words[0]=0x80001800u+i;
+    const int n=nx_accessory_status(text,512);
+    assert(n>0 && n==int(strlen(text)) && !refs && !live && !pauses);
+    assert(!strcmp(text,"ACCESSORY st=stable gpio62=80001800 gpio63=80001801 gpio9=80001802 "
+                        "gpio61=80001803 gpio8=80001804 gpio60=80001805 gpio14=80001806 applied=0"));
+    reset(); accessories=true;
+    assert(nx_accessory_status(text,4)==-EOVERFLOW && !*text && !refs && !live);
+    auto run=[&](unsigned invalidAt,unsigned changeAt,unsigned busyAt) {
+        AccessPin::mapped=AccessPin::reads=0;
+        AccessPin::invalidAt=invalidAt; AccessPin::changeAt=changeAt;
+        return nx_game::accessoryStatus<AccessPin>(text,512,[&]() {
+            return AccessPin::reads==busyAt;
+        });
+    };
+    for (unsigned i=1;i<=14;++i) {
+        assert(run(i,0,15)==-EIO && !*text && AccessPin::reads==i);
+        assert(run(0,0,i)==-EBUSY && !*text && AccessPin::reads==i);
+        if (i>7) {
+            assert(run(0,i,15)>0 && AccessPin::reads==i && strstr(text,"st=changed") &&
+                   strstr(text,"after=8000000") && !strstr(text,"st=stable"));
+        }
+    }
+}
+
+static void triggers() {
+    using namespace nx_game;
+    static_assert(signedQ10(0xffffffff)==-1 && signedQ10(0x80000000)==-2097152 &&
+                  signedQ10(0x7fffffff)==2097151);
+    for (unsigned side=0;side<2;++side) {
+        const Route ref = side ? Route{0x98c000,0x13,63,0} : Route{0x880000,0x12,62,0};
+        assert(match(motor[side],side ? Route{0x990000,0x5a,8,60} : Route{0x994000,0x5a,9,61}));
+        assert(!match(motor[side],motor[1-side]));
+        unsigned calls=0, shortAt=0;
+        uint32_t values[]={0x20001f00,0x101,0x1234u<<10,0xfffff800,0x101,0x20001f00};
+        auto read = [&](Route dev, const uint8_t *index, uint8_t *out) {
+            const unsigned regs[]={0xff00,0x1a18,0x1a80,0x1a84,0x1a18,0xff00};
+            assert(calls<6 && match(dev,ref));
+            assert(regs[calls]==(unsigned(index[0])<<8|index[1]));
+            for (unsigned i=0;i<4;++i) out[i]=uint8_t(values[calls]>>(24-8*i));
+            return ++calls==shortAt ? 3 : 4;
+        };
+        assert(sampleShoulder(2,ref,read).state==Shoulder::Unavailable);
+        assert(sampleShoulder(side,shoulder[1-side],read).state==Shoulder::Unavailable);
+        assert(sampleShoulder(side,motor[side],read).state==Shoulder::Unavailable && !calls);
+        for (unsigned i=0;i<4;++i) {
+            calls=0;
+            values[1]=values[4]=(i&1)|((i&2)<<7);
+            auto result=sampleShoulder(side,ref,read);
+            assert(calls==6 && result.state==Shoulder::Ok && result.stage==(i>=2 ? 2 : i));
+            assert(result.baseline==0x1234 && result.diff==-2);
+        }
+        for (unsigned i=1;i<=6;++i) {
+            calls=0; shortAt=i;
+            assert(sampleShoulder(side,ref,read).state==Shoulder::Unavailable && calls==i);
+        }
+        calls=shortAt=0; values[1]=0;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Changed);
+        calls=0; values[1]=values[4]=~0u;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Invalid);
+        calls=0; values[5]=0;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==6);
+        calls=0; values[0]=0x001f0020;
+        assert(sampleShoulder(side,ref,read).state==Shoulder::Identity && calls==1);
+    }
+}
 
 int main() {
+    accessoryQuery();
+    triggers();
     char text[128];
     reset();
     assert(nx_game_status(nullptr,128) == -EINVAL && nx_game_status(text,1) == -EINVAL);
@@ -134,18 +246,27 @@ int main() {
     }
     reset();
     assert(nx_game_status(text,4) == -EOVERFLOW && !*text && !refs && !live);
-    for (unsigned cfg = 0; cfg < 2048; ++cfg)
-        assert(nx_game::input(cfg) == (!(cfg & 0x3cu) && cfg < 0x200u));
+    for (unsigned cfg = 0; cfg < 65536; ++cfg) {
+        const bool tlmm = ((cfg>>11)&3)==0 || ((cfg>>11)&3)==3;
+        const bool pull = !(cfg&8192) || (cfg&3)==3;
+        assert(nx_game::input(cfg) == (!(cfg & 0xc63cu) && tlmm && pull));
+    }
+    reset();
+    regs[0].words[0]=0x1803; regs[1].words[0]=0x39c3;
+    assert(nx_game_status(text,128)>0 && strstr(text,"st=ok pos=up") && strstr(text,"cfg17=1803 cfg85=39c3"));
     auto pause = [](unsigned ms) { assert(ms == 10); return true; };
-    Pin::mux = true;
-    assert(nx_game::sample<Pin>(pause).state == nx_game::State::Config && Pin::count == 2);
-    Pin::mux = false;
-    for (unsigned k = 0; k <= 36; ++k) {
+    const unsigned bad[]={7,0x803,0x1003,0x2001,0x1a03,0x80000003};
+    for (unsigned cfg : bad) {
+        Pin::count=0; Pin::bad=cfg;
+        assert(nx_game::sample<Pin>(pause).state == nx_game::State::Config && Pin::count == 2);
+    }
+    Pin::bad=0;
+    for (unsigned k = 0; k <= 60; ++k) {
         Pin::count = 0;
         Pin::corruptAt = k;
         const auto result = nx_game::sample<Pin>(pause);
         assert(result.state == (k ? nx_game::State::Changed : nx_game::State::Ok));
-        if (!k) assert(Pin::count == 36);
+        if (!k) assert(Pin::count == 60);
     }
     return 0;
 }

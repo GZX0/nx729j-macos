@@ -339,6 +339,9 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLF
             d_fp_calls);
 #endif
 
+// Only NX729J's phone build links the SCPQ cache. No boot argument or
+// missing sample may re-enable the tablet's hardware controls.
+extern int nx_power_input_cached(void) __attribute__((weak_import));
 // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_charger_diag`.
 extern volatile int32_t native_battery_stats[16] __attribute__((weak_import));
@@ -348,6 +351,7 @@ extern volatile int32_t native_charger_auth_stats[32] __attribute__((weak_import
 extern volatile int32_t native_charge_thermal_stats[16] __attribute__((weak_import));
 static int unixnu_charger_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   char text[1280];
   size_t at = 0;
 #pragma clang diagnostic push
@@ -893,6 +897,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_diag, CTLTYPE_STRING | CTLFLAG_RD | CTL
 extern int sheng_fp_status_text(char *, size_t) __attribute__((weak_import));
 static int unixnu_fingerprint SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!sheng_fp_status_text) return ENOTSUP;
   char text[256];
   const int n = sheng_fp_status_text(text, sizeof text);
@@ -948,6 +953,10 @@ extern int nx_adsp_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_game_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_pdc_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_charge_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_audio_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_bt_audit_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_bt_audit_snapshot(char *, unsigned) __attribute__((weak_import));
+extern int nx_accessory_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
@@ -1066,6 +1075,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_panel_off_park, CTLTYPE_INT | CTLFLAG_RW | C
 
 static int unixnu_disp_standby SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_display_standby_control) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1081,6 +1091,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_disp_standby, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 static int unixnu_panel_bias_sleep SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_panel_power_control) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1161,6 +1172,7 @@ extern size_t sheng_dp_format_report(char *out, size_t capacity) __attribute__((
 extern int sheng_dp_control(int set, int value) __attribute__((weak_import));
 static int unixnu_dp_status SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_dp_format_report) return ENOTSUP;
   const size_t capacity = 2048u;
   char *text = IOMallocData(capacity);
@@ -1176,6 +1188,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_dp_status, CTLTYPE_STRING | CTLFLAG_RD | CTL
 
 static int unixnu_dp_ctrl SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_dp_control) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1223,6 +1236,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_wifi_sleep_off, CTLTYPE_INT | CTLFLAG_RW | C
 
 static int unixnu_charge_limit SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_charge_limit_pct) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1240,6 +1254,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_charge_limit, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 static int unixnu_kb_backlight SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_kb_backlight_level) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1257,6 +1272,7 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_kb_backlight, CTLTYPE_INT | CTLFLAG_RW | CTL
 
 static int unixnu_led_mode SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   if (!&sheng_led_mode) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
@@ -1289,8 +1305,18 @@ static int unixnu_pm_settings SYSCTL_HANDLER_ARGS {
 #pragma clang diagnostic ignored "-Wformat-nonliteral"
   static const char f_pm[] BDE_DC =
       "mode=%u mask=0x%x charge_limit=%u kb_bl=%u led=%u ac=%u panel_off=%u sleep=%u stage=%d cb=%d\n";
-  const int n = snprintf(text, sizeof text, f_pm,
-                         mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+  int n;
+  if (nx_power_input_cached) {
+    static const char nx_pm[] BDE_DC =
+        "mode=%u mask=0x%x charge_limit=na kb_bl=na led=na ac=%s panel_off=%u sleep=%u stage=%d cb=%d\n";
+    const int input = nx_power_input_cached();
+    const uint32_t settings = (mask & ~SHENG_PM_BIT_AC_CONNECTED) |
+                              (input == 1 ? SHENG_PM_BIT_AC_CONNECTED : 0u);
+    n = snprintf(text, sizeof text, nx_pm, mode, settings, input == 1 ? "1" : input == 0 ? "0" : "na",
+                 panel_off, sleeping, stage, callbacks);
+  } else {
+    n = snprintf(text, sizeof text, f_pm, mode, mask, charge_limit, kb_bl, led, ac, panel_off, sleeping, stage, callbacks);
+  }
 #pragma clang diagnostic pop
   if (n <= 0) return ENOTSUP;
   const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
@@ -1301,6 +1327,7 @@ extern bool native_dpu_ubwc_ready(void) __attribute__((weak_import));
 
 static int unixnu_dpu_ubwc_scanout SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
+  if (nx_power_input_cached) return ENOTSUP;
   const bool ready = &native_dpu_ubwc_ready && native_dpu_ubwc_ready();
   int value = (ready && &native_dpu9_ubwc_mode)
       ? (int)__atomic_load_n(&native_dpu9_ubwc_mode, __ATOMIC_ACQUIRE)

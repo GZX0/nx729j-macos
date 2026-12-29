@@ -174,8 +174,291 @@ extern "C" int qbt_boot(qbt *core, uint32_t speed, const uint8_t address[6]) {
 static void checkBoot(qbt *core) { assert(boot(core) == -EAGAIN && releases == 1); }
 #endif
 
+#if NX729J_WCN
+// Compile the real macOS audit dispatch. Only the five CFG words are
+// available through a read-only TLMM mapping. No votes, TTY, IRQ or DMA.
+#define XNU_TARGET_OS_OSX 1
+using wait_result_t = int;
+using thread_t = void *;
+constexpr int SHENG_WCN_WLAN = 0, KERN_SUCCESS = 0, gIODTPlane = 0;
+static uint32_t native_wifi_stats[29], native_wifi_mhi[16];
+static uint64_t native_bluetooth_stats[32];
+static int native_gpu_addon_stage = 1;
+static unsigned requests, owners, btArg, terminated;
+static const char *radioArg;
+static bool validNode, radioNode, malformedSpeed, sleepEnabled;
+static bool threadFail, hold;
+static uint64_t nowNs(void *) { return 0; }
+// IOPlatformExpert's command uses the raw OSPtr API. copyProperty and
+// fromPath each hand the caller a reference, even on malformed nodes.
+static unsigned entries, references;
+struct OSObject {
+    bool isData;
+    void release() { assert(references); --references; }
+};
+struct OSData : OSObject {
+    const char *bytes;
+    unsigned length;
+    const void *getBytesNoCopy() const { assert(references); return bytes; }
+    unsigned getLength() const { assert(references); return length; }
+};
+struct IORegistryEntry {
+    bool radio;
+    static IORegistryEntry *fromPath(const char *path, int) {
+        static IORegistryEntry wlan{false}, bt{true};
+        const bool isBt = !strcmp(path, "/arm-io/bluetooth");
+        assert(isBt || !strcmp(path, "/arm-io/wlan"));
+        if (!(isBt ? radioNode : validNode)) return nullptr;
+        ++entries;
+        return isBt ? &bt : &wlan;
+    }
+    OSObject *copyProperty(const char *name) const {
+        static OSData wlan{{true}, "qcom,wcn7850", sizeof "qcom,wcn7850"};
+        static OSData bt{{true}, "qcom,wcn7850-bt", sizeof "qcom,wcn7850-bt"};
+        static OSData wire{{true}, "\x01\0\0\0", 4}, speed{{true}, "\0\xd4\x30\0", 4};
+        static OSObject bad{false};
+        ++references;
+        if (!strcmp(name, "compatible")) return radio ? &bt : &wlan;
+        assert(radio);
+        if (!strcmp(name, "transport-encoding")) return &wire;
+        assert(!strcmp(name, "transport-speed"));
+        return malformedSpeed ? &bad : &speed;
+    }
+    void release() { assert(entries); --entries; }
+};
+#define SM8550_UART14_BASE 0x00898000ULL
+#define SM8550_UART14_INTID 493u
+#define OSDynamicCast(T, input) ((input)->isData ? static_cast<T *>(input) : nullptr)
+#include "Transport.inc"
+#undef OSDynamicCast
+static unsigned sheng_wcn_power_owners() { return owners; }
+static void thread_set_thread_name(thread_t, const char *) {}
+static thread_t current_thread() { return &requests; }
+static void thread_terminate(thread_t);
+static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t) {
+    assert(!strcmp(name, "bluetooth"));
+    *out = btArg;
+    return true;
+}
+static bool PE_parse_boot_arg_str(const char *name, char *out, size_t size) {
+    assert(size == 3);
+    const char *s = !strcmp(name, "bluetooth") ? radioArg : !strcmp(name, "wifi") ? "5" :
+                    !strcmp(name, "adsp") ? "0" :
+                    !strcmp(name, "platform-sleep") && !sleepEnabled ? "0" : "1";
+    if (!s) return false;
+    memcpy(out, s, strlen(s) + 1);
+    return true;
+}
+static int kernel_thread_start(void (*fn)(void *, int), void *arg, thread_t *thread) {
+    ++requests;
+    if (threadFail) return -1;
+    *thread = &requests;
+    if (!hold) fn(arg, 0);
+    return KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { assert(t == &requests); }
+constexpr unsigned kIOMapAnywhere = 1, kIOMapInhibitCache = 2, kIOMapReadOnly = 4;
+static unsigned ranges, mapped, descReleased, mapReleased, fences;
+static bool verifiedAll, unstable;
+static unsigned mapFailure, drop;
+static uint32_t tlmm[0x5004 / 4];
+static void barrier() {
+    ++fences;
+    if (unstable) tlmm[0x2000 / 4] ^= 1u << 11;
+}
+struct IOMemoryMap {
+    uintptr_t getVirtualAddress() {
+        return mapFailure == 3 ? 0 : uintptr_t(tlmm) + (mapFailure == 4 ? 1 : 0);
+    }
+    size_t getLength() { return sizeof tlmm - (mapFailure == 5 ? 1 : 0); }
+    void release() { ++mapReleased; }
+};
+struct IODeviceMemory {
+    static IODeviceMemory *withRange(uint64_t base, size_t size) {
+        assert(base == 0xf14c000 && size == sizeof tlmm);
+        assert(verifiedAll && mounts == closes && !boots);
+        static IODeviceMemory memory;
+        ++ranges;
+        return mapFailure == 1 ? nullptr : &memory;
+    }
+    IOMemoryMap *map(unsigned flags) {
+        assert(flags == (kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly));
+        static IOMemoryMap mapping;
+        ++mapped;
+        return mapFailure == 2 ? nullptr : &mapping;
+    }
+    void release() { ++descReleased; }
+};
+// The full real FAT inventory is tested separately against bluetooth.img.
+static NxBtResult testInventory(FatVolume *v, NxBtSha256 hash, uint8_t *scratch,
+                                size_t capacity, unsigned *files) {
+    if (!verifiedAll) return nx_bt_inventory(v, hash, scratch, capacity, files);
+    *files = 46;
+    switch (drop) {
+    case 1: native_gpu_addon_stage = 0; break;
+    case 2: native_wifi_stats[0] = 0; break;
+    case 3: native_wifi_stats[15] = 0; break;
+    case 4: native_wifi_mhi[0] = 0; break;
+    case 5: owners = 3; break;
+    }
+    return NxBtOk;
+}
+#define nx_bt_inventory testInventory
+#include "Audit.inc"
+#undef nx_bt_inventory
+static void thread_terminate(thread_t t) {
+    assert(t == current_thread() && nxAudit.state == NxBtAudit::Done);
+    assert(mounts == closes && descReleased == mapped);
+    assert(!entries && !references);
+    ++terminated;
+}
+static void checkAudit() {
+    char out[512];
+    sheng_bluetooth_probe();
+    btArg = 1;
+    sheng_bluetooth_probe();
+    assert(!requests && (int64_t)native_bluetooth_stats[1] == -ENOTSUP);
+    assert(nx_bt_audit_snapshot(out, sizeof out) == -ENOENT);
+    radioArg = "1";
+    assert(nx_bt_audit_status(out, sizeof out) == -ENOTSUP);
+    radioArg = "00";
+    assert(nx_bt_audit_status(out, sizeof out) == -ENOTSUP);
+    radioArg = "0";
+    sleepEnabled = true;
+    assert(nx_bt_audit_status(out, sizeof out) == -ENOTSUP && !requests);
+    sleepEnabled = false;
+    assert(nx_bt_audit_status(out, sizeof out) == -EBUSY);
+    radioArg = nullptr;
+    native_wifi_stats[0] = 17;
+    native_wifi_stats[15] = 0x110717cb;
+    native_wifi_mhi[0] = 21;
+    assert(nx_bt_audit_status(out, 2) == -EINVAL && !requests);
+    hold = true;
+    assert(nx_bt_audit_status(out, sizeof out) > 0 && strstr(out, "state=running"));
+    assert(nx_bt_audit_status(out, sizeof out) > 0 && requests == 1);
+    assert(nx_bt_audit_snapshot(out, 2) == -EOVERFLOW);
+    nxBtAudit(nullptr, 0);
+    assert(nx_bt_audit_snapshot(out, sizeof out) > 0 && strstr(out, "state=done"));
+    assert(nxAudit.error == EBUSY && !mounts && nxAudit.check == -1 && terminated == 1);
+    hold = false;
+    auto reboot = [&](int error) {
+        nxAudit = {};
+        unsigned before = requests, exited = terminated;
+        assert(nx_bt_audit_status(out, sizeof out) > 0 && strstr(out, "state=done"));
+        assert(nx_bt_audit_status(out, sizeof out) > 0 && nxAudit.error == error);
+        assert(requests == before + 1 && terminated == exited + (threadFail ? 0u : 1u));
+    };
+    threadFail = true;
+    reboot(EAGAIN);
+    threadFail = false;
+    owners = 1;
+    reboot(ENODEV);
+    validNode = true;
+    radioNode = malformedSpeed = true;
+    reboot(ENODEV);
+    assert(!mounts && !nxAudit.source);
+    malformedSpeed = false;
+    scenario = Case::OpenError;
+    reboot(ENOMEM);
+    assert(nxAudit.source == nx_bt::Transport::Adt);
+    radioNode = false;
+    assert(mounts == 1 && closes == 1);
+    scenario = Case::Good;
+    reboot(EIO); // Fixture deliberately omits several aliases.
+    assert(nxAudit.source == nx_bt::Transport::Board);
+    assert(mounts == 2 && closes == 2 && !boots && nxAudit.files == 1 && nxAudit.check == NxBtReadError);
+    assert(mounted.read == unused && !mounted.context);
+    NxBtBudget budget{unused, nullptr, 1, 0, false};
+    assert(NxBtBudget::limited(&budget, 0, out, 1) == EIO && budget.expired);
+    budget = {unused, nullptr, 0, 1, false};
+    assert(NxBtBudget::limited(&budget, 0, out, 1) == EIO && budget.expired);
+    assert(!ranges && !fences && strstr(out, "pins=skipped"));
+    verifiedAll = true;
+    // A state change during UFS verification prevents any pin mapping.
+    for (drop = 1; drop <= 5; ++drop) {
+        reboot(0);
+        assert(strstr(out, "pins=skipped") && !ranges && !fences);
+        native_gpu_addon_stage = 1;
+        native_wifi_stats[0] = 17;
+        native_wifi_stats[15] = 0x110717cb;
+        native_wifi_mhi[0] = 21;
+        owners = 1;
+    }
+    drop = 0;
+    for (mapFailure = 1; mapFailure <= 5; ++mapFailure) {
+        reboot(0);
+        assert(strstr(out, "pins=unmapped") && !strstr(out, "cfg76="));
+    }
+    assert(ranges == 5 && mapped == 4 && descReleased == 4 && mapReleased == 3 && !fences);
+    mapFailure = 0;
+    for (auto &v : tlmm) v = UINT32_MAX; // Includes every IO word and WLAN_EN.
+    reboot(0);
+    assert(strstr(out, "pins=invalid") && !strstr(out, "cfg76="));
+    tlmm[0] = 0x801;
+    tlmm[0x1000 / 4] = 0x1805;
+    tlmm[0x2000 / 4] = 0x7;
+    tlmm[0x3000 / 4] = 0x80000004;
+    tlmm[0x5000 / 4] = 0x1000;
+    unstable = true;
+    reboot(0);
+    assert(strstr(out, "pins=changed") && !strstr(out, "cfg76="));
+    unstable = false;
+    tlmm[0x2000 / 4] = 0x7;
+    uint32_t original[sizeof tlmm / sizeof *tlmm];
+    memcpy(original, tlmm, sizeof tlmm);
+    reboot(0);
+    assert(strstr(out, "pins=stable cfg76=00000801 cfg77=00001805 cfg78=00000007 cfg79=80000004"
+                       " cfg81=00001000 egpio=01 claimed=02 unknown=18"));
+    assert(ranges == 8 && mapped == 7 && mapReleased == 6 && fences == 3);
+    assert(nx_bt_audit_snapshot(out, 128) == -EOVERFLOW && !out[0]);
+    assert(nx_bt_audit_snapshot(out, 256) > 0 && ranges == 8 && fences == 3);
+    assert(!memcmp(original, tlmm, sizeof tlmm));
+    for (unsigned change = 0; change <= 5; ++change) {
+        NxBtPins pins{};
+        unsigned calls = 0;
+        pins.sample([&](unsigned gpio) {
+            const unsigned index = calls++ % 5;
+            assert(gpio == (index < 4 ? 76 + index : 81));
+            return 0x1800u ^ (calls > 5 && index == change ? 1u << 12 : 0u);
+        });
+        assert(calls == 10);
+        if (change < 5) assert(pins.state == NxBtPins::Changed && !pins.claimed);
+        else assert(pins.state == NxBtPins::Stable && pins.claimed == 31);
+    }
+    for (unsigned share = 0; share < 4; ++share) {
+        for (unsigned pull = 0; pull < 4; ++pull) {
+            for (unsigned strong = 0; strong < 2; ++strong) {
+                const uint32_t config = (share << 11) | (strong << 13) | pull;
+                NxBtPins pins{};
+                pins.sample([&](unsigned) { return config; });
+                assert(pins.state == NxBtPins::Stable);
+                for (const auto word : pins.cfg) assert(word == config);
+                const bool invalid = share == 2 || (strong && pull != 3);
+                assert(pins.unknown == (invalid ? 31u : 0u));
+                assert(pins.claimed == (!invalid && share == 3 ? 31u : 0u));
+                assert(pins.egpio == (!invalid && share == 1 ? 31u : 0u));
+            }
+        }
+    }
+}
+#endif
+
 int main() {
 #if NX729J_WCN
+    checkAudit();
+    using T = nx_bt::Transport;
+    const T::Data wlan{"qcom,wcn7850", sizeof "qcom,wcn7850"};
+    const T::Data compat{"qcom,wcn7850-bt", sizeof "qcom,wcn7850-bt"};
+    const T::Data wire{"\x01\0\0\0", 4}, speed{"\0\xd4\x30\0", 4};
+    assert(T::resolve(wlan, false, {}, {}, {}) == T::Board);
+    assert(T::resolve(wlan, true, compat, wire, speed) == T::Adt);
+    assert(T::resolve(wlan, true, {}, {}, {}) == T::Invalid);
+    assert(T::resolve({}, false, {}, {}, {}) == T::Invalid);
+    assert(T::resolve({wlan.bytes, wlan.size - 1}, false, {}, {}, {}) == T::Invalid);
+    assert(T::resolve(compat, false, {}, {}, {}) == T::Invalid);
+    assert(T::resolve(wlan, true, wlan, wire, speed) == T::Invalid);
+    assert(T::resolve(wlan, true, compat, {wire.bytes, 3}, speed) == T::Invalid);
+    assert(T::resolve(wlan, true, compat, wire, wire) == T::Invalid);
     const unsigned inactive[] = {0, 1, 3, 1}, active[] = {4, 5, 7, 4};
 #else
     const unsigned inactive[] = {1, 1, 3, 3}, active[] = {5, 5, 7, 7};

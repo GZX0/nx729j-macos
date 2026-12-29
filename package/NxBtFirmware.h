@@ -35,6 +35,10 @@ NxBtResult nx_bt_select(const NxBtVersion *version, NxBtPart part, uint16_t boar
 NxBtResult nx_bt_read(FatVolume *volume, const NxBtVersion *version, NxBtPart part,
                       uint16_t board, NxBtSha256 sha256, uint8_t *scratch,
                       size_t capacity, size_t *verified);
+/* Verify the entire pinned A17 file set, never select a controller or BID.
+ * On error, *files counts the entries verified before the first failure. */
+NxBtResult nx_bt_inventory(FatVolume *volume, NxBtSha256 sha256, uint8_t *scratch,
+                           size_t capacity, unsigned *files);
 
 #ifdef __cplusplus
 }

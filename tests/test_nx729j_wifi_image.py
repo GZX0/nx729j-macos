@@ -41,6 +41,86 @@ def r5_source_menu():
 
 
 class WifiImage(unittest.TestCase):
+    def test_desktop_menu_and_hidden_hardware_defaults(self):
+        defaults = (b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 keyboard-lone=1 "
+                    b"board-clock=7 thermal=1 thermal-level=1 cpufreq-boost=1 boot-payload-release=1 "
+                    b"platform-sleep=1 thermal-ms=100 gpu-pool=0 exec-env=iconservicesagent:CI_ENABLE_MPS=0\0")
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        check = pack["check_daily_defaults"]
+        for keystore in (False, True):
+            for scroll in (False, True):
+                for slider in (False, True):
+                    with self.subTest(keystore=keystore, scroll=scroll, slider=slider):
+                        menu = pack["simple_r5_menu"](base, online=False, keystore=keystore,
+                                                     two_finger_scroll=scroll, control_center=slider)
+                        check(defaults, menu)
+                        check(defaults.replace(b"board-clock=7", b"board-clock=0"), menu)
+                        for key in (b"board-clock", b"thermal", b"thermal-level", b"platform-sleep",
+                                    b"boot-payload-release", b"cpufreq-boost"):
+                            with self.assertRaisesRegex(ValueError, key.decode()):
+                                check(defaults, menu.replace(key + b"=0 ", b""))
+        for scroll, slider, digest in (
+                (False, False, "0231bad5a9654008341a7edc883251723ece3ad3ee23bafc8c6f5c9395057af5"),
+                (False, True, "09c49487404ec097ae885b517513480ce29a4567cd4bb5c180c3279231c95a4b"),
+                (True, True, "32de05aa0860383b41329697460beeec39467fa7ccef9bbfb08da4d86103684d")):
+            menu = pack["simple_r5_menu"](base, online=False, keystore=True,
+                                          two_finger_scroll=scroll, control_center=slider)
+            check(defaults, menu)
+            self.assertEqual(pack["sha"](menu), digest)
+
+    def test_desktop_rejects_implicit_and_explicit_drivers(self):
+        defaults = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0"
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        menu = pack["simple_r5_menu"](base, online=False)
+        check = pack["check_daily_defaults"]
+        check(defaults + b" keyboard=0 dp=0 als=0 bluetooth=0\0", menu)
+        for key in (b"keyboard", b"keyboard-auth", b"backlight", b"fingerprint", b"bluetooth", b"awdl",
+                    b"touch", b"touch-hid", b"disp-standby", b"dp", b"dpu", b"dpu-vblank", b"dpu-ubwc",
+                    b"als", b"nx-acm", b"nx-acm-early", b"nx-acm-preflight", b"nx-lfw", b"nx-kiwi",
+                    b"nx-rails", b"nx-rsc-owner", b"nx-co", b"battery", b"nx-batt-ps", b"native-ufs-probe",
+                    b"charge-auth", b"charge-thermal", b"usb-sdp-ma", b"setup", b"adsp-fw", b"data-reset",
+                    b"passcode-reset", b"autoreset"):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(ValueError, key.decode()):
+                    check(defaults + b" " + key + b"=1\0", menu)
+                with self.assertRaisesRegex(ValueError, key.decode()):
+                    check(defaults + b"\0", menu.replace(b"usb=0", b"usb=0 " + key + b"=1"))
+        for bad in (b"nx-scroll=1", b"nx-bl=1", b"keyboard", b"=1", b"als=00",
+                    b"keyboard=0 keyboard=1", b"dp=0\tdp=1", b"gpu-pool=0"):
+            with self.subTest(arg=bad), self.assertRaises(ValueError):
+                check(defaults + b" " + bad + b"\0", menu)
+        for bad in (b"", defaults, (defaults + b"\0") * 2, defaults.replace(b"gpu-pool=0", b"gpu-pool=1") + b"\0"):
+            with self.assertRaises(ValueError):
+                check(bad, menu)
+        for token in (b"usb=0", b"cam=0", b"adsp=0", b"audio=0", b"cpufreq=0", b"thermal=0",
+                      b"nx-touch=2", b"buttons=2", b"nx-panel=4", b"wifi=5", b"nx-wcn-power=1",
+                      b"ethernet=1", b"nx-dma=1", b"data-persist=2", b"native-ufs-root=1"):
+            with self.subTest(arg=token), self.assertRaises(ValueError):
+                check(defaults + b"\0", menu.replace(b" " + token + b" ", b" " + token[:-1] + b"9 "))
+        for bad in (menu.replace(b"cam=0", b"cam=0 cam=1"), base, pack["simple_r5_menu"](base, online=True)):
+            with self.assertRaises(ValueError):
+                check(defaults + b"\0", bad)
+
+    def test_desktop_build_rejects_bad_fallback_before_replacing_files(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        build = pack["build"]
+        anchor = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "r5.img"
+            kernel = Path(folder) / "kernel"
+            source.write_bytes(b"mock")
+            kernel.write_bytes(b"nx-lfw\0" + anchor + b"keyboard=1\0")
+            noop = lambda *a, **kw: None
+            stubs = dict(R5_SHA=pack["sha"](b"mock"), WLAN_ADT_SHA=pack["sha"](b"tree"),
+                         repack=dict(PREFIX=0, read_image=lambda *a: (b"", b"", b"")),
+                         unpack=noop, tables=noop, fixed_payloads=noop,
+                         read_file=lambda raw, links, key: ([], base if key == pack["MENU"] else b"tree"),
+                         wifi_revision=lambda data: 5, check_r5_kernel=noop, check_ssh_kernel=noop,
+                         check_native_hidpi_kernel=noop, prepare_kernel=lambda raw, old, data, *a, **kw: data,
+                         replace_file=lambda *a: self.fail("unsafe arguments reached FAT replacement"))
+            with patch.dict(build.__globals__, **stubs), self.assertRaisesRegex(ValueError, "keyboard"):
+                build(source, kernel, simple_menu=True, ssh_on_boot=True, native_hidpi=True)
+
     def test_online_includes_xnu_fallback(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)
         online = pack["simple_r5_menu"](base, online=True)

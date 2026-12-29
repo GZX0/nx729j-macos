@@ -71,6 +71,8 @@ class BtFirmware(unittest.TestCase):
         api.nx_bt_select.argtypes = [c.POINTER(Version), c.c_int, c.c_uint16, c.POINTER(File)]
         api.nx_bt_host_read.argtypes = [READ_FAT, c.c_uint64, c.POINTER(Version), c.c_int, c.c_uint16,
                                          SHA256, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t)]
+        api.nx_bt_host_inventory.argtypes = [READ_FAT, c.c_uint64, SHA256, c.c_void_p, c.c_size_t,
+                                             c.POINTER(c.c_uint)]
 
     def parse(self, reply, expected=OK):
         v = Version(1, 2, 3, 4)
@@ -122,16 +124,24 @@ class BtFirmware(unittest.TestCase):
         for reply in (b"\0\x23\0\0\0", b"\0\x23\0\xff\xff"):
             self.board(reply, BOARD)
 
-    def verify(self, image, part, board, expected, capacity=220428):
+    def verify(self, image, part, board, expected, capacity=220428, inventory=None, fail_hash=0):
+        reads = 0
         @READ_FAT
         def read(_, at, out, size):
+            nonlocal reads
+            reads += 1
             if at + size > len(image):
                 return -1
             c.memmove(out, image[at:at + size], size)
             return 0
 
+        calls = 0
         @SHA256
         def sha256(data, size, digest):
+            nonlocal calls
+            calls += 1
+            if calls == fail_hash:
+                return -1
             c.memmove(digest, hashlib.sha256(c.string_at(data, size)).digest(), 32)
             return 0
 
@@ -141,6 +151,14 @@ class BtFirmware(unittest.TestCase):
         version = self.parse(version_reply())
         verified = c.c_size_t(999)
         scratch = c.create_string_buffer(capacity)
+        if inventory is not None:
+            count = c.c_uint(999)
+            self.assertEqual(self.api.nx_bt_host_inventory(read, partition, sha256, scratch, capacity, count),
+                             expected)
+            self.assertEqual(count.value, inventory)
+            self.assertEqual(calls, fail_hash or inventory)
+            self.assertLessEqual(reads, 2048)
+            return
         self.assertEqual(self.api.nx_bt_host_read(read, partition, version, part, board, sha256,
                                                    scratch, capacity, verified), expected)
         self.assertEqual(verified.value, self.choose(version, part, board).bytes if expected == OK else 0)
@@ -153,6 +171,7 @@ class BtFirmware(unittest.TestCase):
         self.verify(synthetic("hmtnv20.b14", data[:-1]), NVM, 0x14, SIZE)
         self.verify(synthetic("hmtnv20.b14", data), NVM, 0x14, SIZE, capacity=9083)
         self.verify(synthetic("hmtnv20.b14", data), NVM, 0x14, TLV)
+        self.verify(synthetic("hmtnv20.b14", data), None, None, READ, inventory=0)
         for offset, tag, length in ((4, 2, 6), (22, 17, 3), (37, 27, len(data) - 49)):
             struct.pack_into("<HH", data, offset, tag, length)
         self.verify(synthetic("hmtnv20.b14", data), NVM, 0x14, DIGEST)
@@ -176,6 +195,10 @@ class BtFirmware(unittest.TestCase):
         path = Path(source)
         self.assertLessEqual(path.stat().st_size, 128 << 20)
         image = path.read_bytes()
+        self.verify(image, None, None, OK, inventory=46)
+        self.verify(image, None, None, SIZE, capacity=220427, inventory=0)
+        for failure in (1, 3, 46):
+            self.verify(image, None, None, DIGEST, inventory=failure - 1, fail_hash=failure)
         self.verify(image, PATCH, 0, OK)
         ids = {int(alias.split(".b")[1], 16) for row in manifest["hmtnv20"]["groups"]
                for alias in row["aliases"] if not alias.endswith(".bin")}

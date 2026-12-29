@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#define NX729J_WCN 1
 #include "../package/NxFanSense.h"
 #include "../package/TouchBoard.h"
 #include <assert.h>
 #include <string.h>
 
 using namespace nx_fan;
+uint32_t nx_usb::ObserverGuard::state = 0;
 static_assert(tachAddress == TB_TLMM_BASE + 174u * TB_GPIO_STRIDE, "wrong TLMM pin");
 
 // This mock cannot write. Any extra read, including a status/IRQ read, fails.
@@ -47,7 +49,99 @@ static void check(Bus fixture, unsigned reads, const char *expectedText, Pwm pwm
     }
 }
 
+// No PMIC writer. Exact register and APID checks catch any extra access.
+struct Wire {
+    uint32_t core[0x3000/4]{}, cfg[0x4000/4]{};
+    br_arbiter arb{core,cfg,0};
+    unsigned calls=0, errorAt=99, mutateAt=99;
+    int error=2;
+    uint8_t bytes[20]{};
+    bool disabled=false;
+    Wire() {
+        core[0]=0x70000001; core[BR_FEATURES/4]=768;
+        core[BR_APID_MAP/4]=0x10100;
+        core[BR_APID_MAP/4+767]=0x1eb00;
+        const uint8_t pass[]={0x51,0x49,0x13,0x0c,0xa4,0x03,0x20,128,0,0xa4};
+        for (unsigned i=0; i<20; ++i) bytes[i]=pass[i%10];
+    }
+    Lpg run() {
+        calls=0;
+        return sampleLpg(arb,[&](int id, uint8_t offset, uint8_t *out){
+            nx_usb::ObserverGuard nested;
+            assert(!nested.ready());
+            constexpr unsigned offsets[]={4,5,4,5,0x46,0x41,0x42,0x44,0x45,0x46};
+            unsigned slot=calls%(disabled ? 5 : 10);
+            assert(calls < (disabled ? 10u : 20u) && offset==offsets[slot]);
+            assert(id==(slot<2 ? 0 : 767));
+            const unsigned n=calls++;
+            if (n==errorAt) return error;
+            if (n==mutateAt) cfg[BR_CNFG_OWNER/4+767]^=1;
+            *out=bytes[(disabled && n>=5) ? n+5 : n];
+            return 0;
+        });
+    }
+};
+
+static void checkLpg() {
+    Wire wire;
+    { nx_usb::ObserverGuard held;
+      assert(held.ready() && wire.run().state==Lpg::Busy && wire.calls==0); }
+    auto s=wire.run();
+    assert(s.state==Lpg::Ok && s.control.enabled()==1 && wire.calls==20);
+    assert(s.dutyBp==5020 && s.periodNs==39844);
+    char text[180];
+    const auto pin=decode(0x801,0,0x801);
+    int n=pin.report(text,sizeof text,{},s);
+    assert(n>0 && strstr(text,"level=na pwm_en=1 rpm=na lpg=2 kind=130c duty_bp=5020 period_ns=39844"));
+    assert(pin.report(text,n,{},s)==-EOVERFLOW && !*text);
+    wire.bytes[3]=wire.bytes[13]=0xb;
+    wire.bytes[5]=wire.bytes[15]=7;
+    s=wire.run();
+    assert(s.state==Lpg::Ok && s.dutyBp==2505);
+    wire.disabled=true;
+    wire.bytes[4]=wire.bytes[14]=4;
+    s=wire.run();
+    assert(s.state==Lpg::Ok && s.control.enabled()==0 && !s.periodNs && wire.calls==10);
+    assert(pin.report(text,sizeof text,{},s)>0 && strstr(text,"pwm_en=0") && strstr(text,"duty_bp=na"));
+    wire.bytes[14]=0x84;
+    assert(wire.run().state==Lpg::Changed && wire.calls==10);
+    for (unsigned i=0; i<20; ++i) {
+        Wire fail;
+        fail.errorAt=i;
+        auto denied=fail.run();
+        assert(denied.state==Lpg::Denied && fail.calls==i+1 && !denied.control.valid);
+        assert(pin.report(text,sizeof text,{},denied)>0 && strstr(text,"pwm_en=na") && strstr(text,"duty_bp=na"));
+        Wire changed;
+        changed.mutateAt=i;
+        assert(changed.run().state==Lpg::Changed && changed.calls==i+1);
+        Wire mismatch;
+        mismatch.bytes[i]^=1;
+        assert(mismatch.run().state<0);
+        if (i<4) assert(mismatch.calls<=4);
+    }
+    Wire absent;
+    absent.core[BR_APID_MAP/4]=0;
+    assert(absent.run().state==Lpg::Mapping && !absent.calls);
+    Wire duplicate;
+    duplicate.core[BR_APID_MAP/4+10]=0x1eb00;
+    assert(duplicate.run().state==Lpg::Mapping && !duplicate.calls);
+    Wire foreign;
+    foreign.arb.ee=1;
+    assert(foreign.run().state==Lpg::Layout && !foreign.calls);
+    for (unsigned i=4; i<9; ++i) {
+        Wire invalid;
+        invalid.bytes[i]=invalid.bytes[i+10]=0xff;
+        if (i==7) invalid.bytes[8]=invalid.bytes[18]=1;
+        assert(invalid.run().state==Lpg::Invalid);
+    }
+    Wire timeout;
+    timeout.errorAt=8; timeout.error=1;
+    assert(timeout.run().state==Lpg::Timeout && timeout.calls==9);
+    Wire retired;
+    assert(retired.run().state==Lpg::Busy && !retired.calls);
+}
 int main() {
+    checkLpg();
     assert((tb_pin_cfg(0, 7) | 3u) == expected);
     check({false, 0, 0, 0}, 0, nullptr);
     check({true, ~0u, 1, ~0u}, 1, nullptr);

@@ -149,8 +149,15 @@ bool mapWin(MmioWin &w, uint64_t pa, uint64_t size) {
 }
 
 uint32_t dpBootArgLevel() {
+#ifdef NX729J_PANEL
+    // The PMIC callbacks can run without sheng_dp_probe. Do not subscribe
+    // on behalf of the tablet FSA4480 driver on NX729J. The phone has its
+    // own passive Alt Mode and Type-C observers.
+    return 0;
+#else
     unsigned v = 0u;
     return (PE_parse_boot_argn("dp", &v, sizeof(v)) && v != 0u) ? (v > 3u ? 3u : v) : 0u;
+#endif
 }
 
 // ---- Board I2C: FSA4480 SBU AUX switch over shared i2c_hub_2 ----

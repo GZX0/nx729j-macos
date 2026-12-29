@@ -146,3 +146,24 @@ NxBtResult nx_bt_read(FatVolume *volume, const NxBtVersion *version, NxBtPart pa
     *verified = file.bytes;
     return NxBtOk;
 }
+
+NxBtResult nx_bt_inventory(FatVolume *volume, NxBtSha256 sha256, uint8_t *scratch,
+                           size_t capacity, unsigned *files) {
+    if (!files) return NxBtBadInput;
+    *files = 0;
+    // This is the manifest version, never passed to Session or qbt_boot.
+    const NxBtVersion manifest = {0x19, 0x40170200, 0x0200, 0};
+    size_t bytes = 0;
+    NxBtResult rc = nx_bt_read(volume, &manifest, NxBtPatch, 0, sha256, scratch, capacity, &bytes);
+    if (rc != NxBtOk) return rc;
+    ++*files;
+    for (size_t i = 0; i < sizeof nvms / sizeof nvms[0]; ++i) {
+        const A17Blob *nvm = &nvms[i];
+        for (size_t j = 0; j < sizeof nvm->boards / sizeof nvm->boards[0] && nvm->boards[j]; ++j) {
+            rc = nx_bt_read(volume, &manifest, NxBtNvm, nvm->boards[j], sha256, scratch, capacity, &bytes);
+            if (rc != NxBtOk) return rc;
+            ++*files;
+        }
+    }
+    return NxBtOk;
+}

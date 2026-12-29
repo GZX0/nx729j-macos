@@ -1,6 +1,20 @@
 # NX729J 风扇测速
 
-[NxFanSense.h](../package/NxFanSense.h) 仅读取 GPIO174 的配置、输入电平，再复核配置。两次配置相同且符合设备树的 GPIO 输入、上拉、16 mA 设置时，`level` 才有效。`pwm_en` 只接受调用方已核实的 PM8550 LPG 输出使能缓存，默认 `na`。没有供电、电机运行或转速结论，始终返回 `rpm=na`。已用[主机模拟测试](../tests/nx729j_fan_host.cpp)核对地址和访问顺序，尚无真机结果。
+在已刷的 `bd4cf97` 上，手动查询得到 `st=egpio cfg=00000801 end=00000801 level=na pwm_en=na rpm=na`。GPIO174 两次读数相同，归属位显示外部 EGPIO 控制。未切换归属，当前无法判定风扇是否转动。下述 LPG 读取尚未编译上机。
+
+[NxFanSense.h](../package/NxFanSense.h) 读取 GPIO174 的配置，在归属和配置符合要求时读取输入电平，再复核配置。早期实机记录的 `cfg=001` 只保留低十位，无法判断引脚归属。新版保留完整的 `cfg` 和 `end`。两次值一致且为 `000001c3` 或 `000019c3` 时，才确认 TLMM 输入、上拉、16 mA 设置并报告电平。两次配置不同、外部 EGPIO 控制、强上拉或其他未知配置均报告 `level=na`。参见 [SM8550 引脚定义](https://github.com/torvalds/linux/blob/v6.18/drivers/pinctrl/qcom/pinctrl-sm8550.c)和 [EGPIO 归属](https://github.com/torvalds/linux/blob/v6.18/drivers/pinctrl/qcom/pinctrl-msm.c)。
+
+## PM8550 风扇 PWM
+
+后续源码在[已有手动入口](../package/NxTsens.h)接入[独立观察通道](../package/WifiProbe.cpp)。仅在 ADSP 关闭、无线和触摸初始化完成、系统处于允许的开机配置时运行。使用 EE0 共用互斥，在 observer 命令寄存器发出逐字节 EXT_READL 请求，不映射 PMIC 写通道。读缓存不会重新采样。
+
+1. 按 [PM8550 设备树](https://github.com/torvalds/linux/blob/v6.18/arch/arm64/boot/dts/qcom/pm8550.dtsi)、[型号表](https://github.com/torvalds/linux/blob/v6.18/drivers/soc/qcom/socinfo.c)和本地 BOOT.MXF.2.5.1 的 `hw_module_type.h`，验证 SID 1 的 REVID 为 `5149`，LPG3 为 `130b` 或 `130c`。其他型号在读取控制字前停止。
+2. 只读 `0xeb46`。位 7 表示控制器输出使能。仅当选择直接 PWM 且输出已启用时，读取 `0xeb41/42/44/45`，再核对使能。按 [Linux 的 lpg_pwm_get_state](https://github.com/torvalds/linux/blob/v6.18/drivers/leds/rgb/leds-qcom-lpg.c#L1258-L1312)计算配置周期和占空比。同步、测试、锁存、清除和中断寄存器均不访问。
+3. 两轮完整读取一致且通道和归属不变时，`lpg=2`。输出停用或使用其他波形源时，时序字段为 `na`。直接 PWM 的 `duty_bp` 为万分比，`period_ns` 为纳秒。二者均为寄存器配置，无法证明引脚输出、电机供电或实际转速。
+
+失败时 `pwm_en`、`duty_bp` 和 `period_ns` 均为 `na`。状态 −1 到 −9 依次表示布局不符、映射失败、超时、访问失败、型号不符、参数无效、读取变化、通道忙、启动配置不匹配。超时后与 USB 和充电查询共用的观察通道会停用至重启，避免迟到的应答污染下一次采样。已通过[主机模拟](../tests/nx729j_fan_host.cpp)，待新版镜像真机验证。
+
+## 硬件依据
 
 | 离线依据 | 结论 |
 | --- | --- |
@@ -11,6 +25,6 @@
 `soc_fan.ko` 在 500 ms 内计下降沿，`fan_speed_show` 把计数乘 40，等效每转 3 脉冲，并在高档位修正显示值。低速检查还可能重新上电。两套换算有冲突，须先校准每转脉冲数。当前没有接管共享中断、清除锁存位、改引脚或操作电源。单次电平和毫秒级轮询均无法可靠测速。
 
 
-待合并内核上，`sudo sh scripts/nx729j-hardware.sh fan` 通过 `kern.nxprobe=4` 触发一次只读观察。之后用 `sysctl -n kern.nxfan` 查看缓存。若系统休眠、启动参数不匹配或已有温控服务占用，采样会被拒绝。下一步需要独立的边沿计数和已知转速基准，验证休眠恢复及停转检测后再接调速。
+待合并内核上，`sudo sh scripts/nx729j-hardware.sh fan` 通过 `kern.nxprobe=4` 触发一次只读观察。之后用 `sysctl -n kern.nxfan` 查看缓存。若系统休眠、启动参数不匹配或已有温控服务占用，采样会被拒绝。已加入两脉冲的模拟换算，要求完整连续计数、已校准的每转脉冲数和转速上限。实机缺少独立边沿计数和校准，保持 `rpm=na`。
 
 模块核对依据为本地新版 ROM 的 `soc_fan.ko`，SHA-256 为 `13c49fab805867670e80bfc2209c5f902dc1a250680719330e7ec234ea5d806c`。

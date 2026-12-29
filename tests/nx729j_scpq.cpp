@@ -172,13 +172,19 @@ void decode() {
                 s.usb = uint8_t(u);
                 const bool usb = valid && (d == 0xe2 || d == 0xe6) && (u & 15) == 1;
                 const bool battery = !valid && (d == 1 || d == 5 || d == 9 || d == 13) &&
-                    (!(u & 15) || (u & 31) == 4);
+                    ((u & 31) == 0 || (u & 31) == 4);
                 assert(is(s.path(), usb ? "usb" : battery ? "battery" : "unknown"));
             }
         }
     }
     // NX729J PC -> unplugged -> PC observations. Disabled doesn't imply
     // anything about the path. UV alone cannot choose a power source.
+    nx_scpq::InputCache input;
+    assert(input.read(0) == -1);
+    s.chgr = 7; s.dcdc = 1; s.usb = 0;
+    input.update(s, 10); assert(input.read(10) == 0);
+    s.usb = 0x10;
+    input.update(s, 11); assert(input.read(11) == -1);
     for (int i=0; i<3; ++i) {
         Bus wire;
         const uint8_t pc[] = {0x87,0,5,0xe2,0x11}, unplugged[] = {7,0x20,5,1,4};
@@ -186,6 +192,20 @@ void decode() {
             wire.values[8+j] = wire.values[8+j+count] = (i==1 ? unplugged : pc)[j];
         auto seen = wire.run();
         assert(is(seen.phase(), "disabled") && is(seen.path(), i==1 ? "battery" : "usb"));
+        const uint64_t t = (1ull << 34) + i * 5000;
+        input.update(seen, t);
+        assert(input.read(t-1) == -1 && input.read(t) == (i != 1));
+        assert(input.read(t+3999) == (i != 1) && input.read(t+4000) == -1);
+        input.update({}, t+1);
+        assert(input.read(t+1) == -1);
+        input.update(seen, t);
+        input.clear();
+        assert(input.read(t) == -1);
+        input.update(seen, UINT64_MAX);
+        assert(input.read(UINT64_MAX) == -1);
+        seen.usb = 0xff;
+        input.update(seen, t);
+        assert(input.read(t) == -1);
     }
     s.state = -1;
     s.chgr = 0x83;

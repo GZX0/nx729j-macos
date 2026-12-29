@@ -544,7 +544,9 @@ void native_legacy_display_probe(void) {
     native_legacy_stage=1;void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if(!handle){native_legacy_display_checkpoint();return;}
     native_legacy_display_static_init();
+#ifndef NX729J_PANEL
     {unsigned dpLvl=0;if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u && &sheng_external_display_static_init)sheng_external_display_static_init();}
+#endif
     native_gop_presenter_static_init();native_legacy_meta_status=OSMetaClass::postModLoad(handle);
     if(native_legacy_meta_status){native_legacy_display_checkpoint();return;}
     PE_Video video={};native_legacy_stage=2;
@@ -594,6 +596,9 @@ extern "C" void sheng_devauth_probe(void) __attribute__((weak_import));   // mac
 #endif
 extern "C" void sheng_keyboard_probe(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_probe(void) __attribute__((weak_import));
+#ifdef NX729J_PANEL
+extern "C" void sheng_power_policy_probe(void) __attribute__((weak_import));
+#endif
 extern "C" void sheng_fingerprint_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu9_backend_probe(void) __attribute__((weak_import));
 extern "C" void sheng_dpu_probe(void);
@@ -734,7 +739,9 @@ void native_legacy_display_late_probe(void) {
     if (sheng_gpu_pool_probe) sheng_gpu_pool_probe();
     sheng_gpu_power_probe();
     if (sheng_video_probe) sheng_video_probe();
+#ifndef NX729J_PANEL
     if (sheng_camera_probe) sheng_camera_probe();
+#endif
     native_touch_probe();
     sheng_wifi_probe();
     if (sheng_bluetooth_probe) sheng_bluetooth_probe();
@@ -743,20 +750,37 @@ void native_legacy_display_late_probe(void) {
     if (sheng_ethernet_probe) sheng_ethernet_probe();
 #endif
     sheng_adsp_probe();
+#ifndef NX729J_PANEL
     if (sheng_dp_probe) sheng_dp_probe();
+#endif
     sheng_battery_probe();
     sheng_audio_probe();
+#ifndef NX729J_PANEL
+    // NX729J starts its own observer from NxTouchMouseStart after HID
+    // attaches. Never arm the tablet's PMIC/PDC IRQ path on this phone.
     sheng_buttons_probe();
+#endif
     sheng_backlight_probe();
+#ifdef NX729J_PANEL
+    // Preserve the shared IOPM policy. The tablet sleep entry starts its
+    // PM8550 privacy LED worker even with platform-sleep=0. NX729J has
+    // AW22127 RGB, no WN8030 keyboard cover and no matching lid wake GPIO.
+    // Fingerprint, camera and dual-DSI bias sequencing are board-specific.
+    if (sheng_power_policy_probe) sheng_power_policy_probe();
+#else
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (sheng_devauth_probe) sheng_devauth_probe();
 #endif
     if (sheng_keyboard_probe) sheng_keyboard_probe();
     if (sheng_sleep_probe) sheng_sleep_probe();
     if (sheng_fingerprint_probe) sheng_fingerprint_probe();
+#endif
+#ifndef NX729J_PANEL
+    // Both sheng DPU paths assume two scanout pipes and tablet timing.
     if (sheng_dpu9_backend_probe) sheng_dpu9_backend_probe();
     sheng_dpu_probe();
     if (sheng_display_standby_probe) sheng_display_standby_probe();
+#endif
     native_hid_input_probe();
     IOService *display=pendingLegacyDisplay;if(!display){native_legacy_display_checkpoint();return;}pendingLegacyDisplay=nullptr;
     native_legacy_surface_status=OSKextLoadKextWithIdentifier("com.apple.iokit.IOSurface");
@@ -845,10 +869,12 @@ void native_legacy_display_late_probe(void) {
                             }
                         }
                         finishUnitScalePolicy(true);
+#ifndef NX729J_PANEL
                         {
                             unsigned dpLvl=0;
                             if(PE_parse_boot_argn("dp",&dpLvl,sizeof dpLvl) && dpLvl>=3u)(void)sheng_ext_display_attach();
                         }
+#endif
                         OSSafeReleaseNULL(displayTreeParent);
                         native_legacy_display_checkpoint();return;
                     }

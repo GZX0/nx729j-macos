@@ -52,6 +52,33 @@ static int (*nx_adsp_status)(char *, unsigned);
 static int (*nx_game_status)(char *, unsigned);
 static int (*nx_pdc_status)(char *, unsigned);
 static int (*nx_charge_status)(char *, unsigned);
+static int (*nx_audio_status)(char *, unsigned);
+static int (*nx_bt_audit_status)(char *, unsigned);
+static int (*nx_bt_audit_snapshot)(char *, unsigned);
+static int (*nx_accessory_status)(char *, unsigned);
+static unsigned accessoryReads;
+static int accessory(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++accessoryReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"ACCESSORY",9); return 9;
+}
+static unsigned btReads, btDone;
+static int bt_status(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++btReads;
+    memcpy(s,"busy",4); return 4;
+}
+static int bt_snapshot(char *s, unsigned cap) {
+    assert(cap==512);
+    if (!btReads) return -ENOENT;
+    if (shortReport) return shortReport;
+    memcpy(s,btDone ? "done" : "busy",4); return 4;
+}
+static unsigned audioReads;
+static int audio(char *s, unsigned cap) {
+    assert(!uid && cap==512); ++audioReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"AUDIO",5); return 5;
+}
 static unsigned chargeReads;
 static int charge(char *s, unsigned cap) {
     assert(!uid && cap==512); ++chargeReads;
@@ -162,8 +189,53 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=9;
+    value=12;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=11;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_accessory_status=accessory;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxaccessory,&read)==ENOENT && !accessoryReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !accessoryReads && run(nxaccessory,&write)==EPERM);
+    assert(!run(nxprobe,&write) && accessoryReads==1 && !btReads && !gameReads);
+    uid=501;
+    assert(!run(nxaccessory,&read) && !strcmp(output,"ACCESSORY") && accessoryReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxaccessory,&read)==ENOENT && accessoryReads==2);
+    shortReport=0;
+    value=10;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbt,&read)==ENOTSUP);
+    nx_bt_audit_snapshot=bt_snapshot;
+    nx_bt_audit_status=bt_status;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxbt,&read)==ENOENT && !btReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !btReads && run(nxbt,&write)==EPERM);
+    assert(!run(nxprobe,&write) && btReads==1 && !audioReads && !chargeReads);
+    uid=501;
+    assert(!run(nxbt,&read) && !strcmp(output,"busy") && btReads==1);
+    btDone=1;
+    assert(!run(nxbt,&read) && !strcmp(output,"done") && btReads==1);
+    shortReport=512;
+    assert(run(nxbt,&read)==EOVERFLOW && btReads==1);
+    uid=0;
+    shortReport=0;
+    value=9;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_audio_status=audio;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxaudio,&read)==ENOENT && !audioReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !audioReads && run(nxaudio,&write)==EPERM);
+    assert(!run(nxprobe,&write) && audioReads==1 && !chargeReads && !adspReads);
+    uid=501;
+    assert(!run(nxaudio,&read) && !strcmp(output,"AUDIO") && audioReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxaudio,&read)==ENOENT && audioReads==2);
+    shortReport=0;
     value=8;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_charge_status=charge;

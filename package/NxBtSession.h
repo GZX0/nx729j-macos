@@ -9,6 +9,35 @@
 #endif
 
 namespace nx_bt {
+// NX729J UART14 / QUP2 SE6. The shipped Apple DT lists WLAN only.
+// Do not substitute defaults for a present but malformed Bluetooth node.
+struct Transport {
+    static constexpr uint32_t encoding = 1, baud = 3200000;
+    enum Source { Invalid, Adt, Board };
+    struct Data {
+        const void *bytes;
+        size_t size;
+        bool exact(const char *value, size_t length) const {
+            if (!bytes || size != length) return false;
+            for (size_t i = 0; i < length; ++i)
+                if (static_cast<const char *>(bytes)[i] != value[i]) return false;
+            return true;
+        }
+        bool word(uint32_t value) const {
+            if (!bytes || size != 4) return false;
+            for (size_t i = 0; i < 4; ++i)
+                if (static_cast<const uint8_t *>(bytes)[i] != uint8_t(value >> (8*i))) return false;
+            return true;
+        }
+    };
+    static Source resolve(Data wlan, bool hasNode, Data compatible, Data wire, Data speed) {
+        if (!wlan.exact("qcom,wcn7850", sizeof "qcom,wcn7850")) return Invalid;
+        if (!hasNode) return Board;
+        return compatible.exact("qcom,wcn7850-bt", sizeof "qcom,wcn7850-bt") &&
+               wire.word(encoding) && speed.word(baud) ? Adt : Invalid;
+    }
+};
+
 // One QcaBluetooth executor, one begin()/end() pair around each qbt_boot().
 // Supply this as the qbt_platform context and keep the mounted Bluetooth FAT
 // volume and scratch alive through end(). No UART, power or partition setup.

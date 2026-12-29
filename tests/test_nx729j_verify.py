@@ -1,0 +1,63 @@
+"""One SSH snapshot must remain unprivileged, read-only and bounded."""
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SH = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
+MOCK = r"""
+uname() { echo Darwin; }
+id() { echo 501; }
+sysctl() {
+    [ "$1" = -n ] && [ "$#" = 2 ] || { echo forbidden; exit 98; }
+    case "$2" in
+        kern.rm8) echo "$board"; echo private ;;
+        kern.wcn) echo "dma=2 st=17 ep=110717cb bar=4 mhi=21 nw=4 err=0 scans=3 bss=8 frames=800"; echo private ;;
+        kern.nxinput) printf 'touch err=0\nkeys err=0\ndisplay off=1\npower down=3 up=3\nprivate\n' ;;
+        kern.nxbat) echo "phase=0 percent=-1 usb=-1 details=0" ;;
+        kern.nxpanel) echo 'DSI0 gate=ready stopped=0 rc=16 verified=1735 writes=25 cmd=private phase=admit fired=0 retries=24' ;;
+        kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched'; echo private ;;
+        *) return 1 ;;
+    esac
+}
+ioreg() {
+    case "$*" in
+        *AppleARMBacklight*-l) printf '"NXPanelError" = 16\n"NXPanelDeferrals" = 2\n"Serial" = "private"\n' ;;
+        *AppleARMBacklight*) echo '  +-o AppleARMBacklight  <class Test, id 1>' ;;
+        *IOAudioDevice*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+pmset() { printf 'displaysleep 10\nprivate\n'; }
+launchctl() { [ "$*" = "print gui/501/local.nx729j.displaykey" ] || exit 98; printf 'state = running\nprivate\n'; }
+"""
+
+
+@unittest.skipUnless(SH, "requires POSIX shell")
+class Snapshot(unittest.TestCase):
+    def run_fixture(self, board, *args):
+        script = (ROOT / "scripts/nx729j-verify.sh").read_text(encoding="utf-8")
+        self.assertNotRegex(script, r"\bsudo\b|sysctl\s+-w|kern\.nxprobe|kickstart")
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+            f = Path(tmp) / "capture.sh"
+            f.write_bytes((MOCK + script).encode())
+            return subprocess.run([SH, str(f), *args], capture_output=True, text=True, timeout=20,
+                                  env=dict(os.environ, board=board))
+
+    def test_cached_only(self):
+        p = self.run_fixture("NX729J data writes=9 errors=0 read_errors=0")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        for part in ("wcn dma=2", "percent=-1", "displaysleep_min=10", "displaykey=running",
+                     "nodes AppleARMBacklight 1", "nodes IOAudioDevice unavailable", "nodes NxPowerSource 0",
+                     'panel "NXPanelDeferrals" 2', 'panel "NXPanelError" 16', "cached nxbt bt: state=done",
+                     "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25"):
+            self.assertIn(part, p.stdout)
+        self.assertNotRegex(p.stdout + p.stderr, "private|forbidden|incomplete")
+
+    def test_no_other_target_or_commands(self):
+        self.assertEqual(self.run_fixture("unknown").returncode, 1)
+        self.assertEqual(self.run_fixture("unknown", "probe").returncode, 2)

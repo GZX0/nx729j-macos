@@ -221,30 +221,67 @@ def check_simple_keystore_kernel(kernel, *, screen_settings=False):
                 "missing NX729J screen settings support. Build target=kernel with screen_settings=true")
 
 
+def boot_values(tokens):
+    # Each source must be unambiguous on its own. The menu overrides XNU
+    # defaults by key, and values like exec-env may themselves contain '='.
+    require(tokens.isascii() and tokens.isprintable(), "invalid boot argument text")
+    values = {}
+    for token in tokens.split():
+        key, _, value = token.partition("=")
+        require(key and key not in values, "ambiguous boot arguments")
+        values[key] = value
+    return values
+
+
+def check_daily_defaults(kernel, menu):
+    """Verify the two-item desktop after resolving XNU's hidden fallback."""
+    entries = tomllib.loads(menu.decode("ascii"))["entry"]
+    require(len(entries) == 2 and entries[0].get("type") == "xnu" and
+            entries[1].get("action") == "shutdown", "expected the two-item desktop menu")
+    defaults = boot_values(xnu_defaults(kernel))
+    explicit = boot_values(entries[0]["args"])
+    effective = {**defaults, **explicit}
+    # Older bootable kernels include board-clock=7, platform-sleep=1 and
+    # the tablet's thermal policy. Keep the explicit overrides intact.
+    required = boot_values(
+        "board-clock=0 platform-sleep=0 thermal=0 thermal-level=0 cpufreq=0 cpufreq-boost=0 "
+        "boot-payload-release=0 usb=0 cam=0 adsp=0 audio=0 sheng-video=0 dpu-scanout=0 fb-gpu=0 "
+        "nx-panel=4 nx-touch=2 buttons=2 native-ufs-root=1 data-persist=2 "
+        "wifi=5 ethernet=1 nx-dma=1 nx-wcn-power=1")
+    for key, value in required.items():
+        require(effective.get(key) == value, f"unexpected NX729J desktop setting for {key}")
+    # Omission is normal. Only an exact zero can explicitly disable these
+    # optional drivers. E.g. keyboard-lone does not start the keyboard.
+    for key in ("als fingerprint keyboard keyboard-auth touch touch-hid backlight bluetooth awdl "
+                "dp dpu dpu-vblank dpu-ubwc disp-standby nx-acm nx-acm-preflight nx-acm-early "
+                "nx-rails nx-kiwi nx-lfw nx-rsc-owner nx-co nx-batt-ps battery charge-auth "
+                "charge-thermal usb-sdp-ma native-ufs-probe gpu-pool").split():
+        require(effective.get(key, "0") == "0", f"unexpected NX729J desktop driver {key}")
+    for key in ("adsp-fw", "data-reset", "autoreset", "setup", "passcode-reset"):
+        require(key not in effective, f"unexpected NX729J desktop argument {key}")
+    for key in ("nx-scroll", "nx-bl"):
+        require(key not in defaults and explicit.get(key, "0") in ("0", "1"),
+                f"invalid or implicit NX729J desktop option {key}")
+
+
 def check_online_defaults(kernel, menu):
     """Verify the effective profile, including the XNU fallback absent from kern.bootargs."""
-    def parse(tokens):
-        values = {}
-        for token in tokens.split():
-            key, _, value = token.partition("=")
-            require(key and key not in values, "ambiguous online arguments")
-            values[key] = value
-        return values
-    defaults = parse(xnu_defaults(kernel))
+    defaults = boot_values(xnu_defaults(kernel))
     entries = [e["args"] for e in tomllib.loads(menu.decode("ascii"))["entry"]
                if "nx-co=1" in e.get("args", "").split()]
     require(len(entries) == 1, "expected one online entry")
-    explicit = parse(entries[0])
+    explicit = boot_values(entries[0])
     require("gpu-pool" not in explicit and defaults.get("gpu-pool") == "0",
             "requires an unmodified disabled GPU pool default")
     effective = {**defaults, **explicit}
     blocked = set(("nx-batt-ps adsp-fw nx-lfw nx-kiwi nx-rails nx-acm nx-acm-preflight bluetooth "
                    "nx-rsc-owner fingerprint keyboard backlight dp data-reset autoreset native-ufs-probe").split())
     require(blocked.isdisjoint(effective), "conflicting built-in or menu arguments for online battery")
-    expected = parse("nx-co=1 adsp=2 battery=2 als=0 audio=0 wifi=5 nx-dma=1 nx-wcn-power=1 ethernet=1 "
-                     "native-ufs-root=1 native-ufs-coherent=0 data-persist=2 nx-touch=2 buttons=2 gpu-addon=1 "
-                     "usb=0 cam=0 cpufreq=0 cpufreq-boost=0 thermal=0 thermal-level=0 board-clock=0 "
-                     "platform-sleep=0 dpu-scanout=0 memory-outside=0 sheng-video=0 log=1 log-audio=1")
+    expected = boot_values(
+        "nx-co=1 adsp=2 battery=2 als=0 audio=0 wifi=5 nx-dma=1 nx-wcn-power=1 ethernet=1 "
+        "native-ufs-root=1 native-ufs-coherent=0 data-persist=2 nx-touch=2 buttons=2 gpu-addon=1 "
+        "usb=0 cam=0 cpufreq=0 cpufreq-boost=0 thermal=0 thermal-level=0 board-clock=0 "
+        "platform-sleep=0 dpu-scanout=0 memory-outside=0 sheng-video=0 log=1 log-audio=1")
     require(effective.get("nx-panel") in ("3", "4") and expected.items() <= effective.items(),
             "online boot arguments fail Wi-Fi and ADSP admission")
 
@@ -713,6 +750,8 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
         check_online_defaults(kernel, menu)
     print("source kernel SHA256", digest)
     kernel = prepare_kernel(raw, old, kernel, test_only, from_r5=from_r5)
+    if simple_menu and battery is None:
+        check_daily_defaults(kernel, menu)
     del old
     free = links[2:].count(0)
     new_kc = replace_file(raw, links, KERNEL, kc, kernel)
