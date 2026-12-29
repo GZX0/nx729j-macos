@@ -220,6 +220,7 @@ struct Attributes {
     unsigned seen=0;
     bool available=false, physical=false;
     bool hwZero=false, bodyZero=false;
+    uint32_t rate=0; // smallest advertised positive rate in [1,15] Hz, IEEE-754 bits
     unsigned mode=3; // 0 streaming, 1 on-change, 2 one-shot, 3 unknown
     bool parse(const Event &event,unsigned kind) {
         if (event.id!=attrEvent || kind>=Count) return false;
@@ -237,9 +238,23 @@ struct Attributes {
                 else if (!attr.skip()) return false;
             }
             if (!attr.done() || !hasId || !hasValue) return false;
-            if (id!=0 && id!=2 && id!=3 && id!=16 && id!=18 && id!=19 && id!=21) continue;
+            if (id!=0 && id!=2 && id!=3 && id!=6 && id!=16 && id!=18 && id!=19 && id!=21) continue;
             const unsigned bit=1u<<id;
             if (seen&bit) return false;
+            if (id==6) {
+                unsigned count=0;
+                while (value.next()) {
+                    Fields item{};
+                    uint32_t bits=0;
+                    if (++count>64 || value.id!=1 || !value.sub(item) || !item.next() ||
+                        item.id!=3 || !item.word(bits) || item.next() || !item.done() ||
+                        bits>=0x7f800000u) return false;
+                    if (bits>=0x3f800000u && bits<=0x41700000u && (!rate || bits<rate)) rate=bits;
+                }
+                if (!value.done()) return false;
+                seen|=bit;
+                continue;
+            }
             if (id==19) {
                 // RIGID_BODY is a list. Only an unambiguous single body
                 // zero matches the main unit in the NX729J MTP registry.

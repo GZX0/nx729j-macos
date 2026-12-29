@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Real QRTR with two in-memory peers. No phone, register access, timer or kernel.
-#include "../package/NxSensors.h"
+#include "../package/NxSensorBurst.h"
 #include "nx729j_ssc_wire.h"
 
 namespace {
@@ -79,6 +79,14 @@ struct Rig {
         send(first?reply:ok);
         poll();
     }
+    void discover() {
+        poll(true);
+        for (unsigned k=0;k<6;++k) {
+            answer(report(lookup,768,names(k,100+k)),true);
+            answer(report(100+k,128,props(k,k<2)),true);
+        }
+        assert(s.view.eligible==63);
+    }
 };
 
 void surveyAll() {
@@ -103,6 +111,14 @@ void surveyAll() {
         assert(v.done==63 && v.present==bits && v.available==(bits&~8u) && v.physical==(bits&~4u));
         assert(v.continuous==(bits&60) && v.onChange==(bits&3));
         assert(v.primary==bits);
+        assert(v.eligible==(bits&~12u));
+        nx_qsh::Target target{};
+        for (unsigned k=0;k<6;++k) {
+            bool ok=r.s.target(r.now,k,target);
+            assert(ok==bool(v.eligible&(1u<<k)));
+            if (ok) assert(target.suid.low==100+k && target.rate==(k<2?0:0x41200000));
+        }
+        assert(!r.s.target(r.now+30000,0,target) && !target.validProfile());
         constexpr unsigned modelsExpected[]={1,1,2,2,4,5};
         for (unsigned k=0;k<6;++k)
             assert(unsigned(v.model[k])==((bits>>k)&1?modelsExpected[k]:0));
@@ -115,7 +131,7 @@ void surveyAll() {
     }
 }
 void failures() {
-    for (unsigned fault=0;fault<13;++fault) {
+    for (unsigned fault=0;fault<14;++fault) {
         Rig r;
         switch (fault) {
             case 0: r.ap.local_count=1; r.ap.local[0].port=0x5202; break;
@@ -131,6 +147,7 @@ void failures() {
             case 10: r.ap.send=nullptr; break;
             case 11: r.ap.remote[0].port=0xffffffff; break;
             case 12: assert(!qcom_qrtr_add_service(&r.adsp,400,2,25,nullptr,nullptr)); break;
+            case 13: r.ap.remote_count=QCOM_QRTR_MAX_REMOTE; break;
         }
         assert(r.poll(true).phase==Survey::Offline && !r.count);
     }
@@ -276,7 +293,9 @@ void compatibility() {
     assert(modelFor((const uint8_t *)"ICM42688",8)==Icm);
     assert(modelFor((const uint8_t *)"icm4lsm6",8)==Unknown);
 }
+#include "nx729j_ssc_burst.inc"
 } // namespace
 int main() {
     surveyAll(); failures(); malformed(); compatibility();
+    decodeTests(); sampleTests(); burstFaults();
 }

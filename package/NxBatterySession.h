@@ -3,7 +3,7 @@
 // GLINK link. The client port is never advertised as a server or reused.
 #pragma once
 #include "NxBatterySample.h"
-#include "NxSensors.h"
+#include "NxSensorBurst.h"
 
 namespace nx_battery {
 struct Session {
@@ -39,6 +39,7 @@ struct Session {
         probe.input.offline();
         probe.pan.disconnect();
         sensors.interrupt();
+        burst.interrupt();
         auto &c = probe.connector;
         if (c.running()) c.stop(nx_ucsi::Query::Link);
         c.invalidate();
@@ -49,26 +50,29 @@ struct Session {
     }
     UsbInput::View inputView() const { return probe.input.view; }
     nx_qsh::Survey::View sensorView() const { return sensors.view; }
+    nx_qsh::Burst::View trialView() const { return burst.view; }
     // SSC is optional. It shares the router only on a separate client
     // port and must yield to every PMIC transaction, including PAN ACKs.
     nx_qsh::Survey::View discover(QcomGlink &link, bool requested) {
         const uint64_t now = clockMs ? clockMs() : 0;
-        const bool healthy = timed() && clockMs && router && !link.broken &&
-            router->data_hook == receive && router->data_hook_context == this &&
-            router->service_hook == service && router->service_hook_context == this &&
-            pd.ready(now) && probe.connected() && probe.phase != Probe::Stopped;
-        const auto &pan = probe.pan.view;
-        const bool window = healthy && windowValid(link, now) && !probe.connector.running() &&
-            !probe.input.running() && pan.state != nx_alt::Subscription::Enabling && !pan.waiting &&
-            (pan.state != nx_alt::Subscription::Listening || pan.notices == pan.confirmed) &&
-            now - report.sampledMs < Sample::refreshMs - (sensors.running() ? 0 : nx_qsh::Survey::budgetMs);
+        const bool healthy = sensorLink(link, now);
+        const bool window = healthy && !burst.view.running() && sensorWindow(link, now, sensors.running());
         return sensors.poll(router, pd.peerNode(), now, healthy, window, requested);
+    }
+    template<class Send>
+    nx_qsh::Burst::View trial(QcomGlink &link, unsigned request, Send nowSend) {
+        if (!request && burst.view.phase==nx_qsh::Burst::Off) return burst.view;
+        const uint64_t now = clockMs ? clockMs() : 0;
+        const bool healthy = sensorLink(link, now);
+        const bool window = healthy && !sensors.running() && sensorWindow(link, now, burst.view.running());
+        return burst.poll(router, sensors, now, healthy, window, request, nowSend);
     }
     // A queued request that aged out was never sent. Do not republish
     // the previous insertion's (still young) data when clearing pending.
-    void expireQueued(bool port, bool input) {
+    void expireQueued(bool port, bool input, bool trial=false) {
         if (port) probe.connector.invalidate();
         if (input) probe.input.invalidate();
+        if (trial) burst.discard();
     }
     nx_alt::Subscription::View panView() const { return probe.pan.view; }
     nx_alt::Subscription::View notifications(QcomGlink &link, bool requested) {
@@ -77,7 +81,8 @@ struct Session {
             probe.pan.disconnect();
             return panView();
         }
-        if (requested && !sensors.running() && windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
+        if (requested && !sensors.running() && !burst.view.running() && windowValid(link, now) &&
+            !probe.connector.running() && !probe.input.running() &&
             now - report.sampledMs < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
             probe.pan.start(now);
         probe.servicePan(link, now);
@@ -90,7 +95,7 @@ struct Session {
             u.offline();
             return u.view;
         }
-        if (requested && (sensors.running() || probe.connector.running() ||
+        if (requested && (sensors.running() || burst.view.running() || probe.connector.running() ||
                           now - report.sampledMs >= Sample::refreshMs - UsbInput::budgetMs ||
                           !u.start(now))) u.fail(UsbInput::Link);
         probe.serviceInput(link, now);
@@ -109,7 +114,7 @@ struct Session {
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
         }
-        if (requested && (sensors.running() || probe.input.running() ||
+        if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
                           now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
                           !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
@@ -139,8 +144,23 @@ private:
     ChargerPd pd{};
     Sample sample{};
     nx_qsh::Survey sensors{};
+    nx_qsh::Burst burst{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
+    bool sensorLink(const QcomGlink &link, uint64_t now) {
+        return timed() && clockMs && router && !link.broken &&
+               router->data_hook == receive && router->data_hook_context == this &&
+               router->service_hook == service && router->service_hook_context == this &&
+               pd.ready(now) && probe.connected() && probe.phase != Probe::Stopped;
+    }
+    bool sensorWindow(const QcomGlink &link, uint64_t now, bool running) const {
+        static_assert(nx_qsh::Survey::budgetMs == nx_qsh::Burst::budgetMs, "SSC scheduling window");
+        const auto &pan = probe.pan.view;
+        return windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
+               pan.state != nx_alt::Subscription::Enabling && !pan.waiting &&
+               (pan.state != nx_alt::Subscription::Listening || pan.notices == pan.confirmed) &&
+               now - report.sampledMs < Sample::refreshMs - (running ? 0 : nx_qsh::Survey::budgetMs);
+    }
     bool windowValid(const QcomGlink &link, uint64_t now) const {
         return report.phase == Sample::Complete && probe.phase == Probe::Done &&
                probe.connected() && !link.broken && report.status >= 0 && clockMs &&
@@ -156,6 +176,10 @@ private:
         if (s.router != q || !q->hello_received || !s.pd.peerPort()) return;
         if (port == nx_qsh::Survey::client) {
             s.sensors.receive(s.clockMs(), node, from, data, length);
+            return;
+        }
+        if (nx_qsh::Burst::client(port)) {
+            s.burst.receive(s.clockMs(), port, node, from, data, length);
             return;
         }
         if (port != client) return;

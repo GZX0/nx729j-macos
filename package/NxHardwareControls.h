@@ -94,6 +94,12 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   int value = 0;
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
+  if (arg2 == 4) {
+    if (value < 1 || value > 6) return EINVAL;
+    if (!nx_trial_submit) return ENOTSUP;
+    const int rc = nx_trial_submit((unsigned)value);
+    return rc < 0 ? -rc : rc;
+  }
   if (value != 1) return EINVAL;
   int (*submit)(void) = arg2 == 3 ? nx_sensors_submit :
                         arg2 == 2 ? nx_pan_submit : arg2 == 1 ? nx_usb_input_submit :
@@ -105,7 +111,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 3 ? nx_sensors_text :
+  int (*snapshot)(char *, size_t) = arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
                                      arg2 == 2 ? nx_pan_text : arg2 == 1 ? nx_usb_input_text :
                                      arg2 == 0 ? nx_ucsi_text : NULL;
   if (!snapshot) return ENOTSUP;
@@ -139,6 +145,12 @@ SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG
             nx_connector_query, "I", d_nx_sensors_query);
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 3,
             nx_connector_snapshot, "A", d_nx_sensors);
+static const char d_nx_trial_query[] BDE_DC = "NX729J manual bounded SSC trial, one eligible sensor index (1..6)";
+static const char d_nx_trial[] BDE_DC = "NX729J cached individual SSC observation following a confirmed disable";
+SYSCTL_PROC(_kern, OID_AUTO, nxsample_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 4,
+            nx_connector_query, "I", d_nx_trial_query);
+SYSCTL_PROC(_kern, OID_AUTO, nxsample, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 4,
+            nx_connector_snapshot, "A", d_nx_trial);
 
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,

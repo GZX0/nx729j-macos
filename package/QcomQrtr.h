@@ -59,6 +59,10 @@ void qcom_qrtr_start(QcomQrtr *q);
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length);
 /* A data packet from our port to the remote's node:port. capacity bounds the packet built on the stack. Returns 0 when queued. */
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length);
+/* Pack client DATA or, only with (port, data, length) = (0, NULL, 0), DEL_CLIENT. Returns packet bytes or 0.
+ * For a worker that must send immediately or abandon the request. Does not enqueue or touch the transport. */
+uint32_t qcom_qrtr_pack_client(const QcomQrtr *q, uint8_t *packet, uint32_t capacity, uint32_t from_port,
+                               uint32_t port, const uint8_t *data, uint32_t length);
 /* Index of a remote service in the list, -1 when not announced. */
 int qcom_qrtr_find_remote(const QcomQrtr *q, uint32_t service);
 /* Registers an optional remote-service add/remove notification callback. */

@@ -18,11 +18,12 @@ void qcom_qrtr_init(QcomQrtr *q, uint32_t local_node, QcomQrtrSend send, void *s
     q->send_context = send_context;
 }
 
-static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+static uint32_t encode(const QcomQrtr *q, uint8_t *packet, uint32_t capacity, uint32_t type, uint32_t from_port,
+                       uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
 {
-    uint8_t packet[MAX_PACKET];
+    if (!q || !packet || (length && !data) || length > MAX_PACKET - QCOM_QRTR_HEADER) return 0;
     const uint32_t padded = (length + 3) & ~3u;
-    if (QCOM_QRTR_HEADER + padded > sizeof packet) return -1;
+    if (QCOM_QRTR_HEADER + padded > capacity) return 0;
     put32(packet, 1);
     put32(packet + 4, type);
     put32(packet + 8, q->local_node);
@@ -32,7 +33,33 @@ static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, u
     put32(packet + 24, node);
     put32(packet + 28, port);
     for (uint32_t i = 0; i < padded; ++i) packet[QCOM_QRTR_HEADER + i] = i < length ? data[i] : 0;
-    if (q->send(q->send_context, packet, QCOM_QRTR_HEADER + padded)) {q->tx_refused++; return -1;}
+    return QCOM_QRTR_HEADER + padded;
+}
+
+uint32_t qcom_qrtr_pack_client(const QcomQrtr *q, uint8_t *packet, uint32_t capacity, uint32_t from_port,
+                               uint32_t port, const uint8_t *data, uint32_t length)
+{
+    if (!q || !q->hello_sent || !q->hello_received || !q->remote_node || q->remote_node == q->local_node ||
+        q->remote_node == QCOM_QRTR_NODE_BROADCAST || !from_port || from_port >= QCOM_QRTR_PORT_CTRL ||
+        q->local_count > QCOM_QRTR_MAX_LOCAL) return 0;
+    for (uint32_t i = 0; i < q->local_count; ++i) if (q->local[i].port == from_port) return 0;
+    if (port && port < QCOM_QRTR_PORT_CTRL && length && data)
+        return encode(q, packet, capacity, QCOM_QRTR_DATA, from_port, q->remote_node, port, data, length);
+    if (port || data || length) return 0;
+    uint8_t body[CTRL_BYTES] = {0};
+    put32(body, QCOM_QRTR_DEL_CLIENT);
+    put32(body + 4, q->local_node);
+    put32(body + 8, from_port);
+    return encode(q, packet, capacity, QCOM_QRTR_DEL_CLIENT, QCOM_QRTR_PORT_CTRL,
+                  q->remote_node, QCOM_QRTR_PORT_CTRL, body, sizeof body);
+}
+
+static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)
+{
+    uint8_t packet[MAX_PACKET];
+    const uint32_t n = encode(q, packet, sizeof packet, type, from_port, node, port, data, length);
+    if (!n || !q->send) return -1;
+    if (q->send(q->send_context, packet, n)) {q->tx_refused++; return -1;}
     q->tx_packets++;
     return 0;
 }

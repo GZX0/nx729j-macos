@@ -5,6 +5,20 @@
 #include "NxQsh.h"
 
 namespace nx_qsh {
+struct Target {
+    QshSuid suid{};
+    unsigned kind=Count;
+    Model model=Unknown;
+    uint32_t node=0, port=0, rate=0;
+    bool validProfile() const {
+        if (kind>=Count || !valid(suid) || !node || node==QCOM_QRTR_NODE_BROADCAST ||
+            !port || port>=QCOM_QRTR_PORT_CTRL) return false;
+        if (kind==Light || kind==Proximity) return model==Stk && !rate;
+        if (rate<0x3f800000u || rate>0x41700000u) return false;
+        if (kind==Accel || kind==Gyro) return model==Lsm || model==Icm;
+        return kind==Mag ? model==Ak : model==Lps;
+    }
+};
 struct Survey {
     static constexpr uint32_t client=0x5202;
     static constexpr uint64_t budgetMs=4000, replyMs=1000, ageMs=30000;
@@ -14,7 +28,7 @@ struct Survey {
         Phase phase=Offline;
         Error error=None;
         unsigned sent=0, done=0, present=0, available=0, physical=0, continuous=0, onChange=0;
-        unsigned primary=0;
+        unsigned primary=0, eligible=0;
         Model model[Count]{};
         uint64_t sampled=0;
         bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
@@ -24,6 +38,13 @@ struct Survey {
         }
     } view{};
     bool running() const { return view.phase==Running; }
+    // Only the owner may consume this. Never put SUIDs in text or a sysctl.
+    bool target(uint64_t now,unsigned kind,Target &out) const {
+        out={};
+        if (!view.live(now) || kind>=Count || !(view.eligible&(1u<<kind))) return false;
+        out=candidate(kind);
+        return out.validProfile();
+    }
     void interrupt() {
         if (bound) stop(Link);
         else view={};
@@ -124,6 +145,7 @@ struct Survey {
                     if (attr.hwZero && attr.bodyZero) view.primary|=bit;
                     if (attr.mode==0) view.continuous|=bit;
                     if (attr.mode==1) view.onChange|=bit;
+                    if (attr.mode==0) rates[index]=attr.rate;
                     view.model[index]=attr.model;
                 }
                 view.done|=bit;
@@ -131,6 +153,8 @@ struct Survey {
                 if (++index==Count) {
                     view.sampled=now;
                     view.phase=Complete;
+                    for (unsigned k=0;k<Count;++k)
+                        if (candidate(k).validProfile()) view.eligible|=1u<<k;
                     return view;
                 }
             }
@@ -156,7 +180,9 @@ private:
         bool find(const QcomQrtr &q,uint32_t expected) {
             if (!q.send || !q.hello_sent || !q.hello_received || q.remote_node!=expected ||
                 !expected || expected==q.local_node || expected==QCOM_QRTR_NODE_BROADCAST ||
-                q.remote_count>QCOM_QRTR_MAX_REMOTE || q.local_count>QCOM_QRTR_MAX_LOCAL) return false;
+                // A saturated registry cannot rule out a second SSC that
+                // was dropped by the underlying fixed-size service table.
+                q.remote_count>=QCOM_QRTR_MAX_REMOTE || q.local_count>QCOM_QRTR_MAX_LOCAL) return false;
             for (uint32_t i=0;i<q.local_count;++i) if (q.local[i].port==client) return false;
             for (uint32_t i=0;i<q.remote_count;++i) {
                 const auto &r=q.remote[i];
@@ -173,6 +199,16 @@ private:
     Identity identity{};
     Attributes attr{};
     QshSuid known[Count]{};
+    uint32_t rates[Count]{};
+    Target candidate(unsigned k) const {
+        const unsigned mode=k==Light || k==Proximity ? view.onChange : view.continuous;
+        if (!(mode & view.primary & view.available & view.physical & view.present & (1u<<k))) return {};
+        // Both motion functions share a chip on the reviewed boards. A
+        // disagreement is evidence that the defaults do not identify it.
+        if ((k==Accel || k==Gyro) && (view.present&0x0c)==0x0c &&
+            view.model[Accel]!=view.model[Gyro]) return {};
+        return {known[k],k,view.model[k],peer.node,peer.port,rates[k]};
+    }
     void stop(Error error) {
         if (view.phase==Stopped) return;
         const auto sent=view.sent;

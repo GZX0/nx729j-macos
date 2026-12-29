@@ -67,6 +67,45 @@ inline Bytes request(unsigned tx,unsigned kind,uint64_t sensor=0,unsigned proces
     length.fixed(pb.n,2); length.add(pb.data,pb.n); tlv.tlv(1,length);
     return qmi(0,tx,32,tlv);
 }
+inline Bytes trialRequest(unsigned kind,uint64_t sensor,bool disable) {
+    Bytes pb{},susp{},std{},inner{},tlv{},length{};
+    pb.blob(1,suid(sensor));
+    pb.byte(21); pb.fixed(disable?10:kind<2?514:513,4);
+    susp.field(1,1); susp.field(2,1);
+    pb.blob(3,susp);
+    if (kind>=2 && !disable) {
+        inner.byte(13); inner.fixed(0x41200000,4); std.blob(2,inner);
+    }
+    pb.blob(4,std);
+    length.fixed(pb.n,2); length.add(pb.data,pb.n); tlv.tlv(1,length);
+    return qmi(0,disable?2:1,32,tlv);
+}
+inline uint32_t fbits(float f) {
+    uint32_t word=0; memcpy(&word,&f,4);
+    return word;
+}
+inline Bytes vector(float x,float y,float z,unsigned count=3,bool packed=true,unsigned accuracy=3) {
+    Bytes ev{},value{};
+    const float xyz[]={x,y,z};
+    assert(count<=3);
+    for (unsigned i=0;i<count;++i) {
+        if (packed) value.fixed(fbits(xyz[i]),4);
+        else { ev.byte(13); ev.fixed(fbits(xyz[i]),4); }
+    }
+    if (packed) ev.blob(1,value);
+    ev.field(2,accuracy);
+    return ev;
+}
+inline Bytes reading(unsigned k) {
+    if (k==0) return vector(150.25f,132,0,2);
+    if (k==1) {
+        Bytes ev{}; ev.field(1,1); ev.field(2,524); ev.field(3,3); return ev;
+    }
+    if (k==2) return vector(-9.81f,0,0);
+    if (k==3) return vector(-0.25f,0.5f,0.125f,3,false);
+    if (k==4) return vector(30,-25,20);
+    return vector(1013.25f,0,0,1,false);
+}
 inline Bytes ack(unsigned tx,uint64_t client=cookie,unsigned error=0,unsigned status=0) {
     Bytes result{},tlv{},id{},st{};
     result.fixed(error,4); tlv.tlv(2,result);
@@ -111,6 +150,12 @@ inline Bytes props(unsigned kind,unsigned mode,unsigned available=1,unsigned phy
     real.field(5,physical); attribute(ev,21,real);
     hw.byte(33); hw.fixed(0,8); attribute(ev,18,hw);
     body.byte(33); body.fixed(0,8); attribute(ev,19,body);
+    if (!mode) {
+        Bytes v{},rates{},a{};
+        constexpr uint32_t hz[]={0x41c80000,0x41480000,0x41200000,0x3f000000};
+        for (unsigned bits:hz) { v.n=0; v.byte(29); v.fixed(bits,4); rates.blob(1,v); }
+        a.field(1,6); a.blob(2,rates); ev.blob(1,a);
+    }
     return ev;
 }
 } // namespace fake_ssc

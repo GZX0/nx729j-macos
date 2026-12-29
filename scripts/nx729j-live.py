@@ -74,6 +74,7 @@ HARDWARE_QUERIES = {
     "charge-flags": "/usr/sbin/sysctl -n kern.nxcharge",
     "bt-runtime": BT_RUNTIME_QUERY,
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
+    "sample": "/usr/sbin/sysctl -n kern.nxsample",
 }
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
@@ -397,6 +398,7 @@ def _sensor_report(data):
         rb" err=([0-7]) window_ms=(0|[1-9][0-9]{0,3})"
         rb"(?: done=3f present=([0-3][0-9a-f]) available=([0-3][0-9a-f])"
         rb" physical=([0-3][0-9a-f]) primary=([0-3][0-9a-f]) stream=([0-3][0-9a-f]) change=([0-3][0-9a-f])"
+        rb" eligible=([0-3][0-9a-f])"
         rb" models=((?:(?:stk3|lsm6|icm4|ak09|lps2|unknown),){5}(?:stk3|lsm6|icm4|ak09|lps2|unknown))"
         rb" age_ms=(0|[1-9][0-9]{0,4}))?\n?", data)
     if not m:
@@ -410,11 +412,60 @@ def _sensor_report(data):
         raise ValueError(error)
     if state == b"ready":
         present, available, physical, primary, stream, change = (int(v, 16) for v in m.groups()[4:10])
+        eligible = int(m[11], 16)
+        models = m[12].split(b",")
+        allowed = ((b"stk3",), (b"stk3",), (b"lsm6", b"icm4"), (b"lsm6", b"icm4"), (b"ak09",), (b"lps2",))
+        safe = available & physical & primary & ((change & 3) | (stream & 60))
+        if present & 12 == 12 and models[2] != models[3]:
+            safe &= ~12
         if ((available | physical | primary | stream | change) & ~present or change & stream or
-                sent != 6 + present.bit_count() or int(m[12]) >= 30000 or
-                any(model != b"unknown" and not present & (1 << i)
-                    for i, model in enumerate(m[11].split(b",")))):
+                eligible & ~safe or sent != 6 + present.bit_count() or int(m[13]) >= 30000 or
+                any((model != b"unknown" and not present & (1 << i)) or
+                    (eligible & (1 << i) and model not in allowed[i]) for i, model in enumerate(models))):
             raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
+def _sample_report(data):
+    """Only an explicit administrator trial can populate this short-lived cache."""
+    error = "Unexpected SSC sample. Raw output withheld."
+    m = len(data) <= 256 and re.fullmatch(
+        rb"sample=(offline|idle|pending|arming|collecting|stopping|closing|ready|expired|failed)"
+        rb" kind=([0-6]) tried=([0-3][0-9a-f]) options=([0-3][0-9a-f]) window_ms=(0|[1-9][0-9]{0,3})"
+        rb" err=([0-8]) stopped=([01]) closed=([01]) uncertain=([01])"
+        rb"(?: count=([1-9][0-9]?) accuracy=([1-3]) data=(-?[0-9]{1,9}),(-?[0-9]{1,9}),(-?[0-9]{1,9})"
+        rb" axis=(na|[+-][xyz]) age_ms=([0-9]{1,4}))?\n?", data)
+    if not m:
+        raise ValueError(error)
+    state, kind = m[1], int(m[2])
+    tried, options = int(m[3], 16), int(m[4], 16)
+    window, err, stopped, closed, uncertain = map(int, m.groups()[4:9])
+    active = state in (b"pending", b"arming", b"collecting", b"stopping", b"closing")
+    bit = (1 << (kind - 1)) if kind else 0
+    if (window > 5000 or (window and not options) or tried & options or (stopped and uncertain)
+            or (state in (b"offline", b"idle")) != (kind == 0)
+            or (kind and (state != b"pending") != bool(tried & bit))
+            or ((active or uncertain or state == b"offline") and options)
+            or (state == b"ready") != bool(m[10]) or (state == b"failed" and not err)
+            or (state in (b"ready", b"expired") and (not stopped or err))
+            or (state in (b"offline", b"idle", b"pending") and (stopped or closed or uncertain or err))):
+        raise ValueError(error)
+    if state == b"ready":
+        count, quality, x, y, z = map(int, m.groups()[9:14])
+        axis = m[15]
+        if (count > 64 or (kind in (1, 2, 6) and (y or z))
+                or (kind == 1 and not 0 <= x <= 250000000) or (kind == 2 and x not in (0, 1))
+                or (kind == 6 and not 100000 <= x <= 1300000)
+                or (kind in (3, 4, 5) and max(abs(x), abs(y), abs(z)) > {3:327680, 4:80000, 5:8000000}[kind])):
+            raise ValueError(error)
+        if axis != b"na":
+            values = (x, y, z)
+            index = b"xyz".index(axis[1:])
+            if (kind != 3 or count < 3 or quality < 2 or abs(values[index]) < 8200
+                    or (axis[:1] == b"-") != (values[index] < 0)
+                    or any(abs(v) > 3900 for i, v in enumerate(values) if i != index)
+                    or not 8500**2 <= x*x + y*y + z*z <= 11100**2):
+                raise ValueError(error)
     return data.removesuffix(b"\n").decode("ascii")
 
 
@@ -422,6 +473,8 @@ def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "sensors":
         return _sensor_report(data)
+    if mode == "sample":
+        return _sample_report(data)
     if mode == "bt-runtime":
         m = len(data) <= 96 and re.fullmatch(
             rb"BT staged=([01]) marker_match=([01]) daemon_match=([01]) running=[01] cu_blth=[01]\n?", data)
@@ -893,7 +946,7 @@ def main(argv=None):
     parser.add_argument("--fingerprint", metavar="SHA256:...", help="ED25519 fingerprint shown by sh /var/ngpu/net")
     report = parser.add_mutually_exclusive_group()
     report.add_argument("--hardware", choices=tuple(HARDWARE_QUERIES),
-                        help="read cached ADSP, SSC sensor metadata, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
+                        help="read cached ADSP, SSC sensor metadata or trial, PDC6, SCPQ or game switch state, or inspect BT runtime and tty presence over SSH")
     report.add_argument("--temperature", action="store_true",
                         help="show the last explicit CPU, GPU and DDR reading in Celsius without touching hardware")
     report.add_argument("--wifi", action="store_true",

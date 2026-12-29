@@ -145,6 +145,7 @@ IOLock *nxBatteryLock;
 nx_battery::Reading nxBatteryReading{};
 nx_alt::Sample nxAltReading{};
 uint64_t nxBatteryClock();
+int nxSensorSendNow(const uint8_t *, uint32_t);
 } // namespace
 // The BSD controls and the port sampler resolve these C exports.
 #include "NxUcsiBridge.inc"
@@ -166,6 +167,7 @@ void nxStoreBattery(const nx_battery::Reading &value) {
         nxInputView = {};
         nxSensorsPending = false;
         nxSensorsView = {};
+        nxTrialWithdraw();
     }
     IOLockUnlock(lock);
 }
@@ -996,6 +998,10 @@ void pumpSends() {
         }
     }
 }
+
+#if defined(NX729J_ADSP) && NX729J_ADSP
+#include "NxSensorSend.inc"
+#endif
 
 // ---- the bring-up ----
 #if defined(NX729J_ADSP) && NX729J_ADSP

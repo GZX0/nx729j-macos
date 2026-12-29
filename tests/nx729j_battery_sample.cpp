@@ -408,8 +408,15 @@ static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
 static nx_battery::Reading nxBatteryReading{};
 static nx_alt::Sample nxAltReading{};
 static Integration *fixture;
+static unsigned trials=0, gClientCount=0;
+static bool nxSmp2pPaused=false, gGlinkStarted=true;
+static bool nxWatchdogOK() { assert(!guard.held); return true; }
+struct Watchdog { bool allowClients() const { return true; } } nxWatchdog;
+static IOLock *gClientLock=&guard;
+struct Client { const char *name="IPCRTR"; QcomGlinkChannel *glink=nullptr; unsigned count=0; } gClients[2];
 #define gNxBattery (fixture->live)
 #define gGlink (fixture->apps)
+#include "../package/NxSensorSend.inc"
 #include "../package/NxUcsiBridge.inc"
 #undef gGlink
 #undef gNxBattery
@@ -425,6 +432,7 @@ static void sensors() {
     mode=0;
     nxBatteryLock=nullptr;
     nxSensorsView={}; nxSensorsPending=false;
+    assert(nx_trial_submit(1)==-ENOTSUP && !trials);
     check("sensors=offline sent=0 err=0 window_ms=0");
     assert(nx_sensors_submit()==-ENOTSUP);
     nxBatteryLock=&guard;
@@ -461,6 +469,7 @@ static void sensors() {
         assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,receive,&peer));
         pump();
         check("sensors=idle sent=0 err=0 window_ms=5000");
+        assert(nx_trial_submit(1)==-EAGAIN && nx_trial_submit(7)==-EINVAL && !trials);
         if (fault==1) {
             tick=5000;
             assert(nx_sensors_submit()==-EAGAIN);
@@ -528,7 +537,7 @@ static void sensors() {
             pump();
         }
         check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
-              " primary=00 stream=00 change=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
+              " primary=00 stream=00 change=00 eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
         assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
         auto when=tick;
         tick=Sample::refreshMs;
@@ -540,6 +549,127 @@ static void sensors() {
         check("sensors=failed sent=6 err=2 window_ms=0");
     }
     nxBatteryLock=nullptr; nxSensorsView={}; nxSensorsPending=false; mode=0;
+}
+
+static void sensorTrials() {
+    using namespace fake_ssc;
+    nxBatteryLock=&guard;
+    mode=3;
+    for (unsigned fault=0;fault<8;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxSensorsView={}; nxTrialView={}; nxTrialPending=0;
+        nxPanPending=nxPortPending=nxInputPending=nxSensorsPending=false;
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
+        uint8_t apBuffer[1024]{},remoteBuffer[1024]{};
+        Bytes sent{};
+        auto capture=[](void *ctx,QcomGlinkChannel *,const uint8_t *data,uint32_t n) {
+            assert(!guard.held);
+            auto &b=*static_cast<Bytes *>(ctx);
+            b.n=0; b.add(data,n); ++trials;
+        };
+        auto apReceive=[](void *ctx,QcomGlinkChannel *,const uint8_t *data,uint32_t n) {
+            assert(!guard.held && ctx==&gClients[0]);
+            assert(!qcom_qrtr_receive(&fixture->host,data,n));
+        };
+        const QcomGlinkClient peerOps={nullptr,capture}, hostOps={nullptr,apReceive};
+        gClients[0]={}; gClients[1]={}; gClientCount=1; trials=0;
+        gClients[0].glink=qcom_glink_channel(&s.apps,"IPCRTR",512,2,apBuffer,&hostOps,&gClients[0],0);
+        auto *remote=qcom_glink_channel(&s.remote,"IPCRTR",512,2,remoteBuffer,&peerOps,&sent,1);
+        s.notify(initialUp);
+        s.complete();
+        assert(remote && remote->up && gClients[0].glink && gClients[0].glink->up);
+        s.host.remote_node=2;
+        auto discovery=[](void *,QcomQrtr *,uint32_t p,uint32_t node,uint32_t src,const uint8_t *,uint32_t) {
+            assert(!guard.held && p==42 && node==1 && src==0x5202);
+        };
+        assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,nullptr));
+        pump();
+        assert(!nx_sensors_submit()); pump();
+        auto send=[&](const Bytes &payload,uint32_t dest=0x5202) {
+            uint8_t packet[512];
+            auto n=qcom_qrtr_pack_client(&s.dsp,packet,sizeof packet,43,dest,payload.data,payload.n);
+            assert(n>32 && n<=sizeof packet);
+            packet[12]=42; // from the DSP's registered service, not a dynamic client
+            assert(!qcom_glink_send(&s.remote,remote,packet,n)); pump();
+        };
+        for (unsigned k=0;k<6;++k) {
+            send(ack(2*k+1)); send(report(fake_ssc::lookup,768,names(k,100+k)));
+            send(ack(2*k+2)); send(report(100+k,128,props(k,k<2)));
+        }
+        assert(nxSensorsView.phase==NxSensors::Complete && nxSensorsView.eligible==63 && !trials);
+        char text[512]{};
+        auto check=[&](const char *want) {
+            assert(nx_trial_text(text,sizeof text)>0 && strstr(text,want) && !guard.held);
+        };
+        check("sample=idle kind=0 tried=00 options=3f window_ms=5000");
+        assert(!nx_trial_submit(1) && nx_trial_submit(2)==-EBUSY && nx_ucsi_submit()==-EBUSY);
+        check("sample=pending kind=1");
+        if (fault==1) {
+            tick=1000;
+            pump();
+            assert(!trials && !nxTrialPending && !nx_trial_submit(1));
+        }
+        if (fault==2) gClients[0].count=1;
+        if (fault==3) { gClients[1]=gClients[0]; ++gClientCount; }
+        if (fault==4) nxSmp2pPaused=true;
+        pump();
+        if (fault>=2 && fault<=4) {
+            check("sample=failed kind=1");
+            nxSmp2pPaused=false; gClients[0].count=0;
+            assert(!trials && !nxTrialView.uncertain && nx_trial_submit(1)==-EALREADY);
+            continue;
+        }
+        assert(trials==1 && sent.n>32 && !nxTrialPending);
+        auto checkWire=[&](bool disable) {
+            const auto q=trialRequest(0,100,disable);
+            assert(qsh_rd32(sent.data+12)==0x5203 && qsh_rd32(sent.data+28)==42 &&
+                   qsh_rd32(sent.data+20)==q.n && !memcmp(sent.data+32,q.data,q.n));
+        };
+        checkWire(false);
+        assert(nx_usb_input_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_trial_submit(1)==-EBUSY);
+        check("sample=arming kind=1");
+        if (fault==7) {
+            IOLockLock(nxBatteryLock);
+            nxTrialWithdraw();
+            nxTrialWithdraw();
+            IOLockUnlock(nxBatteryLock);
+            check("sample=failed");
+            assert(nxTrialView.uncertain && !nxTrialView.count && nx_trial_submit(2)==-EIO);
+            continue;
+        }
+        send(report(100,1025,reading(0)),0x5203);
+        assert(!nxTrialView.count && trials==1);
+        send(ack(1),0x5203);
+        assert(trials==2 && !nxTrialView.count);
+        checkWire(true);
+        check("sample=stopping");
+        if (fault==5) {
+            tick+=1000;
+            pump();
+            check("sample=failed");
+            assert(nxTrialView.uncertain && !nxTrialView.count && nx_trial_submit(2)==-EIO);
+            continue;
+        }
+        send(ack(2),0x5203);
+        assert(trials==3 && qsh_rd32(sent.data+4)==6 && qsh_rd32(sent.data+40)==0x5203);
+        check("sample=ready kind=1 tried=01 options=3e");
+        check("stopped=1 closed=1 uncertain=0 count=1 accuracy=3 data=150250,0,0 axis=na age_ms=0");
+        assert(nx_trial_submit(1)==-EALREADY && !nx_trial_submit(2));
+        check("sample=pending kind=2");
+        assert(!strstr(text,"data="));
+        if (fault==6) nxBatteryInterrupted();
+        else { tick+=1000; pump(); }
+        assert(nx_trial_text(text,sizeof text)>0 && !strstr(text,"data=") && !nxTrialPending);
+        assert(s.gets==6 && s.messages==1 && !s.inputs && !s.enables && trials==3);
+    }
+    nxBatteryLock=nullptr; mode=0; gClientCount=0;
 }
 
 static void inputs() {
@@ -1132,4 +1262,5 @@ int main() {
     bridge::gaps();
     bridge::test();
     bridge::sensors();
+    bridge::sensorTrials();
 }

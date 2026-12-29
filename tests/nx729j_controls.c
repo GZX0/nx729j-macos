@@ -130,6 +130,10 @@ static int (*nx_usb_input_text)(char *, size_t);
 static int (*nx_usb_input_submit)(void);
 static int (*nx_sensors_submit)(void);
 static int (*nx_sensors_text)(char *, size_t);
+static int (*nx_trial_submit)(unsigned);
+static int (*nx_trial_text)(char *, size_t);
+static unsigned trial;
+static int try_one(unsigned id) { assert(!uid); trial=id; return -EBUSY; }
 static int queries;
 static int submit(void) { assert(uid==0); ++queries; return -EAGAIN; }
 static int alt(char *s, size_t cap) {
@@ -209,6 +213,16 @@ int main(void) {
     assert(run(nxsensors_query,&write)==EINVAL && queries==3);
     value=1;
     assert(run(nxsensors_query,&write)==EAGAIN && queries==4);
+    assert(run(nxsample,&read)==ENOTSUP && run(nxsample_query,&write)==ENOTSUP);
+    nx_trial_submit=try_one; nx_trial_text=alt;
+    uid=501;
+    assert(!run(nxsample,&read) && run(nxsample,&write)==EPERM);
+    assert(!run(nxsample_query,&read) && run(nxsample_query,&write)==EPERM && !trial);
+    uid=0;
+    value=0; assert(run(nxsample_query,&write)==EINVAL && !trial);
+    value=7; assert(run(nxsample_query,&write)==EINVAL && !trial);
+    for (value=1;value<=6;++value) assert(run(nxsample_query,&write)==EBUSY && trial==(unsigned)value);
+    value=1;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;

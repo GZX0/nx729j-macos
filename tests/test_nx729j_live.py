@@ -665,7 +665,7 @@ class HardwareReports(unittest.TestCase):
     def test_sensor_metadata(self):
         query = "/usr/sbin/sysctl -n kern.nxsensors"
         row = (b"sensors=ready sent=11 err=0 window_ms=0 done=3f present=1f available=1d"
-               b" physical=1f primary=1f stream=1c change=03 models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
+               b" physical=1f primary=1f stream=1c change=03 eligible=1d models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
         self.check_cache("sensors", query, row)
         for state, sent, code, window in (("offline", 0, 0, 0), ("idle", 0, 0, 5000), ("pending", 0, 0, 0),
                                           ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0)):
@@ -676,12 +676,36 @@ class HardwareReports(unittest.TestCase):
         for key, values in ((b"ready", [b"running", b"expired"]), (b"sent=11", [b"sent=12", b"sent=13"]),
                             (b"done=3f", [b"done=3e"]), (b"available=1d", [b"available=3d"]),
                             (b"primary=1f", [b"primary=3f"]),
+                            (b"eligible=1d", [b"eligible=1f", b"eligible=2d"]),
+                            (b"icm4,icm4", [b"icm4,lsm6", b"stk3,stk3"]),
                             (b"stream=1c", [b"stream=3c", b"stream=1d"]), (b"err=0", [b"err=5"]),
                             (b"unknown", [b"lps2", b"uuid", b"unknown,unknown"]), (b"29999", [b"30000"])):
             bad.extend(row.replace(key, v) for v in values)
         for data in bad:
             with self.subTest(data=data), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](data, "sensors")
+
+    def test_manual_sensor_sample(self):
+        row = (b"sample=ready kind=3 tried=04 options=3b window_ms=2822 err=0 stopped=1 closed=1 uncertain=0"
+               b" count=3 accuracy=3 data=-9810,0,0 axis=-x age_ms=80")
+        self.check_cache("sample", "/usr/sbin/sysctl -n kern.nxsample", row)
+        for data in (b"sample=offline kind=0 tried=00 options=00 window_ms=0 err=0 stopped=0 closed=0 uncertain=0",
+                     b"sample=pending kind=1 tried=00 options=00 window_ms=0 err=0 stopped=0 closed=0 uncertain=0",
+                     b"sample=failed kind=2 tried=03 options=00 window_ms=0 err=8 stopped=0 closed=1 uncertain=1",
+                     b"sample=arming kind=1 tried=01 options=00 window_ms=0 err=0 stopped=0 closed=0 uncertain=1",
+                     row.replace(b"kind=3 tried=04 options=3b", b"kind=2 tried=02 options=3d")
+                        .replace(b"-9810", b"1").replace(b"-x", b"na")):
+            self.assertEqual(live["hardware_report"](data, "sample"), data.decode())
+        bad = [row + b"\nsecret", row[:row.index(b" count")]]
+        for old, values in ((b"ready", (b"expired", b"stopping")), (b"-x", (b"+x", b"-z")),
+                            (b"options=3b", (b"options=3f", b"options=ff")), (b"err=0", (b"err=1",)),
+                            (b"stopped=1", (b"stopped=0",)), (b"uncertain=0", (b"uncertain=1",)),
+                            (b"count=3", (b"count=2", b"count=65")), (b"accuracy=3", (b"accuracy=1",)),
+                            (b"-9810", (b"-1", b"-400000", b"-10000000")), (b"age_ms=80", (b"age_ms=10000",))):
+            bad.extend(row.replace(old,new) for new in values)
+        for data in bad:
+            with self.subTest(row=data), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](data, "sample")
 
     def check_cache(self, mode, query, sample):
         with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:

@@ -225,6 +225,7 @@ sysctl() {
         kern.nxio_plan) echo 'io=preview' ;;
         kern.nxfan) echo 'FAN st=ok cfg=1c3 level=1 pwm_en=na rpm=na' ;;
         kern.nxusbinput) echo 'usb_input=offline gen=0 err=0 window_ms=0' ;;
+        kern.nxsensors) [ "$1" = -n ] || exit 97; echo 'sensors=offline sent=0 err=0 window_ms=0' ;;
         kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
         kern.nxinput)
             case "$bad" in
@@ -330,6 +331,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("cmd_db=plan" in r.stdout, action == "adsp")
             self.assertEqual("rpm=na" in r.stdout, action in ("fan", "cached"))
             self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
+            self.assertEqual("sensors=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
         for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw"):
