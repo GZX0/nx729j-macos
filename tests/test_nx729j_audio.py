@@ -41,7 +41,7 @@ int main() {
     }
 }
 """, encoding="utf-8")
-            for file in [ROOT / "tests/nx729j_audio.cpp", source]:
+            for file in [ROOT / "tests/nx729j_audio.cpp", ROOT / "tests/nx729j_wcd.cpp", source]:
                 exe = Path(folder) / (file.stem + (".exe" if os.name == "nt" else ""))
                 subprocess.run([*flags, file, "-o", exe], **opts)
                 subprocess.run([exe], timeout=10, **opts)

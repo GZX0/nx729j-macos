@@ -154,12 +154,80 @@ def fragment(i):
     return f"/fragment@{i}/__overlay__"
 
 
+def check_audio(o):
+    # The Qualcomm enumerator stores DevId0 in the low byte of the
+    # first word. Interpreting reg as an ordinary BE address swaps IDs.
+    for i, label in ((51, "lpass_cdc"), (53, "soc"), (62, "qupv3_hub_i2c4"), (72, "qupv3_hub_i2c4")):
+        o.external(f"/fragment@{i}", "target", label)
+    codec = fragment(51) + "/wcd938x-codec"
+    c = o.get(codec)
+    require(c.strings("compatible") == ["qcom,wcd938x-codec"] and c.cells("qcom,split-codec") == [1],
+            "expected WCD938x split codec")
+    rst = fragment(53) + "/msm_cdc_pinctrl@32"
+    o.local(codec, "qcom,wcd-rst-gpio-node", [rst])
+    for i, state in enumerate(("active", "sleep")):
+        o.external(rst, f"pinctrl-{i}", "wcd938x_reset_" + state)
+    for supply, label, uv in (("vddio", "L15B", 1800000), ("vdd-rxtx", "L15B", 1800000),
+                               ("vdd-buck", "L15B", 1800000), ("vdd-mic-bias", "BOB1", 3700000)):
+        o.external(codec, f"cdc-{supply}-supply", label)
+        require(c.cells(f"qcom,cdc-{supply}-voltage") == [uv, uv], "wrong codec supply")
+    require([c.scalar(f"qcom,cdc-micbias{i}-mv") for i in range(1, 5)] == [2500, 2700, 2500, 2500],
+            "wrong microphone bias")
+    for name, node, address, master, irqs, uid, ports in (
+        ("rx", "rx-macro@6AC0000/rx_swr_master", 0x6ad0000, 2, [0, 155, 4], 4, [1, 2, 3, 4, 5]),
+        ("tx", "va-macro@6D44000/va_swr_master", 0x6d30000, 3, [0, 496, 4, 0, 520, 4], 3, [2, 2, 3, 4]),
+    ):
+        path = fragment(51) + "/" + node
+        devpath = path + f"/wcd938x-{name}-slave"
+        m, d = o.get(path), o.get(devpath)
+        require(m.strings("compatible") == ["qcom,swr-mstr"] and m.cells("swrm-io-base") == [address, 0]
+                and m.cells("qcom,swr_master_id") == [master] and m.cells("interrupts") == irqs,
+                "wrong SM8550 SoundWire master")
+        o.local(codec, f"qcom,{name}-slave", [devpath])
+        reg = d.cells("reg")
+        require(d.strings("compatible") == ["qcom,wcd938x-slave"] and len(reg) == 2 and reg[0] < 1 << 16,
+                "wrong SoundWire peripheral")
+        raw = struct.pack("<IH", reg[1], reg[0])
+        require(raw == bytes([0x20 | uid, 0x02, 0x17, 0x01, 0x0d, 0]), "wrong WCD938x identity")
+        # Join the codec's five-word tuples to the master's three-word
+        # table by channel ID. Indices on the codec start at zero here.
+        master_map, channels = m.cells("qcom,swr-port-mapping"), c.cells(f"qcom,{name}_swr_ch_map")
+        require(len(master_map) % 3 == 0 and len(channels) == (40 if name == "rx" else 65),
+                "invalid SoundWire map length")
+        by_id = {ch: (port, mask) for port, ch, mask in zip(*[iter(master_map)] * 3)}
+        require(len(by_id) * 3 == len(master_map), "duplicate SoundWire master channel")
+        mapped = [set() for _ in ports]
+        stereo = []
+        for i, ch, mask, lane, master_ch in zip(*[iter(channels)] * 5):
+            require(i < len(ports) and lane == 0 and mask in (1, 2, 4, 8) and master_ch in by_id,
+                    "invalid SoundWire channel")
+            port, target = by_id[master_ch]
+            mapped[i].add(port)
+            if i == 0:
+                stereo.append((ch, mask, master_ch, target))
+        require(mapped == [{p} for p in ports], "codec does not match Linux port map")
+        require(stereo == ([(14, 1, 14, 1), (15, 2, 15, 2)] if name == "rx"
+                           else [(30, 1, 46, 1), (31, 2, 47, 2)]), "wrong headphone or ADC1/2 channels")
+    motor = o.get(fragment(62) + "/haptic_hv_r@5A")
+    require(motor.cells("reg") == [0x5a] and motor.strings("compatible") == ["awinic,haptic_hv_r"],
+            "wrong shared I2C4 motor")
+    for addr, gpio in ((0x34, 121), (0x35, 123)):
+        path = fragment(72) + f"/tfa98xx@{addr:x}"
+        a = o.get(path)
+        require(a.strings("compatible") == ["tfa,tfa98xx"] and a.cells("reg") == [addr]
+                and a.cells("reset-polarity") == [1], "wrong TFA topology")
+        for key, pin in (("reset-gpio", gpio), ("irq-gpio", gpio+1)):
+            o.external(path, key, "tlmm")
+            require(a.cells(key)[1:] == [pin, 0], "wrong TFA pin")
+
+
 def check_overlay(root):
     for n in root.walk():
         require(not {"maximum-speed", "qcom,qmp-phy-reg-offset", "qcom,qmp-phy-init-seq", "dr_mode"}
                 .intersection(n.properties), "review overlay USB speed, mode or QMP changes")
     o = Overlay(root)
     require(root.cells("qcom,board-id") == [0x10008, 0], "wrong board")
+    check_audio(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
         o.external(f"/fragment@{n}", "target", key)
@@ -386,6 +454,20 @@ def check_base(root, overlay, qmp=None):
     require(t.symbol("soc") is t.get("/soc") and t.symbol("tlmm") is t.get("/soc/pinctrl@f000000")
             and t.symbol("spmi_bus") is t.get("/soc/qcom,spmi@c42d000"), "unexpected bus or TLMM")
     check_bluetooth(t, overlay)
+    hub = "/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@990000"
+    require(t.get("/__symbols__").strings("qupv3_hub_i2c4") == [hub] and hub in t.nodes
+            and t.nodes[hub].cells("reg") == [0x990000, 0x4000],
+            "wrong audio I2C controller")
+    require(t.symbol("lpass_cdc") is t.get("/soc/spf_core_platform/lpass-cdc") and t.symbol("BOB1").enabled(),
+            "wrong codec provider")
+    for state, level in (("active", "high"), ("sleep", "low")):
+        key = "wcd938x_reset_" + state
+        path = "/soc/pinctrl@f000000/" + key
+        mux, cfg = t.get(path + "/mux"), t.get(path + "/config")
+        require(t.symbol(key) is t.get(path) and mux.strings("function") == ["gpio"]
+                and cfg.strings("pins") == mux.strings("pins") == ["gpio108"]
+                and cfg.cells("drive-strength") == [16] and cfg.properties.get("output-" + level) == b""
+                and len({"output-low", "output-high"} & cfg.properties.keys()) == 1, "wrong WCD reset")
     g = t.get("/soc/qcom,pmic_glink")
     require(g.strings("qcom,pmic-glink-channel") == ["PMIC_RTR_ADSP_APPS"]
             and g.strings("qcom,subsys-name") == ["lpass"]
@@ -462,6 +544,9 @@ def check(boot, table, qmp=None):
     require(n > 0, "no base DTBs")
     return {"base_dtbs": n, "dtbo_count": count, "nx729j_index": index,
             "overlays_applied": False, "runtime_checked": False,
+            "audio": {"rx_id": "240217010d00", "tx_id": "230217010d00", "reset": 108,
+                      "rx_master_ports": [1, 2, 3, 4, 5], "tx_master_ports": [2, 2, 3, 4],
+                      "tfa_i2c": ["34", "35"], "motor_i2c": "5a", "amp_revision": None},
             "bluetooth": {"base": "0x898000", "intid": 493, "wake_gpio": 79, "wake_byte": "fd",
                           "qup2_sid": "0x423", "dma_pool": ["0x40000000", "0x10000000"],
                           "serial_gpio": [76, 77, 78, 79], "bt_en": 81, "bt_sw_ctrl": 82,

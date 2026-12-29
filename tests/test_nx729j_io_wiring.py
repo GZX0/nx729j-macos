@@ -85,6 +85,9 @@ class Retail(unittest.TestCase):
         self.assertEqual(result["bluetooth"]["qup2_sid"], "0x423")
         self.assertFalse(result["bluetooth"]["dma_ownership_checked"])
         self.assertEqual(result["qup2_peer"]["gpi_dma_sid"], "0x436")
+        self.assertEqual(result["audio"]["rx_id"], "240217010d00")
+        self.assertEqual(result["audio"]["tx_id"], "230217010d00")
+        self.assertIsNone(result["audio"]["amp_revision"])
 
     @unittest.skipUnless(QMP.is_file(), "requires pinned QcomQmpUsb3.h")
     def test_linux_usb3_parameters(self):
@@ -180,6 +183,34 @@ class Retail(unittest.TestCase):
                     wire["check_bluetooth"](t, overlay)
             finally:
                 sar.properties[key] = original
+
+    def test_both_audio_endpoints_and_shared_i2c4(self):
+        get, frag = self.overlay.get, wire["fragment"]
+        codec = get(frag(51) + "/wcd938x-codec")
+        self.reject(codec, "qcom,rx-slave", codec.properties["qcom,tx-slave"])
+        self.reject(codec, "qcom,cdc-micbias2-mv", props(2500))
+        self.reject(codec, "qcom,cdc-vdd-rxtx-voltage", props(2800000, 2800000))
+        self.reject(codec, "qcom,tx_swr_ch_map", codec.properties["qcom,tx_swr_ch_map"][4:])
+        for role, path in (("rx", "/rx-macro@6AC0000/rx_swr_master"),
+                           ("tx", "/va-macro@6D44000/va_swr_master")):
+            m = get(frag(51) + path)
+            d = get(frag(51) + path + f"/wcd938x-{role}-slave")
+            self.reject(d, "reg", props(0xd, 0x01170223 if role == "rx" else 0x01170224))
+            self.reject(d, "reg", props(0x1000d, d.cells("reg")[1]))
+            self.reject(m, "interrupts", props(0, 156, 4))
+            self.reject(m, "swrm-io-base", props(0x6b10000, 0))
+            key = "qcom,swr-port-mapping"
+            mapping = m.cells(key)
+            mapping[3] = 5
+            self.reject(m, key, props(*mapping))
+            self.reject(m, key, m.properties[key] * 2)
+        self.reject(self.base.get("/soc/pinctrl@f000000/wcd938x_reset_sleep/config"),
+                    "pins", b"gpio90\0", True)
+        self.reject(get(frag(62) + "/haptic_hv_r@5A"), "reg", props(0x34))
+        for addr in (0x34, 0x35):
+            amp = get(frag(72) + f"/tfa98xx@{addr:x}")
+            self.reject(amp, "reset-polarity", props(0))
+            self.reject(amp, "reset-gpio", amp.properties["irq-gpio"])
 
     def test_swapped_external_and_local_fixups(self):
         fix = self.overlay.get("/__fixups__")

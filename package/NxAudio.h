@@ -2,6 +2,7 @@
 // NX729J: observe the existing TLMM state only. A reset output latch
 // does not establish power, codec presence, jack state or playback.
 #pragma once
+#include "NxWcd.h"
 #include <stdint.h>
 #ifdef KERNEL
 #include <libkern/libkern.h>
@@ -14,7 +15,7 @@
 namespace nx_audio {
 struct Pin { unsigned gpio; bool output; };
 constexpr Pin pins[] = {
-    {108, true},                     // WCD9385 reset
+    {wcd::reset, true},              // WCD9385 reset
     {121, true}, {122, false},       // hub I2C4 TFA@34 reset, IRQ
     {123, true}, {124, false}        // hub I2C4 TFA@35 reset, IRQ
 };
