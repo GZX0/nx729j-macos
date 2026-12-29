@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Single-use, polled USB2 or USB3 hub identity check. No XNU hook, regulator writes,
-// mode switch, SetConfiguration, downstream port power or driver binding.
+// Single-use, polled USB2 or USB3 hub check. The default probe stops at
+// Addressed. An opt-in, externally powered test fixture can additionally
+// configure a hub and read its class descriptor. No XNU hook, regulator
+// writes, role change, downstream port power request or driver binding.
 // This object is intentionally independent of the gadget and AppleUSBXHCI.
 #pragma once
 #include "NxXhci.h"
@@ -9,16 +11,32 @@
 namespace nx_usb::xhci {
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
-    Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain
+    Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
+    Power, Configuration, Class
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
-                  ConfigHeader, ConfigBody, Disable };
+                  ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
+                  HubBody, HubStatus, PortStatus, Release, Deconfigure };
+// Opt-in only. check() is a live platform grant, never inferred from VID/PID,
+// a USB descriptor, a PD contract or a read of VBUS. It must also cover the
+// possibility that a hub switches on its sockets automatically on configuration.
+// The owner must have verified the external supply, protection, current budget
+// and a physically empty test fixture before granting it. Revoke atomically
+// with the controller lease, with an independent hard deadline for the grant.
+struct HubGrant {
+    const void *owner=nullptr;
+    uint32_t identity=0; // low 16 bits VID, high 16 bits PID
+    unsigned maxMa=0;
+    bool (*check)(const void *,const nx_qmp::Route &,Link,uint32_t,unsigned)=nullptr;
+};
 struct Report {
     Result result=Result::Refused;
     Step step=Step::Lease;
     bool touched=false, halted=false;
     unsigned completions=0, linkMbps=0;
     HubConfig config{};
+    HubDetails details{};
+    bool configurationUnresolved=false;
 };
 
 // owned(window,plan) checks the SAME controller, SID, ASID, active SMMU
@@ -45,10 +63,18 @@ class Probe {
     Report r{};
     bool used=false, running=false, ready=false;
     unsigned next=0, cmd=0, root=0, speed=0;
+    HubGrant grant{};
+    unsigned cursor=Area::setup(3), requestedMa=0;
+    bool granted=false;
+    using Query=Area::Query;
 
     bool fail(Result why) { r.result=why; return false; }
     bool owned() { return io.owned(w,plan); }
-    bool live() { return (owned() && io.current(route,link) && owned()) || fail(Result::Changed); }
+    bool live() {
+        return (owned() && io.current(route,link) && (!granted ||
+                grant.check(grant.owner,route,link,grant.identity,requestedMa)) && owned()) ||
+               fail(Result::Changed);
+    }
     bool get(unsigned reg, uint32_t &word) {
         if (!live()) return false;
         if (!region(reg,4) || !io.load32(reg,word) || word==UINT32_MAX) return fail(Result::Access);
@@ -216,19 +242,19 @@ class Probe {
         }
         return fail(Result::Timeout);
     }
-    bool submit(unsigned offset, bool transfer, unsigned slot) {
+    bool submit(unsigned offset, bool transfer, unsigned slot, unsigned tail=32) {
         uint32_t s=0;
         if (!health() || !port(s)) return false;
         io.fence();
         mem.p[offset+12]|=1;
         io.fence();
         if (!set(caps.door+(transfer?4:0),transfer?1:0)) return false;
-        return waitEvent(offset+(transfer?32:0),slot,transfer);
+        return waitEvent(offset+(transfer?tail:0),slot,transfer);
     }
     bool command(Step step, unsigned type, unsigned slot, unsigned arg=0, unsigned extra=0) {
         r.step=step;
         if (!live()) return false;
-        if (cmd>=4) return fail(Result::Unexpected);
+        if (cmd>=6) return fail(Result::Unexpected);
         const unsigned off=commands+16*cmd++;
         mem.trb(off,arg,0,0,(type<<10)|extra);
         return submit(off,false,slot);
@@ -241,6 +267,87 @@ class Probe {
         io.fence();
         if (copy) for (unsigned i=0;i<bytes;++i) copy[i]=mem.p[buffer+i];
         return live();
+    }
+    bool query(Step step,Query q,unsigned arg,unsigned bytes,uint8_t *dst=nullptr) {
+        r.step=step;
+        if (!live()) return false;
+        const unsigned off=cursor;
+        if (!granted || !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
+        if (q==Query::Enable) r.configurationUnresolved=true;
+        if (!submit(off,true,1,bytes?32:16)) return false;
+        io.fence();
+        if (dst) for (unsigned i=0;i<bytes;++i) dst[i]=mem.p[buffer+i];
+        return live();
+    }
+    bool active(Step step,unsigned number) {
+        if (!query(step,Query::Active,0,1)) return false;
+        return mem.p[buffer]==number || fail(Result::Configuration);
+    }
+    bool powered(Step step) {
+        if (!query(step,Query::Power,0,2)) return false;
+        // Self-powered bit must remain set before and after configuration.
+        const unsigned v=mem.get(buffer)&65535;
+        return ((v&1) && !(v&(speed==3?0xfffc:0xffe0))) || fail(Result::Power);
+    }
+    bool healthyHub() {
+        if (!query(Step::HubStatus,Query::Status,0,4)) return false;
+        const unsigned v=mem.get(buffer);
+        if (v&0x20002) return fail(Result::Overcurrent);
+        if (v&0x10001) return fail(Result::Power);
+        return !v || fail(Result::Class);
+    }
+    bool readClass(const HubConfig &config,HubDetails &details) {
+        uint8_t head[12]{},body[HubDetails::maxBytes]{};
+        const unsigned first=speed==3?9:12;
+        if (!query(Step::HubHeader,Query::Hub,0,first,head)) return false;
+        const unsigned n=HubDetails::size(head,first,speed);
+        if (!n || n<first || n>sizeof body) return fail(Result::Class);
+        if (n>first) {
+            if (!query(Step::HubBody,Query::Hub,0,n,body)) return false;
+            for (unsigned i=0;i<first;++i) if (head[i]!=body[i]) return fail(Result::Class);
+        }
+        if (!HubDetails::parse(n>first?body:head,n,speed,config,details)) return fail(Result::Class);
+        if (!healthyHub()) return false;
+        for (unsigned i=1;i<=details.ports;++i) {
+            if (!query(Step::PortStatus,Query::Port,i,4)) return false;
+            const auto result=details.port(i,speed,mem.get(buffer));
+            if (result==HubDetails::State::Fault) return fail(Result::Overcurrent);
+            if (result!=HubDetails::State::Ok) return fail(Result::Class);
+        }
+        return healthyHub() && powered(Step::HubStatus) && active(Step::HubStatus,config.number);
+    }
+    bool survey(const HubConfig &config, uint32_t identity) {
+        r.step=Step::Budget;
+        if (!grant.owner || !grant.check || !(identity&65535) || (identity&65535)==65535 ||
+            identity!=grant.identity || !config.selfPowered || !grant.maxMa ||
+            config.maxMa>grant.maxMa || route.source || ((route.status>>16)&7)!=3)
+            return fail(Result::Power);
+        requestedMa=config.maxMa;
+        granted=true;
+        if (!active(Step::Budget,0) || !powered(Step::Budget)) return false;
+        const unsigned addr=mem.get(outCtx+12)&255;
+        if (!mem.interrupt(caps,root,speed,config)) return fail(Result::Configuration);
+        if (!command(Step::Configure,12,1,iova(inCtx),1u<<24)) return false;
+        io.fence();
+        if (!mem.configured(caps,root,speed,config,addr)) return fail(Result::Configuration);
+        if (!query(Step::Select,Query::Enable,config.number,0) ||
+            !active(Step::Select,config.number) || !powered(Step::Select)) return false;
+        HubDetails details{};
+        const bool ok=readClass(config,details);
+        const auto reason=r.result;
+        const auto where=r.step;
+        // Class validation can fail after clean EP0 completion. Undo only
+        // that case or a clean survey. Never send after a transport fault.
+        if (!ok && reason!=Result::Class) return false;
+        if (!query(Step::Release,Query::Release,0,0) || !active(Step::Release,0)) return false;
+        r.configurationUnresolved=false;
+        if (!command(Step::Deconfigure,12,1,0,(1u<<24)|(1u<<9))) return false;
+        io.fence();
+        if (!mem.addressed(caps,root,speed) || (mem.get(outCtx+12)&255)!=addr ||
+            (mem.get(outCtx+Area::dci(config)*caps.stride)&7)) return fail(Result::Configuration);
+        if (!ok) { r.step=where; return fail(reason); }
+        r.details=details;
+        return true;
     }
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
@@ -269,6 +376,7 @@ class Probe {
         bool hub=false;
         unsigned protocol=0;
         if (!mem.device(speed,hub,protocol)) return fail(Result::Descriptor);
+        const uint32_t identity=mem.get(buffer+8);
         HubConfig config{};
         if (hub) {
             uint8_t header[HubConfig::headerBytes]{}, body[HubConfig::maxBytes]{};
@@ -277,6 +385,7 @@ class Probe {
             if (!bytes || bytes>sizeof body) return fail(Result::Descriptor);
             if (!descriptor(Step::ConfigBody,2,bytes,body)) return false;
             if (!HubConfig::parse(header,body,bytes,speed,protocol,config)) return fail(Result::Descriptor);
+            if (grant.check && !survey(config,identity)) return false;
         }
         if (!command(Step::Disable,10,1,0,1u<<24)) return false;
         r.config=config;
@@ -306,6 +415,12 @@ public:
         : io(b), w(area), plan(cfg), route(expected), contact(cc), link(kind), mem{area.data} {}
     Probe(const Probe &)=delete;
     Probe &operator=(const Probe &)=delete;
+    Report runExternal(const HubGrant &allow) {
+        if (used || !allow.owner || !allow.check || !allow.identity || !allow.maxMa ||
+            route.source || ((route.status>>16)&7)!=3) return {};
+        grant=allow;
+        return run();
+    }
     Report run() {
         if (used) return {};
         used=true;
@@ -315,7 +430,7 @@ public:
             if (!r.halted) r.result=Result::Retain;
             else if (done && live()) r.linkMbps=mbps(speed);
         }
-        if (!r.linkMbps) r.config={};
+        if (!r.linkMbps) { r.config={}; r.details={}; }
         return r;
     }
 };

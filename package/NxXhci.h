@@ -15,6 +15,11 @@ constexpr unsigned dcbaa=0, scratchList=0x800, erst=0x900, inCtx=0x1000,
                    outCtx=0x2000, commands=0x3000, events=0x4000, control=0x5000,
                    buffer=0x6000, scratch=0x7000, ringSize=256;
 constexpr unsigned maxScratch=(dma::kBytes-scratch)/dma::kPage;
+// A parked interrupt ring, separate from both the EP0 buffer and the
+// scratchpads. It never receives a transfer or an endpoint doorbell.
+constexpr unsigned parked=buffer+0x400, parkedSize=32;
+static_assert(buffer+HubConfig::maxBytes<=parked && parked+16*parkedSize<=scratch &&
+              (parked&63)==0, "interrupt ring");
 static_assert(maxScratch==25 && scratchList+8*maxScratch<=erst && erst+16<=inCtx &&
               33*64<=outCtx-inCtx && ringSize*16==dma::kPage, "xHC layout");
 constexpr uint32_t iova(unsigned offset) { return dma::kIova+offset; }
@@ -157,6 +162,69 @@ struct Area {
         const unsigned state=get(outCtx+12), addr=state&255;
         return (state>>27)==2 && addr && addr<=127 && (get(outCtx+c.stride)&7)==1 &&
                ((get(outCtx+4)>>16)&255)==port && ((get(outCtx)>>20)&15)==speed;
+    }
+    static unsigned dci(const HubConfig &cfg) { return 2*(cfg.endpoint&15)+1; }
+    // xHCI 1.1 4.6.6 and 6.2.3. Configure only the default interface's
+    // interrupt-IN endpoint. No hub context or downstream slots. The
+    // alternate multi-TT setting must never be selected by this survey.
+    bool interrupt(const Caps &c,unsigned port,unsigned speed,const HubConfig &cfg) {
+        if ((c.stride!=32 && c.stride!=64) || !port || port>c.ports ||
+            cfg.endpoint<0x81 || cfg.endpoint>0x8f || !cfg.interval || cfg.interval>16 ||
+            !cfg.payload || cfg.payload>cfg.packet || cfg.packet>1024 || !mbps(speed) ||
+            !addressed(c,port,speed)) return false;
+        const unsigned id=dci(cfg), slot=inCtx+c.stride, ep=slot+id*c.stride;
+        for (unsigned i=0;i<33*c.stride;i+=4) put(inCtx+i,0);
+        put(inCtx+4,1u|(1u<<id));
+        put(slot,(id<<27)|(speed<<20));
+        put(slot+4,port<<16);
+        put(ep,(cfg.interval-1)<<16);
+        put(ep+4,(cfg.packet<<16)|(7u<<3)|(3u<<1));
+        put(ep+8,iova(parked)|1);
+        put(ep+16,(cfg.payload<<16)|cfg.payload);
+        trb(parked+16*(parkedSize-1),iova(parked),0,0,(6u<<10)|3);
+        return true;
+    }
+    bool configured(const Caps &c,unsigned port,unsigned speed,const HubConfig &cfg,unsigned addr) const {
+        const unsigned id=dci(cfg), ep=outCtx+id*c.stride;
+        return (get(outCtx+12)&0xf80000ff)==((3u<<27)|addr) &&
+               ((get(outCtx+4)>>16)&255)==port && ((get(outCtx)>>20)&15)==speed &&
+               (get(outCtx)>>27)==id && (get(outCtx+c.stride)&7)==1 &&
+               (get(ep)&7)==1 && ((get(ep+4)>>3)&7)==7 && (get(ep+4)>>16)==cfg.packet &&
+               (get(ep+8)&~15u)==iova(parked) && !get(ep+12);
+    }
+    // Fixed request grammar for the explicit external-power survey. The two
+    // allowed OUT requests set the approved configuration or undo it. No
+    // class OUT, CLEAR_FEATURE, port power, reset, indicator or hub depth.
+    enum class Query { Active, Power, Enable, Release, Hub, Status, Port };
+    bool query(unsigned &off,Query q,unsigned arg,unsigned bytes,unsigned speed) {
+        if (!mbps(speed) || off<setup(3) || off>control+16*(ringSize-4) || (off&15)) return false;
+        uint32_t req=0, index=0;
+        switch (q) {
+            case Query::Active:
+                if (bytes!=1 || arg) return false;
+                req=0x880; break;
+            case Query::Power:
+                if (bytes!=2 || arg) return false;
+                req=0x80; break;
+            case Query::Enable: case Query::Release:
+                if (bytes || (q==Query::Enable ? !arg || arg>255 : arg!=0)) return false;
+                req=0x900|(arg<<16); break;
+            case Query::Hub:
+                if (arg || (speed==3 ? (bytes<9 || bytes>HubDetails::maxBytes || !(bytes&1)) :
+                                        bytes!=12)) return false;
+                req=speed==3?0x290006a0:0x2a0006a0; break;
+            case Query::Status: case Query::Port:
+                if (bytes!=4 || (q==Query::Status ? arg!=0 : !arg || arg>(speed==3?31u:15u))) return false;
+                req=q==Query::Status?0xa0:0xa3;
+                index=arg; break;
+            default: return false;
+        }
+        for (unsigned i=0;i<HubDetails::maxBytes;++i) p[buffer+i]=0;
+        trb(off,req,index|(bytes<<16),8,(2u<<10)|64|(bytes?3u<<16:0));
+        if (bytes) trb(off+16,iova(buffer),0,bytes,(3u<<10)|(1u<<16)|5);
+        trb(off+(bytes?32:16),0,0,0,(4u<<10)|33|(bytes?0:1u<<16));
+        off+=bytes?48:32;
+        return true;
     }
     // Standard GET_DESCRIPTOR, index zero only. Every request fits one
     // EP0 packet and gets its own three TRBs. A late completion for the

@@ -52,6 +52,15 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 [配置解析](../package/NxHubConfig.h)只接受一个 Hub 接口。USB 2.0 高速模式检查 25 字节的无 TT 或单 TT 配置，或带第二种接口设置的 41 字节多 TT 配置。USB 3.x 检查 31 字节配置，要求中断 IN 端点和 SuperSpeed 附属描述符。两次读到的头必须逐字节一致。以 2 或 8 mA 为单位换算声明的最大取电量，仅代表设备的配置声明。没有读取设备名称或序列号。参照 [Linux 的 hub_probe 和 hub_configure](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/hub.c#L1860-L2016)，端口数和下游开关要等到设备配置完成后才能核实。当前未发 SET_CONFIGURATION，未向下游供电，未注册 AppleUSBXHCI。
 
+### 独立供电 Hub 的端口调查
+
+上面的默认 `run()` 保持在 Addressed 阶段。仅主机测试使用独立的 `runExternal()`，限定为 PD 受电、USB 数据主机、外部供电的已知 Hub。平台须单独验证外部电源、保护、空载条件和功率预算，并在每次访问前后重新核实授权，不能依靠设备自报的标识和额定取电量。手机上没有这个授权入口。某些 Hub 配置完成后会自行给插座供电，即使没有发出端口电源指令。
+
+1. 确认当前配置为零，自供电状态有效。依照 [xHCI 端点初始化](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/host/xhci-mem.c#L1401-L1504)，仅给默认接口的中断 IN 端点留一个空环，不提交中断传输。验证端点和插槽上下文后，主机模型向设备发送 SET_CONFIGURATION 并核对配置及供电。
+2. 对照 [Linux Hub 描述符](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/hub.c#L416-L446)和[端口位定义](https://github.com/gregkh/linux/blob/v6.18.66/include/uapi/linux/usb/ch11.h#L115-L220)。高速 Hub 先读 9 字节，超过 7 口则按实际长度复读并核对前缀，最多 31 口。SuperSpeed 固定读 12 字节，最多 15 口。核对中断位图容量、不可拔端口、逻辑开关和过流保护方式，记录上电等待时间、TT 时间或链路延迟。
+3. 两次 Hub 状态读取之间，按端口号查询供电、连接、使能和变化位。USB 2 电源是位 8，USB 3 为位 9。不会复位下游、写端口电源或清除改变位。静态配置和位图均不能证明有键鼠可用。
+4. 正常完成时先撤销设备配置并回读零，再撤销主控制器的端点配置，最后禁用插槽并停机。断线、过流、丢失授权或传输异常后不再发控制请求。若设置过配置但未证实撤销，保留 `configurationUnresolved`，不发布端口或速率。控制器停机也不能证明外设已解除配置。
+
 这些路径目前只在[本地寄存器模拟](../tests/nx729j_usb_hub.cpp)中运行。模拟通过已有的 Wire SMMU 测试建立专用映射，并逐次注入读写失败、拔线和归属丢失。真机仍缺少供电、路由、控制器和受限 DMA 的完整授权与接管，未把测试入口暴露给启动参数。不能据此宣称 macOS 已能使用 Hub、键鼠或 U 盘。
 
 ### USB3 参数对照

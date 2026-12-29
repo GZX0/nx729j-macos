@@ -398,7 +398,250 @@ static void descriptors() {
     }
 }
 
+// A second, explicit fixture for an externally powered dock. Decode its
+// requests independently of Area::query, including every transfer's tail.
+enum class Defect {
+    None, NoGrant, WrongId, Budget, VbusSource, BusPowered, AlreadySet, NoPower, LostPower,
+    BadContext, BadConfig, Unplugged, WrongLength, WrongType, Changed, Capacity, BadStatus,
+    BadPort, HubOcp, PortOcp, LocalLost, Dropped, OldStatus, BadDisable, BadRelease
+};
+struct Dock : Bus {
+    unsigned ports, offset=0x5090, nextCmd=0x3030, classReads=0, snapshots=0, sets=0, releases=0;
+    unsigned devConfig=0, portReads=0, denyAt=0, endpt;
+    mutable unsigned checked=0;
+    Defect defect;
+    Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1)
+        : Bus(ok,id,false,stride),ports(n),endpt(endpoint),defect(f) {}
+    static bool verify(const void *ctx,const nx_qmp::Route &path,Link kind,uint32_t identity,unsigned ma) {
+        const Dock &b=*static_cast<const Dock *>(ctx);
+        assert(b.lease && b.cable && b.path==path && !path.source && (kind==Link::Usb3)==b.usb3);
+        assert(identity==0x55010042 && ma==(b.usb3?400u:100u));
+        return ++b.checked!=b.denyAt;
+    }
+    void command() {
+        const unsigned ctrl=mem.get(nextCmd+12);
+        const unsigned type=(ctrl>>10)&63, id=endpt*2+1;
+        const unsigned input=0x1000+stride, inputEp=input+stride*id, output=0x2000+id*stride;
+        assert(!mem.get(nextCmd+4) && !mem.get(nextCmd+8) && ctrl>>24==1 && (ctrl&1));
+        if (nextCmd==0x3030) {
+            assert(type==12 && !(ctrl&512) && !devConfig && checked && active && !sets);
+            assert(mem.get(nextCmd)==0x90001000 && !mem.get(0x1000) &&
+                   mem.get(0x1004)==(1u|(1u<<id)));
+            assert(mem.get(input)==((id<<27)|(speed<<20)) && mem.get(input+4)==(root<<16));
+            assert(mem.get(inputEp)==(11u<<16) && mem.get(inputEp+4)==((2u<<16)|62u));
+            assert(mem.get(inputEp+8)==0x90006401 && !mem.get(inputEp+12));
+            const unsigned bytes=(defect==Defect::Capacity && usb3)?1:2;
+            assert(mem.get(inputEp+16)==(bytes|(bytes<<16)));
+            assert(!mem.get(0x640c) && mem.get(0x65f0)==0x90006400 && mem.get(0x65fc)==0x1803);
+            mem.put(0x2000,mem.get(input)); mem.put(0x200c,0x18000001);
+            mem.put(output,defect==Defect::BadContext?0:1);
+            mem.put(output+4,mem.get(inputEp+4)); mem.put(output+8,0x90006401);
+        } else if (nextCmd==0x3040) {
+            assert(type==12 && (ctrl&512) && !mem.get(nextCmd) && !devConfig && releases==1);
+            mem.put(0x200c,0x10000001);
+            if (defect!=Defect::BadDisable) mem.put(output,0);
+        } else {
+            assert(nextCmd==0x3050 && type==10 && !mem.get(nextCmd) && !devConfig && releases==1);
+            active=false;
+        }
+        push(0x90000000+nextCmd,0,1u<<24,0x01008401);
+        nextCmd+=16;
+    }
+    void controlRead() {
+        assert(checked && active);
+        const unsigned req=mem.get(offset), hi=mem.get(offset+4), n=hi>>16, index=hi&65535;
+        assert(mem.get(offset+8)==8 && mem.get(offset+12)==(n?0x30841u:0x841u));
+        assert(!index || req==0xa3);
+        const unsigned status=offset+(n?32:16);
+        assert(!mem.get(status) && !mem.get(status+4) && !mem.get(status+8));
+        assert(mem.get(status+12)==(n?0x1021u:0x11021u));
+        if (n) {
+            assert(mem.get(offset+16)==0x90006000 && !mem.get(offset+20) &&
+                   mem.get(offset+24)==n && mem.get(offset+28)==0x10c05);
+        }
+        for (unsigned i=0;i<15;++i) assert(!data[0x6000+i]);
+        switch (req) {
+        case 0x880:
+            assert(n==1);
+            data[0x6000]=uint8_t(devConfig);
+            if (defect==Defect::AlreadySet && !sets) data[0x6000]=1;
+            if (defect==Defect::BadConfig && devConfig) data[0x6000]=2;
+            if (defect==Defect::BadRelease && releases) data[0x6000]=3;
+            break;
+        case 0x80:
+            assert(n==2);
+            data[0x6000]=(defect==Defect::NoPower || (devConfig && defect==Defect::LostPower))?0:1;
+            break;
+        case 0x30900:
+            assert(!n && !devConfig && !sets++ && nextCmd==0x3040);
+            devConfig=3;
+            if (defect==Defect::Unplugged) cable=false;
+            break;
+        case 0x900:
+            assert(!n && devConfig==3 && !releases++ && nextCmd==0x3040);
+            devConfig=0;
+            break;
+        case 0x290006a0: case 0x2a0006a0: {
+            const unsigned bytes=usb3?12:9+2*(ports/8);
+            assert(devConfig==3 && (req==0x2a0006a0)==usb3 && n==(classReads?bytes:usb3?12:9));
+            uint8_t hub[15]={uint8_t(bytes),uint8_t(usb3?0x2a:0x29),uint8_t(ports),
+                             uint8_t(usb3?13:237),0,25,10,2,0,0,0,0};
+            if (usb3) {hub[8]=0xff; hub[9]=0xff; hub[10]=2;}
+            else for (unsigned i=8+ports/8;i<bytes;++i) hub[i]=255;
+            if (defect==Defect::WrongLength) hub[0]++;
+            if (defect==Defect::WrongType) hub[1]++;
+            if (defect==Defect::Changed && classReads) hub[5]++;
+            for (unsigned i=0;i<n;++i) data[0x6000+i]=hub[i];
+            ++classReads;
+            break;
+        }
+        case 0xa0:
+            assert(devConfig==3 && classReads && n==4);
+            ++snapshots;
+            if (defect==Defect::HubOcp) mem.put(0x6000,2u<<16);
+            if (defect==Defect::LocalLost && snapshots==2) mem.put(0x6000,1);
+            if (defect==Defect::BadStatus) mem.put(0x6000,4);
+            break;
+        case 0xa3:
+            assert(devConfig==3 && n==4 && index==++portReads && index<=ports && snapshots==1);
+            mem.put(0x6000,(usb3?0x200:0x100)|(index==1?3:index==ports?0x10000:0));
+            if (defect==Defect::BadPort) mem.put(0x6000,2);
+            if (defect==Defect::PortOcp && index==ports) mem.put(0x6000,8);
+            break;
+        default: assert(false); // no power, reset, clear-feature or arbitrary control transfer
+        }
+        const bool old=defect==Defect::OldStatus && devConfig;
+        if (defect!=Defect::Dropped || !devConfig)
+            push(0x90000000+status-(old?32:0),0,1u<<24,0x01018001);
+        offset=status+16;
+    }
+    bool store32(unsigned off,uint32_t v) {
+        if ((off!=db && off!=db+4) || bells<6) {
+            const bool ok=Bus::store32(off,v);
+            if (off==db+4) {
+                if (bells==4) mem.put(0x6008,0x55010042);
+                if (bells>4 && defect==Defect::BusPowered) data[0x6007]=0x80;
+                if (bells==6) {
+                    data[0x6014]=uint8_t(0x80|endpt);
+                    if (defect==Defect::Capacity && usb3) data[0x601d]=1;
+                }
+            }
+            return ok;
+        }
+        assert(lease && cable && running && barriers && active && ++bells<=64);
+        ++nwrite;
+        if (off==db) { assert(!v); command(); }
+        else { assert(v==1); controlRead(); }
+        return nwrite!=badWrite;
+    }
+    Report inspect() {
+        HubGrant g{this,0x55010042,usb3?400u:100u,verify};
+        if (defect==Defect::NoGrant) g.check=nullptr;
+        if (defect==Defect::WrongId) g.identity^=1;
+        if (defect==Defect::Budget) --g.maxMa;
+        if (defect==Defect::VbusSource) path.source=true;
+        Probe p(*this,window,cfg,path,cc,usb3?Link::Usb3:Link::Usb2);
+        const Report r=p.runExternal(g);
+        if (r.result!=Result::Hub) assert(!r.details.ports && !r.linkMbps && !r.config.number);
+        if (r.touched && !r.halted) assert(r.result==Result::Retain);
+        if (devConfig) assert(r.configurationUnresolved);
+        return r;
+    }
+};
+
+static void survey() {
+    for (unsigned id=3;id<=5;++id) {
+        const bool ss=id>3;
+        for (unsigned n=1;n<=15;++n) {
+            Dock b(id,n,Defect::None,n&1?32:64,n);
+            const auto r=b.inspect();
+            assert(r.result==Result::Hub && r.step==Step::Disable && r.halted && !r.configurationUnresolved);
+            assert(b.snapshots==2 && b.portReads==n && b.sets==1 && b.releases==1 && !b.active);
+            assert(r.completions==b.bells && b.classReads==(!ss && n>7?2u:1u));
+            const auto &h=r.details;
+            assert(h.ports==n && h.fixed==2 && h.powerGoodMs==50 && h.controllerMa==10 && h.compound);
+            assert(h.power==HubDetails::Control::Individual && h.protection==HubDetails::Control::Individual);
+            assert(h.indicators!=ss && h.ttBits==(ss?0:32) && h.headerNs==(ss?200:0) &&
+                   h.pathNs==(ss?65535:0));
+            assert(h.powered==(2u<<n)-2 && h.enabled==2 && h.connected==2 && h.changed==(n>1?1u<<n:0));
+        }
+        const Defect faults1[]={Defect::NoGrant,Defect::WrongId,Defect::Budget,Defect::VbusSource,
+                       Defect::BusPowered,Defect::AlreadySet,Defect::NoPower,Defect::BadContext};
+        for (auto f : faults1) {
+            Dock b(id,8,f);
+            const Report r=b.inspect();
+            assert(r.result!=Result::Hub && !b.sets && !b.releases && !r.configurationUnresolved);
+            if (f==Defect::NoGrant || f==Defect::VbusSource) assert(!b.nwrite && !b.nread);
+        }
+        const Defect faults2[]={Defect::WrongLength,Defect::WrongType,Defect::BadStatus,Defect::BadPort,
+                       Defect::BadDisable,ss?Defect::Capacity:Defect::Changed};
+        for (auto f : faults2) {
+            Dock b(id,8,f);
+            const Report r=b.inspect();
+            assert(r.result==(f==Defect::BadDisable?Result::Configuration:Result::Class));
+            assert(b.sets==1 && b.releases==1 && !r.configurationUnresolved);
+        }
+        const Defect faults3[]={Defect::LostPower,Defect::BadConfig,Defect::Unplugged,Defect::HubOcp,
+                       Defect::PortOcp,Defect::LocalLost,Defect::OldStatus,Defect::Dropped,Defect::BadRelease};
+        for (auto f : faults3) {
+            Dock b(id,8,f);
+            const Report r=b.inspect();
+            assert(r.result!=Result::Hub && r.configurationUnresolved && b.sets==1 &&
+                   b.releases==unsigned(f==Defect::BadRelease));
+            if (f==Defect::HubOcp || f==Defect::PortOcp) assert(r.result==Result::Overcurrent);
+            if (f==Defect::Dropped) assert(r.result==Result::Timeout);
+            if (f==Defect::OldStatus) assert(r.result==Result::Unexpected);
+        }
+        Dock good(id,8);
+        assert(good.inspect().result==Result::Hub);
+        for (unsigned n=1;n<=good.checked;++n) {
+            Dock b(id,8); b.denyAt=n;
+            const Report r=b.inspect();
+            assert(r.result!=Result::Hub && b.checked==n && r.halted);
+        }
+        for (unsigned n=1;n<=good.nwrite;++n) {
+            Dock b(id,8); b.badWrite=n;
+            assert(b.inspect().result!=Result::Hub);
+        }
+    }
+    HubConfig cfg{};
+    cfg.number=1; cfg.packet=4; cfg.payload=4; cfg.protocol=1;
+    uint8_t desc[15]={15,0x29,31,0,0,255,0,0,0,0,128,255,255,255,255};
+    HubDetails out{};
+    for (unsigned ports=0;ports<=255;++ports) {
+        desc[2]=uint8_t(ports);
+        for (unsigned bytes=0;bytes<=15;++bytes) {
+            desc[0]=uint8_t(bytes);
+            assert(HubDetails::parse(desc,bytes,3,cfg,out)==
+                   (ports && ports<=31 && bytes==9+2*(ports/8)));
+        }
+    }
+    desc[2]=31;
+    assert(HubDetails::parse(desc,sizeof desc,3,cfg,out) && out.fixed==(1u<<31));
+    assert(out.port(31,3,0x10103)==HubDetails::State::Ok && out.powered==(1u<<31));
+    assert(out.port(32,3,0)==HubDetails::State::Invalid);
+    assert(out.port(1,3,8u<<16)==HubDetails::State::Fault);
+    assert(out.port(3,5,0x100)==HubDetails::State::Ok && !(out.powered&8));
+    assert(!HubDetails::parse(nullptr,15,3,cfg,out) && !out.ports);
+    assert(!HubDetails::parse(nullptr,0,3,cfg,out));
+    Area a{data};
+    unsigned off=Area::setup(3);
+    assert(!a.query(off,Area::Query::Release,3,0,3));
+    assert(!a.query(off,Area::Query::Enable,0,0,4));
+    assert(!a.query(off,Area::Query::Port,16,4,4));
+    assert(!a.query(off,Area::Query::Status,0,1,3));
+    assert(!a.query(off,Area::Query::Hub,0,15,5));
+    assert(!a.query(off,Area::Query::Hub,0,16,3));
+    assert(!a.query(off,Area::Query::Active,0,4,5));
+    assert(!a.query(off,Area::Query::Power,0,2,6));
+    assert(!a.query(off,static_cast<Area::Query>(99),0,1,3));
+    assert(off==Area::setup(3));
+    off=0xfffffff0;
+    assert(!a.query(off,Area::Query::Hub,0,12,5));
+}
+
 int main() {
+    survey();
     descriptors();
     for (unsigned id=3;id<=5;++id) {
         for (unsigned j=0;j<4;++j) for (unsigned n=0;n<=25;++n) {
