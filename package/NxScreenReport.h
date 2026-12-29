@@ -41,6 +41,104 @@ template<class Buffer> bool writeDescriptor(Buffer &out, bool landscape) {
     return out.writeBytes(at, &end, 1) == 1;
 }
 
+// Opt-in translation for applications that scroll on a direct one-finger
+// drag but ignore a parallel two-finger stroke. No wheel or pointer events.
+// Keep a real finger as the anchor: the midpoint may be on another control.
+struct VerticalPan {
+    using Point = nxgoodix::Point;
+    enum Action { Direct, Begin, Move, Finish, Abort };
+    Point anchor{}, current{};
+private:
+    enum State { Idle, Single, Pair, Native, Scrolling } state = Idle;
+    Point other{}, lastOther{};
+    uint64_t began = 0, last = 0;
+    static constexpr int lateralLimit = 24 * 16, maxStep = 192 * 16;
+    static int mag(int n) { return n < 0 ? -n : n; }
+    static int distance(const Point &a, const Point &b) {
+        int dx = mag(a.x - b.x), dy = mag(a.y - b.y);
+        return dx > dy ? dx : dy;
+    }
+    static int lateral(const Point &p, const Point &origin, bool landscape) {
+        return landscape ? p.y - origin.y : p.x - origin.x;
+    }
+    bool stale(uint64_t ms) const { return ms < last || ms - last > 120; }
+    void track(const Point &a, const Point &b, bool landscape) {
+        // A two-finger vertical stroke must never generate a lateral
+        // single-finger drag. Lock display X before the router rotates.
+        current = a;
+        if (landscape) current.y = anchor.y;
+        else current.x = anchor.x;
+        lastOther = b;
+    }
+    Action native() { state = Native; return Direct; }
+public:
+    Action step(const Point *p, unsigned n, bool landscape, uint64_t ms) {
+        if (!n) {
+            Action action = Direct;
+            if (state == Scrolling) action = stale(ms) ? Abort : Finish;
+            state = Idle;
+            return action;
+        }
+        if (!p || n > nxgoodix::kContacts) return Abort;
+        if (state == Native) return Direct;
+        if (n > 2) return state == Scrolling ? Abort : native();
+        if (state == Idle) {
+            began = last = ms;
+            anchor = p[0];
+            state = Single;
+        }
+        // Only convert a gesture beginning with two contacts. Leave an
+        // existing drag, long press, pinch or switched finger set alone.
+        if (stale(ms)) return state == Scrolling ? Abort : native();
+        last = ms;
+        if (state != Scrolling && ms - began > 220) return native();
+        if (n == 1) {
+            if (state == Scrolling) {
+                state = Idle;
+                const bool first = p->id == anchor.id;
+                if (!first && p->id != other.id) return Abort;
+                if (mag(lateral(*p, first ? anchor : other, landscape)) > lateralLimit ||
+                    distance(*p, first ? current : lastOther) > maxStep) return Abort;
+                return Finish;
+            }
+            return state == Single && p->id == anchor.id && distance(*p, anchor) <= 12 * 16
+                ? Direct : native();
+        }
+        const unsigned i = p[0].id == anchor.id ? 0 : 1;
+        const Point &a = p[i], &b = p[1-i];
+        if (a.id != anchor.id || b.id == a.id || (state != Single && b.id != other.id))
+            return state == Scrolling ? Abort : native();
+        if (state == Single) {
+            if (distance(a, anchor) > 12 * 16 || distance(a, b) < 64 * 16 ||
+                distance(a, b) > 1024 * 16) return native();
+            anchor = current = a;
+            other = b;
+            state = Pair;
+            return Direct;
+        }
+        // GT9916R units are 1/16 physical pixel. In landscape the sensor
+        // X axis is vertical. Router performs the rotation exactly once.
+        const int va = landscape ? a.x - anchor.x : a.y - anchor.y;
+        const int vb = landscape ? b.x - other.x : b.y - other.y;
+        const int ha = lateral(a, anchor, landscape), hb = lateral(b, other, landscape);
+        // Leave crosswise motion and pinch native until conversion. After
+        // conversion a turn or diverging pair cancels instead of dropping.
+        if (mag(ha) > lateralLimit || mag(hb) > lateralLimit ||
+            mag(ha-hb) > 16 * 16 || mag(va-vb) > 24 * 16)
+            return state == Scrolling ? Abort : native();
+        if (state == Scrolling) {
+            if (distance(a, current) > maxStep || distance(b, lastOther) > maxStep) return Abort;
+            track(a, b, landscape);
+            return Move;
+        }
+        if (mag(va) > maxStep || mag(vb) > maxStep) return native();
+        if (mag(va) < 40 * 16 || mag(vb) < 40 * 16 || (va < 0) != (vb < 0)) return Direct;
+        state = Scrolling;
+        track(a, b, landscape);
+        return Begin;
+    }
+};
+
 struct Router {
 private:
     unsigned held = 0;

@@ -5,10 +5,12 @@
 #include <cassert>
 
 static unsigned failures, observed, constructors, mode, keys, starts;
+static unsigned scroll, failReport;
 class FaultHid : public IOHIDDevice {
 public:
     IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits flags) {
         const auto rc = IOHIDDevice::handleReport(report, type, flags);
+        if (failReport && !--failReport) return kIOReturnNotReady;
         bool down = report->data[0] != 0;
         if (mode == 2 && report->length == 61) {
             assert(report->length == 61 && report->data[0] == 1);
@@ -46,6 +48,7 @@ struct OSMetaClass {
 static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
     assert(size == sizeof *out);
     if (!std::strcmp(name, "buttons")) { *out = keys; return keys != 0; }
+    if (!std::strcmp(name, "nx-scroll")) { *out = scroll; return scroll != 0; }
     assert(!std::strcmp(name, "nx-touch"));
     *out = mode;
     return mode != 0;
@@ -209,6 +212,168 @@ static void testScreen() {
     OSSafeReleaseNULL(screen);
     assert(liveObjects == 2); // provider and expected
 }
+static void testPan() {
+    using Point = nxgoodix::Point;
+    IOService provider;
+    mode = 2;
+    for (bool rotated : {false, true}) for (unsigned option : {0u, 2u, 1u}) {
+        landscape = rotated;
+        scroll = option;
+        assert(!nx_screen_attach(&provider));
+        const unsigned allocated = allocations;
+        auto *timer = IOTimerEventSource::current;
+        auto pt = [rotated](uint8_t id, int x, int y) -> Point {
+            return rotated ? Point{uint16_t(17855 - 16*y),uint16_t(16*x),id}
+                           : Point{uint16_t(16*x),uint16_t(16*y),id};
+        };
+        const Point a = pt(7,300,600), b = pt(2,540,602);
+        const Point up = pt(7,302,552), up2 = pt(2,541,557), more = pt(7,302,489);
+        const Point pair[] = {a,b}, moved[] = {up2,up}, continued[] = {more,pt(2,540,497)};
+        auto scan = [](const Point *p = nullptr, unsigned n = 0) {
+            hostClockNs += 8000000;
+            return nx_screen_update(p,n);
+        };
+        // Compare all 61 report bytes, including untouched slots and lift positions.
+        auto check = [rotated](unsigned flags, Point first, const Point *second = nullptr) {
+            std::vector<uint8_t> expected(61,0);
+            expected[0] = 1;
+            auto fill = [&](Point p) {
+                auto *slot = expected.data() + 1 + p.id * 6;
+                const unsigned u = p.x * 32767u / 17855, v = p.y * 32767u / 39679;
+                const unsigned x = rotated ? v : u, y = rotated ? 32767 - u : v;
+                slot[0] = uint8_t(flags); slot[1] = p.id + 1;
+                slot[2] = uint8_t(x); slot[3] = uint8_t(x >> 8);
+                slot[4] = uint8_t(y); slot[5] = uint8_t(y >> 8);
+            };
+            fill(first);
+            if (second) fill(*second);
+            assert(!reports.empty() && reports.front() == expected);
+            reports.erase(reports.begin());
+        };
+        // A held finger stays blocked after a dark cancellation. A valid
+        // release while dark rearms the first post-wake touch, even if the
+        // release itself must first finish cancelling an active gesture.
+        assert(!scan(pair,2)); nx_screen_cancel();
+        check(7,a,&b); check(15,a,&b); check(4,a,&b);
+        assert(!scan(pair,2) && reports.empty());
+        nx_screen_rest_release();
+        assert(!scan(&a,1)); nx_screen_rest_release();
+        check(7,a); check(15,a); check(4,a);
+        assert(!scan(&a,1) && !scan(&up,1) && !scan());
+        check(7,a); check(7,up); check(4,up);
+
+        // The sensor reorders IDs during a parallel vertical stroke.
+        assert(!scan(&a,1) && !scan(pair,2) && !scan(moved,2) && !scan(continued,2));
+        check(7,a); check(7,a,&b);
+        if (option != 1) {
+            assert(!scan());
+            check(7,up,&up2); check(7,more,continued+1); check(4,more,continued+1);
+        } else {
+            const Point vertical = pt(7,300,552), further = pt(7,300,489);
+            check(15,a,&b); check(4,a,&b); check(7,a); check(7,vertical); check(7,further);
+            assert(!scan(continued+1,1) && !scan(&b,1) && !scan());
+            check(4,further);
+            assert(reports.empty());
+            // Replaced contacts, parallel turns and pinches must cancel
+            // rather than turn into one-finger drag/drop or a fresh tap.
+            const Point replaced[] = {more,pt(3,540,497)};
+            const Point turn[] = {pt(7,400,552),pt(2,640,557)};
+            const Point split[] = {pt(7,300,502),pt(2,540,557)};
+            const Point jump[] = {pt(7,300,365),pt(2,540,362)};
+            auto begin = [&]() {
+                assert(!scan(pair,2) && !scan(moved,2));
+                check(7,a,&b); check(15,a,&b); check(4,a,&b); check(7,a); check(7,vertical);
+            };
+            for (auto p : {replaced,turn,split,jump}) {
+                begin();
+                assert(!scan(p,2) && !scan(&a,1) && !scan());
+                check(15,vertical); check(4,vertical);
+                assert(reports.empty());
+            }
+            for (auto p : {turn,turn+1}) {
+                begin();
+                assert(!scan(p,1) && !scan(&a,1) && !scan());
+                check(15,vertical); check(4,vertical);
+                assert(reports.empty());
+            }
+            // Last-frame timing still matters if both fingers lift at
+            // once. A real all-up also rearms the very next single tap.
+            for (int elapsed : {120,121,-1}) {
+                begin();
+                if (elapsed < 0) hostClockNs -= 9000000;
+                else hostClockNs += uint64_t(elapsed - 8) * 1000000;
+                assert(!scan());
+                if (elapsed != 120) check(15,vertical);
+                check(4,vertical);
+                assert(!scan(&a,1) && !scan());
+                check(7,a); check(4,a);
+                assert(reports.empty());
+            }
+            begin();
+            hostClockNs += 200000000;
+            failures = 2;
+            assert(scan() && timer->armed);
+            nx_screen_rest_release();
+            timer->fire();
+            check(15,vertical); check(4,vertical); check(4,vertical);
+            assert(!scan(&a,1) && !scan());
+            check(7,a); check(4,a);
+            assert(reports.empty());
+            // Failed cancel or lift cannot leak a synthetic down.
+            for (unsigned fault : {1u,2u}) {
+                assert(!scan(pair,2));
+                failures = fault;
+                assert(scan(moved,2) && timer->armed);
+                timer->fire();
+                assert(!scan(&a,1) && !scan() && !timer->armed);
+                check(7,a,&b); check(15,a,&b); check(fault == 1 ? 15 : 4,a,&b); check(4,a,&b);
+                assert(reports.empty());
+            }
+            // The transfer can also fail after the hand-off, on either
+            // the new down or its first motion. Only cancellation retries.
+            for (unsigned fault : {3u,4u}) {
+                assert(!scan(pair,2));
+                failReport = fault;
+                assert(scan(moved,2) && timer->armed);
+                timer->fire();
+                assert(!scan(continued,2) && !scan() && !timer->armed);
+                check(7,a,&b); check(15,a,&b); check(4,a,&b); check(7,a);
+                if (fault == 4) check(7,vertical);
+                auto last = fault == 3 ? a : vertical;
+                check(15,last); check(4,last);
+                assert(reports.empty());
+            }
+            // A real pinch, crosswise pan or late movement remains
+            // entirely native, even if it later resembles a vertical pan.
+            const Point pinch[] = {pt(7,250,600),pt(2,590,602)};
+            const Point across[] = {pt(7,350,600),pt(2,590,602)};
+            for (auto p : {pinch,across,pair}) {
+                assert(!scan(pair,2));
+                if (p == pair) hostClockNs += 300000000;
+                assert(!scan(p,2) && !scan(moved,2) && !scan());
+                check(7,a,&b); check(7,p[0],p+1); check(7,up,&up2); check(4,up,&up2);
+            }
+            // Moving down, then both lifting, takes the same path. An
+            // interrupting third finger must instead cancel the drag.
+            const Point down[] = {pt(7,300,661),pt(2,539,655)};
+            const Point three[] = {down[0],down[1],pt(1,700,600)};
+            for (bool third : {false,true}) {
+                assert(!scan(pair,2) && !scan(down,2));
+                check(7,a,&b); check(15,a,&b); check(4,a,&b);
+                check(7,a); check(7,down[0]);
+                if (third) {
+                    assert(!scan(three,3) && !scan(&a,1));
+                    check(15,down[0]);
+                }
+                assert(!scan());
+                check(4,down[0]);
+            }
+        }
+        assert(reports.empty() && allocated == allocations && screen->terminate());
+        OSSafeReleaseNULL(screen);
+        assert(liveObjects == 1);
+    }
+}
 static void testKeys(bool failKeyboard) {
     IOService provider;
     mode = keys = 2;
@@ -274,6 +439,30 @@ static void testKeys(bool failKeyboard) {
         hold(2, 8); panelDark = true; hold(0, 6); panelDark = false;
         expect({1}); expect({0});
         assert(!nx_display_tap() && nx_power_key_stats[2] == 2);
+        assert(!nx_display_hold());
+        auto liftPower = [&]() {
+            hold(0, 6);
+            expect({1}); expect({0});
+            assert(reports.empty() && !nx_display_tap() && nx_power_key_stats[2] == 2);
+            return nx_display_hold();
+        };
+        hold(2, 119); assert(!liftPower());
+        hold(2, 120); assert(!nx_display_hold() && !nx_display_tap());
+        assert(liftPower() == 1 && nx_display_hold() == 1);
+        hold(0, 101); assert(!nx_display_hold());
+        hold(2, 250); assert(liftPower() == 2);
+        hold(2, 1); assert(!nx_display_hold());
+        hold(2, 250); assert(!liftPower()); // too long
+        hold(2, 125); hold(6, 1); hold(2, 5); assert(!liftPower());
+        hold(2, 125); time += 50; assert(!liftPower());
+        hold(2, 125); hold(0, 1, false); assert(!liftPower());
+        panelDark = true;
+        hold(2, 12); panelDark = false; hold(2, 118); assert(!liftPower());
+        hold(2, 125); panelDark = true; hold(2, 1); panelDark = false;
+        assert(!liftPower());
+        hold(2, 125); assert(liftPower() == 3);
+        panelDark = true; hold(0, 1); panelDark = false;
+        assert(!nx_display_hold());
         hold(12, 12); hold(0, 1, false); hold(0, 5);
         assert(reports.empty());
         failures = 2; // failed keyboard lift must retry only all-zero release
@@ -294,6 +483,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !std::strcmp(argv[1], "keys")) { testKeys(false); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "keys-fail")) { testKeys(true); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "screen")) { testScreen(); return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "pan")) { testPan(); return 0; }
     IOService provider;
     assert(scan(0) && nx_touch_mouse_start(&provider));
     mode = 3;

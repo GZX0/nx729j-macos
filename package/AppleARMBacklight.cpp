@@ -30,6 +30,12 @@
 #include "LidClamshell.h"
 #include "ShengPowerPolicy.h"
 #include "ShengDisplayStandby.h"
+#ifdef NX729J_PANEL
+#include <sys/errno.h>
+#include "NxSlider.h"
+extern "C" bool nx_panel_epoch(uint32_t *);
+extern "C" int nx_panel_move(unsigned, uint32_t, unsigned *);
+#endif
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -176,6 +182,79 @@ class ShengBacklight : public IOService {
     uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
     uint64_t start = 0, period = 0;
     bool irqMode = false, published = false, blEnGate = true;
+#ifdef NX729J_PANEL
+    // The NX729J backend uses only a dedicated timer on its own work loop.
+    // There is no KTZ, GENI, GPIO, power vote, lid or IRQ setup on this path.
+    nx_slider::Mailbox nxInbox{};
+    unsigned nxPolls=0, nxStable=0, nxFailed=0, nxReady=0, nxArmed=0, nxBusy=0;
+    uint32_t nxEpoch=0;
+    bool nxDsi=false;
+    void nxStop(int reason) {
+        __atomic_store_n(&nxFailed,1u,__ATOMIC_RELEASE);
+        nxInbox.submit(0,0);
+        native_backlight_stats[5]=native_backlight_stats[5]+1;
+        fail(6,reason);
+        setProperty("NXPanelError",static_cast<uint32_t>(reason),32);
+    }
+    IOReturn nxSchedule() {
+        if (__atomic_exchange_n(&nxArmed,1u,__ATOMIC_ACQ_REL)) return kIOReturnSuccess;
+        const IOReturn rc=request->setTimeoutMS(50);
+        if (rc!=kIOReturnSuccess) nxStop(-5);
+        return rc;
+    }
+    void nxService() {
+        if (__atomic_load_n(&nxFailed,__ATOMIC_ACQUIRE)) return;
+        __atomic_store_n(&nxArmed,0u,__ATOMIC_RELEASE);
+        uint32_t epoch=0;
+        const bool lit=nx_panel_epoch(&epoch);
+        if (!published) {
+            // Wait at most two minutes, including three seconds of continuous
+            // visible desktop. No DSI polling during the boot hand-off.
+            if (++nxPolls>240) { nxStop(-60); return; }
+            if (!lit || epoch!=nxEpoch) { nxStable=0; nxEpoch=epoch; }
+            if (!lit || ++nxStable<7) {
+                if (request->setTimeoutMS(500)!=kIOReturnSuccess) nxStop(-5);
+                return;
+            }
+            unsigned measured=0;
+            const int rc=nx_panel_move(0,epoch,&measured);
+            if (rc==EAGAIN && ++nxBusy<=3) { nxSchedule(); return; }
+            if (rc || measured!=nx_slider::high) { nxStop(rc ? rc : -34); return; }
+            nxBusy=0;
+            native_backlight_stats[2]=int32_t(measured);
+            setProperty("NXPanelDBV",measured,32);
+            publishFirst();
+            return;
+        }
+        const unsigned goal=nxInbox.take(epoch);
+        if (!lit || !goal) return;
+        unsigned measured=0;
+        const int rc=nx_panel_move(goal,epoch,&measured);
+        if (rc==EAGAIN) { // no ownership, no hardware access yet
+            if (++nxBusy<=3 && nxInbox.resume(goal,epoch)) nxSchedule();
+            else nxBusy=0;
+            return;
+        }
+        nxBusy=0;
+        // Do not replay a command or allow an unverified result to become
+        // the OS value. A blank cancels the remaining ramp.
+        if (rc) {
+            uint32_t check=0;
+            if (rc==EBUSY && (!nx_panel_epoch(&check) || check!=epoch)) return;
+            nxStop(rc);
+            return;
+        }
+        level=nx_slider::scale(measured);
+        if (!level) { nxStop(-34); return; }
+        native_backlight_stats[2]=int32_t(measured);
+        setProperty("NXPanelDBV",measured,32);
+        publish(level);
+        if (measured!=goal && nxInbox.resume(goal,epoch)) nxSchedule();
+    }
+    static void nxFired(OSObject *owner, IOTimerEventSource *) {
+        static_cast<ShengBacklight *>(owner)->nxService();
+    }
+#endif
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
 
@@ -556,6 +635,9 @@ class ShengBacklight : public IOService {
         published = true;
         const int32_t read = native_backlight_stats[3] > 0 ? native_backlight_stats[3] : native_backlight_stats[4];
         level = to = target = read > 0 ? (uint32_t)read : kMaxLevel / 2;
+#ifdef NX729J_PANEL
+        if (nxDsi) level=to=target=nx_slider::last;
+#endif
         // CoreBrightness finds the backlight by backlight-control = true and takes it for the built-in display's only when
         // IOObjectConformsTo(service, "AppleARMBacklight") holds (CBDisplayContaineriOS findBacklight). Only for the built-in display
         // does CoreBrightness start the libEDR server (com.apple.libEDR.Notification) that QuartzCore's IOMFBServer sends to
@@ -579,14 +661,47 @@ class ShengBacklight : public IOService {
             }
         }
         const bool impersonated = control == 1 && gAppleClass;
+#ifdef NX729J_PANEL
+        if (nxDsi && (!impersonated || !getProperty("backlight-control") ||
+                      !getProperty("force-brightness-control"))) {
+            nxStop(-19); return;
+        }
+#endif
         publishCalibration();
         publish(level);
+#ifdef NX729J_PANEL
+        if (nxDsi && (!getProperty("LminProduct") || !getProperty("LmidProduct") || !getProperty("LmaxProduct") ||
+            !getProperty("backlight-marketing-table") || !getProperty("IODisplayParameters") ||
+            !getProperty("backlight-calibration-parameters"))) { nxStop(-12); return; }
+        if (nxDsi) __atomic_store_n(&nxReady,1u,__ATOMIC_RELEASE);
+#endif
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
+#ifdef NX729J_PANEL
+        if (nxDsi) return;
+#endif
         // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
         if (__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) || sheng_power_read_mode() == SHENG_PM_LOW_POWER) setLevel(level);
     }
 public:
+#ifdef NX729J_PANEL
+    bool startNxDsi() {
+        nxDsi=true;
+        loop=IOWorkLoop::workLoop();
+        request=IOTimerEventSource::timerEventSource(kIOTimerEventSourceOptionsPriorityWorkLoop,
+                                                     this,&ShengBacklight::nxFired);
+        if (!loop || !request || loop->addEventSource(request)!=kIOReturnSuccess) {
+            OSSafeReleaseNULL(request); OSSafeReleaseNULL(loop);
+            return false;
+        }
+        setProperty("NXPanelBackend","NX729J-DSI-slider-v1");
+        native_backlight_stats[0]=1;
+        if (request->setTimeoutMS(500)==kIOReturnSuccess) return true;
+        loop->removeEventSource(request);
+        OSSafeReleaseNULL(request); OSSafeReleaseNULL(loop);
+        return false;
+    }
+#endif
     bool startBacklight(const bool usable[2]) {
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &ShengBacklight::fadeStep);
@@ -677,6 +792,31 @@ public:
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
         if (!dictionary) return kIOReturnBadArgument;
+#ifdef NX729J_PANEL
+        {
+            if (!__atomic_load_n(&nxReady,__ATOMIC_ACQUIRE) || !request ||
+                __atomic_load_n(&nxFailed,__ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+            OSNumber *nits=OSDynamicCast(OSNumber,dictionary->getObject("brightness-nits"));
+            OSNumber *value=nits ? nits : OSDynamicCast(OSNumber,dictionary->getObject("brightness"));
+            if (!value) return kIOReturnSuccess;
+            const uint64_t input=value->unsigned64BitValue();
+            if (input>(nits ? uint64_t(kMaxNits)<<16 : kMaxLevel)) {
+                nxInbox.submit(0,0);
+                return nits && (input<=UINT32_MAX || (input>>32)==UINT32_MAX) &&
+                       int32_t(input)<0 ? kIOReturnSuccess : kIOReturnBadArgument;
+            }
+            const unsigned logical=nits ? levelForNits(int32_t(input)) : unsigned(input);
+            uint32_t epoch=0;
+            if (!logical || !nx_panel_epoch(&epoch)) {
+                nxInbox.submit(0,0);
+                return kIOReturnSuccess;
+            }
+            nxInbox.submit(logical,epoch);
+            bump(1);
+            // Never run DSI or wait for the work loop on WindowServer's thread.
+            return nxSchedule();
+        }
+#else
         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
         // fade period in 16.16 seconds.
         uint32_t goal;
@@ -707,6 +847,7 @@ public:
         request->setTimeoutUS(1);
         publish(goal);
         return kIOReturnSuccess;
+#endif
     }
 
     // Serialized one-byte register access for sibling devices on i2c_hub_2 (0x00988000, e.g. FSA4480 @ 0x42).
@@ -875,6 +1016,16 @@ extern "C" void sheng_backlight_display(bool on) {
 
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).
 // The service starts with the engines' level reads in flight and publishes itself when they are answered.
+#ifdef NX729J_PANEL
+extern "C" void nx_backlight_start() {
+    ShengBacklight *s=OSTypeAlloc(ShengBacklight);
+    if (!s || !s->init() || !s->attach(IOService::getPlatform())) {
+        OSSafeReleaseNULL(s); fail(3,-19); return;
+    }
+    if (!s->startNxDsi()) { s->detach(IOService::getPlatform()); fail(3,-12); }
+    s->release();
+}
+#endif
 extern "C" void sheng_backlight_start(void) {
     if (!mapWindow(gGcc, kGcc, 0x60000) || !mapWindow(gSe[0], kSeA, 0x4000) || !mapWindow(gSe[1], kSeB, 0x4000)) {fail(1, -12); return;}
     native_backlight_stats[0] = 1;

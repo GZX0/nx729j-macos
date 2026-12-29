@@ -430,7 +430,58 @@ static void displayGuard() {
     }
 }
 
+static void nativeSlider() {
+    using namespace nx_slider;
+    assert(!level(0) && !level(last+1) && level(1)==low && level(last)==high);
+    for (unsigned x=low;x<=high;++x) assert(level(scale(x))==x);
+    for (unsigned x=first+1;x<=last;++x) assert(level(x)>=level(x-1));
+    Mailbox box;
+    box.submit(first,7);
+    box.submit(last,7);
+    assert(box.take(7)==high && !box.take(7));
+    box.submit(first,7);
+    assert(!box.take(8)); // blank between the request and service
+    box.submit(first,8);
+    assert(box.take(8)==low);
+    box.submit(last,8); // later request during a DSI transfer
+    assert(!box.resume(low,8) && box.take(8)==high);
+    box.submit(0,8);
+    assert(!box.resume(high,8) && !box.take(8));
+    assert(box.resume(high,8) && box.take(8)==high);
+    Model m; Session p;
+    m.level=high;
+    assert(p.slider(m,low,0)==ERANGE && !m.changes);
+    assert(!p.step(m,0) && p.current==high && !p.writes);
+    assert(p.slider(m,0,0)==ERANGE && p.slider(m,high+1,0)==ERANGE);
+    assert(!p.slider(m,high,0) && p.packets==5);
+    assert(p.slider(m,low,1)==EBUSY && !p.writes);
+    const unsigned ends[]={low,high};
+    for (unsigned goal : ends) {
+        for (unsigned i=0;i<8;++i) {
+            const auto before=p.current;
+            assert(!p.slider(m,goal,0) && p.current==m.level && p.current==next(before,goal));
+            m.restored();
+        }
+        assert(p.current==goal);
+    }
+    assert(p.writes==16 && !p.stopped);
+    ++m.swaps[8];
+    assert(p.slider(m,low,0)==EBUSY && p.writes==16);
+    assert(!p.slider(m,1701,1) && p.current==1920);
+    assert(!p.slider(m,1701,1) && p.current==1792);
+    assert(!p.slider(m,1701,1) && p.current==1701);
+    m.level=1700;
+    assert(p.slider(m,low,1)==EIO && p.stopped && p.writes==19);
+    assert(p.slider(m,high,1)==EIO && p.writes==19);
+    Settling slow; Session q;
+    assert(!q.step(slow,0));
+    assert(!q.slider(slow,2047,0) && q.retries==1 && q.writes==1);
+    Model other; Session unknown;
+    assert(!unknown.step(other,0) && unknown.slider(other,low,0)==ERANGE && !unknown.writes);
+}
+
 int main() {
+    nativeSlider();
     displayGuard();
     replyGuard();
     frameOverlap();

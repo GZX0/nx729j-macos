@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Include in one kernel translation unit. No boot hook. Only manual steps
-// (root-only sysctl) initiate a transaction. Status never sends packets.
+// Default: manual steps only. The optional nx-bl profile reserves the
+// transmitter for the system brightness service. Status sends no packets.
 #pragma once
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
@@ -15,6 +15,10 @@ extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_impo
 namespace nx_panel {
 static Session session{};
 static unsigned claimed;
+static bool sliderSelected() {
+    char arg[3]={};
+    return PE_parse_boot_arg_str("nx-bl",arg,sizeof arg) && arg[0]=='1' && !arg[1];
+}
 struct Claim {
     bool held = !__atomic_exchange_n(&claimed,1u,__ATOMIC_ACQUIRE);
     ~Claim() { if (held) __atomic_store_n(&claimed,0u,__ATOMIC_RELEASE); }
@@ -54,8 +58,11 @@ struct Region {
 };
 struct Bus {
     Region global, display, dsi;
+    bool trackEpoch=false;
+    uint32_t epoch=0;
     bool displayOn() const {
-        return desktopActive(&native_legacy_panel_off,native_legacy_swapstat);
+        return desktopActive(&native_legacy_panel_off,native_legacy_swapstat) &&
+               (!trackEpoch || blankFrames()==epoch);
     }
     uint32_t blankFrames() const {
         // Detect a blank and wake that both occurred while the caller slept.
@@ -126,6 +133,7 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
 
 static int nxPanelApply(int direction, unsigned amount) {
     if (direction < -1 || direction > 1 || amount<1 || amount>32) return EINVAL;
+    if (nx_panel::sliderSelected()) return EBUSY;
     nx_panel::Claim lock;
     if (!lock.held) return EBUSY;
     nx_panel::Bus bus;
@@ -139,4 +147,47 @@ extern "C" int nx_panel_step(int direction) { return nxPanelApply(direction,32);
 extern "C" int nx_panel_delta(int delta) {
     if (!delta || delta < -32 || delta > 32) return EINVAL;
     return nxPanelApply(delta<0 ? -1 : 1, unsigned(delta<0 ? -delta : delta));
+}
+
+extern "C" bool nx_panel_slider_selected() {
+    if (!nx_panel::sliderSelected() || !nx_panel::profile()) return false;
+    struct Setting { const char *key; char value; };
+    constexpr Setting on[]={{"nx-panel",'4'},{"offline-legacy-unit-scale",'2'},
+        {"offline-legacy-phase",'4'},{"offline-legacy-gop",'1'},{"fb-gpu",'0'},
+        {"adsp",'0'},{"usb",'0'},{"cam",'0'},{"buttons",'2'},{"native-ufs-root",'1'}};
+    for (const auto &item:on) {
+        char v[3]={};
+        if (!PE_parse_boot_arg_str(item.key,v,sizeof v) || v[0]!=item.value || v[1]) return false;
+    }
+    constexpr const char *exclude[]={"backlight","nx-co","battery","nx-batt-ps","adsp-fw","nx-wait"};
+    for (const char *key:exclude) {
+        char v[3]={};
+        if (PE_parse_boot_arg_str(key,v,sizeof v)) return false;
+    }
+    return true;
+}
+extern "C" bool nx_panel_epoch(uint32_t *epoch) {
+    nx_panel::Bus bus;
+    if (!epoch || !bus.displayOn()) return false;
+    *epoch=bus.blankFrames();
+    return bus.displayOn() && *epoch==bus.blankFrames();
+}
+// Only the dedicated backlight work loop enters here. Zero requests
+// the initial double read and is never forwarded as a brightness level.
+extern "C" int nx_panel_move(unsigned goal, uint32_t epoch, unsigned *actual) {
+    if (!actual || !nx_panel_slider_selected()) return ENOTSUP;
+    nx_panel::Claim lock;
+    if (!lock.held) return EAGAIN;
+    auto &s=nx_panel::session;
+    nx_panel::Bus bus;
+    bus.trackEpoch=true;
+    bus.epoch=epoch;
+    if (!bus.displayOn()) return EBUSY;
+    if (!goal && (s.base || s.packets || s.stopped)) return EALREADY;
+    if (!bus.open()) return ENOMEM;
+    s.last=goal ? s.slider(bus,goal,epoch) : s.step(bus,0);
+    if (s.last) return s.last;
+    if (s.base!=nx_slider::high || !nx_slider::scale(s.current)) return ERANGE;
+    *actual=s.current;
+    return 0;
 }

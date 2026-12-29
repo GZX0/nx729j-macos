@@ -110,10 +110,44 @@ static void checkLandscape() {
     for (unsigned i = 0; i < 10; ++i) slot(out, i, 7, x, y);
 }
 
+static void checkWirePan() {
+    // Berlin-D packet fixtures. Interleaved IDs and little-endian raw
+    // 1/16-pixel coordinates go through the real decoder and pan filter.
+    const uint8_t header[] = {0x80,0,2,0,0,0,0x82,0};
+    unsigned count = 0;
+    assert(nxgoodix::header(header,sizeof header,&count) && count == 2);
+    uint8_t payload[] = {0x70,0,0x00,0x20,0,0x30,0,0,
+                         0x20,0,0x00,0x20,0,0x40,0,0, 0x40,1};
+    nxgoodix::Point points[2];
+    assert(nxgoodix::points(payload,sizeof payload,count,points));
+    using Pan = nxscreen::VerticalPan;
+    Pan pan;
+    assert(pan.step(points,count,true,100) == Pan::Direct);
+    // Successive scans exchange their physical order. X rising 48 pixels
+    // means the contacts move up on the rotated screen.
+    uint8_t move[] = {0x20,0,0,0x23,0,0x40,0,0,
+                      0x70,0,0,0x23,0,0x30,0,0, 0x46,1};
+    assert(nxgoodix::points(move,sizeof move,count,points));
+    assert(pan.step(points,count,true,110) == Pan::Begin);
+    assert(pan.anchor.id == 7 && pan.current.id == 7);
+    nxscreen::Router r;
+    uint8_t out[nxscreen::bytes] = {};
+    const unsigned x = 0x3000u * 32767 / 39679;
+    assert(r.update(&pan.anchor,1,out,true));
+    slot(out,7,7,x,32767 - 0x2000u * 32767 / 17855);
+    assert(r.update(&pan.current,1,out,true));
+    slot(out,7,7,x,32767 - 0x2300u * 32767 / 17855);
+    slot(out,2,0);
+    assert(pan.step(points,count,true,109) == Pan::Abort); // time regression
+    move[2] ^= 1;
+    assert(!nxgoodix::points(move,sizeof move,count,points));
+}
+
 int main() {
     checkDescriptor(false);
     checkDescriptor(true);
     checkLandscape();
+    checkWirePan();
     nxscreen::Router r;
     uint8_t storage[nxscreen::bytes + 2];
     std::memset(storage, 0xa5, sizeof storage);

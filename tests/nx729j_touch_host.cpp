@@ -11,7 +11,7 @@
 
 #define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
 enum Scenario { Normal, SilentIRQ, Partial, Occupied, WrongIC, AckError, BadFrames, ScreenOff,
-                Multi, BadAfterDown, EmptyAfterDown, AckAfterDown, HidError,
+                Multi, BadAfterDown, EmptyAfterDown, AckAfterDown, HidError, LiftError,
                 NoLock, NoUnlock, Contended, LegacyWifi, ForeignWait, WrongRoute, BadArm,
                 BadFinish, ChangedWait, StuckWait, StaleCompletion, ForeignIrq, MissingDb };
 struct Region { uintptr_t va; };
@@ -22,7 +22,7 @@ static struct State {
     Scenario scenario;
     bool held, triggered, ready, polling;
     unsigned ms, raised, ioOn, voted, sleeps, threads;
-    unsigned mode, versions, infos, events, acks, updates, cancels, cancelAt;
+    unsigned mode, versions, infos, events, acks, updates, cancels, cancelAt, confirmedReleases;
     unsigned owner, locks, unlocks, writes, clears;
     const char *conflict;
     uint32_t db[0x20000 / 4], tcs[0x1000 / 4];
@@ -247,7 +247,7 @@ extern "C" int nx_screen_update(const nxgoodix::Point *points, unsigned count) {
     } else CHECK(!points && !count);
     ++hw.updates;
     ++native_hid_input_events[6];
-    return hw.scenario == HidError ? -33 : 0;
+    return hw.scenario == HidError || (hw.scenario == LiftError && !count) ? -33 : 0;
 }
 static void cancel(unsigned mode) {
     CHECK(hw.mode == mode);
@@ -255,6 +255,11 @@ static void cancel(unsigned mode) {
 }
 extern "C" void nx_touch_mouse_cancel() { cancel(1); }
 extern "C" void nx_screen_cancel() { cancel(2); }
+extern "C" void nx_screen_rest_release() {
+    CHECK(hw.mode == 2 && (hw.scenario == ScreenOff || hw.scenario == LiftError) &&
+          hw.events == 2 && hw.acks == 2);
+    ++hw.confirmedReleases;
+}
 
 #include "../package/NxTouch.inc"
 
@@ -345,6 +350,7 @@ int main() {
         CHECK(hw.acks == 16 && !hw.updates && hw.cancels && nx_touch_stats[4] == 16);
         runCase(ScreenOff, mode);
         CHECK(hw.acks == 2 && !hw.updates && hw.cancelAt == 1);
+        CHECK(hw.confirmedReleases == (mode == 2 ? 1u : 0u));
         runCase(Normal, mode);
         CHECK(nx_touch_supply_ready());
         CHECK(nx_touch_stats[0] == (mode == 2 ? 11u : 9u));
@@ -361,6 +367,9 @@ int main() {
         runCase(HidError, mode);
         CHECK(hw.updates == 1 && hw.cancelAt == 1 && int32_t(nx_touch_stats[2]) == -33 && !nx_touch_stats[6]);
     }
+    runCase(LiftError, 2);
+    CHECK(hw.updates == 2 && hw.confirmedReleases == 1 && hw.cancelAt == 3 &&
+          int32_t(nx_touch_stats[2]) == -33 && nx_touch_stats[6] == 1);
     runCase(Multi, 2);
     CHECK(hw.acks == 2 && hw.updates == 2 && nx_touch_stats[5] == 1 && nx_touch_stats[6] == 2);
     return 0;

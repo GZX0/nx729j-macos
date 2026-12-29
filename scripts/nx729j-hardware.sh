@@ -158,6 +158,10 @@ if [ "$1" = port ]; then
     exit
 fi
 
+panel_limit() {
+    echo 'Panel test limit reached. Nothing sent.' >&2
+    exit 1
+}
 # Skip any request for DSI traffic while the display is blank or starting.
 # The kernel checks the state again in the transaction itself.
 if [ "$1" != panel ]; then
@@ -238,8 +242,8 @@ case "$1" in
             restore) step=0; target=$base ;;
         esac
         [ "$target" -ge 64 ] && [ "$target" -le 3515 ] &&
-            [ "$target" -le $((base+128)) ] && [ "$target" -ge $((base-128)) ] || exit 1
-        [ "$target" -le 2047 ] || [ "$target" -le "$base" ] || exit 1 ;;
+            [ "$target" -le $((base+128)) ] && [ "$target" -ge $((base-128)) ] || panel_limit
+        [ "$target" -le 2047 ] || [ "$target" -le "$base" ] || panel_limit ;;
 esac
 if [ "$node" = kern.nxbright_delta ]; then step=$((step*amount)); fi
 if ! sysctl -w "$node=$step" >/dev/null; then

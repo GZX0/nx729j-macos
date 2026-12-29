@@ -3,6 +3,7 @@
 // timing, framebuffer, DMA address or IOMMU programming here.
 #pragma once
 #include <stdint.h>
+#include "NxSlider.h"
 #if defined(KERNEL) || defined(XNU_KERNEL_PRIVATE)
 #include <sys/errno.h>
 #else
@@ -297,6 +298,21 @@ struct Session {
     template<class Bus> int step(Bus &io, int direction, unsigned amount=32) {
         if (direction < -1 || direction > 1 || amount<1 || amount>32 ||
             (!direction && amount!=32)) return EINVAL;
+        return apply(io,direction,amount,0,0);
+    }
+    // Separate from the root-only relative testing command. A native
+    // request advances at most 128 units. Only the 1920 to 2048 restore
+    // has been verified on hardware at this distance.
+    template<class Bus> int slider(Bus &io, unsigned goal, uint32_t epoch) {
+        if (stopped) return EIO;
+        if (base!=nx_slider::high || !nx_slider::scale(current) || !nx_slider::scale(goal))
+            return ERANGE;
+        if (!io.displayOn() || io.blankFrames()!=epoch) return EBUSY;
+        if (current==goal) return 0;
+        return apply(io,0,0,nx_slider::next(current,goal),epoch);
+    }
+private:
+    template<class Bus> int apply(Bus &io, int direction, unsigned amount, unsigned level, uint32_t epoch) {
         if (stopped) return EIO;
         target=observed=first=delayed=absent;
         if (!base && direction) return EAGAIN; // require an explicit baseline read first
@@ -311,13 +327,14 @@ struct Session {
             current=base=initial;
         }
         if (observed!=current) return stop(EIO);
-        const int requested=direction ? int(current)+direction*int(amount) : int(base);
+        const int requested=level ? int(level) : direction ? int(current)+direction*int(amount) : int(base);
         if (requested==int(current)) return 0;
-        if (requested<64 || requested>3515 || requested<int(base)-128 || requested>int(base)+128 ||
-            (requested>2047 && requested>int(base))) return ERANGE;
+        if (!level && (requested<64 || requested>3515 || requested<int(base)-128 || requested>int(base)+128 ||
+            (requested>2047 && requested>int(base)))) return ERANGE;
+        const uint32_t blanks=io.blankFrames();
+        if (level && (blanks!=epoch || !io.displayOn())) return EBUSY;
         target=unsigned(requested);
         observed=absent; // A pre-write value is not evidence of a post-write sample.
-        const uint32_t blanks=io.blankFrames();
         if (int rc=send(io,longThree,target)) return rc;
         if (int rc=read(io)) return stop(rc);
         first=observed;
@@ -329,7 +346,6 @@ struct Session {
         current=observed;
         return 0;
     }
-private:
     unsigned received=0;
 };
 } // namespace nx_panel

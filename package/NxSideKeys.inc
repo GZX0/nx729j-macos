@@ -142,6 +142,8 @@ static Filter filter{};
 static unsigned last;
 static bool powerDown, candidate;
 static uint64_t started, lastSample, published, inhibited;
+static uint64_t holdPublished;
+static uint32_t holds;
 } // namespace nxkeys
 
 extern "C" int nx_keys_attach(IOService *resource) {
@@ -169,14 +171,22 @@ volatile uint32_t nx_power_key_stats[3];
 
 // Read-only, short-lived sequence. A delayed reader cannot replay an old
 // press after an automatic display sleep, a login or a long scheduling gap.
-extern "C" uint32_t nx_display_tap(void) {
-    const auto when = __atomic_load_n(&nxkeys::published, __ATOMIC_ACQUIRE);
+static uint32_t nx_recent_press(uint64_t *published, volatile uint32_t *sequence) {
+    const auto when = __atomic_load_n(published, __ATOMIC_ACQUIRE);
     if (!when || !nx_display_active()) return 0;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
     if (ns < when || ns - when >= 1000000000ull) return 0;
-    const auto seq = __atomic_load_n(&nx_power_key_stats[2], __ATOMIC_RELAXED);
-    return __atomic_load_n(&nxkeys::published, __ATOMIC_ACQUIRE) == when ? seq : 0;
+    const auto seq = __atomic_load_n(sequence, __ATOMIC_RELAXED);
+    return __atomic_load_n(published, __ATOMIC_ACQUIRE) == when ? seq : 0;
+}
+
+extern "C" uint32_t nx_display_tap(void) {
+    return nx_recent_press(&nxkeys::published, &nx_power_key_stats[2]);
+}
+
+extern "C" uint32_t nx_display_hold(void) {
+    return nx_recent_press(&nxkeys::holdPublished, &nxkeys::holds);
 }
 
 extern "C" int nx_keys_sample(unsigned raw, bool valid) {
@@ -195,6 +205,8 @@ extern "C" int nx_keys_sample(unsigned raw, bool valid) {
     if (!continuous || !lit || (raw & ~power)) nxkeys::inhibited = ms;
     if ((raw || !continuous || !lit) && __atomic_load_n(&nxkeys::published, __ATOMIC_RELAXED))
         __atomic_store_n(&nxkeys::published, uint64_t(0), __ATOMIC_RELEASE);
+    if ((raw || !continuous || !lit) && __atomic_load_n(&nxkeys::holdPublished, __ATOMIC_RELAXED))
+        __atomic_store_n(&nxkeys::holdPublished, uint64_t(0), __ATOMIC_RELEASE);
     if (edge) {
         nxkeys::powerDown = down;
         __atomic_fetch_add(&nx_power_key_stats[down ? 0 : 1], 1u, __ATOMIC_RELAXED);
@@ -206,7 +218,7 @@ extern "C" int nx_keys_sample(unsigned raw, bool valid) {
         }
     }
     if (!continuous || (raw & ~power) ||
-        (nxkeys::candidate && (ms - nxkeys::started > 500 || !lit)))
+        (nxkeys::candidate && (ms - nxkeys::started > 2500 || !lit)))
         nxkeys::candidate = false;
     const bool changed = next.mask != nxkeys::last;
     nxkeys::last = next.mask;
@@ -218,9 +230,17 @@ extern "C" int nx_keys_sample(unsigned raw, bool valid) {
         IOLog("NXKEYS consumer active=%u result=%d\n", unsigned(next.mask != 0), rc);
     }
     if (edge && !down) {
-        if (nxkeys::candidate && !raw && ms - nxkeys::started >= 30 && nx_display_active()) {
-            __atomic_fetch_add(&nx_power_key_stats[2], 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&nxkeys::published, ns, __ATOMIC_RELEASE);
+        if (nxkeys::candidate && !raw && nx_display_active()) {
+            const uint64_t duration = ms - nxkeys::started;
+            if (duration >= 30 && duration <= 500) {
+                __atomic_fetch_add(&nx_power_key_stats[2], 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nxkeys::published, ns, __ATOMIC_RELEASE);
+            } else if (duration >= 1200 && duration <= 2500) {
+                // Release only. No automatic action while held. Native HID
+                // edges and the PMIC's forced-reset path stay untouched.
+                __atomic_fetch_add(&nxkeys::holds, 1u, __ATOMIC_RELAXED);
+                __atomic_store_n(&nxkeys::holdPublished, ns, __ATOMIC_RELEASE);
+            }
         }
         nxkeys::candidate = false;
     }

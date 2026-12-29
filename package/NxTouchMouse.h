@@ -11,6 +11,8 @@ int nx_screen_attach(IOService *resource);
 unsigned nx_screen_stage(void);
 int nx_screen_update(const nxgoodix::Point *points, unsigned count);
 void nx_screen_cancel(void);
+// A checksum-valid all-up scan while blank or recovering from a failed lift.
+void nx_screen_rest_release(void);
 int nx_keys_attach(IOService *resource);
 void nx_buttons_begin(void);
 int nx_keys_sample(unsigned mask, bool valid);

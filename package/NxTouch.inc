@@ -258,7 +258,13 @@ static void run(void *arg, wait_result_t) {
         count(3);
         contact = n != 0;
         if (contact) count(5);
-        if (touchResting()) { cancel(); continue; }
+        if (touchResting()) {
+            // Never convert touches under a dark panel to a tap. A real
+            // all-up frame can nevertheless rearm the next visible gesture.
+            if (screen && !contact) nx_screen_rest_release();
+            else cancel();
+            continue;
+        }
         const auto &p = points[0];
         const uint32_t before = native_hid_input_events[6];
         // The screen consumes every raw ID. Only the mouse uses a single
@@ -267,8 +273,11 @@ static void run(void *arg, wait_result_t) {
                               : nx_touch_mouse_update(n, p.x < 17856 ? p.x : 17855,
                                                       p.y < 39680 ? p.y : 39679, p.id);
         nx_touch_stats[2] = static_cast<uint32_t>(rc);
-        if (rc) cancel();
-        else if (native_hid_input_events[6] != before) count(6);
+        if (rc) {
+            // Retry cancellation without discarding a checksum-valid lift.
+            if (screen && !contact) nx_screen_rest_release();
+            else cancel();
+        } else if (native_hid_input_events[6] != before) count(6);
     }
     cancel();
 }

@@ -1755,6 +1755,17 @@ static int nx_tap_read SYSCTL_HANDLER_ARGS {
 static const char d_nxtaps[] BDE_DC = "NX729J active-display short power press sequence, expires after one second";
 SYSCTL_PROC(_kern, OID_AUTO, nxtaps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_tap_read, "IU", d_nxtaps);
+extern uint32_t nx_display_hold(void) __attribute__((weak_import));
+static int nx_hold_read SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_display_hold) return ENOTSUP;
+  const uint32_t seq = nx_display_hold();
+  return SYSCTL_OUT(req, &seq, sizeof seq);
+}
+static const char d_nxholds[] BDE_DC = "NX729J active-display power hold release sequence, expires after one second";
+SYSCTL_PROC(_kern, OID_AUTO, nxholds, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_hold_read, "IU", d_nxholds);
 #endif
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.

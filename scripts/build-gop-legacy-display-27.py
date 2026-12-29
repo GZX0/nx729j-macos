@@ -629,6 +629,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
         extra += ('-DNX729J_ADSP=1',)
     if MACOS and stem == 'WifiProbe':
         extra += ('-DNX729J_ACM=1',)
+    if MACOS and stem == 'BacklightProbe':
+        extra += ('-DNX729J_PANEL=1',)
     if MACOS and stem in ('WifiProbe', 'BluetoothProbe'):
         extra += ('-DNX729J_WCN=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
@@ -636,6 +638,8 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
 for stem, extra in [('WifiNet', ('-I', str(WIFI / 'include'))), ('AppleARMBacklight', ()), ('ShengBattery', ('-Oz',)), ('ShengAudioService', ()), ('ThermalLevel', ())]:
     if MACOS and stem == 'ShengBattery':
         extra += ('-DNX729J_ADSP=1',)
+    if MACOS and stem == 'AppleARMBacklight':
+        extra += ('-DNX729J_PANEL=1',)
     compile_cpp(KITS / (stem + '.cpp'), board_dir / (stem + '.o'), extra)
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', f'--globalize-symbol=__GLOBAL__sub_I_{stem}.cpp',
          board_dir / (stem + '.o'), board_dir / (stem + '.late.o')])
@@ -1170,7 +1174,7 @@ if not MACOS:
 if MACOS:
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h',
-                                        'NxTypeC.h', 'NxScpq.h', 'NxPanel.h', 'NxPanelCore.h', 'NxTsens.h', 'NxFanSense.h', 'NxGameSwitch.h',
+                                        'NxTypeC.h', 'NxScpq.h', 'NxPanel.h', 'NxPanelCore.h', 'NxSlider.h', 'NxTsens.h', 'NxFanSense.h', 'NxGameSwitch.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',

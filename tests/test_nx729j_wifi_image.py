@@ -71,7 +71,7 @@ class WifiImage(unittest.TestCase):
                 self.assertEqual(calls, [((Path("r5.img"), Path("xnu"), Path("out.img"), False),
                                           dict(battery="online", keystore=True, ssh_on_boot=True,
                                                kernel_sha256="a" * 64, native_hidpi=native, simple_menu=False,
-                                               screen_settings=False))])
+                                               screen_settings=False, two_finger_scroll=False, control_center=False))])
 
     def test_simple_menu_preserves_exact_selected_args(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)
@@ -106,14 +106,86 @@ class WifiImage(unittest.TestCase):
                   "--battery", "online"])
             self.assertEqual(calls, [dict(battery="online", keystore=False, ssh_on_boot=True,
                                           kernel_sha256=None, native_hidpi=True, simple_menu=True,
-                                          screen_settings=False)])
+                                          screen_settings=False, two_finger_scroll=False, control_center=False)])
             main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore"])
             self.assertEqual(calls[1], dict(battery=None, keystore=True, ssh_on_boot=True,
                                             kernel_sha256=None, native_hidpi=True, simple_menu=True,
-                                            screen_settings=False))
+                                            screen_settings=False, two_finger_scroll=False, control_center=False))
             main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore",
                   "--screen-settings"])
             self.assertEqual(calls[2], dict(calls[1], screen_settings=True))
+            main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore",
+                  "--screen-settings", "--two-finger-scroll", "--control-center"])
+            self.assertEqual(calls[3], dict(calls[2], two_finger_scroll=True, control_center=True))
+
+    def test_simple_menu_optional_native_controls(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        simple = pack["simple_r5_menu"]
+        # Original 8f158d3 on-device menu, reconstructed from the R5 fixture.
+        daily = simple(base, online=False, keystore=True)
+        self.assertEqual(pack["sha"](daily), "0231bad5a9654008341a7edc883251723ece3ad3ee23bafc8c6f5c9395057af5")
+        for keystore in (False, True):
+            initial = tomllib.loads(simple(base, online=False, keystore=keystore).decode())
+            for scroll, slider, extra in [(True, False, ["nx-scroll=1"]), (False, True, ["nx-bl=1"]),
+                                          (True, True, ["nx-scroll=1", "nx-bl=1"])]:
+                opts = dict(two_finger_scroll=scroll, control_center=slider)
+                with self.subTest(keystore=keystore, **opts):
+                    result = simple(base, online=False, keystore=keystore, **opts)
+                    cfg = tomllib.loads(result.decode())
+                    self.assertLessEqual(len(result), pack["CLUSTER"])
+                    self.assertEqual(len(cfg["entry"]), 2)
+                    original = initial["entry"][0]["args"]
+                    tokens = original.split()
+                    if keystore:
+                        tokens.remove("nx-run=2")
+                        if scroll and slider:
+                            tokens.remove("log-wifi=1")
+                    args = cfg["entry"][0]["args"]
+                    self.assertEqual(args, " ".join(tokens + extra))
+                    self.assertLessEqual(len(args), 1000)
+                    self.assertNotIn("backlight", args)
+                    self.assertTrue({"nx-panel=4", "nx-touch=2", "uefi-watchdog=1", "nx-wdt=1", "log=1",
+                                     "wifi=5", "enable-jobs=com.openssh.sshd", "adsp=0"} <= set(args.split()))
+                    cfg["entry"][0]["args"] = original
+                    self.assertEqual(cfg, initial)
+                with self.assertRaisesRegex(ValueError, "exclude battery"):
+                    simple(base, online=True, **opts)
+
+    def test_control_profile_and_preflight(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        args = tomllib.loads(pack["simple_r5_menu"](base, online=False).decode())["entry"][0]["args"]
+        for scroll, slider in ((True, False), (False, True), (True, True)):
+            opts = dict(two_finger_scroll=scroll, control_center=slider)
+            for change in (dict(simple_menu=False), dict(native_hidpi=False), dict(ssh_on_boot=False),
+                           dict(battery="online"), dict(battery="sample"), dict(battery="publish"),
+                           dict(test_only=True)):
+                flags = dict(simple_menu=True, native_hidpi=True, ssh_on_boot=True, **opts)
+                with self.subTest(**opts, **change), self.assertRaisesRegex(ValueError, "controls require"):
+                    pack["build"](Path("unused.img"), Path("unused.macho"), **{**flags, **change})
+            for bad in (args.replace("nx-panel=4", "nx-panel=3"), args.replace("nx-touch=2", "nx-touch=1"),
+                        args.replace("uefi-watchdog=1", "uefi-watchdog=0"), args + " nx-wait=8",
+                        args + " nx-scroll=0", args + " backlight=1", args + " nx-panel=2", args + " nx-bl=1",
+                        args + " battery=2", args + " nx-co=1"):
+                with self.assertRaisesRegex(ValueError, "native controls profile"):
+                    pack["control_args"](bad, **opts)
+
+    def test_control_kernel_requires_exact_hooks_and_no_implicit_controls(self):
+        default = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0"
+        pan = [b"nx-scroll", b"_nx_screen_update", b"_nx_screen_rest_release"]
+        bl = [b"nx-bl", b"NX729J-DSI-slider-v1"]
+        check = pack["check_control_kernel"]
+        for scroll, slider in ((True, False), (False, True), (True, True)):
+            opts = dict(two_finger_scroll=scroll, control_center=slider)
+            markers = (pan if scroll else []) + (bl if slider else [])
+            kernel = b"\0".join([default, *markers, b""])
+            check(kernel, **opts)
+            for marker in markers:
+                with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "kernel lacks"):
+                    check(kernel.replace(marker + b"\0", marker + b"_old\0"), **opts)
+            for key in (b"nx-panel=3", b"nx-bl=1", b"backlight=1", b"nx-scroll=1", b"battery=2",
+                        b"nx-co=1", b"nx-wait=8", b"adsp=2"):
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "conflicting built-in"):
+                    check(kernel.replace(default, default + b" " + key), **opts)
 
     def test_screen_settings_requires_simple_keystore(self):
         for flags in ([], ["--keystore"], ["--simple-menu"]):

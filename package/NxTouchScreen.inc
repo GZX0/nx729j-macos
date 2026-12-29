@@ -7,6 +7,7 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
+#include <pexpert/pexpert.h>
 #include "NxScreenReport.h"
 
 extern "C" bool nx_legacy_landscape(void);
@@ -19,6 +20,7 @@ struct Sample {
     const nxgoodix::Point *points;
     unsigned count;
     bool sent;
+    bool releaseOnly = false;
 };
 
 // Match NativeLegacyDisplay::containerID and its IOMFBUUID, including
@@ -61,7 +63,8 @@ class NxTouchScreen : public IOHIDDevice {
     IONotifier *notifier = nullptr;
     char uuid[37] = {};
     bool gateAdded = false, timerAdded = false, stopping = false, sending = false, suppressed = false;
-    bool landscape = false;
+    bool landscape = false, twoFingerScroll = false;
+    nxscreen::VerticalPan pan{};
     nxscreen::Router router{};
     uint8_t packet[nxscreen::bytes] = {};
     enum { None, Cancel, Lift } pending = None;
@@ -116,24 +119,21 @@ class NxTouchScreen : public IOHIDDevice {
         auto *self = static_cast<NxTouchScreen *>(owner);
         if (!self->stopping && !self->sending) self->drain();
     }
-    IOReturn cancelContacts() {
-        suppressed = true;
+    IOReturn releaseContacts() {
         if (pending == None && router.cancel(packet)) {
             pending = Cancel;
             router = {};
         }
         return drain();
     }
-    IOReturn update(nxscreen::Sample *s) {
-        if (sending || stopping) return kIOReturnNotReady;
-        if (!s) return cancelContacts();
-        if (suppressed || pending != None) {
-            // No new gesture until the sensor itself reports all fingers up.
-            suppressed = s->count != 0;
-            return drain();
-        }
-        if (!s->count && !router.active()) return kIOReturnSuccess;
-        if (!router.update(s->points, s->count, packet, landscape)) {
+    IOReturn cancelContacts(bool released = false) {
+        pan = {};
+        suppressed = !released;
+        return releaseContacts();
+    }
+    IOReturn submit(nxscreen::Sample *s, const nxgoodix::Point *points, unsigned count) {
+        if (!count && !router.active()) return kIOReturnSuccess;
+        if (!router.update(points, count, packet, landscape)) {
             cancelContacts();
             return kIOReturnBadArgument;
         }
@@ -142,14 +142,51 @@ class NxTouchScreen : public IOHIDDevice {
         if (rc) {
             // Delivery can fail after partial consumption. Never resend a
             // press or drag. Cancel all tips, preserving any simultaneous ups.
+            pan = {};
             suppressed = s->count != 0;
-            pending = suppressed ? Cancel : Lift;
+            pending = count ? Cancel : Lift;
             for (unsigned i = 1; i < sizeof packet; i += 6)
                 if (packet[i] & 1) packet[i] = 0x0f;
             router = {};
             retry->setTimeoutMS(50);
         }
         return rc;
+    }
+    IOReturn update(nxscreen::Sample *s) {
+        if (sending || stopping) return kIOReturnNotReady;
+        if (!s || s->releaseOnly) return cancelContacts(s != nullptr);
+        if (suppressed || pending != None) {
+            // No new gesture until the sensor itself reports all fingers up.
+            suppressed = s->count != 0;
+            return drain();
+        }
+        if (twoFingerScroll) {
+            using Pan = nxscreen::VerticalPan;
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            switch (pan.step(s->points, s->count, landscape, ns / 1000000)) {
+                case Pan::Direct: break;
+                // A stale all-up scan must cancel the drag without
+                // suppressing the user's next, unrelated gesture.
+                case Pan::Abort: return cancelContacts(s->count == 0);
+                case Pan::Finish:
+                    // Never turn the trailing finger into a fresh tap.
+                    suppressed = s->count != 0;
+                    return submit(s, nullptr, 0);
+                case Pan::Begin: {
+                    // End both native slots with Untouch and release before
+                    // reusing a slot. Deliver the initial displacement in
+                    // this scan so an immediate lift cannot become a tap.
+                    const IOReturn rc = releaseContacts();
+                    if (rc) { pan = {}; suppressed = true; return rc; }
+                    const IOReturn down = submit(s, &pan.anchor, 1);
+                    if (down) return down;
+                    return submit(s, &pan.current, 1);
+                }
+                case Pan::Move: return submit(s, &pan.current, 1);
+            }
+        }
+        return submit(s, s->points, s->count);
     }
     static IOReturn action(OSObject *owner, void *sample, void *, void *, void *) {
         return static_cast<NxTouchScreen *>(owner)->update(static_cast<nxscreen::Sample *>(sample));
@@ -178,6 +215,8 @@ public:
     }
     bool start(IOService *provider) override {
         landscape = nx_legacy_landscape();
+        unsigned scroll = 0;
+        twoFingerScroll = PE_parse_boot_argn("nx-scroll", &scroll, sizeof scroll) && scroll == 1;
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
         gate = IOCommandGate::commandGate(this);
@@ -253,4 +292,8 @@ extern "C" int nx_screen_update(const nxgoodix::Point *points, unsigned count) {
 }
 extern "C" void nx_screen_cancel(void) {
     if (auto *device = __atomic_load_n(&screen, __ATOMIC_ACQUIRE)) device->deliver(nullptr);
+}
+extern "C" void nx_screen_rest_release(void) {
+    nxscreen::Sample released = {nullptr, 0, false, true};
+    if (auto *device = __atomic_load_n(&screen, __ATOMIC_ACQUIRE)) device->deliver(&released);
 }

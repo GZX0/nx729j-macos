@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One Aqua LaunchAgent per user. Only a fresh, short display-off request
-// from the NX729J kernel may invoke pmset. No HID access or saved state.
+// from the NX729J kernel may invoke pmset. A separate opt-in long press
+// can show a cancellable menu. No HID access or saved key state.
 #include <errno.h>
 #include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
@@ -13,11 +15,12 @@
 #include <unistd.h>
 
 #define NODE "kern.nxtaps"
+#define HOLD "kern.nxholds"
 #define MS 1000000ull
 
-static int read_tap(uint32_t *seq) {
+static int read_press(const char *node, uint32_t *seq) {
     size_t size = sizeof *seq;
-    if (sysctlbyname(NODE, seq, &size, NULL, 0) < 0) return errno;
+    if (sysctlbyname(node, seq, &size, NULL, 0) < 0) return errno;
     return size == sizeof *seq ? 0 : EINVAL;
 }
 
@@ -41,18 +44,44 @@ static void display_sleep(void) {
         while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
 }
 
+// Never block subsequent display taps on a modal dialog or permissions
+// prompt. The script independently checks the live console and sequence.
+static pid_t show_menu(uid_t uid, uint32_t hold) {
+    const char *home = getenv("HOME");
+    char path[1024], serial[16];
+    if (!home || home[0] != '/') return 0;
+    const int n = snprintf(path, sizeof path, "%s/Library/Application Support/NX729J/DisplayKey/menu.js", home);
+    struct stat st;
+    if (n < 1 || (size_t)n >= sizeof path || lstat(path, &st) != 0 ||
+        !S_ISREG(st.st_mode) || st.st_uid != uid || (st.st_mode & 0022)) return 0;
+    snprintf(serial, sizeof serial, "%u", (unsigned)hold);
+    char *args[] = {"/usr/bin/osascript", "-l", "JavaScript", path, serial, NULL};
+    char *env[] = {NULL};
+    pid_t child;
+    return posix_spawn(&child, args[0], NULL, NULL, args, env) ? 0 : child;
+}
+
+static int consume(uint32_t *last, uint32_t seq) {
+    const uint32_t delta = seq - *last;
+    if (!seq || (*last && (!delta || delta >= 0x80000000u))) return 0;
+    *last = seq; // Consume even on cancellation or failed spawn.
+    return 1;
+}
+
 int main(int argc, char **argv) {
     const uid_t uid = getuid();
     if (!uid || uid != geteuid()) return 1;
     const int check = argc == 2 && !strcmp(argv[1], "--check");
-    if (!check && argc != 1) return 2;
+    int menu = argc == 2 && !strcmp(argv[1], "--menu");
+    if (!check && !menu && argc != 1) return 2;
 
-    uint32_t last = 0;
+    uint32_t last = 0, last_hold = 0;
+    pid_t child = 0;
     uint64_t previous = 0;
     int armed = 0;
     for (;;) {
         uint32_t seq;
-        const int error = read_tap(&seq);
+        const int error = read_press(NODE, &seq);
         if (error == ENOENT || error == ENOTSUP) {
             if (check) puts(NODE "=unsupported");
             return 0;
@@ -65,12 +94,18 @@ int main(int argc, char **argv) {
 
         // Treat startup, a changed user and long gaps (including system
         // sleep) as baselines. Zero means inactive, not a counter reset.
+        if (child > 0) {
+            const pid_t rc = waitpid(child, NULL, WNOHANG);
+            if (rc == child || (rc < 0 && errno == ECHILD)) child = 0;
+        }
+        uint32_t hold = 0;
+        if (menu && read_press(HOLD, &hold)) menu = 0; // Older kernel, keep taps.
         const int owner = console_owner(uid);
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        const uint32_t delta = seq - last;
-        const int fresh = seq && (!last || (delta && delta < 0x80000000u));
-        const int act = fresh && armed && owner && now - previous <= 375 * MS;
-        if (fresh) last = seq;  // Consume even on cancellation or failed spawn.
+        const int fresh = consume(&last, seq);
+        const int released = menu && consume(&last_hold, hold);
+        const int pending = released && !seq && !child;
+        const int act = (fresh || pending) && armed && owner && now - previous <= 375 * MS;
         previous = now;
         armed = owner;
         if (act) {
@@ -78,10 +113,12 @@ int main(int argc, char **argv) {
             // a user switch or a stale request cancels this action.
             if (delay_ms(100)) return 1;
             uint32_t confirm;
-            if (read_tap(&confirm) || !console_owner(uid)) armed = 0;
-            if (armed && confirm == seq &&
-                clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - now <= 225 * MS)
-                display_sleep();
+            if (read_press(pending ? HOLD : NODE, &confirm) || !console_owner(uid)) armed = 0;
+            if (armed && confirm == (pending ? hold : seq) &&
+                clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - now <= 225 * MS) {
+                if (pending) child = show_menu(uid, hold);
+                else display_sleep();
+            }
         }
         if (delay_ms(act ? 50 : 150)) return 1;
     }

@@ -12,6 +12,13 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "scripts/nx729j-display-key.c"
 CC = os.environ.get("CC") or shutil.which("zig") or shutil.which("cc")
 SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
+NODE = shutil.which("node.exe" if os.name == "nt" else "node")
+
+
+class PowerMenu(unittest.TestCase):
+    @unittest.skipUnless(NODE, "requires Node for JXA stubs")
+    def test_unlock_confirm_and_cancel(self):
+        subprocess.run([NODE, ROOT / "tests/nx729j_power_menu.js"], check=True, timeout=15)
 
 
 @unittest.skipUnless(SHELL, "requires sh")
@@ -29,11 +36,17 @@ class DisplayKeyLogin(unittest.TestCase):
         subprocess.run([SHELL, "-n"], input=tool, text=True, check=True)
 
     def test_install_guards_and_rollback(self):
-        fake = """
+        fake = r"""
 id() { echo 501; }
 uname() { echo Darwin; }
 stat() { echo "$OWNER"; }
-plutil() { return 0; }
+plutil() {
+    if [ "$1" = -replace ]; then
+        [ "$2" = ProgramArguments.2 ] && [ "$3" = -string ] || exit 99
+        case "$4" in *'nx729j-display-key" --menu') ;; *) exit 99 ;; esac
+        sed -i 's/display-key"<\/string>/display-key" --menu<\/string>/' "$5"
+    fi
+}
 launchctl() {
     case "$1 $2" in
         "print gui/501") return 0 ;;
@@ -68,6 +81,16 @@ HOME=$(pwd)/private
             invoke("install", result=0)
             self.assertTrue(job.samefile(target / "job.plist"))
             invoke("install")
+            invoke("remove", result=0)
+            self.assertFalse(job.exists() or target.exists())
+            invoke("install-menu")
+            menu = base / "nx729j-power-menu.js"
+            menu.write_text("// Fake menu", encoding="ascii")
+            invoke("install-menu", load="failed")
+            self.assertFalse(job.exists() or target.exists())
+            invoke("install-menu", result=0)
+            self.assertEqual(menu.read_bytes(), (target / "menu.js").read_bytes())
+            self.assertTrue(plistlib.loads(job.read_bytes())["ProgramArguments"][2].endswith(" --menu"))
             invoke("remove", result=0)
             self.assertFalse(job.exists() or target.exists())
 

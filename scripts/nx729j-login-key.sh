@@ -14,9 +14,13 @@ file="$HOME/Library/LaunchAgents/$label.plist"
 case "$1" in
     check)
         "$(dirname "$0")/nx729j-display-key" --check ;;
-    install)
+    install|install-menu)
         src="$(dirname "$0")/nx729j-display-key"
         [ -x "$src" ] && [ ! -L "$src" ] || exit 1
+        menu="$(dirname "$0")/nx729j-power-menu.js"
+        if [ "$1" = install-menu ]; then
+            [ -f "$menu" ] && [ ! -L "$menu" ] || exit 1
+        fi
         [ "$(stat -f %u /dev/console)" = "$uid" ] || exit 1
         [ "$("$src" --check)" = kern.nxtaps=supported ] || {
             echo 'This kernel has no display-key support. No changes made.' >&2
@@ -31,7 +35,7 @@ case "$1" in
             if [ -f "$dir/job.plist" ] && [ "$file" -ef "$dir/job.plist" ]; then
                 rm "$file"
             fi
-            rm -f "$dir/job.plist" "$dir/nx729j-display-key" "$dir/login.sh"
+            rm -f "$dir/job.plist" "$dir/nx729j-display-key" "$dir/login.sh" "$dir/menu.js"
             rmdir "$dir"
         }
         trap cleanup EXIT
@@ -50,6 +54,11 @@ case "$1" in
   </array>
 </dict></plist>
 PLIST
+        if [ "$1" = install-menu ]; then
+            cp "$menu" "$dir/menu.js"
+            chmod 600 "$dir/menu.js"
+            plutil -replace ProgramArguments.2 -string 'exec "$HOME/Library/Application Support/NX729J/DisplayKey/nx729j-display-key" --menu' "$dir/job.plist"
+        fi
         plutil -lint "$dir/job.plist" >/dev/null
         ln "$dir/job.plist" "$file"
         launchctl bootstrap "$domain" "$file"
@@ -59,7 +68,8 @@ PLIST
         if launchctl print "$domain/$label" >/dev/null 2>&1; then
             launchctl bootout "$domain/$label"
         fi
+        if [ -f "$dir/menu.js" ] && grep -q -- '--menu' "$dir/job.plist"; then rm "$dir/menu.js"; fi
         rm "$file" "$dir/job.plist" "$dir/nx729j-display-key" "$dir/login.sh"
         rmdir "$dir" ;;
-    *) echo "usage: sh nx729j-login-key.sh check|install|remove" >&2; exit 2 ;;
+    *) echo "usage: sh nx729j-login-key.sh check|install|install-menu|remove" >&2; exit 2 ;;
 esac
