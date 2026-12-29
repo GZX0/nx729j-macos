@@ -187,7 +187,33 @@ static void reservations() {
         }
     }
 }
+static void uart_observer() {
+    line = {493, 0x3c, 0x2000, 0xc78, 0x08000000, 0x6f68};
+    for (unsigned value = 0; value < 128; ++value) {
+        arrange(value);
+        uint32_t flags = ~0u;
+        assert(!armcpu_nx_uart14_irq(&flags) && flags == value && routes == 2);
+        assert(!stores && !lock.held);
+        assert(armcpu_nx_adsp_reserve(493, handler) && armcpu_nx_adsp_enable(493, handler, &flags));
+        assert(!stores && !lock.held);
+    }
+    unsigned off[] = {0, 4, 0xbc, 0x13c, 0x23c, 0x33c, 0xc78, 0x6f68, 0xff00};
+    for (const auto field : off) {
+        arrange(0x60); changeAt = field;
+        uint32_t flags = ~0u;
+        assert(armcpu_nx_uart14_irq(&flags) && !flags && !stores && !lock.held);
+        sleeping = 0;
+    }
+    arrange(0x60);
+    uint32_t flags = ~0u;
+    assert(armcpu_nx_uart14_irq(nullptr) && !reads && !stores);
+    gSpiUsed = ARMCPU_SPI_SLOTS - 3;
+    assert(armcpu_nx_uart14_irq(&flags) && !flags && !reads && !stores);
+    gSpiUsed--;
+    assert(!armcpu_nx_uart14_irq(&flags) && flags == 0x60 && !stores && !lock.held);
+}
 int main() {
+    uart_observer();
     line = lines[2];
     arrange();
     for (unsigned id = 0; id < 1100; ++id)

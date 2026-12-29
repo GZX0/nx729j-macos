@@ -303,6 +303,14 @@ static NxBtResult testInventory(FatVolume *v, NxBtSha256 hash, uint8_t *scratch,
     }
     return NxBtOk;
 }
+static unsigned irqCalls, irqBits = 0x60;
+static int irqError;
+static int armcpu_nx_uart14_irq(uint32_t *flags) {
+    assert(flags && owners == 1 && mounts == closes && mapReleased && !entries && !references);
+    ++irqCalls;
+    *flags = irqBits;
+    return irqError;
+}
 #define nx_bt_inventory testInventory
 #include "Audit.inc"
 #undef nx_bt_inventory
@@ -402,6 +410,7 @@ static void checkAudit() {
     unstable = true;
     reboot(0);
     assert(strstr(out, "pins=changed") && !strstr(out, "cfg76="));
+    assert(!irqCalls && strstr(out, "irq493=na"));
     unstable = false;
     tlmm[0x2000 / 4] = 0x7;
     uint32_t original[sizeof tlmm / sizeof *tlmm];
@@ -412,6 +421,16 @@ static void checkAudit() {
     assert(ranges == 8 && mapped == 7 && mapReleased == 6 && fences == 3);
     assert(nx_bt_audit_snapshot(out, 128) == -EOVERFLOW && !out[0]);
     assert(nx_bt_audit_snapshot(out, 256) > 0 && ranges == 8 && fences == 3);
+    assert(irqCalls == 1 && strstr(out, "irq493=60"));
+    irqError = -2;
+    reboot(0);
+    assert(irqCalls == 2 && strstr(out, "irq493=na"));
+    irqError = 0; irqBits = 0x80;
+    reboot(0);
+    assert(irqCalls == 3 && strstr(out, "irq493=na"));
+    irqBits = 0x27;
+    reboot(0);
+    assert(irqCalls == 4 && strstr(out, "irq493=27"));
     assert(!memcmp(original, tlmm, sizeof tlmm));
     for (unsigned change = 0; change <= 5; ++change) {
         NxBtPins pins{};

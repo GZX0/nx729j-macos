@@ -1,11 +1,11 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -1969,6 +1969,190 @@
+@@ -1969,6 +1969,205 @@
    return 0;
  }
 
-+// NX729J ADSP diagnostics, thread context only. Inspect just RSC, IPCC
-+// and PDC6 in the existing distributor mapping. No IAR, mask or ACK.
++// NX729J diagnostics, thread context only. RSC, IPCC and PDC6, or
++// a separate read-only UART14 query. No IAR, mask or ACK in either query.
 +// A non-secure read can be RAZ. A clear group bit or zero IROUTER is
 +// not evidence of ownership. This snapshot does not reserve an IRQ.
 +static bool nxAdspIrqAwake (void)
@@ -20,11 +20,11 @@
 +         !__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE);
 +}
 +
-+static int nxAdspReadLocked (uint32_t intid, uint32_t *flags, uint64_t *route)
++static int nxAdspReadLocked (uint32_t intid, uint32_t *flags, uint64_t *route, bool uart = false)
 +{
 +  if (flags != nullptr) { *flags = 0; }
 +  if (route != nullptr) { *route = 0; }
-+  if (!flags || !route || (intid != 37 && intid != 261 && intid != 518)) { return -1; }
++  if (!flags || !route || (uart ? intid != 493 : (intid != 37 && intid != 261 && intid != 518))) { return -1; }
 +  if (!nxAdspIrqAwake ()) { return -2; }
 +  int rc = -2;
 +  do {
@@ -42,7 +42,7 @@
 +    // handoff. Registered lines are independently checked for conflicts.
 +    const uint32_t ids[] = {37U, 261U, 518U};
 +    unsigned need = 0; for (const uint32_t id : ids) { need += !__atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE); }
-+    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < need) { break; }
++    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < need + unsigned (uart)) { break; }
 +    const uint32_t word = 4 * (intid / 32), bit = 1U << (intid % 32);
 +    const uint32_t cfg = 0xc00 + 4 * (intid / 16), edge = 2U << (2 * (intid % 16));
 +    const uintptr_t base = gDist;
@@ -81,6 +81,21 @@
 +  if (!lock || !nxAdspIrqAwake ()) { return -2; }
 +  IOLockLock (lock);
 +  const int rc = nxAdspReadLocked (intid, flags, route);
++  IOLockUnlock (lock);
++  return rc;
++}
++
++// UART14 is SPI 461. Do not expose the ADSP reservation or unmask
++// operation to Bluetooth, and never touch the TLMM summary interrupt.
++extern "C" int armcpu_nx_uart14_irq (uint32_t *flags)
++{
++  if (flags == nullptr) { return -1; }
++  *flags = 0;
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock || !nxAdspIrqAwake ()) { return -2; }
++  uint64_t route = 0;
++  IOLockLock (lock);
++  const int rc = nxAdspReadLocked (493U, flags, &route, true);
 +  IOLockUnlock (lock);
 +  return rc;
 +}

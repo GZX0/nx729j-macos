@@ -34,6 +34,41 @@ extern "C" int qbt_boot(struct qbt *, uint32_t, const uint8_t [6]);
 
 @unittest.skipUnless(CXX and CC, "requires C11 and C++17 compilers")
 class BtSession(unittest.TestCase):
+    def test_nx_driver_has_no_tablet_dma_fallback_or_sw_ctrl_access(self):
+        src = (ROOT / "package/BluetoothProbe.cpp").read_text(encoding="utf-8")
+        def function(start):
+            off = src.index(start)
+            return src[off:src.index("\n}", off)+2]
+
+        code = ("""#include <assert.h>
+#include <stdint.h>
+#include <errno.h>
+static unsigned reads;
+static constexpr unsigned kBtEnable = 81;
+struct Pins {
+    unsigned operator[](unsigned offset) const {
+        assert(reads < 5 && offset == 1 + (reads == 4 ? 81u : 76u + reads) * 1024);
+        ++reads;
+        return 1;
+    }
+};
+struct { struct { Pins va; } tlmm; } bt;
+""" + function("int resources()") + "\n" + function("uint32_t linePins()") + """
+int main() {
+    assert(resources() == -ENOTSUP && !reads);
+    assert(linePins() == 31 && reads == 5);
+}
+""")
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            inp = Path(folder) / "restricted.cpp"
+            inp.write_text(code, encoding="utf-8")
+            exe = Path(folder) / ("restricted.exe" if os.name == "nt" else "restricted")
+            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-DNX729J_WCN=1",
+                            "-fno-exceptions", "-fno-rtti", "-nostdinc++", inp, "-o", exe],
+                           cwd=folder, check=True, env=dict(os.environ, TMP=folder, TEMP=folder))
+            subprocess.run([exe], cwd=folder, check=True, timeout=10)
+
     def test_firmware_callbacks(self):
         probe = (ROOT / "package/BluetoothProbe.cpp").read_text(encoding="utf-8")
         guard = "#if defined(NX729J_WCN) && NX729J_WCN"

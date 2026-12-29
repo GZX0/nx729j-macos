@@ -38,6 +38,7 @@ extern "C" volatile int native_gpu_addon_stage;
 extern "C" volatile uint32_t native_wifi_stats[29];
 #if defined(NX729J_WCN) && NX729J_WCN
 extern "C" volatile uint32_t native_wifi_mhi[16];
+extern "C" int armcpu_nx_uart14_irq(uint32_t *);
 #endif
 extern "C" {
 volatile uint64_t native_bluetooth_stats[32];
@@ -84,7 +85,10 @@ struct Bluetooth {
     bool sleep_quiesced,sleep_gated_by_us;
     uint8_t loop_rx[16];unsigned loop_length;
 } bt;
-constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
+constexpr unsigned kRx=79,kBtEnable=81;
+#if !defined(NX729J_WCN) || !NX729J_WCN
+constexpr unsigned kSwCtrl=82;
+#endif
 constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
 // TLMM bits 0..1 are the pull, 2..5 the mux, drive 0 is 2 mA. The
 // NX729J vendor_boot UART14 default state doubles as RX sleep pinctrl.
@@ -97,6 +101,7 @@ constexpr uint32_t uartPinConfig(unsigned gpio, bool active) {
 #endif
     return (active ? 1u << 2 : 0u) | pull;
 }
+#if !defined(NX729J_WCN) || !NX729J_WCN
 constexpr uint32_t kDmaBytes=32768;
 bool map(Region &r,uint64_t base,size_t bytes) {
     if(r.va)return true;
@@ -105,6 +110,7 @@ bool map(Region &r,uint64_t base,size_t bytes) {
     if(memory)memory->release();r.va=r.map?reinterpret_cast<volatile uint32_t *>(r.map->getVirtualAddress()):nullptr;
     return r.va!=nullptr;
 }
+#endif
 void barrier(){__asm__ volatile("dsb sy" ::: "memory");}
 uint64_t nowNs(void *){uint64_t ns;absolutetime_to_nanoseconds(mach_absolute_time(),&ns);return ns;}
 void wake(void *){__atomic_store_n(&bt.pending,1u,__ATOMIC_RELEASE);thread_wakeup((event_t)&bt.pending);}
@@ -136,8 +142,10 @@ void dmaSync(void *,const struct qbt_dma_buffer *buffer,size_t bytes,bool device
     }
     barrier();
 }
+#if !defined(NX729J_WCN) || !NX729J_WCN
 uint32_t srd(void *,uint32_t reg){return bt.smmu.va[reg/4];}
 void swr(void *,uint32_t reg,uint32_t value){bt.smmu.va[reg/4]=value;barrier();}
+#endif
 void irqMask(void *,bool masked) {
     if(bt.serial_irq)(void)armcpu_spi_mask(SM8550_UART14_INTID,masked);
 }
@@ -146,7 +154,7 @@ void pin(unsigned gpio,uint32_t cfg,int output=-1) {
     if(output>=0)bt.tlmm.va[(gpio*4096+4)/4]=output?2:0;
     bt.tlmm.va[gpio*4096/4]=cfg;barrier();
 }
-void rxIrq(void *) {
+[[maybe_unused]] void rxIrq(void *) {
     volatile uint32_t *r=bt.tlmm.va+kRx*4096/4;
     if(!(r[3]&1))return;
     /* Raw status stays on after the wake is disarmed, so every UART start bit latches it again, and each pin of the
@@ -327,7 +335,7 @@ nx_bt::Transport::Source nxTransport(IORegistryEntry *node) {
     return source;
 }
 #endif
-bool address() {
+[[maybe_unused]] bool address() {
     IORegistryEntry *chosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
     OSData *id=chosen?OSDynamicCast(OSData,chosen->getProperty("unique-chip-id")):nullptr;
     if(!id || id->getLength()<8){if(chosen)chosen->release();return false;}
@@ -382,6 +390,11 @@ bool address() {
 
 }
 int resources() {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // DTBO14 also enables SE0. Even a future caller must not use the
+    // tablet's identity DMA mapping or claim all pins on QUP2.
+    return -ENOTSUP;
+#else
     if(bt.resources)return 0;
     if(!map(bt.gcc,0x100000,0x80000) || !map(bt.uart,SM8550_UART14_BASE,0x4000) ||
         !map(bt.wrapper,SM8550_QUP2_BASE,0x2000) || !map(bt.tlmm,0xf100000,0x60000) || !map(bt.smmu,0x15000000,0xd0000))return -ENOMEM;
@@ -403,6 +416,7 @@ int resources() {
     bt.dma_address=pa;
     printf("[bluetooth dma] bypass slot=%u bank=%u pa=%llx bytes=%u\n",bt.domain.slot,bt.domain.bank,pa,kDmaBytes);
     bt.resources=true;return 0;
+#endif
 }
 int stopEngine() {
     irqMask(nullptr,true);uwr(nullptr,0xe1c,0);
@@ -420,7 +434,12 @@ int stopEngine() {
     return 0;
 }
 uint32_t linePins() {
+#if defined(NX729J_WCN) && NX729J_WCN
+    // SW_CTRL is shared with CNSS. Its level is not part of UART14.
+    static const uint8_t pins[]={76,77,78,79,kBtEnable};
+#else
     static const uint8_t pins[]={76,77,78,79,kBtEnable,kSwCtrl};
+#endif
     uint32_t bits=0;
     for(unsigned i=0;i<sizeof(pins);i++)bits|=(bt.tlmm.va[(pins[i]*4096u+4)/4]&1u)<<i;
     return bits;
@@ -483,7 +502,9 @@ int powerOn() {
     e=stopEngine();if(e)return e;
     e=prepareEngine();if(e)return e;
     if(!bt.serial_irq){e=armcpu_spi_attach(SM8550_UART14_INTID,false,serialIrq,nullptr,nullptr,nullptr);if(e)return -EIO;bt.serial_irq=true;irqMask(nullptr,true);}
+#if !defined(NX729J_WCN) || !NX729J_WCN
     if(!bt.wake_irq){e=armcpu_spi_share(240,rxIrq,nullptr);if(e)return -EIO;bt.wake_irq=true;}
+#endif
     if(bt.log>=2){e=loopbackCheck();if(e)return e;}
     pin(kBtEnable,kBtEnableCfg,1);IOSleep(60);
     for(unsigned gpio=76;gpio<=79;gpio++)pin(gpio,uartPinConfig(gpio,true));
@@ -741,8 +762,8 @@ int processSeen(struct proc *process,void *found) {
 #if defined(NX729J_WCN) && NX729J_WCN && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 namespace {
 // A separate executor, not a Bluetooth power state. No MAC publication,
-// TTY, UART access, DMA, IRQ or WCN votes. Only after verifying all files,
-// inspect the five TLMM configuration words. Never read GPIO levels.
+// TTY, UART access, DMA, IRQ attachment or WCN votes. Only after
+// verifying all files, inspect five CFG words and the UART14 GIC route.
 struct NxBtPins {
     enum State { Skipped, Unmapped, Invalid, Changed, Stable } state;
     uint32_t cfg[5];
@@ -810,6 +831,8 @@ struct NxBtAudit {
     unsigned source, files;
     int check, error;
     NxBtPins pins;
+    unsigned irqFlags;
+    bool irqValid;
 } nxAudit;
 
 // Private mount only. Bound further reads, never cancel an in-flight UFS
@@ -866,8 +889,15 @@ void nxBtAudit(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx729j-bt-audit");
     nxAudit.check = -1;
     nxAudit.error = nxBtVerify();
-    if (!nxAudit.error && nxAudit.check == NxBtOk && nxAudit.files == 46 && nxBtReady())
+    if (!nxAudit.error && nxAudit.check == NxBtOk && nxAudit.files == 46 && nxBtReady()) {
         nxAudit.pins.capture();
+        uint32_t flags = 0;
+        if (nxAudit.pins.state == NxBtPins::Stable && nxBtReady() &&
+            !armcpu_nx_uart14_irq(&flags) && flags < 128 && nxBtReady()) {
+            nxAudit.irqFlags = flags;
+            nxAudit.irqValid = true;
+        }
+    }
     __atomic_store_n(&nxAudit.state, NxBtAudit::Done, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
@@ -890,7 +920,12 @@ extern "C" int nx_bt_audit_snapshot(char *text, unsigned capacity) {
         text[0] = 0;
         return -EOVERFLOW;
     }
-    return n + added;
+    const int offset = n + added;
+    const int irq = nxAudit.irqValid ?
+        snprintf(text + offset, capacity - unsigned(offset), " irq493=%02x", nxAudit.irqFlags) :
+        snprintf(text + offset, capacity - unsigned(offset), " irq493=na");
+    if (irq <= 0 || unsigned(irq) >= capacity - unsigned(offset)) { text[0] = 0; return -EOVERFLOW; }
+    return offset + irq;
 }
 
 extern "C" int nx_bt_audit_status(char *text, unsigned capacity) {
