@@ -141,21 +141,61 @@ struct Posture {
 struct PhysicalConfig {
     bool reported=false;
     uint32_t rate=0;
+    static bool finiteBits(uint32_t value) { return (value&0x7f800000u)!=0x7f800000u; }
+    // A17 libsnsapi.so serializes field 3 as repeated float. Also
+    // accept its protobuf packed representation. The report length
+    // bounds the loop. Do not infer a measurement from a range.
+    static bool range(Fields &f) {
+        if (f.wire==QSHPB_WT_I32) {
+            uint32_t v=0;
+            return f.word(v) && finiteBits(v);
+        }
+        const uint8_t *bytes=nullptr;
+        size_t n=0;
+        if (!f.bytes(bytes,n) || (n&3u)) return false;
+        for (size_t i=0;i<n;i+=4)
+            if (!finiteBits(qsh_rd32(bytes+i))) return false;
+        return true;
+    }
     bool parse(const Event &e,const Target &target) {
-        if (e.id!=768 || !e.ticks || (!e.payload && e.length)) return false;
+        if (e.id!=768 || !e.ticks || (!e.payload && e.length) || e.length>maxPayload) return false;
         Fields f{};
         f.reset(e.payload,e.length);
-        bool found=false;
+        unsigned seen=0;
         uint32_t value=0;
         while (f.next()) {
-            if (f.id==1) {
-                if (found || !f.word(value) || value>0x41700000u ||
-                    (target.rate && value<0x3f800000u) || (reported && value!=rate)) return false;
-                found=true;
-            } else if (!f.skip()) return false;
+            if (f.id>10) { if (!f.skip()) return false; continue; }
+            if (f.id==3) { if (!range(f)) return false; continue; }
+            const unsigned bit=1u<<f.id;
+            if (seen&bit) return false;
+            seen|=bit;
+            uint64_t integer=0;
+            uint32_t word=0;
+            switch (f.id) {
+                case 1:
+                    if (!f.word(value) || value>0x41700000u ||
+                        (target.rate && value<0x3f800000u) || (reported && value!=rate)) return false;
+                    break;
+                case 2: case 6: case 9:
+                    if (!f.number(integer) || integer>UINT32_MAX) return false;
+                    break;
+                case 4:
+                    if (!f.word(word) || !finiteBits(word)) return false;
+                    break;
+                case 5:
+                    if (f.wire!=QSHPB_WT_LEN || !f.skip()) return false;
+                    break;
+                case 7: case 8:
+                    if (!f.number(integer) || integer>1) return false;
+                    break;
+                case 10:
+                    if (!f.number(integer)) return false;
+                    break;
+                default: return false;
+            }
         }
         if (!f.done()) return false;
-        if (found) { reported=true; rate=value; }
+        if (seen&(1u<<1)) { reported=true; rate=value; }
         return true; // no rate is different from an explicit zero
     }
 };

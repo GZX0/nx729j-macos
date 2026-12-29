@@ -69,6 +69,10 @@ struct Survey {
     } view{};
     bool running() const { return view.phase==Running; }
     uint32_t localPort() const { return client+view.round*stride; }
+    bool ownsEndpoint(const QcomQrtr &q,uint32_t local) const {
+        Endpoint current{};
+        return bound && current.find(q,peer.node,local) && current==peer;
+    }
     void domainClosed(bool clean) {
         view.renewable=clean && metadataClosed && (view.phase==Complete || view.phase==Missing) &&
                        view.round<rounds-1;
@@ -95,8 +99,7 @@ struct Survey {
         if (!view.registryAsked || retired ||
             (view.phase!=Complete && view.phase!=Stopped && view.phase!=Missing)) return;
         retired=true;
-        Endpoint current{};
-        if (!current.find(q,peer.node,localPort()) || !(current==peer)) return;
+        if (!ownsEndpoint(q,localPort())) return;
         metadataClosed=sendClient(q,localPort(),0,nullptr,0,send)==QcomGlinkOk;
     }
     // Only the owner may consume this. Never put SUIDs in text or a sysctl.
@@ -117,8 +120,8 @@ struct Survey {
             (!same && added && service==QSH_SNS_CLIENT_SVC_ID)) stop(Link);
     }
 
-    // A distinct client ID is optional on the wire. Once known it must
-    // agree in requests' responses and in sensor reports. No response,
+    // The client ID is mandatory on reports, optional on responses.
+    // Once known, it must agree across both. No response,
     // unsupported jumbo or malformed data can advance the next lookup.
     void receive(uint64_t now,uint32_t node,uint32_t port,const uint8_t *data,unsigned bytes) {
         if (!running() || !waiting || node!=peer.node || port!=peer.port || !inTime(now)) return;
@@ -292,8 +295,14 @@ private:
             for (uint32_t i=0;i<q.remote_count;++i) {
                 const auto &r=q.remote[i];
                 if (r.service!=QSH_SNS_CLIENT_SVC_ID) continue;
-                if (port || r.node!=expected || !r.port || r.port>=QCOM_QRTR_PORT_CTRL) return false;
+                // QRTR packs the service index above the version byte.
+                if (port || r.node!=expected || !r.port || r.port>=QCOM_QRTR_PORT_CTRL ||
+                    (r.instance&0xffu)!=serviceVersion) return false;
                 node=r.node; port=r.port; instance=r.instance;
+            }
+            for (uint32_t i=0;i<q.remote_count;++i) {
+                const auto &r=q.remote[i];
+                if (r.node==node && r.port==port && r.service!=QSH_SNS_CLIENT_SVC_ID) return false;
             }
             return port!=0;
         }

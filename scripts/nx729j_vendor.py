@@ -486,10 +486,13 @@ def _parse_profiles(files):
             "selected_motion_chip": None, "shared_irq_numbers": [18, 84]}
 
 
-# The eight reviewed ELFs use a different EROFS layout from registry JSON.
+# The reviewed ELFs use a different EROFS layout from registry JSON.
 # Pin decoded size, physical clusters, lead-in, index map and decoded bytes.
 # The mapping is checked BEFORE following even the first physical block.
 SSC_ELFS = {
+    "lib64/libsnsapi.so": (1548712, 185, 2,
+        "7244a3fc2af7174e56fd9651f929f619c7562575fddb615044af70b3f0293594",
+        "6af85076261c2709b58bc018f5bc67e09905c09ea26faaec76e4f64781d9e51a"),
     "bin/sscrpcd": (15240, 1, 0,
         "871454e93ac91af6c664c084d198c6426b90749d187f860fba256ade165a19f9",
         "0b28f0fdcc5d0a55cb51e4dac9ac8ed12c89d21a801ffc730c8fcb4d693840b3"),
@@ -567,7 +570,12 @@ def _ssc_elf(fs, path):
     out = bytearray()
     for i, (logical, compressed) in enumerate(heads):
         length = (heads[i+1][0] if i+1 < blocks else size) - logical
-        check(len(out) == logical and 0 < length <= (32768 if compressed else 4096), "invalid sensor extent")
+        # Only one cluster in the reviewed API library exceeds 32 KiB.
+        # Its index was authenticated above. Keep all other bounds intact.
+        large = path == "lib64/libsnsapi.so" and i == 178
+        extent_ok = (compressed == 1 and length == 40993 if large else
+                     0 < length <= (32768 if compressed else 4096))
+        check(len(out) == logical and extent_ok, "invalid sensor extent")
         block = fs.raw((start+i)*4096, 4096)
         try:
             data = (lz4.block.decompress(block.lstrip(b"\0"), uncompressed_size=length)
@@ -613,6 +621,52 @@ def _ssc_needed(elf):
     return libs
 
 
+def _ssc_qmi(api, client):
+    """Read the A17 IDL tables and enum values without loading either ELF."""
+    for elf, name in ((api, "libsnsapi.so"), (client, "libssc.so")):
+        size, _, _, _, digest = SSC_ELFS["lib64/"+name]
+        check(len(elf) == size and hashlib.sha256(elf).hexdigest() == digest,
+              "unreviewed SSC protocol library")
+    # Service object VA 0x1750b8 is in .data, 4096 above its file offset.
+    # The IDL tables in .rodata and .data.rel.ro use VA == file offset.
+    obj = 0x1740b8
+    major, service = struct.unpack_from("<II", api, obj+4)
+    check((major, service) == (1, 400) and struct.unpack_from("<I", api, obj)[0] == 6 and
+          struct.unpack_from("<I3H", api, obj+12) == (62016, 3, 3, 2), "unexpected SSC service")
+    req, resp, ind, types, minor = struct.unpack_from("<4QI", api, obj+24)
+    check((req,resp,ind,types,minor) == (0x670f8,0x6710a,0x6711c,0x16a008,3), "unexpected SSC messages")
+    def entries(pos, count):
+        return list(struct.iter_unpack("<HHH", api[pos:pos+6*count]))
+    check(entries(req,3) == [(30,4096,0), (32,0,1009), (35,4,0)] and
+          entries(resp,3) == [(30,4097,8204), (32,1,25), (35,5,25)] and
+          entries(ind,2) == [(33,2,1016), (34,3,62016)], "unexpected SSC size table")
+    check(struct.unpack_from("<HHB", api, types) == (0,6,1) and
+          struct.unpack_from("<Q", api, types+16)[0] == 0x16a030, "unexpected SSC message types")
+    # C struct sizes differ from encoded TLV lengths. Tag 1 of either
+    # indication is a mandatory uint64. Tag 2 has a two-byte array length.
+    for i, (size, ptr, desc) in enumerate((
+            (1008, 0x67128, "017004e80304c11080ed03"),
+            (32, 0x67133, "020700000148100310c411021c"),
+            (1016, 0x67140, "01030082700ce80304"),
+            (62016, 0x67149, "01030082700c30f204"))):
+        check(struct.unpack_from("<QQ", api, 0x16a030+16*i) == (size, ptr) and
+              api[ptr:ptr+len(desc)//2] == bytes.fromhex(desc), "unexpected SSC TLV")
+    for offset, label, value in (
+            (0x16b0e0,b"SNS_STD_CLIENT_PROCESSOR_APSS",1), (0x16b128,b"SNS_STD_CLIENT_PROCESSOR_SSC",0),
+            (0x16b2c0,b"SNS_CLIENT_DELIVERY_NO_WAKEUP",1), (0x16b2d8,b"SNS_CLIENT_DELIVERY_WAKEUP",0)):
+        at, length, code = struct.unpack_from("<QQI", api, offset)
+        # The enum names are length-delimited, consecutive substrings.
+        check(length == len(label) and code == value and api[at:at+length] == label,
+              "unexpected SSC processor or delivery")
+    # send_request rejects payloads >= 1001 before copying the request.
+    symbol = b"SNS_CLIENT_SVC_get_service_object_internal_v01\0"
+    check(b"libsnsapi.so" in _ssc_needed(client) and symbol in api and symbol in client and
+          client[0x145a0:0x145a8] == bytes.fromhex("1fa70ff1c2160054"), "unexpected SSC client binding")
+    return {"service": service, "major": major, "minor": minor, "max_payload": 1000,
+            "response_body": 25, "report_body": 1016, "report_client_required": True,
+            "apss": 1, "no_wakeup": 1}
+
+
 def _ssc_clients(fs):
     files = {path.split("/")[-1]: _ssc_elf(fs, path) for path in SSC_ELFS}
     daemon, sensors = files["sscrpcd"], files["sensors.ssc.so"]
@@ -634,7 +688,8 @@ def _ssc_clients(fs):
           {b"libqmi_cci.so", b"libqmi_encdec.so"} <= _ssc_needed(files["libssc.so"]),
           "unexpected SSC data provider")
     return {"verified_elf": len(files), "boot_slpi_present": "sdsp", "boot_slpi_absent": "adsp",
-            "data_client": "libssc.so", "selected": None, "executed": False}
+            "data_client": "libssc.so", "selected": None, "executed": False,
+            "qmi": _ssc_qmi(files["libsnsapi.so"], files["libssc.so"])}
 
 
 def _listeners(fs):

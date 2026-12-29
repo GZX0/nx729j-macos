@@ -189,7 +189,7 @@ void surveyAll() {
     }
 }
 void failures() {
-    for (unsigned fault=0;fault<14;++fault) {
+    for (unsigned fault=0;fault<19;++fault) {
         Rig r;
         switch (fault) {
             case 0: r.ap.local_count=1; r.ap.local[0].port=0x5202; break;
@@ -206,9 +206,21 @@ void failures() {
             case 11: r.ap.remote[0].port=0xffffffff; break;
             case 12: assert(!qcom_qrtr_add_service(&r.adsp,400,2,25,nullptr,nullptr)); break;
             case 13: r.ap.remote_count=QCOM_QRTR_MAX_REMOTE; break;
+            case 14: r.ap.remote[0].instance=0; break;
+            case 15: r.ap.remote[0].instance=0x10102; break;
+            case 16: r.ap.remote[0].instance=0x300; break;
+            case 17: case 18:
+                r.ap.remote_count=2;
+                r.ap.remote[1]=r.ap.remote[0];
+                r.ap.remote[fault-17].service=0x42;
+                break;
         }
-        assert(r.poll(true).phase==Survey::Offline && !r.count);
+        assert(r.poll(true).phase==Survey::Offline && !r.registries && !r.count);
     }
+    Rig numbered;
+    numbered.ap.remote[0].instance=0x4a01;
+    numbered.discover();
+    assert(numbered.s.view.eligible==63);
     for (unsigned fault=0;fault<18;++fault) {
         Rig r;
         r.poll(true);
@@ -251,7 +263,7 @@ void failures() {
     slow.poll(true);
     for (unsigned k=0;k<5;++k) {
         slow.now+=760;
-        slow.send(ack(k+1,0)); slow.send(report(lookup,768,names(k),0)); slow.poll();
+        slow.send(ack(k+1,0)); slow.send(report(lookup,768,names(k))); slow.poll();
     }
     assert(slow.count==6 && slow.s.running());
     slow.now+=200;
@@ -259,6 +271,33 @@ void failures() {
 }
 void malformed() {
     using nx_qsh::Message;
+    // A17 client ID is optional only on a response. An explicit zero
+    // still identifies a client. A jumbo header cannot carry a short IND.
+    {
+        Bytes id{}, value{}, status{}, body{};
+        id.fixed(0,8); value.fixed(1,2); value.byte(1); status.fixed(0,4);
+        Message m{};
+        auto parse=[&](const Bytes &raw) { return Message::parse(raw.data,raw.n,1,m); };
+        body.tlv(2,status);
+        assert(parse(qmi(2,1,32,body)) && m.reply && !m.identified);
+        body.tlv(16,id);
+        assert(parse(qmi(2,1,32,body)) && m.reply && m.identified && !m.client);
+        body.tlv(17,status);
+        assert(body.n==25 && parse(qmi(2,1,32,body)));
+        body.byte(0);
+        assert(!parse(qmi(2,1,32,body)));
+        body={}; body.tlv(2,value);
+        assert(!parse(qmi(4,0,33,body)) && !m.payload);
+        body.tlv(1,id);
+        assert(parse(qmi(4,0,33,body)) && m.identified && !m.client);
+        assert(!parse(qmi(4,0,34,body)));
+        body.tlv(1,id);
+        assert(!parse(qmi(4,0,33,body)));
+        Bytes data{}; data.n=1000;
+        assert(ind(data).n==1023 && parse(ind(data)) && m.bytes==1000);
+        data.byte(0);
+        assert(!parse(ind(data)) && !m.payload);
+    }
     for (unsigned reply=0;reply<2;++reply) {
         Bytes frame=reply?ack(1):report(lookup,768,names(0));
         Message m{};

@@ -67,7 +67,7 @@ class RetailSensors(unittest.TestCase):
             for bad in ("", "sscrpcd", "../bin/sscrpcd", "lib64/libcdsprpc.so", "bin/sscrpcd\x00"):
                 with self.assertRaises(ValueError):
                     read(fs, bad)
-            self.assertEqual(len(D["SSC_ELFS"]), 8)
+            self.assertEqual(len(D["SSC_ELFS"]), 9)
             for path,(size, blocks, _, _, _) in D["SSC_ELFS"].items():
                 folder, file = path.encode().split(b"/")
                 nid = fs.entries(fs.entries(fs.root)[folder][0])[file][0]
@@ -99,6 +99,21 @@ class RetailSensors(unittest.TestCase):
                     if fault == count-blocks:
                         self.assertEqual(len(trace),fault)  # never follow a changed map
                 fs.raw = raw
+
+    def test_ssc_protocol_reject_unreviewed_offsets(self):
+        with IMAGE.open("rb") as f:
+            fs = D["Vendor"](D["Sparse"](f))
+            api, client = (D["_ssc_elf"](fs,"lib64/"+p) for p in ("libsnsapi.so","libssc.so"))
+        audit = D["_ssc_qmi"]
+        self.assertEqual(audit(api,client)["service"],400)
+        for offset in (0x1740bc,0x670f8,0x67140,0x16a030,0x16b2d0):
+            changed = bytearray(api)
+            changed[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                audit(changed,client)
+        for bad in (client[:64], api, bytes(len(client))):
+            with self.assertRaises(ValueError):
+                audit(api,bad)
 
     def test_accessory_headers_and_damage(self):
         files = D["accessory_files"](IMAGE)
@@ -186,8 +201,11 @@ class RetailSensors(unittest.TestCase):
                                          "mtp_json_by_soc":{"519":51,"536":50}, "applied":False})
         self.assertEqual(p["listeners"], ["sscrpcd sensorspd", "sensors.qti"])
         self.assertEqual(p["ssc_clients"], {
-            "verified_elf": 8, "boot_slpi_present": "sdsp", "boot_slpi_absent": "adsp",
-            "data_client": "libssc.so", "selected": None, "executed": False})
+            "verified_elf": 9, "boot_slpi_present": "sdsp", "boot_slpi_absent": "adsp",
+            "data_client": "libssc.so", "selected": None, "executed": False,
+            "qmi": {"service":400, "major":1, "minor":3, "max_payload":1000,
+                    "response_body":25, "report_body":1016, "report_client_required":True,
+                    "apss":1, "no_wakeup":1}})
         self.assertEqual(p["domains"]["msm/adsp/sensor_pd"], {"instance":74, "services":["tms/servreg"]})
         files = D["read_domains"](MODEM)
         self.assertEqual(len(files), 6)

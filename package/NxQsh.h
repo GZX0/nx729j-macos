@@ -22,7 +22,10 @@ constexpr QshSuid lookup={QSH_SUID_LOOKUP_LOW,QSH_SUID_LOOKUP_HIGH};
 // The NX API only lists SUID 512 and 768. Allow an empty legacy marker
 // exclusively on the lookup SUID, never on the real proximity sensor.
 constexpr unsigned attrRequest=1, attrEvent=128, legacyLookupDone=769, apss=1;
-constexpr unsigned maxPayload=1000;
+// SNS_CLIENT_SVC v01.03 (A17 libsnsapi). Limits exclude the QMI header.
+constexpr unsigned serviceVersion=1, maxPayload=1000, maxResponse=25;
+constexpr unsigned maxReport=(3+8)+(3+2+maxPayload);
+static_assert(maxReport==1016 && QCOM_QMI_HEADER==7);
 constexpr uint16_t registryTx=0x100; // distinct from physical lookup transactions 1..12
 inline bool valid(QshSuid id) {
     return (id.low || id.high) && !qsh_suid_eq(id,lookup);
@@ -72,9 +75,10 @@ struct Message {
     unsigned bytes=0;
     static bool parse(const uint8_t *p,unsigned n,unsigned tx,Message &out) {
         out={};
-        if (!p || n<7 || n>maxPayload+64 || n!=7u+qsh_rd16(p+5)) return false;
+        if (!p || n<QCOM_QMI_HEADER || n!=QCOM_QMI_HEADER+qsh_rd16(p+5)) return false;
         Message m{};
         m.reply=p[0]==QCOM_QMI_RESPONSE;
+        if (n-QCOM_QMI_HEADER>(m.reply?maxResponse:maxReport)) return false;
         if (m.reply) {
             if (!tx || qsh_rd16(p+1)!=tx || qsh_rd16(p+3)!=QSH_SNS_CLIENT_REQ_MSG) return false;
         } else if (p[0]!=QCOM_QMI_INDICATION || qsh_rd16(p+3)!=QSH_SNS_CLIENT_REPORT_IND) return false;
@@ -101,7 +105,7 @@ struct Message {
             } else return false;
             at+=length;
         }
-        if (m.reply?!result:!m.payload) return false;
+        if (m.reply?!result:(!m.identified || !m.payload)) return false;
         out=m;
         return true;
     }

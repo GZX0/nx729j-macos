@@ -802,7 +802,7 @@ static void sensorTrials() {
     using namespace fake_ssc;
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<10;++fault) {
+    for (unsigned fault=0;fault<13;++fault) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
@@ -885,6 +885,34 @@ static void sensorTrials() {
         checkWire(false);
         assert(nx_usb_input_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_trial_submit(1)==-EBUSY);
         check("sample=arming kind=1");
+        if (fault==10 || fault==11) {
+            // Even an identical NEW_SERVER after DEL_SERVER within
+            // one worker tick must revoke the old client's identity.
+            auto announce=[&](unsigned command,unsigned service) {
+                Bytes frame{};
+                const unsigned words[]={1,command,2,0xfffffffe,0,20,1,0xfffffffe,command,service,1,2,42};
+                for (unsigned value : words) frame.fixed(value,4);
+                assert(!qcom_glink_send(&s.remote,remote,frame.data,frame.n));
+            };
+            announce(fault==10?5:4,fault==10?400:64);
+            announce(4,400);
+            pump();
+            check("sample=failed kind=1");
+            assert(!strstr(text,"data=") && nxTrialView.uncertain && nx_trial_submit(2)==-EIO);
+            assert(trials==1 && s.gets==6 && s.live.timed());
+            continue;
+        }
+        if (fault==12) {
+            // No client TLV on the report even though the reply named it.
+            send(ack(1),0x5203);
+            send(report(100,1025,reading(0),0),0x5203);
+            checkWire(true);
+            send(ack(2),0x5203);
+            check("sample=failed kind=1");
+            assert(!strstr(text,"data=") && nxTrialView.stopped && nxTrialView.closed &&
+                   !nxTrialView.uncertain && trials==3 && s.gets==6);
+            continue;
+        }
         if (fault==8) {
             s.domainEvent(0x0f); pump();
             check("sample=failed kind=1");

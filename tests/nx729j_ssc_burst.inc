@@ -178,6 +178,26 @@ void physicalConfigTests() {
         b.byte(13); b.fixed(fbits(12.5f),4);
         assert(input(s,a) && input(s,a) && !s.count && s.config.reported);
         assert(!input(s,b,true) && !s.count && s.config.rate==fbits(10));
+        for (unsigned bad=0;bad<12;++bad) {
+            Samples fresh{};
+            Bytes full{},packed{};
+            full.byte(13); full.fixed(fbits(10),4);
+            full.field(2,bad==1?uint64_t(UINT32_MAX)+1:UINT32_MAX);
+            full.byte(29); full.fixed(bad==2?0xff800000u:fbits(-9.8f),4);
+            packed.fixed(bad==3?0x7fc00000u:fbits(9.8f),bad==4?3:4);
+            full.blob(3,packed);
+            full.byte(37); full.fixed(bad==5?0x7f800000u:fbits(0.01f),4);
+            if (bad==6) full.field(5,1);
+            else full.text(5,"low");
+            full.field(6,1); full.field(7,bad==7?2:1); full.field(8,bad==8?3:0);
+            full.field(9,0); full.field(10,UINT64_MAX);
+            full.field(11,37); // opaque extension
+            if (bad==9) full.field(9,0);
+            if (bad==10) full.field(3,0);
+            if (bad==11) full.text(5,"other");
+            assert(input(fresh,full,true)==!bad);
+            assert(fresh.config.reported==!bad && fresh.count==unsigned(!bad));
+        }
     }
     for (unsigned early=0;early<2;++early) {
         SscTrial s;
@@ -258,6 +278,44 @@ void sampleTests() {
 }
 
 void burstFaults() {
+    for (unsigned early=0;early<2;++early) {
+        SscTrial s;
+        assert(s.poll(1).phase==Burst::Arming);
+        if (!early) s.send(ack(1));
+        s.rig.ap.local_count=1;
+        s.rig.ap.local[0].port=0x5204;
+        if (early) { assert(s.poll().phase==Burst::Arming); s.send(ack(1)); }
+        assert(s.poll().phase==Burst::Stopping);
+        s.check(0,true); s.send(ack(2));
+        const auto v=s.poll();
+        assert(!v.uncertain && v.closed && !v.count && v.stopped && v.error==Burst::Busy);
+        s.closed(0);
+    }
+    // A stale Survey::Complete must not suffice for any send, even if
+    // the router changed between discovery and this worker invocation.
+    for (unsigned stage=0;stage<=5;++stage) for (unsigned fault=0;fault<7;++fault) {
+        SscTrial x;
+        if (stage>=1) assert(x.poll(1).phase==Burst::Arming);
+        if (stage>=2) { x.send(ack(1)); x.send(report(100,1025,reading(0))); }
+        if (stage>=3) assert(x.poll().phase==Burst::Stopping);
+        if (stage>=4) x.send(ack(2));
+        if (stage>=5) assert(x.poll().fresh(x.rig.now));
+        auto &ap=x.rig.ap;
+        if (fault==0) ap.remote_count=0;
+        if (fault==1) ap.remote[0].instance=0x101;
+        if (fault==2) ap.remote[0].service=0x42;
+        if (fault==3) ap.remote[0].port=25;
+        if (fault==4) { ap.remote[1]=ap.remote[0]; ap.remote[1].service=64; ap.remote_count=2; }
+        if (fault==5) { ap.local[0].port=0x5203; ap.local_count=1; }
+        if (fault==6) ap.remote_count=QCOM_QRTR_MAX_REMOTE;
+        const unsigned before=x.calls;
+        const auto v=x.poll(stage?0:1);
+        assert(before==x.calls && !v.fresh(x.rig.now) && !v.count && !v.running());
+        if (stage) {
+            assert(v.phase==Burst::Failed && v.uncertain==(stage<4));
+            assert(x.b.clean()==(stage==5));
+        }
+    }
     for (unsigned fault=0;fault<16;++fault) {
         SscTrial x;
         if (!fault) x.code=QcomGlinkAgain;

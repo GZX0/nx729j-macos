@@ -49,7 +49,12 @@ struct Burst {
     }
     void interrupt() {
         if (view.phase==Off) return;
-        if (view.running()) fail(Offline,!view.stopped);
+        if (view.running()) {
+            // Losing the endpoint after DISABLE but before DEL_CLIENT
+            // still leaves a client that must never be reused.
+            closeLost=true;
+            fail(Offline,!view.stopped);
+        }
         else if (view.phase==Ready) fail(Offline,false);
     }
     // Once a new manual check is queued its caller must not see the
@@ -99,7 +104,17 @@ struct Burst {
     // a disable/close for this specific client may follow on a healthy link.
     template<class Send>
     View poll(const QcomQrtr *q,const Survey &survey,uint64_t now,bool healthy,bool room,unsigned request,Send send) {
-        if (!healthy || !q || survey.view.phase!=Survey::Complete) {
+        const bool attached=view.running() || view.phase==Ready;
+        if (!healthy || !q || survey.view.phase!=Survey::Complete ||
+            !survey.ownsEndpoint(*q,attached?local:survey.localPort())) {
+            interrupt();
+            return view;
+        }
+        // A table change can race the previous discovery poll. Invalidate
+        // a cached result too. Do not send a close from a reassigned port.
+        if (attached &&
+            (local!=firstPort+survey.view.round*Survey::stride+target.kind ||
+             target.node!=q->remote_node)) {
             interrupt();
             return view;
         }
@@ -125,12 +140,11 @@ struct Burst {
             view.uncertain=true;
             return view;
         }
-        if (target.node!=q->remote_node || !q->hello_received || !q->hello_sent ||
-            local!=firstPort+survey.view.round*Survey::stride+target.kind) {
-            interrupt();
-            return view;
-        }
         inTime(now);
+        // A conflict on a different client must not prevent stopping
+        // this one. Keep the response deadline if ENABLE is in flight.
+        if (!Survey::freePorts(*q,survey.view.round) && !view.error &&
+            (view.phase==Arming || view.phase==Collecting)) view.error=Busy;
         if (!room && (view.phase==Arming || view.phase==Collecting)) abort(Busy);
         if (view.phase==Collecting) {
             const bool done=samples.count && (target.kind!=Accel || samples.posture.stable!=Posture::Unknown);
