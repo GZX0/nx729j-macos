@@ -8,7 +8,25 @@ constexpr unsigned cb = 0x81000;
 constexpr nx_wifi::DmaLayout window{0x101040000, 0x182000000, 96u << 20};
 uint64_t tables[1024];
 uint32_t regs[0xd0000 / 4];
+struct Trace {
+    struct Step { unsigned reg, value; };
+    Step ops[8192]{};
+    unsigned count=0;
+    void record(unsigned reg,unsigned value) {
+        assert(count<8192);
+        ops[count++]={reg,value};
+    }
+    bool same(const Trace &t) const {
+        if (count!=t.count || !count) return false;
+        for (unsigned i=0;i<count;++i)
+            if (ops[i].reg!=t.ops[i].reg || ops[i].value!=t.ops[i].value) return false;
+        return true;
+    }
+};
+Trace reference, mirror;
 struct Io {
+    Trace *trace=nullptr;
+    bool unrelatedChange=false;
     unsigned stores = 0, reject = 0, delays = 0;
     bool on = false, corrupt = false, alias = false, maskVmid = false, stall = false;
     bool drift = false, wrongBase = false, driftCtl = false, driftLive = false;
@@ -24,9 +42,11 @@ struct Io {
         if (off >= 0x80000) assert((off & 4095) < 0x800 && (off & 4095) != 0x50);
         out = regs[off/4];
         if (off == cb + 0x10 && ++tcr2Reads == driftAt) out ^= 0x60;
+        if (trace) trace->record(off,out);
         return true;
     }
     bool write(unsigned off, uint32_t value) {
+        if (trace) trace->record(off|0x80000000u,value);
         assert(off == 0x800 || off == 0xc00 || off == 0x1804 || off == 0x1004 ||
                (off >= cb && off <= cb + 0x7f0));
         if (++stores == reject) return false;
@@ -66,6 +86,7 @@ struct Io {
         return true;
     }
     bool clean() {
+        if (unrelatedChange) regs[0x808/4]^=1;
         if (drift) regs[0] ^= 0x10000;
         if (driftCtl) regs[cb/4] ^= 0x1000;
         return true;
@@ -90,7 +111,7 @@ int run(Io &io, bool &retain) {
     nx_wifi::Selection pick{};
     retain = false;
     const int rc = nx_wifi::attach(io, window, tables, pick, retain, &io.report);
-    assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
+    assert(regs[0x808/4] == (io.unrelatedChange?0x80000061:0x80000060) && regs[0xc08/4] == 68);
     assert(retain == (io.stores != 0));
     if (rc == 2) assert(pick.bank == 1 && pick.slot == 0 && pick.vmid && pick.asid);
     return rc;
@@ -100,6 +121,25 @@ int main() {
     bool retained = false;
     Io good;
     assert(run(good, retained) == 2 && retained && regs[0x800/4] == 0x80001401);
+    for (unsigned failure=0;failure<=good.stores+1;++failure) {
+        Io a{},b{};
+        nx_rpc::Capture audit{};
+        a.trace=&reference;
+        b.trace=&mirror;
+        a.trace->count=b.trace->count=0;
+        b.report.rpc=&audit;
+        a.reject=b.reject=failure;
+        a.unrelatedChange=b.unrelatedChange=failure>good.stores;
+        bool ra=false,rb=false;
+        const int r1=run(a,ra);
+        const int r2=run(b,rb);
+        assert(ra==rb && r1==r2 && a.trace->same(*b.trace));
+        assert(a.report.control==b.report.control && a.report.liveCtl==b.report.liveCtl &&
+               a.report.fail==b.report.fail && a.report.skip==b.report.skip);
+        nx_rpc::Snapshot s{};
+        if (a.unrelatedChange) assert(r2==2 && !audit.describe(s));
+        else assert(audit.describe(s) && !s.active && !s.staged && !s.sameBank);
+    }
     for (unsigned i = 1; i <= good.stores; ++i) {
         Io bad;
         bad.reject = i;

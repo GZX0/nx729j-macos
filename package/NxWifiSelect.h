@@ -4,6 +4,7 @@
 // publication checks. A survey cannot detect firmware-locked TLB entries.
 #pragma once
 #include "NxWifiDma.h"
+#include "NxSensorRoutes.h"
 
 namespace nx_wifi {
 struct Selection {
@@ -15,6 +16,7 @@ struct Selection {
 // One synchronous handoff. Do not retain pointers, TTBRs or physical addresses.
 struct Report {
     uint32_t control, id0, id1, id2, fail, diff, skip, initialCtl, liveCtl, fsr, tcr2;
+    nx_rpc::Capture *rpc = nullptr;
     void mismatch(uint32_t off, uint32_t delta) {
         // Never export even partial TTBR values. A register index suffices.
         const auto field = off & 4095u;
@@ -34,6 +36,7 @@ constexpr bool compatible(uint32_t cr, uint32_t id0, uint32_t id1, uint32_t id2)
            id1 == 0x60000046 && id2 == 0x5111;
 }
 constexpr unsigned slots = 105, banks = 70, pages = 128;
+static_assert(slots==nx_rpc::Capture::slots && banks==nx_rpc::Capture::banks);
 static_assert((pages + banks) * 4096 <= 0xd0000 && dmaSid == 0x1401);
 // Keep bank 0, firmware's old UFS bank 2, all eight possible UFS
 // takeover banks and the shared QUP bypass bank out of consideration.
@@ -83,12 +86,17 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
     };
     auto error = [](int32_t state) -> Selection { return {state, 0, 0, 0, 0}; };
     if (const auto e = geometry()) return error(e);
+    // Mirror only already-loaded values, before the first hardware write.
+    // The observer cannot influence admission, register contents or timing
+    // loops. Do not pass the MMIO reader or page-table information to it.
+    auto *rpc = !owner && report ? report->rpc : nullptr;
     bool routed[banks]{};
     unsigned slot = slots, bank = banks;
     uint32_t initialCtl = 0;
     for (unsigned i = 0; i < slots; ++i) {
         uint32_t smr, s2cr;
         if (!get(0x800 + 4*i, smr) || !get(0xc00 + 4*i, s2cr)) return error(-2);
+        if (rpc) rpc->route(i,smr,s2cr);
         if (owner && i == owner->slot) {
             const uint32_t expected = phase == 2 ? 0x80000000u | dmaSid : 0u;
             if (phase ? (smr != expected || s2cr != owner->bank) : !empty(smr, s2cr))
@@ -120,6 +128,7 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
         uint32_t ctl, attr, ext, hi0, hi1;
         if (!get(cb, ctl) || !get(0x1000 + 4*i, attr) || !get(0x1800 + 4*i, ext) ||
             !get(cb + 0x24, hi0) || !get(cb + 0x2c, hi1)) return error(-2);
+        if (rpc) rpc->context(i,ctl);
         if (owner && i == owner->bank) {
             if (routed[i] || !(ctl & 1) || attr != (0x1f300u | owner->vmid) ||
                 ext != 1 || (hi0 >> 16) != owner->asid || hi1) return error(-10);

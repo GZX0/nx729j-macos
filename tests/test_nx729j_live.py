@@ -703,6 +703,21 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row.replace(old,new), "bt")
 
+    def test_sensor_inherited_routes(self):
+        row = (b"rpc=early passes=4 active=0007 inactive=0038 bypass=01c0 fault=0e00 multiple=7000 "
+               b"staged=0001 wide=0040 peer=0008 same_cb=01 partial=1 applied=0")
+        self.check_cache("sensor-routes", "/usr/sbin/sysctl -n kern.nxrpc", row)
+        self.assertEqual(live["hardware_report"](b"rpc=uncertain applied=0\n", "sensor-routes"),
+                         "rpc=uncertain applied=0")
+        for old,new in ((b"passes=4",b"passes=3"), (b"active=0007",b"active=0003"),
+                        (b"active=0007",b"active=8007"), (b"active=0007",b"active=000f"),
+                        (b"bypass=01c0",b"bypass=0180"), (b"partial=1",b"partial=0"),
+                        (b"peer=0008",b"peer=0040"), (b"same_cb=01",b"same_cb=02"),
+                        (b"fault=0e00",b"fault=1e00"), (b"applied=0",b"applied=1"),
+                        (b"partial=1",b"partial=1\nextra")):
+            with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](row.replace(old,new), "sensor-routes")
+
     def test_sensor_metadata(self):
         query = "/usr/sbin/sysctl -n kern.nxsensors"
         row = (b"sensors=ready sent=11 err=0 window_ms=0 done=3f present=1f available=1d"

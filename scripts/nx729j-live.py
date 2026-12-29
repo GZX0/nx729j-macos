@@ -75,6 +75,7 @@ HARDWARE_QUERIES = {
     "bt-runtime": BT_RUNTIME_QUERY,
     "bt": "/usr/sbin/sysctl -n kern.nxbt",
     "fan": "/usr/sbin/sysctl -n kern.nxfan",
+    "sensor-routes": "/usr/sbin/sysctl -n kern.nxrpc",
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
     "sample": "/usr/sbin/sysctl -n kern.nxsample",
 }
@@ -617,6 +618,23 @@ def _bt_report(data):
 
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
+    if mode == "sensor-routes":
+        error = "Unexpected ADSP FastRPC route report. Raw output withheld."
+        if data in (b"rpc=uncertain applied=0", b"rpc=uncertain applied=0\n"):
+            return data.removesuffix(b"\n").decode("ascii")
+        keys = (b"active", b"inactive", b"bypass", b"fault", b"multiple", b"staged", b"wide", b"peer")
+        fields = b" ".join(k + rb"=([0-7][0-9a-f]{3})" for k in keys)
+        m = len(data) <= 256 and re.fullmatch(rb"rpc=early passes=4 " + fields +
+                            rb" same_cb=([01][0-9a-f]) partial=([01]) applied=0\n?", data)
+        if not m:
+            raise ValueError(error)
+        masks = [int(v, 16) for v in m.groups()]
+        active, inactive, _, _, _, staged, wide, peer, same, partial = masks
+        if (any(a & b for a, b in combinations(masks[:5], 2))
+                or (staged and not partial) or wide & ~sum(masks[:5]) or peer & ~(active | inactive)
+                or any((same >> i) & 1 and ((active >> (3*i)) & 7) != 7 for i in range(5))):
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
     if mode == "sensors":
         return _sensor_report(data)
     if mode == "sample":

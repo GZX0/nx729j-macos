@@ -27,6 +27,10 @@ class WifiDma(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             self.run_model(Path(tmp), ROOT / "tests/nx729j_wifi_dma.cpp")
 
+    def test_sensor_routes(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
+            self.run_model(Path(tmp), ROOT / "tests/nx729j_sensor_routes.cpp")
+
     def test_routes(self):
         for part in ("select", "stream"):
             with self.subTest(part=part), tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:

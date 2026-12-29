@@ -986,6 +986,20 @@ extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
 extern int nx_sensors_submit(void) __attribute__((weak_import));
 extern int nx_sensors_text(char *, size_t) __attribute__((weak_import));
+extern int nx_rpc_text(char *, size_t) __attribute__((weak_import));
+static int nx_rpc_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_rpc_text) return ENOTSUP;
+  char text[256] = {0};
+  const int n = nx_rpc_text(text, sizeof text);
+  if (n == -ENOENT) return ENOENT;
+  if (n <= 0 || (size_t)n >= sizeof text || text[n]) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_rpc[] BDE_DC = "NX729J early sensor FastRPC stream snapshot, no live MMIO";
+SYSCTL_PROC(_kern, OID_AUTO, nxrpc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_rpc_snapshot, "A", d_nx_rpc);
 extern int nx_trial_submit(unsigned) __attribute__((weak_import));
 extern int nx_trial_text(char *, size_t) __attribute__((weak_import));
 #include "NxHardwareControls.h"

@@ -46,6 +46,9 @@ struct Memory {
 static Memory data, table;
 static nx_wifi::DmaLayout layout;
 static nx_wifi::Selection selection;
+// No addresses or page-table metadata. Immutable after the existing DMA
+// status release store. Do not add this to the kernel stack.
+static nx_rpc::Capture inherited{};
 struct Io {
     volatile uint32_t *base;
     const volatile uint32_t *gcc;
@@ -105,6 +108,7 @@ static int prepare(uintptr_t base, bool &retain) {
         if (guard.ready()) {
             Io io{reinterpret_cast<volatile uint32_t *>(base), gcc.va};
             nx_wifi::Report report{};
+            report.rpc=&inherited;
             rc = nx_wifi::attach(io, layout, words, selection, retain, &report);
             // One writer. The release store to nx_wifi_dma_status publishes
             // the final snapshot even on failure. No subsequent MMIO needed.
@@ -138,4 +142,20 @@ extern "C" void nx729j_wifi_smmu(uintptr_t base) {
         nx_wcn_dma::data.discard();
     }
     __atomic_store_n(&nx_wifi_dma_status, result, __ATOMIC_RELEASE);
+}
+
+extern "C" int nx_rpc_text(char *text, size_t size) {
+    if (!text || !size) return -EINVAL;
+    text[0]=0;
+    // An incomplete handoff is never a valid absence of inherited routes.
+    if (__atomic_load_n(&nx_wifi_dma_status, __ATOMIC_ACQUIRE)!=2) return -ENOENT;
+    nx_rpc::Snapshot s{};
+    const int n=nx_wcn_dma::inherited.describe(s) ?
+        snprintf(text,size,"rpc=early passes=4 active=%04x inactive=%04x bypass=%04x fault=%04x "
+                 "multiple=%04x staged=%04x wide=%04x peer=%04x same_cb=%02x partial=%u applied=0",
+                 s.active,s.inactive,s.bypass,s.fault,s.multiple,s.staged,s.wide,s.peer,s.sameBank,
+                 unsigned(s.partial)) :
+        snprintf(text,size,"rpc=uncertain applied=0");
+    if (n<=0 || size_t(n)>=size) { text[0]=0; return -EOVERFLOW; }
+    return n;
 }

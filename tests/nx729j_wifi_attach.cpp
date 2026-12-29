@@ -3,6 +3,8 @@
 #include "NxWifiStream.h"
 #include "NxWcnSnapshot.h"
 #include <assert.h>
+#include <errno.h>
+#include <stdio.h>
 #include <stddef.h>
 #include <string.h>
 using IOOptionBits = unsigned;
@@ -94,6 +96,9 @@ static void check(Fault f, int status) {
     allocated = prepared = completed = freed = cleaned = barriers = 0;
     fault = f;
     nx_wifi_dma_status = 0;
+    nx_wcn_dma::inherited={};
+    char rpc[256]="old";
+    assert(nx_rpc_text(rpc,sizeof rpc)==-ENOENT && !rpc[0]);
     memset(regs, 0, sizeof regs);
     regs[0] = 0x2e0406;
     regs[0x20/4] = 0x4c017e69;
@@ -101,6 +106,10 @@ static void check(Fault f, int status) {
     regs[0x28/4] = fault == badID ? 0x5112 : 0x5111;
     regs[0x808/4] = 0x80000060;
     regs[0xc08/4] = 68;
+    regs[0x80c/4] = 0x80801003;
+    regs[0xc0c/4] = 68;
+    regs[0x810/4] = 0x80001063;
+    regs[0xc10/4] = 0x20000;
     for (unsigned i = 1; i < 61; ++i) {
         if (i == 2) continue;
         regs[(0x80000 + i*4096)/4] = 0x1006;
@@ -117,6 +126,12 @@ static void check(Fault f, int status) {
     }
     assert(regs[0x808/4] == 0x80000060 && regs[0xc08/4] == 68);
     if (status == 2) {
+        const int n=nx_rpc_text(rpc,sizeof rpc);
+        assert(n>0 && !strcmp(rpc,"rpc=early passes=4 active=0000 inactive=0003 bypass=0000 fault=0004 "
+               "multiple=0000 staged=0000 wide=0000 peer=0003 same_cb=00 partial=0 applied=0"));
+        assert(nx_rpc_text(rpc,n)==-EOVERFLOW && !rpc[0]);
+        memset(regs+0x80c/4,0,8); // No new MMIO when reading the cached result.
+        assert(nx_rpc_text(rpc,n+1)==n && strstr(rpc,"inactive=0003"));
         assert(nx_wifi_dma_diag[11] == 0x1006 && nx_wifi_dma_diag[12] == 0xc01027 &&
                nx_wifi_dma_diag[13] == 0x400 && nx_wifi_dma_diag[14] == 0x38001);
         assert(nx_wcn_dma::ready() && allocated == 2 && !freed && !completed);
@@ -125,6 +140,7 @@ static void check(Fault f, int status) {
         pages[0] ^= 1;
         assert(!nx_wcn_dma::ready());
     } else {
+        assert(nx_rpc_text(rpc,sizeof rpc)==-ENOENT && !rpc[0]);
         assert(!nx_wcn_dma::ready() && !regs[0x800/4] && !barriers && !cleaned);
         assert(allocated == freed && prepared == completed);
     }
