@@ -68,6 +68,16 @@ class Files(unittest.TestCase):
         a.nx_dispatch.argtypes = [c.POINTER(c.c_uint32), c.c_int, c.c_void_p, c.c_size_t,
                                   c.c_uint32, c.c_uint32, c.c_uint32, c.POINTER(c.c_uint32)]
         a.old_dispatch.argtypes = a.nx_dispatch.argtypes[2:3] + a.nx_dispatch.argtypes[-3:]
+        a.rpc_begin.argtypes = a.nx_mount.argtypes + [c.c_void_p]+[c.c_uint32]*6
+        a.rpc_end.argtypes = []
+        a.rpc_end.restype = None
+        a.rpc_tx.argtypes = [c.c_uint64, c.c_void_p]
+        a.rpc_sent.argtypes = [c.c_uint64]
+        a.rpc_rx.argtypes = [c.c_uint64, c.c_void_p, c.c_size_t]
+        a.rpc_poll.argtypes = [c.c_uint64]
+        a.rpc_uncertain.argtypes = []
+        a.rpc_change.argtypes = [c.c_uint32]
+        a.rpc_change.restype = None
         cls.packs = {}
         if IMAGE.is_file():
             with IMAGE.open("rb") as f:
@@ -78,6 +88,7 @@ class Files(unittest.TestCase):
         self.heap = c.create_string_buffer(BASE*4)
         self.id = Board(19, 519, 0x20000, 8, 0x10000, 0)
         self.addCleanup(self.api.nx_close)
+        self.addCleanup(self.api.rpc_end)
 
     def mount(self, soc=519, major=2):
         if not self.packs:
@@ -234,6 +245,159 @@ class Files(unittest.TestCase):
             self.buf[at] = self.buf[at][0] ^ 1
             self.assertFalse(self.api.nx_mount(self.id, self.buf, len(self.buf)-1, digest))
             self.buf[at] = self.buf[at][0] ^ 1
+
+    # Host loop for the vendor attach, listener startup and next2 handoff.
+    DENY, READY, SENT, WAIT, OTHER, EARLY, DONE, STOP = range(8)
+
+    def begin(self, group=0, soc=519, slot=70, start=17, end=500, addr=0x60000000, fault=0, ok=True):
+        if not self.packs:
+            self.skipTest("local A17 image required")
+        self.api.rpc_end()
+        self.buf = c.create_string_buffer(self.packs[soc])
+        self.id[1] = soc
+        got = self.api.rpc_begin(self.id, self.buf, len(self.buf)-1, digest, self.heap, group,
+                                 addr, slot, start, end, fault)
+        self.assertEqual(got, ok)
+        self.tag = addr | ((group+3)<<32)
+        self.slot, self.seq = slot, start
+
+    def frame(self, handle, sc, send=True):
+        msg = c.create_string_buffer(40)
+        self.assertEqual(self.api.rpc_tx(20, msg), self.READY)
+        copy = msg.raw
+        self.assertEqual(self.api.rpc_tx(20, msg), self.READY)
+        self.assertEqual(msg.raw, copy)
+        ctx = self.seq<<16 | self.slot<<6 | 2
+        self.seq += 1
+        self.assertEqual(struct.unpack("<iiQIIQQ", msg.raw),
+                         (0 if handle == 1 else 501, 502, ctx, handle, sc, self.tag, 4096))
+        self.assertEqual(self.api.rpc_sent(ctx ^ 4), self.DENY)
+        if send:
+            self.assertEqual(self.api.rpc_sent(ctx), self.SENT)
+            self.assertEqual(self.api.rpc_sent(ctx), self.DENY)
+            self.assertEqual(self.api.rpc_tx(20, msg), self.WAIT)
+            self.assertEqual(msg.raw, bytes(40))
+        return ctx
+
+    def args(self, slots):
+        n = len(slots)
+        for i, (offset, size) in enumerate(slots):
+            desc = struct.unpack_from("<QQ", self.heap, 16*i)
+            self.assertEqual(desc, (self.tag+offset if size else 0, size))
+            self.assertEqual(struct.unpack_from("<II", self.heap, 16*n+8*i), (int(size>0), i))
+            addr = self.tag + (offset & -4096) if size else 0
+            pages = ((offset % 4096) + size + 4095) & -4096 if size else 0
+            self.assertEqual(struct.unpack_from("<QQ", self.heap, 24*n+16*i), (addr, pages))
+        self.assertEqual(self.heap[40*n:40*n+484], bytes(484))
+
+    def rx(self, ctx, flag=0, status=0, ver=2, want=DONE, count=24, now=20):
+        data = struct.pack("<QiIII", ctx, status, flag, 25, ver)
+        self.assertEqual(self.api.rpc_rx(now, data.ljust(count, b"\0"), count), want)
+
+    def setup_listener(self):
+        ctx = self.frame(1, 0x10000, send=False)
+        self.args([(640, 4)])
+        self.assertEqual(self.heap[640:644], words(501))
+        self.rx(ctx, want=self.OTHER)
+        self.assertEqual(self.api.rpc_sent(ctx), self.SENT)
+        self.rx(ctx, count=16)
+        nxt = self.frame(3, 0x3000000)
+        self.rx(ctx, want=self.OTHER)
+        self.rx(nxt, flag=1, want=self.EARLY)
+        self.rx(nxt, flag=2, want=self.EARLY)
+        self.assertEqual(self.api.rpc_poll(20), self.WAIT)
+        self.rx(nxt, flag=3)
+        op = self.frame(0, 0x20200)
+        name = b"adsp_default_listener\0"
+        self.args([(768,8), (896,len(name)), (1024,8), (1152,64)])
+        self.assertEqual(self.heap[768:776], words(len(name),64))
+        self.assertEqual(self.heap[896:896+len(name)], name)
+        self.heap[1024:1032] = words(0x321,0)
+        self.rx(op)
+        reg = self.frame(0x321, 0)
+        self.rx(reg)
+
+    def reverse(self, ctx, tag, mid, inputs, sizes, handle=16):
+        request = sections(inputs)+words(*sizes)
+        sc = (mid<<24) | (len(inputs)<<16) | (len(sizes)<<8)
+        self.heap[896:912] = words(tag, handle, sc, len(request))
+        self.heap[BASE*2:BASE*2+len(request)] = request
+        self.rx(ctx, flag=2, want=self.EARLY)
+        self.rx(ctx)
+        nxt = self.frame(3, 0x4020200)
+        old, rc, n, cap = struct.unpack_from("<IiII", self.heap, 768)
+        self.assertEqual((old,cap), (tag,65536))
+        self.args([(768,16), (65536,n), (896,16), (131072,65536)])
+        self.assertEqual(self.heap[BASE+n:BASE*2], bytes(BASE-n))
+        self.assertEqual(self.heap[BASE*2:BASE*3], bytes(BASE))
+        return nxt, rc, self.heap[BASE:BASE+n]
+
+    def test_mapped_session(self):
+        for i in range(5):
+            self.begin(group=i, soc=536 if i%2 else 519, slot=1023-i,
+                       addr=0xf7fc0000 if i==4 else 0x60000000+4096*i)
+            self.setup_listener()
+            nxt = self.frame(3, 0x4020200)
+            self.assertEqual(self.heap[768:784], words(0,0xffffffff,0,65536))
+            self.args([(768,16), (0,0), (896,16), (131072,65536)])
+            nxt, rc, prev = self.reverse(nxt, 77, 0, [words(0), b"apps_std\0"], [8, 8], handle=0)
+            self.assertEqual((rc,prev), (0,sections([words(16,0),bytes(8)])))
+            nxt, rc, prev = self.reverse(nxt, 78, 0, [words(0), CONF+b"\0", b"rb\0"], [4])
+            self.assertEqual((rc,prev), (0,sections([words(1)])))
+            nxt, rc, prev = self.reverse(nxt, 79, 4, [words(1,1024)], [8,1024])
+            data = self.raw["sns_reg_config"]
+            self.assertEqual(rc,0)
+            self.assertTrue(prev == sections([words(len(data),1),data.ljust(1024,b"\0")]))
+            nxt, rc, prev = self.reverse(nxt, 80, 3, [words(1)], [])
+            self.assertEqual((rc,prev), (0,b""))
+            nxt, rc, prev = self.reverse(nxt, 81, 0, [words(0), PERSIST+b"\0", b"w\0"], [4])
+            self.assertNotEqual(rc,0)
+            self.assertEqual(prev,b"")
+            self.assertTrue(self.packs[self.id[1]] == self.buf.raw[:-1])
+            self.assertEqual(self.api.rpc_poll(1000), self.STOP)
+            self.assertTrue(self.api.rpc_uncertain())
+
+    def test_lost_ownership(self):
+        for kwargs in (dict(group=5), dict(slot=1024), dict(addr=0x5ffff000), dict(addr=0x60000004),
+                       dict(addr=0xf7fc1000), dict(start=0), dict(start=97,end=100), dict(end=0)):
+            self.begin(**kwargs,ok=False)
+        for fault in range(1,27):
+            if fault>=7:
+                self.begin(fault=fault,ok=False)
+            self.begin()
+            ctx = self.frame(1,0x10000)
+            self.api.rpc_change(fault)
+            self.rx(ctx,want=self.STOP)
+            self.assertEqual(self.api.rpc_uncertain(),1)
+            self.rx(ctx,want=self.DENY)
+        self.begin()
+        self.assertEqual(self.api.rpc_poll(9), self.STOP)
+        self.assertFalse(self.api.rpc_uncertain())
+
+    def test_response_lifetime(self):
+        for kwargs in (dict(count=12), dict(count=20), dict(count=25), dict(ver=3),
+                       dict(flag=4), dict(now=1000), dict(now=19), dict(status=-5)):
+            self.begin()
+            ctx = self.frame(1,0x10000)
+            self.rx(ctx ^ 2,want=self.OTHER)
+            self.rx(ctx,want=self.STOP,**kwargs)
+            self.assertEqual(self.api.rpc_uncertain(), "status" not in kwargs)
+        self.begin()
+        ctx = self.frame(1,0x10000)
+        for _ in range(4):
+            self.rx(ctx,flag=1,want=self.EARLY)
+        self.rx(ctx,flag=2,want=self.STOP)
+        for handle, err in ((0,0), (1,0), (3,0), (0xffffffff,0), (45,1)):
+            self.begin()
+            self.rx(self.frame(1,0x10000))
+            self.rx(self.frame(3,0x3000000))
+            op = self.frame(0,0x20200)
+            self.heap[1024:1032] = words(handle,err)
+            self.rx(op,want=self.STOP)
+        self.begin()
+        self.setup_listener()
+        self.rx(self.frame(3,0x4020200),want=self.STOP)
+        self.assertFalse(self.api.rpc_uncertain())
 
     def test_frames(self):
         self.mount()

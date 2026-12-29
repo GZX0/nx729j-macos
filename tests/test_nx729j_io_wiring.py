@@ -184,6 +184,15 @@ class Retail(unittest.TestCase):
         for context in (10, 14):
             node = self.base.get(f"/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb{context}")
             self.reject(node, "label", b"cdsprpc-smd\0", True)
+            self.reject(node, "qcom,iommu-faults", b"stall-disable\0", True)
+            self.reject(node, "dma-coherent", props(1), True)
+            for extra in ("qcom,secure-context-bank", "dma-noncoherent"):
+                node.properties[extra] = b""
+                try:
+                    with self.assertRaises(ValueError):
+                        wire["sensor_routes"](self.base, self.overlay)
+                finally:
+                    del node.properties[extra]
             self.reject(node, "qcom,iommu-dma-addr-pool", props(0, 0x98000000), True)
             ids = node.cells("iommus")
             ids[2] = 0

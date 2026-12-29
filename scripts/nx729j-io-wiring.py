@@ -630,10 +630,13 @@ def sensor_routes(t, overlay):
     handle = t.symbol("apps_smmu").scalar("phandle")
     for i in range(5):
         cb = t.get(f"/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb{10+i}")
-        require(cb.strings("label") == ["adsprpc-smd"] and
+        require(cb.strings("compatible") == ["qcom,msm-fastrpc-compute-cb"] and
+                cb.strings("label") == ["adsprpc-smd"] and
                 cb.cells("iommus") == [handle, 0x1003+i, 0x80, handle, 0x1063+i, 0] and
                 cb.cells("qcom,iommu-dma-addr-pool") == [0x60000000, 0x98000000] and
-                "dma-coherent" in cb.properties, "review ADSP FastRPC context")
+                cb.strings("qcom,iommu-faults") == ["stall-disable", "HUPCF"] and
+                "qcom,secure-context-bank" not in cb.properties and "dma-noncoherent" not in cb.properties and
+                cb.properties.get("dma-coherent") == b"", "review ADSP FastRPC context")
     unmodified_routes(t, overlay, [smem_path, area_path, lock_path, syscon_path,
                                    "/soc/qcom,msm_fastrpc",
                                    "/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg"])
@@ -773,6 +776,7 @@ def check(boot, table, qmp=None):
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
             "socinfo": {"smem_base": "0x81d00000", "bytes": 0x200000, "hwlock": 3, "sampled": False},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
+                           "sid_low_nibbles": [3, 4, 5, 6, 7],
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
             "thermistors": {"sdam": ["090", "091"], "hw_settle_us": 200, "hardware_sampled": False,
                             "channels": {zone: f"{channel:03x}" for _, zone, channel in THERMISTORS}},

@@ -205,6 +205,21 @@ sudo sh nx729j-sensors.sh read light proximity accel
 
 [FastRPC 主机测试](../tests/test_nx729j_sensor_files.py)用同一套反向调用分发函数测试四种 SoC 与修订组合、两种只读打开、逐文件分段比对、目录枚举、文件结束、关闭、拒绝修改和域断开。输出目录由只读回调提供。测试没有提交到 GLINK、接触 SMMU 或启动监听线程。
 
+## 红魔的 FastRPC 请求与回包
+
+[主机通信模型](../package/NxSensorRpc.h)只在私有内存中生成并解释数据，未连接手机 DMA 或 GLINK。核对同包的 `frpc-adsprpc.ko`、`sscrpcd`、`libadsprpc.so` 和 `libadsp_default_listener.so`。Android 实际运行哪个监听器仍取决于系统环境。包内 `sscrpcd` 还会检查 `/sys/kernel/boot_slpi`，因此没有直接把 Android 的服务名当作已分配的通道。
+
+| 项目 | 本机安装包依据 | 采用方式 |
+| --- | --- | --- |
+| 保护域 | libadsprpc 选择 sensorspd 后提交标志 3，内核 fastrpc_init_process 设置域 2 | attach 的目标也使用传感器域。服务注册实例 74 和地址标签另算 |
+| 消息和元数据 | fastrpc_invoke_send 交给 rpmsg_send 的长度为 40。fastrpc_internal_invoke 在缓冲、索引和页数组之后保留并清零 0x1e4 字节 | 128 字节对齐。1 个和 4 个缓冲的首个数据偏移分别为 640 和 768。平板的 0x184 布局不能套用 |
+| 地址 | fastrpc_probe 读取第一个 iommus 参数的低 4 位 | 5 个客户端的标签为 3 至 7。只接受指定地址池内、4 KiB 对齐且有完整映射的候选。要求本轮的三条流独占同一启用的转换上下文 |
+| 回包 | fastrpc_handle_rpc_response 和 context_notify_user 针对 v2 的跳转表 | 接受 16 字节旧回复或版本为 2 的 24 字节回复。标志 1、2 不完成调用。标志 0、3 要求状态为零。只接收当前待答请求的完整上下文 |
+
+启动模型依次执行传感器域 attach、监听器 init2、打开并注册默认监听器、next2。初次 next2 用 −1 表示没有上一条调用的结果。监听器句柄、缓冲布局和进入顺序仍需核对实机回执。准备消息和被传输层接收是两个阶段。服务失效或超时后不重用会话，未确认的请求保留在途标记，不据此释放任何映射。必须由实际资源持有者提供新一代凭据、独立序号区间、已收回 CPU 的缓冲和保护域就绪状态。
+
+[通信测试](../tests/test_nx729j_sensor_files.py)覆盖五组候选通道、地址池两端、旧请求迟到、附加标志、通知次数、版本、截止时间、目录操作和 26 类条件变化。即使本机计算全部通过，仍然缺少专属映射、DSP 就绪及真实传感器样本。
+
 ## 传感器 FastRPC 通道
 
 [通道观察](../package/NxSensorRoutes.h)只接收启动时原有流程已经读出的 SMR、S2CR 与上下文启用位，不接收地址翻译表、物理地址或寄存器访问函数。利用原有四轮检查，保留当前内核第一次写入无线通道之前的状态。仅在原来的 DMA 初始化成功后发布。读 `kern.nxrpc` 或在电脑端用 `--hardware sensor-routes` 只解析内存，不访问手机硬件。未完成时没有结果，变化或不一致时返回 `rpc=uncertain`。

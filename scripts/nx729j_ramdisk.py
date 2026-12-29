@@ -93,7 +93,20 @@ def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
         require(hashlib.sha256(files[name]).hexdigest() == expected, "review hardware profile for " + name)
-    # Offsets are only meaningful for this exact pair of module digests.
+    # Offsets refer only to the above exact module digests. In particular,
+    # the FastRPC header tail differs from the upstream tablet helper.
+    rpc = files["frpc-adsprpc"]
+    def op(offset):
+        return struct.unpack_from("<I", rpc, offset)[0]
+    reserve = (op(0x26a34) >> 10) & 4095  # adds x26,x28,#imm12
+    clear = (op(0x274b0) >> 5) & 65535    # mov w2,#imm16 before memset
+    message = (op(0x29da0) >> 5) & 65535  # mov w2 before rpmsg_send
+    pd = (op(0x2cc60) >> 5) & 65535       # flags=3 branch in fastrpc_init_process
+    require(reserve == clear == 484 and message == 40 and pd == 2 and
+            op(0x27578) == 0x9279e14a and op(0x352a0) == 0x12000d08 and
+            struct.unpack_from("<4i", rpc, 0x20834) == (16, 120, 424, 16) and
+            struct.unpack_from("<4i", rpc, 0x20844) == (16, 232, 256, 16),
+            "review sensor PD, listener layout and completion flags")
     controller = files["qcom-spmi-adc5-gen3"]
     scale = files["qcom-vadc-common"]
     require(struct.unpack_from("<3I", controller, 23924) == (85, 340, 1360)
@@ -104,6 +117,8 @@ def verify(files):
     require(hashlib.sha256(table).hexdigest() == TABLE_HASH and
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
     return {"matched_modules": sorted(files), "thermistor_table_sha256": TABLE_HASH,
+            "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
+                    "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},
             "scale_per_c": 1024, "decimation": 85, "settle_us": 200, "hardware_sampled": False}
 
 

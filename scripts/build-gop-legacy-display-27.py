@@ -1194,7 +1194,8 @@ if MACOS:
     # Keep the provenance of host-tested candidates separate. Hashing these
     # headers does not imply they are linked into the kernel or enabled.
     nx_host_headers = [KITS / name for name in ('NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxBtFifo.h',
-                         'NxAccessoryBus.h', 'NxAdcConvert.h', 'NxSensorFiles.h', 'NxWcnClock.h', 'NxWcnPower.h',
+                         'NxAccessoryBus.h', 'NxAdcConvert.h', 'NxSensorFiles.h', 'NxSensorRpc.h',
+                         'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h']
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',

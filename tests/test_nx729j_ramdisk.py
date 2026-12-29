@@ -71,6 +71,8 @@ class VendorModules(unittest.TestCase):
         self.assertEqual(report["scale_per_c"], 1024)
         self.assertEqual(len(report["matched_modules"]), 10)
         self.assertIn("socinfo", report["matched_modules"])
+        self.assertEqual(report["rpc"], {"message_bytes":40, "metadata_tail":484, "sensor_pd":2,
+                                         "arg_align":128, "reply_bytes":[16,24], "final_flags":[0,3]})
         for name in names:
             with self.assertRaisesRegex(ValueError, name):
                 ram["verify"]({**files, name: files[name][:-1]})
