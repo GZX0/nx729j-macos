@@ -492,11 +492,32 @@ void preflight() {
     check(-4, QcomRpmhCorrupt, 12, 16, -1, 3);
 }
 
+// Retain the two legacy ARC entries and add the five other requirements
+// for either active profile. Keep all table and auxiliary regions disjoint.
+constexpr unsigned xoEntry=lcx+2*24, links=144+256, linkData=144+384;
+void activeDatabase() {
+    put16(dbBytes+14,3);
+    memcpy(dbBytes+xoEntry,"xo.lvl",6);
+    put32(dbBytes+xoEntry+16,0x30030);
+    put16(dbBytes+24,5); put16(dbBytes+26,256); put16(dbBytes+28,384); put16(dbBytes+30,4);
+    const char *names[]={"LP0","SH0","MC0","ACV"};
+    for (unsigned i=0;i<4;++i) {
+        auto *item=dbBytes+links+i*24;
+        memcpy(item,names[i],3);
+        put32(item+16,0x50000+i*4);
+        put16(item+20,8); put16(item+22,uint16_t(8*i));
+        auto *aux=dbBytes+linkData+i*8;
+        if (i!=3) { put32(aux,1000); put16(aux+4,16); }
+        aux[6]=uint8_t(i);
+    }
+}
+
 void activeChecks() {
-    for (unsigned fault = 0; fault < 12; ++fault) {
+    for (unsigned fault = 0; fault < 22; ++fault) {
         checkFixture();
         // A previous boot's successful report must never authorize writes.
         check(2, 0, 12, 16, 2, 3);
+        activeDatabase();
         mode = 2;
         opens = closes = endpoints = maps = releases = 0;
         gSmemW.va = reinterpret_cast<uint8_t *>(smem);
@@ -512,7 +533,14 @@ void activeChecks() {
         if (fault == 5) put16(dbBytes + levels + 12, 2);
         if (fault == 6) put32(dbBytes + lcx + 16, 0x40010);
         if (fault == 7) noMemory = true;
-        if (fault >= 9) irqConflict = nx_adsp::IrqSurvey::ids[fault - 9];
+        if (fault >= 9 && fault < 12) irqConflict = nx_adsp::IrqSurvey::ids[fault - 9];
+        if (fault == 12) dbBytes[xoEntry]='z';
+        if (fault >= 13 && fault < 17) dbBytes[links+(fault-13)*24]='z';
+        if (fault == 17) dbBytes[linkData+6]=10;
+        if (fault == 18) dbBytes[linkData+3*8+6]=12;
+        if (fault == 19) put32(dbBytes+links+16,0x50004);
+        if (fault == 20) put32(dbBytes+xoEntry+16,0x30031);
+        if (fault == 21) put16(dbBytes+linkData+4,0);
         native_adsp_stats[3] = -1;
         if (fault) {
             // The actual start path must return before any SMEM write,
@@ -527,7 +555,7 @@ void activeChecks() {
         }
         assert(opens == 2 && !closes && gDtbImage.file == dtb && gAdspImage.file == dsp);
         assert(!allocated && releases == maps && maps == (fault == 7 ? 0u : fault ? 1u : 2u));
-        if (!fault || fault >= 8) {
+        if (!fault || (fault >= 8 && fault < 12)) {
             assert(nx_adsp_preflight[0] == 2 && endpoints == 12);
             assert(gLcx.address == 0x30010 && gLmx.address == 0x30020);
             if (fault == 8) assert(native_adsp_stats[0] == -StFirmware && native_adsp_stats[1] == -114);
@@ -538,6 +566,10 @@ void activeChecks() {
         } else {
             assert(nx_adsp_preflight[0] < 0 && !gLcx.address && !gLmx.address);
             assert(native_adsp_stats[0] == (fault <= 3 ? -StFirmware : -StRails));
+            if (fault >= 12) {
+                assert(nx_adsp_preflight[0]==-6 && nx_adsp_preflight[1]==(fault<17?-ENOENT:-EINVAL));
+                assert(nx_adsp_preflight[4]==2 && nx_adsp_preflight[5]==3);
+            }
         }
         release(gDtbImage); release(gAdspImage);
         assert(closes == opens);
@@ -549,6 +581,7 @@ void delayedDoorbells() {
     // A stale gSlave==0 must never authorize the following PAS reset.
     for (inject = 1; inject <= 7; ++inject) {
         checkFixture();
+        activeDatabase();
         memset(native_adsp_stats, 0, sizeof native_adsp_stats);
         mode = 2;
         gP2p = {};

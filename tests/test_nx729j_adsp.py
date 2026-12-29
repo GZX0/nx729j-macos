@@ -53,7 +53,7 @@ class Adsp(unittest.TestCase):
             pieces = []
             for begin, end in (("bool readCmdDb(", "QcomRpmhResource gLcx,"),
                                ("int nxCheckRail(", "bool nxPreflight("),
-                               ("struct NxAdspInventory {", "#endif")):
+                               ("// Ordinary readers use the last report.", "#endif")):
                 start = source.index(begin)
                 pieces.append(source[start:source.index(end, start)])
             (Path(folder) / "NxInventory.inc").write_text("\n".join(pieces), encoding="utf-8")
@@ -84,7 +84,7 @@ class Adsp(unittest.TestCase):
                      block("int openPair(", "// ---- failure recovery"),
                      block("bool loadFailed(", "bool startGlink()"),
                      block("void adspThread(", "}  // namespace"),
-                     block("struct NxAdspInventory {", "#endif"),
+                     block("// Ordinary readers use the last report.", "#endif"),
                      source[source.index('static int launchAdsp('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
             # Feed the actual online entry to the C++ admission checks. No image,

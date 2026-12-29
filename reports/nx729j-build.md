@@ -224,6 +224,8 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 在联网电池模式下，交接前会重读 XO、LCX、LMX、LP0、SH0、MC0 和 ACV，资源缺失或无效时在接管无线供电前中止。可通过 `kern.nxbat_db` 查看资源清单。资源存在仍需核对 XO 使能、带宽请求和 PDC6，不能据此启动 DSP。
 
+隔离启动和延后启动都会在固件读取后用新的 cmd-db 副本复核上述七项。新增的清单检查失败会报告预检阶段 `-6`，缺项返回 `-ENOENT`，异常或地址冲突返回 `-EINVAL`。此时不发布供电地址，也不进入 SMEM、AOP 写入、中断设置或 PAS。只读模式 `adsp=3` 保持原有行为。
+
 ### 电池启动路径与中断恢复
 
 新版 HyperOS4 的 `vendor_boot.img` 有 7 份基础设备树。运行 [离线检查器](../scripts/nx729j-adsp-irqs.py) 的命令为 `python scripts/nx729j-adsp-irqs.py path/to/images/vendor_boot.img`。7 份均通过。看门狗接 PDC 6 上升沿，经 SPI 486 到 GIC 中断 518。IPCC 走 SPI 229，LPASS 的 GLINK 与 SMP2P 分别用信号 0 和 2。SMEM 入站 443、出站 429。按名称核实 fatal、ready、handover、stop-ack 和 shutdown-ack 分别在位 0、1、2、3、7。该检查未叠加 DTBO，不能确认 PDC 配置、GIC 归属或运行时中断。

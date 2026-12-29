@@ -1431,6 +1431,58 @@ int nxCheckRail(const uint8_t *db, const char *name, QcomRpmhResource &rail, int
     return 0;
 }
 
+// Linux v6.18 clk-rpmh.c (bi_tcxo_div2), sm8550.dtsi (ADSP proxy
+// domains, LPASS_PROC -> EBI1) and drivers/interconnect/qcom/sm8550.c.
+// Parse one caller-owned copy without touching the router, live hardware
+// or the wireless handoff. Active preflight must use its own fresh copy.
+struct NxAdspInventory {
+    int result[7];
+    nx_adsp::Plan plan;
+    nx_io::Plan ports;
+    void inspect(const uint8_t *db) {
+        constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl"};
+        QcomRpmhResource rails[3] = {};
+        int32_t index[3] = {-1, -1, -1};
+        for (unsigned i = 0; i < 3; ++i) {
+            QcomRpmhResource &resource = rails[i];
+            // bi_tcxo_div2 uses xo.lvl with a fixed enable value (3).
+            // Its ARC entry need not supply any voltage levels.
+            int &rc = result[i];
+            rc = i ? nxCheckRail(db, names[i], resource, index[i])
+                   : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
+            if (!i && !rc && (nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc) ||
+                !nx_wcn::uniqueAddress(db, kCmdDbSize, nx_wcn::Arc, resource.address)))
+                rc = QcomRpmhCorrupt;
+            plan.arcAddress[i] = rc ? 0 : resource.address;
+        }
+        plan.xo = result[0] ? -1 : nx_adsp::Plan::xoOn;
+        for (unsigned i = 0; i < 2; ++i) {
+            plan.vendor[i] = plan.maximum[i] = -1;
+            if (!result[i + 1]) plan.rail(i, rails[i + 1], index[i + 1]);
+        }
+        // Keep the original inventory ABI and the online LPASS gate.
+        // Additional SCM path observations do not enable or veto PAS.
+        for (unsigned i = 0; i < nx_adsp::LinkCount; ++i) {
+            const int rc = plan.inspectLink(db, kCmdDbSize, i);
+            if (i <= nx_adsp::ACV) result[3 + i] = rc;
+        }
+        ports.inspect(db,kCmdDbSize);
+    }
+    const char *status(unsigned i) const {
+        if (!result[i]) return "present";
+        return result[i] == QcomRpmhMissing ? "missing" : "invalid";
+    }
+    int admissionError() const {
+        int error = 0;
+        for (int rc : result) {
+            if (!rc) continue;
+            if (rc != QcomRpmhMissing) return -EINVAL;
+            error = -ENOENT;
+        }
+        return error;
+    }
+};
+
 bool nxPreflight(bool active) {
     int32_t result[6] = {2, 0, -1, -1, -1, -1};
     auto record = [&](int failure, int rc) {
@@ -1448,7 +1500,16 @@ bool nxPreflight(bool active) {
             QcomRpmhResource lcx = {}, lmx = {};
             record(-4, nxCheckRail(db, "lcx.lvl", lcx, result[4]));
             record(-5, nxCheckRail(db, "lmx.lvl", lmx, result[5]));
-            if (active && result[0] == 2) {gLcx = lcx; gLmx = lmx;}
+            if (active && result[0] == 2) {
+                // The isolated profile has no online handoff. In both
+                // profiles the database can change during firmware I/O.
+                // Recheck the same XO, ARC and LPASS requirements before
+                // publishing the two addresses used by the worker.
+                NxAdspInventory snapshot{};
+                snapshot.inspect(db);
+                record(-6, snapshot.admissionError());
+                if (result[0] == 2) {gLcx = lcx; gLmx = lmx;}
+            }
         }
         IOFreeData(db, kCmdDbSize);
     }
@@ -1598,58 +1659,6 @@ extern "C" int nx_battery_text(char *buf, size_t bytes) {
     return snprintf(buf, bytes, "phase=%u percent=%d usb=%d details=1 status=%d uv=%d ua=%d decic=%d",
                     r.phase, r.percent, r.usb, r.status, r.uv, r.ua, r.deciC);
 }
-
-// Linux v6.18 clk-rpmh.c (bi_tcxo_div2), sm8550.dtsi (ADSP proxy
-// domains, LPASS_PROC -> EBI1) and drivers/interconnect/qcom/sm8550.c.
-// Inventory only. This path must not enter survey(), nxPreflight(), the
-// Wi-Fi handoff or any RSC/IRQ path, even in an adsp=2 session.
-struct NxAdspInventory {
-    int result[7];
-    nx_adsp::Plan plan;
-    nx_io::Plan ports;
-    void inspect(const uint8_t *db) {
-        constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl"};
-        QcomRpmhResource rails[3] = {};
-        int32_t index[3] = {-1, -1, -1};
-        for (unsigned i = 0; i < 3; ++i) {
-            QcomRpmhResource &resource = rails[i];
-            // bi_tcxo_div2 uses xo.lvl with a fixed enable value (3).
-            // Its ARC entry need not supply any voltage levels.
-            int &rc = result[i];
-            rc = i ? nxCheckRail(db, names[i], resource, index[i])
-                   : qcom_cmd_db_find(db, kCmdDbSize, names[i], &resource);
-            if (!i && !rc && (nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc) ||
-                !nx_wcn::uniqueAddress(db, kCmdDbSize, nx_wcn::Arc, resource.address)))
-                rc = QcomRpmhCorrupt;
-            plan.arcAddress[i] = rc ? 0 : resource.address;
-        }
-        plan.xo = result[0] ? -1 : nx_adsp::Plan::xoOn;
-        for (unsigned i = 0; i < 2; ++i) {
-            plan.vendor[i] = plan.maximum[i] = -1;
-            if (!result[i + 1]) plan.rail(i, rails[i + 1], index[i + 1]);
-        }
-        // Keep the original inventory ABI and the online LPASS gate.
-        // Additional SCM path observations do not enable or veto PAS.
-        for (unsigned i = 0; i < nx_adsp::LinkCount; ++i) {
-            const int rc = plan.inspectLink(db, kCmdDbSize, i);
-            if (i <= nx_adsp::ACV) result[3 + i] = rc;
-        }
-        ports.inspect(db,kCmdDbSize);
-    }
-    const char *status(unsigned i) const {
-        if (!result[i]) return "present";
-        return result[i] == QcomRpmhMissing ? "missing" : "invalid";
-    }
-    int admissionError() const {
-        int error = 0;
-        for (int rc : result) {
-            if (!rc) continue;
-            if (rc != QcomRpmhMissing) return -EINVAL;
-            error = -ENOENT;
-        }
-        return error;
-    }
-};
 
 // Ordinary readers use the last report. An online handoff always inspects
 // a fresh read-only copy before taking Wi-Fi resources. Serialize copies
