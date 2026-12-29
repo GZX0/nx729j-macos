@@ -211,6 +211,7 @@ static unsigned interruptions;
 void nxBatteryInterrupted() { ++interruptions; }
 void nxBatteryStopped() { ++batteryStops; }
 #endif
+bool nxAuditAwake() { return true; }
 #include "NxPower.inc"
 
 uint32_t waitEvents(uint32_t ms) {

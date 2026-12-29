@@ -244,19 +244,36 @@ struct NxPdcSample {
     int level = -1;
     bool reset = false;
 };
-int nxReadPdc6(NxPdcSample &out, bool audit) {
+// Keep all three IRQ reads under the same constraints as the two
+// MMIO windows. The owner must reject an interrupted observation.
+template<class Ready>
+bool nxScanIrqs(nx_adsp::IrqSurvey &survey, Ready ready) {
+    return survey.scan([&](uint32_t id, uint32_t *flags, uint64_t *route) -> int {
+        return ready() ? armcpu_nx_adsp_irq(id, flags, route) : -EBUSY;
+    }) && ready();
+}
+template<class Ready>
+int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
     using Pin = nx_adsp::Pdc6;
-    Window obs{};
+    struct Mapping {
+        Window w{};
+        ~Mapping() { unmap(w); }
+    };
     out = {};
-    if (!mapWindow(obs, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
-        unmap(obs);
-        return -EIO;
-    }
-    const uint32_t ver = rd(obs, Pin::versionOffset);
-    if (ver >> 16 != 3) { unmap(obs); return -ENOTSUP; }
+    if (!ready()) return -EBUSY;
+    Mapping pdc{};
+    if (!mapWindow(pdc.w, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
+    auto read = [&](const Window &w, uint32_t offset, uint32_t &value) {
+        if (!ready()) return false;
+        value = rd(w, offset);
+        return ready();
+    };
+    uint32_t ver = 0, cfg = 0, bank = 0;
+    if (!read(pdc.w, Pin::versionOffset, ver)) return -EBUSY;
+    if (ver >> 16 != 3) return -ENOTSUP;
     const bool legacy = ver < Pin::perPinEnable;
-    const uint32_t cfg = rd(obs, Pin::configOffset);
-    const uint32_t bank = legacy ? rd(obs, Pin::bankOffset) : 0;
+    if (!read(pdc.w, Pin::configOffset, cfg) ||
+        (legacy && !read(pdc.w, Pin::bankOffset, bank))) return -EBUSY;
     // The A17 DT explicitly exposes an MMIO SPI config word for PDC v3.0.
     // No SCM fallback or mutation. A normal blocked preflight needs no
     // second mapping. A manual audit can also check the reset state.
@@ -264,21 +281,19 @@ int nxReadPdc6(NxPdcSample &out, bool audit) {
                           (audit || (cfg == nx_adsp::Pdc3::rising && (bank & nx_adsp::Pdc3::bit)));
     int level = -1;
     if (checkSpi) {
-        Window mode{};
-        if (!mapWindow(mode, Pin::spiBase, Pin::spiBytes, kIOMapInhibitCache | kIOMapReadOnly)) {
-            unmap(mode); unmap(obs); return -EIO;
-        }
-        const uint32_t first = rd(mode, Pin::spiOffset);
-        const uint32_t second = rd(mode, Pin::spiOffset);
-        unmap(mode);
-        if (first != second) { unmap(obs); return -EBUSY; }
+        Mapping mode{};
+        if (!ready()) return -EBUSY;
+        if (!mapWindow(mode.w, Pin::spiBase, Pin::spiBytes, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
+        uint32_t first = 0, second = 0;
+        if (!read(mode.w, Pin::spiOffset, first) ||
+            !read(mode.w, Pin::spiOffset, second) || first != second) return -EBUSY;
         level = Pin::spiLevel(first);
-        if (level < 0) { unmap(obs); return -EIO; }
+        if (level < 0) return -EIO;
     }
-    const bool same = rd(obs, Pin::versionOffset) == ver && rd(obs, Pin::configOffset) == cfg &&
-                      (!legacy || rd(obs, Pin::bankOffset) == bank);
-    unmap(obs);
-    if (!same) return -EBUSY;
+    uint32_t verify = 0;
+    if (!read(pdc.w, Pin::versionOffset, verify) || verify != ver ||
+        !read(pdc.w, Pin::configOffset, verify) || verify != cfg ||
+        (legacy && (!read(pdc.w, Pin::bankOffset, verify) || verify != bank))) return -EBUSY;
     const auto pin = Pin::decode(ver, cfg, bank);
     if (pin.trigger < 0 || pin.enabled < 0) return -EIO;
     out = {pin, ver, cfg, level, nx_adsp::Pdc3::candidate(ver, cfg, bank)};
@@ -287,10 +302,10 @@ int nxReadPdc6(NxPdcSample &out, bool audit) {
 
 int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
     nx_adsp::IrqSurvey first{}, last{};
-    if (!first.scan(armcpu_nx_adsp_irq) || !first.matches(attached, masked)) return -EBUSY;
+    if (!nxScanIrqs(first, nxAuditAwake) || !first.matches(attached, masked)) return -EBUSY;
     NxPdcSample route{};
-    if (const int rc = nxReadPdc6(route, false)) return rc;
-    if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last)) return -EBUSY;
+    if (const int rc = nxReadPdc6(route, false, nxAuditAwake)) return rc;
+    if (!nxScanIrqs(last, nxAuditAwake) || !first.same(last)) return -EBUSY;
     if (route.pin.trigger != 6 || route.pin.enabled != 1) return -ENOTSUP;
     if (route.version == nx_adsp::Pdc3::version &&
         (route.level != 0 || route.config != nx_adsp::Pdc3::rising)) return -ENOTSUP;
@@ -1852,7 +1867,7 @@ extern "C" int nx_battery_request(int start) {
         return -EINVAL;
     }
     NxAdspInventory resources{};
-    const int check = nx_touch_supply_ready() ? nxAdspResources(resources, true) : -EAGAIN;
+    const int check = nxAuditAwake() && nx_touch_supply_ready() ? nxAdspResources(resources, true) : -EAGAIN;
     if (check) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return check;
@@ -1867,6 +1882,10 @@ extern "C" int nx_battery_request(int start) {
     if (const int irq = nxCheckIrqs(0)) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return irq;
+    }
+    if (!nxAuditAwake() || !nx_touch_supply_ready()) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return -EBUSY;
     }
     const int claim = nx_wifi_adsp_claim();
     if (claim) {

@@ -27,6 +27,17 @@ struct Map { unsigned length=kSmemSize; unsigned getLength() const { return leng
 struct Window { volatile uint8_t *va; Map *map; };
 unsigned socReads, sleepAt, changeWord, changeAt;
 bool awake=true;
+bool touchSeen;
+static unsigned observed, interruptAfter;
+static bool loseTouch;
+static void observeAccess() {
+    if (!interruptAfter) return;
+    assert(awake && touchSeen && observed<interruptAfter);
+    if (++observed==interruptAfter) {
+        if (loseTouch) touchSeen=false;
+        else awake=false;
+    }
+}
 bool nxAuditAwake() { return awake; }
 Window gSmemW, gAoss, gRsc, gMutex, gIpcc;
 QcomSmem gSmem;
@@ -51,6 +62,7 @@ static bool mockAttached;
 extern "C" int nx_battery_request(int);
 extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     assert(id == 37 || id == 261 || id == 518);
+    observeAccess();
     ++auditCalls;
     if (requestDuringAudit) assert(nx_battery_request(1) == -EBUSY);
     if (irqFault == id) return -2;
@@ -87,6 +99,7 @@ void unmap(Window &w) {
     w = {};
 }
 uint32_t rd(const Window &w, uint64_t at) {
+    observeAccess();
     if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
         assert(at==0x3c && pdcVer==0x30000);
         return spiCfg ^ (++spiReads==spiChange ? 0x80000000u : 0u);
@@ -135,11 +148,11 @@ thread_t current_thread() { return nullptr; }
 void thread_set_thread_name(thread_t, const char *) {}
 const char *badKey;
 unsigned badValue, touchAt;
-bool touchSeen;
 bool nx_touch_supply_ready() { return touchSeen; }
 #include "OnlineArgs.inc"
 static const char *builtinArgs = PE_builtin_boot_args;
 static const char *poolOverride;
+static const char *literalKey,*literalText;
 static const char *lookup(const char *args, const char *key) {
     const size_t n = strlen(key);
     while (*args) {
@@ -150,6 +163,7 @@ static const char *lookup(const char *args, const char *key) {
     return nullptr;
 }
 static const char *effectiveArg(const char *key) {
+    if (literalKey && !strcmp(key,literalKey)) return literalText;
     if (poolOverride && !strcmp(key, "gpu-pool")) return poolOverride;
     const char *value = lookup(menuArgs, key);
     return value ? value : lookup(builtinArgs, key);
@@ -871,6 +885,34 @@ static void auditTests() {
     maps=releases=0;
 }
 
+static void interruptedAudit() {
+    pdcVer=0x30000; pdcCfg=4; pdcBank=0; spiCfg=0;
+    flipAt=changedAt=spiChange=0;
+    char report[256];
+    for (unsigned pin=0;pin<2;++pin) {
+        auto status=pin?nx_pdc_status:nx_adsp_status;
+        const unsigned count=6+(pin?8:32);
+        for (unsigned fault=0;fault<2;++fault) {
+            loseTouch=bool(fault);
+            for (unsigned pos=1;pos<=count;++pos) {
+                observed=0;
+                interruptAfter=pos;
+                assert(status(report,sizeof report)==-EBUSY && !report[0] && observed==pos);
+                assert(!nxAuditBusy && maps==releases && nxOnlineState==1 && !claims);
+                interruptAfter=0;
+                awake=touchSeen=true;
+            }
+        }
+        assert(status(report,sizeof report)>0 && !nxAuditBusy && maps==releases);
+        awake=false;
+        const unsigned before=auditCalls;
+        assert(status(report,sizeof report)==-EBUSY && !report[0] && auditCalls==before);
+        assert(nx_battery_request(1)==-EAGAIN && nxOnlineState==1 && !claims);
+        awake=true;
+    }
+    maps=releases=0;
+}
+
 static void onlineProfile() {
     assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
     assert(nx_battery_request(2) == -EINVAL);
@@ -890,6 +932,22 @@ static void onlineProfile() {
         assert(native_adsp_stats[0] == -StDoorbells && !nx_battery_request(0) && !claims);
     }
     poolOverride = nullptr;
+    const char *profile[] = {"nx-co","adsp","battery","als","audio","wifi","nx-dma","nx-wcn-power",
+        "ethernet","native-ufs-root","native-ufs-coherent","data-persist","nx-touch","buttons","gpu-addon",
+        "usb","cam","cpufreq","cpufreq-boost","thermal","thermal-level","board-clock","platform-sleep",
+        "dpu-scanout","memory-outside","sheng-video","log","log-audio","nx-panel"};
+    for (const char *key : profile) {
+        const char *raw=effectiveArg(key);
+        assert(raw && *raw>='0' && *raw<='5');
+        char alias[24];
+        literalKey=key;
+        literalText=alias;
+        snprintf(alias,sizeof alias,"%cK",*raw);
+        assert(!nx_online::allowed());
+        snprintf(alias,sizeof alias,"0x10000000%c",*raw);
+        assert(!nx_online::allowed());
+        literalKey=literalText=nullptr;
+    }
     badKey = "nx-batt-ps"; badValue = 0;
     run(2);
     assert(native_adsp_stats[0] == -StDoorbells && !nx_battery_request(0));
@@ -906,6 +964,7 @@ static void onlineProfile() {
     run(2);
     assert(nx_battery_request(0) == 1 && !claims && !routers);
     auditTests();
+    interruptedAudit();
     socTests();
     touchSeen = false;
     assert(nx_battery_request(1) == -EAGAIN && !claims && !maps);

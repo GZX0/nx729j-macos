@@ -29,7 +29,12 @@ static int nxAuditGate(const NxAuditLease &guard, unsigned &gate) {
                 value[0] != arg.value || value[1]) return -ENOTSUP;
         }
     }
-    return nx_touch_supply_ready() ? 0 : -EBUSY;
+    return nxAuditAwake() && nx_touch_supply_ready() ? 0 : -EBUSY;
+}
+
+static bool nxAuditStillReady(unsigned gate) {
+    return nxAuditAwake() && !native_adsp_stats[0] &&
+           gate == __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE) && nx_touch_supply_ready();
 }
 
 extern "C" int nx_soc_status(char *text, unsigned size) {
@@ -39,10 +44,7 @@ extern "C" int nx_soc_status(char *text, unsigned size) {
     NxAuditLease guard;
     unsigned gate = 0;
     if (const int rc = nxAuditGate(guard, gate)) return rc;
-    auto ready = [&]() {
-        return nxAuditAwake() && !native_adsp_stats[0] &&
-               gate == __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE) && nx_touch_supply_ready();
-    };
+    const auto ready = [gate]() { return nxAuditStillReady(gate); };
     if (!ready()) return -EBUSY;
     Window obs{};
     if (!mapWindow(obs, kSmem, kSmemSize, kIOMapInhibitCache | kIOMapReadOnly) ||
@@ -73,16 +75,14 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     unsigned gate = 0;
     if (const int rc = nxAuditGate(guard, gate)) return rc;
     nx_adsp::IrqSurvey first{}, last{};
-    if (!first.scan(armcpu_nx_adsp_irq)) return -EBUSY;
+    const auto ready = [gate]() { return nxAuditStillReady(gate); };
+    if (!nxScanIrqs(first, ready)) return -EBUSY;
     Window obs{};
     if (pdcOnly) {
         if ((first.unknown() | first.conflict()) & 4u) return -EBUSY;
         NxPdcSample route{};
-        if (!nxAuditAwake()) return -EBUSY;
-        if (const int rc = nxReadPdc6(route, true)) return rc;
-        if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last) || native_adsp_stats[0] ||
-            !nxAuditAwake() || !nx_touch_supply_ready() ||
-            gate != __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)) return -EBUSY;
+        if (const int rc = nxReadPdc6(route, true, ready)) return rc;
+        if (!nxScanIrqs(last, ready) || !first.same(last)) return -EBUSY;
         // Even a valid readback cannot rule out read-as-zero registers.
         // Do not export the other 31 pins in a legacy enable word.
         const char *spi = route.level < 0 ? "" : route.level ? " spi_level=1" : " spi_level=0";
@@ -97,13 +97,12 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     }
     nx_wcn::Drv2Snapshot d{};
     const auto state = nx_wcn::observeDrv2([&](uint32_t off, uint32_t &value) {
-        if ((off & 3u) || off >= 0x2000) return false;
+        if ((off & 3u) || off >= 0x2000 || !ready()) return false;
         value = rd(obs, off);
-        return true;
+        return ready();
     }, d);
     unmap(obs);
-    if (!last.scan(armcpu_nx_adsp_irq) || !first.same(last) || native_adsp_stats[0] ||
-        gate != __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)) return -EBUSY;
+    if (!nxScanIrqs(last, ready) || !first.same(last)) return -EBUSY;
     if (!d.version) return state == nx_wcn::Drv2State::Changed ? -EBUSY : -EIO;
     const int n = snprintf(text, size,
         "ADSP rsc=%02x ipcc=%02x wdog=%02x conflict=%x unknown=%x pdc6=unchecked "

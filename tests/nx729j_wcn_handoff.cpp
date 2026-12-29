@@ -7,7 +7,7 @@
 #include "NxWcnDrv2.h"
 #include "WcnPower.h"
 
-static const char *omit, *conflict;
+static const char *omit, *conflict, *longValue;
 static unsigned panelMode=3;
 static bool PE_parse_boot_argn(const char *key, unsigned *value, size_t bytes) {
     assert(bytes == sizeof *value);
@@ -30,10 +30,14 @@ static bool PE_parse_boot_argn(const char *key, unsigned *value, size_t bytes) {
     return false;
 }
 static bool PE_parse_boot_arg_str(const char *key, char *value, size_t bytes) {
-    assert(!strcmp(key, "gpu-pool") && bytes >= 3);
+    assert(bytes >= 3);
     if (omit && !strcmp(key, omit)) return false;
-    value[0] = conflict && !strcmp(key, conflict) ? '1' : '0';
-    value[1] = 0;
+    unsigned parsed=0;
+    if (!strcmp(key,"gpu-pool")) parsed=conflict && !strcmp(key, conflict);
+    else if (!PE_parse_boot_argn(key,&parsed,sizeof parsed)) return false;
+    value[0] = char('0'+parsed);
+    value[1] = longValue && !strcmp(key,longValue) ? 'K' : 0;
+    value[2] = 0;
     return true;
 }
 #include "NxAdspOnline.h"
@@ -138,6 +142,8 @@ int main(int argc, char **argv) {
                               "audio", "usb", "cam", "sheng-video", "platform-sleep", "dpu-scanout", "board-clock", "gpu-pool"};
     for (auto key : required) { omit = key; check(-EINVAL); }
     omit = nullptr;
+    for (auto key : required) { longValue = key; check(-EINVAL); }
+    longValue = nullptr;
     const char *blocked[] = {"bluetooth", "nx-rsc-owner", "nx-kiwi", "nx-rails", "nx-acm", "nx-lfw", "keyboard",
                              "fingerprint", "wifi", "cpufreq", "audio", "usb", "cam", "sheng-video", "platform-sleep",
                              "adsp", "battery", "als", "nx-batt-ps", "data-reset", "gpu-pool"};
