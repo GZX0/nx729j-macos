@@ -23,7 +23,7 @@ struct Survey {
     static constexpr uint32_t client=0x5202;
     static constexpr uint64_t budgetMs=4000, replyMs=1000, ageMs=30000;
     enum Phase : unsigned { Offline, Idle, Running, Complete, Stopped };
-    enum Error : unsigned { None, Unavailable, Link, Timeout, Refused, Invalid, WrongClient, Collision };
+    enum Error : unsigned { None, Unavailable, Link, Timeout, Refused, Invalid, WrongClient, Collision, Protection };
     struct View {
         Phase phase=Offline;
         Error error=None;
@@ -33,11 +33,25 @@ struct Survey {
         uint64_t sampled=0;
         bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
         const char *state(uint64_t now) const {
+            if (phase==Running && !sent) return "domain";
             return phase==Idle?"idle":phase==Running?"running":phase==Stopped?"failed":
                    phase==Complete?(live(now)?"ready":"expired"):"offline";
         }
     } view{};
     bool running() const { return view.phase==Running; }
+    void lostDomain() { if (bound) stop(Protection); }
+    // Only the manual metadata port. All lookup requests opted out
+    // of updates, and no stream uses this port. Never retry a close
+    // against a later endpoint or reuse a retired port for a new pass.
+    void release(QcomQrtr &q) {
+        if (!view.sent || retired || (view.phase!=Complete && view.phase!=Stopped)) return;
+        retired=true;
+        Endpoint current{};
+        if (!current.find(q,peer.node) || !(current==peer)) return;
+        uint8_t packet[64]{};
+        const auto n=qcom_qrtr_pack_client(&q,packet,sizeof packet,client,0,nullptr,0);
+        if (n) (void)q.send(q.send_context,packet,n);
+    }
     // Only the owner may consume this. Never put SUIDs in text or a sysctl.
     bool target(uint64_t now,unsigned kind,Target &out) const {
         out={};
@@ -106,7 +120,8 @@ struct Survey {
     // Called from one ADSP thread after the PMIC client. Passive while not
     // requested. A battery refresh, lost doorbell or conflicting client
     // ends an active pass. Never reuse the port after a partial transaction.
-    View poll(QcomQrtr *router,uint32_t adspNode,uint64_t now,bool healthy,bool window,bool request) {
+    View poll(QcomQrtr *router,uint32_t adspNode,uint64_t now,bool healthy,bool window,bool request,
+              bool domainReady) {
         if (view.phase==Stopped) return view;
         Endpoint provider{};
         if (!healthy || !router || !provider.find(*router,adspNode)) {
@@ -127,6 +142,12 @@ struct Survey {
         }
         if (!window) { stop(Link); return view; }
         if (!inTime(now)) return view;
+        // The registration and first UP share the original four-second
+        // budget. Never submit a lookup before this client's UP.
+        if (!domainReady) {
+            if (view.sent) stop(Protection);
+            return view;
+        }
         if (waiting) {
             if (!reply || !reported) return view;
             waiting=false;
@@ -193,7 +214,7 @@ private:
             return port!=0;
         }
     } peer{};
-    bool bound=false, waiting=false, attributes=false, reply=false, reported=false, identified=false;
+    bool bound=false, waiting=false, attributes=false, reply=false, reported=false, identified=false, retired=false;
     unsigned index=0;
     uint64_t start=0,last=0,sentAt=0,clientId=0;
     Identity identity{};

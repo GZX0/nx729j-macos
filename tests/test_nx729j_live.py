@@ -724,11 +724,13 @@ class HardwareReports(unittest.TestCase):
                b" physical=1f primary=1f stream=1c change=03 eligible=1d models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
         self.check_cache("sensors", query, row)
         for state, sent, code, window in (("offline", 0, 0, 0), ("idle", 0, 0, 5000), ("pending", 0, 0, 0),
-                                          ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0)):
+                                          ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0),
+                                          ("domain", 0, 0, 0), ("failed", 0, 8, 0)):
             data = f"sensors={state} sent={sent} err={code} window_ms={window}".encode()
             self.assertEqual(live["hardware_report"](data, "sensors"), data.decode())
         bad = [row + b"\nextra", row[:row.index(b" done")], b"sensors=idle sent=0 err=0 window_ms=5001",
-               b"sensors=failed sent=1 err=0 window_ms=0", b"sensors=pending sent=1 err=0 window_ms=0"]
+               b"sensors=failed sent=1 err=0 window_ms=0", b"sensors=pending sent=1 err=0 window_ms=0",
+               b"sensors=domain sent=1 err=0 window_ms=0", b"sensors=domain sent=0 err=0 window_ms=5000"]
         for key, values in ((b"ready", [b"running", b"expired"]), (b"sent=11", [b"sent=12", b"sent=13"]),
                             (b"done=3f", [b"done=3e"]), (b"available=1d", [b"available=3d"]),
                             (b"primary=1f", [b"primary=3f"]),

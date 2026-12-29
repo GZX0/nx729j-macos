@@ -53,6 +53,7 @@ class BatterySample(unittest.TestCase):
                                 "-o", obj], **options)
                 objects.append(obj)
             exe = Path(folder) / ("sample.exe" if os.name == "nt" else "sample")
-            subprocess.run([*flags, "-std=c++17", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
+            ctor_check = ["-Wglobal-constructors"] if Path(CXX).stem in ("clang++", "zig") else []
+            subprocess.run([*flags, *ctor_check, "-std=c++17", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
                             ROOT / "tests/nx729j_battery_sample.cpp", *objects, "-o", exe], **options)
             subprocess.run([exe], timeout=20, **options)

@@ -2,12 +2,14 @@
 // NX729J ADSP service registry listener. Pure state and QMI bytes only.
 // Linux v6.18 drivers/soc/qcom/{qcom_pdr_msg,pdr_interface,pmic_glink}.c
 // and include/linux/soc/qcom/pdr.h. NX729J A17's service table assigns
-// tms/servreg on msm/adsp/charger_pd to instance 74.
+// tms/servreg on both charger_pd and sensor_pd to instance 74. They
+// require distinct client ports, listener state and indication ACKs.
 #pragma once
 #include "QcomQrtr.h"
 
 namespace nx_battery {
-struct ChargerPd {
+enum class PdTarget { Charger, Sensor };
+template<PdTarget target> struct PdListener {
     static constexpr uint32_t service = 0x42, instance = (74u << 8) | 1u;
     static constexpr uint32_t down = 0x0fffffff, up = 0x1fffffff, earlyDown = 0x2fffffff, uninit = 0x7fffffff;
     static constexpr uint64_t responseMs = 2000;
@@ -18,7 +20,8 @@ struct ChargerPd {
     // (including BYE/DEL_SERVER) must call stop() before the next poll.
     bool begin(const QcomQrtr &router, unsigned adsp, unsigned battery, uint16_t transaction, uint64_t now, Packet &out) {
         out.length = 0;
-        if (adsp != 2 || battery != 1 || bound || stopped || !transaction || !router.hello_received ||
+        if (adsp != 2 || battery != (target==PdTarget::Sensor ? 2u : 1u) ||
+            bound || stopped || !transaction || !router.hello_received ||
             router.remote_count > QCOM_QRTR_MAX_REMOTE) return false;
         int match = -1;
         for (uint32_t i = 0; i < router.remote_count; ++i) {
@@ -86,6 +89,10 @@ struct ChargerPd {
         if (seen) {
             const uint16_t delta = uint16_t(id - indication);
             if (!delta && next == state) {
+                // A reliable sensor client already queued or completed
+                // this exact acknowledgement. Do not generate another
+                // response with an already retired transaction number.
+                if (target==PdTarget::Sensor) return true;
                 // Repeat the same ACK without extending the original deadline.
                 encode(ack, ackTx, true, id);
                 return true;
@@ -107,8 +114,10 @@ struct ChargerPd {
     }
 
 private:
-    static constexpr char path[] = "msm/adsp/charger_pd";
-    static constexpr unsigned pathLength = sizeof path - 1;
+    static constexpr char charger[] = "msm/adsp/charger_pd";
+    static constexpr char sensor[] = "msm/adsp/sensor_pd";
+    static constexpr const char *path = target==PdTarget::Sensor ? sensor : charger;
+    static constexpr unsigned pathLength = (target==PdTarget::Sensor ? sizeof sensor : sizeof charger) - 1;
     uint32_t node = 0, port = 0, state = uninit;
     uint64_t last = 0, registeredAt = 0, ackAt = 0;
     uint16_t listenerTx = 0, sequence = 0, ackTx = 0, indication = 0;
@@ -154,4 +163,6 @@ private:
         return true;
     }
 };
+using ChargerPd = PdListener<PdTarget::Charger>;
+using SensorPd = PdListener<PdTarget::Sensor>;
 } // namespace nx_battery

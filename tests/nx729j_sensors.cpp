@@ -51,7 +51,7 @@ struct Rig {
         assert(poll().phase==Survey::Idle && !count);
     }
     Survey::View poll(bool request=false,bool window=true,bool online=true) {
-        return s.poll(&ap,2,now,online,window,request);
+        return s.poll(&ap,2,now,online,window,request,true);
     }
     void send(const Bytes &b,unsigned port=24) {
         unsigned before=count;

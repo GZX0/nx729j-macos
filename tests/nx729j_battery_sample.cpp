@@ -31,6 +31,11 @@ constexpr uint8_t upEvent[] = {
 };
 constexpr uint8_t ackOk[] = {2, 2, 0, 0x23, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0};
 constexpr uint8_t noState[] = {2, 1, 0, 0x20, 0, 7, 0, 2, 4, 0, 0, 0, 0, 0};
+constexpr uint8_t sensorEvent[] = {
+    4, 0, 0, 0x22, 0, 33, 0, 1, 4, 0, 255, 255, 255, 0x1f, 2, 18, 0,
+    'm','s','m','/','a','d','s','p','/','s','e','n','s','o','r','_','p','d',
+    3, 2, 0, 0x34, 0x12
+};
 
 // A two-node router. The other notifier (instance 76) is discovered first.
 struct Registry {
@@ -281,9 +286,36 @@ struct Integration : Registry {
     QcomGlinkChannel *pmic;
     uint8_t storage[64] = {};
     unsigned messages = 0, gets = 0, mode;
+    unsigned sensorsOpened=0, sensorsAck=0;
+    template<unsigned N> void notifySensor(const uint8_t (&frame)[N],unsigned source=21) {
+        assert(!qcom_qrtr_send_data(&dsp,source,1,0x5209,frame,N));
+    }
+    void domainEvent(unsigned high,unsigned id=0x1234) {
+        uint8_t frame[sizeof sensorEvent];
+        memcpy(frame,sensorEvent,sizeof frame);
+        frame[13]=uint8_t(high);
+        frame[38]=uint8_t(id);
+        frame[39]=uint8_t(id>>8);
+        notifySensor(frame);
+    }
     static void requestPd(void *ctx, QcomQrtr *, uint32_t local, uint32_t node, uint32_t port,
                           const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Integration *>(ctx);
+        if (port==0x5209) {
+            assert(local==21 && node==1 && s.mode==2 && length>=7 && !data[0]);
+            if (data[3]==0x20) {
+                assert(!s.sensorsOpened && length==32 && data[5]==25 && data[1]==1 &&
+                       !memcmp(data+7,listener+7,5) && data[12]==18 && !data[13] &&
+                       !memcmp(data+14,"msm/adsp/sensor_pd",18));
+                ++s.sensorsOpened;
+            } else {
+                assert(s.sensorsOpened==1 && length==33 && data[3]==0x23 && data[5]==26 &&
+                       data[7]==1 && data[8]==18 && !data[9] && !memcmp(data+10,"msm/adsp/sensor_pd",18) &&
+                       data[28]==2 && data[29]==2 && !data[30] && data[31]==0x34 && data[32]==0x12);
+                ++s.sensorsAck;
+            }
+            return;
+        }
         assert(local == 21 && node == 1 && port == Session::client);
         if (!s.messages) assert(length == sizeof listener && !memcmp(data, listener, length));
         else assert(length == sizeof receipt && !memcmp(data, receipt, length));
@@ -437,9 +469,20 @@ static void sensors() {
     assert(nx_sensors_submit()==-ENOTSUP);
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<10;++fault) {
+    for (unsigned fault=0;fault<24;++fault) {
         Integration s(2);
         fixture=&s;
+        struct Monitor { QcomQrtr *dest; unsigned lookups=0, listeners=0; } m{&s.dsp};
+        s.host.send_context=&m;
+        s.host.send=[](void *ctx,const uint8_t *p,uint32_t n) {
+            auto &t=*static_cast<Monitor *>(ctx);
+            if (n>=44 && qsh_rd32(p+4)==QCOM_QRTR_DEL_CLIENT) {
+                assert(!guard.held && qsh_rd32(p+32)==QCOM_QRTR_DEL_CLIENT && qsh_rd32(p+36)==1);
+                if (qsh_rd32(p+40)==0x5202) assert(++t.lookups==1);
+                else assert(qsh_rd32(p+40)==0x5209 && ++t.listeners==1);
+            }
+            return qcom_qrtr_receive(t.dest,p,n);
+        };
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={}; nxSensorsView={};
         nxPanPending=nxPortPending=nxInputPending=nxSensorsPending=false;
         auto pump=[&]() {
@@ -496,7 +539,7 @@ static void sensors() {
             continue;
         }
         if (fault==5) tick=4999;
-        assert(!nx_sensors_submit() && !peer.count && nx_sensors_submit()==-EBUSY);
+        assert(!s.sensorsOpened && !nx_sensors_submit() && !peer.count && nx_sensors_submit()==-EBUSY);
         check("sensors=pending sent=0 err=0 window_ms=0");
         assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
         if (fault==6) {
@@ -505,10 +548,69 @@ static void sensors() {
             assert(!peer.count && !nxSensorsPending && !nx_sensors_submit());
         }
         if (fault==5) tick+=999;
+        if (fault==19) {
+            assert(!qcom_qrtr_add_service(&s.host,123,1,0x5209,receive,&peer));
+            pump();
+            check("sensors=failed sent=0 err=8 window_ms=0");
+            assert(!s.sensorsOpened && !peer.count && !m.lookups && !m.listeners && s.live.timed());
+            continue;
+        }
+        pump();
+        assert(s.sensorsOpened==1 && !s.sensorsAck && !peer.count && s.messages==1);
+        check("sensors=domain sent=0 err=0 window_ms=0");
+        assert(nx_sensors_submit()==-EBUSY && nx_ucsi_submit()==-EBUSY);
+        s.notifySensor(initialUp,17); // other notifier cannot qualify the sensor
+        pump();
+        assert(!peer.count && s.gets==6);
+        if ((fault>=10 && fault<=14) || fault==20 || fault==21 || fault==22) {
+            if (fault==10) tick+=2000;
+            if (fault==11) s.notifySensor(upEvent); // charger_pd path on sensor port
+            if (fault==12) s.notifySensor(ackOk); // wrong transaction
+            if (fault==13) { s.notifySensor(noState); tick+=2000; }
+            if (fault==14) { s.notifySensor(initialUp); s.domainEvent(0x2f); }
+            if (fault==20) { s.notifySensor(noState); s.notifySensor(sensorEvent); s.notifySensor(ackOk); }
+            if (fault==21 || fault==22) {
+                s.notifySensor(noState); s.notifySensor(sensorEvent); pump();
+                assert(s.sensorsAck==1 && !peer.count);
+                if (fault==21) {
+                    uint8_t rejected[sizeof ackOk];
+                    memcpy(rejected,ackOk,sizeof rejected);
+                    rejected[10]=1;
+                    s.notifySensor(rejected);
+                } else tick+=2000;
+            }
+            pump();
+            check("sensors=failed sent=0 err=8 window_ms=0");
+            assert(!peer.count && s.gets==6 && s.messages==1 && s.live.timed());
+            assert(s.sensorsAck==unsigned(fault==14 || fault==21 || fault==22) &&
+                   nx_sensors_submit()==-EIO && !nx_usb_input_submit());
+            assert(m.listeners==1 && !m.lookups);
+            continue;
+        }
+        if (fault==15 || fault==23) {
+            s.notifySensor(sensorEvent);
+            if (fault==23) s.notifySensor(sensorEvent);
+            s.notifySensor(noState);
+            assert(!s.sensorsAck); // no recursive send from the receive callback
+            pump();
+            assert(s.sensorsAck==1 && !peer.count);
+            s.notifySensor(ackOk);
+            if (fault==23) s.notifySensor(sensorEvent);
+        } else s.notifySensor(initialUp);
         pump();
         assert(nx_ucsi_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
         check("sensors=running sent=1 err=0 window_ms=0");
         assert(peer.count==1 && s.gets==6 && s.messages==1);
+        assert(!m.lookups && !m.listeners && (fault!=23 || s.sensorsAck==1));
+        if (fault==16 || fault==17) {
+            s.domainEvent(0x0f);
+            if (fault==17) s.domainEvent(0x1f,0x1235);
+            pump();
+            check("sensors=failed sent=1 err=8 window_ms=0");
+            assert(nx_sensors_submit()==-EIO && s.gets==6 && s.live.timed() && peer.count==1);
+            assert(m.listeners==1 && m.lookups==1);
+            continue;
+        }
         if (fault==7) {
             nxBatteryInterrupted();
             check("sensors=failed sent=1 err=2 window_ms=0");
@@ -539,6 +641,15 @@ static void sensors() {
         check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
               " primary=00 stream=00 change=00 eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
         assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
+        assert(!m.listeners && m.lookups==1);
+        if (fault==18) {
+            s.domainEvent(0x0f);
+            pump();
+            check("sensors=failed sent=6 err=8 window_ms=0");
+            assert(s.sensorsAck==1 && nx_trial_submit(1)==-EAGAIN && s.live.timed());
+            assert(m.listeners==1 && m.lookups==1);
+            continue;
+        }
         auto when=tick;
         tick=Sample::refreshMs;
         pump();
@@ -555,7 +666,7 @@ static void sensorTrials() {
     using namespace fake_ssc;
     nxBatteryLock=&guard;
     mode=3;
-    for (unsigned fault=0;fault<8;++fault) {
+    for (unsigned fault=0;fault<10;++fault) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
@@ -592,6 +703,8 @@ static void sensorTrials() {
         assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,nullptr));
         pump();
         assert(!nx_sensors_submit()); pump();
+        assert(s.sensorsOpened==1);
+        s.notifySensor(initialUp); pump();
         auto send=[&](const Bytes &payload,uint32_t dest=0x5202) {
             uint8_t packet[512];
             auto n=qcom_qrtr_pack_client(&s.dsp,packet,sizeof packet,43,dest,payload.data,payload.n);
@@ -635,6 +748,13 @@ static void sensorTrials() {
         checkWire(false);
         assert(nx_usb_input_submit()==-EBUSY && nx_pan_submit()==-EBUSY && nx_trial_submit(1)==-EBUSY);
         check("sample=arming kind=1");
+        if (fault==8) {
+            s.domainEvent(0x0f); pump();
+            check("sample=failed kind=1");
+            assert(!strstr(text,"data=") && nxTrialView.uncertain && nx_trial_submit(2)==-EIO);
+            assert(trials==1 && s.sensorsAck==1 && s.gets==6);
+            continue;
+        }
         if (fault==7) {
             IOLockLock(nxBatteryLock);
             nxTrialWithdraw();
@@ -661,6 +781,13 @@ static void sensorTrials() {
         assert(trials==3 && qsh_rd32(sent.data+4)==6 && qsh_rd32(sent.data+40)==0x5203);
         check("sample=ready kind=1 tried=01 options=3e");
         check("stopped=1 closed=1 uncertain=0 count=1 accuracy=3 data=150250,0,0 axis=na age_ms=0");
+        if (fault==9) {
+            s.domainEvent(0x0f); pump();
+            check("sample=failed kind=1");
+            assert(!strstr(text,"data=") && !nxTrialView.uncertain && nx_trial_submit(2)==-EAGAIN);
+            assert(trials==3 && s.sensorsAck==1 && s.gets==6);
+            continue;
+        }
         assert(nx_trial_submit(1)==-EALREADY && !nx_trial_submit(2));
         check("sample=pending kind=2");
         assert(!strstr(text,"data="));

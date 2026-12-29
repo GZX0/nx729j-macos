@@ -4,6 +4,7 @@
 #pragma once
 #include "NxBatterySample.h"
 #include "NxSensorBurst.h"
+#include "NxSensorDomain.h"
 
 namespace nx_battery {
 struct Session {
@@ -38,6 +39,7 @@ struct Session {
         report = sample.interrupted();
         probe.input.offline();
         probe.pan.disconnect();
+        sensorPd.interrupt();
         sensors.interrupt();
         burst.interrupt();
         auto &c = probe.connector;
@@ -57,7 +59,29 @@ struct Session {
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool healthy = sensorLink(link, now);
         const bool window = healthy && !burst.view.running() && sensorWindow(link, now, sensors.running());
-        return sensors.poll(router, pd.peerNode(), now, healthy, window, requested);
+        using Guard=nx_qsh::SensorDomain;
+        using Survey=nx_qsh::Survey;
+        bool up=false;
+        if (sensorPd.active()) {
+            if (!healthy) sensorPd.interrupt();
+            else {
+                const auto state=sensorPd.step(*router,now,sensorWindow(link,now,true));
+                if (state==Guard::Lost) sensors.lostDomain();
+                up=state==Guard::Up;
+            }
+        }
+        sensors.poll(router,pd.peerNode(),now,healthy,window,requested,up);
+        // Bind only after the SSC endpoint and the full sampling window
+        // were checked. The first SSC request must wait for sensor_pd UP.
+        if (sensors.running() && !sensorPd.active() &&
+            !sensorPd.begin(*router,pd.peerNode(),pd.peerPort(),now))
+            sensors.lostDomain();
+        if (healthy) sensors.release(*router);
+        if (sensorPd.active() && (sensors.view.phase==Survey::Stopped ||
+            (sensors.view.phase==Survey::Complete && !sensors.view.live(now)))) {
+            sensorPd.end(*router);
+        }
+        return sensors.view;
     }
     template<class Send>
     nx_qsh::Burst::View trial(QcomGlink &link, unsigned request, Send nowSend) {
@@ -144,6 +168,7 @@ private:
     ChargerPd pd{};
     Sample sample{};
     nx_qsh::Survey sensors{};
+    nx_qsh::SensorDomain sensorPd{};
     nx_qsh::Burst burst{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
@@ -174,6 +199,10 @@ private:
                         const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Session *>(ctx);
         if (s.router != q || !q->hello_received || !s.pd.peerPort()) return;
+        if (port == nx_qsh::SensorDomain::client) {
+            s.sensorPd.receive(s.clockMs(),node,from,data,length);
+            return;
+        }
         if (port == nx_qsh::Survey::client) {
             s.sensors.receive(s.clockMs(), node, from, data, length);
             return;
