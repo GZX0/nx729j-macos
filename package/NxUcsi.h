@@ -43,6 +43,7 @@ struct Query {
         since = last = next = now;
         step = Check;
         candidate = 0;
+        changed = false;
         return true;
     }
     void stop(Error error) {
@@ -87,10 +88,15 @@ struct Query {
         if (n >= 12 && word(p+8) == 0x13) {
             // A doorbell is never evidence of a data role.
             invalidate();
-            // Once our ACK is queued, its completion can itself ring the
-            // doorbell. The final CCI must still be exactly ACK_COMPLETE
-            // with no pending connector change, error or other event.
-            if (running() && step == Ack) changed = true;
+            if (!active(now)) return true;
+            // An idle CCI sampled before this notification cannot authorize
+            // a GET, including one delayed by GLINK backpressure. Drain any
+            // outstanding read before allowing the next manual transaction.
+            if (step == Get) view.phase = View::Expired;
+            // Our queued GET and ACK may each ring the doorbell. A later
+            // read checks CCI. A notification overlapping the final read
+            // itself can be newer than that CCI, so discard this sample.
+            if (step == WaitCheck || step == Ack || step == WaitVerify) changed = true;
             return true;
         }
         if (!active(now)) { invalidate(); return true; }
@@ -110,7 +116,8 @@ struct Query {
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
-            else { step = Get; changed = false; }
+            else if (changed) view.phase = View::Expired;
+            else step = Get;
         } else if (step != WaitRead && step != WaitVerify) stop(Protocol);
         else if (!cci || cci == (1u<<28)) {
             step = step == WaitRead ? Read : Verify;

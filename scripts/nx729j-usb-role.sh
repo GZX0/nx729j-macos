@@ -114,16 +114,36 @@ port=$(/usr/sbin/sysctl -n kern.nxtypec) || fail 'Type-C report unavailable.'
 printf '%s\n' "$port"
 read_ucsi
 [ "$phase" = ready ] && [ "$observed" = "$pair" ] || fail 'Cannot cross-check. UCSI changed or expired.'
+# The ucsi= field echoes the cached word even when the PMIC disagrees.
+# Compare attachment and VBUS direction separately. A PD dock can supply
+# the phone while the phone remains the USB host, or vice versa.
 printf '%s\n' "$port" | awk -v expected="$status_word" '
+    function nibble(i) {return index("0123456789abcdef",substr(expected,i,1))-1}
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
             if ($i~/^st=/) bad=1
-            if ($i~/^ucsi=/) {
-                count++
-                if (tolower($i)!=("ucsi=1/" expected)) bad=1
+            if ($i~/^(attached|cc|power|vbus|data|ucsi)=/) {
+                if (split($i,p,"=")!=2 || p[1] in field) bad=1
+                field[p[1]]=p[2]
             }
         }
     }
-    END {exit !(NR==1 && count==1 && !bad)}' ||
-    fail 'Cannot cross-check. Type-C unstable or matching UCSI snapshot unavailable.'
+    END {
+        if (NR!=1 || bad || tolower(field["ucsi"])!=("1/" expected) || nibble(5)>=8) exit 1
+        if (nibble(4)<8) {
+            exit !(field["attached"]=="no" && field["cc"]=="none" && field["power"]=="none" &&
+                   field["vbus"]=="absent" && field["data"]=="none")
+        }
+        source=nibble(3)%2
+        if (field["attached"]!="yes" || field["cc"]!~/^cc[12]$/ || field["vbus"]!="present" ||
+            field["power"]!=(source ? "source" : "sink")) exit 1
+        # USB capability and partner type describe data, not VBUS.
+        partner=int(nibble(1)/2)
+        mode=nibble(4)%8
+        if (!(int(nibble(3)/2)%2) || !mode || mode>5) exit 1
+        if (partner==1) exit !(field["data"]=="device" && (!source || mode==3))
+        if (partner==2 || partner==4) exit !(field["data"]=="host" && (source || mode==3))
+        exit 1
+    }' ||
+    fail 'Cannot cross-check. Type-C and UCSI disagree or the USB data role is unresolved.'
 printf 'Snapshots agree on UCSI gen=%s status=%s. USB enumeration remains unverified.\n' "$generation" "$status_word"

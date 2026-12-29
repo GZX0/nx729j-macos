@@ -97,6 +97,30 @@ int main() {
     refused.tick(1,-2); refused.failed(Query::Send);
     Fixture overlap; overlap.get(); overlap.read(complete | (9u<<8)); overlap.notify();
     overlap.verify(); overlap.read(ack); assert(overlap.q.view.phase==View::Expired);
+    // A notice can precede the delayed idle CCI, arrive between that CCI
+    // and GET, or interrupt a GET waiting for a transmit intent.
+    for (unsigned when=0; when<3; ++when) {
+        Fixture changed;
+        changed.tick(1);
+        if (when==0) {
+            changed.notify();
+            assert(!changed.q.start(changed.now)); // still owe one READ_BUF response
+        }
+        changed.read(when==1 ? ack : 0);
+        if (when==2) changed.tick(2,-1);
+        if (when) changed.notify();
+        changed.now+=50;
+        changed.tick(0);
+        assert(changed.sent==1 && changed.q.view.phase==View::Expired && !changed.q.view.status);
+        assert(changed.q.start(changed.now) && changed.q.view.generation==2);
+        changed.get(); changed.read(complete | (9u<<8)); changed.verify(); changed.read(ack);
+        assert(changed.q.view.fresh(changed.now));
+    }
+    Fixture occupied; occupied.tick(1); occupied.notify(); occupied.read(2); occupied.failed(Query::Occupied);
+    Fixture pending; pending.tick(1); pending.notify(); pending.now+=Query::budgetMs;
+    pending.read(0); pending.failed(Query::Timeout);
+    Fixture raced; raced.get(); raced.read(complete | (9u<<8)); raced.verify(); raced.notify();
+    raced.read(ack); assert(raced.q.view.phase==View::Expired && !raced.q.view.status);
     Fixture corrupt; corrupt.tick(1); corrupt.data[60]=1;
     corrupt.read(0); corrupt.failed(Query::Protocol);
     for(unsigned i=0;i<64;++i) {

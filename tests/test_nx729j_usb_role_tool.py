@@ -9,8 +9,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 SHELL = shutil.which("sh") or next((str(p) for p in [Path("C:/Program Files/Git/bin/sh.exe")] if p.is_file()), None)
 SOURCE = (ROOT / "scripts/nx729j-usb-role.sh").read_text(encoding="utf8")
-READY = "ucsi=ready gen=6 version=0120 status=601a00cd age_ms=1"
-PORT = "typec st=2 data=unknown ucsi=1/601a00cd"
+READY = "ucsi=ready gen=6 version=0120 status=402b00cd age_ms=1"
+PORT = "typec st=2 attached=yes cc=cc1 power=sink vbus=present data=host ucsi=1/402b00cd"
 QUERY = "-w kern.nxucsi_query=1"
 PROBE = "-w kern.nxprobe=2"
 
@@ -92,8 +92,34 @@ fake_sysctl() {
             with self.subTest(case=case):
                 p, writes = self.run_tool("sample", **case)
                 self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
-                self.assertIn("Snapshots agree on UCSI gen=6 status=601a00cd", p.stdout)
+                self.assertIn("Snapshots agree on UCSI gen=6 status=402b00cd", p.stdout)
                 self.assertIn("enumeration remains unverified", p.stdout)
+
+    def test_power_and_data_are_separate(self):
+        for word, power, data in (("402b00cd", "sink", "host"), ("203b00cd", "source", "device"),
+                                  ("202900cd", "sink", "device"), ("803900cd", "source", "host"),
+                                  ("00000000", "none", "none")):
+            ready = READY.replace("402b00cd", word)
+            port = PORT.replace("402b00cd", word).replace("sink", power).replace("host", data)
+            if data == "none":
+                port = port.replace("yes", "no").replace("cc1", "none").replace("present", "absent")
+            with self.subTest(word=word):
+                p, writes = self.run_tool("sample", first=ready, after=ready, port=port)
+                self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
+                self.assertIn("Snapshots agree", p.stdout)
+
+    def test_reject_echo_without_matching_role(self):
+        for old, new in (("attached=yes", "attached=no"), ("cc1", "unknown"), ("present", "absent"),
+                         ("sink", "source"), ("host", "device"), ("host", "unknown"),
+                         ("data=host", ""), ("cc=cc1", "cc=cc1 cc=cc2"), ("power=sink", "power=sink power=sink"),
+                         ("402b00cd", "402300cd"), ("402b00cd", "402b80cd"), ("402b00cd", "400b00cd"),
+                         ("402b00cd", "602b00cd"), ("402b00cd", "402900cd")):
+            ready = READY.replace(old, new)
+            with self.subTest(old=old, new=new):
+                p, writes = self.run_tool("sample", first=ready, after=ready, port=PORT.replace(old, new))
+                self.assertEqual((p.returncode, writes), (1, [QUERY, PROBE]), p.stderr)
+                self.assertNotIn("Snapshots agree", p.stdout)
+                self.assertIn("Cannot cross-check", p.stderr)
 
     def test_wait_only_for_cached_battery_window(self):
         p, writes = self.run_tool("sample", initial="ucsi=idle gen=5 window_ms=300")
@@ -108,7 +134,7 @@ fake_sysctl() {
         busy = "ucsi=running gen=6"
         for case in [{"initial": READY}, {"initial": "ucsi=idle gen=4"}, {"deny": "query"},
                      {"first": READY + " status=01020304"},
-                     {"first": READY.replace("601a00cd", "abcd")}, {"first": "ucsi=failed gen=6"},
+                     {"first": READY.replace("402b00cd", "abcd")}, {"first": "ucsi=failed gen=6"},
                      {"first": busy, "second": busy, "third": busy}]:
             with self.subTest(case=case):
                 p, writes = self.run_tool("sample", **case)
@@ -119,7 +145,7 @@ fake_sysctl() {
         for case in [{"deny": "probe"}, {"after": "ucsi=expired gen=6"}, {"after": READY.replace("gen=6", "gen=7")},
                      {"after": READY.replace("00cd", "00ce")}, {"port": PORT.replace("st=2", "st=-7")},
                      {"port": PORT.replace("ucsi=1", "ucsi=0")}, {"port": PORT.replace("00cd", "00ce")},
-                     {"port": "typec st=2"}, {"port": PORT + " ucsi=1/601a00cd"}]:
+                     {"port": "typec st=2"}, {"port": PORT + " ucsi=1/402b00cd"}]:
             with self.subTest(case=case):
                 p, writes = self.run_tool("sample", **case)
                 self.assertEqual((p.returncode, writes), (1, [QUERY, PROBE]), p.stderr)
