@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Verify selected NX729J board routes in local HyperOS4 vendor_boot and dtbo images.
 
-Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE]
+Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE] [--qmp-header FILE]
 DIRECTORY may contain images/ or the images themselves. FILE, when supplied,
 is the vendor_dlkm modules.load manifest. Does not mount, apply or flash images.
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import runpy
+import re
 import struct
 import sys
 
@@ -22,6 +24,39 @@ RAILS = {
     "pm_humu_l15": ("ldob15", 1800000, 1800000), "pm_humu_l16": ("ldob16", 2800000, 2800000),
 }
 MODULES = ("soc_fan.ko", "max31760_fan.ko", "pwm-qti-lpg.ko", "radio-i2c-rtc6226-qca.ko")
+QMP_HEADER = "5df10871c8e3ce90d3c38c2e54d6624630452ef510729d9548a49bbfd8ac67d3"
+QMP_VENDOR = "28b5b8492de9347f5cd6d9dd4f8cc11661c643c519ee9ba74ea3903ddb8335e7"
+
+
+def qmp_header(data):
+    # The same file is reproduced by gen-qmp-usb3-table.py on Linux 6.18.66.
+    data = data.replace(b"\r\n", b"\n")
+    require(hashlib.sha256(data).hexdigest() == QMP_HEADER, "unreviewed QMP header")
+    sequence = [(int(off, 16), int(val, 16)) for off, val in re.findall(
+        rb"^ \{(0x[0-9a-f]+), (0x[0-9a-f]+)\},$", data, re.M)]
+    require(len(sequence) == len(dict(sequence)) == 165, "invalid QMP table")
+    return sequence
+
+
+def check_qmp(node, reference):
+    require(node.strings("compatible") == ["qcom,usb-ssphy-qmp-dp-combo"]
+            and node.strings("clock-names") == ["aux_clk", "pipe_clk", "pipe_clk_mux",
+                "pipe_clk_ext_src", "ref_clk_src", "ref_clk", "com_aux_clk"]
+            and node.strings("reset-names") == ["global_phy_reset", "phy_reset"]
+            and node.cells("qcom,qmp-phy-reg-offset") == [
+                0x1c14, 0x1f08, 0x1f14, 0x1c40, 0x1c00, 0x1c44,
+                0xffff, 8, 4, 0x1c, 0, 0x10, 0x1e00], "wrong QMP controls")
+    name = "qcom,qmp-phy-init-seq"
+    require(hashlib.sha256(node.properties.get(name, b"")).hexdigest() == QMP_VENDOR,
+            "unreviewed vendor QMP sequence")
+    values = node.cells(name)
+    seq = list(zip(values[::2], values[1::2]))
+    require(len(seq) == len(dict(seq)) == 165 and all(
+        0x1000 <= off < 0x2000 and not off % 4 and val <= 255 for off, val in seq), "invalid QMP data")
+    if reference is not None:
+        require(len(reference) == len(seq) and dict(reference) == dict(seq), "Linux and ROM QMP values differ")
+        return reference == seq
+    return None
 
 
 def manifest(data):
@@ -120,6 +155,9 @@ def fragment(i):
 
 
 def check_overlay(root):
+    for n in root.walk():
+        require(not {"maximum-speed", "qcom,qmp-phy-reg-offset", "qcom,qmp-phy-init-seq", "dr_mode"}
+                .intersection(n.properties), "review overlay USB speed, mode or QMP changes")
     o = Overlay(root)
     require(root.cells("qcom,board-id") == [0x10008, 0], "wrong board")
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
@@ -206,7 +244,7 @@ def check_overlay(root):
     return o
 
 
-def check_base(root, overlay):
+def check_base(root, overlay, qmp=None):
     t = Tree(root)
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
     for label in ("soc", "spmi_bus", "tlmm", "usb0", "apps_smmu", "eusb2_phy0", "usb_qmp_dp_phy",
@@ -241,6 +279,9 @@ def check_base(root, overlay):
                              (ss, "usb3_dp_phy_gdsc-supply", "gcc_usb3_phy_gdsc")):
         t.points(phy, prop, t.symbol(label))
     usb = t.get("/soc/ssusb@a600000/dwc3@a600000")
+    require(usb.strings("maximum-speed") == ["super-speed-plus"] and
+            usb.parent.cells("qcom,core-clk-rate") == [200000000] and
+            usb.parent.cells("qcom,core-clk-rate-hs") == [66666667], "wrong USB speeds or clocks")
     require(usb.parent is t.symbol("usb0") and usb.cells("reg") == [0xa600000, 0xd93c]
             and usb.cells("interrupts") == [0, 133, 4] and usb.cells("iommus")[1:] == [0x40, 0]
             and usb.cells("qcom,iommu-dma-addr-pool") == [0x90000000, 0x60000000]
@@ -261,9 +302,10 @@ def check_base(root, overlay):
                (t.nodes.get(name) is t.symbol("pm_humu_l16") and path != "/fragment@68")
                for name in targets):
             raise ValueError("review overlay of the shared L16B consumer")
+    return check_qmp(ss, qmp)
 
 
-def check(boot, table):
+def check(boot, table, qmp=None):
     selected = []
     count = 0
     for i, tree in enumerate(overlays(table)):
@@ -275,10 +317,10 @@ def check(boot, table):
     require(len(selected) == 1, "expected one NX729J overlay")
     index, tree = selected[0]
     overlay = check_overlay(tree)
-    n = 0
+    n, order = 0, None
     for n, base in enumerate(DT["base_trees"](boot), 1):
         try:
-            check_base(base, overlay)
+            order = check_base(base, overlay, qmp)
         except (Error, ValueError) as exc:
             raise ValueError(f"base DTB {n}: {exc}") from exc
     require(n > 0, "no base DTBs")
@@ -287,6 +329,8 @@ def check(boot, table):
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
                     "rtc6226_uv": 2800000, "shared": "ldob16", "raise_voltage": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
+                    "maximum_speed": "super-speed-plus", "negotiated_mbps": None, "qmp_entries": 165,
+                    "qmp_checked_against_header": qmp is not None, "qmp_same_order": order,
                     "iova_pool": ["0x90000000", "0x60000000"]},
             "dp": {"switch": [90, 91], "port": 0, "max_pixel_khz": 675000, "aux_cfg": AUX.hex()}}
 
@@ -295,6 +339,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("directory")
     p.add_argument("--modules-load")
+    p.add_argument("--qmp-header", help="pinned QcomQmpUsb3.h or the Linux 6.18.66 generated equivalent")
     args = p.parse_args()
     try:
         root = ROM["local_path"](args.directory)
@@ -303,8 +348,14 @@ def main():
         if checked(root / "images", directory=True):
             root /= "images"
         require(all(checked(root / name) for name in ("vendor_boot.img", "dtbo.img")), "missing images")
+        qmp = None
+        if args.qmp_header:
+            path = ROM["local_path"](args.qmp_header)
+            require(checked(path), "expected a local QMP header")
+            with path.open("rb") as stream:
+                qmp = qmp_header(stream.read(8192))
         with (root / "vendor_boot.img").open("rb") as boot, (root / "dtbo.img").open("rb") as table:
-            result = check(boot, table)
+            result = check(boot, table, qmp)
         if args.modules_load:
             path = ROM["local_path"](args.modules_load)
             require(path.name == "modules.load" and checked(path), "expected local modules.load")

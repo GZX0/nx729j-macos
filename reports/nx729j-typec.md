@@ -48,6 +48,10 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 这些路径目前只在[本地寄存器模拟](../tests/nx729j_usb_hub.cpp)中运行。模拟通过已有的 Wire SMMU 测试建立专用映射，并逐次注入读写失败、拔线和归属丢失。真机仍缺少供电、路由、控制器和受限 DMA 的完整授权与接管，未把测试入口暴露给启动参数。不能据此宣称 macOS 已能使用 Hub、键鼠或 U 盘。
 
+### USB3 参数对照
+
+运行 `python scripts/nx729j-io-wiring.py 目录 --qmp-header drivers/QcomDwc3/QcomQmpUsb3.h` 可复查原机 7 份基础树以及覆盖层。在 [Linux 6.18.66](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L2817) 源码上运行原有 gen-qmp-usb3-table.py，生成的表与 [UniXNU 7c13943](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomQmpUsb3.h) 的内容一致。红魔基础树也包含这 165 组不重复的地址和值，顺序不同。基础树指定高速主时钟 200 MHz，USB 2.0 高速档 66,666,667 Hz。表值一致不代表时钟、方向、复位、供电和实际连接速率已验证。
+
 ## DP 与 HDMI 扩展坞选模
 
 覆盖层片段 24 和 36 的 DPTX0 位于 0xae90000，像素时钟上限均为 675000 kHz。两份 AUX_CFG0…9 的值与现有 QMP 表一致。硬件路径为 DP Alt Mode，经带转换芯片的扩展坞才是 HDMI 输出。

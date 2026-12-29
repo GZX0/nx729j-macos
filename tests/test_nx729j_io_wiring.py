@@ -19,6 +19,7 @@ try:
 finally:
     sys.path[:] = saved
 IMAGES = Path(os.environ["NX729J_ADSP_MODEM"]).parent if "NX729J_ADSP_MODEM" in os.environ else None
+QMP = Path(os.environ.get("NX729J_DWC3", ROOT / "drivers/QcomDwc3/QcomDwc3.cpp")).with_name("QcomQmpUsb3.h")
 
 
 def props(*values):
@@ -76,6 +77,22 @@ class Retail(unittest.TestCase):
             result = wire["check"](boot, table)
         self.assertEqual([result[k] for k in ("base_dtbs", "dtbo_count", "nx729j_index")], [7, 29, 14])
         self.assertFalse(result["fan"]["raise_voltage"] or result["runtime_checked"] or result["overlays_applied"])
+        self.assertEqual(result["usb"]["maximum_speed"], "super-speed-plus")
+        self.assertIsNone(result["usb"]["negotiated_mbps"])
+        self.assertIsNone(result["usb"]["qmp_same_order"])
+
+    @unittest.skipUnless(QMP.is_file(), "requires pinned QcomQmpUsb3.h")
+    def test_linux_usb3_parameters(self):
+        header = QMP.read_bytes()
+        qmp = wire["qmp_header"](header)
+        ss = self.base.symbol("usb_qmp_dp_phy")
+        self.assertFalse(wire["check_qmp"](ss, qmp))
+        self.assertEqual(len(qmp), 165)
+        with self.assertRaises(ValueError):
+            wire["qmp_header"](header.replace(b"0x1000", b"0x1004", 1))
+        for altered in (qmp[:-1], qmp[1:] + [qmp[1]], qmp[:-1] + [(qmp[-1][0], qmp[-1][1] ^ 1)]):
+            with self.assertRaises(ValueError):
+                wire["check_qmp"](ss, altered)
 
     def reject(self, node, key, changed, base=False):
         orig = node.properties[key]
@@ -98,6 +115,19 @@ class Retail(unittest.TestCase):
         self.reject(radio, "rtc6226,vdd-supply-voltage", props(2800000, 3312000), True)
         self.reject(radio, "vdd-supply", props(self.base.symbol("L1E").scalar("phandle")), True)
         dwc3 = self.base.get("/soc/ssusb@a600000/dwc3@a600000")
+        self.reject(dwc3, "maximum-speed", b"high-speed\0", True)
+        self.reject(dwc3.parent, "qcom,core-clk-rate", props(66666667), True)
+        ss = self.base.symbol("usb_qmp_dp_phy")
+        self.reject(ss, "qcom,qmp-phy-reg-offset", props(0), True)
+        self.reject(ss, "qcom,qmp-phy-init-seq", props(0x1000, 0), True)
+        self.reject(ss, "clock-names", b"ref_clk\0", True)
+        overlay = self.overlay.get(wire["fragment"](20))
+        overlay.properties["maximum-speed"] = b"high-speed\0"
+        try:
+            with self.assertRaisesRegex(ValueError, "overlay USB"):
+                wire["check_overlay"](self.o)
+        finally:
+            del overlay.properties["maximum-speed"]
         self.reject(dwc3, "iommus", props(self.base.symbol("apps_smmu").scalar("phandle"), 65, 0), True)
         self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
         self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
