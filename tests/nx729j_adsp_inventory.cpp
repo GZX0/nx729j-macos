@@ -8,6 +8,7 @@
 #include "NxWcnRails.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 
 using IOOptionBits = unsigned;

@@ -26,6 +26,7 @@
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
 #include "NxPdc3.h"
@@ -1568,6 +1569,7 @@ struct NxAdspInventory {
             if (!i && !rc && (nx_wcn::checkEntry(db, kCmdDbSize, names[i], nx_wcn::Arc) ||
                 !nx_wcn::uniqueAddress(db, kCmdDbSize, nx_wcn::Arc, resource.address)))
                 rc = QcomRpmhCorrupt;
+            plan.arcAddress[i] = rc ? 0 : resource.address;
         }
         plan.xo = result[0] ? -1 : nx_adsp::Plan::xoOn;
         for (unsigned i = 0; i < 2; ++i) {
@@ -1682,7 +1684,7 @@ extern "C" int nx_battery_bw_text(char *buf, size_t bytes) {
     constexpr Schedule::Client clients[] = {Schedule::Lpass, Schedule::Scm, Schedule::Both};
     for (const auto who : clients) {
         Schedule bw{};
-        const int rc = bw.preview(snapshot.plan, who);
+        const int rc = nx_adsp::Requests::preview(snapshot.plan, who, bw);
         const char *name = who == Schedule::Lpass ? "lpass" : who == Schedule::Scm ? "scm" : "both";
         n = snprintf(buf + pos, bytes - pos, "\n%s rc=%d count=%u domains=%u batches=%u max=%u commit=%02x end=%02x",
                      name, rc, bw.count, bw.domains, bw.batches, bw.maxGroup, bw.commitMask, bw.endMask);

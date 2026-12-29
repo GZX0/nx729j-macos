@@ -226,6 +226,14 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 [SMP2P 处理](../package/QcomSmp2p.c)在启动前只观察状态。遇到非零值后，随后归零也无法覆盖已有证据。启动后固定已公布的 `slave-kernel` 槽位。头部异常、槽位消失或迁移时，暂停处理 GLINK，撤回电池和端口缓存并取消尚未发出的 UCSI 请求。收到原槽位的有效通知后才继续。若异常发生在两轮采样之间，等下一次完整采样。若有电池 GET 或 UCSI 请求在途，相应协议停止，避免误收迟到的回复。单次坏读不会触发 DSP 关机。主机已模拟这些路径，真机仍未启动 DSP。
 
+#### LPASS 与 SCM 的交接
+
+[交接代码](../package/NxAdspRequests.h)按本机 cmd-db 的 ARC、BCM 地址核对请求。现有 `kern.nxbat_bw` 也会在预览时校验分批和响应字段，输出不含地址或载荷。没有读写 TCS。按 [Linux bcm-voter.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/bcm-voter.c#L127-L194)、[tcs.h](https://github.com/gregkh/linux/blob/v6.18.66/include/soc/qcom/tcs.h#L66-L77) 和 [rpmh-rsc.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c#L495-L522)，X 占位 14–27，Y 占位 0–13。即使撤销整组的最后一项也要设置提交位。原厂 DRV2 的 BCM 节点没有覆盖 `qcom,tcs-wait`。按主线默认值，活动批次仅在每个域的尾项通过 MSGID 请求回执。这个标志和控制器的等待掩码是不同字段。
+
+[离线测试](../tests/nx729j_adsp_bandwidth.cpp)使用实机域标签和合成的其他客户请求。两个路径一起申请时，八项分成 3、4、1 条，回执掩码依次为 5、14、1。上电次序为带宽、LCX、LMX、XO。正常交接先撤销 XO、LCX、LMX，再释放带宽，同时保留其他客户的原请求。单次操作只允许增加或减少。只有确认下一批尚未发出、先前各批都已完成并且始终持有同一组资源，才会逆序恢复已完成的批次。触发后失去回执、归属变化或回退失败时停止。
+
+实机没有可核实的 AP 原始请求清单。空闲 TCS、PMIC 聚合输出、固件遗留的命令都不足以重建这个清单。新交接逻辑尚未接入硬件写入，原有高编号域和 PDC6 检查保留。不能把模拟用的空闲值作为实机初值。
+
 #### TCS1 清理和看门狗
 
 [ADSP 电源事务](../package/AdspProbe.cpp)只使用 TCS1。原来的三项只读调查保持原范围，全 1 回读改报未知。实际发起事务前，还要求控制位、等待掩码、命令使能和本槽中断均已清空。核对两条供电请求的地址、数据和命令，再发触发信号。完成时先核对本槽中断、两条命令完成位和掩码，依次撤销触发和活动状态，清除本槽命令和等待掩码，最后仅确认自己的中断。遇到回读失败、其他中断抢占或超时，禁止重用未完成的事务。参见 [Linux RPMh RSC](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c) 和[模拟丢写测试](../tests/nx729j_adsp_power.cpp)。真实硬件的寄存器回读尚未核验。

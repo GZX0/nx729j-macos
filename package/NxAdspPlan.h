@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8550 LPASS and SCM peak-bandwidth requirements, computed on a cmd-db
-// copy. No register addresses, TCS payloads or claims on shared resources.
+// copy. The command addresses belong to cmd-db, not to CPU MMIO.
 #pragma once
 #include "NxWcnRails.h"
 
@@ -35,6 +35,8 @@ struct Plan {
     int xo, vendor[2], maximum[2];
     struct LinkData { int y, vcd; } link[LinkCount];
     nx_wcn::BcmCheck check[LinkCount];
+    uint32_t arcAddress[3]{}; // XO, LCX, LMX
+    uint32_t linkAddress[LinkCount]{};
 
     void rail(unsigned i, const QcomRpmhResource &resource, int index) {
         maximum[i] = index;
@@ -46,6 +48,7 @@ struct Plan {
         using Check = nx_wcn::BcmCheck;
         if (i >= LinkCount) return QcomRpmhArgument;
         link[i] = {-2, -1};
+        linkAddress[i] = 0;
         check[i] = Check::Record;
         QcomRpmhResource resource{};
         const char *name = linkNames[i];
@@ -67,6 +70,7 @@ struct Plan {
             return QcomRpmhCorrupt;
         }
         link[i] = {int(peakY(i, preview.data, UINT32_MAX)), int(preview.data.vcd)};
+        linkAddress[i] = resource.address;
         return rc; // PreviewOnly still fails admission.
     }
 };

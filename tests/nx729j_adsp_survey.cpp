@@ -8,6 +8,7 @@
 #include "NxAdspLayout.h"
 #include "NxAdspPlan.h"
 #include "NxAdspBandwidth.h"
+#include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
 #include "NxPdc3.h"

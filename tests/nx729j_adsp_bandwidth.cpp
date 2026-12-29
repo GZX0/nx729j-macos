@@ -2,7 +2,7 @@
 // Use the production parser on a synthetic, in-memory cmd-db.
 #include <assert.h>
 #include <string.h>
-#include "../package/NxAdspBandwidth.h"
+#include "../package/NxAdspRequests.h"
 
 using namespace nx_adsp;
 using BW = Bandwidth;
@@ -300,7 +300,118 @@ static void proxyChanges(Plan p) {
     assert(change.transition(p, idle, running, other) == BW::Invalid);
 }
 
+static void requests() {
+    using R=Requests;
+    using PC=ProxyChange;
+    using P=R::Packet;
+    constexpr PC::State idle{0,false}, run{BW::Both,true}, dsp{BW::Lpass,true}, scm{BW::Scm,false};
+    Plan p=fixture(true);
+    p.xo=3; p.maximum[0]=7; p.maximum[1]=4;
+    for (unsigned i=0;i<3;++i) p.arcAddress[i]=0x30000+4*i;
+    BW shape{};
+    assert(!R::preview(p,BW::Both,shape) && shape.commitMask==0xf5 && shape.endMask==0xc4);
+    PC::Peers other{};
+    other.xo=0; other.xoActiveOnly=0; other.lcx=3; other.lmx=2;
+    for (auto &v:other.traffic.link) v={0,0};
+    other.traffic.link[MC0]={9,21};
+    for (unsigned i=0;i<11;++i) {
+        auto bad=p;
+        if (i<3) bad.arcAddress[i]=p.arcAddress[(i+1)%3];
+        else bad.linkAddress[i-3]=p.linkAddress[(i-3+1)%LinkCount];
+        R op{};
+        assert(op.prepare(bad,idle,run,other,4)==BW::Invalid && !op.size());
+        if (i>=3) {
+            assert(R::preview(bad,BW::Both,shape)==BW::Invalid);
+            empty(shape);
+        }
+        auto missing=other;
+        if (!i) missing.xoActiveOnly=-1;
+        else if (i==1) missing.lcx=-1;
+        else if (i==2) missing.lmx=-1;
+        else missing.traffic.link[i-3]={};
+        assert(op.prepare(p,run,idle,missing,4)==BW::UnknownBaseline && !op.size());
+    }
+    R wrong{};
+    assert(wrong.prepare(p,dsp,scm,other,4)==BW::Invalid); // no make-and-break shortcut
+    assert(wrong.prepare(p,idle,run,other,1)==BW::TooWide);
+    assert(wrong.prepare(p,idle,run,other,0)==BW::Invalid);
+    assert(wrong.prepare(p,idle,run,other,5)==BW::Invalid);
+    // Observed NX729J groups. Artificial addresses and known AP floors.
+    constexpr unsigned order[]={MC0,SH0,SH1,SN3,SN0,CE0,LP0,ACV};
+    constexpr uint32_t old[]={0x60024015,0x20004001,0x40000000,0,0x60004001,
+                              0x40000000,0x40000000,0x40000000};
+    constexpr uint32_t high[]={0x60027fff,0x20003fff,0x60000001,0x20003fff,0x60003fff,
+                               0x60003fff,0x60003fff,0x60000008};
+    P sent[6]{};
+    for (unsigned direction=0;direction<2;++direction) {
+        R op{};
+        assert(!op.prepare(p,direction?run:idle,direction?idle:run,other,4) && op.size()==6);
+        unsigned n=0, row=0;
+        auto submit=[&](const P &packet,bool undo) {
+            assert(!undo && packet.count && packet.count<=4 && op.outcome()==R::Applying);
+            if (!direction) sent[n]=packet;
+            if ((n<3)==!direction) {
+                const unsigned sizes[]={3,4,1}, replies[]={5,14,1};
+                assert(packet.count==sizes[n%3] && packet.replies==replies[n%3]);
+                for (unsigned i=0;i<packet.count;++i,++row) {
+                    const auto &c=packet.command[i];
+                    assert(c.address==p.linkAddress[order[row]] &&
+                           c.value==(direction?old[row]:high[row]) &&
+                           c.old==(direction?high[row]:old[row]));
+                    assert(c.message()==(packet.replies&(1u<<i)?0x10108u:0x10008u));
+                }
+            } else {
+                constexpr unsigned begin[]={1,2,0}, end[]={0,1,2}, prior[]={0,3,2}, active[]={3,7,4};
+                const auto &c=packet.command[0];
+                const unsigned id=direction?end[n%3]:begin[n%3];
+                assert(packet.count==1 && packet.replies==1 && c.address==p.arcAddress[id] &&
+                       c.value==(direction?prior[id]:active[id]) && c.old==(direction?active[id]:prior[id]));
+            }
+            ++n;
+            return R::Completed;
+        };
+        assert(op.apply([]{return true;},submit)==R::Applied && n==6 && row==8);
+        assert(op.apply([]{return true;},submit)==R::Applied && n==6);
+        assert(op.prepare(p,run,idle,other,4)==BW::Invalid);
+    }
+    for (unsigned fault=0;fault<6;++fault) {
+        for (unsigned mode=0;mode<4;++mode) {
+            R op{};
+            assert(!op.prepare(p,idle,run,other,4));
+            unsigned sends=0, undos=0;
+            bool lease=true;
+            auto submit=[&](const P &packet,bool undo) {
+                if (!undo) {
+                    if (sends++!=fault) return R::Completed;
+                    if (mode==2) lease=false;
+                    return mode==1?R::Uncertain:mode==2?R::Completed:R::NotQueued;
+                }
+                assert(undos<fault);
+                const P &source=sent[fault-1-undos++];
+                assert(packet.count==source.count && packet.replies==source.replies);
+                for (unsigned i=0;i<packet.count;++i) {
+                    const auto &c=packet.command[i],&s=source.command[i];
+                    assert(c.address==s.address && c.message()==s.message() && c.old==s.value && c.value==s.old);
+                }
+                return mode==3?R::Uncertain:R::Completed;
+            };
+            const auto outcome=op.apply([&]{return lease;},submit);
+            assert(sends==fault+1);
+            if (mode==1 || mode==2) assert(outcome==R::Retain && !undos);
+            else if (!fault) assert(outcome==R::Unchanged && !undos);
+            else if (mode==3) assert(outcome==R::Retain && undos==1);
+            else assert(outcome==R::RolledBack && undos==fault);
+            assert(op.apply([]{return true;},submit)==outcome && sends==fault+1);
+        }
+    }
+    other.xoActiveOnly=3; other.lcx=7; other.lmx=4;
+    R held{};
+    assert(!held.prepare(p,idle,run,other,4) && held.size()==3);
+    assert(held.apply([]{return false;},[](const P &,bool){ assert(false); return R::Completed; })==R::Unchanged);
+}
+
 int main() {
+    requests();
     const auto p = fixture();
     layouts(p);
     sparseLabels(p);
