@@ -24,17 +24,18 @@ class Dwc3(unittest.TestCase):
         src = generate(DWC3.read_text(encoding="utf-8"))
         for word in ("nx_usb_claim_resources", "0xf100000", "0xa80000", "retimerWrite", "selectUtmiClock",
                      "superSpeedInit", "forceHostThread", "usb-host", "gSmmu", "gXhciRegs", "enterHost(", "powerRails",
-                     "qcom_rpmh_active_request", "smmuIdentity", "followOrientation"):
+                     "qcom_rpmh_active_request", "smmuIdentity", "followOrientation", "qmpInit(false)"):
             self.assertTrue(word not in src, word)
         for word in ("return bringUp(nullptr);", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
                      "OSDefineMetaClassAndStructors(QcomDwc3Xhci",
-                     "if (read(0x700) & 7u) return kIOReturnError;",
+                     "if (read(0x700) & 7u) return kIOReturnError;", "nx_qmp::start(bus,grant,kQmpUsb3Init)",
                      "if (!sm8550_gcc_update32(gGcc.va + 0x3906c",
                      "!sm8550_gcc_update32(gGcc.va + 0x39068",
                      "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))"):
             self.assertTrue(word in src, word)
 
-    @unittest.skipUnless(DWC3.is_file() and CXX, "requires QcomDwc3 and a C++17 compiler")
+    @unittest.skipUnless(DWC3.is_file() and DWC3.with_name("QcomQmpUsb3.h").is_file() and CXX,
+                         "requires QcomDwc3 with its QMP table and a C++17 compiler")
     def test_generated_controller(self):
         src = generate(DWC3.read_text(encoding="utf-8"))
 
@@ -45,12 +46,13 @@ class Dwc3(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             code = Path(folder) / "Controller.inc"
             code.write_text("\n".join(function(k) for k in (
-                "bool gdsc(", "bool repeater(", "bool bringUp(", "void wantRole(",
+                "bool gdsc(", "bool repeater(", "bool qmpInit(", "bool bringUp(", "void wantRole(",
                 "void cableChanged()")), encoding="utf-8")
             cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
             exe = Path(folder) / ("usb.exe" if os.name == "nt" else "usb")
             subprocess.run([*cc, "-std=c++17", "-Wall", "-Wextra", "-Werror",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder, "-I", ROOT / "package",
+                            "-I", DWC3.parent,
                             ROOT / "tests/nx729j_dwc3.cpp", "-o", exe], check=True,
                            cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
             subprocess.run([exe], check=True, cwd=folder, timeout=10)

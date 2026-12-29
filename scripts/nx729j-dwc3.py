@@ -10,6 +10,7 @@ import sys
 
 
 SOURCE = "6b529ff9afe703a7d0cec17c1bc13f4e8e6e5f624def0b330b4f033c61f2609f"
+QMP = "5df10871c8e3ce90d3c38c2e54d6624630452ef510729d9548a49bbfd8ac67d3"
 
 
 def peripheral(src):
@@ -45,10 +46,11 @@ constexpr uint32_t kIrq = 133 + 32;
             'extern "C" void qcom_dwc3_diag(bool) {}\n')
     # An optional weak_import would still need to resolve at static link.
     # No boot argument may synthesize board ownership.
-    replace("bool bringUp() {", "bool bringUp(bool (*claimResources)()) {")
+    replace("bool bringUp() {", "bool bringUp(bool (*claimResources)(nx_qmp::Grant &)) {")
     replace("return bringUp();", "return bringUp(nullptr);")
     replace("    if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();",
-            "    if (!claimResources || !claimResources()) {stage(-18); return false;}")
+            "    nx_qmp::Grant grant{};\n"
+            "    if (!claimResources || !claimResources(grant) || !grant.device()) {stage(-18); return false;}")
     section("    stage(2);", "    stage(3);")
     section("    stage(5);", "    stage(6);")
     # These SM8550 domains use POLL_CFG_GDSCR. Do not accept the down bit
@@ -56,19 +58,61 @@ constexpr uint32_t kIrq = 133 + 32;
     replace("waitBits(reg, 0x80000000u, 0x80000000u, 100)",
             "waitBits(reg + 1, 3u << 15, 2u << 15, 100)")
     replace("native_usb_stats[statIndex] = *reg;", "native_usb_stats[statIndex] = reg[1];")
-    section("    sm8550_gcc_update32(gGcc.va + 0x3906c", "    wr(kQmpComPower", """\
-    if (!sm8550_gcc_update32(gGcc.va + 0x3906c / 4, 3u, 0) ||
-        !sm8550_gcc_update32(gGcc.va + 0x39068 / 4, 0, 1u)) return false;
+    # Cold, exclusive QMP ownership is separate from a cable notification.
+    # Use the verified insertion's orientation, not the tablet's GPIO11
+    # direction or a fixed CC1. Never reset a live DP client.
+    section("// QMP USB3/DP combo PHY", "// The USB 3 path,", """\
+// QMP USB3/DP combo PHY on the NX729J, no I2C retimer.
+bool qmpInit(const nx_qmp::Grant &grant) {
+    if (!grant.valid()) return false;
+    if (!gQmpPhy.va && !mapRegion(gQmpPhy, 0x088e8000, 0x3000)) return false;
+    auto reset = [&](unsigned off, uint32_t value) {
+        volatile uint32_t *reg = gGcc.va + off/4;
+        return grant.valid() && sm8550_gcc_update32(reg, 1u, value) &&
+               grant.valid() && (*reg & 1u)==value;
+    };
+    if (!reset(0x50000,1) || !reset(0x50008,1)) return false;
+    IODelay(20);
+    if (!reset(0x50000,0) || !reset(0x50008,0) ||
+        !grant.valid() || !rcg(0x39070,0) || !grant.valid() || !branch(0x39060) ||
+        !grant.valid() || !branch(0x39064)) return false;
+    struct QmpBus {
+        const nx_qmp::Grant &grant;
+        bool read(unsigned reg, uint32_t &v) {
+            if (reg>=0x2000 || (reg&3)) return false;
+            v=gQmpPhy.va[reg/4]; return true;
+        }
+        bool write(unsigned reg, uint32_t v) {
+            if (reg>=0x2000 || (reg&3)) return false;
+            gQmpPhy.va[reg/4]=v; barrier(); return true;
+        }
+        bool pipe() {
+            if (!sm8550_gcc_update32(gGcc.va + 0x3906c / 4, 3u, 0) ||
+                !grant.valid() || (gGcc.va[0x3906c/4]&3u) ||
+                !sm8550_gcc_update32(gGcc.va + 0x39068 / 4, 0, 1u)) return false;
+            return grant.valid() && (gGcc.va[0x39068/4]&1u);
+        }
+        bool pipeReady() {
+            if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100)) return false;
+            return grant.valid() && (gGcc.va[0x39068/4]&1u);
+        }
+        void delayUs(unsigned us) {IODelay(us);}
+    } bus{grant};
+    const auto state=nx_qmp::start(bus,grant,kQmpUsb3Init);
+    native_usb_stats[33]=state.pcs;
+    return state.result==nx_qmp::Result::Ready;
+}
 """)
-    replace("    native_usb_stats[33] = rd(kQmpStatus);", """\
-    native_usb_stats[33] = rd(kQmpStatus);
-    if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100)) return false;""")
     # No PS5169, no I2C on GPIO28/29, no GPIO7 reset or GPIO11 direction.
     section("// dwc3_qcom_select_utmi_clk", "void vbusOverride(")
     section("// PS5169 retimer on", "// QMP USB3/DP combo PHY")
     section("// The USB 3 path,", "}  // namespace")
     section("    gSuperSpeed = superSpeedInit();", "    stage(8);",
-            "    if (!qmpInit(false)) {stage(-7); return false;}\n")
+            "    if (!grant.device() || !qmpInit(grant) || !grant.device()) {stage(-7); return false;}\n")
+    replace("    if (!gdsc(0x50018, 6)", "    if (!grant.device() || !gdsc(0x50018, 6)")
+    replace("    if (!clocksAndResets())", "    if (!grant.device() || !clocksAndResets())")
+    replace("    if (!repeater(true, false))", "    if (!grant.device() || !repeater(true, false))")
+    replace("    phyInit();", "    if (!grant.device()) {stage(-18); return false;}\n    phyInit();")
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;
@@ -92,7 +136,7 @@ constexpr uint32_t kIrq = 133 + 32;
     if (!mapRegion(core, 0xc400000, 0x3000)) return false;
     if (!mapRegion(cnfg, 0xc42d000, 0x2000)) {core.map->release(); return false;}""")
     replace('#include "QcomEusb2Phy.h"',
-            '#include "QcomEusb2Phy.h"\n#include "NxUsbObserver.h"\n#include "NxEusb2.h"')
+            '#include "QcomEusb2Phy.h"\n#include "NxUsbObserver.h"\n#include "NxEusb2.h"\n#include "NxQmp.h"')
     # Request just the selected APID from IOKit. In particular do not
     # request the whole writable channel bank up to the selected page.
     replace("s.obs + (0x20u * (uint32_t)s.apid) / 4", "s.obs")
@@ -159,4 +203,7 @@ if __name__ == "__main__":
     src, dst = map(Path, sys.argv[1:])
     if src.resolve() == dst.resolve() or dst.name != "QcomDwc3.cpp":
         raise SystemExit("expected a separate QcomDwc3.cpp build copy")
+    table = src.with_name("QcomQmpUsb3.h").read_bytes().replace(b"\r\n", b"\n")
+    if hashlib.sha256(table).hexdigest() != QMP:
+        raise SystemExit("QMP table changed. Recheck against the board and Linux before use.")
     dst.write_bytes(peripheral(src.read_text(encoding="utf-8")).encode())

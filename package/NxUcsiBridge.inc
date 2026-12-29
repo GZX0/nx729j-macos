@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
-#include "NxDpRoute.h"
+#include "NxQmp.h"
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
 using NxInputView = nx_battery::UsbInput::View;
@@ -94,8 +94,11 @@ extern "C" int nx_altmode_text(char *buf, size_t bytes) {
     const int n = a.format(buf, bytes, now, snprintf);
     if (n<=0 || !a.fresh(now)) return n;
     const auto target = nx_dp_switch::Target::select(a,pan,port,pending,now);
-    const int more = snprintf(buf+n, bytes-size_t(n), " aux_target=%s gate=%s gen=%u applied=0",
-                              nx_dp_switch::name(target.path),target.reason,target.generation);
+    const auto route = nx_qmp::Route::select(a,pan,port,pending,now);
+    const int more = snprintf(buf+n, bytes-size_t(n),
+                              " aux_target=%s gate=%s gen=%u qmp_plan=%s usb_data=%s qmp_gen=%u applied=0",
+                              nx_dp_switch::name(target.path),target.reason,target.generation,
+                              route.name(),route.role(),route.generation);
     if (more<=0 || size_t(more)>=bytes-size_t(n)) { buf[0]=0; return 0; }
     return n+more;
 }

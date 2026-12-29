@@ -52,6 +52,21 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 运行 `python scripts/nx729j-io-wiring.py 目录 --qmp-header drivers/QcomDwc3/QcomQmpUsb3.h` 可复查原机 7 份基础树以及覆盖层。在 [Linux 6.18.66](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L2817) 源码上运行原有 gen-qmp-usb3-table.py，生成的表与 [UniXNU 7c13943](https://github.com/UniXNU/QcomDwc3/blob/7c13943a757cd5e0234b51e13b159c858de6b57b/QcomQmpUsb3.h) 的内容一致。红魔基础树也包含这 165 组不重复的地址和值，顺序不同。基础树指定高速主时钟 200 MHz，USB 2.0 高速档 66,666,667 Hz。表值一致不代表时钟、方向、复位、供电和实际连接速率已验证。
 
+### QMP 线路交接
+
+新的 [NxQmp.h](../package/NxQmp.h) 对照 Linux 的 [公共复位和选路](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L3606) 与 [USB3 启动顺序](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-qmp-combo.c#L3798)。按引脚分配决定可用线路，状态上报与授权分离。
+
+| 端口通知 | `qmp_plan` | 可分配的高速通道 | USB 2.0 根端口 |
+| --- | --- | --- | --- |
+| 仅 USB | usb3 | USB 3.x | 独立 |
+| DP D/F | usb3-dp2 | 两条 DP 加一对 USB 3.x 收发线 | 独立 |
+| DP C/E | dp4 | 四条 DP，保持 USB 3 PHY 复位 | 独立 |
+| 无有效确认或快照过期 | none | 不切换 | 不凭旧角色探测 |
+
+`kern.nxalt` 增加 `qmp_plan`、`usb_data` 和 `qmp_gen`。只有已确认 PAN 通知及此后取得的有效 UCSI 才可产生预期配置。仍需和同次插入的 PM8550B 状态、实际电压、保护状态和硬件所有权核对。USB 3 探测需独立授权，四通道 DP 不允许探测高速对。仅提供视频的适配器不会被当成 USB Hub。
+
+原 DWC3 设备路径固定正插且在 SerDes 参数之前选择 PIPE。红魔副本改为使用本次方向，先写 48 项 SerDes，再启用 PIPE，随后写 TX、RX、PCS，最多等 10 ms 并重读方向。已在主机测试两种方向和三种通道分配。编译前会核对表文件。设备路径仍保留 `bringUp(nullptr)`，无实际资源持有者时不写硬件。此处没有改变 macOS 的设备模式速度，也没有启用旧平板的主机或外屏驱动。
+
 ## DP 与 HDMI 扩展坞选模
 
 覆盖层片段 24 和 36 的 DPTX0 位于 0xae90000，像素时钟上限均为 675000 kHz。两份 AUX_CFG0…9 的值与现有 QMP 表一致。硬件路径为 DP Alt Mode，经带转换芯片的扩展坞才是 HDMI 输出。

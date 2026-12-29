@@ -5,6 +5,7 @@
 #include "NxUsbObserver.h"
 #include "NxUsbSense.h"
 #include "NxEusb2.h"
+#include "NxQmp.h"
 
 namespace nx_port_live {
 // PM8550B on the NX729J. Only a fact about the repeater's current
@@ -33,6 +34,13 @@ struct Status {
     Repeater repeater{};
     bool ucsiValid = false;
     uint32_t ucsi = 0;
+    uint32_t generation = 0;
+    nx_qmp::Contact contact() const {
+        if (!ucsiValid || !generation || state!=2 || attach!=Attached ||
+            raw.model!=nx_usb::sense_detail::model || raw.kind!=nx_usb::sense_detail::typeC ||
+            raw.misc>255 || raw.sink>255 || raw.sm>255) return {};
+        return {generation,ucsi,uint8_t(raw.misc),uint8_t(raw.sink),src,uint8_t(raw.sm),true};
+    }
     nx_usb::SenseMismatch mismatch{};
     int failedApid = -1;
     uint32_t failedPpid = 0, failedStatus = 0;
@@ -225,6 +233,7 @@ inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer) {
 // A PD power role alone cannot determine a data role. Even a UCSI host
 // role does not establish that the xHCI stack has enumerated a device.
 inline void link(Status &r, bool valid, uint32_t ucsi, bool dpActive) {
+    r.generation = 0;
     r.ucsiValid = valid;
     r.ucsi = valid ? ucsi : 0;
     r.dp = dpActive ? "active" : "inactive"; // local driver only, not sink presence
@@ -255,8 +264,9 @@ inline Status connectedSample(Connection connection, Sample take, bool dpActive)
     uint32_t gen = 0, state = 0, gen2 = 0, state2 = 0;
     const bool before = connection(&gen, &state);
     Status r = take();
-    const bool valid = before && connection(&gen2, &state2) && gen == gen2 && state == state2;
+    const bool valid = before && gen && connection(&gen2, &state2) && gen == gen2 && state == state2;
     link(r, valid, state, dpActive);
+    if (valid) r.generation=gen;
     return r;
 }
 

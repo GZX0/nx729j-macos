@@ -94,6 +94,14 @@ void partners() {
             return !(fault == 3 && !sampled) && !(fault == 4 && sampled);
         }, [&] { sampled = true; return decode(pc); }, false);
         assert(sampled && role.ucsiValid == !fault && is(role.data, fault ? "unknown" : "host"));
+        assert(role.contact().valid==!fault && role.contact().generation==(fault?0u:99u));
+        if (!fault) {
+            const nx_qmp::Route route{nx_qmp::Mode::Usb3,nx_qmp::Data::Host,false,false,1,99,role.ucsi};
+            assert(role.contact().matches(route));
+            auto old=role;
+            link(old,true,role.ucsi,false);
+            assert(!old.contact().valid);
+        }
     }
 }
 

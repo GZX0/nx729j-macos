@@ -18,6 +18,10 @@ struct Bus : WireIo {
     uint32_t regs[0x8000/4]{};
     Area mem{data};
     Config cfg{};
+    // Supplied by a PD dock with a two-lane DP allocation. The phone
+    // remains a data host despite being the power sink.
+    nx_qmp::Route path{nx_qmp::Mode::Usb3Dp2,nx_qmp::Data::Host,true,false,7,11,0x406b0000};
+    nx_qmp::Contact cc{11,0x406b0000,0xab,2,0,0x39,true};
     Fault fault;
     unsigned selected, companion, speed, root, stride, requestedPads;
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
@@ -59,10 +63,10 @@ struct Bus : WireIo {
                c.ttbr0==cfg.ttbr0 && c.dataPa==cfg.dataPa && at(0x804)==0x80000040 &&
                at(0xc04)==2 && at(cb)==0xc01027 && !at(cb+0x58);
     }
-    bool current(uint32_t gen,Link link) {
+    bool current(const nx_qmp::Route &r,Link link) {
         assert(lease);
         if (++epochs==goneAt) cable=false;
-        return cable && gen==11 && (link==Link::Usb3)==usb3;
+        return cable && r==path && (link==Link::Usb3)==usb3;
     }
     void delayUs(unsigned us) {
         assert(lease && us && us<=10000);
@@ -187,7 +191,7 @@ struct Bus : WireIo {
         return !drop;
     }
     Report run() {
-        Probe probe(*this,window,cfg,11,usb3?Link::Usb3:Link::Usb2);
+        Probe probe(*this,window,cfg,path,cc,usb3?Link::Usb3:Link::Usb2);
         const Report r=probe.run();
         const unsigned before=nread+nwrite;
         assert(!probe.run().touched && before==nread+nwrite);
@@ -234,6 +238,29 @@ static void faults(unsigned id) {
     }
     Bus good(ok,id);
     assert(good.run().result==Result::Hub);
+    {
+        Bus b(ok,id);
+        b.path.mode=nx_qmp::Mode::Dp4;
+        assert(b.run().result==(id==3?Result::Hub:Result::Refused));
+        if (id!=3) assert(!b.nwrite && !b.nread);
+    }
+    {
+        Bus b(ok,id);
+        b.path={nx_qmp::Mode::Usb3,nx_qmp::Data::Host,false,true,4,33,0x40390000};
+        b.cc={33,0x40390000,0x69,0,8,0x20,true};
+        assert(b.run().result==Result::Hub);
+    }
+    for (unsigned n=0;n<7;++n) {
+        Bus b(ok,id);
+        if (n==0) ++b.cc.generation;
+        if (n==1) b.path.event=0;
+        if (n==2) b.cc.misc^=2;
+        if (n==3) b.path.source=true;
+        if (n==4) b.cc.misc|=4;
+        if (n==5) b.path.data=nx_qmp::Data::Device;
+        if (n==6) b.cc.valid=false;
+        assert(b.run().result==Result::Refused && !b.nread && !b.nwrite);
+    }
     for (unsigned i=1;i<=good.nread;++i) {
         Bus b(ok,id); b.badRead=i;
         assert(b.run().result!=Result::Hub);

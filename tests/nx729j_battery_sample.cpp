@@ -588,6 +588,7 @@ static void subscriptions() {
         check("pan=listening wait=0 notices=2 confirmed=2 err=0");
         int n=nx_altmode_text(aux,sizeof aux);
         assert(n>0 && strstr(aux,"aux_target=isolated gate=no-dp") && !guard.held);
+        assert(strstr(aux,"qmp_plan=none usb_data=none qmp_gen=0 applied=0"));
         assert(!nx_altmode_text(aux,size_t(n)) && !aux[0]);
         if(fault==4) {
             nxBatteryInterrupted();

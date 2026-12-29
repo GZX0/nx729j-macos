@@ -4,6 +4,7 @@
 // This object is intentionally independent of the gadget and AppleUSBXHCI.
 #pragma once
 #include "NxXhci.h"
+#include "NxQmp.h"
 
 namespace nx_usb::xhci {
 enum class Result {
@@ -22,7 +23,7 @@ struct Report {
 // context and dedicated coherent pages for this entire lease. It excludes
 // gadget, AppleUSBXHCI, competing host users, PHY gating and automatic
 // suspend. The controller must enter freshly reset, halted, in host mode.
-// current(epoch,link) revalidates the live UCSI insertion, port route, PHY,
+// current(route,link) revalidates the live UCSI insertion, port route, PHY,
 // voltage and independent physical power grant. USB3 additionally requires
 // QMP+PIPE and USB lane ownership. Loss revokes all operations
 // except stopping our own controller. No callback may sleep under an MMIO
@@ -34,7 +35,8 @@ class Probe {
     Bus &io;
     dma::Window w;
     dma::Config plan;
-    uint32_t epoch;
+    nx_qmp::Route route;
+    nx_qmp::Contact contact;
     Link link;
     Area mem;
     Caps caps{};
@@ -44,7 +46,7 @@ class Probe {
 
     bool fail(Result why) { r.result=why; return false; }
     bool owned() { return io.owned(w,plan); }
-    bool live() { return (owned() && io.current(epoch,link) && owned()) || fail(Result::Changed); }
+    bool live() { return (owned() && io.current(route,link) && owned()) || fail(Result::Changed); }
     bool get(unsigned reg, uint32_t &word) {
         if (!live()) return false;
         if (!region(reg,4) || !io.load32(reg,word) || word==UINT32_MAX) return fail(Result::Access);
@@ -232,10 +234,12 @@ class Probe {
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
-        if (!epoch || !plan.generation || (link!=Link::Usb2 && link!=Link::Usb3) ||
+        if (!contact.matches(route) || route.data!=nx_qmp::Data::Host ||
+            (link==Link::Usb3 && !route.usb3()) ||
+            !plan.generation || (link!=Link::Usb2 && link!=Link::Usb3) ||
             plan.tcr!=0x803020 || plan.tcr2!=0x38001 || plan.mair!=0xff44 ||
             plan.sctlr!=0xc01027 || plan.cbar!=0x1f300 || plan.cba2r!=1 ||
-            !owned() || !io.current(epoch,link) ||
+            !owned() || !io.current(route,link) ||
             !dma::detail::walkWireTables(io,w,plan,plan.ttbr0) || !owned()) return false;
         r.step=Step::Capabilities;
         r.result=Result::Geometry;
@@ -280,8 +284,9 @@ class Probe {
         return false;
     }
 public:
-    Probe(Bus &b, dma::Window area, const dma::Config &cfg, uint32_t insertion, Link kind)
-        : io(b), w(area), plan(cfg), epoch(insertion), link(kind), mem{area.data} {}
+    Probe(Bus &b, dma::Window area, const dma::Config &cfg, const nx_qmp::Route &expected,
+          const nx_qmp::Contact &cc, Link kind)
+        : io(b), w(area), plan(cfg), route(expected), contact(cc), link(kind), mem{area.data} {}
     Probe(const Probe &)=delete;
     Probe &operator=(const Probe &)=delete;
     Report run() {
