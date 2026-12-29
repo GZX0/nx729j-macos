@@ -59,6 +59,13 @@ static int (*nx_accessory_status)(char *, unsigned);
 static int (*nx_dp_switch_status)(char *, unsigned);
 static int (*nx_buses_status)(char *, unsigned);
 static int (*nx_adc_status)(char *, unsigned);
+static int (*nx_soc_status)(char *, unsigned);
+static unsigned socReads;
+static int soc(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++socReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"SOC",3); return 3;
+}
 static unsigned adcReads;
 static int adc(char *s,unsigned cap) {
     assert(!uid && cap==512); ++adcReads;
@@ -268,8 +275,22 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=15;
+    value=16;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=15;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_soc_status=soc;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxsoc,&read)==ENOENT && !socReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !socReads && run(nxsoc,&write)==EPERM);
+    assert(!run(nxprobe,&write) && socReads==1 && !adcReads && !portReads);
+    uid=501;
+    assert(!run(nxsoc,&read) && !strcmp(output,"SOC") && socReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxsoc,&read)==ENOENT && socReads==2);
+    shortReport=0;
     value=14;
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
     nx_adc_status=adc;

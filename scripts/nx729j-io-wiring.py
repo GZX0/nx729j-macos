@@ -609,24 +609,34 @@ def thermal_routes(t, overlay):
 
 
 def sensor_routes(t, overlay):
+    smem_path, area_path = "/soc/qcom,smem", "/reserved-memory/smem_region@81d00000"
+    lock_path, syscon_path = "/soc/hwlock", "/soc/syscon@1f40000"
+    smem, area = t.get(smem_path), t.get(area_path)
+    lock, syscon = t.get(lock_path), t.get(syscon_path)
+    require(smem.strings("compatible") == ["qcom,smem"] and
+            smem.cells("memory-region") == [area.scalar("phandle")] and
+            area.cells("reg") == [0, 0x81d00000, 0, 0x200000] and
+            area.properties.get("no-map") == b"" and "reusable" not in area.properties and
+            smem.cells("hwlocks") == [lock.scalar("phandle"), 3] and
+            lock.strings("compatible") == ["qcom,tcsr-mutex"] and lock.cells("#hwlock-cells") == [1] and
+            lock.cells("syscon") == [syscon.scalar("phandle"), 0, 0x1000] and
+            syscon.strings("compatible") == ["syscon"] and syscon.cells("reg") == [0x1f40000, 0x20000],
+            "review SMEM reservation and ownership")
     rpc = t.get("/soc/qcom,msm_fastrpc")
     channel = t.get("/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg")
     require("qcom,fastrpc-adsp-sensors-pdr" in rpc.properties and
             channel.strings("qcom,glink-channels") == ["fastrpcglink-apps-dsp"] and
             channel.cells("qcom,intents") == [100, 64], "review ADSP sensor domain")
     handle = t.symbol("apps_smmu").scalar("phandle")
-    nodes = [rpc, channel]
     for i in range(5):
         cb = t.get(f"/soc/qcom,msm_fastrpc/qcom,msm_fastrpc_compute_cb{10+i}")
         require(cb.strings("label") == ["adsprpc-smd"] and
                 cb.cells("iommus") == [handle, 0x1003+i, 0x80, handle, 0x1063+i, 0] and
                 cb.cells("qcom,iommu-dma-addr-pool") == [0x60000000, 0x98000000] and
                 "dma-coherent" in cb.properties, "review ADSP FastRPC context")
-        nodes.append(cb)
-    for (_, key, _), label in overlay.refs.items():
-        if key == "target" and any(any(t.nodes.get(p) is node for node in nodes)
-                                   for p in t.get("/__symbols__").strings(label)):
-            raise ValueError("review sensor FastRPC override")
+    unmodified_routes(t, overlay, [smem_path, area_path, lock_path, syscon_path,
+                                   "/soc/qcom,msm_fastrpc",
+                                   "/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg"])
 
 
 def check_base(root, overlay, qmp=None):
@@ -761,6 +771,7 @@ def check(boot, table, qmp=None):
             "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
                     "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False,
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
+            "socinfo": {"smem_base": "0x81d00000", "bytes": 0x200000, "hwlock": 3, "sampled": False},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},
             "thermistors": {"sdam": ["090", "091"], "hw_settle_us": 200, "hardware_sampled": False,

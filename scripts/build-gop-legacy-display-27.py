@@ -1211,7 +1211,7 @@ if MACOS:
                                         'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxAltMode.h', 'NxAltNotify.h',
                                         'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc', 'NxSensorRequest.h',
                                         'NxUcsi.h', 'NxUcsiBridge.inc', 'NxUsbInput.h', 'NxAdspWatchdog.h',
-                                        'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc', 'NxPdc3.h',
+                                        'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc', 'NxPdc3.h', 'NxSocInfo.h',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

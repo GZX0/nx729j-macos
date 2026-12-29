@@ -978,6 +978,7 @@ extern int nx_bt_audit_snapshot(char *, unsigned) __attribute__((weak_import));
 extern int nx_accessory_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_buses_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_adc_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_soc_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_dp_switch_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_submit(void) __attribute__((weak_import));

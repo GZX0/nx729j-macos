@@ -94,6 +94,18 @@ class Retail(unittest.TestCase):
             "xo-therm": "044", "skin-msm-therm": "144", "cam-flash-therm": "145", "wlan-therm": "146",
             "pa-therm-1": "147", "rear-tof-therm": "148", "usb-therm": "747", "wls-therm": "749"})
         self.assertFalse(result["thermistors"]["hardware_sampled"])
+        self.assertEqual(result["socinfo"], {"smem_base": "0x81d00000", "bytes": 0x200000,
+                                             "hwlock": 3, "sampled": False})
+
+    def test_socinfo_reservation(self):
+        smem = self.base.get("/soc/qcom,smem")
+        area = self.base.get("/reserved-memory/smem_region@81d00000")
+        self.reject(area, "reg", props(0, 0x81d00000, 0, 0x201000), True)
+        self.reject(area, "no-map", props(1), True)
+        self.reject(smem, "memory-region", props(0), True)
+        self.reject(smem, "hwlocks", props(*smem.cells("hwlocks")[:1], 2), True)
+        self.reject(self.base.get("/soc/hwlock"), "syscon", props(0, 0, 0x1000), True)
+        self.reject(self.base.get("/soc/syscon@1f40000"), "reg", props(0x1f41000, 0x20000), True)
 
     def test_thermistor_mux(self):
         frag = wire["fragment"]

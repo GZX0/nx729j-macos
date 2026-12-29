@@ -662,6 +662,20 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "game")
 
+    def test_socinfo_only_reads_cached_platform(self):
+        row = b"SOC fmt=19 id=519 rev=2.0 hw=8 ver=65536 sub=0 mtp=1 applied=0"
+        self.check_cache("soc", "/usr/sbin/sysctl -n kern.nxsoc", row)
+        for other in (row.replace(b"519", b"536").replace(b"2.0", b"1.0"),
+                      row.replace(b"hw=8", b"hw=11").replace(b"mtp=1", b"mtp=0")):
+            self.assertEqual(live["hardware_report"](other+b"\n", "soc"), other.decode())
+        for bad in (row+b"\nprivate", row+b"\n\n", row.replace(b"hw=8", b"hw=11"),
+                    row.replace(b"=19", b"=5"), row.replace(b"=19", b"=20"), row.replace(b"2.0", b"2.1"),
+                    row.replace(b"=519", b"=0519"), row.replace(b"mtp=1", b"mtp=0"), row[:-1]+b"1",
+                    row.replace(b"519", b"4294967296").replace(b"mtp=1", b"mtp=0"),
+                    row.replace(b"2.0", b"65536.0").replace(b"mtp=1", b"mtp=0")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](bad, "soc")
+
     def test_adc_only_observes_status(self):
         row = (b"ADC st=2 pmk=514a sdam=2e07 owner=5 bank0=01/00/00/00/00/00 "
                b"bank1=00/01/86/01/00/00 flags=0/f applied=0")

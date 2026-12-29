@@ -72,6 +72,7 @@ HARDWARE_QUERIES = {
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
     "adc": "/usr/sbin/sysctl -n kern.nxadc",
+    "soc": "/usr/sbin/sysctl -n kern.nxsoc",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -840,6 +841,18 @@ def hardware_report(data, mode):
         return _charge_report(data)
     if mode == "adc":
         return _adc_report(data)
+    if mode == "soc":
+        error = "Unexpected socinfo report. Raw output withheld."
+        m = len(data) <= 144 and re.fullmatch(
+            rb"SOC fmt=(\d+) id=(\d+) rev=(\d+)\.(\d+) hw=(\d+) ver=(\d+) sub=(\d+) mtp=([01]) applied=0\n?", data)
+        if not m or any(len(v)>10 or (len(v)>1 and v.startswith(b"0")) for v in m.groups()):
+            raise ValueError(error)
+        fmt, chip, major, minor, hw, ver, sub, mtp = map(int, m.groups())
+        candidate = chip in (519, 536) and major in (1, 2) and (minor, hw, ver, sub) == (0, 8, 65536, 0)
+        if (not 6 <= fmt <= 19 or max(chip, hw, ver, sub)>0xffffffff or max(major, minor)>65535
+                or bool(mtp) != candidate):
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
     if mode == "pdc":
         # Only a visible, inactive and unregistered Group 1 SPI. Boot
         # affinity and edge configuration are independent observations.

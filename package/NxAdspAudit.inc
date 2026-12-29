@@ -10,12 +10,9 @@ struct NxAuditLease {
 static_assert(nx_adsp::IrqSurvey::ids[0] == 32 + kSpiRsc && nx_adsp::IrqSurvey::ids[1] == 32 + kSpiIpcc,
               "NX729J IRQ plan must match the ADSP driver");
 
-static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
-    if (!text || size < 2) return -EINVAL;
-    text[0] = 0;
-    NxAuditLease guard;
+static int nxAuditGate(const NxAuditLease &guard, unsigned &gate) {
     if (!guard.acquired || native_adsp_stats[0]) return -EBUSY;
-    const unsigned gate = __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE);
+    gate = __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE);
     if (gate > 1) return -EBUSY;
     if (gate == 1) {
         if (!nx_online::allowed()) return -ENOTSUP;
@@ -32,7 +29,49 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
                 value[0] != arg.value || value[1]) return -ENOTSUP;
         }
     }
-    if (!nx_touch_supply_ready()) return -EBUSY;
+    return nx_touch_supply_ready() ? 0 : -EBUSY;
+}
+
+extern "C" int nx_soc_status(char *text, unsigned size) {
+    static_assert(kSmem == 0x81d00000 && kSmemSize == nx_soc::bytes, "NX729J SMEM layout");
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    NxAuditLease guard;
+    unsigned gate = 0;
+    if (const int rc = nxAuditGate(guard, gate)) return rc;
+    auto ready = [&]() {
+        return nxSocAwake() && !native_adsp_stats[0] &&
+               gate == __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE) && nx_touch_supply_ready();
+    };
+    if (!ready()) return -EBUSY;
+    Window obs{};
+    if (!mapWindow(obs, kSmem, kSmemSize, kIOMapInhibitCache | kIOMapReadOnly) ||
+        !obs.map || obs.map->getLength() != kSmemSize) {
+        unmap(obs);
+        return -EIO;
+    }
+    nx_soc::Identity id{};
+    const bool stable = nx_soc::observe([&](uint32_t at, uint32_t &word) {
+        if ((at & 3) || at >= kSmemSize || !ready()) return false;
+        word = rd(obs, at);
+        return true;
+    }, id);
+    unmap(obs);
+    if (!ready()) return -EBUSY;
+    if (!stable) return -EIO;
+    const int n = snprintf(text, size,
+        "SOC fmt=%u id=%u rev=%u.%u hw=%u ver=%u sub=%u mtp=%u applied=0",
+        id.format, id.soc, id.revision >> 16, id.revision & 65535u, id.platform,
+        id.version, id.subtype, unsigned(id.mtp()));
+    return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
+}
+
+static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    NxAuditLease guard;
+    unsigned gate = 0;
+    if (const int rc = nxAuditGate(guard, gate)) return rc;
     nx_adsp::IrqSurvey first{}, last{};
     if (!first.scan(armcpu_nx_adsp_irq)) return -EBUSY;
     Window obs{};

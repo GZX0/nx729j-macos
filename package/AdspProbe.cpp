@@ -29,6 +29,7 @@
 #include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxSocInfo.h"
 #include "NxPdc3.h"
 #include "NxAdspOnline.h"
 #include "NxBatterySession.h"
@@ -37,6 +38,10 @@
 extern "C" QcomQrtr *sheng_qrtr_handle(void);
 extern "C" void nx_battery_channel_registered(void);
 extern "C" bool nx_touch_supply_ready(void);
+extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+static bool nxSocAwake() {
+    return &sheng_system_sleeping && !__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
+}
 extern "C" int nx_wifi_adsp_claim(void);
 extern "C" int nx_battery_request(int);
 #endif

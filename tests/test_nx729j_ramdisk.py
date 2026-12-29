@@ -69,7 +69,8 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
-        self.assertEqual(len(report["matched_modules"]), 9)
+        self.assertEqual(len(report["matched_modules"]), 10)
+        self.assertIn("socinfo", report["matched_modules"])
         for name in names:
             with self.assertRaisesRegex(ValueError, name):
                 ram["verify"]({**files, name: files[name][:-1]})

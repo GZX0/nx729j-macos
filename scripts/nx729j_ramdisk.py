@@ -10,6 +10,7 @@ import struct
 
 
 MODULES = {
+    "socinfo": "28beb4209cddb932d9b521190ffead5da6f8b9f2920f855bf14f379a667d41d2",
     "qcom-spmi-adc5-gen3": "4676dd425e62a965f633d27dfdd47758604896dd62ab53d3b89eca7efd57e19d",
     "qcom-vadc-common": "7c01e23c7404e9e133d5a6cabf7383b33156227b4c1aa822942582105f1d4c8e",
     "qcom_tsens": "f82da9b816808b4fb332b3b1cb2ad1bb7e60b1194993378bd5eda88de0cc6e87",

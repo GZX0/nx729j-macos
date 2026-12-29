@@ -11,6 +11,7 @@
 #include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxSocInfo.h"
 #include "NxPdc3.h"
 #include "NxWcnRails.h"
 #include "QcomRpmh.h"
@@ -22,7 +23,11 @@
 
 using IOOptionBits = unsigned;
 constexpr IOOptionBits kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
-struct Window { volatile uint8_t *va; };
+struct Map { unsigned length=kSmemSize; unsigned getLength() const { return length; } } socMap;
+struct Window { volatile uint8_t *va; Map *map; };
+unsigned socReads, sleepAt, changeWord, changeAt;
+bool awake=true;
+bool nxSocAwake() { return awake; }
 Window gSmemW, gAoss, gRsc, gMutex, gIpcc;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
@@ -59,6 +64,10 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     assert(flags == (kIOMapInhibitCache | kIOMapReadOnly));
     if (++maps == failAt) return false;
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
+    else if (base==kSmem && size==sizeof smem) {
+        w.va=reinterpret_cast<uint8_t *>(smem);
+        w.map=&socMap;
+    }
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
     else if (&w != &gRsc && base == 0x17a20000 && size == sizeof auditRsc) w.va = reinterpret_cast<uint8_t *>(auditRsc);
@@ -76,6 +85,13 @@ void unmap(Window &w) {
     w = {};
 }
 uint32_t rd(const Window &w, uint64_t at) {
+    if (w.map==&socMap) {
+        assert(at<sizeof smem && !(at&3));
+        ++socReads;
+        if (socReads==sleepAt) awake=false;
+        if (requestDuringAudit) assert(nx_battery_request(1)==-EBUSY);
+        return smem[at/4] ^ (at/4==changeWord && socReads>=changeAt ? 1u : 0u);
+    }
     if (w.va == reinterpret_cast<uint8_t *>(&pdcVer)) {
         assert(at == 0x1000 || at == 0x128 || (pdcVer < 0x30200 && at == 0x10));
         const uint32_t word = at == 0x1000 ? pdcVer : at == 0x128 ? pdcCfg : pdcBank;
@@ -685,6 +701,56 @@ static void onlineDatabase() {
     }
 }
 
+static void socTests() {
+    char report[192];
+    const unsigned irq=auditCalls, pins=pdcReads, beforeRsc=auditReads;
+    assert(!nxAuditBusy && !maps && !releases && nxOnlineState==1);
+    assert(nx_soc_status(nullptr,0)==-EINVAL);
+    awake=false;
+    assert(nx_soc_status(report,sizeof report)==-EBUSY && !*report && !maps);
+    awake=true;
+    nxOnlineState=2;
+    assert(nx_soc_status(report,sizeof report)==-EBUSY && !maps);
+    nxOnlineState=1;
+    touchSeen=false;
+    assert(nx_soc_status(report,sizeof report)==-EBUSY && !maps);
+    touchSeen=true;
+    static uint32_t backup[kSmemSize/4];
+    memcpy(backup,smem,sizeof smem);
+    fixture(128);
+    smem[toc+11]=smem[part+1]=0xfffefffe;
+    smem[part+8]=(137u<<16)|0xa5a5;
+    const unsigned payload=part+12;
+    smem[payload]=19; smem[payload+1]=519; smem[payload+2]=0x20000;
+    smem[payload+13]=8; smem[payload+14]=0x10000; smem[payload+16]=0;
+    socMap.length-=4;
+    assert(nx_soc_status(report,sizeof report)==-EIO && !socReads && maps==releases);
+    socMap.length+=4;
+    requestDuringAudit=true;
+    assert(nx_soc_status(report,sizeof report)>0 && !strcmp(report,
+        "SOC fmt=19 id=519 rev=2.0 hw=8 ver=65536 sub=0 mtp=1 applied=0"));
+    requestDuringAudit=false;
+    const unsigned total=socReads;
+    assert(total>12 && maps==releases && !nxAuditBusy);
+    for (unsigned i=1;i<=total;++i) {
+        socReads=0; sleepAt=i;
+        assert(nx_soc_status(report,sizeof report)==-EBUSY && !*report && socReads==i);
+        assert(maps==releases && !nxAuditBusy);
+        awake=true;
+    }
+    sleepAt=0;
+    changeWord=payload+1; changeAt=total/2; socReads=0;
+    assert(nx_soc_status(report,sizeof report)==-EIO && !*report);
+    changeWord=0;
+    assert(nx_soc_status(report,3)==-EOVERFLOW);
+    smem[payload+13]=11;
+    assert(nx_soc_status(report,sizeof report)>0 && strstr(report,"hw=11 ver=65536 sub=0 mtp=0"));
+    assert(!nxAuditBusy && maps==releases && irq==auditCalls && pins==pdcReads && beforeRsc==auditReads);
+    assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
+    memcpy(smem,backup,sizeof smem);
+    maps=releases=0;
+}
+
 static void auditTests() {
     char report[256];
     assert(!claims && !threads && !routers && !native_adsp_stats[0]);
@@ -808,6 +874,7 @@ static void onlineProfile() {
     run(2);
     assert(nx_battery_request(0) == 1 && !claims && !routers);
     auditTests();
+    socTests();
     touchSeen = false;
     assert(nx_battery_request(1) == -EAGAIN && !claims && !maps);
     touchSeen = true;

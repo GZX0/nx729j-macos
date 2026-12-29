@@ -46,6 +46,10 @@ class Adsp(unittest.TestCase):
             subprocess.run([exe, *args], timeout=20, **options)
         return run
 
+    def test_socinfo(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            self.compile_host(folder, ())("nx729j_socinfo", 1)
+
     def test_read_only_cmd_db(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
         export = (PACKAGE / "BootDiagExport.c").read_text(encoding="utf-8")
