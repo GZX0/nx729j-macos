@@ -2,6 +2,9 @@
 // Run the generated functions on inert register arrays. No I/O.
 #include <assert.h>
 #include <stdint.h>
+#include "NxEusb2.h"
+#include "NxUsbObserver.h"
+uint32_t nx_usb::ObserverGuard::state = 0;
 
 struct Map {void release() {}};
 struct Region {Map *map; volatile uint32_t *va;};
@@ -13,8 +16,10 @@ static int state, mappings, writes, qmp;
 static bool claimed, pipe;
 static uint32_t native_usb_stats[54];
 static void stage(int x) {state=x;}
-static bool mapRegion(Region &r, uint64_t base, uint64_t) {
+static bool mapRegion(Region &r, uint64_t base, uint64_t bytes) {
     ++mappings;
+    if (base>=0xc440000 && base<0xc900000)
+        assert((base==0xc440000 + 22*32 || base==0xc500000 + 22*4096) && bytes==32);
     r = {&mapped, base == kGcc ? gcc : base == 0xc400000 ? coreRegs :
          base == 0xc42d000 ? owners : base == kAppleWindow ? controller : scratch};
     return true;
@@ -32,11 +37,13 @@ static bool qmpInit(bool reverse) {assert(!reverse); ++qmp; return pipe;}
 static void IOSleep(int) {}
 static void IODelay(int) {}
 struct Spmi {volatile uint32_t *core, *cnfg, *obs, *chn; uint64_t a,b; int apid;};
-constexpr int kQcomRepeaterEnable=0x46, kQcomRepeaterEnableBit=128, kQcomRepeaterStatus=8,
-              kQcomRepeaterOk=128, kQcomRepeaterForceEn5=0xe8, kQcomRepeaterForceVal5=0xed;
-static const struct {int offset,value;} kQcomRepeaterTune[] = {{0x51,8}};
-static bool spmiWrite(const Spmi &s, int, int) {assert(s.apid == 22); ++writes; return true;}
-static bool spmiRead(const Spmi &s, int, uint8_t *status) {assert(s.apid == 22); *status=128; return true;}
+static uint8_t pmic[256];
+static bool spmiWrite(const Spmi &s, int reg, int value) {
+    assert(s.apid == 22); ++writes; pmic[reg]=uint8_t(value); return true;
+}
+static bool spmiRead(const Spmi &s, int reg, uint8_t *status) {
+    assert(s.apid == 22); *status=pmic[reg]; return true;
+}
 enum {kRoleNone,kRoleDevice,kRoleHost,kUcsiPartnerUfp,kUcsiPartnerCableUfp,kUcsiPartnerDfp};
 static int gVbusOn, gRoleLock=1, gRoleWanted;
 static struct {bool status_valid,connected,usb; int partner;} gUcsi;
@@ -57,6 +64,7 @@ int main() {
     gcc[0x5001c/4]=gcc[0x39008/4]=2u << 15;
     coreRegs[0]=0x70000001;
     coreRegs[1]=768;
+    pmic[4]=0xb; pmic[5]=0xe; pmic[8]=0x80;
     assert(!bringUp(claim) && state == -6 && !writes);
     coreRegs[0x2000/4+11]=0x7fd00;
     owners[11]=1;
@@ -73,6 +81,10 @@ int main() {
     assert(!bringUp(claim) && state == -9);
     controller[0x120/4]=0x33310000;
     assert(bringUp(claim) && state == 9);
+    assert(writes==4 && pmic[0x51]==10 && pmic[0x54]==3 && pmic[0x57]==4);
+    assert(repeater(false,true) && writes==6 && pmic[0xe8]==64 && pmic[0xed]==64);
+    assert(repeater(false,false) && writes==8 && !pmic[0xe8] && !pmic[0xed]);
+    assert(repeater(true,false) && writes==8);
     wantRole(kRoleHost);
     assert(gRoleWanted == kRoleNone);
     gVbusOn=1;

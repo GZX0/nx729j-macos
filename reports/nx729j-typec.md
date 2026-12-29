@@ -20,6 +20,20 @@
 
 [DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。尚未在手机上订阅新事件、读取 EDID、执行链路训练或输出视频。下一轮应分别核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
 
+## PM8550B 的 eUSB2 中继
+
+[红魔专用路径](../package/NxEusb2.h)使用 SID 7 的 0xfd00。新版 ROM 的覆盖层第 14 项中，片段 19 引用片段 2。厂商 `repeater-qti-pmic-eusb2.ko` 将 `qcom,param-override-seq` 按值、偏移处理。与 [Linux 6.18.66 的通用配置](https://github.com/gregkh/linux/blob/v6.18.66/drivers/phy/qualcomm/phy-qcom-eusb2-repeater.c#L66-L70)对照如下。
+
+| 偏移 | 含义 | 红魔覆盖 | 通用值 |
+| --- | --- | --- | --- |
+| 0x51 | USB2 驱动电流 | 0x0a | 0x08 |
+| 0x54 | 静噪阈值 | 0x03 | 0x03 |
+| 0x57 | 预加重 | 0x04 | 0x05 |
+
+新版手动查询 `sudo sh scripts/nx729j-hardware.sh port` 会在中继已启用且状态正常时复读三项并显示 `tune` 和 `profile`。检测到未知组合时保留原值。不能用这些电气参数判断数据角色。
+
+[DWC3 构建副本](../scripts/nx729j-dwc3.py)在持有独占的 EE0 通道后先验证芯片和归属。冷启动使用红魔值，热接管保留已知调谐，等待 RPTR_OK，再按主机或外设角色设置或清除两处 19.2 MHz 强制位。回读不符时退出。主机模拟覆盖冷启动、热切换、丢写、失去归属和超时。当前日常内核没有授权该控制器接管资源，启动前仍会停止。模拟结果不能证明 xHCI 已工作。
+
 ## 已有真机数据
 
 `bd4cf97` 直连电脑时读到 PM8550B `5147/02ae`、`sink=02 sm=39 misc=ab`。CC2 检出 Rp 3 A，手机处于受电角色，检测到 VBUS。Rp 是对端宣告，不能作为实际电流或正在充电的证据。中继 `0b0e/80/80/00/00` 仅表示当时未强制主机时钟。UCSI 无有效快照，保持 `data=unknown`。本机 Linux [完整设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109-L141) 的 PMIC-GLINK 端口支持双电源和双数据角色，不能按固定外设处理。
@@ -30,4 +44,4 @@
 - [UCSI GET_CONNECTOR_STATUS](https://github.com/torvalds/linux/blob/v6.18/drivers/usb/typec/ucsi/ucsi.h#L333-L355) 的模式 4、5 分别指示 Type-C 1.5 A、3 A。受电时若与实际 Rp 不符，保留供电观测并拒绝推断数据角色。PD 模式仍按伙伴类型处理，允许受电同时作数据主机。
 - 当两次 Rp 都为零、MISC 前后均为 `82` 且 SM 仅在 `c2/c3` 之间跳动时，额外标记 `cc_open_hint=1`。原先第 15 次读取即发现变化，没有第二次收尾确认，仍返回 `st=-7`。此前空口和接 Hub 都可能出现该模式，因此仅提示 CC 未见端接，不能断定已拔线、可供电或 VBUS 为零。
 
-只修改手动查询时的解码及文本输出。保留原始七字状态结构，未增加寄存器地址、读取次数、硬件写入或启动选项。主机测试覆盖 256 种源端状态、256 种受电端状态、双向 SM 变化、PD 角色交换和中继访问边界。尚未在手机上验证新代码。仍需 ADSP 经 PMIC-GLINK 取得有效 UCSI，以及独立验证 xHCI 枚举和 DP 链路。
+CC 解码保留原始七字状态结构。主机测试覆盖 256 种源端状态、256 种受电端状态、双向 SM 变化、PD 角色交换和中继访问边界。尚未在手机上验证新代码。仍需 ADSP 经 PMIC-GLINK 取得有效 UCSI，以及独立验证 xHCI 枚举和 DP 链路。

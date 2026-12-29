@@ -87,8 +87,42 @@ constexpr uint32_t kIrq = 133 + 32;
 """)
     replace("    if (!mapRegion(core, 0xc400000, 0x3000) || !mapRegion(cnfg, 0xc42d000, 0x1000 * 2)) return false;",
             """\
+    nx_usb::ObserverGuard guard;
+    if (!guard.ready()) return false;
     if (!mapRegion(core, 0xc400000, 0x3000)) return false;
     if (!mapRegion(cnfg, 0xc42d000, 0x2000)) {core.map->release(); return false;}""")
+    replace('#include "QcomEusb2Phy.h"',
+            '#include "QcomEusb2Phy.h"\n#include "NxUsbObserver.h"\n#include "NxEusb2.h"')
+    # Request just the selected APID from IOKit. In particular do not
+    # request the whole writable channel bank up to the selected page.
+    replace("s.obs + (0x20u * (uint32_t)s.apid) / 4", "s.obs")
+    replace("s.chn + (0x1000u * (uint32_t)s.apid) / 4", "s.chn")
+    section("    bool ok = s.apid", "    if (ok) {", """\
+    bool ok = s.apid >= 0 &&
+              mapRegion(obs, 0xc440000ull + 0x20ull * (uint32_t)s.apid, 0x20) &&
+              mapRegion(chn, 0xc500000ull + 0x1000ull * (uint32_t)s.apid, 0x20);
+""")
+    # Profile-aware handoff. Do not overwrite an active repeater with the
+    # tablet's fixed tuning or release the guard after an uncertain I/O.
+    section("        if (init) {\n            ok = spmiWrite", "    }\n    Region *regions[]", """\
+        const auto map = s.core[0x2000/4+s.apid], owner = s.cnfg[s.apid];
+        auto owns = [&] {
+            return guard.ready() && s.core[0]==0x70000001u && (s.core[1]&0x7ffu)==768 &&
+                   ((map>>8)&0xfffu)==0x7fdu && !(owner&7u) &&
+                   s.core[0x2000/4+s.apid]==map && s.cnfg[s.apid]==owner;
+        };
+        auto read = [&](uint8_t reg, uint8_t &v) {
+            if (!spmiRead(s, reg, &v)) {guard.poison(); return false;}
+            if (reg==8) native_usb_stats[8] = v | (uint32_t)s.apid << 16;
+            return true;
+        };
+        auto write = [&](uint8_t reg, uint8_t v) {
+            if (!spmiWrite(s, reg, v)) {guard.poison(); return false;}
+            return true;
+        };
+        ok = nx_eusb2::configure(init, host, owns, read, write,
+                                 [](unsigned us) {IODelay(us);}) == nx_eusb2::Ready;
+""")
     # Preserve both ABI classes. Only ever route the device controller.
     section("bool gForceHost;", "void wantRole(", "QcomDwc3Nub *gDeviceNub;\n")
     replace("    gRoleWanted = role;", "    gRoleWanted = role == kRoleDevice ? kRoleDevice : kRoleNone;")

@@ -4,6 +4,7 @@
 #pragma once
 #include "NxUsbObserver.h"
 #include "NxUsbSense.h"
+#include "NxEusb2.h"
 
 namespace nx_port_live {
 // PM8550B on the NX729J. Only a fact about the repeater's current
@@ -12,6 +13,8 @@ struct Repeater {
     const char *state = "unknown";
     uint32_t kind = 0;
     uint8_t ok = 0, enable = 0, force = 0, value = 0;
+    nx_eusb2::Tune tune{};
+    bool tuned = false;
 };
 
 // state=2 only means that the PMIC sample was stable. Unknown readings are
@@ -130,8 +133,12 @@ inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::Sens
         if (out.kind != 0x0b0e) { out.state = "type"; return; }
         Repeater t{};
         if (!byte(rep, 8, t.ok) || !byte(rep, 0x46, t.enable) ||
-            !byte(rep, 0xe8, t.force) || !byte(rep, 0xed, t.value) ||
-            !byte(cc.port, 0x0b, misc) || !layout(arb) || !cc.port.valid(arb) ||
+            !byte(rep, 0xe8, t.force) || !byte(rep, 0xed, t.value)) return;
+        if (t.ok!=255 && (t.ok & 0x80) && t.enable==0x80 && t.force!=255 && t.value!=255) {
+            if (!nx_eusb2::tuning([&](uint8_t reg, uint8_t &v) {return byte(rep,reg,v);},t.tune)) return;
+            t.tuned = t.tune.current!=255 && t.tune.squelch!=255 && t.tune.preemphasis!=255;
+        }
+        if (!byte(cc.port, 0x0b, misc) || !layout(arb) || !cc.port.valid(arb) ||
             !cc.revision.valid(arb) || !rep.valid(arb)) return;
         if (misc != s.raw.misc) {
             const auto before = s.raw.misc;
@@ -141,12 +148,13 @@ inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::Sens
             return;
         }
         if (pass && (last.ok != t.ok || last.enable != t.enable ||
-                     last.force != t.force || last.value != t.value)) return;
+                     last.force != t.force || last.value != t.value || !(last.tune==t.tune))) return;
         last = t;
     }
     Channel end{};
     if (!end.find(arb, page) || end.apid != rep.apid || !rep.valid(arb)) return;
     out.ok = last.ok; out.enable = last.enable; out.force = last.force; out.value = last.value;
+    out.tune = last.tune; out.tuned = last.tuned;
     if (out.ok == 255 || out.enable == 255 || out.force == 255 || out.value == 255) out.state = "invalid";
     else if (!(out.enable & 0x80)) out.state = "off";
     else if (!(out.ok & 0x80)) out.state = "not-ready";
@@ -330,6 +338,14 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
             buf[0] = 0;
             return -1;
         }
+        n += extra;
+    }
+    if (s.state == 2 && s.repeater.tuned) {
+        const auto &t=s.repeater.tune;
+        const unsigned room = capacity - unsigned(n);
+        const int extra = print(buf+n, room, " tune=%02x/%02x/%02x profile=%s",
+                                unsigned(t.current), unsigned(t.squelch), unsigned(t.preemphasis), t.name());
+        if (extra < 0 || unsigned(extra) >= room) {buf[0]=0; return -1;}
         n += extra;
     }
     if (s.state == -7 || s.failedApid >= 0) {

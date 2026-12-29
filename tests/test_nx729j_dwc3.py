@@ -50,7 +50,7 @@ class Dwc3(unittest.TestCase):
             cc = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
             exe = Path(folder) / ("usb.exe" if os.name == "nt" else "usb")
             subprocess.run([*cc, "-std=c++17", "-Wall", "-Wextra", "-Werror",
-                            "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder,
+                            "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder, "-I", ROOT / "package",
                             ROOT / "tests/nx729j_dwc3.cpp", "-o", exe], check=True,
                            cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
             subprocess.run([exe], check=True, cwd=folder, timeout=10)

@@ -345,20 +345,22 @@ void repeater() {
     core[BR_APID_MAP / 4 + 9] = 0x7fd00;
     unsigned calls = 0, change = 0, remap = 0, failAt = 0;
     uint8_t rp = 0, rd = 8;
-    uint8_t regs[] = {0x0b,0x0e,0x80,0x80,0x40,0x40};
+    uint8_t regs[] = {0x0b,0x0e,0x80,0x80,0x40,0x40,10,3,4};
     auto read = [&](int apid, uint8_t offset, uint8_t *value) {
         const unsigned step = calls++;
-        assert(step < 32);
+        assert(step < 38);
         if (step < 18) {
             constexpr uint8_t off[] = {4,5,4,5,11,6,8,10,11};
             const uint8_t bytes[] = {0x51,0x47,2,0xae,0x6b,rp,rd,0x20,0x6b};
             assert(apid == (step % 9 < 2 ? 0 : 767) && offset == off[step % 9]);
             *value = bytes[step % 9];
         } else {
-            constexpr uint8_t off[] = {4,5,8,0x46,0xe8,0xed,11};
-            const unsigned slot = (step - 18) % 7;
-            assert(apid == (slot == 6 ? 767 : 9) && offset == off[slot]);
-            *value = slot == 6 ? 0x6b : regs[slot];
+            constexpr uint8_t off[] = {4,5,8,0x46,0xe8,0xed,0x51,0x54,0x57,11};
+            const bool live = regs[2]==128 && regs[3]==128;
+            unsigned slot = (step-18) % (live ? 10 : 7);
+            if (!live && slot==6) slot=9;
+            assert(apid == (slot == 9 ? 767 : 9) && offset == off[slot]);
+            *value = slot == 9 ? 0x6b : regs[slot];
         }
         if (change == calls) *value ^= 1;
         if (remap == calls) cnfg[9] = 3;
@@ -366,11 +368,26 @@ void repeater() {
     };
     auto take = [&]() { calls = 0; return sample(a, read); };
     auto s = take();
-    assert(calls == 32 && is(s.peer, "rd-open") && s.src == 8 && is(s.repeater.state, "forced"));
+    assert(calls == 38 && is(s.peer, "rd-open") && s.src == 8 && is(s.repeater.state, "forced"));
     assert(is(s.data, "unknown")); // Rp/Rd and 19.2MHz settings alone cannot establish data role
-    char text[256]{};
+    char text[512]{};
     assert(nx_port_live::format(text, sizeof text, s, snprintf) > 0);
     assert(strstr(text, "peer=rd-open src=08 eusb=forced rep=0b0e/80/80/40/40"));
+    assert(strstr(text,"tune=0a/03/04 profile=nx729j"));
+    regs[6]=8; regs[8]=5;
+    assert(is(take().repeater.tune.name(),"linux"));
+    regs[8]=6;
+    assert(is(take().repeater.tune.name(),"other"));
+    regs[8]=0xff;
+    assert(!take().repeater.tuned);
+    regs[8]=4; regs[6]=10;
+    constexpr unsigned changes[]={25u,26u,27u,35u,36u,37u};
+    for(unsigned i: changes) {
+        change=i;
+        auto v=take();
+        assert(!v.repeater.tuned && is(v.repeater.state,"changed"));
+    }
+    change=0;
     // Source mode alone, accessories, and conflicting Rp/Rd never touch
     // the repeater, even with apparent VBUS and a host UCSI response.
     for (unsigned word = 0; word < 256; ++word) {
@@ -378,7 +395,7 @@ void repeater() {
         auto check = take();
         const unsigned term = word & ~0x20u;
         const bool normal = term == 4 || term == 8;
-        assert(calls == (normal ? 32u : 18u));
+        assert(calls == (normal ? 38u : 18u));
         link(check, true, usb | source | (3u << 16) | (2u << 29), false);
         assert(is(check.data, normal ? "host" : "unknown"));
         assert(is(check.repeater.state, normal ? "forced" : "unknown"));
@@ -397,9 +414,9 @@ void repeater() {
     failed = take();
     assert(calls == 21 && failed.state == 2 && is(failed.repeater.state, "error") &&
            failed.failedPpid == 0x7fd);
-    failAt = 25;
+    failAt = 28;
     failed = take();
-    assert(calls == 25 && failed.state == 2 && failed.failedPpid == 0x72b);
+    assert(calls == 28 && failed.state == 2 && failed.failedPpid == 0x72b);
     failAt = 0;
     regs[5] = 0;
     assert(is(take().repeater.state, "mixed"));
@@ -423,13 +440,13 @@ void repeater() {
     assert(calls == 16);
     change = 20;
     assert(is(take().repeater.state, "type") && calls == 20);
-    change = 25;
+    change = 28;
     rejected(take(), "mismatch=misc-rep1 untrusted=6b/6a");
-    assert(calls == 25);
-    change = 32;
+    assert(calls == 28);
+    change = 38;
     rejected(take(), "mismatch=misc-rep2 untrusted=6b/6a");
-    assert(calls == 32);
-    change = 31;
+    assert(calls == 38);
+    change = 34;
     assert(is(take().repeater.state, "changed"));
     change = 0; remap = 21;
     assert(is(take().repeater.state, "changed") && calls == 21);

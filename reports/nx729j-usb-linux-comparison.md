@@ -1,5 +1,7 @@
 # NX729J USB 失败路径与 Linux 对照
 
+> 这里记录早期 Linux PE 和 macOS USB 串口测试。后续 Wi-Fi 和 SSH 已通过真机验证。当前目标是 Hub 和外接显示器，采用完整设备树和红魔量产机的参数，见 [USB-C 进度](nx729j-typec.md)。不要依照下文把端口固定为外设。
+
 ## 结论
 
 最近的 `macOS - USB serial` 黑屏且没有枚举，根因已经从“VBUS 判据过严”缩小到 USB 控制器接管顺序。Type-C 采样 `port st=2 model=5147 kind=2ae own=2 sink=2 sm=19 misc=a9` 能证明被动连接已经去抖并检测到 VBUS。放宽这个判据后，代码仍然在接管 DWC3 时停止，说明失败发生在控制器、HS PHY 或 eUSB2 repeater 初始化阶段。
