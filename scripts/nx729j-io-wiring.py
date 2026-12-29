@@ -357,6 +357,36 @@ def thermistors(o):
     require(not o.get(fragment(14) + "/xo-therm").properties, "review XO thermal overlay")
 
 
+BCL_PATH = "/qcom,pm8550b@7/bcl@4700"
+BCL_ZONES = ("pm8550b-ibat-lvl0", "pm8550b-ibat-lvl1")
+
+
+def bcl_profile(o):
+    # bcl_pmic5.ko uses a shared 5-A range selector. Check *both* BCLs
+    # and reject added instances, calibration cells or changed scaling.
+    paths = [fragment(0) + "/qcom,pm8550@1/bcl@4700", fragment(2) + BCL_PATH]
+    require(sorted(p for p, n in o.nodes.items() if not p.startswith("/__")
+                   and "qcom,bcl-v5" in n.strings("compatible")) == paths, "review BCL instances")
+    for sid, path in zip((1, 7), paths):
+        node = o.get(path)
+        parent = o.get(path.rsplit("/", 1)[0])
+        require(parent.strings("compatible") == ["qcom,spmi-pmic"] and parent.cells("reg") == [sid, 0]
+                and parent.cells("#address-cells") == [1] and parent.cells("#size-cells") == [0]
+                and node.cells("reg") == [0x4700, 0x100] and node.strings("compatible") == ["qcom,bcl-v5"]
+                and node.cells("#thermal-sensor-cells") == [1]
+                and node.properties.get("qcom,pmic7-threshold") == b""
+                and set(node.properties) == {"compatible", "reg", "interrupts", "interrupt-names",
+                                             "qcom,pmic7-threshold", "#thermal-sensor-cells", "phandle"}
+                and node.cells("interrupts") == [sid, 0x47, 0, 0, sid, 0x47, 1, 0, sid, 0x47, 2, 0]
+                and node.strings("interrupt-names") == ["bcl-lvl0", "bcl-lvl1", "bcl-lvl2"],
+                "review BCL v5 revision, scaling or thresholds")
+    o.external("/fragment@3", "target", "thermal_zones")
+    for index, zone in enumerate(BCL_ZONES):
+        path = fragment(3) + "/" + zone
+        o.local(path, "thermal-sensors", paths[1:])
+        require(o.get(path).cells("thermal-sensors")[1:] == [index], "review PM8550B IBAT sensor")
+
+
 def check_overlay(root):
     for n in root.walk():
         require(not {"maximum-speed", "qcom,qmp-phy-reg-offset", "qcom,qmp-phy-init-seq", "dr_mode"}
@@ -377,6 +407,7 @@ def check_overlay(root):
     check_audio(o)
     check_accessories(o)
     thermistors(o)
+    bcl_profile(o)
     for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (13, "soc"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
                    (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
         o.external(f"/fragment@{n}", "target", key)
@@ -668,6 +699,10 @@ def check_base(root, overlay, qmp=None):
                                              0x400000, 0xc440000, 0x80000, 0xc4c0000, 0x10000]
             and not controller.children, "review SPMI ownership or apertures")
     spmi, zones = "/soc/qcom,spmi@c42d000", "/soc/thermal-zones"
+    unmodified_routes(t, overlay, [spmi + BCL_PATH, spmi + "/qcom,pm8550@1/bcl@4700",
+                                   *[zones + "/" + zone for zone in BCL_ZONES]],
+                      (("/fragment@0", "spmi_bus", spmi), ("/fragment@2", "spmi_bus", spmi),
+                       ("/fragment@3", "thermal_zones", zones)))
     unmodified_routes(t, overlay, [spmi+PMK_PATH] + [zones+"/"+z for _, z, _ in THERMISTORS],
                       (("/fragment@8", "spmi_bus", spmi), ("/fragment@12", "thermal_zones", zones),
                        ("/fragment@14", "thermal_zones", zones)))
@@ -781,6 +816,8 @@ def check(boot, table, qmp=None):
                     "rtc6226_uv": 2800000, "shared": "ldob16", "ocp_ppid": "1d0", "raise_voltage": False,
                     "led_and_fm_irq": 15, "fm_vio": "ldob15"},
             "socinfo": {"smem_base": "0x81d00000", "bytes": 0x200000, "hwlock": 3, "sampled": False},
+            "bcl": {"pm8550b_ppid": "747", "ibat_channels": [0, 1], "pmic7_threshold": True,
+                    "qg_5a": False, "ccm": False, "nvmem_scale": False, "sampled": False},
             "sensor_rpc": {"mtp_soc_ids": [519, 536], "contexts": [10, 11, 12, 13, 14],
                            "sid_low_nibbles": [3, 4, 5, 6, 7],
                            "iova_pool": ["0x60000000", "0x98000000"], "mapping_confirmed": False},

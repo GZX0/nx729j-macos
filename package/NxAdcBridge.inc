@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Included once in WifiProbe.cpp next to the existing shared EE0 accessors.
-// Only nx_adc_status in ThermalProbe supplies the board and awake checks.
-extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
+// ThermalProbe supplies the board and awake checks. Only the requested
+// observation runs. Neither observes nor programs the other peripheral.
+template<class Sample>
+static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sample sample) {
     if (!awake || !text || size<2) return -EINVAL;
     text[0]=0;
     const auto ready=[&]() {
@@ -21,7 +23,7 @@ extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
     if (mapped(core,kSpmiCore,0x3000,ro) && mapped(config,kSpmiCnfg,0x4000,ro) &&
         mapped(observer,kSpmiObs,0x6000,kIOMapInhibitCache)) {
         const br_arbiter arb{core.va,config.va,0};
-        const auto result=nx_adc::sample(arb,[&](int apid,uint8_t reg,uint8_t *value) {
+        const auto result=sample(arb,[&](int apid,uint8_t reg,uint8_t *value) {
             return br_read8(observer.va,&arb,apid,reg,value);
         },ready);
         rc=result.format(text,size,snprintf);
@@ -32,4 +34,14 @@ extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
     release(core);
     if (!ready()) { text[0]=0; return -EBUSY; }
     return rc;
+}
+extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
+    return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
+        return nx_adc::sample(arb,read,ready);
+    });
+}
+extern "C" int nx_bcl_observe(char *text,unsigned size,bool (*awake)(void)) {
+    return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
+        return nx_bcl::sample(arb,read,ready);
+    });
 }

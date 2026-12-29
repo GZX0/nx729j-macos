@@ -57,6 +57,9 @@ class DesktopControls(unittest.TestCase):
         # Each observer timeout retires the shared guard until the next boot.
         self.compile_run("nx729j_adc.cpp", cases=range(36))
 
+    def test_bcl(self):
+        self.compile_run("nx729j_bcl.cpp", cases=range(20))
+
     def test_ucsi(self):
         self.compile_run("nx729j_ucsi.cpp")
 

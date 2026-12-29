@@ -33,6 +33,7 @@
 #include "NxTypeC.h"
 #include "NxScpq.h"
 #include "NxAdc.h"
+#include "NxBcl.h"
 #include "NxFanSense.h"
 #include "AppsSmmuLock.h"
 #include "NxWifiLoader.h"

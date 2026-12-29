@@ -69,7 +69,10 @@ class VendorModules(unittest.TestCase):
         report = ram["verify"](files)
         self.assertFalse(report["hardware_sampled"])
         self.assertEqual(report["scale_per_c"], 1024)
-        self.assertEqual(len(report["matched_modules"]), 11)
+        self.assertEqual(len(report["matched_modules"]), 12)
+        self.assertIn("bcl_pmic5", report["matched_modules"])
+        self.assertEqual(report["bcl"], {"ibat_ua_per_code": [78127, 93753],
+                                          "vbat_uv_per_code": 49827, "threshold_major": 4})
         self.assertIn("qcom-pdc", report["matched_modules"])
         self.assertEqual(report["pdc_rising"], {"gic_type": 1, "pin_type": 6})
         self.assertIn("socinfo", report["matched_modules"])

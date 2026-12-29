@@ -162,6 +162,7 @@ struct Snapshot {
 #ifdef KERNEL
 extern "C" void nx_fan_lpg(nx_fan::Lpg *) __attribute__((weak_import));
 extern "C" int nx_adc_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
+extern "C" int nx_bcl_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 #endif
 // Only an explicit root request can observe GPIO174. Do not join the
 // periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
@@ -214,7 +215,7 @@ static bool passiveProfile() {
            PE_parse_boot_arg_str("audio", audio, sizeof audio) && audio[0]=='0' && !audio[1];
 }
 using Observer = int (*)(char *,unsigned,bool (*)(void));
-static int adcStatus(char *text,unsigned size,Observer observe) {
+static int monitorStatus(char *text,unsigned size,Observer observe) {
     if (!text || size < 2) return -EINVAL;
     text[0]=0;
     if (!observe || !passiveProfile()) return -ENOTSUP;
@@ -228,9 +229,17 @@ static int adcStatus(char *text,unsigned size,Observer observe) {
 
 extern "C" int nx_adc_status(char *text,unsigned size) {
 #ifdef KERNEL
-    return nx_tsens::adcStatus(text,size,nx_adc_observe);
+    return nx_tsens::monitorStatus(text,size,nx_adc_observe);
 #else
-    return nx_tsens::adcStatus(text,size,nullptr);
+    return nx_tsens::monitorStatus(text,size,nullptr);
+#endif
+}
+
+extern "C" int nx_bcl_status(char *text,unsigned size) {
+#ifdef KERNEL
+    return nx_tsens::monitorStatus(text,size,nx_bcl_observe);
+#else
+    return nx_tsens::monitorStatus(text,size,nullptr);
 #endif
 }
 

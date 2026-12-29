@@ -10,6 +10,7 @@ import struct
 
 
 MODULES = {
+    "bcl_pmic5": "02b3326d68a7b3fe1d30406cb99aa4fc655842ae56cde64cc67c3be2306b4064",
     "qcom-pdc": "720c185c8be0114a9aa2d422e0dd9e45902bc7db14723d1910463b7159d62a75",
     "socinfo": "28beb4209cddb932d9b521190ffead5da6f8b9f2920f855bf14f379a667d41d2",
     "qcom-spmi-adc5-gen3": "4676dd425e62a965f633d27dfdd47758604896dd62ab53d3b89eca7efd57e19d",
@@ -96,6 +97,20 @@ def verify(files):
         require(hashlib.sha256(files[name]).hexdigest() == expected, "review hardware profile for " + name)
     # Offsets refer only to the above exact module digests. In particular,
     # the FastRPC header tail differs from the upstream tablet helper.
+    bcl = files["bcl_pmic5"]
+    def imm16(addr):
+        return (struct.unpack_from("<I", bcl, addr)[0] >> 5) & 65535
+    # A17 bcl_probe, bcl_read_ibat and bcl_read_vbat_tz. Only the DT
+    # without CCM, 5A mode and nvmem overrides uses this calibration.
+    ibat = [imm16(p) | imm16(p + 4) << 16 for p in (0x1a6c, 0x1a60)]
+    vbat = imm16(0x2498)
+    require(ibat == [78127, 93753] and vbat == 49827 and imm16(0x13ac) == 10 and
+            imm16(0x1a84) == 10000 and imm16(0x16b0) == 0x80 and
+            all(struct.unpack_from("<I", bcl, addr)[0] == op for addr, op in (
+                (0x16b8, 0x11011915), (0x1a10, 0x11021901), (0x1a28, 0x13001ca8),
+                (0x1a68, 0x71000d5f), (0x1a74, 0x1a8a816a), (0x1a9c, 0x1ac90d08),
+                (0x2460, 0x1101d901), (0x2478, 0x7101fcbf), (0x24b0, 0x9366fd08))),
+            "review BCL enable, data, revisions or scale")
     pdc = files["qcom-pdc"]
     # qcom_pdc_gic_set_type selects an edge-sensitive GIC parent for
     # rising input and puts encoding 6 in the PDC pin word. Whether the
@@ -125,6 +140,7 @@ def verify(files):
     require(hashlib.sha256(table).hexdigest() == TABLE_HASH and
             struct.unpack_from("<ii", table, 65*8) == (100000, 25*1024), "review ADC7 curve and units")
     return {"matched_modules": sorted(files), "thermistor_table_sha256": TABLE_HASH,
+            "bcl": {"ibat_ua_per_code": ibat, "vbat_uv_per_code": vbat, "threshold_major": 4},
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},

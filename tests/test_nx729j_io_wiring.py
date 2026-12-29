@@ -94,6 +94,9 @@ class Retail(unittest.TestCase):
             "xo-therm": "044", "skin-msm-therm": "144", "cam-flash-therm": "145", "wlan-therm": "146",
             "pa-therm-1": "147", "rear-tof-therm": "148", "usb-therm": "747", "wls-therm": "749"})
         self.assertFalse(result["thermistors"]["hardware_sampled"])
+        self.assertEqual(result["bcl"], {"pm8550b_ppid":"747", "ibat_channels":[0,1],
+                                         "pmic7_threshold":True, "qg_5a":False, "ccm":False,
+                                         "nvmem_scale":False, "sampled":False})
         self.assertEqual(result["socinfo"], {"smem_base": "0x81d00000", "bytes": 0x200000,
                                              "hwlock": 3, "sampled": False})
 
@@ -173,6 +176,23 @@ class Retail(unittest.TestCase):
         self.reject(dwc3, "iommus", props(self.base.symbol("apps_smmu").scalar("phandle"), 65, 0), True)
         self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
         self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
+
+    def test_bcl_current_sensors(self):
+        for symbol in ("pm8550_bcl", "pm8550b_bcl"):
+            node = self.overlay.symbol(symbol)
+            self.reject(node, "reg", props(0x4800, 0x100))
+            self.reject(node, "qcom,pmic7-threshold", props(1))
+            for extra in ("qcom,ibat-use-qg-adc-5a", "qcom,ibat-ccm-hw-support", "nvmem-cell-names"):
+                node.properties[extra] = b""
+                try:
+                    with self.assertRaisesRegex(ValueError, "BCL"):
+                        wire["bcl_profile"](self.overlay)
+                finally:
+                    del node.properties[extra]
+        for index, zone in enumerate(wire["BCL_ZONES"]):
+            node = self.overlay.get(wire["fragment"](3) + "/" + zone)
+            self.reject(node, "thermal-sensors", props(node.cells("thermal-sensors")[0], 1 - index))
+            self.reject(node, "thermal-sensors", props(self.overlay.symbol("pm8550_bcl").scalar("phandle"), index))
 
     def test_watchdog_second_resource(self):
         pdc = self.base.get("/soc/interrupt-controller@b220000")

@@ -29,7 +29,7 @@ class Manifest(unittest.TestCase):
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h",
-                         "NxAdc.h", "NxAdcBridge.inc", "NxSocInfo.h"} <= sources)
+                         "NxAdc.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxWcnPower.h", "NxBtFifo.h",
                          "NxAccessoryBus.h", "NxAdcConvert.h", "NxSensorFiles.h", "NxSensorRpc.h"} <= host)
         self.assertTrue(any(isinstance(n, ast.keyword) and n.arg == "nx729j_host_headers_sha256"

@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "NxBcl.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+uint32_t nx_usb::ObserverGuard::state=0;
+namespace {
+using S=nx_bcl::Snapshot;
+constexpr unsigned pages[]={0x701,0x747};
+constexpr int ids[]={4,767};
+constexpr unsigned count=20;
+constexpr uint8_t off[count]={4,5,4,5,1,0,0x46,0x0e,0x76,0x86,0x86,0x76,0x0e,0x46,0,1,4,5,4,5};
+constexpr char on[]="BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0";
+struct Bus {
+    uint32_t core[0x3000/4]{},cfg[0x4000/4]{};
+    br_arbiter arb{core,cfg,0};
+    uint8_t data[count]={0x51,0x47,0x0d,0x12,4,2,0x80,1,80,250,250,80,1,0x80,2,4,0x0d,0x12,0x51,0x47};
+    unsigned calls=0, fail=count, stop=count+1, change=count, mode=0, target=0, readsV=0, readsI=0;
+    int code=2;
+    uint32_t &map(unsigned n) { return core[BR_APID_MAP/4+ids[n]]; }
+    uint32_t &owner(unsigned n) { return cfg[BR_CNFG_OWNER/4+ids[n]]; }
+    Bus() {
+        core[0]=0x70000001;
+        core[BR_FEATURES/4]=768;
+        map(0)=0x70100; map(1)=0x74700; owner(1)=2;
+    }
+    int read(int id,uint8_t reg,uint8_t *dst) {
+        nx_usb::ObserverGuard guard;
+        assert(!guard.ready() && dst && calls<count);
+        unsigned n=calls++;
+        if (!(data[6]&128) && n>=7) n+=6;
+        else if ((data[6]&128) && (data[4]>=4?!(data[7]&1):!data[7])) {
+            if (n>=8) ++n;
+            if (n>=11) ++n;
+        }
+        assert(n<count && id==ids[n<2 || n>=18?0:1]);
+        assert(reg==(off[n]==14 && data[4]<4 ? 0x72 : off[n]));
+        readsV+=reg==0x76; readsI+=reg==0x86;
+        if (calls-1==fail) return code;
+        *dst=data[n];
+        if (calls-1==change) {
+            if (mode==0) map(target)^=0x100;
+            if (mode==1) owner(target)^=1;
+            if (mode==2) core[0]^=1;
+            if (mode==3) core[BR_APID_MAP/4+5]=pages[target]<<8;
+        }
+        return 0;
+    }
+    S run() {
+        calls=readsV=readsI=0;
+        return nx_bcl::sample(arb,[&](int id,uint8_t reg,uint8_t *dst){return read(id,reg,dst);},
+                              [&](){return calls<stop;});
+    }
+};
+void bad(S s,int expected) {
+    assert(s.state==expected && !s.validI() && !s.validV());
+    assert(!s.ctl && !s.cap && !s.i[0] && !s.i[1] && !s.v[0] && !s.v[1]);
+    char out[128];
+    assert(s.format(out,sizeof out,snprintf)>0 && !strstr(out,"mon_") && strstr(out,"applied=0"));
+}
+void good() {
+    Bus b;
+    char out[256];
+    S s=b.run();
+    assert(s.state==S::On && s.validV() && s.validI() && b.calls==count && b.readsV==2 && b.readsI==2);
+    assert(s.format(out,sizeof out,snprintf)==int(strlen(on)) && !strcmp(out,on));
+    assert(s.format(nullptr,5,snprintf)<0 && s.format(out,strlen(on),snprintf)<0 && !*out);
+    for (unsigned major=3;major<=4;++major) {
+        b.data[4]=b.data[15]=uint8_t(major);
+        for (unsigned x=0;x<256;++x) {
+            b.data[8]=b.data[11]=b.data[9]=b.data[10]=uint8_t(x);
+            s=b.run();
+            assert(s.validV()==(x>0 && x<127) && s.validI()==(x>0 && x!=255));
+            assert(nx_bcl::voltageMv(uint8_t(x))==int(49827*x/1000));
+            int signedCode=int(x)-(x>=128?256:0);
+            assert(nx_bcl::currentMa(uint8_t(major),uint8_t(x))==
+                   signedCode*(major==3?78127:93753)*10/10000);
+            assert(s.format(out,sizeof out,snprintf)>0);
+            assert((strstr(out,"mon_ma=na")!=nullptr)==!s.validI());
+            assert((strstr(out,"mon_mv=na")!=nullptr)==!s.validV());
+        }
+        b.data[7]=b.data[12]=0;
+        s=b.run();
+        assert(s.state==S::On && !s.validV() && b.calls==18 && !b.readsV && b.readsI==2);
+        b.data[7]=b.data[12]=2;
+        s=b.run();
+        assert(s.hasVoltage()==(major==3) && b.readsV==(major==3?2u:0u));
+        b.data[7]=b.data[12]=1;
+    }
+    Bus disabled;
+    disabled.data[6]=disabled.data[13]=0;
+    s=disabled.run();
+    assert(s.state==S::Off && !s.validV() && !s.validI() && disabled.calls==14);
+    assert(!disabled.readsV && !disabled.readsI && s.format(out,sizeof out,snprintf)>0);
+    assert(!strcmp(out,"BCL st=1 rev=04/02 ctl=00 applied=0"));
+    for (unsigned n=8;n<=11;++n) {
+        Bus changing; ++changing.data[n];
+        s=changing.run();
+        assert(s.state==S::On && s.validV()==(n==9||n==10) && s.validI()!=s.validV());
+    }
+}
+void faults() {
+    Bus busy;
+    { nx_usb::ObserverGuard g; assert(g.ready()); bad(busy.run(),S::Busy); assert(!busy.calls); }
+    busy.arb.ee=1; bad(busy.run(),S::Layout); assert(!busy.calls);
+    for (unsigned k=0;k<2;++k) {
+        Bus b; b.map(k)=0;
+        bad(b.run(),S::Mapping); assert(!b.calls);
+        Bus c; c.owner(k)=UINT32_MAX;
+        bad(c.run(),S::Mapping); assert(!c.calls);
+    }
+    for (unsigned n=0;n<count;++n) {
+        Bus b; b.fail=n;
+        bad(b.run(),S::Denied); assert(b.calls==n+1);
+        Bus x; x.stop=n;
+        bad(x.run(),S::Busy); assert(x.calls==n);
+        if (n<4 || n>=16) {
+            Bus c; ++c.data[n];
+            bad(c.run(),S::Identity); assert(c.calls==n+1);
+        } else if (n<8 || n>11) {
+            Bus c; c.data[n]=255;
+            bad(c.run(),S::Invalid); assert(c.calls==n+1);
+            if (n>11) { Bus d; d.data[n]^=2; bad(d.run(),S::Changed); }
+        }
+        for (unsigned m=0;m<4;++m) for (unsigned j=0;j<2;++j) {
+            Bus d; d.change=n; d.mode=m; d.target=j;
+            bad(d.run(),S::Changed);
+            if (m!=3) assert(d.calls==n+1);
+        }
+    }
+    Bus x; x.stop=count; bad(x.run(),S::Busy);
+    Bus y; y.data[4]=0; bad(y.run(),S::Invalid); assert(y.calls==5);
+}
+} // namespace
+int main(int argc,char **argv) {
+    if (argc==2) {
+        Bus b; b.fail=unsigned(atoi(argv[1])); b.code=1;
+        assert(b.fail<count); bad(b.run(),S::Timeout); assert(b.calls==b.fail+1);
+        bad(b.run(),S::Busy); assert(!b.calls);
+        nx_usb::ObserverGuard g; assert(!g.ready());
+    } else { good(); faults(); }
+}

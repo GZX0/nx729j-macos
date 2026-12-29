@@ -212,7 +212,7 @@ launchctl print "gui/$(id -u)/local.nx729j.displaykey" | grep 'state ='
 | `path` | [DCDC 0x270b](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_dcdc.c#L158-L171) 与 CHGR 输入有效位、[USBIN 0x2910](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Include/api/pmic/pm/pm_scpq_usb.h#L39-L51) 一致时，才区分 USB 与电池供电。冲突时保留 unknown。 |
 | `en`、`ibat` | 0x2607 充电使能状态与 0x260a 电流标志。后者低两位表示零电流和强制零电流。没有实际电流值。 |
 
-USB 供电时电池也可能未在充电。此读数不能证明充电功率、剩余容量或旁路策略，不能据此发布系统电量或对外送电。红魔的[外部电量计](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/docs/BYPASS_CHARGING_REVERSE_ENG.md)仍走 ADSP。BCL 监测页子型号与双电芯换算未确认，本版不读取该页。
+USB 供电时电池也可能未在充电。此读数不能证明充电功率、剩余容量或旁路策略，不能据此发布系统电量或对外送电。红魔的[外部电量计](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/docs/BYPASS_CHARGING_REVERSE_ENG.md)仍走 ADSP。后续源码加入独立的[限流监测](nx729j-sensors.md#电池限流监测)。仅显式 `kern.nxprobe=16` 才查询 SID 7 的 BCL，SSH 的 `--hardware bcl` 只复算缓存。子型号和双电芯换算尚未实测，不启用监测器。
 
 [Type-C 状态](../package/NxTypeC.h)对稳定读到的 [VCONN 过流位](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_typec.c#L99-L104)显示 `vconn_oc=1`，拒绝推断角色或读取中继。此前直连 `a9/ab` 与开路 `82` 均未置位。Hub 接入时的变化仍待查。
 

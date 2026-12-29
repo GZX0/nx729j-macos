@@ -73,6 +73,7 @@ HARDWARE_QUERIES = {
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
     "adc": "/usr/sbin/sysctl -n kern.nxadc",
     "soc": "/usr/sbin/sysctl -n kern.nxsoc",
+    "bcl": "/usr/sbin/sysctl -n kern.nxbcl",
     "audio": "/usr/sbin/sysctl -n kern.nxaudio",
     "dpsw": "/usr/sbin/sysctl -n kern.nxdpsw",
     "pdc": "/usr/sbin/sysctl -n kern.nxpdc6",
@@ -379,6 +380,54 @@ def _tlmm_gpio(cfg, output=False):
     """Match SM8550 ownership, GPIO mux, strong pull-up and direction."""
     return ((cfg & ~0x39c3) == (0x200 if output else 0)
             and (cfg & 0x1800) in (0, 0x1800) and (not cfg & 0x2000 or (cfg & 3) == 3))
+
+
+def _bcl_report(data):
+    """Recompute monitor units independently. Never infer pack or USB power."""
+    error = "Unexpected BCL report. Raw output withheld."
+    if len(data) > 128:
+        raise ValueError(error)
+    fail = re.fullmatch(rb"BCL st=-([1-8]) page=(000|701|747) reg=([0-9a-f]{2}) applied=0\n?", data)
+    if fail:
+        state, page, reg = int(fail[1]), int(fail[2], 16), int(fail[3], 16)
+        if state in (1, 8):
+            ok = page == reg == 0
+        elif state == 2:
+            ok = page != 0 and reg == 0
+        elif state == 5:
+            ok = page != 0 and reg in (4, 5)
+        elif state == 6:
+            ok = page == 0x747 and reg in (0, 1, 0xe, 0x46, 0x72)
+        else:
+            ok = ((page == 0x701 and (reg in (4, 5) or (state == 7 and reg == 0))) or
+                  (page == 0x747 and reg in (0, 1, 4, 5, 0xe, 0x46, 0x72, 0x76, 0x86)))
+        if not ok:
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
+    m = re.fullmatch(
+        rb"BCL st=([12]) rev=([0-9a-f]{2})/([0-9a-f]{2}) ctl=([0-9a-f]{2})"
+        rb"(?: cap=([0-9a-f]{2}) v=([0-9a-f]{2})/([0-9a-f]{2}) i=([0-9a-f]{2})/([0-9a-f]{2})"
+        rb" mon_mv=(na|[0-9]{1,4}) mon_ma=(na|-?[0-9]{1,5}))? applied=0\n?", data)
+    if not m:
+        raise ValueError(error)
+    major, minor, ctl = (int(v, 16) for v in m.groups()[1:4])
+    enabled = bool(ctl & 128)
+    if (not major or 255 in (major, minor, ctl) or enabled != (m[1] == b"2") or enabled != bool(m[5])):
+        raise ValueError(error)
+    if enabled:
+        cap, v, v2, i, i2 = (int(v, 16) for v in m.groups()[4:9])
+        voltage = bool(cap & 1) if major >= 4 else bool(cap)
+        if cap == 255 or (not voltage and (v or v2)):
+            raise ValueError(error)
+        mv = str(v * 49827 // 1000) if voltage and 0 < v < 127 and v == v2 else "na"
+        ma = "na"
+        if 0 < i < 255 and i == i2:
+            signed = i if i < 128 else i - 256
+            scaled = abs(signed) * (93753 if major >= 4 else 78127) // 1000
+            ma = str(scaled if signed >= 0 else -scaled)
+        if (m[10], m[11]) != (mv.encode(), ma.encode()):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
 
 
 def _adc_report(data):
@@ -841,6 +890,8 @@ def hardware_report(data, mode):
         return _charge_report(data)
     if mode == "adc":
         return _adc_report(data)
+    if mode == "bcl":
+        return _bcl_report(data)
     if mode == "soc":
         error = "Unexpected socinfo report. Raw output withheld."
         m = len(data) <= 144 and re.fullmatch(

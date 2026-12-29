@@ -217,6 +217,8 @@ sysctl() {
         kern.nxadc) [ "$1" = -n ] || exit 97; echo 'ADC st=2 applied=0' ;;
         kern.nxprobe=15) echo 'soc requested' >&2 ;;
         kern.nxsoc) [ "$1" = -n ] || exit 97; echo 'SOC fmt=19 applied=0' ;;
+        kern.nxprobe=16) echo 'bcl requested' >&2 ;;
+        kern.nxbcl) [ "$1" = -n ] || exit 97; echo 'BCL st=1 applied=0' ;;
         kern.nxbuses) echo 'BUSES st=stable applied=0' ;;
         kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
         kern.nxaccessory) echo 'ACCESSORY st=stable applied=0' ;;
@@ -328,6 +330,8 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("buses requested" in r.stderr, action == "buses")
             self.assertEqual("adc requested" in r.stderr, action == "adc")
             self.assertEqual("soc requested" in r.stderr, action == "soc")
+            self.assertEqual("bcl requested" in r.stderr, action == "bcl")
+            self.assertEqual("BCL st=1" in r.stdout, action in ("bcl", "cached"))
             self.assertEqual("SOC fmt=19" in r.stdout, action in ("soc", "cached"))
             self.assertEqual("ADC st=2" in r.stdout, action in ("adc", "cached"))
             self.assertEqual("BUSES st=stable" in r.stdout, action in ("buses", "cached"))
@@ -348,7 +352,7 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual("sample=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw", "buses", "adc", "soc"):
+        for action in ("resources", "port", "panel", "cached", "temp", "fan", "adsp", "game", "pdc", "charge", "audio", "bt", "accessory", "dpsw", "buses", "adc", "soc", "bcl"):
             check(action, 0)
         for bad in (6, 7, 8, 10, 11, 12, 13, 14, 15):
             check("capture", 1, base=0, level=0, bad=bad)

@@ -683,6 +683,30 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](bad, "soc")
 
+    def test_bcl_recomputes_monitor_values(self):
+        row = b"BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0"
+        self.check_cache("bcl", "/usr/sbin/sysctl -n kern.nxbcl", row)
+        off = b"BCL st=1 rev=04/02 ctl=00 applied=0"
+        na = row.replace(b"v=50/50", b"v=00/00").replace(b"3986", b"na")
+        for other in (off, na.replace(b"cap=01", b"cap=02"), row.replace(b"04/", b"03/").replace(b"-562", b"-468"),
+                      na.replace(b"00/00", b"7f/7f"), na.replace(b"00/00", b"50/51"),
+                      row.replace(b"fa/fa", b"01/01").replace(b"-562", b"93"),
+                      *(row.replace(b"fa/fa", v).replace(b"-562", b"na") for v in (b"00/00", b"ff/ff", b"fa/f9")),
+                      *(b"BCL st=-" + v + b" applied=0" for v in
+                        (b"1 page=000 reg=00", b"2 page=747 reg=00", b"3 page=701 reg=05", b"4 page=747 reg=86",
+                         b"5 page=747 reg=04", b"6 page=747 reg=0e", b"7 page=701 reg=00", b"8 page=000 reg=00"))):
+            self.assertEqual(live["hardware_report"](other+b"\n", "bcl"), other.decode())
+        for bad in (row+b"\nextra", row+b"\n\n", row[:-1]+b"1", off.replace(b"ctl=00", b"ctl=80"),
+                    row.replace(b"st=2", b"st=1"), row.replace(b"04/", b"00/"), row.replace(b"04/", b"03/"),
+                    row.replace(b"/02", b"/ff"), row.replace(b"80", b"ff"), row.replace(b"80", b"00"),
+                    row.replace(b"cap=01", b"cap=02"), row.replace(b"cap=01", b"cap=ff"),
+                    row.replace(b"3986", b"3987"), row.replace(b"-562", b"-563"), row.replace(b"-562", b"-0562"),
+                    row.replace(b"50/50", b"50/51"), row.replace(b"fa/fa", b"ff/ff"), row.replace(b"fa/fa", b"00/00"),
+                    b"BCL st=-3 page=701 reg=86 applied=0", b"BCL st=-6 page=747 reg=76 applied=0",
+                    b"BCL st=-2 page=147 reg=00 applied=0", b"BCL st=-7 page=000 reg=00 applied=0"):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](bad, "bcl")
+
     def test_adc_only_observes_status(self):
         row = (b"ADC st=2 pmk=514a sdam=2e07 owner=5 bank0=01/00/00/00/00/00 "
                b"bank1=00/01/86/01/00/00 flags=0/f applied=0")

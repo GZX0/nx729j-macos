@@ -7,7 +7,8 @@
 enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
        NX_ADSP_READ = 5, NX_GAME_READ = 6, NX_PDC_READ = 7, NX_CHARGE_READ = 8,
        NX_AUDIO_READ = 9, NX_BT_READ = 10, NX_ACCESSORY_READ = 11,
-       NX_DP_SWITCH_READ = 12, NX_BUSES_READ = 13, NX_ADC_READ = 14, NX_SOC_READ = 15, NX_LAST_READ = NX_SOC_READ,
+       NX_DP_SWITCH_READ = 12, NX_BUSES_READ = 13, NX_ADC_READ = 14, NX_SOC_READ = 15,
+       NX_BCL_READ = 16, NX_LAST_READ = NX_BCL_READ,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
 static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
@@ -35,7 +36,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
                                               nx_fan_status, nx_adsp_status, nx_game_status, nx_pdc_status,
                                               nx_charge_status, nx_audio_status, nx_bt_audit_status,
                                               nx_accessory_status, nx_dp_switch_status, nx_buses_status,
-                                              nx_adc_status, nx_soc_status};
+                                              nx_adc_status, nx_soc_status, nx_bcl_status};
   _Static_assert(sizeof readers / sizeof *readers == NX_LAST_READ, "probe dispatch mismatch");
   int (*sample)(char *, unsigned) = readers[which - 1];
   if (!sample) return ENOTSUP;
@@ -157,7 +158,10 @@ SYSCTL_PROC(_kern, OID_AUTO, nxsample, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_altmode_snapshot, "A", d_nx_alt);
-static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan pins/PWM, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6, 8 SCPQ, 9 audio pins, 10 Bluetooth firmware, 11 shoulder/motor/RGB pins, 12 DP switch pins, 13 I2C pads/GCC, 14 PMK ADC status, 15 SoC platform)";
+static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan pins/PWM, 5 ADSP IRQ/RSC, 6 game switch, 7 PDC6, 8 SCPQ, 9 audio pins, 10 Bluetooth firmware, 11 shoulder/motor/RGB pins, 12 DP switch pins, 13 I2C pads/GCC, 14 PMK ADC status, 15 SoC platform, 16 PM8550B BCL)";
+static const char d_nx_bcl[] BDE_DC = "Last manual NX729J PM8550B current limiter observation. No PMIC setup";
+SYSCTL_PROC(_kern, OID_AUTO, nxbcl, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_BCL_READ,
+            nx_hw_snapshot, "A", d_nx_bcl);
 static const char d_nx_soc[] BDE_DC = "Last manual NX729J SMEM platform observation. No serial, no sensor activation";
 SYSCTL_PROC(_kern, OID_AUTO, nxsoc, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_SOC_READ,
             nx_hw_snapshot, "A", d_nx_soc);
