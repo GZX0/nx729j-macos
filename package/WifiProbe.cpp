@@ -1500,6 +1500,50 @@ extern "C" void native_wifi_logf(int level, const char *fmt, ...) {
     char line[160]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     pLog(level, line);
 }
+#if defined(NX729J_WCN) && NX729J_WCN
+// Only the existing association and cached BSS data, never a new scan.
+// A probe response may omit the TIM, or the 384-byte IE cache may end
+// inside an element. Zero means unknown, never assume a DTIM of one.
+static unsigned nxDtimPeriod(const nw_bss_info &b) {
+    if (b.ie_len > sizeof b.ie) return 0;
+    unsigned found = 0;
+    for (unsigned pos = 0; pos < b.ie_len;) {
+        if (b.ie_len - pos < 2) return 0;
+        const unsigned id = b.ie[pos], bytes = b.ie[pos + 1];
+        pos += 2;
+        if (bytes > b.ie_len - pos) return 0;
+        if (id == 5) {
+            if (found || bytes < 4 || b.ie[pos] >= b.ie[pos + 1]) return 0;
+            found = b.ie[pos + 1];
+        }
+        pos += bytes;
+    }
+    return found;
+}
+static void nxLogBeacon() {
+    nw_wifi_status before{}, after{};
+    constexpr uint8_t blank[6] = {};
+    nw_wifi_status_get(&before);
+    if (before.state != NW_STA_UP || before.result != NW_RES_OK || !before.freq_mhz ||
+        (before.bssid[0] & 1) || !memcmp(before.bssid, blank, 6)) return;
+    const int count = nw_wifi_bss_count();
+    if (count <= 0 || count > 128) return;
+    unsigned interval = 0, dtim = 0;
+    nw_bss_info b{};
+    for (int i = 0; i < count; ++i) {
+        if (nw_wifi_bss_get(i, &b)) return;
+        if (before.freq_mhz != b.freq_mhz || memcmp(before.bssid, b.bssid, 6)) continue;
+        if (interval || !b.beacon_int) return;
+        interval = b.beacon_int;
+        dtim = nxDtimPeriod(b);
+    }
+    if (!interval) return;
+    nw_wifi_status_get(&after);
+    if (after.state != NW_STA_UP || after.result != NW_RES_OK ||
+        after.freq_mhz != before.freq_mhz || memcmp(after.bssid, before.bssid, 6)) return;
+    native_wifi_logf(6, "wifi: cached beacon-tu %u dtim %u", interval, dtim);
+}
+#endif
 void netStart() {
     struct nw_wifi_status status; nw_wifi_status_get(&status);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -1767,6 +1811,7 @@ void wifiStack(volatile uint32_t *m, uint64_t barBytes) {
             // Publish presence only, never a session ID. Updated at most
             // once per 30 seconds by the existing diagnostics loop.
             __atomic_store_n(&nx_wifi_owner, cs.active_session ? 1 : 0, __ATOMIC_RELEASE);
+            nxLogBeacon();
 #endif
             native_wifi_logf(6, "wifi: control owner %llu opens %llu closes %llu last %u status %u", cs.active_session, cs.connections, cs.disconnections, cs.last_operation, cs.last_status);
             char link[128]; nw_wifi_link_state(link, sizeof(link));

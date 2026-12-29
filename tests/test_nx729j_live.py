@@ -209,6 +209,122 @@ class WifiLinkProbe(unittest.TestCase):
             run.assert_not_called()
 
 
+class WifiTrafficProbe(unittest.TestCase):
+    raw = (b"10001 6 wifi-net: input stalls 1, kicks 2, cleared after a kick 1, longest 3 s\n"
+           b"10001 6 wifi-net: rx no buffer 4, chained 5, longest frame 1514; tx refused 6\n"
+           b"10001 6 wifi-net: tcp segments in order 551, ahead of a gap 7, late 8\n"
+           b"10001 6 wifi-net: tcp gaps closed after <2ms 1 <10ms 2 <50ms 0 <150ms 3 more 1\n"
+           b"10002 6 wifi-net: tx src 42 0 0 1 0 fw 1 0 0 0 0 0 0 tqm 32 0 0 0 2 0 0 0 0 0 3 4 5 6 7\n"
+           b"30500 6 wifi: rx reo 512 2 34 11 err 7 push 1 2 3 4 dma4=1 reo0=5\n"
+           b"30500 6 wifi: rx rings refill free 64; waiting 0 1 2 3; queued 0, dropped 9\n"
+           b"30742 6 wifi: worker rounds 553 active-permille 17 max-step-us 70 yields 8\n"
+           b"30743 6 wifi: worker cpu-ms 23 step-ms 21 frames 17 interrupts 11\n")
+    wire = (b"stalls 10001 1 2 1 3\n"
+            b"buffers 10001 4 5 1514 6\n"
+            b"tcp 10001 551 7 8\n"
+            b"gaps 10001 1 2 0 3 1\n"
+            b"tqm 10002 32 2 3 4 5 6 7\n"
+            b"reo 30500 512 2 34 11 7\n"
+            b"drops 30500 9\n"
+            b"worker 30742 553 17 70 8\n"
+            b"irq 30743 23 21 17 11\n")
+    report = ("ms=10001 input_stalls=1 kicks=2 cleared_after_kick=1 longest_stall_s=3\n"
+              "ms=10001 rx_no_buffer=4 rx_chained=5 rx_longest_bytes=1514 tx_refused=6\n"
+              "ms=10001 tcp_in_order=551 tcp_ahead=7 tcp_late=8\n"
+              "ms=10001 gap_lt2ms=1 gap_2_10ms=2 gap_10_50ms=0 gap_50_150ms=3 gap_ge150ms=1\n"
+              "ms=10002 tqm_acked=32 tqm_aged=2 tqm_drop_threshold=3 tqm_drop_no_desc=4 "
+              "tqm_drop_invalid=5 tqm_drop_multicast=6 tqm_drop_vdev=7\n"
+              "ms=30500 reo_rx0=512 reo_rx1=2 reo_rx2=34 reo_rx3=11 rx_err_ring=7\n"
+              "ms=30500 rx_boundary_dropped=9\n"
+              "ms=30742 rounds=553 active_permille=17 max_step_us=70 yields=8\n"
+              "ms=30743 cpu_ms=23 step_ms=21 frames=17 interrupts=11")
+
+    @unittest.skipUnless(SHELL, "POSIX shell needed for command fixture")
+    def test_cached_beacon_timing_excludes_identity(self):
+        query = live["WIFI_TRAFFIC_QUERY"].replace("/usr/sbin/sysctl -n kern.unixnu_wifi_log", "cat")
+        data = (b"234 6 wifi: cached beacon-tu 100 dtim 0\n"
+                b"235 6 wifi: cached beacon-tu 100 dtim 1 private\n"
+                b"236 6 wifi: cached beacon-tu 100 dtim 3\n")
+        result = subprocess.check_output([SHELL, "-c", query], input=data)
+        self.assertEqual(live["wifi_traffic_report"](result),
+                         "ms=234 beacon_tu=100 dtim_period=0\nms=236 beacon_tu=100 dtim_period=3")
+
+    @unittest.skipUnless(SHELL, "POSIX shell needed for command fixture")
+    def test_filter_releases_only_complete_counters_in_ring_order(self):
+        query = live["WIFI_TRAFFIC_QUERY"].replace("/usr/sbin/sysctl -n kern.unixnu_wifi_log", "cat")
+        tx = self.raw.splitlines()[4]
+        # A 100-byte body ending partway into the final decimal counter
+        # still matches the grammar. The total line can also hit 111 bytes.
+        clipped = b"wifi-net: tx src 123456789 0 0 1 0 fw 1 0 0 0 0 0 0 tqm 32 0 0 0 2 0 0 0 0 0 3 4 5 6 "
+        clipped = clipped.replace(b"tqm 32", b"tqm 12345678")
+        other = (b"10001 6 wifi-net: en0 address 192.0.2.1, packets in 2 out 5; frames to the stack 2, refused 0 (last 0)\n"
+                 b"10001 6 wifi: link ssid private 00:11:22:33:44:55\n"
+                 b"10001 6 wifi: control owner 9452 opens 1 closes 0 last 8 status 0\n"
+                 b"10001 6 wifi-net: input stalls 1, kicks 2, cleared after a kick 1, longest 3 s private\n"
+                 b"10001 6 wifi: rx rings queued 0, dropped 4 private\n"
+                 + tx[:-2] + b"\n" + tx.replace(b"42 0 0 1 0 fw", b"42 0 0 1 fw") + b"\n"
+                 + b"12345 6 " + clipped.ljust(100, b"9") + b"\n"
+                 + b"1234567890 6 " + clipped.ljust(98, b"9") + b"\n")
+        self.assertEqual(subprocess.check_output([SHELL, "-c", query], input=other + self.raw + other), self.wire)
+        result = subprocess.run([SHELL, "-c", query], input=other, stdout=subprocess.PIPE)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b"")
+
+    @unittest.skipUnless(SHELL, "POSIX shell needed for command fixture")
+    def test_suppressed_samples_are_neither_duplicated_nor_filled_with_zero(self):
+        query = live["WIFI_TRAFFIC_QUERY"].replace("/usr/sbin/sysctl -n kern.unixnu_wifi_log", "cat")
+        raw = self.raw.splitlines(keepends=True)
+        data = (raw[0] + raw[1] + raw[0].replace(b"10001", b"20003") + raw[-1]
+                + b"31000 6 wifi: rx rings queued 0, dropped 1\n"
+                + raw[0].replace(b"10001", b"43003") + b"60000 6 wifi: rx rings dropped 2\n")
+        result = subprocess.check_output([SHELL, "-c", query], input=data)
+        self.assertEqual(result, b"buffers 10001 4 5 1514 6\nstalls 20003 1 2 1 3\nirq 30743 23 21 17 11\n"
+                                 b"drops 31000 1\nstalls 43003 1 2 1 3\ndrops 60000 2\n")
+        self.assertNotIn("tcp", live["wifi_traffic_report"](result))
+
+    def test_numeric_only_with_independent_sample_limits(self):
+        decode = live["wifi_traffic_report"]
+        self.assertEqual(decode(self.wire), self.report)
+        self.assertEqual(decode(self.wire.rstrip()), self.report)
+        self.assertEqual(decode(b"drops 0 0\n"), "ms=0 rx_boundary_dropped=0")
+        self.assertEqual(decode(b"drops 4294967295 1\ndrops 1 2"), "ms=4294967295 rx_boundary_dropped=1\nms=1 rx_boundary_dropped=2")
+        for bad in (b"beacon 0 0 1", b"beacon 0 65536 0", b"beacon 0 100 256",
+                    b"", b"\xff", self.wire + b"\n", self.wire + b"private", b"stalls 2 3 4 5 6 7",
+                    b"drops 1 2\n" * 3, b"drops 0 4294967296", b"irq 0 18446744073709551616 1 1 1",
+                    b"worker 0 1 1001 0 0", b"drops 3 -2", b"tcp 1 2 3 4\t", b"tqm 2 1 2 3 4 5 6"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                decode(bad)
+
+    def test_fixed_read_only_ssh_query_and_fail_closed_output(self):
+        query = live["WIFI_TRAFFIC_QUERY"]
+        for options, prefix in ((["--ssh", "alias"], []), (["--connect", TARGET, "--fingerprint", PRINT], [ROW, KEYGEN])):
+            for bad in (False, True):
+                data = self.wire + (b"private" if bad else b"")
+                with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+                    run.side_effect = [subprocess.CompletedProcess([], 0, x) for x in (*prefix, data)]
+                    if bad:
+                        with self.assertRaises(SystemExit) as err:
+                            live["main"]([*options, "--wifi-traffic"])
+                        self.assertNotIn("private", str(err.exception))
+                        self.assertEqual(out.getvalue(), "")
+                    else:
+                        live["main"]([*options, "--wifi-traffic"])
+                        self.assertEqual(out.getvalue(), self.report + "\n")
+                    if prefix:
+                        self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
+                    else:
+                        self.assertEqual(run.call_args.kwargs["input"], (query + "\n").encode("ascii"))
+                    self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+        with patch("subprocess.run") as run, patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit):
+                live["main"](["--wifi-link", "--wifi-traffic"])
+            with self.assertRaises(ValueError):
+                live["collect"]("alias", wifi_traffic=True, wifi=True)
+            with self.assertRaises(ValueError):
+                live["connect"](TARGET, PRINT, wifi_traffic=True, battery="service")
+            run.assert_not_called()
+
+
 class InteractiveLan(unittest.TestCase):
     def test_keyscan_comment_and_windows_retry_still_pin_the_host(self):
         banner = f"# {ADDRESS}:22 SSH-2.0-OpenSSH_10.5\n".encode()
@@ -418,6 +534,8 @@ class Temperatures(unittest.TestCase):
 
 
 class BatteryReports(unittest.TestCase):
+    plan = (b"cmd_db=plan xo=3 lcx=-1/1 lmx=3/4 applied=0\n"
+            b"LP0=16383@0 SH0=1@0 MC0=9@2 ACV=8@9 CE0=-1@-1 SN3=-2@-1 SN0=17@0 SH1=1@1")
     inventory = (b"cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=invalid "
                  b"LP0=missing SH0=present MC0=present ACV=present power=unknown pdc6=unchecked")
     sample = b"phase=6 percent=83 usb=1 details=1 status=2 uv=7829200 ua=-300500 decic=293"
@@ -430,6 +548,7 @@ class BatteryReports(unittest.TestCase):
             ("service", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
              b"3\n2\n" + self.sample, b"start=3 publish=2 " + self.sample),
             ("resources", "/usr/sbin/sysctl -n kern.nxbat_db", self.inventory, self.inventory),
+            ("plan", "/usr/sbin/sysctl -n kern.nxbat_plan", self.plan, self.plan),
             ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
              self.row[self.row.index(b"seq="):]),
         ):
@@ -444,6 +563,14 @@ class BatteryReports(unittest.TestCase):
                 self.assertEqual(live["main"](args), 0)
                 self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
                 self.assertEqual(captured.getvalue(), expected.decode() + "\n")
+
+    def test_reject_bad_vote_plan(self):
+        for before, after in ((b"xo=3", b"xo=4"), (b"3/4", b"5/4"), (b"3/4", b"3/-1"),
+                              (b"3/4", b"4/16"), (b"applied=0", b"applied=1"), (b"16383", b"16384"),
+                              (b"-1@-1", b"-1@0"), (b"8@9", b"8@10"), (b"8@9", b"1@9"),
+                              (b"SH1=1", b"SH1=8"), (b"CE0", b"LP0"), (b"@1", b"@1\nprivate")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["battery_report"](self.plan.replace(before, after), "plan")
 
     def test_reject_unexpected_output_or_mixed_boot_ids(self):
         read = live["battery_report"]

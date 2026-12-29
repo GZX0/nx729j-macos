@@ -52,6 +52,7 @@ BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
     "resources": "/usr/sbin/sysctl -n kern.nxbat_db",
+    "plan": "/usr/sbin/sysctl -n kern.nxbat_plan",
     "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
 }
 _SAMPLE = re.compile(
@@ -68,6 +69,27 @@ def battery_report(data, mode):
     if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
         raise ValueError(message)
     lines = data.removesuffix(b"\n").split(b"\n")
+    if mode == "plan":
+        # A valid proxy index may coexist with an unsatisfied vendor
+        # request. Missing and malformed BCM rows have distinct sentinels.
+        index = rb"(-1|[1-9]|1[0-5])"
+        pair = index + b"/" + index
+        match = len(lines) == 2 and re.fullmatch(
+            rb"cmd_db=plan xo=(?:3|-1) lcx=" + pair + b" lmx=" + pair + b" applied=0", lines[0])
+        if not match or int(match[1]) > int(match[2]) or int(match[3]) > int(match[4]):
+            raise ValueError(message)
+        keys = (b"LP0", b"SH0", b"MC0", b"ACV", b"CE0", b"SN3", b"SN0", b"SH1")
+        cells = lines[1].split(b" ")
+        if len(cells) != len(keys):
+            raise ValueError(message)
+        for name, cell in zip(keys, cells):
+            if cell in (name + b"=-1@-1", name + b"=-2@-1"):
+                continue
+            m = re.fullmatch(name + rb"=([1-9][0-9]{0,4})@[0-9]", cell)
+            if (not m or int(m[1]) > 16383 or (name == b"ACV" and m[1] != b"8")
+                    or (name == b"SH1" and m[1] != b"1")):
+                raise ValueError(message)
+        return b"\n".join(lines).decode("ascii")
     if mode == "resources":
         keys = (b"xo.lvl", b"lcx.lvl", b"lmx.lvl", b"LP0", b"SH0", b"MC0", b"ACV")
         inventory = b" ".join(re.escape(k) + rb"=(?:present|missing|invalid)" for k in keys)
@@ -131,9 +153,11 @@ def temperature_report(data):
     return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}"
 
 
-def report_query(wifi, wifi_link, battery, board_report=False, temperature=False):
-    if sum((wifi, wifi_link, battery is not None, board_report, temperature)) > 1:
+def report_query(wifi, wifi_link, battery, board_report=False, temperature=False, wifi_traffic=False):
+    if sum((wifi, wifi_link, battery is not None, board_report, temperature, wifi_traffic)) > 1:
         raise ValueError("Request one report per connection.")
+    if wifi_traffic:
+        return WIFI_TRAFFIC_QUERY
     if temperature:
         return TEMPERATURE_QUERY
     if battery is not None:
@@ -203,6 +227,10 @@ def _link_value(name, value):
         return int(value) <= 1000
     if name in ("mcs", "nss", "bw_code", "gi"):
         return int(value) < 256
+    if name == "beacon_tu":
+        return 0 < int(value) < 65536
+    if name == "dtim_period":
+        return int(value) < 256
     if name in ("rounds", "max_step_us", "yields", "cpu_ms", "step_ms"):
         return int(value) < 1 << 64
     return int(value) < 1 << 32
@@ -228,6 +256,90 @@ def wifi_link_report(data):
         if groups > 2:
             raise ValueError(message)
         last = kind
+        result.append(" ".join(f"{name}={value}" for name, value in zip(names, values)))
+    return "\n".join(result)
+
+
+# WifiNet reports every 10 s while joined. WifiProbe and Ath12kWifi use
+# independent 30 s timers. The log suppresses repeated text, so preserve
+# timestamps and keep two actual observations per kind, in ring order.
+# Ignore rows at either truncation limit (100 body bytes or 111 total):
+# a clipped trailing number can still look valid. Never copy raw lines.
+WIFI_TRAFFIC_QUERY = r"""/usr/sbin/sysctl -n kern.unixnu_wifi_log 2>/dev/null | LC_ALL=C /usr/bin/awk '
+function keep(kind, values) {
+    gsub(/[,;]/, "", values)
+    if (older[kind]) delete rows[older[kind]]
+    older[kind] = latest[kind]
+    latest[kind] = NR
+    rows[NR] = kind " " $1 " " values
+}
+length($0) >= 111 || length($0) - length($1) - 3 >= 100 { next }
+/^[0-9]+ 6 wifi: cached beacon-tu [0-9]+ dtim [0-9]+$/ {
+    keep("beacon", $6 " " $8); next
+}
+/^[0-9]+ 6 wifi-net: input stalls [0-9]+, kicks [0-9]+, cleared after a kick [0-9]+, longest [0-9]+ s$/ {
+    keep("stalls", $6 " " $8 " " $13 " " $15); next
+}
+/^[0-9]+ 6 wifi-net: rx no buffer [0-9]+, chained [0-9]+, longest frame [0-9]+; tx refused [0-9]+$/ {
+    keep("buffers", $7 " " $9 " " $12 " " $15); next
+}
+/^[0-9]+ 6 wifi-net: tcp segments in order [0-9]+, ahead of a gap [0-9]+, late [0-9]+$/ {
+    keep("tcp", $8 " " $13 " " $15); next
+}
+/^[0-9]+ 6 wifi-net: tcp gaps closed after <2ms [0-9]+ <10ms [0-9]+ <50ms [0-9]+ <150ms [0-9]+ more [0-9]+$/ {
+    keep("gaps", $9 " " $11 " " $13 " " $15 " " $17); next
+}
+/^[0-9]+ 6 wifi-net: tx src( [0-9]+)+ fw( [0-9]+)+ tqm( [0-9]+)+$/ && NF == 34 && $11 == "fw" && $19 == "tqm" {
+    keep("tqm", $20 " " $24 " " $30 " " $31 " " $32 " " $33 " " $34); next
+}
+/^[0-9]+ 6 wifi: rx reo [0-9]+ [0-9]+ [0-9]+ [0-9]+ err [0-9]+ push( [0-9]+)*( (dma|reo)[0-9]+=[0-9]+)*$/ {
+    keep("reo", $6 " " $7 " " $8 " " $9 " " $11); next
+}
+/^[0-9]+ 6 wifi: rx rings (refill free -?[0-9]+; waiting( [0-9]+)*; )?(queued [0-9]+, )?dropped [0-9]+$/ {
+    keep("drops", $NF); next
+}
+/^[0-9]+ 6 wifi: worker rounds [0-9]+ active-permille [0-9]+ max-step-us [0-9]+ yields [0-9]+$/ {
+    keep("worker", $6 " " $8 " " $10 " " $12); next
+}
+/^[0-9]+ 6 wifi: worker cpu-ms [0-9]+ step-ms [0-9]+ frames [0-9]+ interrupts [0-9]+$/ {
+    keep("irq", $6 " " $8 " " $10 " " $12); next
+}
+END {
+    for (i = 1; i <= NR; ++i) if (i in rows) { print rows[i]; found = 1 }
+    if (!found) exit 2
+}'"""
+
+# TQM release reasons from ath12k/wifi7/hal_desc.h. Only decode the known
+# 5-source, 7-firmware-status, 15-reason layout. TCP gaps are observations
+# of out-of-order segments, not a packet-loss percentage.
+TRAFFIC_ROWS = {
+    "beacon": ("ms", "beacon_tu", "dtim_period"),
+    "stalls": ("ms", "input_stalls", "kicks", "cleared_after_kick", "longest_stall_s"),
+    "buffers": ("ms", "rx_no_buffer", "rx_chained", "rx_longest_bytes", "tx_refused"),
+    "tcp": ("ms", "tcp_in_order", "tcp_ahead", "tcp_late"),
+    "gaps": ("ms", "gap_lt2ms", "gap_2_10ms", "gap_10_50ms", "gap_50_150ms", "gap_ge150ms"),
+    "tqm": ("ms", "tqm_acked", "tqm_aged", "tqm_drop_threshold", "tqm_drop_no_desc",
+            "tqm_drop_invalid", "tqm_drop_multicast", "tqm_drop_vdev"),
+    "reo": ("ms", "reo_rx0", "reo_rx1", "reo_rx2", "reo_rx3", "rx_err_ring"),
+    "drops": ("ms", "rx_boundary_dropped"),
+    "worker": LINK_ROWS["4"],
+    "irq": LINK_ROWS["5"],
+}
+
+
+def wifi_traffic_report(data):
+    """Only release a complete, checked reply of timestamped driver counters."""
+    message = "Unexpected Wi-Fi traffic report. Raw output withheld."
+    if not data or len(data) > 2048 or not data.isascii():
+        raise ValueError(message)
+    result, counts = [], {}
+    for line in data.decode("ascii").removesuffix("\n").split("\n"):
+        kind, *values = line.split(" ")
+        names = TRAFFIC_ROWS.get(kind)
+        if (not names or counts.get(kind, 0) >= 2 or len(values) != len(names) or
+                not all(_link_value(name, value) for name, value in zip(names, values))):
+            raise ValueError(message)
+        counts[kind] = counts.get(kind, 0) + 1
         result.append(" ".join(f"{name}={value}" for name, value in zip(names, values)))
     return "\n".join(result)
 
@@ -280,11 +392,11 @@ def command(host):
             "-o", "ConnectTimeout=30", host, "/bin/sh -s"]
 
 
-def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False):
-    query = report_query(wifi, wifi_link, battery, temperature=temperature)
+def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False, wifi_traffic=False):
+    query = report_query(wifi, wifi_link, battery, temperature=temperature, wifi_traffic=wifi_traffic)
     probe = query + "\n" if query else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
-                          stderr=subprocess.DEVNULL if wifi_link or battery or temperature else None,
+                          stderr=subprocess.DEVNULL if wifi_link or wifi_traffic or battery or temperature else None,
                           check=True, timeout=90 if host else 30)
     if temperature:
         return temperature_report(proc.stdout)
@@ -292,6 +404,8 @@ def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature
         return battery_report(proc.stdout, battery)
     if wifi_link:
         return wifi_link_report(proc.stdout)
+    if wifi_traffic:
+        return wifi_traffic_report(proc.stdout)
     if wifi:
         return wifi_report(proc.stdout)
     lines = proc.stdout.decode("ascii").splitlines()
@@ -370,9 +484,9 @@ def verified_host_line(target, fingerprint, via_usbmux=None):
 
 
 def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=False, wifi_link=False, battery=None,
-            temperature=False):
+            temperature=False, wifi_traffic=False):
     """Pin one session to the verified key. Reports request one fixed command."""
-    query = report_query(wifi, wifi_link, battery, board_report, temperature)
+    query = report_query(wifi, wifi_link, battery, board_report, temperature, wifi_traffic)
     if board_report and via_usbmux is None:
         raise ValueError("The USB board report requires a local forward.")
     line = verified_host_line(target, fingerprint, via_usbmux)
@@ -396,7 +510,7 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
             # No shell prompt, PTY, uploaded script or arbitrary command.
             # Leave password prompts to the user's OpenSSH console. Never
             # display raw SSH stdout, even on malformed login banners.
-            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or battery or temperature else {}
+            quiet = {"stderr": subprocess.DEVNULL} if wifi_link or wifi_traffic or battery or temperature else {}
             result = subprocess.run([*args, "-n", target, query],
                                     cwd=known.parent, stdout=subprocess.PIPE,
                                     timeout=90 if via_usbmux is not None else 120, **quiet)
@@ -407,6 +521,9 @@ def connect(target, fingerprint, via_usbmux=None, *, board_report=False, wifi=Fa
                 return 0
             if battery:
                 print(battery_report(result.stdout, battery))
+                return 0
+            if wifi_traffic:
+                print(wifi_traffic_report(result.stdout))
                 return 0
             if wifi or wifi_link:
                 print(wifi_link_report(result.stdout) if wifi_link else wifi_report(result.stdout))
@@ -438,8 +555,10 @@ def main(argv=None):
                         help="only read WCN7850 counters (kern.wcn) and exit, without opening a shell prompt")
     report.add_argument("--wifi-link", action="store_true",
                         help="read up to two recent numeric link, DMA, interrupt and worker samples")
+    report.add_argument("--wifi-traffic", action="store_true",
+                        help="read up to two logged samples per Wi-Fi stall, drop, TCP and worker counter")
     report.add_argument("--battery", choices=tuple(BATTERY_QUERIES),
-                        help="read battery values, service state, cmd-db metadata or previous boot records without starting the DSP")
+                        help="read battery values, service state, cmd-db inventory/plan or previous boot records without starting the DSP")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
@@ -448,7 +567,8 @@ def main(argv=None):
     if args.connect is not None:
         try:
             return connect(args.connect, args.fingerprint, args.via_usbmux,
-                           wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery, temperature=args.temperature)
+                           wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery, temperature=args.temperature,
+                           wifi_traffic=args.wifi_traffic)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
         except (OSError, subprocess.SubprocessError) as exc:
@@ -456,7 +576,7 @@ def main(argv=None):
             raise SystemExit(f"OpenSSH failed ({type(exc).__name__}). Check the OpenSSH client, {link} and Remote Login.") from None
     try:
         print(collect(args.ssh, wifi=args.wifi, wifi_link=args.wifi_link, battery=args.battery,
-                      temperature=args.temperature))
+                      temperature=args.temperature, wifi_traffic=args.wifi_traffic))
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         raise SystemExit(f"Unable to read macOS status ({type(exc).__name__}). Check the SSH host and login.") from None
 
