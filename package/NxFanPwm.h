@@ -7,6 +7,26 @@
 
 namespace nx_fan {
 constexpr unsigned periodRequestNs=40000, settleMs=10, supplyUv=3312000;
+// Linux NX729J fcd37871: cpu0-thermal (TSENS1 sensor 1), NOT the
+// hottest CPU, requests 0,51,102,153,204,255. Thermal core crosses
+// upward at >= trip and downward strictly below trip - hysteresis.
+// Temperatures are tenths of a degree C in the NX telemetry ABI.
+struct Curve {
+    static constexpr int trips[] = {480,580,680,780,850};
+    static constexpr int hysteresis=30;
+    static constexpr int next(int cpu0,int previous) {
+        if (previous<0 || previous>5 || cpu0 < -400 || cpu0>1500) return -1;
+        int level=previous;
+        while (level<5 && cpu0>=trips[level]) ++level;
+        while (level && cpu0<trips[level-1]-hysteresis) --level;
+        return level;
+    }
+    // An isolated temperature sample has no trustworthy previous duty.
+    // Give both bounds instead of claiming the motor is running.
+    struct Range {int low,high;};
+    static constexpr Range preview(int cpu0) {return {next(cpu0,0),next(cpu0,5)};}
+};
+
 struct Program {
     uint8_t clock=0, divider=0;
     uint16_t ticks=0;

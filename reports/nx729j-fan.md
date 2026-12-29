@@ -12,6 +12,18 @@ HyperOS4 的 7 份基础设备树均将 L16B 描述为 2.800 V。I²C 0x988000 �
 
 ### 五档控制
 
+在[同机 Linux 的 cpu0-thermal](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L170-L229)中，CPU0 对应 TSENS1 的 1 号传感器。原来显示的 `cpu0_2` 是三颗核心的最高温，不能代替它。新源码的温度采样额外保留 CPU0，读取缓存的命令仍为 `sysctl -n kern.nxtemp`。温度单位是 0.1°C。缺失时输出 `cpu0=na fan_curve=na applied=0`，不使用其他核心估算。
+
+| 风扇档位 | 升档温度 | 降档温度 | Linux PWM 值 |
+| --- | --- | --- | --- |
+| 1 | ≥48°C | <45°C | 51 |
+| 2 | ≥58°C | <55°C | 102 |
+| 3 | ≥68°C | <65°C | 153 |
+| 4 | ≥78°C | <75°C | 204 |
+| 5 | ≥85°C | <82°C | 255 |
+
+按 [Linux 热管理回差判断](https://github.com/gregkh/linux/blob/v6.18.66/drivers/thermal/thermal_core.c#L554-L588)，在降档阈值处保留原档。一次手动读取没有连续的温度历史，因此 `cpu0=551 fan_curve=1/2 applied=0` 表示 CPU0 为 55.1°C 时，依前一档可能选 1 或 2。预览不触发风扇、电压、引脚或中断操作。主机测试遍历 −40 至 150°C 的所有十分度与六种初始状态。真实启动、失速保护和测速仍待确认。
+
 [控制器](../package/NxFanPwm.h)按原机运行周期请求 40000 ns 和每档 8000 ns 占空时间。[测试](../tests/nx729j_fan_pwm.cpp)独立遍历 Linux 6.18.66 的时钟、分辨率和预分频组合，得到以下候选。实际以硬件子类型和回读为准。
 
 | PM8550 定时器 | 时钟 | 分频 | 寄存器 41 / 42 | 周期 ns | 一至五档计数 |

@@ -175,4 +175,26 @@ void faults() {
     assert(c.apply(0,io,p)==C::Rail && c.retired && p.on && c.powered && io.writes==8);
 }
 }
-int main() {periods(0x130b);periods(0x130c);transitions(11);transitions(12);faults();}
+static void thermal() {
+    using nx_fan::Curve;
+    const int trips[] = {480,580,680,780,850};
+    for (int t=-400;t<=1500;++t) {
+        const auto range=Curve::preview(t);
+        assert(range.low>=0 && range.high<=5 && range.high-range.low>=0 && range.high-range.low<=1);
+        for (int initial=0;initial<=5;++initial) {
+            int expect=0;
+            for (int i=0;i<5;++i) expect+=t>=trips[i]-(i<initial ? 30 : 0);
+            const int next=Curve::next(t,initial);
+            assert(next==expect && next>=range.low && next<=range.high);
+            assert(Curve::next(t,next)==next);
+        }
+    }
+    for(int i=0;i<5;++i) {
+        const int t=trips[i];
+        assert(Curve::next(t,i)==i+1 && Curve::next(t-1,i)==i);
+        assert(Curve::next(t-30,i+1)==i+1 && Curve::next(t-31,i+1)==i);
+    }
+    assert(Curve::next(-401,1)<0 && Curve::next(1501,1)<0 && Curve::next(INT32_MIN,1)<0);
+    assert(Curve::next(480,6)<0 && Curve::next(480,-1)<0);
+}
+int main() {thermal();periods(0x130b);periods(0x130c);transitions(11);transitions(12);faults();}

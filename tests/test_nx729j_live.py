@@ -733,6 +733,20 @@ class Temperatures(unittest.TestCase):
             self.assertIn("gpu=na", out.getvalue())
             self.assertIn("ddr=-1.0C", out.getvalue())
 
+    def test_cpu0_fan_hysteresis(self):
+        parse = live["temperature_report"]
+        for temp, band in [(449, "0/0"), (450, "0/1"), (479, "0/1"), (480, "1/1"),
+                           (550, "1/2"), (680, "3/3"), (820, "4/5"), (850, "5/5")]:
+            line = self.full.replace(b"403", b"860") + f" cpu0={temp} fan_curve={band} applied=0".encode()
+            self.assertIn(f"cpu0={temp/10:.1f}C fan_curve={band} applied=0", parse(line))
+        no0 = self.partial.replace(b"1fe0/206/0", b"1fe0/204/0") + b" cpu0=na fan_curve=na applied=0"
+        self.assertIn("cpu0=na fan_curve=na applied=0", parse(no0))
+        for bad in (no0.replace(b"cpu0=na", b"cpu0=301"), line.replace(b"applied=0", b"applied=1"),
+                    line.replace(b"5/5", b"4/5"), line.replace(b"850", b"861"),
+                    line.replace(b"850", b"na"), line.replace(b"5/5", b"na")):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                parse(bad)
+
     def test_reject_inconsistent_readings(self):
         for bad in [b"", self.full + b"\nprivate", self.full.replace(b"cpu=403", b"cpu=401"),
                     self.full.replace(b"gpu=508", b"gpu=1501"), self.full.replace(b"ready=7", b"ready=4"),

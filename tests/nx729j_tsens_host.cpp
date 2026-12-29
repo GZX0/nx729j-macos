@@ -194,6 +194,14 @@ int main() {
     assert(n > 0 && n == int(strlen(text)) && n < 512 && mapped == 63);
     assert(strstr(text,"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409"));
     assert(strstr(text,"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0"));
+    assert(strstr(text,"cpu0=401 fan_curve=0/0 applied=0"));
+    // A warmer CPU1 must not promote the CPU0 fan curve.
+    regs[4].words[40+2] = word(901);
+    regs[4].words[40+1] = word(551);
+    assert(nx_tsens_status(text,512)>0 && strstr(text,"cpu0=551 fan_curve=1/2 applied=0") &&
+           strstr(text,"cpu0_2=901"));
+    regs[4].words[40+1] = ~0u;
+    assert(nx_tsens_status(text,512)>0 && strstr(text,"cpu0=na fan_curve=na applied=0"));
     assert(nx_tsens_status(text,4) == -EOVERFLOW);
     setup();
     regs[0].words[0] = ~0u;

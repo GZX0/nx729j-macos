@@ -234,7 +234,8 @@ def temperature_report(data):
                       for key in (b"valid", b"enabled", b"alarm"))
     m = re.fullmatch(rb"TSENS st=(ok|partial) units=dC " + values +
                      rb" mapped=([0-7]) ready=([0-7]) " + masks +
-                     rb" v=[0-9a-f]{1,8}/[0-9a-f]{1,8}/[0-9a-f]{1,8}\n?", data)
+                     rb" v=[0-9a-f]{1,8}/[0-9a-f]{1,8}/[0-9a-f]{1,8}"
+                     rb"(?: cpu0=(na|-?[0-9]{1,4}) fan_curve=(na|[0-5]/[0-5]) applied=0)?\n?", data)
     if not m:
         raise ValueError(message)
     nums = [None if item == b"na" else int(item) for item in m.groups()[1:7]]
@@ -256,7 +257,22 @@ def temperature_report(data):
         raise ValueError(message)
     readings = " ".join(f"{name}=na" if n is None else f"{name}={n / 10:.1f}C"
                         for name, n in zip(names, nums))
-    return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}"
+    extra = ""
+    if m[13] is not None:
+        cpu0 = None if m[13] == b"na" else int(m[13])
+        if (cpu0 is not None) != bool(valid[1] & 2):
+            raise ValueError(message)
+        band, value = "na", "na"
+        if cpu0 is not None:
+            if not -400 <= cpu0 <= nums[2] or ((valid[1] & 14) == 2 and cpu0 != nums[2]):
+                raise ValueError(message)
+            trips = (480, 580, 680, 780, 850)
+            band = f"{sum(cpu0 >= t for t in trips)}/{sum(cpu0 >= t - 30 for t in trips)}"
+            value = f"{cpu0 / 10:.1f}C"
+        if m[14] != band.encode():
+            raise ValueError(message)
+        extra = f" cpu0={value} fan_curve={band} applied=0"
+    return f"cached TSENS {m[1].decode()} {readings} alarm={m[12].decode()}{extra}"
 
 
 _ADSP_WORD = rb"(0|[1-9a-f][0-9a-f]{0,7})"

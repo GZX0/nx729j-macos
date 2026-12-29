@@ -60,7 +60,7 @@ struct Snapshot {
     unsigned mapped = 0, ready = 0;
     unsigned version[3] = {}, enabled[3] = {}, valid[3] = {}, alarm[3] = {};
     int32_t hottest[THERMAL_GROUPS];
-    int32_t ddr = THERMAL_NONE;
+    int32_t ddr = THERMAL_NONE, cpu0 = THERMAL_NONE;
     Snapshot() { for (auto &v : hottest) v = THERMAL_NONE; }
 
     template<class Window>
@@ -101,6 +101,7 @@ struct Snapshot {
             if (!(seen & (1u << s))) continue;
             auto &peak = hottest[thermal_group_of[c][s]];
             if (values[s] > peak) peak = values[s];
+            if (c == 1 && s == 1) cpu0 = values[s];
             if (c == 1 && s == 9) ddr = values[s];
         }
     }
@@ -113,18 +114,26 @@ struct Snapshot {
             if (valid[i] != wanted[i]) complete = false;
             if (hottest[i] > cpu) cpu = hottest[i];
         }
-        const int32_t nums[] = {cpu, hottest[THERMAL_GROUP_GPU], hottest[0], hottest[1], hottest[2], ddr};
-        char field[6][8];
-        for (unsigned i = 0; i < 6; ++i) {
+        const int32_t nums[] = {cpu, hottest[THERMAL_GROUP_GPU], hottest[0], hottest[1], hottest[2], ddr, cpu0};
+        char field[7][8];
+        for (unsigned i = 0; i < 7; ++i) {
             if (nums[i] == THERMAL_NONE) snprintf(field[i], sizeof field[i], "na");
             else snprintf(field[i], sizeof field[i], "%d", nums[i]);
         }
+        const auto band = nx_fan::Curve::preview(cpu0);
+        char range[4] = "na";
+        if (band.low >= 0) {
+            range[0] = char('0' + band.low);
+            range[1] = '/';
+            range[2] = char('0' + band.high);
+        }
         const int n = snprintf(text, size,
             "TSENS st=%s units=dC cpu=%s gpu=%s cpu0_2=%s cpu3_6=%s cpu7=%s ddr=%s "
-            "mapped=%x ready=%x valid=%x/%x/%x enabled=%x/%x/%x alarm=%x/%x/%x v=%x/%x/%x",
+            "mapped=%x ready=%x valid=%x/%x/%x enabled=%x/%x/%x alarm=%x/%x/%x v=%x/%x/%x "
+            "cpu0=%s fan_curve=%s applied=0",
             complete ? "ok" : "partial", field[0], field[1], field[2], field[3], field[4], field[5],
             mapped, ready, valid[0], valid[1], valid[2], enabled[0], enabled[1], enabled[2],
-            alarm[0], alarm[1], alarm[2], version[0], version[1], version[2]);
+            alarm[0], alarm[1], alarm[2], version[0], version[1], version[2], field[6], range);
         return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
     }
 };
@@ -198,5 +207,6 @@ extern "C" int nx_tsens_status(char *text, unsigned size) {
         if (readSleeping()) return -EBUSY;
         snap.sample<nx_tsens::Region>(c);
     }
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return snap.report(text, size);
 }
