@@ -136,6 +136,9 @@ printf '%s\n' "$port" | awk -v expected="$status_word" '
             exit !(field["attached"]=="no" && field["cc"]=="none" && field["power"]=="none" &&
                    field["vbus"]=="absent" && field["data"]=="none")
         }
+        # Reject a port-change indication even on earlier kernels that
+        # still label this sample as host. Match View::sameAttachment.
+        if (nibble(5)>=4 || nibble(6)>=8 || nibble(6)%2 || nibble(7)>=8) exit 1
         source=nibble(3)%2
         if (field["attached"]!="yes" || field["cc"]!~/^cc[12]$/ || field["vbus"]!="present" ||
             field["power"]!=(source ? "source" : "sink")) exit 1

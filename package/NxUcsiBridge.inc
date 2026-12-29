@@ -129,6 +129,10 @@ static void nxPortService() {
     const bool take = nxPortPending && timely;
     const bool takeInput = nxInputPending && timely;
     const bool takePan = nxPanPending && timely;
+    const bool expiredPort = nxPortPending && !timely;
+    const bool expiredInput = nxInputPending && !timely;
+    if (expiredPort) nxPortView = {nx_ucsi::View::Expired, nxPortView.generation};
+    if (expiredInput) nxInputView = {NxInputView::Expired, nxInputView.generation};
     if (takePan) nxPanView.state = NxPan::Enabling;
     if (take) nxPortView.phase = nx_ucsi::View::Running;
     if (takeInput) {
@@ -137,6 +141,7 @@ static void nxPortService() {
     }
     nxPortPending = nxInputPending = nxPanPending = false;
     IOLockUnlock(lock);
+    gNxBattery.expireQueued(expiredPort,expiredInput);
     auto pan = gNxBattery.notifications(gGlink, takePan);
     auto view = gNxBattery.connector(gGlink, take);
     auto input = gNxBattery.input(gGlink, takeInput);
@@ -185,9 +190,12 @@ static nx_ucsi::View nxPortCopy(bool &pending, unsigned *window=nullptr) {
     return view;
 }
 extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
+    if (generation) *generation = 0;
+    if (status) *status = 0;
+    if (!generation || !status || generation==status) return false;
     bool pending;
     const auto v = nxPortCopy(pending);
-    if (pending || !generation || !status || !v.fresh(nxBatteryClock())) return false;
+    if (pending || !v.fresh(nxBatteryClock())) return false;
     *generation = v.generation;
     *status = v.status;
     return true;

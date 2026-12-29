@@ -48,7 +48,9 @@ void partners() {
         link(s, true, status, true);
         assert(is(s.power, "sink") && is(s.dp, "active") && s.ucsiValid);
         assert(is(s.data, p == 1 ? "device" : p == 2 || p == 4 ? "host" : "unknown"));
-        const uint32_t reject[] = {status ^ source, status ^ (1u << 19), status ^ (1u << 21)};
+        const uint32_t reject[] = {status ^ source, status ^ (1u << 19), status ^ (1u << 21),
+                                   status | 0x80, status | 0x100, status | 0x800,
+                                   status | 0x4000, status | 0x8000};
         for (auto v : reject) {
             link(s, true, v, false);
             assert(is(s.data, "unknown"));

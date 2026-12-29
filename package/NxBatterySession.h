@@ -46,6 +46,12 @@ struct Session {
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }
     UsbInput::View inputView() const { return probe.input.view; }
+    // A queued request that aged out was never sent. Do not republish
+    // the previous insertion's (still young) data when clearing pending.
+    void expireQueued(bool port, bool input) {
+        if (port) probe.connector.invalidate();
+        if (input) probe.input.invalidate();
+    }
     nx_alt::Subscription::View panView() const { return probe.pan.view; }
     nx_alt::Subscription::View notifications(QcomGlink &link, bool requested) {
         const uint64_t now = clockMs ? clockMs() : 0;

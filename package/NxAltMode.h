@@ -14,7 +14,16 @@ struct Sample {
     uint16_t svid = 0;
     uint8_t orientation = 2, mux = 0, pin = 0, hpd = 0, irq = 0;
     bool listening = false;
-    enum Problem : uint8_t { None, Mux, Svid, Orientation, Assignment, Irq } problem = None;
+    enum Problem : uint8_t { None, Mux, Svid, Orientation, Assignment, Irq, Change, Frame } problem = None;
+
+    // Do not synthesize another PAN event or extend its lifetime. Only a
+    // new, complete notification can restore an old insertion's polarity.
+    void withdraw(Problem why) {
+        if (!events) return;
+        problem = why;
+        svid = mux = pin = hpd = irq = 0;
+        orientation = 2;
+    }
 
     static uint32_t word(const uint8_t *p) {
         return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24;
@@ -47,8 +56,7 @@ struct Sample {
         events = events == UINT32_MAX ? 1u : events + 1u;
         received = now;
         if (problem != None) {
-            svid = mux = pin = hpd = irq = 0;
-            orientation = 2;
+            withdraw(problem);
             return true;
         }
         svid = sid;
@@ -83,7 +91,8 @@ struct Sample {
             n = print(buf, bytes, "alt=%s port=0 events=%u", state(now), events);
         else if (problem != None) {
             const char *why = problem == Mux ? "mux" : problem == Svid ? "svid" :
-                              problem == Orientation ? "orientation" : problem == Assignment ? "pin" : "irq";
+                              problem == Orientation ? "orientation" : problem == Assignment ? "pin" :
+                              problem == Change ? "change" : problem == Frame ? "frame" : "irq";
             n = print(buf, bytes, "alt=invalid port=0 events=%u age_ms=%u reason=%s",
                       events, unsigned(now - received), why);
         } else {

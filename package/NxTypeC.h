@@ -239,8 +239,8 @@ inline void link(Status &r, bool valid, uint32_t ucsi, bool dpActive) {
     r.dp = dpActive ? "active" : "inactive"; // local driver only, not sink presence
     r.data = r.attach == Status::Detached ? "none" : "unknown";
     if (!valid || r.state != 2 || r.attach != Status::Attached || !(r.raw.misc & 32u) ||
-        !(ucsi & (1u << 19)) || !(ucsi & (1u << 21)) ||
-        (ucsi & (1u << 15)) || bool(ucsi & (1u << 20)) != bool(r.raw.misc & 64u)) return;
+        !nx_ucsi::View::sameAttachment(ucsi) || !(ucsi & (1u << 21)) ||
+        bool(ucsi & (1u << 20)) != bool(r.raw.misc & 64u)) return;
     const bool source = r.raw.misc & 64u;
     const unsigned rd = r.src & ~0x20u;
     if (source && rd != 4 && rd != 8) return;

@@ -17,6 +17,14 @@ struct View {
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
     }
+    // UCSI 1.x change flags. Do not combine a previous PAN with a
+    // disconnect/reconnect, different partner, CAM, PD reset or error.
+    // The raw GET remains available to diagnose an unsettled port.
+    static constexpr bool sameAttachment(uint32_t word) {
+        constexpr uint32_t changed = (1u<<7)|(1u<<8)|(1u<<11)|(1u<<14)|(1u<<15);
+        return (word & (1u<<19)) && !(word & changed);
+    }
+    bool sameAttachment() const { return sameAttachment(status); }
     const char *name(uint64_t now) const {
         switch (phase) {
             case Idle: return "idle";
@@ -35,6 +43,7 @@ struct Query {
     static constexpr unsigned owner = 32779, maxBytes = 64;
     static constexpr uint64_t budgetMs = 4000;
     enum Error : unsigned { Link = 1, Timeout, Protocol, Version, Occupied, Rejected, Send };
+    enum class Notice { None, Command, External, Malformed };
     View view{};
     bool running() const { return view.phase == View::Running; }
     bool start(uint64_t now) {
@@ -92,20 +101,19 @@ struct Query {
         else next = now + 50;
     }
     // True means that the message belongs exclusively to UCSI.
-    bool receive(const uint8_t *p, unsigned n, uint64_t now) {
+    bool receive(const uint8_t *p, unsigned n, uint64_t now, Notice *notice=nullptr) {
+        if (notice) *notice = Notice::None;
         if (!p || n < 4 || word(p) != owner) return false;
         if (n >= 12 && word(p+8) == 0x13) {
-            // A doorbell is never evidence of a data role.
-            invalidate();
-            if (!active(now)) return true;
-            // An idle CCI sampled before this notification cannot authorize
-            // a GET, including one delayed by GLINK backpressure. Drain any
-            // outstanding read before allowing the next manual transaction.
-            if (step == Get) view.phase = View::Expired;
-            // Our queued GET and ACK may each ring the doorbell. A later
-            // read checks CCI. A notification overlapping the final read
-            // itself can be newer than that CCI, so discard this sample.
-            if (step == WaitCheck || step == Ack || step == WaitVerify) changed = true;
+            // ucsi_glink.c: ucsi_notify_ind_msg, UC_NOTIFY_RECEIVER_UCSI.
+            // A queued GET or ACK can ring before the WRITE_BUF response.
+            // Only accept those bells with a subsequent CCI read still
+            // to come. The last in-flight read may predate a new notice.
+            const bool valid = n==24 && word(p+4)==2 && !word(p+16);
+            const bool ours = active(now) && valid && (step==WaitGet || step==Read ||
+                              step==WaitRead || step==WaitAck || step==Verify);
+            if (notice) *notice = !valid ? Notice::Malformed : ours ? Notice::Command : Notice::External;
+            if (!ours) cableChanged();
             return true;
         }
         if (!active(now)) { invalidate(); return true; }

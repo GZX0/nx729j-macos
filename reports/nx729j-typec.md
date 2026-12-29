@@ -16,6 +16,8 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 运行 `sh scripts/nx729j-usb-role.sh status` 查看缓存。`pan=listening` 表示订阅收到回执。`notices` 和 `confirmed` 分别统计本次订阅后的端口通知和已确认数。`kern.nxalt` 单独显示最近的事件。两项都不能证明外接屏出图。发生端口事件或 USB 供电通知时，撤销已有 UCSI 角色。若 GET 已投递，先完成本次应答处理再丢弃结果。避免换线后继续沿用上一个 Hub 的主机角色。
 
+USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动模式或伙伴改变都会撤销旧 PAN 的方向和 HPD。`reason=change` 表示观察到变化，`reason=frame` 表示收到损坏的消息或通信失败。两者都保留真实事件数和时间。收到新 PAN 前，即使同一毫秒里 UCSI 又读到同样的设备，也不给出 AUX 或 QMP 路由。截断或类型错误的 PAN 不发 ACK，已启动的订阅停止。正常 GET 和 ACK 伴随的 24 字节门铃仍须用后续 CCI 核对。排队超时不会重新发布上一次的角色或电流。[本地回归](../tests/nx729j_battery_sample.cpp)通过两端 GLINK 队列测试断开、重连、换向、丢包和电池刷新。
+
 ## Hub 和外接屏
 
 新一轮 SSH 对照仍为电脑直连 CC2 受电，`ucsi=offline`、`alt=offline port=0 events=0`。IORegistry 未发现 AppleUSBXHCI 和 IOUSBHostDevice。此前接无外部供电 Hub 未获得稳定的 CC 结果。尚未确认手机对外供电，也未验证 USB 外设枚举或 DP 图像。

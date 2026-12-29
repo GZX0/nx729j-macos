@@ -28,6 +28,9 @@ struct Subscription {
     }
     bool active() const { return view.state == Enabling || view.state == Listening; }
     void disconnect() { if (active()) stop(Link); }
+    // A corrupt port notification cannot earn an ACK. Retire the owner
+    // rather than letting a later event pay an ambiguous ACK debt.
+    void malformed() { if (active()) stop(Reply); }
     // Only for an exact port-0 notification accepted by Sample::observe.
     // Keep a count even for HPD low, safe mode and invalid mux assignments.
     // The peer can notify while the enable reply is still outstanding.

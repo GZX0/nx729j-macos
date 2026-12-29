@@ -518,6 +518,121 @@ static void inputs() {
     nxInputView={}; nxInputPending=false;
 }
 
+// The same PMIC channel carries UCSI, power changes and PAN. Reproduce
+// cable swaps (including two frames stamped in the very same millisecond)
+// across the real GLINK FIFOs and sysctl/worker interlock.
+static void insertions() {
+    mode=3;
+    nxBatteryLock=&guard;
+    for (unsigned fault=0;fault<19;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={};
+        nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxPanPending=nxPortPending=nxInputPending=false;
+        auto pump=[&]() { s.pump(); nxPortService(); s.pump(); };
+        auto remote=[&](const uint8_t *data,unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,data,n));
+            pump();
+        };
+        uint8_t dp[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff,0,1,3};
+        dp[20]=0xc4;
+        uint8_t ack[16]={0x0c,0x80,0,0,1,0,0,0,0x15};
+        uint8_t usb[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
+        uint8_t bell[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
+        auto query=[&](uint32_t status, unsigned disturb=0) {
+            const unsigned before=s.connectorPackets;
+            uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
+            uint8_t sent[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+            assert(!nx_ucsi_submit()); pump();
+            remote(read,64);
+            remote(bell,24); remote(sent,16);
+            if (disturb==1) remote(usb,16);
+            if (disturb==2) remote(bell,23);
+            tick+=20; pump();
+            read[17]=9; read[19]=0x80;
+            for(unsigned i=0;i<4;++i) read[28+i]=uint8_t(status>>(8*i));
+            remote(read,64);
+            remote(sent,16); remote(bell,24);
+            tick+=20; pump();
+            if (disturb==3) remote(bell,24);
+            read[17]=0; read[19]=0x20;
+            remote(read,64);
+            assert(s.connectorPackets==before+5 && !guard.held);
+        };
+        char buf[512]{};
+        auto check=[&](const char *word) {
+            assert(nx_altmode_text(buf,sizeof buf)>0 && strstr(buf,word) && !guard.held);
+        };
+        s.notify(initialUp); s.complete();
+        nxBatteryReading=Reading::capture(s.live.report); pump();
+        assert(!nx_pan_submit()); pump();
+        remote(ack,12); remote(dp,32); remote(ack,12);
+        constexpr uint32_t host=0x406b0000;
+        query(host);
+        check("aux_target=reverse gate=hpd");
+        check("qmp_plan=usb3-dp2 usb_data=host qmp_gen=1");
+        uint32_t gen=0, value=0;
+        assert(nx_ucsi_connection(&gen,&value) && gen==1 && value==host);
+        dp[12]=1; remote(dp,32); dp[12]=0;
+        usb[12]=0x30; remote(usb,16); usb[12]=0x32;
+        check("aux_target=reverse gate=hpd");
+        if (fault==0) remote(usb,16);
+        if (fault==1) remote(bell,24);
+        if (fault==2) remote(dp,31);
+        if (fault==3) { dp[4]=1; remote(dp,32); dp[4]=2; }
+        if (fault==4) { bell[16]=1; remote(bell,24); bell[16]=0; }
+        if (fault==5) remote(usb,12);
+        if (fault>=6 && fault<=8) query(host,fault-5);
+        if (fault>=9 && fault<=14) {
+            const uint32_t bits[]={1u<<19,1u<<14,1u<<11,1u<<8,1u<<7,1u<<15};
+            query(host^bits[fault-9]);
+            assert(nx_ucsi_connection(&gen,&value) && value==(host^bits[fault-9]));
+        } else if (fault==15) {
+            assert(!nx_ucsi_submit());
+            assert(!nx_ucsi_connection(&gen,&value) && !gen && !value);
+            tick+=1000; pump(); pump();
+            assert(!nx_ucsi_connection(&gen,&value) && s.connectorPackets==5);
+            check("aux_target=unknown gate=ucsi");
+            continue;
+        } else if (fault==16) {
+            assert(!nx_usb_input_submit()); pump();
+            s.property(1,4900000,true); pump(); s.property(3,190000,true); pump();
+            assert(nxInputView.fresh(tick) && !nx_usb_input_submit());
+            tick+=1000; pump(); pump();
+            assert(!nxInputView.fresh(tick) && s.inputs==2);
+            continue;
+        } else {
+            if (fault==17) remote(dp,9);
+            if (fault==18) { bell[4]=1; remote(bell,24); bell[4]=2; }
+            assert(!nx_ucsi_connection(&gen,&value) && !gen && !value);
+        }
+        const bool broken=fault==2 || fault==3 || fault==17;
+        check(broken || fault==4 || fault==5 || fault==7 || fault==18 ? "reason=frame" : "reason=change");
+        assert(!strstr(buf,"qmp_plan=") && !strstr(buf,"aux_target="));
+        assert(nxAltReading.events==1 && nxAltReading.received==0 &&
+               nxAltReading.orientation==2 && !nxAltReading.mux && !nxAltReading.pin &&
+               !nxAltReading.hpd && !nxAltReading.irq && !nxAltReading.svid);
+        assert(s.acks==1 && nxPanView.confirmed==1 && nxPanView.notices==1);
+        query(host); // a new GET alone cannot revive an old HPD
+        check("alt=invalid");
+        dp[13]=0; remote(dp,32);
+        if (broken) {
+            assert(nxPanView.state==NxPan::Failed && s.acks==1);
+            check("aux_target=unknown gate=ack");
+        } else {
+            remote(ack,16); query(host);
+            assert(s.acks==2 && nxAltReading.events==2);
+            check("aux_target=normal gate=hpd");
+        }
+        tick=Sample::refreshMs; pump(); s.complete(); pump();
+        assert(s.gets==12 && s.enables==1 && !s.inputs && !guard.held);
+    }
+    nxBatteryLock=nullptr; fixture=nullptr; mode=0;
+    nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+    nxPanPending=nxPortPending=nxInputPending=false;
+}
+
 static void subscriptions() {
     char buf[128]{};
     auto check=[&](const char *expected) {
@@ -883,6 +998,7 @@ int main() {
     integrationTests();
     periodicTests();
     bridge::inputs();
+    bridge::insertions();
     bridge::subscriptions();
     bridge::gaps();
     bridge::test();

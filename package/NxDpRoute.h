@@ -53,7 +53,7 @@ struct Target {
         // power source and a data UFP, so don't require a power direction.
         const uint32_t s=port.status;
         const unsigned peer=s>>29;
-        if ((s & (1u<<15)) || !(s & (1u<<19)) || !(s & (1u<<22)) ||
+        if (!port.sameAttachment() || !(s & (1u<<22)) ||
             ((s>>16)&7u)!=3 || (peer!=2 && peer!=4)) return {Path::Unknown,"partner"};
         return {a.orientation ? Path::Reverse : Path::Normal,a.hpd ? "hpd" : "hpd-low",
                 a.events,port.generation,uint8_t(a.mux==2 ? 4 : 2),bool(a.hpd),bool(a.irq)};

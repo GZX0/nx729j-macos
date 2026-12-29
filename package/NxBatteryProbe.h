@@ -51,9 +51,12 @@ struct Probe {
             connector.invalidate();
             return;
         }
+        const bool started = connector.running();
         connector.tick(now, [&](const uint8_t *msg, unsigned n) {
             return qcom_glink_send(&link, channel, msg, n);
         });
+        if (started && connector.view.phase == nx_ucsi::View::Failed)
+            alt.withdraw(nx_alt::Sample::Frame);
     }
 
     bool start(QcomGlink &link, unsigned adsp, unsigned battery, uint64_t (*now)() = nullptr) {
@@ -115,26 +118,47 @@ private:
     }
     static void receive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
         Probe &self = *static_cast<Probe *>(context);
+        if (!data) return;
         if (self.altClock && self.phase != Stopped) {
             const auto now = self.altClock();
             if (self.pan.response(data, length, now)) return;
-            if (self.connector.receive(data, length, now)) {
-                if (length >= 12 && detail::le32(data+8) == 0x13) self.input.invalidate();
+            using Notice = nx_ucsi::Query::Notice;
+            using Alt = nx_alt::Sample;
+            const bool outstanding = self.connector.running();
+            Notice bell{};
+            if (self.connector.receive(data, length, now, &bell)) {
+                const auto &port = self.connector.view;
+                if (bell!=Notice::None) self.input.invalidate();
+                if (bell==Notice::Malformed || port.phase==nx_ucsi::View::Failed ||
+                    (!outstanding && bell==Notice::None))
+                    self.alt.withdraw(Alt::Frame);
+                else if (bell==Notice::External ||
+                         (port.phase==nx_ucsi::View::Ready && !port.sameAttachment()))
+                    self.alt.withdraw(Alt::Change);
                 return;
             }
-            if (self.periodic && self.input.receive(data, length, now)) {
-                if (length == 16 && detail::le32(data+8) == 7 && data[12] == 0x32)
-                    self.connector.cableChanged();
-                return;
-            }
-        }
-        if (length == 32 && self.alt.listening && self.phase != Stopped) {
-            if (self.alt.observe(data, length, self.altClock())) {
+            // A new USB supply report can arrive independently of PAN
+            // and UCSI, even during the regular battery GET sequence.
+            if (length>=12 && detail::le32(data)==owner && detail::le32(data+8)==7 &&
+                (length==12 || data[12]==0x32)) {
+                self.alt.withdraw(length==16 && detail::le32(data+4)==2 ? Alt::Change : Alt::Frame);
                 self.input.invalidate();
                 self.connector.cableChanged();
-                self.pan.observed(self.alt.received);
+                return;
             }
-            return;
+            if (self.periodic && self.input.receive(data, length, now)) return;
+            if (self.alt.listening && length>=9 && detail::le32(data)==nx_alt::Subscription::owner &&
+                data[8]==0x16) {
+                if (length==32 && data[12]!=0) return; // unrelated physical port
+                self.input.invalidate();
+                self.connector.cableChanged();
+                if (self.alt.observe(data, length, now)) self.pan.observed(now);
+                else {
+                    self.alt.withdraw(Alt::Frame);
+                    self.pan.malformed();
+                }
+                return;
+            }
         }
         uint32_t value = 0;
         if (self.phase == WaitCapacity && reply(Query::Capacity, data, length, &value)) {
