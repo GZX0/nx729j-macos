@@ -66,6 +66,69 @@ struct HubConfig {
     }
 };
 
+// A SuperSpeed fixture must advertise the observed link. BOS sublink IDs
+// belong to the device, not PORTSC. Never use the fastest advertised rate
+// in place of the live root-port speed. No strings or container IDs escape.
+struct HubBos {
+    static constexpr unsigned headerBytes=5, maxBytes=256;
+    static unsigned size(const uint8_t (&h)[headerBytes]) {
+        const unsigned n=HubConfig::le16(h+2);
+        return h[0]==5 && h[1]==15 && h[4] && n>=15 && n<=maxBytes &&
+               5+3u*h[4]<=n ? n : 0;
+    }
+    // USB SSP sublink attributes (Linux 6.18 uapi/linux/usb/ch9.h).
+    // Only symmetric rates are supported by this test.
+    // Keep one RX/TX pair per local ID. Extra slower pairs may coexist.
+    static bool sublinks(const uint8_t *p,unsigned n,bool need10) {
+        if (n<12 || p[3] || (p[5]&0xfe) || p[6] || p[7] || (p[8]&0xf0) || p[10] || p[11])
+            return false;
+        const unsigned entries=1+(p[4]&31), ids=1+((HubConfig::le16(p+4)>>5)&15);
+        if (n!=12+4*entries || entries!=2*ids || !(p[9]&15) || !(p[9]>>4) ||
+            (need10 && p[9]!=0x11)) return false;
+        unsigned seen=0, rx=0, tx=0;
+        uint32_t rates[16]{};
+        bool ten=false;
+        for (unsigned i=0;i<entries;++i) {
+            const uint8_t *a=p+12+4*i;
+            const unsigned id=a[0]&15, bit=1u<<id, lp=a[1]>>6, exp=(a[0]>>4)&3;
+            const unsigned mantissa=HubConfig::le16(a+2);
+            if ((a[0]&0x40) || (a[1]&63) || lp>1 || !mantissa) return false;
+            unsigned &direction=a[0]&0x80 ? tx : rx;
+            if (direction&bit) return false;
+            direction|=bit;
+            const uint32_t rate=(lp<<20)|(exp<<16)|mantissa;
+            if ((seen&bit) && rates[id]!=rate) return false;
+            rates[id]=rate;
+            seen|=bit;
+            if (lp==1 && ((exp==3 && mantissa==10) || (exp==2 && mantissa==10000))) ten=true;
+        }
+        return rx==tx && (seen&(1u<<p[8])) && (!need10 || ten);
+    }
+    static bool parse(const uint8_t (&h)[headerBytes],const uint8_t *p,unsigned n,unsigned speed) {
+        if (!p || !n || n!=size(h) || (speed!=4 && speed!=5)) return false;
+        for (unsigned i=0;i<headerBytes;++i) if (p[i]!=h[i]) return false;
+        bool ss=false, ssp=false;
+        unsigned pos=headerBytes;
+        for (unsigned i=0;i<h[4];++i) {
+            if (n-pos<3) return false;
+            const uint8_t *cap=p+pos;
+            const unsigned bytes=cap[0];
+            if (bytes<3 || bytes>n-pos || cap[1]!=16) return false;
+            if (cap[2]==3) {
+                if (ss || bytes!=10 || (cap[3]&~2u) || (cap[4]&0xf8)!=8 || cap[5] ||
+                    cap[6]>3) return false;
+                ss=true;
+            } else if (cap[2]==10) {
+                if (ssp || !sublinks(cap,bytes,speed==5)) return false;
+                ssp=true;
+            } else if ((cap[2]==2 && bytes!=7) || (cap[2]==4 && bytes!=20) ||
+                       (cap[2]==5 && bytes<20)) return false;
+            pos+=bytes;
+        }
+        return pos==n && ss && (speed==4 || ssp);
+    }
+};
+
 struct HubDetails {
     enum class Control : uint8_t { Ganged, Individual, Absent };
     static constexpr unsigned maxPorts=31, maxBytes=15;

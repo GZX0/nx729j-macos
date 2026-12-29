@@ -71,6 +71,8 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 上面的默认 `run()` 保持在 Addressed 阶段。仅主机测试使用独立的 `runExternal()`，限定为 PD 受电、USB 数据主机、外部供电的已知 Hub。平台须单独验证外部电源、保护、空载条件和功率预算，并在每次访问前后重新核实授权，不能依靠设备自报的标识和额定取电量。手机上没有这个授权入口。某些 Hub 配置完成后会自行给插座供电，即使没有发出端口电源指令。
 
+针对 USB 3.x，授权后、配置前按 [Linux BOS 的二次读取](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/config.c#L1076-L1148)检查 5 字节头、总长、完整能力列表和前缀。单次最多 256 字节。5 Gbps 需要 SuperSpeed 声明。10 Gbps 还须在 [SSP 子链路属性](https://github.com/gregkh/linux/blob/v6.18.66/include/uapi/linux/usb/ch9.h#L991-L1030)里找到同一设备速率编号下对称的收发能力，每向单通道可达 10 Gbps。双通道各 5 Gbps 不满足此条件。设备内的编号不能直接与根端口的编号比较。最终速率始终取自协商完成的根端口，未查询序列号，报告不保留 BOS 中的设备标识。若能力不符，在 SET_CONFIGURATION 前停止。
+
 1. 确认当前配置为零，自供电状态有效。依照 [xHCI 端点初始化](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/host/xhci-mem.c#L1401-L1504)，仅给默认接口的中断 IN 端点留一个空环，不提交中断传输。验证端点和插槽上下文后，主机模型向设备发送 SET_CONFIGURATION 并核对配置及供电。
 2. 对照 [Linux Hub 描述符](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/hub.c#L416-L446)和[端口位定义](https://github.com/gregkh/linux/blob/v6.18.66/include/uapi/linux/usb/ch11.h#L115-L220)。高速 Hub 先读 9 字节，超过 7 口则按实际长度复读并核对前缀，最多 31 口。SuperSpeed 固定读 12 字节，最多 15 口。核对中断位图容量、不可拔端口、逻辑开关和过流保护方式，记录上电等待时间、TT 时间或链路延迟。
 3. 按端口号正序、逆序各读一遍，开始、中间、结束都复查自供电、配置号和 Hub 状态。两个样本的状态字和变化字要完全一致。只有相同的历史变化位可以保留，不能据此认定发生新插入。USB 2 电源是位 8，USB 3 为位 9。不会复位下游、写端口电源或清除变化位。短时间双读只能排除观察到的变化，无法替代 [Linux 的连接去抖](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/core/hub.c#L4705-L4740)或证明有键鼠可用。

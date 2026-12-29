@@ -12,11 +12,11 @@ namespace nx_usb::xhci {
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
-    Power, Configuration, Class, PortChanged
+    Power, Configuration, Class, PortChanged, Capability
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
                   ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
-                  HubBody, HubStatus, PortStatus, Release, Deconfigure };
+                  HubBody, HubStatus, PortStatus, Release, Deconfigure, BosHeader, BosBody };
 // Opt-in only. check() is a live platform grant, never inferred from VID/PID,
 // a USB descriptor, a PD contract or a read of VBUS. It must also cover the
 // possibility that a hub switches on its sockets automatically on configuration.
@@ -299,6 +299,21 @@ class Probe {
     bool boundary(const HubConfig &config) {
         return powered(Step::HubStatus) && active(Step::HubStatus,config.number) && healthyHub();
     }
+    bool checkBos() {
+        uint8_t head[HubBos::headerBytes]{}, body[HubBos::maxBytes]{};
+        if (!query(Step::BosHeader,Query::Bos,0,sizeof head,head)) return false;
+        const unsigned n=HubBos::size(head);
+        if (!n) return fail(Result::Capability);
+        if (!query(Step::BosBody,Query::Bos,0,n,body)) return false;
+        const bool ok=HubBos::parse(head,body,n,speed);
+        // Erase opaque capabilities after the completed transfer. Do not
+        // touch a DMA buffer after loss of its lease or a failed transfer.
+        volatile uint8_t *bytes=body;
+        for (unsigned i=0;i<n;++i) bytes[i]=0;
+        if (!live()) return false;
+        for (unsigned i=0;i<n;++i) mem.p[buffer+i]=0;
+        return ok || fail(Result::Capability);
+    }
     bool readClass(const HubConfig &config,HubDetails &details) {
         uint8_t head[12]{},body[HubDetails::maxBytes]{};
         const unsigned first=speed==3?9:12;
@@ -312,8 +327,9 @@ class Probe {
         if (!HubDetails::parse(n>first?body:head,n,speed,config,details)) return fail(Result::Class);
         // Leave the link TRB untouched even on a 31-port HS hub. Budget
         // three TRBs each for the initial descriptors (3), budget (2),
-        // select (3), class descriptor (2), boundaries (9), release (2).
-        static_assert(3*(21+2*HubDetails::maxPorts)<ringSize, "EP0 ring capacity");
+        // select (3), class descriptor (2), boundaries (9), release (2)
+        // and even the two SS-only BOS transfers.
+        static_assert(3*(23+2*HubDetails::maxPorts)<ringSize, "EP0 ring capacity");
         uint32_t previous[HubDetails::maxPorts]{};
         if (!boundary(config)) return false;
         for (unsigned pass=0;pass<2;++pass) {
@@ -345,6 +361,7 @@ class Probe {
             return fail(Result::Power);
         requestedMa=config.maxMa;
         granted=true;
+        if (speed!=3 && !checkBos()) return false;
         if (!active(Step::Budget,0) || !powered(Step::Budget)) return false;
         const unsigned addr=mem.get(outCtx+12)&255;
         if (!mem.interrupt(caps,root,speed,config)) return fail(Result::Configuration);

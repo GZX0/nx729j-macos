@@ -18,7 +18,8 @@ constexpr unsigned maxScratch=(dma::kBytes-scratch)/dma::kPage;
 // A parked interrupt ring, separate from both the EP0 buffer and the
 // scratchpads. It never receives a transfer or an endpoint doorbell.
 constexpr unsigned parked=buffer+0x400, parkedSize=32;
-static_assert(buffer+HubConfig::maxBytes<=parked && parked+16*parkedSize<=scratch &&
+static_assert(buffer+HubConfig::maxBytes<=parked && buffer+HubBos::maxBytes<=parked &&
+              parked+16*parkedSize<=scratch &&
               (parked&63)==0, "interrupt ring");
 static_assert(maxScratch==25 && scratchList+8*maxScratch<=erst && erst+16<=inCtx &&
               33*64<=outCtx-inCtx && ringSize*16==dma::kPage, "xHC layout");
@@ -197,7 +198,7 @@ struct Area {
     // Fixed request grammar for the explicit external-power survey. The two
     // allowed OUT requests set the approved configuration or undo it. No
     // class OUT, CLEAR_FEATURE, port power, reset, indicator or hub depth.
-    enum class Query { Active, Power, Enable, Release, Hub, Status, Port };
+    enum class Query { Active, Power, Enable, Release, Hub, Status, Port, Bos };
     bool query(unsigned &off,Query q,unsigned arg,unsigned bytes,unsigned speed) {
         if (!mbps(speed) || off<setup(3) || off>control+16*(ringSize-4) || (off&15)) return false;
         uint32_t req=0, index=0;
@@ -208,6 +209,10 @@ struct Area {
             case Query::Power:
                 if (bytes!=2 || arg) return false;
                 req=0x80; break;
+            case Query::Bos:
+                if (speed==3 || arg || (bytes!=HubBos::headerBytes &&
+                    (bytes<15 || bytes>HubBos::maxBytes))) return false;
+                req=0x0f000680; break;
             case Query::Enable: case Query::Release:
                 if (bytes || (q==Query::Enable ? !arg || arg>255 : arg!=0)) return false;
                 req=0x900|(arg<<16); break;
@@ -221,7 +226,8 @@ struct Area {
                 index=arg; break;
             default: return false;
         }
-        for (unsigned i=0;i<HubDetails::maxBytes;++i) p[buffer+i]=0;
+        const unsigned clear=q==Query::Bos?HubBos::maxBytes:HubDetails::maxBytes;
+        for (unsigned i=0;i<clear;++i) p[buffer+i]=0;
         trb(off,req,index|(bytes<<16),8,(2u<<10)|64|(bytes?3u<<16:0));
         if (bytes) trb(off+16,iova(buffer),0,bytes,(3u<<10)|(1u<<16)|5);
         trb(off+(bytes?32:16),0,0,0,(4u<<10)|33|(bytes?0:1u<<16));

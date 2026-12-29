@@ -404,12 +404,24 @@ enum class Defect {
     None, NoGrant, WrongId, Budget, VbusSource, BusPowered, AlreadySet, NoPower, LostPower,
     BadContext, BadConfig, Unplugged, WrongLength, WrongType, Changed, Capacity, BadStatus,
     BadPort, HubOcp, PortOcp, LocalLost, Dropped, OldStatus, BadDisable, BadRelease,
-    Interval, Mult, MaxEsit, EsitHi, Burst, Cycle, FinalOcp, FinalPower, FinalConfig
+    Interval, Mult, MaxEsit, EsitHi, Burst, Cycle, FinalOcp, FinalPower, FinalConfig,
+    BosSize, BosPrefix, BosSlow, BosLanes, BosCorrupt
 };
+// Match the Linux 6.18 xHCI SuperSpeed descriptors, but deliberately
+// number the 10 Gbit/s RX/TX sublinks differently from the root port.
+static void makeBos(uint8_t *p) {
+    const uint8_t wire[]={
+        5,15,50,0,3, 7,16,2,2,0,0,0,
+        10,16,3,0,8,0,3,0,0,0,
+        28,16,10,0,35,0,0,0,4,0x11,0,0,
+        0x34,0,5,0, 0xb4,0,5,0, 0x39,0x40,10,0, 0xb9,0x40,10,0
+    };
+    for (unsigned i=0;i<sizeof wire;++i) p[i]=wire[i];
+}
 struct Dock : Bus {
     unsigned ports, offset=0x5090, nextCmd=0x3030, classReads=0, snapshots=0, sets=0, releases=0;
     unsigned devConfig=0, portReads=0, denyAt=0, endpt;
-    unsigned changePort=0, flip=0;
+    unsigned changePort=0, flip=0, bosReads=0;
     mutable unsigned checked=0;
     Defect defect;
     Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1)
@@ -471,8 +483,25 @@ struct Dock : Bus {
         }
         for (unsigned i=0;i<15;++i) assert(!data[0x6000+i]);
         switch (req) {
+        case 0x0f000680: {
+            assert(usb3 && !devConfig && nextCmd==0x3030 && !sets && bosReads<2);
+            assert(n==(bosReads?50u:5u));
+            for (unsigned i=0;i<256;++i) assert(!data[0x6000+i]);
+            uint8_t wire[50]{};
+            makeBos(wire);
+            if (defect==Defect::BosSize) wire[3]=1;
+            if (defect==Defect::BosPrefix && bosReads) wire[4]=4;
+            if (defect==Defect::BosSlow) wire[44]=wire[48]=5;
+            if (defect==Defect::BosLanes) wire[31]=0x22;
+            if (defect==Defect::BosCorrupt) wire[46]=0x39;
+            for (unsigned i=0;i<n;++i) data[0x6000+i]=wire[i];
+            ++bosReads;
+            break;
+        }
         case 0x880:
             assert(n==1);
+            assert(bosReads==(usb3?2u:0u));
+            if (usb3 && !sets) for (unsigned i=0;i<256;++i) assert(!data[0x6000+i]);
             data[0x6000]=uint8_t(devConfig);
             if (defect==Defect::AlreadySet && !sets) data[0x6000]=1;
             if (defect==Defect::BadConfig && devConfig) data[0x6000]=2;
@@ -578,6 +607,7 @@ static void survey() {
             assert(b.snapshots==3 && b.portReads==2*n && b.sets==1 && b.releases==1 && !b.active);
             assert(b.offset<=0x5ff0 && b.mem.get(0x5ff0)==0x90005000 && b.mem.get(0x5ffc)==0x1803);
             assert(r.completions==b.bells && b.classReads==(!ss && n>7?2u:1u));
+            assert(b.bosReads==(ss?2u:0u) && r.linkMbps==(ss?(id==4?5000u:10000u):480u));
             const auto &h=r.details;
             assert(h.ports==n && h.fixed==2 && h.powerGoodMs==50 && h.controllerMa==10 && h.compound);
             assert(h.power==HubDetails::Control::Individual && h.protection==HubDetails::Control::Individual);
@@ -593,6 +623,20 @@ static void survey() {
             const Report r=b.inspect();
             assert(r.result!=Result::Hub && !b.sets && !b.releases && !r.configurationUnresolved);
             if (f==Defect::NoGrant || f==Defect::VbusSource) assert(!b.nwrite && !b.nread);
+        }
+        if (ss) {
+            const Defect failures[]={Defect::BosSize,Defect::BosPrefix,Defect::BosCorrupt,
+                                     Defect::BosSlow,Defect::BosLanes};
+            for (auto f : failures) {
+                Dock b(id,8,f);
+                const Report r=b.inspect();
+                if (id==4 && (f==Defect::BosSlow || f==Defect::BosLanes)) {
+                    assert(r.result==Result::Hub && r.linkMbps==5000);
+                    continue;
+                }
+                assert(r.result==Result::Capability && r.halted && !b.sets && !b.releases &&
+                       !r.configurationUnresolved && b.bosReads==(f==Defect::BosSize?1u:2u));
+            }
         }
         const Defect faults2[]={Defect::WrongLength,Defect::WrongType,Defect::BadStatus,Defect::BadPort,
                        Defect::BadDisable,ss?Defect::Capacity:Defect::Changed};
@@ -681,6 +725,10 @@ static void survey() {
     assert(!a.query(off,Area::Query::Status,0,1,3));
     assert(!a.query(off,Area::Query::Hub,0,15,5));
     assert(!a.query(off,Area::Query::Hub,0,16,3));
+    assert(!a.query(off,Area::Query::Bos,0,5,3));
+    assert(!a.query(off,Area::Query::Bos,1,5,4));
+    assert(!a.query(off,Area::Query::Bos,0,14,5));
+    assert(!a.query(off,Area::Query::Bos,0,257,5));
     assert(!a.query(off,Area::Query::Active,0,4,5));
     assert(!a.query(off,Area::Query::Power,0,2,6));
     assert(!a.query(off,static_cast<Area::Query>(99),0,1,3));
@@ -689,7 +737,67 @@ static void survey() {
     assert(!a.query(off,Area::Query::Hub,0,12,5));
 }
 
+static void capabilities() {
+    uint8_t data[257]{},h[5]{};
+    auto parse=[&](unsigned n,unsigned speed=5) {
+        for (unsigned i=0;i<5;++i) h[i]=data[i];
+        return HubBos::parse(h,data,n,speed);
+    };
+    makeBos(data);
+    assert(parse(50) && parse(50,4) && !parse(50,3));
+    assert(!HubBos::parse(h,nullptr,50,5));
+    for (unsigned i=0;i<=257;++i) {
+        assert(parse(i)==(i==50));
+        data[2]=uint8_t(i); data[3]=uint8_t(i>>8);
+        assert(parse(i)==(i==50));
+        makeBos(data);
+    }
+    for (unsigned offset=0;offset<=46;offset++) {
+        if (offset!=4 && offset!=5 && offset!=12 && offset!=22 && offset!=26 &&
+            offset!=27 && offset!=30 && offset!=31) continue;
+        for (unsigned value=0;value<256;++value) {
+            makeBos(data);
+            const auto original=data[offset];
+            data[offset]=uint8_t(value);
+            assert(parse(50)==(value==original || (offset==30 && value==9)));
+        }
+    }
+    // Every local ID is independent of the reported PORTSC speed ID.
+    for (unsigned id=0;id<16;++id) {
+        makeBos(data);
+        data[42]=uint8_t(0x30|id); data[46]=uint8_t(0xb0|id);
+        assert(parse(50)==(id!=4));
+    }
+    makeBos(data);
+    data[42]=0x29; data[46]=0xa9;
+    data[44]=data[48]=0x10; data[45]=data[49]=0x27;
+    assert(parse(50)); // 10,000 Mbit/s
+    data[49]=0;
+    assert(!parse(50));
+    makeBos(data);
+    data[2]=22; data[4]=2;
+    assert(parse(22,4) && !parse(22,5));
+    // Do not require or interpret a platform UUID, container ID, or
+    // vendor-specific records. Skip only strictly bounded records.
+    makeBos(data);
+    data[2]=0; data[3]=1; data[4]=5;
+    data[50]=20; data[51]=16; data[52]=4;
+    data[70]=186; data[71]=16; data[72]=0xfe;
+    assert(parse(256));
+    data[70]++;
+    assert(!parse(256));
+    data[70]--; data[52]=3;
+    assert(!parse(256));
+    makeBos(data);
+    const unsigned corrupt[]={0,1,6,13,16,18,23,25,28,29,32,33,38,39,40,43,46,48};
+    for (auto i : corrupt) {
+        makeBos(data); data[i]=0xff;
+        assert(!parse(50));
+    }
+}
+
 int main() {
+    capabilities();
     survey();
     descriptors();
     for (unsigned id=3;id<=5;++id) {
