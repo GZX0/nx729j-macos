@@ -1,0 +1,54 @@
+"""Audit the NX portion of the build manifest without running a kernel build."""
+import ast
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+KIT = ROOT / "package"
+SCRIPT = ROOT / "scripts/build-gop-legacy-display-27.py"
+
+
+class Manifest(unittest.TestCase):
+    def test_nx_sources(self):
+        tree = ast.parse(SCRIPT.read_text(encoding="utf-8"))
+        sources, host = set(), set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign) and any(
+                    getattr(t, "id", "") == "nx_host_headers" for t in node.targets):
+                names = host
+            elif isinstance(node, ast.AugAssign) and getattr(node.target, "id", "") == "sources":
+                names = sources
+            elif isinstance(node, ast.Assign) and any(
+                    getattr(t, "id", "") == "sources" for t in node.targets):
+                names = sources
+            else:
+                continue
+            names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
+                         and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
+        self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h"} <= sources)
+        self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxWcnPower.h"} <= host)
+        self.assertTrue(any(isinstance(n, ast.keyword) and n.arg == "nx729j_host_headers_sha256"
+                            and isinstance(n.value, ast.DictComp)
+                            and any(getattr(g.iter, "id", "") == "nx_host_headers" for g in n.value.generators)
+                            for n in ast.walk(tree)))
+        self.assertFalse(sources & host)
+        for name in host | sources:
+            self.assertTrue((KIT / name).is_file(), name)
+        if (ROOT / ".git").exists() and shutil.which("git"):
+            tracked = subprocess.check_output(
+                ["git", "ls-files", "--", "package/Nx*"], cwd=ROOT, text=True)
+            expected = {Path(line).name for line in tracked.splitlines()
+                        if Path(line).suffix in (".h", ".inc", ".c", ".cpp")}
+            self.assertFalse(expected - (sources | host), expected - (sources | host))
+        # A new include from production code must not remain classified as host-only.
+        for path in KIT.iterdir():
+            if path.name in host or path.suffix not in (".cpp", ".c", ".inc", ".h"):
+                continue
+            if path.name.startswith("Nx") and path.name not in sources:
+                continue
+            includes = set(re.findall(r'^\s*#\s*include\s*["<](Nx\w+\.h)[">]',
+                                      path.read_text(encoding="utf-8", errors="replace"), re.M))
+            self.assertFalse(includes & host, (path.name, includes & host))

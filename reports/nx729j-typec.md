@@ -20,6 +20,8 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 ## Hub 和外接屏
 
+2026-12-29 13:35 UTC 的接线经机主确认是电脑直连。CC2 受电，`sink=02 sm=19 misc=ab src=00`，此前同样接线记录过 `sm=39`。两次都观察到 Rp 3 A 和 VBUS。SCPQ 同次为 `chgr=87 en=00 ibat=05 dcdc=e2 usb=11`，USB 输入有效，充电阶段为 disabled，零电流位为 1，强制置零位为 0。实际电流还需要电量计，无法从这组标志判定充电分离、PD 合同、主机角色或 USB 速率。未接带外部供电的 Hub。MISC[7] 在空口和电脑直连时均出现，仅保留原始位。
+
 新一轮 SSH 对照仍为电脑直连 CC2 受电，`ucsi=offline`、`alt=offline port=0 events=0`。IORegistry 未发现 AppleUSBXHCI 和 IOUSBHostDevice。此前接无外部供电 Hub 未获得稳定的 CC 结果。尚未确认手机对外供电，也未验证 USB 外设枚举或 DP 图像。
 
 红魔同机 [Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L109-L141)在 PMIC GLINK 下定义双电源和双数据角色，方向输入为 TLMM 11。USB2 接 DWC3 和 PM8550B 中继，USB3 与 DP 共用 QMP PHY。端口角色协商、USB 主机枚举和 DP 链路训练需要分别验证。

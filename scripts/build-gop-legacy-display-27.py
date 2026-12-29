@@ -1182,7 +1182,13 @@ if USE_UPSTREAM_QCOM_DEVAUTH:
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
 if not MACOS:
     sources += [KITS / 'LegacyDisplaySupport27.c']
+nx_host_headers = []
 if MACOS:
+    # Keep the provenance of host-tested candidates separate. Hashing these
+    # headers does not imply they are linked into the kernel or enabled.
+    nx_host_headers = [KITS / name for name in ('NxHub.h', 'NxHubConfig.h', 'NxXhci.h',
+                         'NxWcnClock.h', 'NxWcnPower.h', 'NxWcnReadiness.h', 'NxWcnVrm.h')]
+    sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h']
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h',
                                         'NxTypeC.h', 'NxScpq.h', 'NxPanel.h', 'NxPanelCore.h', 'NxSlider.h', 'NxTsens.h', 'NxFanSense.h', 'NxFanPwm.h', 'NxGameSwitch.h',
@@ -1230,6 +1236,7 @@ def source_name(path):
 
 (OUT / 'build-report.json').write_text(json.dumps(dict(
     page_size=PAGE_SIZE, nx729j_screen_settings=screen_settings == '1',
+    nx729j_host_headers_sha256={source_name(p): sha(p) for p in nx_host_headers},
     source_sha256={source_name(p): sha(p) for p in sources}, generated_abi_sha256=sha(OUT / 'OriginalLegacyFramebufferABI.h'),
     kernelcache_sha256=abi['kernelcache_sha256'], compiled_object_sha256=sha(obj), archive_sha256=sha(archive),
     bindings={n: hex(v) for n, v in bindings.items()}, virtual_entries=len(slots), owned_entries=owned,
