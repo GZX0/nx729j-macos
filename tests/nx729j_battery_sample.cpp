@@ -274,6 +274,7 @@ struct Integration : Registry {
     uint8_t connectorPacket[64]{};
     unsigned connectorPackets=0, connectorBytes=0;
     unsigned inputs=0, lastInput=0;
+    unsigned enables=0, acks=0;
     Fifo out, in;
     QcomGlink apps{}, remote{};
     QcomGlinkChannel *pmic;
@@ -289,6 +290,14 @@ struct Integration : Registry {
     }
     static void get(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t n) {
         auto &s = *static_cast<Integration *>(ctx);
+        if (n && data[0]==0x0c) {
+            uint8_t expected[24]={0x0c,0x80,0,0,1,0,0,0,0x15};
+            expected[12]=s.enables ? 0x11 : 0x10;
+            assert(s.mode==2 && n==24 && !memcmp(data,expected,n));
+            if (s.enables) ++s.acks;
+            else ++s.enables;
+            return;
+        }
         if (n && data[0]==0x0b) {
             assert(n==12 || n==64);
             memcpy(s.connectorPacket,data,n);
@@ -509,6 +518,100 @@ static void inputs() {
     nxInputView={}; nxInputPending=false;
 }
 
+static void subscriptions() {
+    char buf[128]{};
+    auto check=[&](const char *expected) {
+        int n=nx_pan_text(buf,sizeof buf);
+        assert(n>0 && !strcmp(buf,expected) && !guard.held);
+    };
+    check("pan=offline wait=0 notices=0 confirmed=0 err=0");
+    assert(nx_pan_submit()==-ENOTSUP);
+    mode=3;
+    nxBatteryLock=&guard;
+    for(unsigned fault=0; fault<=5; ++fault) {
+        Integration s(2);
+        fixture=&s;
+        auto pump=[&]() { s.pump(); nxPortService(); s.pump(); };
+        auto remote=[&](const uint8_t *data, unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,data,n));
+            pump();
+        };
+        nxBatteryReading={};
+        nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxPanPending=nxPortPending=nxInputPending=false;
+        s.notify(initialUp);
+        pump();
+        assert(nx_pan_submit()==-EAGAIN);
+        s.complete();
+        nxBatteryReading=Reading::capture(s.live.report);
+        pump();
+        check("pan=off wait=0 notices=0 confirmed=0 err=0");
+        uint8_t dp[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff,0,1,3};
+        dp[20]=0x44;
+        uint8_t ack[16]={0x0c,0x80,0,0,1,0,0,0,0x15};
+        remote(dp,sizeof dp);
+        assert(!s.enables && !s.acks && nxAltReading.hpd && nxAltReading.events==1);
+        assert(!nx_pan_submit() && nx_pan_submit()==-EBUSY && nx_ucsi_submit()==-EBUSY);
+        check("pan=pending wait=0 notices=0 confirmed=0 err=0");
+        if(fault==1) {
+            tick=1000; pump();
+            assert(!s.enables && !nx_pan_submit());
+        }
+        pump();
+        assert(s.enables==1 && !s.acks && nx_usb_input_submit()==-EBUSY);
+        check("pan=enabling wait=1 notices=0 confirmed=0 err=0");
+        if(fault==2) {
+            tick=5000; pump(); remote(ack,12);
+            check("pan=failed wait=0 notices=0 confirmed=0 err=2");
+            assert(nx_pan_submit()==-EIO && !s.acks);
+            continue;
+        }
+        dp[12]=1; remote(dp,sizeof dp);
+        dp[12]=0; remote(dp,sizeof dp);
+        assert(!s.acks && nxAltReading.events==2);
+        if(fault==3) ack[12]=1;
+        remote(ack,16);
+        if(fault==3) {
+            check("pan=failed wait=0 notices=1 confirmed=0 err=4");
+            assert(!s.acks && nx_pan_submit()==-EIO);
+            continue;
+        }
+        assert(s.acks==1 && nx_pan_submit()==-EALREADY);
+        check("pan=listening wait=1 notices=1 confirmed=0 err=0");
+        dp[14]=0; remote(dp,sizeof dp);
+        assert(s.acks==1 && !nxAltReading.hpd && !nxAltReading.mux);
+        remote(ack,12);
+        assert(s.acks==2);
+        remote(ack,16);
+        check("pan=listening wait=0 notices=2 confirmed=2 err=0");
+        if(fault==4) {
+            nxBatteryInterrupted();
+            check("pan=failed wait=0 notices=2 confirmed=2 err=1");
+            remote(dp,sizeof dp);
+            assert(s.acks==2);
+            continue;
+        }
+        if(fault==5) {
+            remote(ack,12);
+            check("pan=failed wait=0 notices=2 confirmed=2 err=4");
+            continue;
+        }
+        tick=Sample::refreshMs;
+        pump();
+        assert(s.gets==7);
+        remote(dp,sizeof dp);
+        assert(s.acks==3 && !s.inputs && !s.connectorPackets);
+        remote(ack,16);
+        s.complete();
+        pump();
+        assert(s.gets==12 && s.enables==1 && s.acks==3);
+        check("pan=listening wait=0 notices=3 confirmed=3 err=0");
+    }
+    mode=0; nxBatteryLock=nullptr; fixture=nullptr;
+    nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+    nxPanPending=nxPortPending=nxInputPending=false;
+}
+
 static void gaps() {
     mode=3;
     nxBatteryLock=&guard;
@@ -620,9 +723,15 @@ static void test() {
     response(64,0x20000000);
     check("ucsi=ready gen=1 version=0110 status=402b0000 age_ms=250");
     assert(nx_ucsi_connection(&generation,&status) && generation==1 && status==0x402b0000);
-    uint8_t notice[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
+    uint8_t notice[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff};
+    notice[12]=1; // Ignore an unrelated port, including its detach.
     assert(!qcom_glink_send(&s.remote,s.pmic,notice,sizeof notice));
     s.pump(); pump();
+    assert(nx_ucsi_connection(&generation,&status) && !nxAltReading.events);
+    notice[12]=0;
+    assert(!qcom_glink_send(&s.remote,s.pmic,notice,sizeof notice));
+    s.pump(); pump();
+    assert(nxAltReading.events==1 && !nxAltReading.mux);
     check("ucsi=expired gen=1");
     assert(!nx_ucsi_connection(&generation,&status));
     tick=5000;
@@ -768,6 +877,7 @@ int main() {
     integrationTests();
     periodicTests();
     bridge::inputs();
+    bridge::subscriptions();
     bridge::gaps();
     bridge::test();
 }

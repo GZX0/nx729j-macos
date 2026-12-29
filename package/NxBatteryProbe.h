@@ -3,7 +3,7 @@
 // this object. Receiving a reply never queues a send from a GLINK callback.
 #pragma once
 #include "NxBatteryRead.h"
-#include "NxAltMode.h"
+#include "NxAltNotify.h"
 #include "NxUcsi.h"
 #include "NxUsbInput.h"
 #include "QcomGlink.h"
@@ -17,8 +17,21 @@ struct Probe {
     int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     bool connected() const { return channel && channel->up; }
     nx_alt::Sample alt{};
+    nx_alt::Subscription pan{};
     nx_ucsi::Query connector{};
     UsbInput input{};
+
+    // Independent GLINK owner. Service ACKs across battery refreshes but
+    // do not start a subscription from a refresh or unsolicited traffic.
+    void servicePan(QcomGlink &link, uint64_t now) {
+        if (!periodic || !connected() || link.broken || phase == Stopped) {
+            pan.disconnect();
+            return;
+        }
+        pan.tick(now, [&](const uint8_t *msg, unsigned n) {
+            return qcom_glink_send(&link, channel, msg, n);
+        });
+    }
 
     void serviceInput(QcomGlink &link, uint64_t now) {
         if (!periodic || phase != Done || !connected() || link.broken || connector.running()) {
@@ -91,6 +104,7 @@ private:
         if (!up) {
             self.phase = Stopped;
             self.alt.listening = false;
+            self.pan.disconnect();
             if (self.connector.running()) self.connector.stop(nx_ucsi::Query::Link);
             self.connector.invalidate();
             self.input.offline();
@@ -103,14 +117,23 @@ private:
         Probe &self = *static_cast<Probe *>(context);
         if (self.altClock && self.phase != Stopped) {
             const auto now = self.altClock();
+            if (self.pan.response(data, length, now)) return;
             if (self.connector.receive(data, length, now)) {
                 if (length >= 12 && detail::le32(data+8) == 0x13) self.input.invalidate();
                 return;
             }
-            if (self.periodic && self.input.receive(data, length, now)) return;
+            if (self.periodic && self.input.receive(data, length, now)) {
+                if (length == 16 && detail::le32(data+8) == 7 && data[12] == 0x32)
+                    self.connector.cableChanged();
+                return;
+            }
         }
         if (length == 32 && self.alt.listening && self.phase != Stopped) {
-            if (self.alt.observe(data, length, self.altClock())) self.input.invalidate();
+            if (self.alt.observe(data, length, self.altClock())) {
+                self.input.invalidate();
+                self.connector.cableChanged();
+                self.pan.observed(self.alt.received);
+            }
             return;
         }
         uint32_t value = 0;

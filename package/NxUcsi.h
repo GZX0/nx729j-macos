@@ -54,6 +54,15 @@ struct Query {
     void invalidate() {
         if (view.phase == View::Ready) { view.phase = View::Expired; view.status = 0; }
     }
+    // An external USB/Alt Mode event is not a UCSI command-complete
+    // doorbell. Even during GET/ACK it invalidates this whole transaction.
+    // Once a packet is queued, drain it (and ACK our GET) before reuse.
+    void cableChanged() {
+        invalidate();
+        if (!running()) return;
+        if (step == Check || step == Get) view.phase = View::Expired;
+        else changed = true;
+    }
     // Callback returns zero for queued, -1 for backpressure. Never send
     // from a GLINK receive callback, or retry an already queued request.
     template<class SendPacket>

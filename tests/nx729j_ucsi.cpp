@@ -131,4 +131,22 @@ int main() {
     Fixture other; other.tick(1); other.data[0]=0x0a;
     assert(!other.q.receive(other.data,64,other.now) && other.q.running());
     other.done(); other.failed(Query::Protocol);
+    // A disconnect can arrive before, during or after every exchange.
+    // Never publish the former host even when the final ACK succeeds.
+    for (unsigned edge=0; edge<=10; ++edge) {
+        Fixture f;
+        unsigned at=0;
+        auto event=[&]() { if(at++==edge) f.q.cableChanged(); };
+        event();
+        if(f.q.running()) { f.tick(1); event(); f.read(0); event(); }
+        if(f.q.running()) {
+            f.tick(2); event(); f.done(); event(); f.now+=20;
+            f.tick(1); event(); f.read(complete | (9u<<8)); event();
+            f.tick(3); event(); f.done(); event(); f.now+=20;
+            f.tick(1); event(); f.read(ack); event();
+        }
+        assert(f.q.view.phase==View::Expired && !f.q.view.status && !f.q.view.fresh(f.now));
+        assert(f.sent==(edge==0 ? 0u : edge<=2 ? 1u : 5u));
+        assert(f.q.start(f.now) && f.q.view.generation==2);
+    }
 }

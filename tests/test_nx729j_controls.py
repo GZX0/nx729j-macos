@@ -50,3 +50,6 @@ class DesktopControls(unittest.TestCase):
 
     def test_ucsi(self):
         self.compile_run("nx729j_ucsi.cpp")
+
+    def test_altmode_subscription(self):
+        self.compile_run("nx729j_alt_notify.cpp")

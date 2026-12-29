@@ -1,5 +1,13 @@
 # NX729J 的 USB-C 角色识别
 
+## 待上机的端口通知
+
+已加入[端口 0 的通知订阅](../package/NxAltNotify.h)，对照红魔项目使用的 [Linux 6.18.66 请求](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L108-L143)和[确认](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L207-L246)。UCSI 使用 32779，PAN 使用 32780。只有管理员明确写入 `kern.nxpan_enable=1`，已有的 ADSP/PMIC 会话在线、完整周期电池采样结束并有空闲时间，才会排队订阅一次。本项不会启动 ADSP。日常配置仍为关闭，尚无实机回执。
+
+已订阅时，工作线程在收到端口 0 通知后排队发送 PAN_ACK，允许电池刷新期间继续确认。一次只等一条无编号回执。仅接受对端的 12 字节头或带零返回码的 16 字节回执，这两种长度需再由真机核实。超时、链路中断、错误回执或队列溢出时停用该会话的主动请求。PAN 不接管引脚、供电或 PHY。
+
+运行 `sh scripts/nx729j-usb-role.sh status` 查看缓存。`pan=listening` 表示订阅收到回执。`notices` 和 `confirmed` 分别统计本次订阅后的端口通知和已确认数。`kern.nxalt` 单独显示最近的事件。两项都不能证明外接屏出图。发生端口事件或 USB 供电通知时，撤销已有 UCSI 角色。若 GET 已投递，先完成本次应答处理再丢弃结果。避免换线后继续沿用上一个 Hub 的主机角色。
+
 ## Hub 和外接屏
 
 新一轮 SSH 对照仍为电脑直连 CC2 受电，`ucsi=offline`、`alt=offline port=0 events=0`。IORegistry 未发现 AppleUSBXHCI 和 IOUSBHostDevice。此前接无外部供电 Hub 未获得稳定的 CC 结果。尚未确认手机对外供电，也未验证 USB 外设枚举或 DP 图像。
@@ -10,7 +18,7 @@
 
 待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。只有方向和归属均符合时才读 GPIO11 输入和 GPIO90/91 输出锁存位。复用为 PHY 等功能时显示 na，插拔期间读数有变化时丢弃整组。不会拉高使能、配置开关、开启 VBUS 或启动 PHY。
 
-[DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。未向 PMIC 订阅新事件，也未读取 EDID、执行链路训练或输出视频。下一轮应依次核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
+[DP 通知解析](../package/NxAltMode.h)对端口 0 分开记录断开、HPD 低、DP、过期和无效。检查方向、SVID、引脚分配和 IRQ，撤销不可靠的旧 HPD。C/E 与 D/F 分别对应四通道和双通道分配，仅代表收到的通知。尚未在手机上订阅新事件、读取 EDID、执行链路训练或输出视频。下一轮应分别核对 UCSI、插拔与供电、xHCI、Hub 设备和 DP Alt Mode，再验证 AUX 及 EDID。
 
 ## 已有真机数据
 

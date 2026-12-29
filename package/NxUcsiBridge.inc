@@ -6,6 +6,9 @@ static bool nxPortPending;
 using NxInputView = nx_battery::UsbInput::View;
 static NxInputView nxInputView{};
 static bool nxInputPending;
+using NxPan = nx_alt::Subscription;
+static NxPan::View nxPanView{};
+static bool nxPanPending;
 static_assert(nx_battery::UsbInput::budgetMs == nx_ucsi::Query::budgetMs,
               "manual requests share the same scheduling window");
 static uint64_t nxPortRequestedAt;
@@ -20,6 +23,8 @@ static void nxBatteryInterrupted() {
     nxPortView = port;
     nxInputPending = false;
     nxInputView = gNxBattery.inputView();
+    nxPanPending = false;
+    nxPanView = gNxBattery.panView();
     nxAltReading = {};
     nxBatteryReading = nx_battery::Reading::capture(gNxBattery.report);
     IOLockUnlock(lock);
@@ -32,15 +37,28 @@ static unsigned nxPortWindow(uint64_t now) {
     return unsigned(limit - (now - nxBatteryReading.sampledMs));
 }
 
-static int nxManualSubmit(bool input) {
+enum class NxManual { Connector, Current, Notifications };
+static int nxManualSubmit(NxManual kind) {
     if (nx_battery_request(0) != 3) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
     const auto now = nxBatteryClock();
     IOLockLock(lock);
     int rc = 0;
-    if (nxPortPending || nxInputPending || nxPortView.phase == nx_ucsi::View::Running ||
+    const bool input = kind == NxManual::Current;
+    if (nxPortPending || nxInputPending || nxPanPending || nxPanView.state == NxPan::Enabling ||
+        nxPortView.phase == nx_ucsi::View::Running ||
         nxInputView.phase == NxInputView::Running) rc = -EBUSY;
+    else if (kind == NxManual::Notifications) {
+        if (nxPanView.state == NxPan::Failed) rc = -EIO;
+        else if (nxPanView.state != NxPan::Off) rc = -EALREADY;
+        else if (nxPortWindow(now) <= NxPan::timeoutMs - nx_ucsi::Query::budgetMs ||
+                 !nxAltReading.listening) rc = -EAGAIN;
+        else {
+            nxPortRequestedAt = now;
+            nxPanPending = true;
+        }
+    }
     else if (input ? nxInputView.phase == NxInputView::Failed : nxPortView.phase == nx_ucsi::View::Failed)
         rc = -EIO;
     else if (!nxPortWindow(now) ||
@@ -54,8 +72,24 @@ static int nxManualSubmit(bool input) {
     IOLockUnlock(lock);
     return rc;
 }
-extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(false); }
-extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(true); }
+extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
+extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(NxManual::Current); }
+extern "C" int nx_pan_submit(void) { return nxManualSubmit(NxManual::Notifications); }
+extern "C" int nx_pan_text(char *buf, size_t size) {
+    NxPan::View v{};
+    bool online = false, pending = false;
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (lock) {
+        IOLockLock(lock);
+        v = nxPanView;
+        online = nxAltReading.listening;
+        pending = nxPanPending;
+        IOLockUnlock(lock);
+    }
+    const char *state = !online && v.state != NxPan::Failed ? "offline" : pending ? "pending" : v.name();
+    return snprintf(buf, size, "pan=%s wait=%u notices=%u confirmed=%u err=%u",
+                    state, unsigned(v.waiting), v.notices, v.confirmed, unsigned(v.error));
+}
 
 // The timer ticks at most 250 ms apart during periodic sampling.
 // Don't issue a stale queued command after a worker stall.
@@ -67,17 +101,24 @@ static void nxPortService() {
     const bool timely = now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const bool take = nxPortPending && timely;
     const bool takeInput = nxInputPending && timely;
+    const bool takePan = nxPanPending && timely;
+    if (takePan) nxPanView.state = NxPan::Enabling;
     if (take) nxPortView.phase = nx_ucsi::View::Running;
     if (takeInput) {
         nxInputView.phase = NxInputView::Running;
         if (nxInputView.generation != UINT32_MAX) ++nxInputView.generation;
     }
-    nxPortPending = nxInputPending = false;
+    nxPortPending = nxInputPending = nxPanPending = false;
     IOLockUnlock(lock);
+    auto pan = gNxBattery.notifications(gGlink, takePan);
     auto view = gNxBattery.connector(gGlink, take);
     auto input = gNxBattery.input(gGlink, takeInput);
+    auto alt = gNxBattery.altMode();
     IOLockLock(lock);
-    if (nxBatteryReading.phase == nx_battery::Sample::Stopped) { view = {}; input = {}; }
+    if (nxBatteryReading.phase == nx_battery::Sample::Stopped) { view = {}; input = {}; alt = {}; pan = {}; }
+    // Publish carrier changes and the invalidated role/current together.
+    nxAltReading = alt;
+    nxPanView = pan;
     nxPortView = view;
     nxInputView = input;
     IOLockUnlock(lock);

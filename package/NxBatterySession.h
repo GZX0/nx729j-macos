@@ -36,6 +36,7 @@ struct Session {
     nx_ucsi::View interrupted() {
         report = sample.interrupted();
         probe.input.offline();
+        probe.pan.disconnect();
         auto &c = probe.connector;
         if (c.running()) c.stop(nx_ucsi::Query::Link);
         c.invalidate();
@@ -45,6 +46,19 @@ struct Session {
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }
     UsbInput::View inputView() const { return probe.input.view; }
+    nx_alt::Subscription::View panView() const { return probe.pan.view; }
+    nx_alt::Subscription::View notifications(QcomGlink &link, bool requested) {
+        const uint64_t now = clockMs ? clockMs() : 0;
+        if (!timed() || !clockMs || !pd.ready(now) || !probe.connected() || link.broken) {
+            probe.pan.disconnect();
+            return panView();
+        }
+        if (requested && windowValid(link, now) && !probe.connector.running() && !probe.input.running() &&
+            now - report.sampledMs < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
+            probe.pan.start(now);
+        probe.servicePan(link, now);
+        return panView();
+    }
     UsbInput::View input(QcomGlink &link, bool requested) {
         auto &u = probe.input;
         const uint64_t now = clockMs ? clockMs() : 0;

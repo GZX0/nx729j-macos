@@ -43,6 +43,7 @@ fake_sysctl() {
             esac ;;
         '-n kern.nxtypec') echo "$port" ;;
         '-n kern.nxalt') echo alt=offline ;;
+        '-n kern.nxpan') echo pan=offline ;;
         '-n kern.nxucsi_query'|'-n kern.nxprobe') [ "$deny" != "$2" ] || return 1; echo 0 ;;
         '-w kern.nxucsi_query=1') echo "$*" >&2; stage=first; [ "$deny" != query ] ;;
         '-w kern.nxprobe=2') echo "$*" >&2; stage=after; [ "$deny" != probe ] ;;
@@ -71,6 +72,7 @@ fake_sysctl() {
             self.assertIn("cached kern.nxucsi unavailable", p.stdout)
             self.assertIn("cached kern.nxtypec " + PORT, p.stdout)
             self.assertIn("cached kern.nxalt alt=offline", p.stdout)
+            self.assertIn("cached kern.nxpan pan=offline", p.stdout)
         for args in (("sample", "again"), ("",), ("start",)):
             p, writes = self.run_tool(*args)
             self.assertEqual((p.returncode, writes), (2, []))

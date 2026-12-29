@@ -122,6 +122,8 @@ static int temp(char *s,unsigned cap) {
     memcpy(s,"TSENS",5); return 5;
 }
 static int (*nx_altmode_text)(char *, size_t);
+static int (*nx_pan_submit)(void);
+static int (*nx_pan_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_submit)(void);
 static int (*nx_usb_input_text)(char *, size_t);
@@ -175,6 +177,18 @@ int main(void) {
     assert(run(nxusbinput_query,&write)==EINVAL && queries==1);
     value=1;
     assert(run(nxusbinput_query,&write)==EAGAIN && queries==2);
+    assert(!run(nxpan_enable,&read) && run(nxpan_enable,&write)==ENOTSUP);
+    assert(run(nxpan,&read)==ENOTSUP);
+    nx_pan_submit=submit; nx_pan_text=alt;
+    uid=501;
+    assert(run(nxpan_enable,&write)==EPERM && !run(nxpan,&read) && run(nxpan,&write)==EPERM);
+    uid=0;
+    write.copy_error=EFAULT;
+    assert(run(nxpan_enable,&write)==EFAULT && queries==2);
+    write.copy_error=0; value=0;
+    assert(run(nxpan_enable,&write)==EINVAL && queries==2);
+    value=1;
+    assert(run(nxpan_enable,&write)==EAGAIN && queries==3);
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;

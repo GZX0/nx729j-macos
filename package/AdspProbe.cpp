@@ -151,9 +151,10 @@ void nxStoreBattery(const nx_battery::Reading &value) {
     if (!lock) return;
     IOLockLock(lock);
     nxBatteryReading = value;
-    nxAltReading = gNxBattery.altMode();
     if (value.phase == nx_battery::Sample::Stopped) {
-        nxAltReading.listening = false;
+        nxAltReading = {};
+        nxPanView = {};
+        nxPanPending = false;
         nxPortPending = false;
         nxPortView = {};
         nxInputPending = false;
@@ -765,15 +766,13 @@ void serviceGlink() {
     }
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const auto before = gNxBattery.report.phase;
-    const auto previousAlt = gNxBattery.altMode();
     gNxBattery.poll(gGlink, false);
 #endif
     qcom_glink_poll(&gGlink);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     gNxBattery.poll(gGlink, true);
     const auto &view = gNxBattery.report;
-    const auto alt = gNxBattery.altMode();
-    if (before != view.phase || previousAlt.events != alt.events || previousAlt.listening != alt.listening)
+    if (before != view.phase)
         nxStoreBattery(nx_battery::Reading::capture(view));
     nxPortService();
     if (before != view.phase) {
