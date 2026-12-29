@@ -3,6 +3,7 @@
 // these windows. Status queries use the cached text in NxHardwareControls.h.
 #pragma once
 #include "ThermalProbe.h"
+#include "NxFanSense.h"
 #ifdef KERNEL
 #include <sys/errno.h>
 #else
@@ -126,6 +127,18 @@ struct Snapshot {
     }
 };
 } // namespace nx_tsens
+
+// Only an explicit root request can observe GPIO174. Do not join the
+// periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
+extern "C" int nx_fan_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+    const auto pin = nx_fan::sample<nx_tsens::Region>();
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+    return pin.report(text, size);
+}
 
 extern "C" int nx_tsens_status(char *text, unsigned size) {
     if (!text || size < 2) return -EINVAL;

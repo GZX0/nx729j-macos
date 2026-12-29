@@ -29,14 +29,14 @@ struct IOMemoryMap {
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
     void release() { assert(live); --live; }
 };
-static IOMemoryMap regs[6];
+static IOMemoryMap regs[7];
 struct IODeviceMemory {
     unsigned i;
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
         assert(!refs && live < 2 && size == 0x100);
-        const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000};
-        for (unsigned i = 0; i < 6; ++i) if (pa == allowed[i]) {
+        const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000,0xf1ae000};
+        for (unsigned i = 0; i < 7; ++i) if (pa == allowed[i]) {
             ++refs;
             mem.i = i;
             return &mem;
@@ -108,16 +108,25 @@ int main() {
         for (auto value : bad) {
             overrideValue = value;
             assert(nx_tsens_status(text,512) == -ENOTSUP && !*text);
+            assert(nx_fan_status(text,512) == -ENOTSUP && !*text);
         }
     }
     overrideKey = nullptr;
     asleep = true;
     assert(nx_tsens_status(text,512) == -EBUSY);
+    assert(nx_fan_status(text,512) == -EBUSY);
     asleep = false;
     native_thermal_info[0] = 2;
     assert(nx_tsens_status(text,512) == -EBUSY);
     native_thermal_info[0] = 0;
     assert(!mapped);
+    regs[6].words[0]=0x1c3;
+    regs[6].words[1]=1;
+    assert(nx_fan_status(text,512)>0 && mapped==64 && !refs && !live);
+    assert(strstr(text,"level=1") && strstr(text,"rpm=na"));
+    shortMap=64;
+    assert(nx_fan_status(text,512)<0 && !refs && !live);
+    setup();
     regs[3].words[40+12] |= 1u << 19;
     const int n = nx_tsens_status(text,512);
     assert(n > 0 && n == int(strlen(text)) && n < 512 && mapped == 63);

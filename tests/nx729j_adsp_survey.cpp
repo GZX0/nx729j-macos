@@ -676,6 +676,14 @@ int main() {
         run(1);
         assert(nx_rsc_sample == mask);
     }
+    const unsigned failedRead[] = {0xfc8 / 4, 0xfcc / 4, 0xd04 / 4};
+    for (unsigned at : failedRead) {
+        const uint32_t saved = rsc[at];
+        rsc[at] = UINT32_MAX;
+        run(1);
+        assert(tcsReads == 3 && nx_rsc_sample == -1);
+        rsc[at] = saved;
+    }
     for (unsigned step = 1; step <= 3; ++step) {
         run(1, step);
         assert(native_adsp_stats[0] == -StMapped && native_adsp_stats[3] == -1);

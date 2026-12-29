@@ -273,6 +273,7 @@ struct Integration : Registry {
     Session live{};
     uint8_t connectorPacket[64]{};
     unsigned connectorPackets=0, connectorBytes=0;
+    unsigned inputs=0, lastInput=0;
     Fifo out, in;
     QcomGlink apps{}, remote{};
     QcomGlinkChannel *pmic;
@@ -298,6 +299,14 @@ struct Integration : Registry {
         constexpr uint8_t properties[] = {4, 0, 0, 7, 9, 12};
         uint8_t want[24] = {0x0a, 0x80, 0, 0, 1};
         assert((s.mode == 2 || s.gets < 2) && n == sizeof want);
+        if (data[8] == 0x32 && (data[16] == 1 || data[16] == 3)) {
+            want[8] = 0x32;
+            want[16] = data[16];
+            assert(s.mode == 2 && !memcmp(data, want, n));
+            ++s.inputs;
+            s.lastInput = data[16];
+            return;
+        }
         want[8] = s.gets % 6 == 1 ? 0x32 : 0x30;
         want[16] = properties[s.gets % 6];
         assert(!memcmp(data, want, n));
@@ -394,6 +403,111 @@ static Integration *fixture;
 #include "../package/NxUcsiBridge.inc"
 #undef gGlink
 #undef gNxBattery
+
+static void inputs() {
+    char buf[160];
+    auto check = [&](const char *prefix) {
+        const int n = nx_usb_input_text(buf, sizeof buf);
+        assert(n > 0 && size_t(n) < sizeof buf && !strncmp(buf, prefix, strlen(prefix)) && !guard.held);
+    };
+    check("usb_input=offline gen=0");
+    assert(nx_usb_input_submit()==-ENOTSUP);
+    mode=3;
+    nxBatteryLock=&guard;
+    for (int fault=0; fault<=12; ++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxPortView={}; nxPortPending=false;
+        nxInputView={}; nxInputPending=false;
+        nxBatteryReading={};
+        auto pump=[&]() { nxPortService(); s.pump(); };
+        s.notify(initialUp);
+        pump();
+        assert(nx_usb_input_submit()==-EAGAIN);
+        s.complete();
+        nxBatteryReading=Reading::capture(s.live.report);
+        pump();
+        check("usb_input=idle gen=0 err=0 window_ms=5000");
+        assert(!s.inputs && !nx_usb_input_submit());
+        check("usb_input=pending gen=0");
+        assert(nx_ucsi_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+        if (fault==1) {
+            tick=1000;
+            pump();
+            assert(!s.inputs && !nxInputPending && !nx_usb_input_submit());
+        }
+        if (fault==2) {
+            nxBatteryInterrupted();
+            check("usb_input=offline");
+            assert(!nxInputPending && !s.inputs && nx_usb_input_submit()==-EAGAIN);
+            continue;
+        }
+        pump();
+        assert(s.inputs==1 && s.lastInput==1 && s.gets==6 && !s.connectorPackets);
+        check("usb_input=running gen=1");
+        assert(nx_ucsi_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+        if (fault==3) {
+            tick=UsbInput::budgetMs;
+            pump();
+            s.property(1,4900000,true);
+        } else if (fault==4) s.property(3,40000,true); // current before voltage
+        else if (fault==5) s.property(1,-1,true);
+        else if (fault==6) {
+            nxBatteryInterrupted();
+            s.property(1,4900000,true);
+        } else if (fault==7 || fault==11 || fault==12) {
+            uint8_t notice[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
+            uint8_t usbChange[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
+            uint8_t altChange[32]={0x0c,0x80,0,0,2,0,0,0,0x16};
+            if (fault==7) assert(!qcom_glink_send(&s.remote,s.pmic,notice,sizeof notice));
+            if (fault==11) assert(!qcom_glink_send(&s.remote,s.pmic,usbChange,sizeof usbChange));
+            if (fault==12) assert(!qcom_glink_send(&s.remote,s.pmic,altChange,sizeof altChange));
+            s.pump(); pump();
+            assert(nx_usb_input_submit()==-EBUSY);
+            s.property(1,4900000,true);
+            pump();
+            check("usb_input=expired gen=1");
+            assert(s.inputs==1 && !nx_usb_input_submit());
+            continue;
+        } else {
+            s.property(1, fault==1 ? 0 : 4900000,true);
+            tick+=250; pump();
+            assert(s.lastInput==3 && s.inputs==2);
+            if (fault==8) s.property(1,4900000,true); // duplicate
+            else if (fault==9) s.property(3,INT32_MIN,true);
+            else {
+                s.property(3, fault==1 ? 0 : -225000,true);
+                pump();
+                check(fault==1 ? "usb_input=ready gen=1 uv=0 ua=0 age_ms=250" :
+                                 "usb_input=ready gen=1 uv=4900000 ua=-225000 age_ms=250");
+                if (fault==10) s.property(3,-225000,true); // unexpected late duplicate
+                else {
+                    tick+=3750;
+                    check("usb_input=expired gen=1");
+                    assert(nxBatteryReading.millivolts()==3980 && nxBatteryReading.milliamps()==-120);
+                    tick=5000;
+                    assert(nx_usb_input_submit()==-EAGAIN);
+                }
+            }
+        }
+        pump();
+        if (fault>1) {
+            check("usb_input=failed gen=1");
+            assert(nx_usb_input_submit()==-EIO);
+        }
+        const auto count=s.inputs;
+        tick=Sample::refreshMs; s.pump(); pump();
+        s.complete();
+        nxBatteryReading=Reading::capture(s.live.report);
+        pump();
+        assert(!s.connectorPackets && s.gets==12 && s.inputs==count && !guard.held);
+        if (fault>1) assert(nx_usb_input_submit()==-EIO);
+        assert(!nx_ucsi_submit() && nx_usb_input_submit()==-EBUSY);
+    }
+    nxBatteryLock=nullptr; fixture=nullptr; mode=0;
+    nxPortView={}; nxPortPending=false; nxBatteryReading={};
+    nxInputView={}; nxInputPending=false;
+}
 
 static void gaps() {
     mode=3;
@@ -653,6 +767,7 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    bridge::inputs();
     bridge::gaps();
     bridge::test();
 }

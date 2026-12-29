@@ -11,7 +11,10 @@
 #include <stdint.h>
 
 namespace nx_battery {
-enum class Query : uint32_t { Capacity, UsbOnline, Status, Voltage, Current, Temperature };
+enum class Query : uint32_t {
+    Capacity, UsbOnline, Status, Voltage, Current, Temperature,
+    UsbVoltage = 0x3201, UsbCurrent = 0x3203
+};
 constexpr size_t bytes = 24;
 constexpr uint32_t owner = 32778, requestResponse = 1;
 
@@ -25,6 +28,8 @@ inline bool lookup(Query query, Property &p) {
         case Query::Voltage: p = {0x30, 7}; return true;
         case Query::Current: p = {0x30, 9}; return true;
         case Query::Temperature: p = {0x30, 12}; return true;
+        case Query::UsbVoltage: p = {0x32, 1}; return true;
+        case Query::UsbCurrent: p = {0x32, 3}; return true;
         default: return false;
     }
 }
@@ -61,6 +66,14 @@ inline bool reply(Query pending, const uint8_t *data, size_t length, uint32_t *v
             *value = raw / 100;
             break;
         case Query::UsbOnline: *value = uint32_t(raw != 0); break;
+        case Query::UsbVoltage:
+            if (raw >= INT32_MAX) return false; // zero is valid on an empty port
+            *value = raw;
+            break;
+        case Query::UsbCurrent:
+            if (raw == uint32_t(INT32_MIN) || raw == INT32_MAX) return false;
+            *value = raw; // signed input microamps, not battery current
+            break;
         case Query::Status:
             if (raw > 4) return false;
             *value = raw;

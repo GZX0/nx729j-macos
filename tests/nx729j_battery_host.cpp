@@ -69,10 +69,14 @@ void detailMessages() {
         {Query::Voltage, 7, 3846000, 3846000}, {Query::Current, 9, -215000, -215000},
         {Query::Temperature, 12, 2845, 285}, {Query::Temperature, 12, -155, -16},
         {Query::Temperature, 12, 2844, 284},
+        {Query::UsbVoltage, 1, 4900000, 4900000}, {Query::UsbVoltage, 1, 0, 0},
+        {Query::UsbCurrent, 3, -225000, -225000}, {Query::UsbCurrent, 3, 0, 0},
     };
     for (const auto &example : examples) {
         uint8_t get[24] = {0x0a, 0x80, 0, 0, 1, 0, 0, 0, 0x30};
         uint8_t response[24];
+        const bool usb = example.query == Query::UsbVoltage || example.query == Query::UsbCurrent;
+        if (usb) get[8] = 0x32;
         memcpy(response, get, sizeof get);
         get[16] = response[12] = example.property;
         for (unsigned i = 0; i < 4; ++i) response[16 + i] = uint8_t(uint32_t(example.wire) >> (8 * i));
@@ -81,6 +85,12 @@ void detailMessages() {
         memset(response + 16, 0, 4);
         response[19] = 0x80;
         reject(example.query, response, sizeof response);
+        if (usb) {
+            memset(response+16, 0xff, 4);
+            if (example.query == Query::UsbVoltage) reject(example.query, response, sizeof response);
+            response[19] = 0x7f;
+            reject(example.query, response, sizeof response);
+        }
         if (example.query == Query::Status) {
             response[19] = 0; response[16] = 5;
             reject(example.query, response, sizeof response);

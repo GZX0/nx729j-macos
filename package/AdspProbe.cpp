@@ -138,7 +138,7 @@ nx_battery::Reading nxBatteryReading{};
 nx_alt::Sample nxAltReading{};
 uint64_t nxBatteryClock();
 } // namespace
-// The BSD controls and the port sampler resolve the three C exports.
+// The BSD controls and the port sampler resolve these C exports.
 #include "NxUcsiBridge.inc"
 namespace {
 static_assert(nx_battery::Sample::Expired == 8 && nx_battery::Sample::Stopped == 9, "battery phase ABI");
@@ -153,6 +153,8 @@ void nxStoreBattery(const nx_battery::Reading &value) {
         nxAltReading.listening = false;
         nxPortPending = false;
         nxPortView = {};
+        nxInputPending = false;
+        nxInputView = {};
     }
     IOLockUnlock(lock);
 }
@@ -226,21 +228,25 @@ void ipccIrq(void *) {
 void rscIrq(void *) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const uint32_t mask = __atomic_load_n(&gRscIrqBits, __ATOMIC_ACQUIRE);
-    const uint32_t pending = rd(gRsc, kRscTcs + gLayout.irq_status) & rd(gRsc, kRscTcs);
-    if (pending & ~mask) nxBlockSpi(kSpiRsc);
-    const uint32_t status = pending & mask;
+    const uint32_t enabled = rd(gRsc, kRscTcs);
+    const uint32_t raw = rd(gRsc, kRscTcs + gLayout.irq_status);
+    const uint32_t status = raw & enabled;
+    if (raw == UINT32_MAX || (enabled & ~7u) || (status & ~mask)) {
+        nxBlockSpi(kSpiRsc);
+        return;
+    }
     if (!status) return;
-    // Mask just this level interrupt. Only the thread may clear the request,
-    // after checking the controller and both commands. This also covers a
-    // late interrupt after timeout, when the thread has already stopped.
-    wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) & ~status);
+    // Mask only our level interrupt. Never copy a failed read back into
+    // IRQ_ENABLE or acknowledge a request whose owner is ambiguous.
+    wr(gRsc, kRscTcs, enabled & ~status);
+    if (rd(gRsc, kRscTcs) != (enabled & ~status)) {nxBlockSpi(kSpiRsc); return;}
 #else
     const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
     if (!status) return;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
 #endif
-    __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
     native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
+    __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
     wake(kEvRsc);
 }
 
@@ -373,14 +379,23 @@ int nxRscState(uint32_t version) {
     if (((version >> 16) & 0xff) != 3) return -1;
     const auto layout = qcom_rsc_layout(version);
     const uint64_t base = kRscTcs + kNxTcs * layout.tcs_stride;
-    const bool idle = (rd(gRsc, base + layout.status) & 1u) != 0;
-    const bool enabled = rd(gRsc, base + layout.cmd_enable) != 0;
-    const bool pending = (rd(gRsc, kRscTcs + layout.irq_status) & kNxIrq) != 0;
-    return int(idle) | (int(enabled) << 1) | (int(pending) << 2);
+    const uint32_t status = rd(gRsc, base + layout.status);
+    const uint32_t enabled = rd(gRsc, base + layout.cmd_enable);
+    const uint32_t pending = rd(gRsc, kRscTcs + layout.irq_status);
+    if (status == UINT32_MAX || enabled == UINT32_MAX || pending == UINT32_MAX) return -1;
+    return int(status & 1u) | (int(enabled != 0) << 1) | (int((pending & kNxIrq) != 0) << 2);
 }
-bool nxRscAvailable() {
-    return !nxBlocked() && nxRscState(rd(gRsc, 0)) == 1 &&
-           !(rd(gRsc, kRscTcs + gLayout.irq_status) & rd(gRsc, kRscTcs) & ~kNxIrq);
+bool nxRscAvailable(uint32_t *initialMask = nullptr) {
+    if (nxBlocked() || gLayout.cmd_stride != 24 || nxRscState(rd(gRsc, 0)) != 1) return false;
+    // The survey intentionally reads only three registers. A prospective
+    // owner must also reject an inherited trigger, active mode or wait set.
+    const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
+    if (rd(gRsc, base + gLayout.control) || rd(gRsc, base + gLayout.wait_for_cmpl)) return false;
+    const uint32_t mask = rd(gRsc, kRscTcs);
+    const uint32_t pending = rd(gRsc, kRscTcs + gLayout.irq_status);
+    if ((mask & ~7u) || (pending & (mask | kNxIrq)) || nxBlocked()) return false;
+    if (initialMask) *initialMask = mask;
+    return true;
 }
 
 // adsp=1 uses only inherited state. Do not map the mutex, IPCC doorbells,
@@ -424,50 +439,103 @@ bool readCmdDb(uint8_t *copy, IOOptionBits options = kIOMapInhibitCache) {
 QcomRpmhResource gLcx, gLmx;
 bool gIrq;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-// Only the ADSP thread owns this flag. Timeout leaves it set permanently.
+// Only the ADSP thread owns this flag. A failed transaction, including
+// failed cleanup, must never be reused by rollback or a second vote.
 bool nxVoteInFlight;
-bool nxVoteDone() {
-    if (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & kNxIrq)) return false;
+constexpr uint32_t nxActive = 1u << 16, nxTriggered = nxActive | (1u << 24);
+constexpr uint32_t nxIssued = 1u << 8, nxComplete = 1u << 16;
+
+bool nxVotePending(uint32_t masked) {
+    const uint32_t pending = rd(gRsc, kRscTcs + gLayout.irq_status);
+    return pending != UINT32_MAX && (pending & (masked | kNxIrq)) == kNxIrq &&
+           rd(gRsc, kRscTcs) == masked && !nxBlocked();
+}
+// Wait for the interrupt and both command completions. A late CMD_STATUS
+// can be retried. A malformed read or changed ownership cannot.
+int nxVoteDone(uint32_t masked) {
+    if (nxBlocked()) return -5;
+    if (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & kNxIrq)) return 0;
     const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
-    if (!(rd(gRsc, base + gLayout.status) & 1u)) return false;
-    for (unsigned i = 0; i < 2; ++i)
-        if (!(rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride) & (1u << 16))) return false;
-    return true;
+    const uint32_t status = rd(gRsc, base + gLayout.status);
+    if (status == UINT32_MAX || !nxVotePending(masked)) return -5;
+    bool done = status & 1u;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t cmd = rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride);
+        if (cmd & ~(nxIssued | nxComplete)) return -5;
+        if (!(cmd & nxComplete)) done = false;
+    }
+    return done ? 1 : 0;
 }
 int vote(uint32_t lcx, uint32_t lmx) {
-    if (!gIrq || nxVoteInFlight || !nxRscAvailable()) return -16;
+    uint32_t irqEnable;
+    if (!gIrq || nxVoteInFlight || !nxRscAvailable(&irqEnable)) return -16;
     const uint32_t addresses[] = {gLcx.address, gLmx.address}, values[] = {lcx, lmx};
+    if (addresses[0] == addresses[1] || (lcx == 0) != (lmx == 0) ||
+        lcx >= gLcx.level_count || lmx >= gLmx.level_count) return -22;
+    for (unsigned i = 0; i < 2; ++i)
+        if ((addresses[i] >> 16) != 3 || (addresses[i] & 3u) || values[i] >= QCOM_RPMH_MAX_LEVELS) return -22;
     QcomRpmhWrite writes[16];
     const unsigned n = qcom_rpmh_active_request(&gLayout, kNxTcs, addresses, values, 2, writes, 16);
     if (!n) return -22;
+    const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
+    const uint32_t masked = irqEnable & ~kNxIrq, armed = irqEnable | kNxIrq;
+    auto put = [&](uint64_t off, uint32_t value) {
+        if (nxBlocked()) return false;
+        wr(gRsc, off, value);
+        return rd(gRsc, off) == value;
+    };
+    auto matches = [&](uint32_t control) {
+        if (rd(gRsc, base + gLayout.control) != control ||
+            rd(gRsc, base + gLayout.wait_for_cmpl) != 3 || rd(gRsc, base + gLayout.cmd_enable) != 3) return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            const uint64_t cmd = base + i * gLayout.cmd_stride;
+            if (rd(gRsc, cmd + gLayout.cmd_msgid) != 0x10108 ||
+                rd(gRsc, cmd + gLayout.cmd_addr) != addresses[i] ||
+                rd(gRsc, cmd + gLayout.cmd_data) != values[i]) return false;
+        }
+        return true;
+    };
+    for (unsigned i = 0; i < 2; ++i)
+        if (rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride) & ~(nxIssued | nxComplete)) return -5;
     nxVoteInFlight = true;
+    native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | int32_t(lcx | lmx << 8 | (1u << 15));
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    // No pre-emptive IRQ acknowledgement. Verify both commands before
+    // publishing the interrupt owner and issuing the final trigger.
+    for (unsigned i = 0; i + 1 < n; ++i)
+        if (writes[i].offset != gLayout.irq_clear && !put(kRscTcs + writes[i].offset, writes[i].value)) return -5;
+    const uint32_t status = rd(gRsc, base + gLayout.status);
+    if (!(status & 1u) || status == UINT32_MAX || !matches(nxActive) ||
+        rd(gRsc, kRscTcs) != irqEnable || (rd(gRsc, kRscTcs + gLayout.irq_status) & armed) ||
+        (armed != irqEnable && !put(kRscTcs, armed)) ||
+        (rd(gRsc, kRscTcs + gLayout.irq_status) & armed)) return -5;
     __atomic_store_n(&gRscIrqBits, kNxIrq, __ATOMIC_RELEASE);
-    const uint32_t irqEnable = rd(gRsc, kRscTcs);
-    wr(gRsc, kRscTcs, irqEnable | kNxIrq);
-    for (unsigned i = 0; i < n; ++i) {
-        // Already checked there was no pending interrupt. Do not acknowledge
-        // anything until this request completes.
-        if (writes[i].offset != gLayout.irq_clear) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    }
+    if (!put(base + gLayout.control, nxTriggered)) return -5;
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
     uint32_t deferred = 0;
     // A handover callback can itself vote. Keep other messages pending until
     // the caller has finished with TCS1 instead of recursing into service().
-    bool done = nxVoteDone();
+    int done = nxVoteDone(masked);
     while (!done && mach_absolute_time() < deadline) {
         deferred |= waitEvents(10) & ~kEvRsc;
-        done = nxVoteDone();
+        done = nxVoteDone(masked);
     }
     if (deferred) __atomic_fetch_or(&gPending, deferred, __ATOMIC_RELEASE);
-    native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | (int32_t)(lcx | lmx << 8 | (done ? 0 : 1u << 15));
-    if (!done) return -60;
+    if (done <= 0) return done ? done : -60;
+    // Linux rpmh-rsc.c __tcs_set_trigger(false): clear trigger before
+    // clearing active mode. Retire the two slots before acknowledging IRQ.
+    if (!matches(nxTriggered) || !put(base + gLayout.control, nxActive) ||
+        !put(base + gLayout.control, 0) || !put(base + gLayout.cmd_enable, 0) ||
+        !put(base + gLayout.wait_for_cmpl, 0) || !nxVotePending(masked)) return -5;
+    wr(gRsc, kRscTcs + gLayout.irq_clear, kNxIrq);
+    uint32_t current;
+    if (!nxRscAvailable(&current) || current != masked) return -5;
     __atomic_store_n(&gRscIrqBits, 0, __ATOMIC_RELEASE);
-    const unsigned m = qcom_rpmh_finish(&gLayout, kNxTcs, writes, 16);
-    for (unsigned i = 0; i < m; ++i) wr(gRsc, kRscTcs + writes[i].offset, writes[i].value);
-    if (irqEnable & kNxIrq) wr(gRsc, kRscTcs, rd(gRsc, kRscTcs) | kNxIrq);
+    __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
+    if (irqEnable != masked && (rd(gRsc, kRscTcs) != masked || !put(kRscTcs, irqEnable))) return -5;
     nxVoteInFlight = false;
+    native_adsp_stats[15] = native_adsp_stats[15] & ~(1 << 15);
     return 0;
 }
 #else

@@ -19,13 +19,81 @@ case "${1-}" in
         sysctl -n kern.nxtypec || :
         sysctl -n kern.nxalt 2>/dev/null || :
         sysctl -n kern.nxtemp 2>/dev/null || :
+        sysctl -n kern.nxfan 2>/dev/null || :
+        sysctl -n kern.nxusbinput 2>/dev/null || :
         exit 0 ;;
-    panel|port|temp|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
+    panel|port|temp|fan|input|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|fan|input|capture|down [1..32]|up [1..32]|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
 if [ "$node" = kern.nxbright_delta ]; then
     [ "$(sysctl -n "$node" 2>/dev/null)" = 0 ] || exit 1
+fi
+
+if [ "$1" = input ]; then
+    # Read the result in the same SSH session, before the four-second
+    # cache expires. One manual request only. Never start the DSP.
+    read_input() {
+        report=$(sysctl -n kern.nxusbinput) || exit 1
+        parsed=$(printf '%s\n' "$report" | awk '
+            NR!=1 || $1!~/^usb_input=(idle|pending|running|ready|expired|offline)$/ ||
+                $2!~/^gen=(0|[1-9][0-9]*)$/ || $NF!~/^window_ms=(0|[1-9][0-9]*)$/ {exit 1}
+            {
+                gen=substr($2,5); ms=substr($NF,11)
+                if (length(gen)>10 || gen+0>4294967295 || length(ms)>4 || ms+0>5000) exit 1
+                if ($1=="usb_input=ready") {
+                    if (!gen || NF!=6 || $3!~/^uv=(0|[1-9][0-9]*)$/ || $4!~/^ua=(0|-?[1-9][0-9]*)$/ ||
+                        $5!~/^age_ms=(0|[1-9][0-9]*)$/ || substr($3,4)+0>=2147483647 ||
+                        substr($4,4)+0<=-2147483648 || substr($4,4)+0>=2147483647 || substr($5,8)+0>=4000) exit 1
+                } else if (NF!=4 || $3!="err=0") exit 1
+                print substr($1,11),gen,ms
+            }') || exit 1
+        [ -n "$parsed" ] || exit 1
+        phase=${parsed%% *}
+        pair=${parsed#* }
+        gen=${pair%% *}
+        window=${pair#* }
+    }
+    read_input
+    previous=$gen
+    [ "$previous" != 4294967295 ] || exit 1
+    remaining=12
+    while :; do
+        case "$phase" in
+            idle|expired|ready) [ "$gen" = "$previous" ] || exit 1 ;;
+            offline) [ "$remaining" -lt 12 ] && [ "$window" = 0 ] && [ "$gen" = "$previous" ] || exit 1 ;;
+            *) echo 'USB input sampling unavailable.' >&2; exit 1 ;;
+        esac
+        [ "$window" -lt 500 ] || break
+        [ "$remaining" -gt 0 ] || exit 1
+        remaining=$((remaining-1))
+        sleep 1
+        read_input
+    done
+    sysctl -w kern.nxusbinput_query=1 >/dev/null || exit 1
+    remaining=6
+    while :; do
+        read_input
+        case "$phase" in
+            ready)
+                [ "$gen" = "$((previous+1))" ] || exit 1
+                printf '%s\n' "$report"
+                exit 0 ;;
+            pending|running)
+                if [ "$phase" = pending ]; then [ "$gen" = "$previous" ] || exit 1
+                else [ "$gen" = "$((previous+1))" ] || exit 1; fi
+                [ "$remaining" -gt 0 ] || exit 1
+                remaining=$((remaining-1))
+                sleep 1 ;;
+            *) exit 1 ;;
+        esac
+    done
+fi
+
+if [ "$1" = fan ]; then
+    sysctl -w kern.nxprobe=4 >/dev/null
+    sysctl -n kern.nxfan
+    exit
 fi
 
 if [ "$1" = temp ]; then

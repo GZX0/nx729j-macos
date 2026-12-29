@@ -539,6 +539,7 @@ class BatteryReports(unittest.TestCase):
     inventory = (b"cmd_db=inventory xo.lvl=present lcx.lvl=present lmx.lvl=invalid "
                  b"LP0=missing SH0=present MC0=present ACV=present power=unknown pdc6=unchecked")
     sample = b"phase=6 percent=83 usb=1 details=1 status=2 uv=7829200 ua=-300500 decic=293"
+    usb_input = b"usb_input=ready gen=1 uv=5000000 ua=-300500 age_ms=100 window_ms=5000"
     row = b"[adsp nxbat] boot=0000000000abcdef seq=1 t=2 st=10 err=-22 qrtr=3 " + sample
 
     def test_read_only_commands_in_both_login_modes(self):
@@ -547,6 +548,7 @@ class BatteryReports(unittest.TestCase):
              b"3\n" + self.sample, b"start=3 " + self.sample),
             ("service", "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
              b"3\n2\n" + self.sample, b"start=3 publish=2 " + self.sample),
+            ("input", "/usr/sbin/sysctl -n kern.nxusbinput", self.usb_input, self.usb_input),
             ("resources", "/usr/sbin/sysctl -n kern.nxbat_db", self.inventory, self.inventory),
             ("plan", "/usr/sbin/sysctl -n kern.nxbat_plan", self.plan, self.plan),
             ("previous", "/usr/sbin/sysctl -n kern.nxprevbat", self.row,
@@ -571,6 +573,60 @@ class BatteryReports(unittest.TestCase):
                               (b"SH1=1", b"SH1=8"), (b"CE0", b"LP0"), (b"@1", b"@1\nprivate")):
             with self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["battery_report"](self.plan.replace(before, after), "plan")
+
+    def test_usb_input_cache_limits_and_states(self):
+        reports = [
+            b"usb_input=ready gen=4294967295 uv=2147483646 ua=-2147483647 age_ms=3999 window_ms=0",
+            b"usb_input=ready gen=1 uv=0 ua=2147483646 age_ms=0 window_ms=5000",
+            b"usb_input=ready gen=1 uv=0 ua=0 age_ms=0 window_ms=0",
+        ]
+        for phase in ("offline", "idle", "pending", "running", "expired", "failed"):
+            for gen in (0, 1, 4294967295):
+                if not gen and phase in ("running", "expired"):
+                    continue
+                for error in (range(1, 5) if phase == "failed" else (0,)):
+                    reports.append(f"usb_input={phase} gen={gen} err={error} window_ms=5000".encode())
+        for row in reports:
+            for suffix in (b"", b"\n"):
+                self.assertEqual(live["battery_report"](row + suffix, "input"), row.decode())
+
+    def test_reject_corrupt_or_stale_usb_input(self):
+        bad = [b"", self.usb_input + b"\n\n", self.usb_input + b"\r\n", b"banner\n" + self.usb_input,
+               self.usb_input + b"\nprivate", self.usb_input + b" gen=2", self.usb_input + b"\xff",
+               self.usb_input.replace(b"ready", b"expired")]
+        for key, variants in (
+            (b"gen=1", ("0", "-1", "01", "4294967296")),
+            (b"uv=5000000", ("-1", "01", "2147483647", "2147483648")),
+            (b"ua=-300500", ("+1", "-0", "01", "-01", "-2147483648", "2147483647", "2147483648")),
+            (b"age_ms=100", ("-1", "00", "4000", "9999")),
+            (b"window_ms=5000", ("-1", "01", "5001", "10000")),
+        ):
+            bad.extend(self.usb_input.replace(key, key.partition(b"=")[0] + b"=" + v.encode()) for v in variants)
+        for fields in ("failed gen=1 err=0", "failed gen=1 err=5", "failed gen=4294967296 err=2",
+                       "idle gen=1 err=1", "running gen=0 err=0", "expired gen=0 err=0",
+                       "pending gen=01 err=0", "unknown gen=1 err=0", "ready gen=1 err=0",
+                       "expired gen=1 err=0 uv=1", "offline gen=0 err=0 err=0"):
+            bad.append(f"usb_input={fields} window_ms=0".encode())
+        bad.append(b"usb_input=idle gen=0 err=0 window_ms=5001")
+        for data in bad:
+            with self.subTest(data=data), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["battery_report"](data, "input")
+
+    def test_usb_input_requires_remote_cache_without_trigger(self):
+        with patch("subprocess.run") as run, patch("sys.platform", "darwin"), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(ValueError):
+                live["collect"](battery="input")
+            with self.assertRaises(SystemExit):
+                live["main"](["--battery", "input"])
+            run.assert_not_called()
+        with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
+            run.return_value.stdout = self.usb_input + b"\nprivate"
+            with self.assertRaises(SystemExit):
+                live["main"](["--ssh", TARGET, "--battery", "input"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxusbinput\n")
+            self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+            self.assertEqual(out.getvalue(), "")
 
     def test_reject_unexpected_output_or_mixed_boot_ids(self):
         read = live["battery_report"]

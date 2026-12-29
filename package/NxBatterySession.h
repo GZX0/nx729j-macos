@@ -35,6 +35,7 @@ struct Session {
     // no request ID, so a partially sent command cannot be retried.
     nx_ucsi::View interrupted() {
         report = sample.interrupted();
+        probe.input.offline();
         auto &c = probe.connector;
         if (c.running()) c.stop(nx_ucsi::Query::Link);
         c.invalidate();
@@ -43,20 +44,35 @@ struct Session {
         probe.alt.listening = listening;
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }
+    UsbInput::View inputView() const { return probe.input.view; }
+    UsbInput::View input(QcomGlink &link, bool requested) {
+        auto &u = probe.input;
+        const uint64_t now = clockMs ? clockMs() : 0;
+        if (!windowValid(link, now)) {
+            u.offline();
+            return u.view;
+        }
+        if (requested && (probe.connector.running() ||
+                          now - report.sampledMs >= Sample::refreshMs - UsbInput::budgetMs ||
+                          !u.start(now))) u.fail(UsbInput::Link);
+        probe.serviceInput(link, now);
+        if (!probe.connector.running() && u.view.phase == UsbInput::View::Offline)
+            u.view.phase = UsbInput::View::Idle;
+        return u.view;
+    }
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
     nx_ucsi::View connector(QcomGlink &link, bool requested) {
         using namespace nx_ucsi;
         auto &c = probe.connector;
         const uint64_t now = clockMs ? clockMs() : 0;
-        if (report.phase != Sample::Complete || probe.phase != Probe::Done ||
-            !probe.connected() || link.broken || report.status < 0 || !clockMs ||
-            now < report.sampledMs) {
+        if (!windowValid(link, now)) {
             if (c.running() || requested) c.stop(nx_ucsi::Query::Link);
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
         }
-        if (requested && (now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
+        if (requested && (probe.input.running() ||
+                          now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
                           !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
@@ -86,6 +102,11 @@ private:
     Sample sample{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
+    bool windowValid(const QcomGlink &link, uint64_t now) const {
+        return report.phase == Sample::Complete && probe.phase == Probe::Done &&
+               probe.connected() && !link.broken && report.status >= 0 && clockMs &&
+               now >= report.sampledMs;
+    }
     void send(const ChargerPd::Packet &packet) {
         if (qcom_qrtr_send_data(router, client, pd.peerNode(), pd.peerPort(), packet.data, packet.length))
             pd.stop();

@@ -51,6 +51,7 @@ TEMPERATURE_QUERY = "/usr/sbin/sysctl -n kern.nxtemp"
 BATTERY_QUERIES = {
     "current": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat",
     "service": "/usr/sbin/sysctl -n kern.nxbat_start kern.nxbat_publish kern.nxbat",
+    "input": "/usr/sbin/sysctl -n kern.nxusbinput",
     "resources": "/usr/sbin/sysctl -n kern.nxbat_db",
     "plan": "/usr/sbin/sysctl -n kern.nxbat_plan",
     "previous": "/usr/sbin/sysctl -n kern.nxprevbat",
@@ -69,6 +70,30 @@ def battery_report(data, mode):
     if not data or len(data) > 16384 or mode not in BATTERY_QUERIES:
         raise ValueError(message)
     lines = data.removesuffix(b"\n").split(b"\n")
+    if mode == "input":
+        # This is the USB input cache, not the cell voltage/current. Only
+        # ready samples carry readings. A link can fail before the first GET.
+        if len(lines) != 1:
+            raise ValueError(message)
+        ready = re.fullmatch(
+            rb"usb_input=ready gen=([1-9][0-9]{0,9}) uv=(0|[1-9][0-9]{0,9}) "
+            rb"ua=(0|-?[1-9][0-9]{0,9}) age_ms=(0|[1-9][0-9]{0,3}) window_ms=(0|[1-9][0-9]{0,3})", lines[0])
+        if ready:
+            gen, uv, ua, age, window = map(int, ready.groups())
+            if uv >= 2147483647 or not -2147483648 < ua < 2147483647 or age >= 4000:
+                raise ValueError(message)
+        else:
+            state = re.fullmatch(
+                rb"usb_input=(offline|idle|pending|running|expired|failed) gen=(0|[1-9][0-9]{0,9}) "
+                rb"err=([0-4]) window_ms=(0|[1-9][0-9]{0,3})", lines[0])
+            if not state:
+                raise ValueError(message)
+            gen, error, window = map(int, state.groups()[1:])
+            if (state[1] == b"failed") != bool(error) or (not gen and state[1] in (b"running", b"expired")):
+                raise ValueError(message)
+        if gen >= 1 << 32 or window > 5000:
+            raise ValueError(message)
+        return lines[0].decode("ascii")
     if mode == "plan":
         # A valid proxy index may coexist with an unsatisfied vendor
         # request. Missing and malformed BCM rows have distinct sentinels.
@@ -394,6 +419,8 @@ def command(host):
 
 def collect(host=None, *, wifi=False, wifi_link=False, battery=None, temperature=False, wifi_traffic=False):
     query = report_query(wifi, wifi_link, battery, temperature=temperature, wifi_traffic=wifi_traffic)
+    if battery == "input" and not host:
+        raise ValueError("USB input cache requires --ssh or --connect.")
     probe = query + "\n" if query else PROBE
     proc = subprocess.run(command(host), input=probe.encode("ascii"), stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL if wifi_link or wifi_traffic or battery or temperature else None,
@@ -558,12 +585,15 @@ def main(argv=None):
     report.add_argument("--wifi-traffic", action="store_true",
                         help="read up to two logged samples per Wi-Fi stall, drop, TCP and worker counter")
     report.add_argument("--battery", choices=tuple(BATTERY_QUERIES),
-                        help="read battery values, service state, cmd-db inventory/plan or previous boot records without starting the DSP")
+                        help="read battery values, service state, cmd-db inventory/plan, previous boot records "
+                             "or the remote USB input cache without starting the DSP")
     args = parser.parse_args(argv)
     if (args.connect is None) != (args.fingerprint is None):
         parser.error("--connect and --fingerprint are required together")
     if args.via_usbmux is not None and args.connect is None:
         parser.error("--via-usbmux requires --connect USER@127.0.0.1 and --fingerprint")
+    if args.battery == "input" and not (args.ssh or args.connect):
+        parser.error("--battery input requires --ssh or --connect")
     if args.connect is not None:
         try:
             return connect(args.connect, args.fingerprint, args.via_usbmux,

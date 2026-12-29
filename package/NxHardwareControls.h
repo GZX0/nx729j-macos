@@ -3,8 +3,9 @@
 // a failed copyin/out, or an unprivileged request. Reads are cached only.
 #pragma once
 
-enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_DBV_STEP = 4, NX_DBV_DELTA = 5, NX_REPORT_SIZE = 512 };
-static char nx_hw_report[NX_TSENS_READ][NX_REPORT_SIZE];
+enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
+       NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
+static char nx_hw_report[NX_FAN_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
 
 static int nx_hw_action SYSCTL_HANDLER_ARGS {
@@ -24,10 +25,10 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
     if (value < -1 || value > 1) return EINVAL;
     if (!nx_panel_step || !nx_panel_status) return ENOTSUP;
     apply = nx_panel_step;
-  } else if (value != NX_PANEL_READ && value != NX_PORT_READ && value != NX_TSENS_READ) return EINVAL;
+  } else if (value < NX_PANEL_READ || value > NX_FAN_READ) return EINVAL;
   const int which = apply ? NX_PANEL_READ : value;
   int (*sample)(char *, unsigned) = which == NX_PANEL_READ ? nx_panel_status :
-      (which == NX_PORT_READ ? nx_port_status : nx_tsens_status);
+      which == NX_PORT_READ ? nx_port_status : which == NX_TSENS_READ ? nx_tsens_status : nx_fan_status;
   if (!sample) return ENOTSUP;
   if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
   char *text = nx_hw_report[which - 1];
@@ -38,7 +39,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
   text[ok ? n : 0] = 0;
   __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
   if (rc) return rc;
-  if (which == NX_TSENS_READ &&
+  if ((which == NX_TSENS_READ || which == NX_FAN_READ) &&
       (n == -EBUSY || n == -ENOTSUP || n == -EINVAL || n == -EOVERFLOW)) return -n;
   return ok ? 0 : EIO;
 }
@@ -46,7 +47,7 @@ static int nx_hw_action SYSCTL_HANDLER_ARGS {
 static int nx_hw_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  if (arg2 != NX_PANEL_READ && arg2 != NX_PORT_READ && arg2 != NX_TSENS_READ) return EINVAL;
+  if (arg2 < NX_PANEL_READ || arg2 > NX_FAN_READ) return EINVAL;
   if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
   char text[NX_REPORT_SIZE];
   const size_t n = strlcpy(text, nx_hw_report[arg2 - 1], sizeof text);
@@ -69,7 +70,7 @@ static int nx_altmode_snapshot SYSCTL_HANDLER_ARGS {
 }
 
 static int nx_connector_query SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
+#pragma unused(arg1)
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
   if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
@@ -77,16 +78,18 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 1) return EINVAL;
-  if (!nx_ucsi_submit) return ENOTSUP;
-  const int rc = nx_ucsi_submit();
+  int (*submit)(void) = arg2 ? nx_usb_input_submit : nx_ucsi_submit;
+  if (!submit) return ENOTSUP;
+  const int rc = submit();
   return rc < 0 ? -rc : rc;
 }
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
+#pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  if (!nx_ucsi_text) return ENOTSUP;
+  int (*snapshot)(char *, size_t) = arg2 ? nx_usb_input_text : nx_ucsi_text;
+  if (!snapshot) return ENOTSUP;
   char text[NX_REPORT_SIZE];
-  const int n = nx_ucsi_text(text, sizeof text);
+  const int n = snapshot(text, sizeof text);
   if (n <= 0 || (size_t)n >= sizeof text) return EOVERFLOW;
   text[n] = 0;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
@@ -97,11 +100,20 @@ SYSCTL_PROC(_kern, OID_AUTO, nxucsi_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_connector_query, "I", d_nx_query);
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_snapshot, "A", d_nx_ucsi);
+static const char d_nx_input_query[] BDE_DC = "NX729J manual USB input voltage and current GETs";
+static const char d_nx_input[] BDE_DC = "NX729J cached USB input in microvolts and signed microamps";
+SYSCTL_PROC(_kern, OID_AUTO, nxusbinput_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_connector_query, "I", d_nx_input_query);
+SYSCTL_PROC(_kern, OID_AUTO, nxusbinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 1,
+            nx_connector_snapshot, "A", d_nx_input);
 
 static const char d_nx_alt[] BDE_DC = "NX729J cached PMIC USB-C Alt Mode indications (no link training)";
 SYSCTL_PROC(_kern, OID_AUTO, nxalt, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_altmode_snapshot, "A", d_nx_alt);
-static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS)";
+static const char d_nx_probe[] BDE_DC = "Sample NX729J once (1 DSI0, 2 Type-C, 3 TSENS, 4 fan tach pin)";
+static const char d_nx_fan[] BDE_DC = "Last explicit NX729J fan tachometer pin observation";
+SYSCTL_PROC(_kern, OID_AUTO, nxfan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_FAN_READ,
+            nx_hw_snapshot, "A", d_nx_fan);
 static const char d_nx_temp[] BDE_DC = "Last explicit NX729J CPU, GPU and DDR sample (tenths of a degree Celsius)";
 SYSCTL_PROC(_kern, OID_AUTO, nxtemp, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, NX_TSENS_READ,
             nx_hw_snapshot, "A", d_nx_temp);

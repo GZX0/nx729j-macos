@@ -3,6 +3,11 @@
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
+using NxInputView = nx_battery::UsbInput::View;
+static NxInputView nxInputView{};
+static bool nxInputPending;
+static_assert(nx_battery::UsbInput::budgetMs == nx_ucsi::Query::budgetMs,
+              "manual requests share the same scheduling window");
 static uint64_t nxPortRequestedAt;
 // A previously valid slave-kernel entry went missing or changed slots.
 // Invalidate all published snapshots together, including an unsent request.
@@ -13,6 +18,8 @@ static void nxBatteryInterrupted() {
     IOLockLock(lock);
     nxPortPending = false;
     nxPortView = port;
+    nxInputPending = false;
+    nxInputView = gNxBattery.inputView();
     nxAltReading = {};
     nxBatteryReading = nx_battery::Reading::capture(gNxBattery.report);
     IOLockUnlock(lock);
@@ -25,24 +32,30 @@ static unsigned nxPortWindow(uint64_t now) {
     return unsigned(limit - (now - nxBatteryReading.sampledMs));
 }
 
-extern "C" int nx_ucsi_submit(void) {
+static int nxManualSubmit(bool input) {
     if (nx_battery_request(0) != 3) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
     const auto now = nxBatteryClock();
     IOLockLock(lock);
     int rc = 0;
-    if (nxPortPending || nxPortView.phase == nx_ucsi::View::Running) rc = -EBUSY;
-    else if (nxPortView.phase == nx_ucsi::View::Failed) rc = -EIO;
-    else if (nxPortView.phase == nx_ucsi::View::Offline || !nxPortWindow(now))
+    if (nxPortPending || nxInputPending || nxPortView.phase == nx_ucsi::View::Running ||
+        nxInputView.phase == NxInputView::Running) rc = -EBUSY;
+    else if (input ? nxInputView.phase == NxInputView::Failed : nxPortView.phase == nx_ucsi::View::Failed)
+        rc = -EIO;
+    else if (!nxPortWindow(now) ||
+             (input ? nxInputView.phase == NxInputView::Offline : nxPortView.phase == nx_ucsi::View::Offline))
         rc = -EAGAIN;
     else {
         nxPortRequestedAt = now;
-        nxPortPending = true;
+        if (input) nxInputPending = true;
+        else nxPortPending = true;
     }
     IOLockUnlock(lock);
     return rc;
 }
+extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(false); }
+extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(true); }
 
 // The timer ticks at most 250 ms apart during periodic sampling.
 // Don't issue a stale queued command after a worker stall.
@@ -51,16 +64,43 @@ static void nxPortService() {
     if (!lock) return;
     const auto now = nxBatteryClock();
     IOLockLock(lock);
-    const bool pending = nxPortPending;
-    const bool take = pending && now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
+    const bool timely = now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
+    const bool take = nxPortPending && timely;
+    const bool takeInput = nxInputPending && timely;
     if (take) nxPortView.phase = nx_ucsi::View::Running;
-    if (pending) nxPortPending = false;
+    if (takeInput) {
+        nxInputView.phase = NxInputView::Running;
+        if (nxInputView.generation != UINT32_MAX) ++nxInputView.generation;
+    }
+    nxPortPending = nxInputPending = false;
     IOLockUnlock(lock);
     auto view = gNxBattery.connector(gGlink, take);
+    auto input = gNxBattery.input(gGlink, takeInput);
     IOLockLock(lock);
-    if (nxBatteryReading.phase == nx_battery::Sample::Stopped) view = {};
+    if (nxBatteryReading.phase == nx_battery::Sample::Stopped) { view = {}; input = {}; }
     nxPortView = view;
+    nxInputView = input;
     IOLockUnlock(lock);
+}
+
+extern "C" int nx_usb_input_text(char *buf, size_t size) {
+    NxInputView v{};
+    bool pending = false;
+    unsigned window = 0;
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    const auto now = nxBatteryClock();
+    if (lock) {
+        IOLockLock(lock);
+        v = nxInputView;
+        pending = nxInputPending;
+        window = nxPortWindow(now);
+        IOLockUnlock(lock);
+    }
+    if (pending || !v.fresh(now))
+        return snprintf(buf, size, "usb_input=%s gen=%u err=%u window_ms=%u",
+                        pending ? "pending" : v.name(now), v.generation, v.error, window);
+    return snprintf(buf, size, "usb_input=ready gen=%u uv=%d ua=%d age_ms=%u window_ms=%u",
+                    v.generation, v.uv, v.ua, unsigned(now-v.sampled), window);
 }
 
 static nx_ucsi::View nxPortCopy(bool &pending, unsigned *window=nullptr) {

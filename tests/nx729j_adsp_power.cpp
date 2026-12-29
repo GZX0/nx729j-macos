@@ -11,7 +11,7 @@
 #include "NxSurveyConstants.inc"
 
 constexpr unsigned irqEnable = 0xd00 / 4, irqStatus = 0xd04 / 4, irqClear = 0xd08 / 4;
-constexpr unsigned control = 0xfc4 / 4, status = 0xfc8 / 4, enable = 0xfcc / 4;
+constexpr unsigned slotWait = 0xfc0 / 4, control = 0xfc4 / 4, status = 0xfc8 / 4, enable = 0xfcc / 4;
 constexpr unsigned cmd0 = 0xfe0 / 4, cmd1 = 0xff8 / 4, complete = 1u << 16;
 struct Window {} gRsc, gIpcc, gSmemW, gAoss, gMutex;
 uint32_t rsc[0x1000 / 4], mailbox[0x400 / 4];
@@ -28,12 +28,22 @@ bool gGlinkStarted;
 int nxCompleted, gSmem, gPart, gDtbImage, gAdspImage;
 bool ack;
 uint64_t now;
-enum Result { Success, LostIrq, Busy, Incomplete0, Incomplete1, Delayed } result;
+enum Result { Success, LostIrq, Busy, Incomplete0, Incomplete1, Delayed, Foreign, ChangedMask,
+              LostPending, BadRead, Issued } result;
+unsigned failWrite, badReg;
+constexpr uint32_t active = 1u << 16, triggered = active | (1u << 24);
+static bool slotWrite(unsigned reg) {
+    return reg == slotWait || reg == control || reg == enable ||
+           (reg >= cmd0 - 3 && reg < cmd0) || (reg >= cmd1 - 3 && reg < cmd1);
+}
 
 uint32_t rd(const Window &w, uint64_t at) {
     if (&w == &gIpcc) { assert(at == QCOM_IPCC_RECV_ID); return ipccId; }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
-    return rsc[at / 4];
+    const unsigned reg = unsigned(at / 4);
+    assert(!reg || reg == irqEnable || reg == irqStatus || reg == status ||
+           reg == cmd0 || reg == cmd1 || slotWrite(reg));
+    return rsc[reg];
 }
 void wr(const Window &w, uint64_t at, uint32_t value) {
     if (&w == &gIpcc) {
@@ -48,12 +58,22 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
         return;
     }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
+    const unsigned reg = unsigned(at / 4);
+    assert(reg == irqEnable || reg == irqClear || slotWrite(reg));
+    if (reg == irqEnable) assert(!((rsc[reg] ^ value) & ~2u));
     ++writes;
-    rsc[at / 4] = value;
+#if NX729J_ADSP
+    if (reg == control && rsc[reg] == triggered) assert(value == active);
+    if (reg == control && value == triggered)
+        assert(rsc[reg] == active && rsc[slotWait] == 3 && !(rsc[irqStatus] & 2));
+    if (failWrite == writes) return;
+#endif
+    rsc[reg] = value;
     if (at / 4 == irqClear) {
         assert(value == 2);
 #if NX729J_ADSP
-        assert((rsc[status] & 1) && rsc[cmd0] == complete && rsc[cmd1] == complete);
+        assert((rsc[status] & 1) && (rsc[cmd0] & complete) && (rsc[cmd1] & complete));
+        assert(!rsc[control] && !rsc[enable] && !rsc[slotWait] && (rsc[irqStatus] & 2));
 #endif
         ++clears;
         rsc[irqStatus] &= ~value;
@@ -118,7 +138,12 @@ uint32_t waitEvents(uint32_t ms) {
         if (result != Busy) rsc[status] = 1;
         if (result != Incomplete0) rsc[cmd0] = complete;
         if (result != Incomplete1 && result != Delayed) rsc[cmd1] = complete;
+        if (result == Issued) { rsc[cmd0] |= 256; rsc[cmd1] |= 256; }
+        if (result == Foreign) rsc[irqStatus] |= 4;
+        if (result == BadRead) rsc[badReg] = UINT32_MAX;
         if (result != LostIrq) rscIrq(nullptr);
+        if (result == ChangedMask) rsc[irqEnable] ^= 4;
+        if (result == LostPending) rsc[irqStatus] &= ~2u;
     } else if (result == Delayed && start >= 20) rsc[cmd1] = complete;
     return __atomic_exchange_n(&gPending, 0, __ATOMIC_ACQ_REL);
 }
@@ -131,6 +156,11 @@ void reset() {
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     ipccId = QCOM_IPCC_NONE;
     nxCompleted = 0;
+    failWrite = badReg = 0;
+    gLcx.address = 0x30010;
+    gLmx.address = 0x30014;
+    gLcx.level_count = 6;
+    gLmx.level_count = 7;
     gIrq = ack = gHandedOver = gGlinkStarted = false;
     smpKicks = gSlave = 0;
     result = Success;
@@ -153,6 +183,78 @@ void reset() {
     gQmp.state = QcomQmpOpen;
 }
 #if NX729J_ADSP
+void voteChecks() {
+    const unsigned inherited[] = {slotWait, control, status, enable, irqEnable, irqStatus, cmd0, cmd1};
+    for (unsigned reg : inherited) {
+        reset();
+        assert(attachIrqs());
+        rsc[reg] = UINT32_MAX;
+        assert(vote(5, 6) < 0 && !writes && !clears && !nxVoteInFlight);
+    }
+    for (unsigned i = 0; i < 5; ++i) {
+        reset();
+        assert(attachIrqs());
+        if (i == 0) gLcx.address = gLmx.address;
+        if (i == 1) gLcx.address = 0x30012;
+        if (i == 2) gLmx.address = 0x40018;
+        assert(vote(i == 3 ? 16 : i == 4 ? 0 : 5, 6) == -22 && !writes);
+    }
+    reset();
+    assert(attachIrqs());
+    assert(vote(6, 6) == -22 && vote(5, 7) == -22 && !writes);
+    gLayout = qcom_rsc_layout(0x20000);
+    assert(vote(5, 6) == -16 && !writes);
+    // Faults between issue and completion never authorize a clear.
+    const unsigned corrupt[] = {irqEnable, irqStatus, slotWait, control, status, enable,
+                                cmd0 - 3, cmd0 - 2, cmd0 - 1, cmd0, cmd1 - 3, cmd1 - 2, cmd1 - 1, cmd1};
+    for (unsigned reg : corrupt) {
+        reset();
+        assert(attachIrqs());
+        result = BadRead;
+        badReg = reg;
+        assert(vote(5, 6) < 0 && !clears && nxVoteInFlight);
+        if (reg == irqStatus || reg == irqEnable) assert(masked == 2 && !gRscDone);
+        const unsigned before = writes;
+        assert(vote(0, 0) == -16 && writes == before);
+    }
+    const Result changes[] = {Foreign, ChangedMask, LostPending};
+    for (Result change : changes) {
+        reset();
+        result = change;
+        assert(attachIrqs() && vote(5, 6) < 0 && nxVoteInFlight && !clears);
+        if (change == Foreign) assert(rsc[irqStatus] == 7 && masked == 2);
+        if (change == ChangedMask) assert(!rsc[irqEnable]);
+    }
+    // The legacy mask can start with or without TCS1 enabled. Lose one
+    // state-changing write at each step, including the final W1C/restore.
+    for (uint32_t initial = 4; initial <= 6; initial += 2) {
+        reset();
+        rsc[irqEnable] = initial;
+        assert(attachIrqs() && !vote(5, 6));
+        const unsigned total = writes;
+        for (unsigned step = 2; step <= total; ++step) {
+            reset();
+            rsc[irqEnable] = initial;
+            failWrite = step;
+            assert(attachIrqs() && vote(5, 6) < 0 && nxVoteInFlight);
+            assert(writes == step);
+            assert(vote(0, 0) == -16 && writes == step);
+        }
+    }
+    for (unsigned initial = 0; initial < 8; ++initial) {
+        reset();
+        rsc[irqEnable] = initial;
+        rsc[irqStatus] = ~initial & 5u; // preserve other masked completions
+        result = Issued;
+        assert(attachIrqs());
+        for (unsigned n = 0; n < 4; ++n) {
+            assert(!vote(n & 1 ? 0 : 5, n & 1 ? 0 : 6));
+            assert(rsc[irqEnable] == initial && rsc[irqStatus] == (~initial & 5u));
+            assert(clears == n + 1 && !rsc[slotWait] && !rsc[control] && !rsc[enable]);
+            assert(!gRscDone && !gRscIrqBits && !nxVoteInFlight && !(native_adsp_stats[15] & 0x8000));
+        }
+    }
+}
 void smpEvents() {
     QcomSmp2p remote{};
     auto begin = [&](int stage) {
@@ -325,13 +427,16 @@ int main() {
     ipccId = 0x40002;
     ipccIrq(nullptr);
     assert(masked == 1 && nxBlocked() && ipccClears == 1 && ipccId == 0x40002);
-    for (unsigned i = 0; i < 5; ++i) {
+    for (unsigned i = 0; i < 8; ++i) {
         reset();
         if (i == 0) rsc[0] = 0x40000;
         if (i == 1) rsc[enable] = 8;
         if (i == 2) rsc[irqStatus] |= 2;
         if (i == 3) rsc[status] = 0;
         if (i == 4) rsc[irqStatus] |= 4;
+        if (i == 5) rsc[slotWait] = 1;
+        if (i == 6) rsc[control] = active;
+        if (i == 7) rsc[control] = triggered;
         assert(!attachIrqs() && !attaches && !enables && native_adsp_stats[0] == -StRails);
         gIrq = true;
         assert(vote(5, 6) == -16 && !writes);
@@ -352,6 +457,9 @@ int main() {
         reset();
         result = failure;
         assert(attachIrqs());
+        // An old IRQ or completed command by itself cannot authorize cleanup.
+        gRscDone = 2;
+        rsc[cmd0] = rsc[cmd1] = complete;
         wake(kEvSmp2p);
         assert(vote(5, 6) == -60 && now == 100 && nxVoteInFlight && gRscIrqBits == 2);
         assert(!clears && rsc[enable] == 3 && rsc[control] && rsc[irqStatus] == 3);
@@ -362,6 +470,7 @@ int main() {
         const unsigned count = writes;
         assert(vote(0, 0) == -16 && writes == count && rsc[enable] == 3);
     }
+    voteChecks();
     smpEvents();
     recovery();
 #else

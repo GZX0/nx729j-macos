@@ -4,6 +4,7 @@ import os
 import plistlib
 import shutil
 import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,6 +13,14 @@ NODE = os.environ.get("NODE") or shutil.which("node")
 
 
 class Controls(unittest.TestCase):
+    def mock_script(self, fixture, source):
+        # A long -c argument can be truncated by Git for Windows sh.exe.
+        folder = tempfile.TemporaryDirectory(dir=ROOT if os.name=="nt" else None)
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / "mock.sh"
+        path.write_bytes((fixture + source).encode("utf8"))
+        return [SHELL, str(path)]
+
     @unittest.skipUnless(NODE, "node for Accessibility Keyboard checks")
     def test_keyboard_console_ownership_and_agent(self):
         js = (ROOT / "scripts/nx729j-keyboard.js").read_text(encoding="utf8")
@@ -61,6 +70,56 @@ assert.equal(writes,1); assert.equal(starts,1);
 """], check=True)
 
     @unittest.skipUnless(SHELL, "requires sh")
+    def test_usb_input_manual_window_and_generation(self):
+        tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
+        fixture = r"""
+id() { echo "$uid_ans"; }
+uname() { echo Darwin; }
+stage=before
+sleep() {
+    [ "$1" = 1 ] || exit 97
+    case "$stage" in before) stage=refresh ;; refresh) stage=next ;; sent) stage=running ;; running) stage=done ;; esac
+}
+sysctl() {
+    case "$*" in
+        "-w kern.nxusbinput_query=1") echo sent >&2; stage=sent; [ "$busy" = 0 ] ;;
+        "-n kern.nxusbinput")
+            case "$stage" in
+                before) echo "$initial" ;;
+                refresh) echo "usb_input=offline gen=1 err=0 window_ms=0" ;;
+                next) echo "$next" ;;
+                sent) echo "usb_input=pending gen=1 err=0 window_ms=4000" ;;
+                running) echo "usb_input=running gen=2 err=0 window_ms=3000" ;;
+                done) echo "$final" ;;
+            esac ;;
+        *) echo unexpected >&2; exit 98 ;;
+    esac
+}
+"""
+        command = self.mock_script(fixture, tool)
+        ready = "usb_input=ready gen=2 uv=4900000 ua=-225000 age_ms=250 window_ms=2000"
+        def run(ok=False, sent=True, **changes):
+            values = dict(uid_ans="0", busy="0", initial="usb_input=idle gen=1 err=0 window_ms=0",
+                          next="usb_input=idle gen=1 err=0 window_ms=5000", final=ready)
+            values.update(changes)
+            p = subprocess.run([*command, "input"], text=True,
+                               env=dict(os.environ, **values), capture_output=True, timeout=10)
+            self.assertEqual(p.returncode == 0, ok, p.stderr)
+            self.assertNotIn("unexpected", p.stderr)
+            self.assertEqual(p.stderr.splitlines().count("sent"), int(sent))
+            self.assertEqual(p.stdout.strip(), ready if ok else "")
+        run(ok=True)
+        run(sent=False, uid_ans="501")
+        run(sent=False, initial="usb_input=offline gen=0 err=0 window_ms=0")
+        run(sent=False, next="usb_input=idle gen=2 err=0 window_ms=3000")
+        run(sent=False, next="usb_input=idle gen=1 err=0 window_ms=0")
+        run(busy="1")
+        for bad in (ready.replace("gen=2","gen=1"), ready.replace("age_ms=250","age_ms=4000"),
+                    ready.replace("4900000","-1"), ready+"\nextra", "usb_input=running gen=2 err=0 window_ms=0",
+                    "usb_input=failed gen=2 err=3 window_ms=0"):
+            run(final=bad)
+
+    @unittest.skipUnless(SHELL, "requires sh")
     def test_port_enumeration_is_an_independent_count(self):
         tool = (ROOT / "scripts/nx729j-hardware.sh").read_text(encoding="utf8")
         fixture = """
@@ -87,10 +146,11 @@ ioreg() {
     esac
 }
 """
+        command = self.mock_script(fixture, tool)
         for mode, values in (("ok", ("1", "2", "0")), ("failed", ("unknown",) * 3),
                              ("malformed", ("1", "2", "unknown"))):
             with self.subTest(mode=mode):
-                p = subprocess.run([SHELL, "-c", fixture + tool, "test", "port"],
+                p = subprocess.run([*command, "port"],
                                    env=dict(os.environ, test_mode=mode), text=True,
                                    capture_output=True, check=True, timeout=10)
                 self.assertEqual(p.stderr.strip(), "sampled")
@@ -143,6 +203,9 @@ sysctl() {
     case "$2" in
         kern.nxprobe=1|kern.nxprobe=2) ;;
         kern.nxprobe=3) echo 'temp requested' >&2 ;;
+        kern.nxprobe=4) echo 'fan requested' >&2 ;;
+        kern.nxfan) echo 'FAN st=ok cfg=1c3 level=1 pwm_en=na rpm=na' ;;
+        kern.nxusbinput) echo 'usb_input=offline gen=0 err=0 window_ms=0' ;;
         kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
         kern.nxinput)
             case "$bad" in
@@ -179,10 +242,11 @@ applied=0; sent=5
 if [ "$base" = 0 ]; then sent=0; fi
 if [ "$bad" = 5 ]; then sent=1; fi
 """
+        script = self.mock_script(fixture, tool)
         def check(action, expect, command="", base=1023, level=1023, gate="ready", bad=0, amount=None):
             args = [] if amount is None else [amount]
             node = "kern.nxbright=" if amount is None else "kern.nxbright_delta="
-            r = subprocess.run([SHELL, "-c", fixture + tool, "test", action, *args],
+            r = subprocess.run([*script, action, *args],
                                env=dict(os.environ, base=str(base), level=str(level), gate=gate, bad=str(bad)),
                                capture_output=True, text=True, timeout=10)
             self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
@@ -191,9 +255,12 @@ if [ "$bad" = 5 ]; then sent=1; fi
             if action in ("temp", "cached"):
                 self.assertIn("TSENS st=partial", r.stdout)
             self.assertEqual("temp requested" in r.stderr, action == "temp")
+            self.assertEqual("fan requested" in r.stderr, action == "fan")
+            self.assertEqual("rpm=na" in r.stdout, action in ("fan", "cached"))
+            self.assertEqual("usb_input=offline" in r.stdout, action == "cached")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              [node + command] if command else [])
-        for action in ("port", "panel", "cached", "temp"):
+        for action in ("port", "panel", "cached", "temp", "fan"):
             check(action, 0)
         for bad in (6, 7, 8):
             check("capture", 1, base=0, level=0, bad=bad)

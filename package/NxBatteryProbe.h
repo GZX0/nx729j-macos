@@ -5,6 +5,7 @@
 #include "NxBatteryRead.h"
 #include "NxAltMode.h"
 #include "NxUcsi.h"
+#include "NxUsbInput.h"
 #include "QcomGlink.h"
 
 namespace nx_battery {
@@ -17,6 +18,17 @@ struct Probe {
     bool connected() const { return channel && channel->up; }
     nx_alt::Sample alt{};
     nx_ucsi::Query connector{};
+    UsbInput input{};
+
+    void serviceInput(QcomGlink &link, uint64_t now) {
+        if (!periodic || phase != Done || !connected() || link.broken || connector.running()) {
+            input.offline();
+            return;
+        }
+        input.tick(now, [&](const uint8_t *msg, unsigned n) {
+            return qcom_glink_send(&link, channel, msg, n);
+        });
+    }
 
     // A caller must have completed the periodic battery round. No
     // conflicting requests, second channel, or sends from callbacks.
@@ -81,6 +93,7 @@ private:
             self.alt.listening = false;
             if (self.connector.running()) self.connector.stop(nx_ucsi::Query::Link);
             self.connector.invalidate();
+            self.input.offline();
         } else if (self.phase == Opening) {
             self.phase = NeedCapacity;
             self.alt.listening = self.altClock != nullptr;
@@ -88,10 +101,16 @@ private:
     }
     static void receive(void *context, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
         Probe &self = *static_cast<Probe *>(context);
-        if (self.altClock && self.phase != Stopped &&
-            self.connector.receive(data, length, self.altClock())) return;
+        if (self.altClock && self.phase != Stopped) {
+            const auto now = self.altClock();
+            if (self.connector.receive(data, length, now)) {
+                if (length >= 12 && detail::le32(data+8) == 0x13) self.input.invalidate();
+                return;
+            }
+            if (self.periodic && self.input.receive(data, length, now)) return;
+        }
         if (length == 32 && self.alt.listening && self.phase != Stopped) {
-            self.alt.observe(data, length, self.altClock());
+            if (self.alt.observe(data, length, self.altClock())) self.input.invalidate();
             return;
         }
         uint32_t value = 0;

@@ -47,6 +47,13 @@ static int (*nx_panel_delta)(int);
 static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
 static int (*nx_tsens_status)(char *, unsigned);
+static int (*nx_fan_status)(char *, unsigned);
+static unsigned fanReads;
+static int fan(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++fanReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"FAN",3); return 3;
+}
 static int temp(char *s,unsigned cap) {
     assert(!uid && cap==512); ++tempReads;
     if (shortReport) return shortReport;
@@ -55,6 +62,8 @@ static int temp(char *s,unsigned cap) {
 static int (*nx_altmode_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_submit)(void);
+static int (*nx_usb_input_text)(char *, size_t);
+static int (*nx_usb_input_submit)(void);
 static int queries;
 static int submit(void) { assert(uid==0); ++queries; return -EAGAIN; }
 static int alt(char *s, size_t cap) {
@@ -93,6 +102,17 @@ int main(void) {
     assert(run(nxucsi_query,&write)==EINVAL && queries==0);
     value=1;
     assert(run(nxucsi_query,&write)==EAGAIN && queries==1);
+    assert(!run(nxusbinput_query,&read) && run(nxusbinput_query,&write)==ENOTSUP);
+    assert(run(nxusbinput,&read)==ENOTSUP && queries==1);
+    nx_usb_input_text=alt; nx_usb_input_submit=submit;
+    uid=501;
+    assert(!run(nxusbinput,&read) && run(nxusbinput,&write)==EPERM);
+    assert(run(nxusbinput_query,&write)==EPERM && queries==1);
+    uid=0;
+    value=2;
+    assert(run(nxusbinput_query,&write)==EINVAL && queries==1);
+    value=1;
+    assert(run(nxusbinput_query,&write)==EAGAIN && queries==2);
     assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==ENOTSUP);
     nx_panel_status=panel; nx_port_status=port; nx_panel_step=step;
     uid=501;
@@ -114,8 +134,21 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=4;
+    value=5;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=4;
+    assert(run(nxprobe,&write)==ENOTSUP && run(nxbright,&write)==EINVAL);
+    nx_fan_status=fan;
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && run(nxfan,&read)==ENOENT);
+    assert(!run(nxprobe,&read) && !fanReads);
+    uid=0;
+    assert(!run(nxprobe,&write) && fanReads==1 && run(nxfan,&write)==EPERM);
+    assert(!run(nxfan,&read) && !strcmp(output,"FAN") && fanReads==1);
+    assert(run(nxtemp,&read)==ENOENT && !tempReads && !panelReads && !portReads);
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxfan,&read)==ENOENT && fanReads==2);
+    shortReport=0;
     value=3;
     assert(run(nxprobe,&write)==ENOTSUP);
     nx_tsens_status=temp;

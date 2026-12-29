@@ -928,9 +928,12 @@ extern int nx_panel_delta(int) __attribute__((weak_import));
 extern int nx_panel_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_port_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_tsens_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_fan_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
+extern int nx_usb_input_submit(void) __attribute__((weak_import));
+extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
 #include "NxHardwareControls.h"
 #endif
 
