@@ -64,7 +64,9 @@ struct Reading {
         }
         if (!f.done() || !next.accuracy || !count) return false;
         if (which==Proximity) {
-            if (count!=1) return false;
+            // NX sns_proximity_event requires event_type, raw ADC and
+            // status even when FAR or the raw value happens to be zero.
+            if (count!=1 || !adc) return false;
         } else if (which==Light || which==Pressure) {
             // ambient_light may include a second, raw channel. Never
             // apply the RGB layout or coefficients from another panel.
@@ -133,25 +135,44 @@ struct Posture {
     }
 };
 
+// Optional physical configuration, not a measurement. A shared sensor
+// can run faster than requested. Withdraw a low-rate trial in that case.
+// Check the frequency in IEEE-754 bit order, without touching the FPU.
+struct PhysicalConfig {
+    bool reported=false;
+    uint32_t rate=0;
+    bool parse(const Event &e,const Target &target) {
+        if (e.id!=768 || !e.ticks || (!e.payload && e.length)) return false;
+        Fields f{};
+        f.reset(e.payload,e.length);
+        bool found=false;
+        uint32_t value=0;
+        while (f.next()) {
+            if (f.id==1) {
+                if (found || !f.word(value) || value>0x41700000u ||
+                    (target.rate && value<0x3f800000u) || (reported && value!=rate)) return false;
+                found=true;
+            } else if (!f.skip()) return false;
+        }
+        if (!f.done()) return false;
+        if (found) { reported=true; rate=value; }
+        return true; // no rate is different from an explicit zero
+    }
+};
+
 // A complete report must refer to one selected SUID. Decode into a copy
 // and commit only after the trailing fields and event list pass validation.
 struct Samples {
     Reading last{};
     Posture posture{};
+    PhysicalConfig config{};
     unsigned count=0;
     uint64_t received=0, firstTicks=0;
     bool append(const Message &message,const Target &target,uint64_t now) {
         if (!target.validProfile() || (count && (target.kind!=last.kind || now<received))) return false;
         auto next=*this;
         const bool ok=events(message,target.suid,[&](const Event &e) {
-            if (e.id==768) {
-                // Configuration notifications can precede the first reading.
-                // Only skip a structurally valid payload from this sensor.
-                Fields fields{};
-                fields.reset(e.payload,e.length);
-                while (fields.next()) if (!fields.skip()) return false;
-                return fields.done();
-            }
+            if (e.id==768) return next.config.parse(e,target);
             Reading r{};
             if (next.count>=64 || !Reading::parse(e,target.kind,r) || r.ticks<=next.last.ticks) return false;
             if (!next.count) next.firstTicks=r.ticks;

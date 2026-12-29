@@ -28,7 +28,7 @@ struct Survey {
         Phase phase=Offline;
         Error error=None;
         unsigned sent=0, done=0, present=0, available=0, physical=0, continuous=0, onChange=0;
-        unsigned primary=0, eligible=0;
+        unsigned primary=0, eligible=0, incompatible=0, driKnown=0, dri=0;
         Model model[Count]{};
         uint64_t sampled=0;
         bool live(uint64_t now) const { return phase==Complete && now>=sampled && now-sampled<ageMs; }
@@ -90,7 +90,7 @@ struct Survey {
             // has advanced to the sensor's attribute request. A standalone
             // DONE for the lookup SUID is not a proximity sample or a reply.
             if (attributes && events(message,lookup,[](const Event &event) {
-                    return event.id==suidDone && !event.length;
+                    return event.id==legacyLookupDone && !event.length;
                 })) return;
             // Parse into scratch copies. Reject the whole packet, including
             // earlier events, on a duplicate field or source mismatch.
@@ -104,7 +104,7 @@ struct Survey {
                     found=nextAttr.complete();
                     return true;
                 }
-                if (event.id==suidDone) return !event.length;
+                if (event.id==legacyLookupDone) return !event.length;
                 if (found || !nextId.parse(event,index)) return false;
                 found=true;
                 return true;
@@ -163,6 +163,9 @@ struct Survey {
                     view.present|=bit;
                     if (attr.available) view.available|=bit;
                     if (attr.physical) view.physical|=bit;
+                    if (attr.incompatible) view.incompatible|=bit;
+                    if (attr.hasDri()) view.driKnown|=bit;
+                    if (attr.dri) view.dri|=bit;
                     if (attr.hwZero && attr.bodyZero) view.primary|=bit;
                     if (attr.mode==0) view.continuous|=bit;
                     if (attr.mode==1) view.onChange|=bit;
@@ -224,6 +227,11 @@ private:
     Target candidate(unsigned k) const {
         const unsigned mode=k==Light || k==Proximity ? view.onChange : view.continuous;
         if (!(mode & view.primary & view.available & view.physical & view.present & (1u<<k))) return {};
+        if (view.incompatible&(1u<<k)) return {};
+        // STK3A7x in the NX registry uses polling for ambient light
+        // and a data-ready interrupt for proximity. Reject conflicts.
+        if (k<=Proximity && (view.driKnown&(1u<<k)) &&
+            bool(view.dri&(1u<<k))!=(k==Proximity)) return {};
         // Both motion functions share a chip on the reviewed boards. A
         // disagreement is evidence that the defaults do not identify it.
         if ((k==Accel || k==Gyro) && (view.present&0x0c)==0x0c &&

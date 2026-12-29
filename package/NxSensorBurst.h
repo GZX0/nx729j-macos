@@ -78,7 +78,13 @@ struct Burst {
             return;
         }
         if (view.phase==Stopping || now-since>=observeMs) return; // ignore the tail of this stream
-        if (!samples.append(m,target,now)) abort(Invalid);
+        if (!view.error && !samples.append(m,target,now)) {
+            // The response to the enable can arrive after its first
+            // event. Withhold the result immediately but still give it
+            // the original 1 s to reply so we can issue a proper disable.
+            if (view.phase==Arming) view.error=Invalid;
+            else abort(Invalid);
+        }
     }
 
     // Run after the PMIC and discovery clients. A dependency loss or an

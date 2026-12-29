@@ -721,7 +721,8 @@ class HardwareReports(unittest.TestCase):
     def test_sensor_metadata(self):
         query = "/usr/sbin/sysctl -n kern.nxsensors"
         row = (b"sensors=ready sent=11 err=0 window_ms=0 done=3f present=1f available=1d"
-               b" physical=1f primary=1f stream=1c change=03 eligible=1d models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
+               b" physical=1f primary=1f stream=1c change=03 hlos_bad=02 dri_known=03 dri=02"
+               b" eligible=1d models=stk3,stk3,icm4,icm4,ak09,unknown age_ms=29999")
         self.check_cache("sensors", query, row)
         for state, sent, code, window in (("offline", 0, 0, 0), ("idle", 0, 0, 5000), ("pending", 0, 0, 0),
                                           ("running", 1, 0, 0), ("expired", 12, 0, 0), ("failed", 2, 7, 0),
@@ -734,6 +735,9 @@ class HardwareReports(unittest.TestCase):
         for key, values in ((b"ready", [b"running", b"expired"]), (b"sent=11", [b"sent=12", b"sent=13"]),
                             (b"done=3f", [b"done=3e"]), (b"available=1d", [b"available=3d"]),
                             (b"primary=1f", [b"primary=3f"]),
+                            (b"hlos_bad=02", [b"hlos_bad=01", b"hlos_bad=20"]),
+                            (b"dri_known=03", [b"dri_known=01", b"dri_known=23"]),
+                            (b"dri=02", [b"dri=03", b"dri=06"]),
                             (b"eligible=1d", [b"eligible=1f", b"eligible=2d"]),
                             (b"icm4,icm4", [b"icm4,lsm6", b"stk3,stk3"]),
                             (b"stream=1c", [b"stream=3c", b"stream=1d"]), (b"err=0", [b"err=5"]),

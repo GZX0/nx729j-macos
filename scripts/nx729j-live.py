@@ -396,11 +396,12 @@ def _charge_flags(data):
 def _sensor_report(data):
     """Fixed names only. Never echo SUIDs, unfiltered NAME attributes or partial reports."""
     error = "Unexpected SSC metadata. Raw output withheld."
-    m = len(data) <= 256 and re.fullmatch(
+    m = len(data) <= 320 and re.fullmatch(
         rb"sensors=(offline|idle|pending|domain|running|ready|expired|failed) sent=([0-9]|1[0-2])"
         rb" err=([0-8]) window_ms=(0|[1-9][0-9]{0,3})"
         rb"(?: done=3f present=([0-3][0-9a-f]) available=([0-3][0-9a-f])"
         rb" physical=([0-3][0-9a-f]) primary=([0-3][0-9a-f]) stream=([0-3][0-9a-f]) change=([0-3][0-9a-f])"
+        rb" hlos_bad=([0-3][0-9a-f]) dri_known=([0-3][0-9a-f]) dri=([0-3][0-9a-f])"
         rb" eligible=([0-3][0-9a-f])"
         rb" models=((?:(?:stk3|lsm6|icm4|ak09|lps2|unknown),){5}(?:stk3|lsm6|icm4|ak09|lps2|unknown))"
         rb" age_ms=(0|[1-9][0-9]{0,4}))?\n?", data)
@@ -415,14 +416,16 @@ def _sensor_report(data):
         raise ValueError(error)
     if state == b"ready":
         present, available, physical, primary, stream, change = (int(v, 16) for v in m.groups()[4:10])
-        eligible = int(m[11], 16)
-        models = m[12].split(b",")
+        incompatible, known, dri, eligible = (int(v, 16) for v in m.groups()[10:14])
+        models = m[15].split(b",")
         allowed = ((b"stk3",), (b"stk3",), (b"lsm6", b"icm4"), (b"lsm6", b"icm4"), (b"ak09",), (b"lps2",))
         safe = available & physical & primary & ((change & 3) | (stream & 60))
+        safe &= ~(incompatible | (known & (dri ^ 2) & 3))
         if present & 12 == 12 and models[2] != models[3]:
             safe &= ~12
-        if ((available | physical | primary | stream | change) & ~present or change & stream or
-                eligible & ~safe or sent != 6 + present.bit_count() or int(m[13]) >= 30000 or
+        if ((available | physical | primary | stream | change | incompatible | known) & ~present or
+                change & stream or dri & ~known or
+                eligible & ~safe or sent != 6 + present.bit_count() or int(m[16]) >= 30000 or
                 any((model != b"unknown" and not present & (1 << i)) or
                     (eligible & (1 << i) and model not in allowed[i]) for i, model in enumerate(models))):
             raise ValueError(error)

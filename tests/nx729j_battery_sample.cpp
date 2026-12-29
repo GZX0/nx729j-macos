@@ -639,7 +639,8 @@ static void sensors() {
             pump();
         }
         check("sensors=ready sent=6 err=0 window_ms=0 done=3f present=00 available=00 physical=00"
-              " primary=00 stream=00 change=00 eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
+              " primary=00 stream=00 change=00 hlos_bad=00 dri_known=00 dri=00"
+              " eligible=00 models=unknown,unknown,unknown,unknown,unknown,unknown age_ms=0");
         assert(nx_sensors_submit()==-EALREADY && s.messages==1 && peer.count==6 && s.gets==6);
         assert(!m.listeners && m.lookups==1);
         if (fault==18) {

@@ -19,7 +19,9 @@ inline const char *type(unsigned kind) {
     }
 }
 constexpr QshSuid lookup={QSH_SUID_LOOKUP_LOW,QSH_SUID_LOOKUP_HIGH};
-constexpr unsigned attrRequest=1, attrEvent=128, suidDone=769, apss=1;
+// The NX API only lists SUID 512 and 768. Allow an empty legacy marker
+// exclusively on the lookup SUID, never on the real proximity sensor.
+constexpr unsigned attrRequest=1, attrEvent=128, legacyLookupDone=769, apss=1;
 constexpr unsigned maxPayload=1000;
 inline bool valid(QshSuid id) {
     return (id.low || id.high) && !qsh_suid_eq(id,lookup);
@@ -193,32 +195,40 @@ inline const char *modelName(Model model) {
            model==Lps?"lps2":"unknown";
 }
 inline Model modelFor(const uint8_t *p,size_t n) {
-    // A family hint from the NAME attribute, never an authorization to
-    // access a particular chip, GPIO or raw bus. Only emit fixed labels.
-    if (!p || n<4 || n>80) return Unknown;
+    // Exact family tokens from the board registry. A bare four-character
+    // hint embedded in an unrelated name must not authorize a trial.
+    if (!p || n<7 || n>80) return Unknown;
     if (!p[n-1]) --n;
+    auto alnum=[](uint8_t c) {
+        return (c>='0' && c<='9') || (c>='a' && c<='z') || (c>='A' && c<='Z');
+    };
     for (size_t i=0;i<n;++i) if (p[i]<0x20 || p[i]>0x7e) return Unknown;
     Model result=Unknown;
-    for (size_t i=0;i+4<=n;++i) {
-        uint8_t key[4]{};
-        for (unsigned j=0;j<4;++j) {
-            const unsigned c=p[i+j];
-            key[j]=uint8_t(c>='A' && c<='Z'?c+32:c);
-        }
-        for (unsigned v=Stk;v<=Lps;++v) {
-            const char *name=modelName(Model(v));
-            if (key[0]==name[0] && key[1]==name[1] && key[2]==name[2] && key[3]==name[3]) {
-                if (result && result!=Model(v)) return Unknown;
-                result=Model(v);
+    for (size_t i=0;i+7<=n;++i) {
+        if (i && alnum(p[i-1])) continue;
+        auto matches=[&](const char *pattern) {
+            size_t j=0;
+            for (;pattern[j];++j) {
+                if (j>=n-i) return false;
+                unsigned c=p[i+j];
+                if (c>='A' && c<='Z') c+=32;
+                if (c!=unsigned(pattern[j]) && !(pattern[j]=='x' && c>='0' && c<='9')) return false;
             }
-        }
+            return i+j==n || !alnum(p[i+j]);
+        };
+        const Model m=matches("stk3a7x")?Stk:matches("lsm6dso")?Lsm:matches("icm4x6xx")?Icm:
+                      matches("ak0991x")?Ak:matches("lps22df")?Lps:Unknown;
+        if (m==Unknown) continue;
+        if (result!=Unknown) return Unknown;
+        result=m;
     }
     return result;
 }
 struct Attributes {
     Model model=Unknown;
     unsigned seen=0;
-    bool available=false, physical=false;
+    bool available=false, physical=false, incompatible=false, dri=false;
+    bool hasDri() const { return bool(seen&(1u<<13)); }
     bool hwZero=false, bodyZero=false;
     uint32_t rate=0; // smallest advertised positive rate in [1,15] Hz, IEEE-754 bits
     unsigned mode=3; // 0 streaming, 1 on-change, 2 one-shot, 3 unknown
@@ -238,7 +248,8 @@ struct Attributes {
                 else if (!attr.skip()) return false;
             }
             if (!attr.done() || !hasId || !hasValue) return false;
-            if (id!=0 && id!=2 && id!=3 && id!=6 && id!=16 && id!=18 && id!=19 && id!=21) continue;
+            if (id!=0 && id!=2 && id!=3 && id!=6 && id!=13 && id!=16 && id!=18 &&
+                id!=19 && id!=21 && id!=30) continue;
             const unsigned bit=1u<<id;
             if (seen&bit) return false;
             if (id==6) {
@@ -289,6 +300,8 @@ struct Attributes {
                 uint64_t b=0;
                 if (d.id!=5 || !d.number(b) || b>1) return false;
                 if (id==3) available=b!=0;
+                else if (id==13) dri=b!=0;
+                else if (id==30) incompatible=b!=0;
                 else physical=b!=0;
             }
             if (d.next() || !d.done()) return false;

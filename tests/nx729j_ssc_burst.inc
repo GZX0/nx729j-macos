@@ -61,6 +61,20 @@ void decodeTests() {
     assert(parse(1,raw) && !out.xyz[0]);
     assert(!Reading::parse({769,0,raw.data,raw.n},1,out));
     assert(!Reading::parse({1025,10,raw.data,raw.n},1,out));
+    assert(!Reading::parse({1031,10,raw.data,raw.n},1,out));
+    for (unsigned i=0;i<7;++i) {
+        Bytes b{};
+        b.field(3,2); b.field(1,0);
+        if (i==1) { b.byte(21); b.fixed(0,4); }
+        if (i==2) b.field(2,uint64_t(UINT32_MAX)+1);
+        if (i==3) { b.field(2,1); b.field(2,1); }
+        if (i==4) b.field(2,0);
+        if (i==5) b.field(2,UINT32_MAX);
+        if (i==6) { b.field(2,0); b.field(3,3); }
+        const bool ok=(i==4 || i==5);
+        assert(parse(1,b)==ok);
+        assert(!ok || (!out.xyz[0] && !out.xyz[1] && !out.xyz[2] && out.accuracy==2));
+    }
     for (unsigned direction=0;direction<6;++direction) {
         Posture p{};
         Reading r{2,3,19200000,{}};
@@ -127,6 +141,63 @@ struct SscTrial {
         assert(emitted.n==w.n && !memcmp(w.data,emitted.data,w.n));
     }
 };
+
+void physicalConfigTests() {
+    for (unsigned k=0;k<6;++k) {
+        Rig r;
+        r.discover();
+        nx_qsh::Target target{};
+        assert(r.s.target(r.now,k,target));
+        auto input=[&](Samples &s,const Bytes &cfg,bool readingFirst=false) {
+            Bytes pb{};
+            pb.blob(1,suid(100+k));
+            if (readingFirst) pb.blob(2,event(k==1?769:1025,reading(k)));
+            pb.blob(2,event(768,cfg));
+            auto raw=ind(pb);
+            Message m{};
+            assert(Message::parse(raw.data,raw.n,1,m));
+            return s.append(m,target,r.now);
+        };
+        for (unsigned err=0;err<13;++err) {
+            Bytes cfg{};
+            Samples s{};
+            const uint32_t bad[]={fbits(-1),0x7f800000u,0x7fc00000u,0x41700001u,
+                                  fbits(25),fbits(0),fbits(0.5f),fbits(1),fbits(15)};
+            if (err<9) { cfg.byte(13); cfg.fixed(bad[err],4); }
+            if (err==9) cfg.field(1,10);
+            if (err==10) { cfg.byte(13); cfg.fixed(fbits(1),4); cfg.byte(13); cfg.fixed(fbits(1),4); }
+            if (err==11) { cfg.byte(13); cfg.fixed(0,3); }
+            const bool pass=err==12 || err==7 || err==8 || (k<2 && (err==5 || err==6));
+            assert(input(s,cfg,true)==pass);
+            assert(s.count==unsigned(pass) && s.config.reported==(pass && err!=12));
+            assert(!s.config.reported || s.config.rate==bad[err]);
+        }
+        Samples s{};
+        Bytes a{},b{};
+        a.field(2,3); a.byte(13); a.fixed(fbits(10),4);
+        b.byte(13); b.fixed(fbits(12.5f),4);
+        assert(input(s,a) && input(s,a) && !s.count && s.config.reported);
+        assert(!input(s,b,true) && !s.count && s.config.rate==fbits(10));
+    }
+    for (unsigned early=0;early<2;++early) {
+        SscTrial s;
+        assert(s.poll(3).phase==Burst::Arming);
+        if (!early) s.send(ack(1));
+        Bytes rate{}; rate.byte(13); rate.fixed(fbits(50),4);
+        s.send(report(102,768,rate));
+        if (early) {
+            assert(s.poll().phase==Burst::Arming && s.writes==1 && !s.b.view.count);
+            s.send(ack(1));
+        }
+        assert(s.poll().phase==Burst::Stopping);
+        s.check(2,true);
+        s.send(ack(2));
+        auto v=s.poll();
+        assert(v.phase==Burst::Failed && v.error==Burst::Invalid && !v.count && !v.uncertain &&
+               v.stopped && v.closed && s.writes==3);
+        s.closed(2);
+    }
+}
 
 void sampleTests() {
     SscTrial s;
@@ -199,7 +270,7 @@ void burstFaults() {
         if (fault==1) x.rig.now+=1000;
         else if (fault==2) x.send(ack(1,cookie,1));
         else if (fault==3) x.send(ack(3));
-        else if (fault==4) x.send(report(101,1025,reading(0)));
+        else if (fault==4) { x.send(report(101,1025,reading(0))); x.rig.now+=1000; }
         else if (fault==5) x.send(report(100,1025,reading(0))), x.send(ack(1,cookie+1));
         else if (fault==6) { x.rig.s.interrupt(); }
         else if (fault==7) { x.rig.ap.remote_node=3; }

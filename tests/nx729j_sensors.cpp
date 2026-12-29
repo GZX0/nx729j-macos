@@ -292,10 +292,48 @@ void compatibility() {
     assert(modelFor((const uint8_t *)"STK3\n",5)==Unknown);
     assert(modelFor((const uint8_t *)"ICM42688",8)==Icm);
     assert(modelFor((const uint8_t *)"icm4lsm6",8)==Unknown);
+    for (const auto &m:models) assert(modelFor((const uint8_t *)m,strlen(m))!=Unknown);
+    const char *bad[]={"STK3", "stk3a8x", "lps2test", "ICM4168", "glsm6dso",
+                       "lsm6dsox", "ICM42688+LSM6DSO", "icm4x6xx/icm4x6xx", "ak09920"};
+    for (const auto &m:bad) assert(modelFor((const uint8_t *)m,strlen(m))==Unknown);
+}
+void permissions() {
+    for (unsigned bad=0;bad<64;++bad) for (unsigned dri=0;dri<4;++dri) {
+        Rig r;
+        r.poll(true);
+        for (unsigned k=0;k<6;++k) {
+            r.answer(report(lookup,768,names(k,100+k)),true);
+            auto body=props(k,k<2);
+            Bytes incompatible{},irq{};
+            incompatible.field(5,(bad>>k)&1);
+            attribute(body,30,incompatible);
+            if (k<2) { irq.field(5,(dri>>k)&1); attribute(body,13,irq); }
+            r.answer(report(100+k,128,body),false);
+        }
+        auto &v=r.s.view;
+        assert(v.phase==Survey::Complete && v.incompatible==bad && v.driKnown==3 && v.dri==dri);
+        const unsigned allowed=63u&~(bad|(dri^2));
+        assert(v.eligible==allowed);
+        for (unsigned k=0;k<6;++k) {
+            nx_qsh::Target t{};
+            assert(r.s.target(r.now,k,t)==bool(allowed&(1u<<k)));
+        }
+    }
+    for (unsigned j=0;j<8;++j) {
+        const unsigned id=(j&1)?13:30;
+        Bytes value{}, attr{};
+        if (j<2) value.field(5,2);
+        else if (j<4) { value.byte(33); value.fixed(0,8); }
+        else if (j<6) value.field(5,1);
+        attribute(attr,id,value);
+        if (j==4 || j==5) attribute(attr,id,value);
+        nx_qsh::Attributes parsed{};
+        assert(!parsed.parse({128,19200000,attr.data,attr.n},0));
+    }
 }
 #include "nx729j_ssc_burst.inc"
 } // namespace
 int main() {
-    surveyAll(); failures(); malformed(); compatibility();
-    decodeTests(); sampleTests(); burstFaults();
+    surveyAll(); failures(); malformed(); compatibility(); permissions();
+    decodeTests(); physicalConfigTests(); sampleTests(); burstFaults();
 }

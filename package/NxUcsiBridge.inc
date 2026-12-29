@@ -184,8 +184,10 @@ extern "C" int nx_sensors_text(char *buf, size_t size) {
     static_assert(nx_qsh::Count == 6, "Update cached sensor format for new sensor types");
     return snprintf(buf, size,
                     "sensors=ready sent=%u err=0 window_ms=0 done=%02x present=%02x available=%02x"
-                    " physical=%02x primary=%02x stream=%02x change=%02x eligible=%02x models=%s,%s,%s,%s,%s,%s age_ms=%u",
-                    v.sent, v.done, v.present, v.available, v.physical, v.primary, v.continuous, v.onChange, v.eligible,
+                    " physical=%02x primary=%02x stream=%02x change=%02x hlos_bad=%02x dri_known=%02x dri=%02x"
+                    " eligible=%02x models=%s,%s,%s,%s,%s,%s age_ms=%u",
+                    v.sent, v.done, v.present, v.available, v.physical, v.primary, v.continuous, v.onChange,
+                    v.incompatible, v.driKnown, v.dri, v.eligible,
                     modelName(v.model[0]), modelName(v.model[1]), modelName(v.model[2]),
                     modelName(v.model[3]), modelName(v.model[4]), modelName(v.model[5]),
                     unsigned(now - v.sampled));
