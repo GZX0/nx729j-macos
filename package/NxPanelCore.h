@@ -43,7 +43,7 @@ struct Sample {
     Gate gate = Gate::Profile;
     uint32_t gcc=0, power=0, cfg=0, cfg2=0, ahb=0, mdp=0, pixel=0, byte0=0, intf=0, esc=0;
     uint32_t version=0, ctrl=0, status=0, irq=0, trigger=0, dma=0, length=0,
-             tpg=0, ack=0, timeout=0, fifo=0, phy=0, clock=0, pll=0, lanes=0;
+             tpg=0, ack=0, timeout=0, fifo=0, phy=0, clock=0, pll=0, lanes=0, rxCtrl=0;
 };
 inline bool running(uint32_t v) { return (v & 0x80000001u)==1; }
 // SM8550 gcc-kalama.c gcc_disp_ahb_clk: enable bit 0, HWCG bit 1.
@@ -89,7 +89,7 @@ template<class Bus> bool controller(Bus &io, Sample &s) {
         (s.clock&0x23f)!=0x23f || s.clock==UINT32_MAX) return false;
     s.gate=Gate::Owner;
     if ((s.dma&0xc0000000u) || (s.irq & ((bta|done)<<1)) ||
-        (io.rd(regRxCtrl)&0xffff) || io.rd(regReset) || s.length==UINT32_MAX) return false;
+        ((s.rxCtrl=io.rd(regRxCtrl))&0xffff) || io.rd(regReset) || s.length==UINT32_MAX) return false;
     s.lanes=io.rd(regLanes); s.status=io.rd(regStatus);
     s.gate=Gate::Fault;
     if (s.ack || s.timeout || (s.status&0x80000000u) || (s.phy&0x11111) || (s.fifo&0xcccc4480u) ||
@@ -146,6 +146,7 @@ struct Session {
         phase="admit";
         command=cmd;
         fired=false;
+        if (reading) response=count=0; // never attribute an earlier 0x52 to this request
         if (!acquireIdle(io,s)) {
             status=s.status;
             return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
@@ -169,13 +170,15 @@ struct Session {
         io.wr(regPush,bytes==8 ? dbvWord(level) : 0); // FIFO accepts pairs
         io.wr(regDma,dma); io.wr(regLength,bytes);
         Sample check;
-        bool blanked=false;
+        bool blanked=false, replyReady=false, replyChanged=false;
         auto owned=[&]() {
             if (!controller(io,check)) return false;
             status=check.status;
             if (!io.displayOn()) blanked=true;
+            if (replyReady && check.rxCtrl!=(4u<<16)) replyChanged=true;
             return check.tpg==tpgFifo && check.dma==dma && check.length==bytes &&
                    check.ctrl==s.ctrl && check.trigger==s.trigger && (check.irq&~irqEvents)==masks &&
+                   (!reading || fired || !check.rxCtrl) && // cleared RDBK must stay empty up to GO
                    (!(check.irq&bta) || (fired && reading));
         };
         // Never restart a transaction. Wait in place with the same FIFO,
@@ -194,6 +197,9 @@ struct Session {
         if (!blanked && io.displayOn()) {
             io.wr(regGo,1);
             ++packets;
+            // Count a 0x51 attempt even if its completion or readback is
+            // lost. Only a verified post-write 0x52 can change current.
+            if (cmd==longThree) ++writes;
             fired=true;
             phase="done";
             // Keep the vendor's 5 ms DMA completion budget independent of
@@ -205,8 +211,16 @@ struct Session {
                     (check.lanes&0x1f00u)!=0x1f00u) return stop(EIO);
                 if (seenDone && !(check.irq&done)) return stop(EIO);
                 seenDone=(check.irq&done)!=0;
-                if (seenDone && (idle(check) || frameActive(check)) &&
-                    (!reading || (io.rd(regRxCtrl)>>16))) { complete=true; break; }
+                if (seenDone && (idle(check) || frameActive(check))) {
+                    if (reading) {
+                        count=check.rxCtrl>>16;
+                        if (!count) continue;
+                        replyReady=true;
+                        replyChanged=count!=4;
+                    }
+                    complete=true;
+                    break;
+                }
             }
             if (!complete) return stop(seenDone ? EIO : ETIMEDOUT);
         }
@@ -215,12 +229,16 @@ struct Session {
         phase="drain";
         if (!ownedIdle()) return stop(EIO);
         if (reading && complete) {
-            count=io.rd(regRxCtrl)>>16;
-            const uint32_t reply=io.rd(regRx);
+            // Qualcomm get_cmd_read_data returns the short packet in
+            // network order. RM692H0 uses DCS GET_DISPLAY_BRIGHTNESS
+            // large (MSB, LSB). Reject a changing byte count, including
+            // an extra 4-byte ACK/error reported during the drain.
+            if ((io.rd(regRxCtrl)>>16)!=4) replyChanged=true;
+            const uint32_t reply=replyChanged ? 0 : io.rd(regRx);
             response=reply>>24;
-            if (count==4 && response==0x22) received=(reply>>8)&0xffff;
-            else complete=false;
             if (!ownedIdle()) return stop(EIO);
+            if (!replyChanged && response==0x22) received=(reply>>8)&0xffff;
+            else { count=check.rxCtrl>>16; complete=false; }
         }
         phase="reset";
         const uint32_t irq=check.irq;
@@ -231,7 +249,13 @@ struct Session {
             (irq&error) || io.rd(regAck) || io.rd(regTimeout) || (io.rd(regFifo)&0xcccc4480u))
             return stop(EIO);
         if (!fired) return EBUSY;
-        if (!complete) return stop(EIO);
+        if (!complete) { phase="reply"; return stop(EIO); }
+        // A transient blank during a frame wait invalidates the request
+        // even if the desktop has already returned. Never replay a write.
+        if (blanked || !io.displayOn()) {
+            phase="blank";
+            return cmd==longThree ? stop(EBUSY) : EBUSY;
+        }
         phase="idle";
         return 0;
     }
@@ -260,7 +284,6 @@ struct Session {
         if (target<64 || target>3515 || target<int(base)-128 || target>int(base)+128 ||
             (target>2047 && target>int(base))) return ERANGE;
         if (int rc=send(io,longThree,unsigned(target))) return rc;
-        ++writes;
         if (int rc=read(io)) return stop(rc);
         if (received!=unsigned(target)) return stop(EIO);
         current=received;

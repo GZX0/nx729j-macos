@@ -186,6 +186,72 @@ static void frameOverlap() {
     }
 }
 
+// Force a stale count before the second GO or unstable counts while
+// draining. The receiving code must not reuse the first good reply.
+struct ReplyRace : Model {
+    enum Fault { Stale, ExtraAck, ChangedAfterSample, NoReply } fault;
+    explicit ReplyRace(Fault f) : fault(f) {}
+    void wr(Reg reg, uint32_t v) {
+        Model::wr(reg,v);
+        if (fault==Stale && prepared==5 && reg==regLength && r[regTpg/4]) {
+            assert(first==getDbv && !r[regRxCtrl/4]);
+            r[regRxCtrl/4]=4u<<16;
+        }
+        if (fault==NoReply && reg==regGo && triggered==5)
+            r[regRxCtrl/4]=0;
+    }
+    uint32_t rd(Reg reg) {
+        const auto value=Model::rd(reg);
+        if (triggered==5 && fault==ExtraAck && reg==regRxCtrl)
+            r[regRxCtrl/4]=8u<<16;
+        if (triggered==5 && fault==ChangedAfterSample && reg==regRx)
+            r[regRxCtrl/4]=8u<<16;
+        return value;
+    }
+};
+
+static void replyGuard() {
+    // Linux rm692h0_on writes 0x51 04 00. A VC0 two-byte response with
+    // that payload must decode to 1024 independently of the model encoder.
+    struct LargeDbv : Model {
+        uint32_t rd(Reg reg) {
+            if (reg==regRx) return 0x22040000u;
+            return Model::rd(reg);
+        }
+    } known;
+    Session capture;
+    assert(!capture.step(known,0) && capture.base==1024 && !capture.writes);
+    assert(known.readCount==2);
+    const ReplyRace::Fault faults[]={ReplyRace::Stale,ReplyRace::ExtraAck,
+                                   ReplyRace::ChangedAfterSample,ReplyRace::NoReply};
+    for (auto fault:faults) {
+        ReplyRace m(fault);
+        Session p;
+        assert(p.step(m,0)==EIO && p.stopped && !p.base && !p.current && !p.writes);
+        assert(p.packets==(fault==ReplyRace::Stale ? 4u : 5u));
+        if (fault==ReplyRace::Stale || fault==ReplyRace::NoReply)
+            assert(!p.response && !p.count && m.r[regTpg/4]==tpgFifo);
+        else m.restored();
+        const auto before=m.changes;
+        assert(p.step(m,-1)==EIO && m.changes==before);
+    }
+
+    struct LostWrite : Model {
+        void wr(Reg reg, uint32_t v) {
+            Model::wr(reg,v);
+            if (reg==regGo && first==longThree) {
+                noDone=true;
+                r[regIrq/4]&=~done;
+            }
+        }
+    } lost;
+    Session s;
+    assert(!s.step(lost,0) && !s.writes);
+    assert(s.step(lost,-1)==ETIMEDOUT && s.stopped && s.fired);
+    assert(s.packets==9 && s.writes==1 && s.current==1023 && lost.level==991);
+    assert(s.step(lost,0)==EIO && lost.triggered==9);
+}
+
 static void displayGuard() {
     Model dark; Session s; Sample state;
     assert(!desktopActive(nullptr,dark.swaps) && !desktopActive(&dark.blank,nullptr));
@@ -237,10 +303,30 @@ static void displayGuard() {
         raced.blank=0;
         assert(p.step(raced,0)==EIO && raced.triggered==at);
     }
+    struct BriefBlank : Model {
+        unsigned at=0;
+        bool interrupted=false;
+        bool displayOn() {
+            if (triggered==at && !interrupted) { interrupted=true; return false; }
+            return Model::displayOn();
+        }
+    };
+    for (unsigned at=1;at<=11;++at) {
+        BriefBlank m;
+        m.at=at;
+        Session p;
+        if (at>5) assert(!p.step(m,0));
+        assert(p.step(m,at>5 ? -1 : 0)==EBUSY && m.interrupted && m.displayOn());
+        assert(m.triggered==at && p.packets==at && p.stopped==(at>=9));
+        assert(p.base==(at>5 ? 1023u : 0u) && p.current==p.base);
+        assert(p.writes==(at>=9 ? 1u : 0u));
+        m.restored();
+    }
 }
 
 int main() {
     displayGuard();
+    replyGuard();
     frameOverlap();
     static_assert(dbvWord(1023)==0xffff0351 && dbvWord(1024)==0xff000451);
     Model m;
