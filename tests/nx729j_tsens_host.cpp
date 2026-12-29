@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Run the production NX729J query with read-only, explicitly bounded MMIO.
+#include <cassert>
+#include <cstring>
+#include "../package/ThermalProbe.h"
+
+static volatile uint32_t native_thermal_info[9];
+static bool asleep;
+static bool readSleeping() { return asleep; }
+static const char *overrideKey, *overrideValue;
+static bool PE_parse_boot_arg_str(const char *key, char *dst, int n) {
+    const char *v = "0";
+    if (!strcmp(key,"buttons") || !strcmp(key,"nx-touch")) v = "2";
+    if (!strcmp(key,"nx-panel")) v = "4";
+    if (!strcmp(key,"wifi")) v = "5";
+    if (!strcmp(key,"nx-dma") || !strcmp(key,"nx-wcn-power") || !strcmp(key,"native-ufs-root")) v = "1";
+    if (overrideKey && !strcmp(key,overrideKey)) v = overrideValue;
+    if (!v) return false;
+    snprintf(dst, unsigned(n), "%s", v);
+    return true;
+}
+
+enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2, kIOMapReadOnly = 4 };
+static unsigned mapped, live, refs, fail, shortMap;
+struct IOMemoryMap {
+    uint32_t words[64];
+    unsigned length;
+    unsigned getLength() const { return length; }
+    uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
+    void release() { assert(live); --live; }
+};
+static IOMemoryMap regs[6];
+struct IODeviceMemory {
+    unsigned i;
+    static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
+        static IODeviceMemory mem;
+        assert(!refs && live < 2 && size == 0x100);
+        const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000};
+        for (unsigned i = 0; i < 6; ++i) if (pa == allowed[i]) {
+            ++refs;
+            mem.i = i;
+            return &mem;
+        }
+        assert(false);
+        return nullptr;
+    }
+    IOMemoryMap *map(unsigned flags) {
+        assert(flags == (kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly));
+        mapped |= 1u << i;
+        if (fail & (1u << i)) return nullptr;
+        regs[i].length = (shortMap & (1u << i)) ? 0x40 : 0x100;
+        ++live;
+        return &regs[i];
+    }
+    void release() { assert(refs); --refs; }
+};
+#include "../package/NxTsens.h"
+
+static uint32_t word(int dC) { return THERMAL_STATUS_VALID | (uint32_t(dC) & 0xfffu); }
+static void setup() {
+    assert(!live && !refs);
+    memset(regs, 0, sizeof regs);
+    mapped = fail = shortMap = 0;
+    for (unsigned c = 0; c < 3; ++c) {
+        regs[c].words[0] = 0x20010000;
+        regs[c].words[1] = 1u | (0xffffu << 3);
+        for (unsigned i = 0; i < 16; ++i)
+            regs[c+3].words[0xa0 / 4+i] = word(300 + 100 * c + i);
+    }
+}
+
+// Check the exact offsets, retry limit and firmware race handling.
+struct CheckedWindow {
+    bool control = false;
+    static unsigned count, ctrlReads;
+    static bool change;
+    bool open(uint64_t pa) {
+        assert(pa == 0xc224000 || pa == 0xc273000);
+        control = pa == 0xc224000;
+        return true;
+    }
+    uint32_t read(unsigned offset) const {
+        if (control) {
+            if (!offset) return 0x20000000;
+            assert(offset == 4);
+            ++ctrlReads;
+            return (change && ctrlReads == 2) ? 0 : (1u | (1u << (8 + 3)));
+        }
+        assert(offset == 0xa0 + 4*8);
+        ++count;
+        return count == 3 ? word(603) : 500;
+    }
+};
+unsigned CheckedWindow::count, CheckedWindow::ctrlReads;
+bool CheckedWindow::change;
+
+int main() {
+    char text[512];
+    setup();
+    assert(nx_tsens_status(nullptr,512) == -EINVAL);
+    assert(nx_tsens_status(text,1) == -EINVAL);
+    const char *keys[] = {"buttons","nx-touch","nx-panel","wifi","nx-dma","nx-wcn-power","native-ufs-root",
+        "thermal","thermal-level","cpufreq","cpufreq-boost","board-clock","platform-sleep","dpu-scanout",
+        "memory-outside","usb","cam"};
+    for (auto key : keys) {
+        overrideKey = key;
+        const char *bad[] = {nullptr, "9", "00", "0x0", "", "4294967296"};
+        for (auto value : bad) {
+            overrideValue = value;
+            assert(nx_tsens_status(text,512) == -ENOTSUP && !*text);
+        }
+    }
+    overrideKey = nullptr;
+    asleep = true;
+    assert(nx_tsens_status(text,512) == -EBUSY);
+    asleep = false;
+    native_thermal_info[0] = 2;
+    assert(nx_tsens_status(text,512) == -EBUSY);
+    native_thermal_info[0] = 0;
+    assert(!mapped);
+    regs[3].words[40+12] |= 1u << 19;
+    const int n = nx_tsens_status(text,512);
+    assert(n > 0 && n == int(strlen(text)) && n < 512 && mapped == 63);
+    assert(strstr(text,"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409"));
+    assert(strstr(text,"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0"));
+    assert(nx_tsens_status(text,4) == -EOVERFLOW);
+    setup();
+    regs[0].words[0] = ~0u;
+    regs[1].words[1] &= ~1u;
+    assert(nx_tsens_status(text,512) > 0 && mapped == 39);
+    assert(strstr(text,"st=partial units=dC cpu=na gpu=508") && strstr(text,"mapped=7 ready=4 valid=0/0/1fe"));
+    setup();
+    regs[3].words[40+15] = ~0u;
+    regs[3].words[40+14] = word(-401);
+    regs[3].words[40+13] = word(1501);
+    regs[4].words[40+9] = word(-10);
+    regs[1].words[1] &= ~(1u << 6);
+    for (unsigned i = 1; i <= 8; ++i) regs[5].words[40+i] = 524;
+    assert(nx_tsens_status(text,512) > 0);
+    assert(strstr(text,"cpu=402 gpu=na") && strstr(text,"cpu7=na ddr=-10") && strstr(text,"valid=1fe0/206/0"));
+    setup();
+    fail = 1u << 0;
+    shortMap = 1u << 4;
+    assert(nx_tsens_status(text,512) > 0 && strstr(text,"mapped=6 ready=4"));
+    fail = 7;
+    assert(nx_tsens_status(text,512) == -EIO && !*text && !live && !refs);
+    for (unsigned k = 0; k < 2; ++k) {
+        nx_tsens::Snapshot snap;
+        CheckedWindow::count = CheckedWindow::ctrlReads = 0;
+        CheckedWindow::change = k != 0;
+        snap.sample<CheckedWindow>(2);
+        assert(CheckedWindow::count == 3 && CheckedWindow::ctrlReads == 2);
+        assert(snap.valid[2] == (k ? 0u : 0x100u));
+        assert(snap.hottest[THERMAL_GROUP_GPU] == (k ? THERMAL_NONE : 603));
+    }
+}

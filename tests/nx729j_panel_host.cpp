@@ -7,18 +7,22 @@ using namespace nx_panel;
 struct Model {
     uint32_t r[128]{}, first=0, second=0, gccValue=1;
     uint32_t rawPower=0x80000000, cfgBefore=0x10000, cfgAfter=0x10000;
-    unsigned ccFault=0, reads=0, ccReads=0, changes=0, pushes=0;
+    uint32_t blank=0, swaps[16]{};
+    unsigned ccFault=0, reads=0, gccReads=0, ccReads=0, changes=0, pushes=0;
+    unsigned prepared=0, triggered=0, blankDuringSetup=0, blankAfterTrigger=0, blankOnWait=0;
     unsigned cfgReads=0;
     unsigned level=1023, readCount=0, corruptOn=0;
     unsigned frameWaits=0, releaseAt=0;
     bool noDone=false, busyForever=false, badType=false, gateAfterTrigger=false, powerLossAfterTrigger=false;
     Model() {
+        swaps[7]=swaps[11]=1;
         r[regVersion/4]=0x20070000; r[regCtrl/4]=0x1f5; r[regTrig/4]=0x104;
         r[regLanes/4]=0x1f0f;
         r[regClock/4]=0x23f; r[regDma/4]=0x10000000; r[regLength/4]=36;
         r[regIrq/4]=0x02000301; // unrelated masks and frame status, stale CMD
     }
-    uint32_t gcc() const { return gccValue; }
+    bool displayOn() const { return desktopActive(&blank,swaps); }
+    uint32_t gcc() { ++gccReads; return gccValue; }
     uint32_t cc(unsigned off) {
         ++ccReads;
         if (off==0x9000) return rawPower;
@@ -30,7 +34,9 @@ struct Model {
     void wait(unsigned us) {
         if (us!=50) return;
         assert(!changes);
-        if (++frameWaits==releaseAt) {
+        ++frameWaits;
+        if (frameWaits==blankOnWait) blank=1;
+        if (frameWaits==releaseAt) {
             r[regStatus/4]=0;
             r[regLanes/4]=0x1f0f;
         }
@@ -50,6 +56,8 @@ struct Model {
             (pushes++ ? second:first)=v;
             return;
         case regGo:
+            assert(displayOn());
+            ++triggered;
             assert(v==1 && r[regTpg/4]==0x30006 && pushes==2 && r[regDma/4]==0x14000000);
             if (first==0xc0390003) {
                 assert(r[regLength/4]==8 && (second&0xff0000ff)==0xff000051);
@@ -69,8 +77,12 @@ struct Model {
             if (busyForever) r[regStatus/4]=2;
             if (gateAfterTrigger) gccValue=0;
             if (powerLossAfterTrigger) cfgBefore=0x8000;
+            if (triggered==blankAfterTrigger) blank=1;
             break;
-        case regRxCtrl: case regTpg: case regDma: case regLength: break;
+        case regTpg:
+            if (v==tpgFifo && ++prepared==blankDuringSetup) blank=1;
+            break;
+        case regRxCtrl: case regDma: case regLength: break;
         default: assert(false);
         }
         r[reg/4]=v;
@@ -81,7 +93,61 @@ struct Model {
     }
 };
 
+static void displayGuard() {
+    Model dark; Session s; Sample state;
+    assert(!desktopActive(nullptr,dark.swaps) && !desktopActive(&dark.blank,nullptr));
+    uint32_t *signals[]={&dark.blank,&dark.swaps[7],&dark.swaps[11]};
+    for (auto *flag:signals) {
+        *flag ^= 1;
+        assert(!sample(dark,state) && state.gate==Gate::Display);
+        assert(s.step(dark,0)==EBUSY && !s.stopped);
+        assert(!dark.gccReads && !dark.ccReads && !dark.reads && !dark.changes);
+        *flag ^= 1;
+    }
+    assert(!s.step(dark,0) && s.base==1023);
+    dark.blank=1;
+    unsigned before=dark.changes;
+    assert(s.step(dark,-1)==EBUSY && s.step(dark,0)==EBUSY && s.step(dark,1)==EBUSY);
+    assert(dark.changes==before && !s.writes && !s.stopped);
+
+    Model wait; Session queued;
+    wait.r[regStatus/4]=4;
+    wait.blankOnWait=1;
+    assert(queued.step(wait,0)==EBUSY && wait.frameWaits==1 && !wait.changes);
+
+    // Blanking during preparation must unwind the FIFO without GO.
+    // A completed read racing a blank must not establish a baseline.
+    for (unsigned at=1;at<=5;++at) {
+        Model setup; Session p;
+        setup.blankDuringSetup=at;
+        assert(p.step(setup,0)==EBUSY && !p.base && !p.writes && setup.triggered==at-1);
+        setup.restored();
+        Model fired; Session q;
+        fired.blankAfterTrigger=at;
+        assert(q.step(fired,0)==EBUSY && !q.base && !q.writes && fired.triggered==at);
+        fired.restored();
+    }
+    // Five baseline packets, then page, max and read. Blank just before
+    // the write or during the write/readback. Never claim an unverified DBV.
+    Model veto; Session v;
+    assert(!v.step(veto,0));
+    veto.blankDuringSetup=9;
+    assert(v.step(veto,-1)==EBUSY && !v.writes && veto.triggered==8 && veto.level==1023);
+    veto.restored();
+    for (unsigned at=9;at<=11;++at) {
+        Model raced; Session p;
+        assert(!p.step(raced,0));
+        raced.blankAfterTrigger=at;
+        assert(p.step(raced,-1)==EBUSY && p.stopped && p.writes==1 && p.current==1023);
+        assert(raced.level==991 && raced.triggered==at);
+        raced.restored();
+        raced.blank=0;
+        assert(p.step(raced,0)==EIO && raced.triggered==at);
+    }
+}
+
 int main() {
+    displayGuard();
     static_assert(dbvWord(1023)==0xffff0351 && dbvWord(1024)==0xff000451);
     Model m;
     Session s;

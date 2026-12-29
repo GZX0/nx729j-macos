@@ -6,7 +6,7 @@
 #include <string.h>
 
 struct sysctl_req { const void *newptr; size_t newlen; int copy_error; };
-static unsigned uid, panelReads, portReads, steps;
+static unsigned uid, panelReads, portReads, tempReads, steps;
 static int stepRc, shortReport, direction;
 static int unixnu_require_root(const struct sysctl_req *r) {
     return r->newptr && uid ? EPERM : 0;
@@ -45,6 +45,12 @@ static int port(char *s,unsigned cap) {
 static int (*nx_panel_step)(int);
 static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
+static int (*nx_tsens_status)(char *, unsigned);
+static int temp(char *s,unsigned cap) {
+    assert(!uid && cap==512); ++tempReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"TSENS",5); return 5;
+}
 static int (*nx_altmode_text)(char *, size_t);
 static int alt(char *s, size_t cap) {
     assert(cap == 512);
@@ -89,8 +95,31 @@ int main(void) {
     write.copy_error=EFAULT;
     assert(run(nxbright,&write)==EFAULT && run(nxprobe,&write)==EFAULT);
     write.copy_error=0;
-    value=3;
+    value=4;
     assert(run(nxprobe,&write)==EINVAL && run(nxbright,&write)==EINVAL);
+    value=3;
+    assert(run(nxprobe,&write)==ENOTSUP);
+    nx_tsens_status=temp;
+    assert(run(nxtemp,&write)==EPERM && run(nxtemp,&read)==ENOENT);
+    uid=501;
+    assert(run(nxprobe,&write)==EPERM && !tempReads);
+    uid=0;
+    assert(!run(nxprobe,&read) && !tempReads);
+    nx_hw_busy=1;
+    assert(run(nxprobe,&write)==EBUSY && !tempReads);
+    nx_hw_busy=0;
+    assert(!run(nxprobe,&write) && tempReads==1);
+    uid=501;
+    assert(!run(nxtemp,&read) && !strcmp(output,"TSENS") && tempReads==1);
+    uid=0;
+    shortReport=-EBUSY;
+    assert(run(nxprobe,&write)==EBUSY && run(nxtemp,&read)==ENOENT);
+    shortReport=-ENOTSUP;
+    assert(run(nxprobe,&write)==ENOTSUP);
+    shortReport=NX_REPORT_SIZE;
+    assert(run(nxprobe,&write)==EIO && run(nxtemp,&read)==ENOENT);
+    shortReport=0;
+    assert(!run(nxprobe,&write));
     value=1;
     nx_hw_busy=1;
     assert(run(nxprobe,&write)==EBUSY && run(nxbright,&write)==EBUSY);
@@ -111,6 +140,7 @@ int main(void) {
     value=1; shortReport=NX_REPORT_SIZE;
     assert(run(nxprobe,&write)==EIO && run(nxpanel,&read)==ENOENT);
     assert(!run(nxtypec,&read) && !strcmp(output,"TypeC"));
+    assert(!run(nxtemp,&read) && !strcmp(output,"TSENS"));
     assert(!nx_hw_busy);
     return 0;
 }

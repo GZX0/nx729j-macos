@@ -94,6 +94,15 @@ uname() { echo Darwin; }
 sysctl() {
     case "$2" in
         kern.nxprobe=1|kern.nxprobe=2) ;;
+        kern.nxprobe=3) echo 'temp requested' >&2 ;;
+        kern.nxtemp) echo 'TSENS st=partial units=dC cpu=401 gpu=na' ;;
+        kern.nxinput)
+            case "$bad" in
+                6) echo 'display off=1 validated=6 copy=5 blank=1 retired=6 transfers=6 err=0' ;;
+                7) echo 'display off=0 validated=0 copy=0 blank=0 retired=0 transfers=0 err=0' ;;
+                8) echo 'unknown' ;;
+                *) echo 'display off=0 validated=6 copy=5 blank=1 retired=6 transfers=6 err=0' ;;
+            esac ;;
         kern.nxtypec) echo 'typec st=2' ;;
         kern.nxalt) echo 'alt=unknown' ;;
         kern.nxpanel) echo "DSI0 gate=$gate stopped=0 rc=0 base=$base verified=$level packets=$sent writes=$applied rx=22/4 gcc=1" ;;
@@ -127,10 +136,17 @@ if [ "$bad" = 5 ]; then sent=1; fi
             self.assertEqual(r.returncode, expect, r.stderr + r.stdout)
             if action in ("port", "cached"):
                 self.assertIn("alt=unknown", r.stdout)
+            if action in ("temp", "cached"):
+                self.assertIn("TSENS st=partial", r.stdout)
+            self.assertEqual("temp requested" in r.stderr, action == "temp")
             self.assertEqual([line for line in r.stderr.splitlines() if line.startswith("kern.")],
                              ["kern.nxbright=" + command] if command else [])
-        for action in ("port", "panel", "cached"):
+        for action in ("port", "panel", "cached", "temp"):
             check(action, 0)
+        for bad in (6, 7, 8):
+            check("capture", 1, base=0, level=0, bad=bad)
+            for action in ("down", "up", "restore"):
+                check(action, 1, bad=bad)
         check("capture", 0, "0", base=0, level=0)
         check("capture", 1, "0", base=0, level=0, bad=2)
         check("capture", 1, base=0, level=0, bad=5)

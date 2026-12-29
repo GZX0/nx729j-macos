@@ -82,6 +82,7 @@ class Adsp(unittest.TestCase):
                      block("int openPair(", "// ---- failure recovery"),
                      block("bool loadFailed(", "bool startGlink()"),
                      block("void adspThread(", "}  // namespace"),
+                     block("struct NxAdspInventory {", "#endif"),
                      source[source.index('static int launchAdsp('):])
             (Path(folder) / "NxSurvey.inc").write_text("\n".join(parts), encoding="utf-8")
             # Feed the actual online entry to the C++ admission checks. No image,

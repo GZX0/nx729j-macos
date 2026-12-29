@@ -10,11 +10,18 @@ case "${1-}" in
         sysctl -n kern.nxpanel || :
         sysctl -n kern.nxtypec || :
         sysctl -n kern.nxalt 2>/dev/null || :
+        sysctl -n kern.nxtemp 2>/dev/null || :
         exit 0 ;;
-    panel|port|capture|down|up|restore) ;;
-    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|capture|down|up|restore" >&2; exit 2 ;;
+    panel|port|temp|capture|down|up|restore) ;;
+    *) echo "Usage: sh nx729j-hardware.sh cached|panel|port|temp|capture|down|up|restore" >&2; exit 2 ;;
 esac
 [ "$#" -eq 1 ] && [ "$(id -u)" = 0 ] && [ "$(uname -s)" = Darwin ] || exit 2
+
+if [ "$1" = temp ]; then
+    sysctl -w kern.nxprobe=3 >/dev/null
+    sysctl -n kern.nxtemp
+    exit
+fi
 
 if [ "$1" = port ]; then
     sysctl -w kern.nxprobe=2 >/dev/null
@@ -41,6 +48,18 @@ if [ "$1" = port ]; then
     exit
 fi
 
+# Skip any request for DSI traffic while the display is blank or starting.
+# The kernel checks the state again in the transaction itself.
+if [ "$1" != panel ]; then
+    display=$(sysctl -n kern.nxinput) || exit 1
+    printf '%s\n' "$display" | awk '/^display / {
+        seen++
+        if ($0 ~ /^display off=0 validated=[0-9]+ copy=[1-9][0-9]* blank=[0-9]+ retired=[1-9][0-9]* transfers=[0-9]+ err=0$/) good++
+    } END {exit !(seen == 1 && good == 1)}' || {
+        echo 'No active built-in display. Nothing sent.' >&2
+        exit 1
+    }
+fi
 sysctl -w kern.nxprobe=1 >/dev/null
 state=$(sysctl -n kern.nxpanel)
 printf '%s\n' "$state"

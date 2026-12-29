@@ -57,7 +57,7 @@ int main(void) {
     check("touch step=0 err=0 hid=0 frames=0 bad=0 contact_frames=0 sent=0 reads=0\n"
           "keys st=0 samples=0 reports=0 readerr=0 err=0\n"
           "display off=0 validated=0 copy=0 blank=0 retired=0 transfers=0 err=0\n"
-          "power down=0 up=0 wake_requests=0", 0);
+          "power down=0 up=0 sleep_taps=0", 0);
 
     input = (struct samples){
         .touch = {11, (uint32_t)-2, (uint32_t)-3, 104, 5, 36, 27, 109},
@@ -70,7 +70,7 @@ int main(void) {
     const char expected[] = "touch step=11 err=-2 hid=-3 frames=104 bad=5 contact_frames=36 sent=27 reads=109\n"
                             "keys st=5 samples=202 reports=15 readerr=6 err=-8\n"
                             "display off=1 validated=301 copy=208 blank=9 retired=112 transfers=101 err=-10\n"
-                            "power down=17 up=16 wake_requests=2";
+                            "power down=17 up=16 sleep_taps=2";
     check(expected, 0);
     // Current button state and private controller IDs must not affect output.
     input.buttons[3] = input.buttons[4] = input.buttons[5] = 0;
@@ -85,6 +85,6 @@ int main(void) {
           "keys st=-2147483648 samples=4294967295 reports=4294967295 readerr=4294967295 err=-2147483648\n"
           "display off=4294967295 validated=4294967295 copy=4294967295 blank=4294967295 "
           "retired=4294967295 transfers=4294967295 err=-2147483648\n"
-          "power down=4294967295 up=4294967295 wake_requests=4294967295", 0);
+          "power down=4294967295 up=4294967295 sleep_taps=4294967295", 0);
     return 0;
 }

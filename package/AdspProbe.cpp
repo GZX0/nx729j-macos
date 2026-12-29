@@ -1332,7 +1332,8 @@ struct NxAdspInventory {
         for (unsigned i = 0; i < 7; ++i) {
             const unsigned kind = i < 3 ? nx_wcn::Arc : nx_wcn::Bcm;
             QcomRpmhResource resource{};
-            // XO uses a fixed enable value, not an LCX/LMX voltage table.
+            // bi_tcxo_div2 uses xo.lvl with a fixed enable value (3).
+            // Its ARC entry need not supply any voltage levels.
             int32_t unused = -1;
             int &rc = result[i];
             rc = (i == 1 || i == 2) ? nxCheckRail(db, names[i], resource, unused)
@@ -1352,25 +1353,46 @@ struct NxAdspInventory {
         if (!result[i]) return "present";
         return result[i] == QcomRpmhMissing ? "missing" : "invalid";
     }
+    int admissionError() const {
+        int error = 0;
+        for (int rc : result) {
+            if (!rc) continue;
+            if (rc != QcomRpmhMissing) return -EINVAL;
+            error = -ENOENT;
+        }
+        return error;
+    }
 };
 
-// The firmware's cmd-db is immutable. Only the first reader maps it, and
-// only the seven results are retained. Mapping/allocation failures can retry.
-extern "C" int nx_battery_db_text(char *buf, size_t bytes) {
-    static unsigned state; // 0 empty, 1 collecting, 2 published
-    static NxAdspInventory snapshot;
-    unsigned expected = 0;
-    if (__atomic_compare_exchange_n(&state, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+// Ordinary readers use the last report. An online handoff always inspects
+// a fresh read-only copy before taking Wi-Fi resources. Serialize copies
+// with refreshes so a report cannot mix results from two inspections.
+static int nxAdspResources(NxAdspInventory &out, bool refresh) {
+    static unsigned state; // 0 empty, 1 busy, 2 published
+    static NxAdspInventory cache;
+    const unsigned previous = __atomic_exchange_n(&state, 1u, __ATOMIC_ACQ_REL);
+    if (previous == 1) return -EBUSY;
+    if (!previous || refresh) {
         auto *db = static_cast<uint8_t *>(IOMallocData(kCmdDbSize));
         int rc = -ENOMEM;
         if (db) {
             rc = readCmdDb(db, kIOMapInhibitCache | kIOMapReadOnly) ? 0 : -EIO;
-            if (!rc) snapshot.inspect(db);
+            if (!rc) cache.inspect(db);
             IOFreeData(db, kCmdDbSize);
         }
-        __atomic_store_n(&state, rc ? 0u : 2u, __ATOMIC_RELEASE);
-        if (rc) return rc;
-    } else if (expected != 2) return -EBUSY;
+        if (rc) {
+            __atomic_store_n(&state, 0u, __ATOMIC_RELEASE);
+            return rc;
+        }
+    }
+    out = cache;
+    __atomic_store_n(&state, 2u, __ATOMIC_RELEASE);
+    return 0;
+}
+
+extern "C" int nx_battery_db_text(char *buf, size_t bytes) {
+    NxAdspInventory snapshot{};
+    if (const int rc = nxAdspResources(snapshot, false)) return rc;
     return snprintf(buf, bytes, "cmd_db=inventory xo.lvl=%s lcx.lvl=%s lmx.lvl=%s "
                     "LP0=%s SH0=%s MC0=%s ACV=%s power=unknown pdc6=unchecked",
                     snapshot.status(0), snapshot.status(1), snapshot.status(2), snapshot.status(3),
@@ -1411,7 +1433,18 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
         return -EINVAL;
     }
-    const int claim = nx_touch_supply_ready() ? nx_wifi_adsp_claim() : -EAGAIN;
+    NxAdspInventory resources{};
+    const int check = nx_touch_supply_ready() ? nxAdspResources(resources, true) : -EAGAIN;
+    if (check) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return check;
+    }
+    if (const int error = resources.admissionError()) {
+        fail(StRails, error);
+        __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
+        return error;
+    }
+    const int claim = nx_wifi_adsp_claim();
     if (claim) {
         __atomic_store_n(&nxOnlineState, claim == -EALREADY ? 4u : 1u, __ATOMIC_RELEASE);
         return claim;

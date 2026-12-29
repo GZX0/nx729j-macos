@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Included once by ThermalProbe.cpp. Only the explicit root probe reaches
+// these windows. Status queries use the cached text in NxHardwareControls.h.
+#pragma once
+#include "ThermalProbe.h"
+#ifdef KERNEL
+#include <sys/errno.h>
+#else
+#include <errno.h>
+#endif
+
+namespace nx_tsens {
+// NX729J vendor DTS: 16/16/9 sensors. Only CPU3..7, CPU0..2 and DDR,
+// then GPUSS0..7. Never enumerate the rest of the IP's sensor slots.
+constexpr unsigned wanted[] = {0xffe0, 0x020e, 0x01fe};
+static_assert(THERMAL_CONTROLLERS == 3 && THERMAL_SENSORS == 16, "unexpected TSENS layout");
+
+static bool profile() {
+    struct Setting { const char *key; char digit; };
+    constexpr Setting required[] = {
+        {"buttons",'2'}, {"nx-touch",'2'}, {"nx-panel",'4'}, {"wifi",'5'},
+        {"nx-dma",'1'}, {"nx-wcn-power",'1'}, {"native-ufs-root",'1'},
+        {"thermal",'0'}, {"thermal-level",'0'}, {"cpufreq",'0'},
+        {"cpufreq-boost",'0'}, {"board-clock",'0'}, {"platform-sleep",'0'},
+        {"dpu-scanout",'0'}, {"memory-outside",'0'}, {"usb",'0'}, {"cam",'0'}
+    };
+    for (const auto &arg : required) {
+        char text[3] = {};
+        if (!PE_parse_boot_arg_str(arg.key, text, sizeof text) ||
+            text[0] != arg.digit || text[1]) return false;
+    }
+    return true;
+}
+
+struct Region {
+    IOMemoryMap *mapping = nullptr;
+    const volatile uint32_t *base = nullptr;
+    Region() = default;
+    Region(const Region &) = delete;
+    Region &operator=(const Region &) = delete;
+    ~Region() { if (mapping) mapping->release(); }
+    bool open(uint64_t pa) {
+        // All offsets fit the first 0x100 bytes of the smaller vendor
+        // windows. IOKit handles the physical offset within a 16 KiB page.
+        IODeviceMemory *mem = IODeviceMemory::withRange(pa, 0x100);
+        if (!mem) return false;
+        mapping = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
+        mem->release();
+        if (!mapping || mapping->getLength() < 0x100) return false;
+        base = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
+        return base && !(reinterpret_cast<uintptr_t>(base) & 3u);
+    }
+    uint32_t read(unsigned off) const { return base[off / 4]; }
+};
+
+struct Snapshot {
+    unsigned mapped = 0, ready = 0;
+    unsigned version[3] = {}, enabled[3] = {}, valid[3] = {}, alarm[3] = {};
+    int32_t hottest[THERMAL_GROUPS];
+    int32_t ddr = THERMAL_NONE;
+    Snapshot() { for (auto &v : hottest) v = THERMAL_NONE; }
+
+    template<class Window>
+    void sample(unsigned c) {
+        Window srot, tm;
+        if (!srot.open(thermal_srot_base[c])) return;
+        mapped |= 1u << c;
+        version[c] = srot.read(THERMAL_SROT_VERSION);
+        if ((version[c] >> 28) != 2u) return;
+        const uint32_t ctrl = srot.read(THERMAL_SROT_CTRL);
+        if (ctrl == ~0u || !(ctrl & THERMAL_CTRL_ENABLE)) return;
+        enabled[c] = (ctrl >> THERMAL_CTRL_SENSOR_SHIFT) & wanted[c];
+        if (!enabled[c] || !tm.open(thermal_tm_base[c])) return;
+        int32_t values[THERMAL_SENSORS];
+        unsigned seen = 0, flags = 0;
+        for (unsigned s = 0; s < THERMAL_SENSORS; ++s) {
+            if (!(enabled[c] & (1u << s))) continue;
+            for (unsigned n = 0; n < THERMAL_READ_TRIES; ++n) {
+                const uint32_t word = tm.read(THERMAL_TM_STATUS + 4u * s);
+                // A floating bus can look like a valid -0.1 C. Unlike the
+                // legacy sampler, never trust repeated invalid readings.
+                if (word == ~0u || !(word & THERMAL_STATUS_VALID)) continue;
+                const int32_t dC = thermal_status_mc(word) / 100;
+                if (dC < -400 || dC > 1500) continue;
+                values[s] = dC;
+                seen |= 1u << s;
+                if ((word >> THERMAL_STATUS_FLAGS_SHIFT) & 0x1cu) flags |= 1u << s;
+                break;
+            }
+        }
+        // Discard a whole controller if the firmware changed its state.
+        if (srot.read(THERMAL_SROT_CTRL) != ctrl ||
+            srot.read(THERMAL_SROT_VERSION) != version[c]) return;
+        ready |= 1u << c;
+        valid[c] = seen;
+        alarm[c] = flags;
+        for (unsigned s = 0; s < THERMAL_SENSORS; ++s) {
+            if (!(seen & (1u << s))) continue;
+            auto &peak = hottest[thermal_group_of[c][s]];
+            if (values[s] > peak) peak = values[s];
+            if (c == 1 && s == 9) ddr = values[s];
+        }
+    }
+
+    int report(char *text, unsigned size) const {
+        if (!(valid[0] | valid[1] | valid[2])) return -EIO;
+        bool complete = true;
+        int32_t cpu = THERMAL_NONE;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (valid[i] != wanted[i]) complete = false;
+            if (hottest[i] > cpu) cpu = hottest[i];
+        }
+        const int32_t nums[] = {cpu, hottest[THERMAL_GROUP_GPU], hottest[0], hottest[1], hottest[2], ddr};
+        char field[6][8];
+        for (unsigned i = 0; i < 6; ++i) {
+            if (nums[i] == THERMAL_NONE) snprintf(field[i], sizeof field[i], "na");
+            else snprintf(field[i], sizeof field[i], "%d", nums[i]);
+        }
+        const int n = snprintf(text, size,
+            "TSENS st=%s units=dC cpu=%s gpu=%s cpu0_2=%s cpu3_6=%s cpu7=%s ddr=%s "
+            "mapped=%x ready=%x valid=%x/%x/%x enabled=%x/%x/%x alarm=%x/%x/%x v=%x/%x/%x",
+            complete ? "ok" : "partial", field[0], field[1], field[2], field[3], field[4], field[5],
+            mapped, ready, valid[0], valid[1], valid[2], enabled[0], enabled[1], enabled[2],
+            alarm[0], alarm[1], alarm[2], version[0], version[1], version[2]);
+        return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
+    }
+};
+} // namespace nx_tsens
+
+extern "C" int nx_tsens_status(char *text, unsigned size) {
+    if (!text || size < 2) return -EINVAL;
+    text[0] = 0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+    nx_tsens::Snapshot snap;
+    for (unsigned c = 0; c < THERMAL_CONTROLLERS; ++c) {
+        if (readSleeping()) return -EBUSY;
+        snap.sample<nx_tsens::Region>(c);
+    }
+    return snap.report(text, size);
+}

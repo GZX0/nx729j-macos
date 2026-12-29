@@ -9,6 +9,9 @@
 #include <libkern/libkern.h>
 #include "NxPanelCore.h"
 
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+
 namespace nx_panel {
 static Session session{};
 static unsigned claimed;
@@ -51,6 +54,9 @@ struct Region {
 };
 struct Bus {
     Region global, display, dsi;
+    bool displayOn() const {
+        return desktopActive(&native_legacy_panel_off,native_legacy_swapstat);
+    }
     bool open() {
         return global.map(0x124000,0x4000) && display.map(0xaf08000,0x4000) &&
                dsi.map(0xae94000,0x400);
@@ -74,11 +80,14 @@ extern "C" int nx_panel_status(char *out, unsigned capacity) {
     nx_panel::Bus bus;
     nx_panel::Sample s;
     if (nx_panel::profile()) {
-        s.gate=nx_panel::Gate::Mapping;
-        if (bus.open()) nx_panel::acquireIdle(bus,s);
+        if (!bus.displayOn()) s.gate=nx_panel::Gate::Display;
+        else if (!bus.open()) s.gate=nx_panel::Gate::Mapping;
+        else nx_panel::acquireIdle(bus,s);
     }
-    const char *const gates[]={"profile","map","gcc","power","branch","version",
+    const char *const gates[]={"profile","map","display","gcc","power","branch","version",
                               "mode","owner","fault","busy","ready"};
+    static_assert(sizeof(gates)/sizeof(gates[0])==static_cast<unsigned>(nx_panel::Gate::Ready)+1,
+                  "missing panel gate name");
     const int n=snprintf(out,capacity,
         "DSI0 gate=%s stopped=%u rc=%d base=%u verified=%u packets=%u writes=%u rx=%x/%u "
         "gcc=%x power=%x cfg=%x cfg2=%x ahb=%x mdp=%x pclk=%x byte=%x intf=%x esc=%x "
@@ -97,6 +106,7 @@ extern "C" int nx_panel_step(int direction) {
     if (!lock.held) return EBUSY;
     nx_panel::Bus bus;
     auto &state=nx_panel::session;
-    state.last=!nx_panel::profile() ? ENOTSUP : !bus.open() ? ENOMEM : state.step(bus,direction);
+    state.last=!nx_panel::profile() ? ENOTSUP : !bus.displayOn() ? EBUSY :
+               !bus.open() ? ENOMEM : state.step(bus,direction);
     return state.last;
 }

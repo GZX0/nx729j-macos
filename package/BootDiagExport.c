@@ -911,6 +911,7 @@ static int unixnu_require_root(const struct sysctl_req *req) {
 extern int nx_panel_step(int) __attribute__((weak_import));
 extern int nx_panel_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_port_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_tsens_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 #include "NxHardwareControls.h"
 #endif
@@ -1675,7 +1676,7 @@ static int nx_input_status SYSCTL_HANDLER_ARGS {
     "touch step=%u err=%d hid=%d frames=%u bad=%u contact_frames=%u sent=%u reads=%u\n"
     "keys st=%d samples=%u reports=%u readerr=%u err=%d\n"
     "display off=%u validated=%u copy=%u blank=%u retired=%u transfers=%u err=%d\n"
-    "power down=%u up=%u wake_requests=%u";
+    "power down=%u up=%u sleep_taps=%u";
   char text[640];
 #define NX_INPUT_READ(v) __atomic_load_n(&(v), __ATOMIC_RELAXED)
 #pragma clang diagnostic push
@@ -1700,6 +1701,20 @@ static int nx_input_status SYSCTL_HANDLER_ARGS {
 static const char d_nxinput[] BDE_DC = "NX729J touch, key and display counters";
 SYSCTL_PROC(_kern, OID_AUTO, nxinput, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_input_status, "A", d_nxinput);
+#endif
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern uint32_t nx_display_tap(void) __attribute__((weak_import));
+static int nx_tap_read SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_display_tap) return ENOTSUP;
+  const uint32_t seq = nx_display_tap();
+  return SYSCTL_OUT(req, &seq, sizeof seq);
+}
+static const char d_nxtaps[] BDE_DC = "NX729J active-display short power press sequence, expires after one second";
+SYSCTL_PROC(_kern, OID_AUTO, nxtaps, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_tap_read, "IU", d_nxtaps);
 #endif
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.

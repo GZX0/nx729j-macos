@@ -12,9 +12,9 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 
 @unittest.skipUnless(CXX, "a C++17 compiler is required for the key filter test")
 class KeyFilter(unittest.TestCase):
-    def test_only_request_display_wake_for_idle_screen(self):
+    def test_only_allow_taps_on_running_active_screen(self):
         probe = (ROOT / "package/HidInputProbe.cpp").read_text(encoding="utf-8")
-        start = probe.index("bool nx_wake_dark_display(void)")
+        start = probe.index("bool nx_display_active(void)")
         end = probe.index("\n}", start) + 2
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
@@ -22,30 +22,19 @@ class KeyFilter(unittest.TestCase):
             source = Path(folder) / "wake.cpp"
             source.write_text("""
 #include <assert.h>
-static unsigned panel, lid, sleeping, calls;
+static unsigned panel, lid, sleeping;
 static unsigned *panelPtr = &panel, *lidPtr = &lid, *sleepPtr = &sleeping;
 #define native_legacy_panel_off (*panelPtr)
 #define native_keyboard_lid_closed (*lidPtr)
 #define sheng_system_sleeping (*sleepPtr)
-struct IOPMrootDomain {
-    void requestUserActive(IOPMrootDomain *src, const char *reason) {
-        assert(src == this && reason && *reason);
-        ++calls;
-    }
-} domain;
-static IOPMrootDomain *rootDomain = &domain;
-struct IOService { static IOPMrootDomain *getPMRootDomain() { return rootDomain; } };
 """ + probe[start:end] + """
 int main() {
-    assert(!nx_wake_dark_display());
-    panel = 1;
-    sleeping = 1; assert(!nx_wake_dark_display());
-    sleeping = 0; lid = 1; assert(!nx_wake_dark_display());
-    lid = 0; rootDomain = nullptr; assert(!nx_wake_dark_display());
-    rootDomain = &domain; panel = 2; assert(!nx_wake_dark_display());
-    panel = 1; panelPtr = nullptr; assert(!nx_wake_dark_display());
-    panelPtr = &panel; assert(calls == 0);
-    assert(nx_wake_dark_display() && calls == 1);
+    assert(nx_display_active());
+    sleeping = 1; assert(!nx_display_active());
+    sleeping = 0; lid = 1; assert(!nx_display_active());
+    lid = 0; panel = 1; assert(!nx_display_active());
+    panel = 2; assert(!nx_display_active());
+    panel = 0; panelPtr = nullptr; assert(!nx_display_active());
 }
 """, encoding="utf-8")
             subprocess.run([*compiler, "-std=c++17", "-O2", "-UNDEBUG", "-Wall", "-Wextra", "-Werror",

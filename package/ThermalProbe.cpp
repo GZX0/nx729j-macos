@@ -336,3 +336,9 @@ extern "C" unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) 
     for (unsigned s = 0; s < THERMAL_SENSORS; ++s) mc[s] = native_thermal_mc[c][s];
     return thermal_row_raw(row, size, c, native_thermal_info[3 + c], native_thermal_info[6 + c], native_thermal_over[c], mc);
 }
+
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Independent root-requested snapshot. Do not start the sheng sampler, EPSS
+// telemetry or the policy callbacks when the NX729J boots with thermal=0.
+#include "NxTsens.h"
+#endif

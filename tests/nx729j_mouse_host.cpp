@@ -53,11 +53,7 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
 extern "C" void native_hid_input_observed(unsigned event, int) { assert(event == 6 || (event == 5 && keys == 2)); ++observed; }
 extern "C" void nx_buttons_begin(void) { ++starts; }
 static bool panelDark;
-static unsigned wakeChecks;
-extern "C" bool nx_wake_dark_display(void) {
-    ++wakeChecks;
-    return panelDark;
-}
+extern "C" bool nx_display_active(void) { return !panelDark; }
 static bool landscape;
 extern "C" bool nx_legacy_landscape(void) { return landscape; }
 #define IOHIDDevice FaultHid
@@ -246,23 +242,38 @@ static void testKeys(bool failKeyboard) {
         hold(12, 14); hold(0, 5);
         expect({12,0,62,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0});
         assert(reports.empty() && observed == 7);
-        assert(wakeChecks == 1 && nx_power_key_stats[0] == 1 && nx_power_key_stats[1] == 1);
-        assert(!nx_power_key_stats[2]);
+        assert(nx_power_key_stats[0] == 1 && nx_power_key_stats[1] == 1);
+        assert(nx_power_key_stats[2] == 1 && !nx_display_tap()); // chord cancelled pending tap
         panelDark = true;
         hold(2, 1); hold(0, 6); // bounce
-        assert(wakeChecks == 1);
+        assert(!nx_display_tap());
         hold(2, 10);
         panelDark = false; // still holding the same wake press
         hold(2, 50); hold(0, 6);
-        assert(reports.empty() && observed == 7 && wakeChecks == 2);
+        expect({1}); expect({0}); // native wake still delivered
+        assert(reports.empty() && observed == 9 && !nx_display_tap());
         assert(nx_power_key_stats[0] == 2 && nx_power_key_stats[1] == 2 && nx_power_key_stats[2] == 1);
         hold(2, 10); hold(0, 6);
         expect({1}); expect({0});
-        assert(wakeChecks == 3 && nx_power_key_stats[2] == 1);
+        assert(nx_display_tap() == 2 && nx_display_tap() == 2);
+        hold(0, 101);
+        assert(!nx_display_tap()); // expired
         panelDark = true;
         hold(2, 12); hold(0, 1, false); hold(2, 10); hold(0, 6);
         panelDark = false;
-        assert(reports.empty() && wakeChecks == 4 && nx_power_key_stats[2] == 2);
+        expect({1}); expect({0});
+        assert(reports.empty() && !nx_display_tap() && nx_power_key_stats[2] == 2);
+        hold(2, 61); hold(0, 6); // long hold
+        expect({1}); expect({0});
+        hold(2, 12); hold(0, 1, false); hold(0, 6); // read error
+        expect({1}); expect({0});
+        hold(2, 8); hold(6, 3); hold(0, 6); // volume overlap
+        expect({1}); expect({0});
+        hold(2, 8); time += 70; hold(0, 6); // scheduling gap
+        expect({1}); expect({0});
+        hold(2, 8); panelDark = true; hold(0, 6); panelDark = false;
+        expect({1}); expect({0});
+        assert(!nx_display_tap() && nx_power_key_stats[2] == 2);
         hold(12, 12); hold(0, 1, false); hold(0, 5);
         assert(reports.empty());
         failures = 2; // failed keyboard lift must retry only all-zero release

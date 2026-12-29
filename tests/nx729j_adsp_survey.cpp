@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "NxAdspLayout.h"
+#include "NxWcnRails.h"
 #include "QcomRpmh.h"
 #include "QcomSmem.h"
 #include "QcomSmp2p.h"
@@ -26,8 +27,10 @@ void stage(int n) { native_adsp_stats[0] = n; }
 void fail(int n, int err) { stage(-n); native_adsp_stats[1] = err; }
 uint32_t smem[kSmemSize / 4], aoss[0x400 / 4], rsc[0x1000 / 4];
 alignas(uint32_t) uint8_t dbBytes[kCmdDbSize];
-unsigned mode, maps, releases, failAt, logs, threads, tcsReads;
+unsigned mode, maps, releases, failAt, logs, threads, tcsReads, opens, allocated;
 char logLine[160];
+static bool requestDuringRead;
+extern "C" int nx_battery_request(int);
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
     assert(flags == (kIOMapInhibitCache | kIOMapReadOnly));
@@ -35,7 +38,11 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
-    else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) w.va = dbBytes;
+    else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) {
+        if (requestDuringRead)
+            assert(nx_battery_request(1) == -EBUSY && nx_battery_request(0) == 1);
+        w.va = dbBytes;
+    }
     else abort();
     return true;
 }
@@ -115,9 +122,9 @@ bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     return true;
 }
 #include "NxAdspOnline.h"
-extern "C" int nx_battery_request(int);
 extern "C" int nx_wifi_adsp_claim() {
     assert(online && nx_battery_request(0) == 2 && nx_battery_request(1) == -EALREADY);
+    assert(releases && !allocated && !opens && !tcsReads);
     ++claims;
     return claimResult;
 }
@@ -177,7 +184,7 @@ void unlockSmem() { assert(locked); locked = false; }
 
 // adsp=3 opens one image at a time. The active preflight retains two.
 uint8_t dtb[512], dsp[512];
-unsigned opens, closes, allocated, transient, endpoints;
+unsigned closes, transient, endpoints;
 uint64_t now, delayOnRead;
 bool noMemory, missingDtb, failHash;
 constexpr int kMillisecondScale = 1000000;
@@ -544,6 +551,24 @@ void activeProfile() {
     assert(nxWaitForTouch() && now == 2100);
 }
 
+static void onlineDatabase() {
+    memset(dbBytes, 0, sizeof dbBytes);
+    put32(dbBytes + 4, QCOM_CMD_DB_MAGIC);
+    put16(dbBytes + 8, 3); put16(dbBytes + 12, 256); put16(dbBytes + 14, 3);
+    put16(dbBytes + 24, 5); put16(dbBytes + 26, 3 * 24); put16(dbBytes + 28, 256); put16(dbBytes + 30, 4);
+    constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV"};
+    for (unsigned i = 0; i < 7; ++i) {
+        uint8_t *entry = dbBytes + 144 + 24 * i;
+        uint8_t *aux = dbBytes + 144 + 256 + 8 * i;
+        memcpy(entry, names[i], strlen(names[i]));
+        put32(entry + 16, (i < 3 ? 0x30000 : 0x50000) + i * 4);
+        if (i == 0) continue; // bi_tcxo_div2 needs no voltage level list.
+        put16(entry + 20, 8); put16(entry + 22, uint16_t(i * 8));
+        if (i < 3) put16(aux + 2, 0x180);
+        else { put32(aux, 1000); put16(aux + 4, 16); }
+    }
+}
+
 static void onlineProfile() {
     assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
     assert(nx_battery_request(2) == -EINVAL);
@@ -579,13 +604,46 @@ static void onlineProfile() {
     run(2);
     assert(nx_battery_request(0) == 1 && !claims && !routers);
     touchSeen = false;
-    assert(nx_battery_request(1) == -EAGAIN && !claims);
+    assert(nx_battery_request(1) == -EAGAIN && !claims && !maps);
     touchSeen = true;
+    onlineDatabase();
+    noMemory = true;
+    assert(nx_battery_request(1) == -ENOMEM && nx_battery_request(0) == 1 && !claims && !maps);
+    noMemory = false;
+    failAt = 1;
+    assert(nx_battery_request(1) == -EIO && nx_battery_request(0) == 1 && !claims && !allocated);
+    char report[192];
+    requestDuringRead = true;
+    assert(nx_battery_db_text(report, sizeof report) > 0 && strstr(report, "xo.lvl=present"));
+    requestDuringRead = false;
+    assert(maps == 2 && releases == 1 && !claims && !native_adsp_stats[0]);
+    // A previous good inventory must never authorize a handoff. Each
+    // terminal failure leaves Wi-Fi alone and publishes the new report.
+    for (unsigned fault = 0; fault < 11; ++fault) {
+        onlineDatabase();
+        uint8_t *xo = dbBytes + 144;
+        if (fault < 7) xo[24 * fault] = 'z'; // missing individual dependency
+        if (fault == 7) put32(xo + 16, 0x30002); // unaligned XO address
+        if (fault == 8) put32(xo + 16, 0x30004); // XO aliases LCX
+        if (fault == 9) memcpy(xo + 24, xo, 24); // repeated XO, missing LCX
+        if (fault == 10) put16(dbBytes + 144 + 256 + 3 * 8 + 4, 0); // LP0 width
+        const int error = fault < 7 ? -ENOENT : -EINVAL;
+        const unsigned count = maps;
+        assert(nx_battery_request(1) == error && nx_battery_request(0) == 4);
+        assert(native_adsp_stats[0] == -StRails && native_adsp_stats[1] == error);
+        assert(nx_battery_request(1) == -EALREADY && nx_battery_db_text(report, sizeof report) > 0);
+        assert(strstr(report, fault < 7 ? "=missing" : fault == 10 ? "LP0=invalid" : "xo.lvl=invalid"));
+        assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
+        assert(maps == count + 1 && releases == maps - (failAt ? 1 : 0));
+        nxOnlineState = 0;
+        run(2);
+    }
+    onlineDatabase();
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
-    assert(nx_battery_request(0) == 1);
+    assert(nx_battery_request(0) == 1 && releases == 1);
     claimResult = 0;
-    assert(!nx_battery_request(1) && nx_battery_request(0) == 3);
+    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 2);
     sheng_adsp_probe();
     assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 2 && routers == 1);
     // A failed launch following a successful handoff is terminal too.

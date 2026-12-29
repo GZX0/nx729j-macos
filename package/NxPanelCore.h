@@ -30,8 +30,15 @@ constexpr uint32_t longThree=0xc0390003;
 constexpr uint32_t dbvWord(unsigned v) {
     return 0xff000051u | (v & 0xff00u) | ((v & 255u)<<16);
 }
-enum class Gate { Profile, Mapping, Gcc, Power, Branch, regVersion, Mode,
+enum class Gate { Profile, Mapping, Display, Gcc, Power, Branch, regVersion, Mode,
                   Owner, Fault, Busy, Ready };
+// GopFramebuffer 53f49cd NativeLegacyDisplay.cpp initializes panel_off to
+// zero even before the desktop takes over. Require evidence of a frame on
+// this copy-only path, and fail closed if the exports are unavailable.
+inline bool desktopActive(const volatile uint32_t *off, const volatile uint32_t *swaps) {
+    return off && swaps && __atomic_load_n(swaps+7,__ATOMIC_RELAXED) &&
+           __atomic_load_n(swaps+11,__ATOMIC_RELAXED) && !__atomic_load_n(off,__ATOMIC_ACQUIRE);
+}
 struct Sample {
     Gate gate = Gate::Profile;
     uint32_t gcc=0, power=0, cfg=0, cfg2=0, ahb=0, mdp=0, pixel=0, byte0=0, intf=0, esc=0;
@@ -66,6 +73,8 @@ template<class Bus> bool clocks(Bus &io, Sample &s) {
            running(s.byte0) && running(s.intf) && running(s.esc);
 }
 template<class Bus> bool sample(Bus &io, Sample &s) {
+    s.gate=Gate::Display;
+    if (!io.displayOn()) return false;
     if (!clocks(io,s)) return false;
     s.gate=Gate::regVersion;
     if ((s.version=io.rd(regVersion))!=0x20070000) return false;
@@ -86,6 +95,8 @@ template<class Bus> bool sample(Bus &io, Sample &s) {
         (s.pll&0x10000) || (s.irq&error) || s.lanes==UINT32_MAX) return false;
     s.gate=Gate::Busy;
     if (s.status || (s.lanes&0x11f0fu)!=0x1f0fu) return false;
+    s.gate=Gate::Display;
+    if (!io.displayOn()) return false;
     s.gate=Gate::Ready;
     return true;
 }
@@ -113,11 +124,11 @@ struct Session {
     template<class Bus> int send(Bus &io, uint32_t cmd, unsigned level=0) {
         Sample s;
         const bool reading=cmd==getDbv;
-        if (!acquireIdle(io,s)) return s.gate==Gate::Busy ? EBUSY : ENOTSUP;
+        if (!acquireIdle(io,s)) return (s.gate==Gate::Busy || s.gate==Gate::Display) ? EBUSY : ENOTSUP;
         const unsigned bytes=cmd==longThree ? 8 : 4;
         const uint32_t masks=s.irq&~irqEvents;
         const uint32_t dma=s.dma|embeddedLP;
-        if (io.rd(regStatus) || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu) return EBUSY;
+        if (io.rd(regStatus) || (io.rd(regLanes)&0x11f0fu)!=0x1f0fu || !io.displayOn()) return EBUSY;
         if (s.irq&(done|bta)) io.wr(regIrq,masks|(s.irq&(done|bta)));
         if (reading) {
             io.wr(regRxCtrl,1); io.wr(regRxCtrl,0);
@@ -136,9 +147,12 @@ struct Session {
                   io.rd(regLength)==bytes && io.rd(regCtrl)==s.ctrl &&
                   io.rd(regTrig)==s.trigger && (io.rd(regIrq)&~irqEvents)==masks;
         if (!ours) return stop(EIO);
+        // Blanking can race FIFO preparation. Veto the trigger, but never
+        // abandon an owned FIFO or an in-flight transaction just because
+        // the display went dark. Keep the hardware checks during cleanup.
         bool fired=false, complete=false;
         if (!(io.rd(regIrq)&(done|bta|error)) && !io.rd(regStatus) &&
-            (io.rd(regLanes)&0x11f0fu)==0x1f0fu) {
+            (io.rd(regLanes)&0x11f0fu)==0x1f0fu && io.displayOn()) {
             io.wr(regGo,1);
             ++packets;
             fired=true;
@@ -175,7 +189,8 @@ struct Session {
     }
     template<class Bus> int read(Bus &io) {
         if (int rc=send(io,maxTwo)) return rc;
-        return send(io,getDbv);
+        if (int rc=send(io,getDbv)) return rc;
+        return io.displayOn() ? 0 : EBUSY;
     }
     template<class Bus> int step(Bus &io, int direction) {
         if (direction < -1 || direction > 1) return EINVAL;

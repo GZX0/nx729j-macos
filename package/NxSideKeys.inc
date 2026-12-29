@@ -140,7 +140,8 @@ static NxSideKeys *attach(IOService *resource, bool keyboard) {
 // The sole producer is the polling thread, started after both attachments.
 static Filter filter{};
 static unsigned last;
-static bool powerDown, wakePress;
+static bool powerDown, candidate;
+static uint64_t started, lastSample, published, inhibited;
 } // namespace nxkeys
 
 extern "C" int nx_keys_attach(IOService *resource) {
@@ -160,35 +161,68 @@ extern "C" int nx_keys_attach(IOService *resource) {
 }
 
 extern "C" {
-bool nx_wake_dark_display(void);
-// Debounced power state transitions, then display wake requests.
+bool nx_display_active(void);
+// Debounced power state transitions, then eligible display-off taps.
 // No raw key states or absolute timestamps.
 volatile uint32_t nx_power_key_stats[3];
+}
+
+// Read-only, short-lived sequence. A delayed reader cannot replay an old
+// press after an automatic display sleep, a login or a long scheduling gap.
+extern "C" uint32_t nx_display_tap(void) {
+    const auto when = __atomic_load_n(&nxkeys::published, __ATOMIC_ACQUIRE);
+    if (!when || !nx_display_active()) return 0;
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    if (ns < when || ns - when >= 1000000000ull) return 0;
+    const auto seq = __atomic_load_n(&nx_power_key_stats[2], __ATOMIC_RELAXED);
+    return __atomic_load_n(&nxkeys::published, __ATOMIC_ACQUIRE) == when ? seq : 0;
 }
 
 extern "C" int nx_keys_sample(unsigned raw, bool valid) {
     if (!nxkeys::consumer || !nxkeys::accessibility) return kIOReturnNotReady;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-    auto next = nxkeys::filter.sample(raw, valid && nx_screen_stage() == 11, ns / 1000000);
+    const auto ms = ns / 1000000;
+    valid = valid && nx_screen_stage() == 11;
+    const auto next = nxkeys::filter.sample(raw, valid, ms);
     constexpr unsigned power = 2u;
     const bool down = (next.mask & power) != 0;
-    if (down != nxkeys::powerDown) {
+    const bool edge = down != nxkeys::powerDown;
+    const bool continuous = valid && ms >= nxkeys::lastSample && ms - nxkeys::lastSample <= 40;
+    nxkeys::lastSample = ms;
+    const bool lit = nx_display_active();
+    if (!continuous || !lit || (raw & ~power)) nxkeys::inhibited = ms;
+    if ((raw || !continuous || !lit) && __atomic_load_n(&nxkeys::published, __ATOMIC_RELAXED))
+        __atomic_store_n(&nxkeys::published, uint64_t(0), __ATOMIC_RELEASE);
+    if (edge) {
         nxkeys::powerDown = down;
         __atomic_fetch_add(&nx_power_key_stats[down ? 0 : 1], 1u, __ATOMIC_RELAXED);
-        nxkeys::wakePress = down && nx_wake_dark_display();
-        if (nxkeys::wakePress) __atomic_fetch_add(&nx_power_key_stats[2], 1u, __ATOMIC_RELAXED);
+        // Sample before delivering the HID press. A wake tap must never
+        // turn into a display-off request when the panel comes back on.
+        if (down) {
+            nxkeys::started = ms;
+            nxkeys::candidate = raw == power && lit && ms - nxkeys::inhibited >= 60;
+        }
     }
-    // Consume the entire wake press, even if the display became active
-    // while the button was held. Never send a new sleep event on release.
-    if (nxkeys::wakePress) next.mask &= ~power;
+    if (!continuous || (raw & ~power) ||
+        (nxkeys::candidate && (ms - nxkeys::started > 500 || !lit)))
+        nxkeys::candidate = false;
     const bool changed = next.mask != nxkeys::last;
     nxkeys::last = next.mask;
     int rc = 0;
     if (changed) {
         rc = nxkeys::consumer->deliver(next.mask);
+        if (rc) nxkeys::candidate = false;
         native_hid_input_observed(5, rc);
         IOLog("NXKEYS consumer active=%u result=%d\n", unsigned(next.mask != 0), rc);
+    }
+    if (edge && !down) {
+        if (nxkeys::candidate && !raw && ms - nxkeys::started >= 30 && nx_display_active()) {
+            __atomic_fetch_add(&nx_power_key_stats[2], 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&nxkeys::published, ns, __ATOMIC_RELEASE);
+        }
+        nxkeys::candidate = false;
     }
     if (!rc && next.shortcut && !next.mask) {
         rc = nxkeys::accessibility->deliver(1);
