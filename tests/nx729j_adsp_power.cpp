@@ -29,7 +29,9 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, unsigned flags) {
     return true;
 }
 #endif
-uint32_t rsc[0x1000 / 4], mailbox[0x400 / 4];
+uint32_t rsc[0x2000 / 4], mailbox[0x400 / 4];
+constexpr unsigned wcn=0xd20/4, touch=0x1260/4;
+unsigned peerFault,peerAt,peerReads,peerChange;
 QcomRscLayout gLayout;
 QcomQmp gQmp;
 uint32_t gRscIrqBits;
@@ -62,6 +64,12 @@ uint32_t rd(const Window &w, uint64_t at) {
     if (&w == &gIpcc) { assert(at == QCOM_IPCC_RECV_ID); return ipccId; }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
     const unsigned reg = unsigned(at / 4);
+#if NX729J_ADSP
+    if (reg==3 || (reg>=wcn && reg<wcn+4) || (reg>=touch && reg<touch+4)) {
+        if (reg==peerFault && ++peerReads==peerAt) rsc[reg]^=peerChange;
+        return rsc[reg];
+    }
+#endif
     assert(!reg || reg == irqEnable || reg == irqStatus || reg == status ||
            reg == cmd0 || reg == cmd1 || slotWrite(reg));
     return rsc[reg];
@@ -246,6 +254,10 @@ void reset() {
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
     nxSmp2pPaused = nxClientPending = false;
+    nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
+    rsc[3]=(8u<<12)|(16u<<27);
+    rsc[wcn]=1; rsc[touch]=7;
+    rsc[wcn+2]=rsc[touch+2]=1;
     assert(!pdc);
     nxWdogAttached = attachEdge = cleanupEdge = maskError = false;
     loseMask = false;
@@ -269,6 +281,48 @@ void reset() {
 }
 #if NX729J_ADSP
 void voteChecks() {
+    // The actual phone retains 1/0/7. The trigger and acknowledge may
+    // not touch TCS0/2 even if the peer changes during the second pass.
+    for (unsigned wait=0;wait<4;++wait) {
+        reset();
+        rsc[irqEnable]=1; rsc[irqStatus]=0;
+        const unsigned a=(wait&1)?1u:0u,b=(wait&2)?7u:0u;
+        rsc[wcn]=a; rsc[touch]=b;
+        assert(attachIrqs() && !vote(5,6) && !vote(0,0));
+        assert(!nxRscIrqPair && rsc[irqEnable]==1 && !rsc[irqStatus] &&
+               rsc[wcn]==a && rsc[touch]==b && !rsc[slotWait]);
+    }
+    constexpr unsigned neighbors[]={3,wcn,wcn+1,wcn+2,wcn+3,touch,touch+1,touch+2,touch+3};
+    for (unsigned reg : neighbors) {
+        reset();
+        assert(attachIrqs());
+        rsc[reg]=UINT32_MAX;
+        assert(vote(5,6)==-16 && !writes && !clears && !nxVoteInFlight);
+        for (unsigned when=2;when<=14;++when) {
+            reset();
+            assert(attachIrqs());
+            peerFault=reg; peerAt=when;
+            peerChange=reg==3?(1u<<12):reg==touch?7:1;
+            assert(vote(5,6)<0 && peerReads>=when);
+            if (when==2) assert(!writes && !nxVoteInFlight);
+            else assert(nxVoteInFlight);
+            if (when<=10) assert(!clears);
+            const unsigned before=writes;
+            if (when>2) assert(vote(0,0)==-16 && before==writes);
+        }
+    }
+    // A foreign change can be masked at the RSC. Recheck the shared
+    // IRQ word before mirroring even a seemingly valid own interrupt.
+    for (unsigned change=0;change<3;++change) {
+        reset();
+        assert(attachIrqs());
+        gRscIrqBits=2;
+        nxRscIrqPair=6|(3u<<8);
+        rsc[irqEnable]=change==1?2:6;
+        rsc[irqStatus]=change==2?0x103:change==0?2:3;
+        rscIrq(nullptr);
+        assert(nxBlocked() && !writes && !clears && !gRscDone);
+    }
     const unsigned inherited[] = {slotWait, control, status, enable, irqEnable, irqStatus, cmd0, cmd1};
     for (unsigned reg : inherited) {
         reset();
