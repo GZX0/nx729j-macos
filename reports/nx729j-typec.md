@@ -1,5 +1,13 @@
 # NX729J 的 USB-C 角色识别
 
+## 红魔量产包的连线复核
+
+在仓库运行 `python scripts/nx729j-io-wiring.py <ROM目录>`。该[检查器](../scripts/nx729j-io-wiring.py)仅读取本地 vendor_boot.img 和 dtbo.img，可附加 `--modules-load <提取出的modules.load路径>`。不会装载设备驱动，不写手机。对子节点、外部符号、局部 phandle 和修正偏移逐项核对，未执行完整 DTBO 合并。即便结果符合，也需通过真机确认引脚归属和供电。
+
+HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一同时声明红魔开关和风扇的覆盖层索引是 14。片段 20 和 21 通过端点互相连接 USB0 和 UCSI。后者与 Alt Mode 均在 LPASS 的 PMIC_RTR_ADSP_APPS 下，保护域为 msm/adsp/charger_pd。DP 两份配置中的 L3E、L3F、L1E 请求分别为 1.200、0.912、0.880 V。USB0 使用 SPI 133（中断 165）和 SID 0x40。IOVA 地址池从 0x90000000 开始，长度 0x60000000，仅描述总线地址空间。不能据此直接映射等长物理内存。
+
+同一 ROM 的 vendor_dlkm_a 模块清单已单独核对。其列出风扇、LPG 和 RTC6226 模块，[共享 L16B 的电压冲突](nx729j-fan.md)仍未消除。
+
 ## 待上机的端口通知
 
 已加入[端口 0 的通知订阅](../package/NxAltNotify.h)，对照红魔项目使用的 [Linux 6.18.66 请求](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L108-L143)和[确认](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink_altmode.c#L207-L246)。UCSI 使用 32779，PAN 使用 32780。只有管理员明确写入 `kern.nxpan_enable=1`，已有的 ADSP/PMIC 会话在线、完整周期电池采样结束并有空闲时间，才会排队订阅一次。本项不会启动 ADSP。日常配置仍为关闭，尚无实机回执。

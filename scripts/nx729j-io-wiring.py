@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Verify selected NX729J board routes in local HyperOS4 vendor_boot and dtbo images.
+
+Usage: python scripts/nx729j-io-wiring.py DIRECTORY [--modules-load FILE]
+DIRECTORY may contain images/ or the images themselves. FILE, when supplied,
+is the vendor_dlkm modules.load manifest. Does not mount, apply or flash images.
+"""
+import argparse
+import json
+from pathlib import Path
+import runpy
+import struct
+import sys
+
+DT = runpy.run_path(str(Path(__file__).with_name("nx729j-adsp-irqs.py")))
+ROM, require, Error = DT["ROM"], DT["require"], DT["Error"]
+UNKNOWN = 0xffffffff
+AUX = bytes.fromhex("2000 2413 28a4 2c00 300a 3426 380a 3c03 40b7 4403")
+RAILS = {
+    "L1E": ("ldoe1", 880000, 912000), "L3E": ("ldoe3", 1200000, 1200000),
+    "L3F": ("ldof3", 880000, 912000), "pm_humu_l5": ("ldob5", 3104000, 3104000),
+    "pm_humu_l15": ("ldob15", 1800000, 1800000), "pm_humu_l16": ("ldob16", 2800000, 2800000),
+}
+MODULES = ("soc_fan.ko", "max31760_fan.ko", "pwm-qti-lpg.ko", "radio-i2c-rtc6226-qca.ko")
+
+
+def manifest(data):
+    require(0 < len(data) <= 1 << 20 and b"\0" not in data, "invalid modules.load")
+    names = [line.strip().split("/")[-1] for line in data.decode("ascii").splitlines()]
+    require(all(names.count(name) == 1 for name in MODULES), "review vendor_dlkm modules.load")
+    return list(MODULES)
+
+
+def overlays(stream):
+    header = stream.read(32)
+    require(len(header) == 32, "truncated DTBO header")
+    magic, total, hs, es, count, start, page, version = struct.unpack(">8I", header)
+    require((magic, hs, es, start, page, version) == (0xd7b7ab1e, 32, 32, 32, 4096, 0)
+            and 1 <= count <= 128 and start + es * count <= total <= 32 << 20
+            and stream.seek(0, 2) >= total, "unsupported DTBO table")
+    stream.seek(start)
+    rows = [struct.unpack(">8I", stream.read(es))[:2] for _ in range(count)]
+    end = start + es * count
+    for pos, size in sorted((pos, size) for size, pos in rows):
+        require(40 <= size <= 4 << 20 and end <= pos <= total - size, "overlapping or invalid DTBO region")
+        end = pos + size
+    for size, pos in rows:
+        stream.seek(pos)
+        blob = stream.read(size)
+        require(len(blob) == size and struct.unpack_from(">II", blob) == (0xd00dfeed, size),
+                "entry is not an exact FDT")
+        yield DT["read_fdt"](blob)
+
+
+class Tree:
+    def __init__(self, root):
+        self.nodes, self.handles = {}, {}
+        for node in root.walk():
+            parts, item = [], node
+            while item.parent:
+                require(item.name not in ("", ".", "..") and "/" not in item.name, "invalid node name")
+                parts.append(item.name)
+                item = item.parent
+            path = "/" + "/".join(reversed(parts))
+            require(path not in self.nodes, "duplicate FDT path")
+            self.nodes[path] = node
+            if path.startswith("/__"):
+                continue
+            values = [node.scalar(k) for k in ("phandle", "linux,phandle") if k in node.properties]
+            if values:
+                key = values[0]
+                require(key not in (0, UNKNOWN) and len(set(values)) == 1 and key not in self.handles,
+                        "ambiguous phandle")
+                self.handles[key] = node
+
+    def get(self, path):
+        node = self.nodes.get(path)
+        require(node and node.enabled(), f"missing or disabled {path}")
+        return node
+
+    def symbol(self, key):
+        paths = self.get("/__symbols__").strings(key)
+        require(len(paths) == 1 and not paths[0].startswith("/__"), f"ambiguous base symbol {key}")
+        return self.get(paths[0])
+
+    def points(self, node, key, target, index=0):
+        words = node.cells(key)
+        require(index < len(words) and self.handles.get(words[index]) is target, f"wrong {key} reference")
+
+
+class Overlay(Tree):
+    def __init__(self, root):
+        super().__init__(root)
+        self.refs = {}
+        fix = self.get("/__fixups__")
+        for label in fix.properties:
+            for route in fix.strings(label):
+                path, key, offset = route.rsplit(":", 2)
+                loc = path, key, int(offset)
+                require(loc not in self.refs, "duplicate external fixup")
+                self.refs[loc] = label
+
+    def external(self, path, key, label, offset=0):
+        data = self.get(path).properties.get(key, b"")
+        require(len(data) >= offset + 4 and struct.unpack_from(">I", data, offset)[0] == UNKNOWN
+                and self.refs.get((path, key, offset)) == label, f"wrong {key} link to {label}")
+        slots = self.nodes.get("/__local_fixups__" + path)
+        require(not slots or offset not in slots.cells(key), "external reference also local")
+
+    def local(self, path, key, targets):
+        offsets = self.get("/__local_fixups__" + path).cells(key)
+        require(offsets == [4 * i for i in range(len(targets))], f"wrong local {key} fixups")
+        for i, target in enumerate(targets):
+            require((path, key, i * 4) not in self.refs, "local reference also external")
+            self.points(self.get(path), key, self.get(target), i)
+
+
+def fragment(i):
+    return f"/fragment@{i}/__overlay__"
+
+
+def check_overlay(root):
+    o = Overlay(root)
+    require(root.cells("qcom,board-id") == [0x10008, 0], "wrong board")
+    for n, key in ((0, "spmi_bus"), (2, "spmi_bus"), (19, "eusb2_phy0"), (20, "usb0"), (21, "ucsi"),
+                   (24, "soc"), (36, "soc"), (61, "soc"), (67, "tlmm"), (68, "pm_humu_l16"), (69, "spmi_bus")):
+        o.external(f"/fragment@{n}", "target", key)
+    # Check both GPIO providers, channel identity and the local PWM reference.
+    pmic = fragment(0) + "/qcom,pm8550@1"
+    gpio = pmic + "/pinctrl@8800"
+    pin = gpio + "/fan_pwm/fan_pwm"
+    speed = fragment(67) + "/fan_speed/fan_speed"
+    node = fragment(69) + "/qcom,pm8550@1"
+    fan = node + "/qcom,fan@ef00"
+    require(o.get(pmic).cells("reg") == [1, 0] and o.get(gpio).cells("reg") == [0x8800]
+            and o.get(gpio).cells("#gpio-cells") == [2], "wrong PM8550 GPIO")
+    for tree in (pmic, node):
+        pwm = o.get(tree + "/pwms@eb00")
+        require(pwm.cells("reg") == [0xeb00] and pwm.cells("#pwm-cells") == [2]
+                and pwm.strings("compatible") == ["qcom,pwm-lpg"], "wrong LPG3")
+    require(o.get(pin).strings("pins") == ["gpio9"] and o.get(pin).strings("function") == ["func1"]
+            and o.get(speed + "/mux").strings("pins") == ["gpio174"]
+            and o.get(speed + "/mux").strings("function") == ["gpio"]
+            and o.get(speed + "/config").strings("pins") == ["gpio174"]
+            and o.get(speed + "/config").cells("drive-strength") == [16], "wrong fan pin state")
+    o.local(fan, "pinctrl-0", [speed, pin])
+    o.local(fan, "fan,pwm-gpio", [gpio])
+    o.local(fan + "/fan", "pwms", [node + "/pwms@eb00"])
+    o.external(fan, "fan,avdd-supply", "pm_humu_l16")
+    o.external(fan, "fan,speed-gpio", "tlmm")
+    f = o.get(fan)
+    require(f.cells("fan,pwm-gpio")[1:] == [9, 0] and f.cells("fan,speed-gpio")[1:] == [174, 0]
+            and f.strings("compatible") == ["soc,fan"] and f.cells("fan,voltage") == [3312000]
+            and o.get(fragment(68)).cells("regulator-max-microvolt") == [3312000]
+            and o.get(fan + "/fan").cells("pwms")[1:] == [0, 1000000], "wrong fan supply, pins or PWM")
+    # Trace the HS repeater and both directions of the role-switch graph.
+    pm7 = fragment(2) + "/qcom,pm8550b@7"
+    repeater = pm7 + "/qcom,eusb2-repeater@fd00"
+    o.external(repeater, "vdd18-supply", "pm_humu_l15")
+    o.external(repeater, "vdd3-supply", "pm_humu_l5")
+    require(o.get(pm7).cells("reg") == [7, 0] and o.get(repeater).cells("reg") == [0xfd00]
+            and o.get(repeater).cells("qcom,param-override-seq") == [10, 0x51, 3, 0x54, 4, 0x57],
+            "wrong PM8550B repeater or tuning")
+    for key in ("usb-repeater", "dummy-supply"):
+        o.local(fragment(19), key, [repeater])
+    controller, connector = fragment(20) + "/port/endpoint", fragment(21) + "/connector/port/endpoint"
+    require(o.get(fragment(20)).properties.get("usb-role-switch") == b"", "no USB role switch")
+    o.local(controller, "remote-endpoint", [connector])
+    o.local(connector, "remote-endpoint", [controller])
+    switch = fragment(61) + "/nubia_usb_switch_dp_gpio_ctrl"
+    for key, number, flag in (("en", 90, 1), ("mode", 91, 0)):
+        k = f"qcom,switch-{key}"
+        o.external(switch, k + "-gpio", "tlmm")
+        require(o.get(switch).cells(k + "-gpio")[1:] == [number, 0]
+                and o.get(switch).cells(k + "-flag") == [flag], "changed DP switch")
+    for i in (24, 36):
+        name = fragment(i) + "/qcom,dp_display@ae90000"
+        dp = o.get(name)
+        require(dp.cells("reg")[:2] == [0xae90000, 0xfc] and dp.cells("qcom,phy-version") == [0x600]
+                and dp.cells("qcom,max-pclk-frequency-khz") == [675000]
+                and dp.cells("qcom,altmode-dev")[1:] == [0], "invalid DPTX0 or port")
+        for j in range(10):
+            require(dp.properties.get(f"qcom,aux-cfg{j}-settings") == AUX[2*j:2*j+2], "DP AUX mismatch")
+        for prop, label in (("dp_phy_gdsc-supply", "gcc_usb3_phy_gdsc"), ("vdd_mx-supply", "VDD_MXA_LEVEL"),
+                            ("vdda_usb-0p9-supply", "L1E"), ("vdda-0p9-supply", "L3F"), ("vdda-1p2-supply", "L3E"),
+                            ("usb-controller", "usb0"), ("usb-phy", "usb_qmp_dp_phy"),
+                            ("qcom,altmode-dev", "altmode"), ("qcom,dp-aux-switch", "fsa4480")):
+            o.external(name, prop, label)
+        clocks = ("dispcc", "rpmhcc", "tcsrcc", "gcc", "dispcc", "dispcc",
+                  "dispcc", "dispcc", None, "dispcc", "dispcc", "dispcc")
+        require(dp.cells("clocks")[1::2] == [12, 0, 5, 165, 15, 16, 18, 20, 1, 22, 19, 21], "DP clock ids")
+        for j, label in enumerate(clocks):
+            if label:
+                o.external(name, "clocks", label, 8 * j)
+        o.points(dp, "clocks", dp, 16)
+        supplies = {}
+        for child in dp.walk():
+            if "qcom,supply-name" in child.properties:
+                key, = child.strings("qcom,supply-name")
+                require(key not in supplies, "duplicate DP supply")
+                supplies[key] = [child.scalar("qcom,supply-" + part)
+                                 for part in ("min-voltage", "max-voltage", "enable-load")]
+        require(supplies == {"vdda-1p2": [1200000, 1200000, 30100], "vdda-0p9": [912000, 912000, 115000],
+                             "vdda_usb-0p9": [880000, 880000, 323000], "vdd_mx": [384, 65535, 0]},
+                "DP supply requests differ")
+    return o
+
+
+def check_base(root, overlay):
+    t = Tree(root)
+    require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
+    for label in ("soc", "spmi_bus", "tlmm", "usb0", "apps_smmu", "eusb2_phy0", "usb_qmp_dp_phy",
+                  "altmode", "ucsi", "fsa4480", "gcc_usb3_phy_gdsc", "VDD_MXA_LEVEL",
+                  "dispcc", "rpmhcc", "tcsrcc", "gcc", *RAILS):
+        t.symbol(label)
+    require(t.symbol("soc") is t.get("/soc") and t.symbol("tlmm") is t.get("/soc/pinctrl@f000000")
+            and t.symbol("spmi_bus") is t.get("/soc/qcom,spmi@c42d000"), "unexpected bus or TLMM")
+    g = t.get("/soc/qcom,pmic_glink")
+    require(g.strings("qcom,pmic-glink-channel") == ["PMIC_RTR_ADSP_APPS"]
+            and g.strings("qcom,subsys-name") == ["lpass"]
+            and g.strings("qcom,protection-domain") == ["tms/servreg", "msm/adsp/charger_pd"],
+            "wrong PMIC service")
+    for key in ("ucsi", "altmode"):
+        require(t.symbol(key).parent is g and t.symbol(key).strings("compatible") == [f"qcom,{key}-glink"],
+                f"wrong PMIC {key} channel")
+    for key, (resource, low, high) in RAILS.items():
+        n = t.symbol(key)
+        require(n.parent.strings("qcom,resource-name") == [resource]
+                and n.cells("regulator-min-microvolt") == [low]
+                and n.cells("regulator-max-microvolt") == [high], f"wrong {resource} voltage")
+    radio = t.get("/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@988000/nq@64")
+    t.points(radio, "vdd-supply", t.symbol("pm_humu_l16"))
+    require(radio.strings("compatible") == ["rtc6226"] and radio.cells("reg") == [0x64]
+            and radio.cells("rtc6226,vdd-supply-voltage") == [2800000, 2800000]
+            and t.symbol("fsa4480").parent is radio.parent and t.symbol("fsa4480").cells("reg") == [0x42],
+            "review L16B consumer or FSA4480")
+    hs, ss = t.symbol("eusb2_phy0"), t.symbol("usb_qmp_dp_phy")
+    require(hs.cells("reg")[:1] == [0x88e3000] and ss.cells("reg") == [0x88e8000, 0x3000], "USB PHY range")
+    for phy, prop, label in ((hs, "vdd-supply", "L1E"), (hs, "vdda12-supply", "L3E"),
+                             (ss, "vdd-supply", "L3F"), (ss, "core-supply", "L3E"),
+                             (ss, "usb3_dp_phy_gdsc-supply", "gcc_usb3_phy_gdsc")):
+        t.points(phy, prop, t.symbol(label))
+    usb = t.get("/soc/ssusb@a600000/dwc3@a600000")
+    require(usb.parent is t.symbol("usb0") and usb.cells("reg") == [0xa600000, 0xd93c]
+            and usb.cells("interrupts") == [0, 133, 4] and usb.cells("iommus")[1:] == [0x40, 0]
+            and usb.cells("qcom,iommu-dma-addr-pool") == [0x90000000, 0x60000000]
+            and usb.strings("dr_mode") == ["otg"] and usb.properties.get("dma-coherent") == b""
+            and usb.properties.get("usb-role-switch") == b"", "wrong DWC3 role, IRQ or DMA")
+    t.points(usb, "iommus", t.symbol("apps_smmu"))
+    t.points(usb, "usb-phy", hs)
+    t.points(usb, "usb-phy", ss, 1)
+    # Find later fragments touching the shared rail or the radio. Require
+    # a fresh review rather than assuming status from the base alone.
+    for (path, key, _), label in overlay.refs.items():
+        if key != "target":
+            continue
+        # Other overlays legitimately enable controllers that are
+        # disabled in this base. Compare only our consumer paths here.
+        targets = t.get("/__symbols__").strings(label)
+        if any(t.nodes.get(name) is radio or t.nodes.get(name) is radio.parent or
+               (t.nodes.get(name) is t.symbol("pm_humu_l16") and path != "/fragment@68")
+               for name in targets):
+            raise ValueError("review overlay of the shared L16B consumer")
+
+
+def check(boot, table):
+    selected = []
+    count = 0
+    for i, tree in enumerate(overlays(table)):
+        count += 1
+        compatible = {key for n in tree.walk() for key in n.strings("compatible")}
+        if {"soc,fan", "nubia,usb_switch_dp"} & compatible:
+            require({"soc,fan", "nubia,usb_switch_dp"} <= compatible, "split fan and DP overlays")
+            selected.append((i, tree))
+    require(len(selected) == 1, "expected one NX729J overlay")
+    index, tree = selected[0]
+    overlay = check_overlay(tree)
+    n = 0
+    for n, base in enumerate(DT["base_trees"](boot), 1):
+        try:
+            check_base(base, overlay)
+        except (Error, ValueError) as exc:
+            raise ValueError(f"base DTB {n}: {exc}") from exc
+    require(n > 0, "no base DTBs")
+    return {"base_dtbs": n, "dtbo_count": count, "nx729j_index": index,
+            "overlays_applied": False, "runtime_checked": False,
+            "fan": {"tach_gpio": 174, "pm8550_gpio": 9, "lpg": 3, "fan_uv": 3312000,
+                    "rtc6226_uv": 2800000, "shared": "ldob16", "raise_voltage": False},
+            "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],
+                    "iova_pool": ["0x90000000", "0x60000000"]},
+            "dp": {"switch": [90, 91], "port": 0, "max_pixel_khz": 675000, "aux_cfg": AUX.hex()}}
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("directory")
+    p.add_argument("--modules-load")
+    args = p.parse_args()
+    try:
+        root = ROM["local_path"](args.directory)
+        checked = ROM["checked"]
+        require(checked(root, directory=True), "missing directory")
+        if checked(root / "images", directory=True):
+            root /= "images"
+        require(all(checked(root / name) for name in ("vendor_boot.img", "dtbo.img")), "missing images")
+        with (root / "vendor_boot.img").open("rb") as boot, (root / "dtbo.img").open("rb") as table:
+            result = check(boot, table)
+        if args.modules_load:
+            path = ROM["local_path"](args.modules_load)
+            require(path.name == "modules.load" and checked(path), "expected local modules.load")
+            with path.open("rb") as stream:
+                result["load_entries"] = manifest(stream.read((1 << 20) + 1))
+    except (OSError, Error, UnicodeError, RecursionError, struct.error):
+        p.error("unreadable image, malformed FDT or module list")
+    except ValueError as exc:
+        p.error(str(exc))
+    print(json.dumps(result, sort_keys=True, indent=2))
+
+
+if __name__ == "__main__":
+    main()

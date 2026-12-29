@@ -1,0 +1,131 @@
+"""Offline board comparison including negative fixtures. No phone or write access."""
+import io
+import os
+from pathlib import Path
+import runpy
+import struct
+import sys
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CORE = Path(os.environ.get("UNIXNU_ROOT", ROOT.parent / "UniXNU"))
+if not (CORE / "scripts/unixnu/devicetree.py").is_file():
+    raise unittest.SkipTest("requires the UniXNU device tree parser")
+saved = sys.path[:]
+try:
+    wire = runpy.run_path(str(ROOT / "scripts/nx729j-io-wiring.py"))
+    F = runpy.run_path(str(ROOT / "tests/test_nx729j_adsp_irqs.py"))
+finally:
+    sys.path[:] = saved
+IMAGES = Path(os.environ["NX729J_ADSP_MODEM"]).parent if "NX729J_ADSP_MODEM" in os.environ else None
+
+
+def props(*values):
+    return struct.pack(f">{len(values)}I", *values)
+
+
+def make_table(*entries):
+    pos = 32 * (1 + len(entries))
+    rows = b""
+    for entry in entries:
+        rows += props(len(entry), pos, 0, 0, 0, 0, 0, 0)
+        pos += len(entry)
+    return props(0xd7b7ab1e, pos, 32, 32, len(entries), 32, 4096, 0) + rows + b"".join(entries)
+
+
+class Table(unittest.TestCase):
+    def test_bounds(self):
+        raw = make_table(F["tree"](), F["tree"]())
+        parse = lambda data: list(wire["overlays"](io.BytesIO(data)))
+        self.assertEqual(len(parse(raw)), 2)
+        for offset, value in ((0, 0), (4, 32), (8, 0), (12, 0), (16, 100000),
+                              (28, 1), (32, 4), (36, 0), (68, 96), (96, 0), (100, 40)):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                parse(raw[:offset] + props(value) + raw[offset + 4:])
+        for data in (raw[:16], raw[:-1], make_table()):
+            with self.assertRaises(ValueError):
+                parse(data)
+        with self.assertRaisesRegex(ValueError, "NX729J overlay"):
+            wire["check"](None, io.BytesIO(raw))
+
+    def test_exact_module_names(self):
+        names = wire["MODULES"]
+        data = "\n".join("/vendor/lib/modules/" + s for s in names).encode("ascii")
+        self.assertEqual(wire["manifest"](data), list(names))
+        for wrong in (b"", data[:-2], data + b"\n" + data, data.replace(b"soc_fan", b"nsoc_fan"),
+                      data.replace(b"max31760", b"#max31760"), data + b"\0", bytes((1 << 20) + 1)):
+            with self.assertRaises(ValueError):
+                wire["manifest"](wrong)
+
+
+@unittest.skipUnless(IMAGES and (IMAGES / "dtbo.img").is_file() and (IMAGES / "vendor_boot.img").is_file(),
+                     "NX729J_ADSP_MODEM should be in the HyperOS4 images directory")
+class Retail(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with (IMAGES / "dtbo.img").open("rb") as f:
+            cls.o = list(wire["overlays"](f))[14]
+        with (IMAGES / "vendor_boot.img").open("rb") as f:
+            cls.b = list(wire["DT"]["base_trees"](f))[-1]
+        cls.overlay = wire["check_overlay"](cls.o)
+        cls.base = wire["Tree"](cls.b)
+
+    def test_images(self):
+        with (IMAGES / "vendor_boot.img").open("rb") as boot, (IMAGES / "dtbo.img").open("rb") as table:
+            result = wire["check"](boot, table)
+        self.assertEqual([result[k] for k in ("base_dtbs", "dtbo_count", "nx729j_index")], [7, 29, 14])
+        self.assertFalse(result["fan"]["raise_voltage"] or result["runtime_checked"] or result["overlays_applied"])
+
+    def reject(self, node, key, changed, base=False):
+        orig = node.properties[key]
+        try:
+            node.properties[key] = changed
+            with self.assertRaises(ValueError):
+                if base:
+                    wire["check_base"](self.b, self.overlay)
+                else:
+                    wire["check_overlay"](self.o)
+        finally:
+            node.properties[key] = orig
+
+    def test_bad_base_references(self):
+        for symbol, key in (("usb0", "phandle"), ("eusb2_phy0", "vdd-supply"),
+                            ("usb_qmp_dp_phy", "core-supply"), ("L3F", "regulator-min-microvolt"),
+                            ("pm_humu_l16", "regulator-max-microvolt")):
+            self.reject(self.base.symbol(symbol), key, props(0), True)
+        radio = self.base.get("/soc/qcom,qupv3_i2c_geni_se@9c0000/i2c@988000/nq@64")
+        self.reject(radio, "rtc6226,vdd-supply-voltage", props(2800000, 3312000), True)
+        self.reject(radio, "vdd-supply", props(self.base.symbol("L1E").scalar("phandle")), True)
+        dwc3 = self.base.get("/soc/ssusb@a600000/dwc3@a600000")
+        self.reject(dwc3, "iommus", props(self.base.symbol("apps_smmu").scalar("phandle"), 65, 0), True)
+        self.reject(dwc3, "qcom,iommu-dma-addr-pool", props(0, 0x60000000), True)
+        self.reject(self.base.symbol("ucsi").parent, "qcom,subsys-name", b"modem\0", True)
+
+    def test_swapped_external_and_local_fixups(self):
+        fix = self.overlay.get("/__fixups__")
+        for key in ("pm_humu_l16", "pm_humu_l5", "tlmm", "fsa4480", "usb_qmp_dp_phy", "ucsi", "usb0", "altmode"):
+            self.reject(fix, key, b"")
+        self.reject(fix, "pm_humu_l16", fix.properties["tlmm"])
+        frag = wire["fragment"]
+        fan = frag(69) + "/qcom,pm8550@1/qcom,fan@ef00"
+        self.reject(self.overlay.get("/__local_fixups__" + fan), "pinctrl-0", props(4, 0))
+        self.reject(self.overlay.get(fan), "pinctrl-0", props(*reversed(self.overlay.get(fan).cells("pinctrl-0"))))
+        self.reject(self.overlay.get(fan + "/fan"), "pwms", props(1, 0, 1000000))
+        self.reject(self.overlay.get(frag(19)), "usb-repeater", props(0))
+        for i, suffix in ((20, "/port/endpoint"), (21, "/connector/port/endpoint")):
+            ep = self.overlay.get(frag(i) + suffix)
+            self.reject(ep, "remote-endpoint", props(ep.scalar("phandle")))
+
+    def test_board_parameters(self):
+        get, frag = self.overlay.get, wire["fragment"]
+        for i in (24, 36):
+            dp = get(frag(i) + "/qcom,dp_display@ae90000")
+            for j in range(10):
+                self.reject(dp, f"qcom,aux-cfg{j}-settings", b"\xff\xff")
+            self.reject(dp, "qcom,max-pclk-frequency-khz", props(810000))
+            self.reject(dp, "qcom,altmode-dev", props(0xffffffff, 1))
+        self.reject(get(frag(61) + "/nubia_usb_switch_dp_gpio_ctrl"), "qcom,switch-en-gpio", props(0xffffffff, 91, 0))
+        self.reject(get(frag(2) + "/qcom,pm8550b@7/qcom,eusb2-repeater@fd00"), "qcom,param-override-seq",
+                    props(8, 0x51, 3, 0x54, 5, 0x57))
+        self.reject(get(frag(68)), "regulator-max-microvolt", props(2800000))
