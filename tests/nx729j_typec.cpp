@@ -188,7 +188,7 @@ void output() {
     assert(strstr(text, "attached=yes cc=cc1 power=sink vbus=present data=unknown dp=unknown"));
     assert(strstr(text, "model=5147 kind=02ae sink=02 sm=19 misc=a9"));
     assert(strstr(text, "peer=rp-3 src=00 eusb=unknown"));
-    assert(strstr(text, "ccmode=sink term=rp-3"));
+    assert(strstr(text, "ccmode=sink term=rp-3") && !strstr(text, "mismatch="));
     assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
     assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
     assert(nx_port_live::format(nullptr, 0, s, snprintf) < 0);
@@ -199,6 +199,50 @@ void output() {
     assert(strstr(text, "ccmode=sink term=rp-3"));
     assert(nx_port_live::format(text, sizeof text, decode(otg, 0xc8), snprintf) > 0);
     assert(strstr(text, "data=unknown") && strstr(text, "ccmode=source term=rd-open"));
+}
+
+void rejected(Status s, const char *detail) {
+    // A valid-looking UCSI result cannot promote the rejected CC readings.
+    link(s, true, usb | (2u << 29) | (3u << 16), false);
+    assert(s.state == -7 && s.attach == Status::Unknown && is(s.data, "unknown"));
+    assert(!s.raw.misc && !s.raw.sm && !s.raw.sink && !s.src && is(s.repeater.state, "unknown"));
+    char text[512]{};
+    const int n = nx_port_live::format(text, sizeof text, s, snprintf);
+    assert(n > 0 && unsigned(n) == strlen(text));
+    assert(strstr(text, "st=-7 attached=unknown cc=unknown power=unknown vbus=unknown data=unknown"));
+    assert(strstr(text, "ccmode=unknown term=unknown") && strstr(text, detail));
+    assert(nx_port_live::format(text, n + 1, s, snprintf) == n);
+    assert(nx_port_live::format(text, n, s, snprintf) < 0 && !text[0]);
+}
+
+void openPort() {
+    uint32_t core[0x3000 / 4]{}, cnfg[0x4000 / 4]{};
+    const br_arbiter a{core, cnfg, 0};
+    core[0] = 0x70000001;
+    core[BR_FEATURES / 4] = 768;
+    core[BR_APID_MAP / 4] = 0x170100;
+    core[BR_APID_MAP / 4 + 767] = 0x1072b00;
+    // Open CC with saved orientation. Simulate a change in only the
+    // lower state-machine bits. Neither observation establishes a role.
+    for (unsigned move = 0; move <= 1; ++move) {
+        unsigned calls = 0;
+        const auto s = sample(a, [&](int id, uint8_t offset, uint8_t *value) {
+            constexpr uint8_t off[] = {4, 5, 4, 5, 11, 6, 10, 11};
+            constexpr uint8_t bytes[] = {0x51, 0x47, 2, 0xae, 0x82, 0, 0xc3, 0x82};
+            const unsigned slot = calls % 8;
+            assert(calls < 16 && id == (slot < 2 ? 0 : 767) && offset == off[slot]);
+            *value = (move && calls == 14) ? 0xc2 : bytes[slot];
+            ++calls;
+            return 0;
+        });
+        if (move) {
+            assert(calls == 15);
+            rejected(s, "mismatch=sm untrusted=c3/c2");
+        } else {
+            assert(calls == 16 && s.state == 2 && !s.mismatch.field);
+            assert(is(ccReport(s).mode, "open") && s.attach == Status::Unknown);
+        }
+    }
 }
 
 void repeater() {
@@ -254,11 +298,16 @@ void repeater() {
     assert(is(take().repeater.state, "unmapped") && calls == 18);
     core[BR_APID_MAP / 4 + 10] = 0;
     change = 16;
-    assert(take().state == -7 && calls == 16); // SRC_STATUS changed
+    rejected(take(), "mismatch=src untrusted=08/09");
+    assert(calls == 16);
     change = 20;
     assert(is(take().repeater.state, "type") && calls == 20);
+    change = 25;
+    rejected(take(), "mismatch=misc-rep1 untrusted=6b/6a");
+    assert(calls == 25);
     change = 32;
-    assert(take().state == -7); // CC changed
+    rejected(take(), "mismatch=misc-rep2 untrusted=6b/6a");
+    assert(calls == 32);
     change = 31;
     assert(is(take().repeater.state, "changed"));
     change = 0; remap = 21;
@@ -302,6 +351,7 @@ int main() {
     ccEvidence();
     invalid();
     output();
+    openPort();
     repeater();
     live();
     return 0;

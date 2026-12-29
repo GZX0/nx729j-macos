@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "NxUsbSense.h"
 #include <assert.h>
+#include <string.h>
 
 using namespace nx_usb;
 using P = PortSignal;
+static_assert(sizeof(Sense) == 7 * sizeof(uint32_t), "keep seven-word Type-C ABI");
 
 // Synthetic APIDs and status bytes. No NX729J Type-C
 // dump is assumed here. The model only accepts the specific read order.
@@ -20,7 +22,7 @@ struct Fixture {
         page(0) = 0x170100;
         page(767) = 0x1072b00;
     }
-    Sense sample() {
+    Sense sample(SenseMismatch *why = nullptr) {
         return sensePort(a, [&](int id, uint8_t offset, uint8_t *value) {
             constexpr unsigned offsets[] = {4, 5, 4, 5, 0x0b, 6, 0x0a, 0x0b};
             const int i = calls % 8;
@@ -34,9 +36,10 @@ struct Fixture {
                 case 2: cnfg[id] ^= 1; break;
                 case 3: core[0] = 0; break;
                 case 4: page(103) = page(id); break;
+                case 5: --core[BR_FEATURES / 4]; break;
             }
             return 0;
-        });
+        }, nullptr, nullptr, why);
     }
     void reject(int state, int reads = -1) {
         const auto s = sample();
@@ -44,6 +47,39 @@ struct Fixture {
         assert(!s.sink && !s.sm && !s.misc && portSignal(s) == P::Unknown);
     }
 };
+
+static void mismatch() {
+    struct Mutation { int step, mutation, count; const char *field; uint32_t first, second; };
+    constexpr Mutation cases[] = {
+        {4, 0, 8, "misc-end1", 0x28, 0x29}, {7, 0, 8, "misc-end1", 0x29, 0x28},
+        {8, 0, 10, "model", 0x5147, 0x5047}, {11, 0, 12, "kind", 0x2ae, 0x2af},
+        {12, 0, 13, "misc", 0x29, 0x28}, {13, 0, 14, "rp", 8, 9},
+        {14, 0, 15, "sm", 0x23, 0x22}, {15, 0, 16, "misc-end2", 0x29, 0x28},
+        {0, 1, 1, "rev-map", 0x170100, 0x1170100}, {15, 1, 16, "port-map", 0x1072b00, 0x72b00},
+        {0, 2, 1, "rev-owner", 0, 1}, {3, 2, 4, "port-owner", 0, 1},
+        {6, 3, 7, "version", 0x70000001, 0}, {5, 5, 6, "apids", 768, 767},
+        {1, 4, 16, "rev-apid", 0, uint32_t(-2)}, {12, 4, 16, "port-apid", 767, uint32_t(-2)}
+    };
+    SenseMismatch why{};
+    for (const auto &m : cases) {
+        Fixture traced, plain;
+        traced.change = plain.change = m.step;
+        traced.remap = plain.remap = m.mutation;
+        const auto s = traced.sample(&why);
+        plain.reject(-7, m.count);
+        assert(s.state == -7 && traced.calls == m.count && portSignal(s) == P::Unknown);
+        assert(!s.sink && !s.sm && !s.misc && why.field && !strcmp(why.field, m.field));
+        assert(why.before == m.first && why.after == m.second);
+    }
+    for (int rc = 0; rc <= 2; ++rc) {
+        Fixture f;
+        if (rc) { f.change = 14; f.error = rc; }
+        why = {"stale", 1, 2};
+        const auto s = f.sample(&why);
+        assert(s.state == (rc ? (rc == 1 ? -3 : -4) : 2));
+        assert(!why.field && !why.before && !why.after);
+    }
+}
 
 static void channels() {
     for (int i = 0; i < 9; ++i) {
@@ -157,6 +193,7 @@ static void signals() {
 int main() {
     channels();
     failures();
+    mismatch();
     signals();
     return 0;
 }

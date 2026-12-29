@@ -30,6 +30,7 @@ struct Status {
     Repeater repeater{};
     bool ucsiValid = false;
     uint32_t ucsi = 0;
+    nx_usb::SenseMismatch mismatch{};
 };
 
 // Linux v6.18 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c:47-59,
@@ -115,8 +116,10 @@ inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::Sens
             !byte(cc.port, 0x0b, misc) || !layout(arb) || !cc.port.valid(arb) ||
             !cc.revision.valid(arb) || !rep.valid(arb)) return;
         if (misc != s.raw.misc) {
+            const auto before = s.raw.misc;
             s = Status{};
             s.state = -7;
+            s.mismatch = {pass ? "misc-rep2" : "misc-rep1", before, misc};
             return;
         }
         if (pass && (last.ok != t.ok || last.enable != t.enable ||
@@ -151,8 +154,10 @@ inline Status sample(const br_arbiter &arb, Read read) {
     };
     nx_usb::SenseChannels channels{};
     uint8_t src = 0;
-    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src);
+    nx_usb::SenseMismatch why{};
+    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why);
     auto result = decode(raw, src);
+    if (raw.state == -7) result.mismatch = why;
     if (result.attach == Status::Attached) inspectRepeater(result, arb, channels, observe);
     return result;
 }
@@ -258,6 +263,18 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
     if (n < 0 || unsigned(n) >= capacity) {
         buf[0] = 0;
         return -1;
+    }
+    if (s.state == -7) {
+        const auto &m = s.mismatch;
+        const unsigned room = capacity - unsigned(n);
+        const int extra = m.field ?
+            print(buf + n, room, " mismatch=%s untrusted=%02x/%02x", m.field, m.before, m.after) :
+            print(buf + n, room, " mismatch=unknown untrusted=na");
+        if (extra < 0 || unsigned(extra) >= room) {
+            buf[0] = 0;
+            return -1;
+        }
+        return n + extra;
     }
     return n;
 }

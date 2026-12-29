@@ -11,6 +11,13 @@ struct Sense {
     uint32_t model, kind, owner, sink, sm, misc;
 };
 
+// Optional interactive evidence only. Never publish these rejected values
+// as part of the seven-word Sense or feed them to the VBUS/role logic.
+struct SenseMismatch {
+    const char *field = nullptr;
+    uint32_t before = 0, after = 0;
+};
+
 // Candidate indications for a diagnostic trace. Validate the exact
 // TYPE:SUBTYPE and plugged/unplugged behaviour on NX729J first. These
 // samples do not prove data role, a USB host, or an ongoing VBUS lease.
@@ -29,23 +36,40 @@ constexpr unsigned revision = 0x701, port = 0x72b, count = 768;
 // its charger TYPE 2 and SCPQ_PK_TYPEC SUBTYPE 0xae. Reject other pages
 // before reading their status, even other charger subtypes.
 constexpr uint32_t typeC = 0x02ae;
-inline bool layout(const br_arbiter &a) {
-    return !a.ee && a.core && a.cnfg && a.core[0] == 0x70000001 &&
-           (a.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK) == count;
+// Capture the first failed comparison at the point of use. In particular,
+// do not reread volatile map, ownership or status words to log failures.
+inline bool same(SenseMismatch *why, const char *field, uint32_t before, uint32_t after) {
+    if (before == after) return true;
+    if (why) *why = {field, before, after};
+    return false;
+}
+inline bool layout(const br_arbiter &a, SenseMismatch *why = nullptr) {
+    return same(why, "ee", 0, a.ee) && same(why, "core-present", 1, a.core != nullptr) &&
+           same(why, "cnfg-present", 1, a.cnfg != nullptr) &&
+           same(why, "version", 0x70000001, a.core[0]) &&
+           same(why, "apids", count, a.core[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK);
 }
 struct Channel {
     int apid;
     uint32_t map, owner;
-    bool valid(const br_arbiter &a) const {
-        return a.core[BR_APID_MAP / 4 + apid] == map && a.cnfg[BR_CNFG_OWNER / 4 + apid] == owner;
+    bool valid(const br_arbiter &a, SenseMismatch *why = nullptr) const {
+        const bool rev = ((map >> 8) & 0xfff) == revision;
+        return same(why, rev ? "rev-map" : "port-map", map, a.core[BR_APID_MAP / 4 + apid]) &&
+               same(why, rev ? "rev-owner" : "port-owner", owner, a.cnfg[BR_CNFG_OWNER / 4 + apid]);
     }
-    bool find(const br_arbiter &a, unsigned page) {
+    bool find(const br_arbiter &a, unsigned page, SenseMismatch *why = nullptr, int prior = -1) {
         bool ours;
         apid = nx_wcn::observerId(a, count, page, ours);
-        if (apid < 0) return false;
+        const bool rev = page == revision;
+        if (apid < 0) {
+            // observerId returns -1 for absent, -2 for ambiguous.
+            if (why) *why = {rev ? "rev-apid" : "port-apid", uint32_t(prior), uint32_t(apid)};
+            return false;
+        }
         map = a.core[BR_APID_MAP / 4 + apid];
         owner = a.cnfg[BR_CNFG_OWNER / 4 + apid];
-        return ((map >> 8) & 0xfff) == page && ((owner & 7) == a.ee) == ours;
+        return same(why, rev ? "rev-page" : "port-page", page, (map >> 8) & 0xfff) &&
+               same(why, rev ? "rev-local" : "port-local", ours, (owner & 7) == a.ee);
     }
 };
 } // namespace sense_detail
@@ -65,8 +89,9 @@ struct SenseChannels {
 // channels respectively. Reading does not require write ownership.
 template<class Read>
 [[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr,
-                              uint8_t *sourceStatus = nullptr) {
+                              uint8_t *sourceStatus = nullptr, SenseMismatch *why = nullptr) {
     using namespace sense_detail;
+    if (why) *why = {};
     if (sourceStatus) *sourceStatus = 0;
     Sense result{};
     result.state = -1;
@@ -85,7 +110,7 @@ template<class Read>
     result.owner = ((rev.owner & 7) == 0 ? 1u : 0u) | ((tc.owner & 7) == 0 ? 2u : 0u);
     result.state = -7;
     auto byte = [&](const Channel &channel, uint8_t offset, uint8_t &value) {
-        if (!layout(a) || !channel.valid(a)) return false;
+        if (!layout(a, why) || !channel.valid(a, why)) return false;
         const int error = read(channel.apid, offset, &value);
         if (error) result.state = error == 1 ? -3 : -4;
         return !error;
@@ -99,10 +124,10 @@ template<class Read>
     uint8_t sink = 0, sm = 0, misc = 0, source = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
         uint32_t id, kind;
-        if (!identity(rev, id) || (pass && result.model != id)) return result;
+        if (!identity(rev, id) || (pass && !same(why, "model", result.model, id))) return result;
         result.model = id;
         if (id != model) { result.state = -5; return result; }
-        if (!identity(tc, kind) || (pass && result.kind != kind)) return result;
+        if (!identity(tc, kind) || (pass && !same(why, "kind", result.kind, kind))) return result;
         result.kind = kind;
         if (kind != typeC) { result.state = -6; return result; }
         // Bracket the sink and voltage indications with the attach and
@@ -110,13 +135,13 @@ template<class Read>
         // Only the interactive port reader requests SRC_STATUS. Keep the
         // boot, VBUS and Wi-Fi paths' access lists and seven-word ABI intact.
         uint8_t before = 0, after = 0, rp = 0, voltage = 0, rd = 0;
-        if (!byte(tc, 0x0b, before) || (pass && before != misc) ||
-            !byte(tc, 0x06, rp) || (pass && rp != sink) ||
+        if (!byte(tc, 0x0b, before) || (pass && !same(why, "misc", misc, before)) ||
+            !byte(tc, 0x06, rp) || (pass && !same(why, "rp", sink, rp)) ||
             (sourceStatus && (before & 0x59) == 0x49 &&
-             (!byte(tc, 0x08, rd) || (pass && rd != source))) ||
-            !byte(tc, 0x0a, voltage) || (pass && voltage != sm) ||
-            !byte(tc, 0x0b, after) || before != after ||
-            !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+             (!byte(tc, 0x08, rd) || (pass && !same(why, "src", source, rd)))) ||
+            !byte(tc, 0x0a, voltage) || (pass && !same(why, "sm", sm, voltage)) ||
+            !byte(tc, 0x0b, after) || !same(why, pass ? "misc-end2" : "misc-end1", before, after) ||
+            !layout(a, why) || !rev.valid(a, why) || !tc.valid(a, why)) return result;
         sink = rp;
         source = rd;
         sm = voltage;
@@ -126,9 +151,9 @@ template<class Read>
     // appear without changing the previously selected APID's map word.
     if (!cached) {
         Channel revEnd{}, tcEnd{};
-        if (!revEnd.find(a, revision) || !tcEnd.find(a, port) ||
-            revEnd.apid != rev.apid || tcEnd.apid != tc.apid ||
-            !layout(a) || !rev.valid(a) || !tc.valid(a)) return result;
+        if (!revEnd.find(a, revision, why, rev.apid) || !tcEnd.find(a, port, why, tc.apid) ||
+            !same(why, "rev-apid", rev.apid, revEnd.apid) || !same(why, "port-apid", tc.apid, tcEnd.apid) ||
+            !layout(a, why) || !rev.valid(a, why) || !tc.valid(a, why)) return result;
         if (channels) *channels = {rev, tc, true};
     }
     result.sink = sink;
