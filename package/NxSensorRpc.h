@@ -40,7 +40,7 @@ struct Lease {
 };
 
 enum class Phase : uint8_t { Idle, Attach, Init2, Open, Register, Next2, Stopped };
-enum class Event : uint8_t { Denied, Ready, Submitted, Waiting, NotOurs, Progress, Complete, Stopped };
+enum class Event : uint8_t { Denied, Ready, Submitted, Waiting, NotOurs, Progress, Complete, Stopped, NeedWindow };
 
 // Exactly one call in flight and one local heap per session. Allocate a
 // nonoverlapping sequence interval in the owning transport. After stop,
@@ -53,7 +53,7 @@ class Session {
     int32_t reverseResult=-1;       // Android's first next2 has no prior result
     uint64_t expected=0, lastNow=0, expires=0;
     unsigned early=0;
-    bool prepared=false, waiting=false, unresolved=false;
+    bool prepared=false, waiting=false, unresolved=false, reversePending=false;
     uint8_t *scratch=nullptr;
     nx_ssc::Files files{};
     QcomFastrpcMsg tx{};
@@ -151,13 +151,18 @@ public:
     Session(const Session &)=delete;
     Session &operator=(const Session &)=delete;
     Phase state() const { return phase; }
-    bool outstanding() const { return waiting || unresolved; }
+    // A next2 completion normally hands back a new reverse request. Even
+    // without an AP submission in flight, its reply is still owed. A busy
+    // transport, failed invoke or timeout cannot acknowledge that reply.
+    bool invokeOutstanding() const { return waiting || unresolved; }
+    bool replyPending() const { return reversePending; }
+    bool outstanding() const { return invokeOutstanding() || replyPending(); }
     // A finite owner-supplied observation window. This host model never
     // releases DMA on timeout, or grants ownership based on a packet.
     bool begin(const Lease &in,const Snapshot &routes,uint8_t *catalog,size_t length,nx_ssc::Sha256 sha,
                uint8_t *local,size_t bytes,uint32_t first,uint32_t last,uint64_t now,uint64_t until) {
         if (phase!=Phase::Idle || !in.valid(routes) || !local || !catalog || bytes!=FLIS_HEAP_MIN_BYTES ||
-            !first || last<first || last-first<4 || now>=until ||
+            !first || last<first || last-first<5 || now>=until ||
             !separate(local,bytes,this,sizeof *this) || !separate(catalog,length,this,sizeof *this) ||
             !separate(local,bytes,catalog,length) || !files.mount(in.id,catalog,length,sha)) return false;
         lease=in;
@@ -170,7 +175,8 @@ public:
     Event prepare(const Lease &in,const Snapshot &routes,uint64_t now,QcomFastrpcMsg &message) {
         message={};
         if (phase==Phase::Idle || phase==Phase::Stopped) return Event::Denied;
-        if (!current(in,routes,now) || !sequence) return stop();
+        if (!current(in,routes,now)) return stop();
+        if (!sequence) return Event::NeedWindow;
         if (waiting) return Event::Waiting;
         if (!prepared) { build(); prepared=true; }
         message=tx;
@@ -178,17 +184,32 @@ public:
     }
     // Only valid after transport acceptance. A busy transport can fetch the
     // same prepared frame again without allocating another context.
-    Event submitted(uint64_t ctx) {
+    Event submitted(const Lease &in,const Snapshot &routes,uint64_t now,uint64_t ctx) {
         if (!prepared || ctx!=expected || waiting) return Event::Denied;
         prepared=false;
         waiting=true;
         early=0;
+        // A transport acceptance is a lifetime boundary. If ownership
+        // changed since prepare, quarantine even though no response arrived.
+        if (!current(in,routes,now)) return stop();
         return Event::Submitted;
     }
     Event poll(const Lease &in,const Snapshot &routes,uint64_t now) {
         if (phase==Phase::Idle || phase==Phase::Stopped) return Event::Denied;
-        if (!current(in,routes,now) || !sequence) return stop();
+        if (!current(in,routes,now)) return stop();
+        if (!sequence) return Event::NeedWindow;
         return waiting ? Event::Waiting : Event::Ready;
+    }
+    // The caller must reserve fresh sequence numbers in the same transport.
+    // Never restart the listener, dispatch a request twice or reuse a context
+    // to carry the reply when the finite initial interval runs out.
+    Event extend(const Lease &in,const Snapshot &routes,uint64_t now,uint32_t first,uint32_t last) {
+        if (phase!=Phase::Next2 || sequence || prepared || waiting || !reversePending) return Event::Denied;
+        if (!current(in,routes,now)) return stop();
+        if (first<=lastSequence || last<first) return Event::Denied;
+        sequence=first;
+        lastSequence=last;
+        return Event::Ready;
     }
     Event cancel() { return stop(); }
     Event receive(const Lease &in,const Snapshot &routes,uint64_t now,const uint8_t *p,size_t size) {
@@ -215,6 +236,10 @@ public:
             phase=Phase::Register;
         } else if (phase==Phase::Register) phase=Phase::Next2;
         else if (phase==Phase::Next2) {
+            // The old bidirectional call completed. Its next request may
+            // be malformed or need an error-only response. In either case
+            // do not retire the listener as if it had no outstanding work.
+            reversePending=true;
             const uint8_t *descriptor=scratch+resultAt;
             reverseCtx=qcom_flis_r32(descriptor);
             const uint32_t handle=qcom_flis_r32(descriptor+4), sc=qcom_flis_r32(descriptor+8);
@@ -225,7 +250,8 @@ public:
         } else return stop();
         sequence=sequence==lastSequence ? 0 : sequence+1;
         expected=0;
-        return Event::Complete;
+        if (!sequence && lastSequence==UINT32_MAX) return stop();
+        return sequence ? Event::Complete : Event::NeedWindow;
     }
 };
 } // namespace nx_rpc

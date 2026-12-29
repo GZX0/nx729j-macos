@@ -29,7 +29,14 @@ extern "C" int rpc_begin(const nx_soc::Identity *id,uint8_t *data,size_t length,
                          uint32_t last,unsigned fault);
 extern "C" void rpc_end();
 extern "C" int rpc_tx(uint64_t now,QcomFastrpcMsg *m) { return int(session->prepare(ticket,routes,now,*m)); }
-extern "C" int rpc_sent(uint64_t ctx) { return int(session->submitted(ctx)); }
+extern "C" int rpc_sent(uint64_t ctx) { return int(session->submitted(ticket,routes,20,ctx)); }
+extern "C" int rpc_extend(uint64_t now,uint32_t first,uint32_t last) {
+    return int(session->extend(ticket,routes,now,first,last));
+}
+extern "C" int rpc_pending() {
+    return int(session->invokeOutstanding()) | (int(session->replyPending())<<1);
+}
+extern "C" int rpc_cancel() { return int(session->cancel()); }
 extern "C" int rpc_rx(uint64_t now,const uint8_t *p,size_t n) { return int(session->receive(ticket,routes,now,p,n)); }
 extern "C" int rpc_uncertain() { return session->outstanding(); }
 extern "C" int rpc_poll(uint64_t now) { return int(session->poll(ticket,routes,now)); }

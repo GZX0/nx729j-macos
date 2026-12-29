@@ -73,6 +73,9 @@ class Files(unittest.TestCase):
         a.rpc_end.restype = None
         a.rpc_tx.argtypes = [c.c_uint64, c.c_void_p]
         a.rpc_sent.argtypes = [c.c_uint64]
+        a.rpc_extend.argtypes = [c.c_uint64, c.c_uint32, c.c_uint32]
+        a.rpc_pending.argtypes = []
+        a.rpc_cancel.argtypes = []
         a.rpc_rx.argtypes = [c.c_uint64, c.c_void_p, c.c_size_t]
         a.rpc_poll.argtypes = [c.c_uint64]
         a.rpc_uncertain.argtypes = []
@@ -247,7 +250,7 @@ class Files(unittest.TestCase):
             self.buf[at] = self.buf[at][0] ^ 1
 
     # Host loop for the vendor attach, listener startup and next2 handoff.
-    DENY, READY, SENT, WAIT, OTHER, EARLY, DONE, STOP = range(8)
+    DENY, READY, SENT, WAIT, OTHER, EARLY, DONE, STOP, WINDOW = range(9)
 
     def begin(self, group=0, soc=519, slot=70, start=17, end=500, addr=0x60000000, fault=0, ok=True):
         if not self.packs:
@@ -357,6 +360,72 @@ class Files(unittest.TestCase):
             self.assertEqual(self.api.rpc_poll(1000), self.STOP)
             self.assertTrue(self.api.rpc_uncertain())
 
+    def need_window(self, last=22):
+        self.begin(end=last, start=last-5)
+        self.setup_listener()
+        self.assertEqual(self.api.rpc_pending(), 0)
+        nxt = self.frame(3, 0x4020200)
+        self.assertEqual(self.api.rpc_pending(), 1)
+        self.assertEqual(self.api.rpc_extend(20, 25, 30), self.DENY)
+        nxt, rc, prev = self.reverse(nxt, 61, 0, [words(0), CONF+b"\0", b"rb\0"], [4])
+        self.assertEqual((rc,prev), (0,sections([words(1)])))
+        self.assertEqual(self.api.rpc_pending(), 3)
+        request = sections([words(1, 3)])+words(8,3)
+        self.heap[896:912] = words(62, 16, 0x4010200, len(request))
+        self.heap[BASE*2:BASE*2+len(request)] = request
+        self.rx(nxt, want=self.WINDOW if last < 0xffffffff else self.STOP)
+        self.assertEqual(self.api.rpc_pending(), 2)
+        self.assertTrue(self.api.rpc_uncertain())
+        return nxt
+
+    def test_extend_without_repeating_file_read(self):
+        self.begin(start=17, end=21, ok=False)  # no room for the first reply
+        prev = self.need_window()
+        expected = sections([words(3,0),self.raw["sns_reg_config"][:3]])
+        self.assertEqual(self.heap[BASE:BASE+len(expected)], expected)
+        before = self.heap.raw
+        for first, last in ((22,25),(1,21),(24,23),(0,0)):
+            self.assertEqual(self.api.rpc_extend(20, first, last), self.DENY)
+            self.assertEqual(self.api.rpc_poll(20), self.WINDOW)
+            msg = c.create_string_buffer(b"x"*40,40)
+            self.assertEqual(self.api.rpc_tx(20,msg), self.WINDOW)
+            self.assertEqual(msg.raw, bytes(40))
+            self.rx(prev, want=self.OTHER)
+            self.assertEqual(self.api.rpc_sent(prev), self.DENY)
+            self.assertTrue(self.heap.raw == before)
+        self.assertEqual(self.api.rpc_extend(20,70,99),self.READY)
+        self.seq = 70
+        ctx = self.frame(3,0x4020200)
+        self.assertEqual(self.heap[768:784],words(62,0,len(expected),65536))
+        self.assertEqual(self.heap[BASE:BASE+len(expected)],expected)
+        self.rx(prev,want=self.OTHER)
+        ctx, rc, prev = self.reverse(ctx, 63, 8, [words(1)], [4])
+        self.assertEqual((rc,prev),(0,sections([words(3)])))
+        self.rx(ctx,status=-5,want=self.STOP)
+        self.assertEqual(self.api.rpc_pending(),2)
+        self.assertEqual(self.api.rpc_cancel(), self.STOP)
+        self.assertEqual(self.api.rpc_pending(),2)
+
+    def test_pending_reply_and_late_submission(self):
+        self.need_window(last=0xffffffff)
+        self.assertEqual(self.api.rpc_extend(20,1,100),self.DENY)
+        self.assertEqual(self.api.rpc_poll(20),self.DENY)
+        for when in (19,1000):
+            self.need_window()
+            self.assertEqual(self.api.rpc_extend(when,23,50),self.STOP)
+            self.assertEqual(self.api.rpc_pending(),2)
+        for fault in range(1,27):
+            self.need_window()
+            self.api.rpc_change(fault)
+            self.assertEqual(self.api.rpc_extend(20,23,50),self.STOP)
+            self.assertEqual(self.api.rpc_pending(),2)
+            self.begin()
+            ctx = self.frame(1,0x10000,send=False)
+            self.api.rpc_change(fault)
+            self.assertEqual(self.api.rpc_sent(ctx),self.STOP)
+            self.assertEqual(self.api.rpc_pending(),1)
+            self.rx(ctx,want=self.DENY)
+
     def test_lost_ownership(self):
         for kwargs in (dict(group=5), dict(slot=1024), dict(addr=0x5ffff000), dict(addr=0x60000004),
                        dict(addr=0xf7fc1000), dict(start=0), dict(start=97,end=100), dict(end=0)):
@@ -397,7 +466,7 @@ class Files(unittest.TestCase):
         self.begin()
         self.setup_listener()
         self.rx(self.frame(3,0x4020200),want=self.STOP)
-        self.assertFalse(self.api.rpc_uncertain())
+        self.assertEqual(self.api.rpc_pending(),2)  # no usable descriptor or deliverable answer
 
     def test_frames(self):
         self.mount()
