@@ -255,6 +255,13 @@ bool dispccEnableLinkClks(ShengDpState *st) {
     const bool ok1 = dispccBranch(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, true);
     const bool ok2 = dispccBranch(cc, SHENG_DISPCC_DPTX0_INTF_CBCR, true);
     st->linkClkOn = ok1 && ok2;
+#ifdef NX729J_PANEL
+    if (!st->linkClkOn) {
+        // Do not leave one of the pair enabled when the other timed out.
+        dispccBranch(cc, SHENG_DISPCC_DPTX0_INTF_CBCR, false);
+        dispccBranch(cc, SHENG_DISPCC_DPTX0_LINK_CBCR, false);
+    }
+#endif
     return st->linkClkOn;
 }
 
@@ -495,8 +502,7 @@ bool phyConfigureLanesPostClk(ShengDpState *st, uint32_t linkRateKhz, uint8_t la
     wr32(tx1, SHENG_QMP_TX_DRV_LVL, 0x27u);
     wr32(tx0, SHENG_QMP_TX_EMP_POST1_LVL, 0x20u);
     wr32(tx1, SHENG_QMP_TX_EMP_POST1_LVL, 0x20u);
-    (void)phySetSwingPre(st, linkRateKhz, 0u, 0u);
-    return true;
+    return phySetSwingPre(st, linkRateKhz, 0u, 0u);
 }
 
 void phyPowerOff(ShengDpState *st, bool keepAux) {
@@ -546,6 +552,12 @@ void dpAuxEnable(ShengDpState *st) {
 int dpAuxTransferOnce(ShengDpState *st, bool native, bool isRead, uint32_t addr,
                       uint8_t *buf, uint8_t size, bool noSendAddr, bool noSendStop) {
     if (!size || size > 16u || !buf) return -4;
+#ifdef NX729J_PANEL
+    if (!st->pending.quiet() || !st->phyAuxReady || !st->auxClkOn || !st->dpMmio.va ||
+        !st->snap.hpd_state || addr>(native?0xfffffu:0x7fu)) return -4;
+    if (st->systemSleeping && !(native && !isRead && addr==0x600 && size==1 && buf[0]==2 &&
+                               st->sinkEvent==st->snap.alt_count)) return -4;
+#endif
     const uintptr_t ahb = st->dpMmio.va + SHENG_DP_AHB_OFF;
     const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
 
@@ -593,8 +605,17 @@ int dpAuxTransferOnce(ShengDpState *st, bool native, bool isRead, uint32_t addr,
         dpAuxReset(st);
         return -3;
     }
+#ifdef NX729J_PANEL
+    // msm dp_aux.c: DONE alongside I2C_DEFER is a NACK. Retrying
+    // that combination can keep hammering a removed HDMI converter.
+    if (!st->pending.quiet()) return -4;
+    if (stat & (SHENG_DP_INTR_NACK_DEFER | SHENG_DP_INTR_I2C_NACK)) return -1;
+    if (stat & SHENG_DP_INTR_I2C_DEFER)
+        return native || (stat & SHENG_DP_INTR_AUX_DONE) ? -1 : -2;
+#else
     if (stat & (SHENG_DP_INTR_NACK_DEFER | SHENG_DP_INTR_I2C_DEFER)) return -2;
     if (stat & SHENG_DP_INTR_I2C_NACK) return -1;
+#endif
     if (!(stat & SHENG_DP_INTR_AUX_DONE)) {
         ++st->snap.aux_err;
         return -3;
@@ -605,6 +626,13 @@ int dpAuxTransferOnce(ShengDpState *st, bool native, bool isRead, uint32_t addr,
         (void)rd32(aux, SHENG_DP_AUX_DATA);
         for (unsigned i = 0; i < size; ++i) {
             const uint32_t d = rd32(aux, SHENG_DP_AUX_DATA);
+#ifdef NX729J_PANEL
+            if (((d>>16)&0xffu)!=i) {
+                memset(buf,0,size);
+                ++st->snap.aux_err;
+                return -4;
+            }
+#endif
             buf[i] = static_cast<uint8_t>((d >> 8) & 0xffu);
         }
     }
@@ -619,6 +647,9 @@ bool dpcdRead(ShengDpState *st, uint32_t addr, uint8_t *buf, uint8_t size) {
 #endif
         const int rc = dpAuxTransferOnce(st, true, true, addr, buf, size, false, false);
         if (rc == static_cast<int>(size)) return true;
+#ifdef NX729J_PANEL
+        if (rc==-4 || rc==-1 || !st->pending.quiet()) return false;
+#endif
         if (rc == -3 && (tries == 3u || tries == 6u)) phyCalibrateAux(st);
         IODelay(rc == -2 ? 1000u : 2000u);
     }
@@ -632,6 +663,9 @@ bool dpcdWrite(ShengDpState *st, uint32_t addr, const uint8_t *buf, uint8_t size
     for (unsigned tries = 0; tries < 10u; ++tries) {
         const int rc = dpAuxTransferOnce(st, true, false, addr, tmp, size, false, false);
         if (rc == static_cast<int>(size)) return true;
+#ifdef NX729J_PANEL
+        if (rc==-4 || rc==-1 || !st->pending.quiet()) return false;
+#endif
         if (rc == -3 && (tries == 3u || tries == 6u)) phyCalibrateAux(st);
         IODelay(rc == -2 ? 1000u : 2000u);
     }
@@ -742,7 +776,7 @@ bool dpCtrlSetPattern(ShengDpState *st, unsigned pat) {
 }
 
 bool dpCtrlWriteLaneSwing(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, uint8_t v, uint8_t p) {
-    (void)phySetSwingPre(st, rateKhz, v, p);
+    if (!phySetSwingPre(st, rateKhz, v, p)) return false;
     uint8_t byte = static_cast<uint8_t>((v & 3u) | ((p & 3u) << 3));
     if (v >= 3u) byte |= (1u << 2);
     if (p >= 3u) byte |= (1u << 5);
@@ -750,7 +784,65 @@ bool dpCtrlWriteLaneSwing(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, uin
     return dpcdWrite(st, 0x00103u, buf, lanes);
 }
 
-bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) {
+#ifdef NX729J_PANEL
+bool nxTrainingCurrent(const ShengDpState *st) {
+    const auto &s=st->snap;
+    return st->pending.quiet() && !st->systemSleeping && st->sinkEvent==s.alt_count &&
+           s.dp_active && s.alt_valid && s.hpd_state && s.dpcd_ok && s.edid.valid &&
+           s.edid.mode_count && (!s.dpcd.downstream_present || s.sink_count==1) &&
+           st->phyAuxReady && st->auxClkOn && st->dpMmio.va;
+}
+
+// DP 8b/10b, one clock recovery and one equalization phase. Keep
+// transmitter settings and lane bytes in step. No retry on an old cable.
+bool nxTrainChannel(ShengDpState *st,uint32_t rateKhz,uint8_t lanes) {
+    const auto &cap=st->snap.dpcd;
+    const uint32_t interval=st->dpcdRaw[14]&0x7fu;
+    const uint32_t crUs=cap.rev>=0x14 || !interval ? 100u : interval*4000u;
+    const uint32_t eqUs=interval ? interval*4000u : 400u;
+    const uint8_t eq=cap.tps4_supported ? 4 : cap.tps3_supported ? 3 : 2;
+    const uint8_t eqByte=eq==4 ? 7u : uint8_t(0x20u|eq);
+    uint8_t v=0,p=0;
+    auto drive=[&]() {
+        if (!nxTrainingCurrent(st) || !dpCtrlWriteLaneSwing(st,rateKhz,lanes,v,p)) return false;
+        st->snap.train_v=v;
+        st->snap.train_p=p;
+        return true;
+    };
+    auto phase=[&](unsigned pattern,uint8_t byte) {
+        return nxTrainingCurrent(st) && dpCtrlSetPattern(st,pattern) && nxTrainingCurrent(st) &&
+               dpcdWriteByte(st,0x102,byte) && drive();
+    };
+    auto sample=[&](uint32_t us,uint8_t *status) {
+        IODelay(us);
+        return nxTrainingCurrent(st) && dpcdRead(st,0x202,status,6) && nxTrainingCurrent(st);
+    };
+    uint8_t bytes[6]{};
+    if (!phase(1,0x21)) return false;
+    unsigned unchanged=0;
+    for (unsigned n=0;n<10;++n) {
+        if (!sample(crUs,bytes)) return false;
+        if (sheng_dp_check_cr(bytes,lanes)) { st->snap.cr_ok=1; break; }
+        if (v==3 || n==9) return false;
+        const auto old=v;
+        sheng_dp_adjust_levels(bytes,lanes,&v,&p);
+        unchanged=v==old ? unchanged+1 : 0;
+        if (unchanged>=4 || !drive()) return false;
+    }
+    if (!st->snap.cr_ok || !phase(eq,eqByte)) return false;
+    for (unsigned n=0;n<6;++n) {
+        if (!sample(eqUs,bytes)) return false;
+        if (!sheng_dp_check_cr(bytes,lanes)) { st->snap.cr_ok=0; return false; }
+        if (sheng_dp_check_eq(bytes,lanes)) return true;
+        if (n==5) break;
+        sheng_dp_adjust_levels(bytes,lanes,&v,&p);
+        if (!drive()) return false;
+    }
+    return false;
+}
+#endif
+
+bool dpTrainLink(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) {
     st->snap.trained = 0u;
     st->snap.cr_ok = 0u;
     st->snap.eq_ok = 0u;
@@ -758,12 +850,28 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
     dpQuiesceLinkLocked(st, true);
     IODelay(1000);
 
+#ifdef NX729J_PANEL
+    if (!nxTrainingCurrent(st)) return false;
+    if (st->snap.dpcd.rev>=0x11) {
+        uint8_t power=0;
+        if (!dpcdRead(st,0x600,&power,1) ||
+            !dpcdWriteByte(st,0x600,uint8_t((power&~3u)|1u))) return false;
+    }
+#else
     (void)dpcdWriteByte(st, 0x00600u, 0x01u); // Sink D0
+#endif
     IODelay(2000);
 
+#ifdef NX729J_PANEL
+    if (!nxTrainingCurrent(st)) return false;
+    if (!phyPllEnable(st,rateKhz,lanes,reverse)) { phyPowerOff(st,true); return false; }
+    if (!nxTrainingCurrent(st) || !dispccEnableLinkClks(st) || !nxTrainingCurrent(st) ||
+        !phyConfigureLanesPostClk(st,rateKhz,lanes,reverse) || !nxTrainingCurrent(st)) return false;
+#else
     if (!phyPllEnable(st, rateKhz, lanes, reverse)) return false;
     if (!dispccEnableLinkClks(st)) return false;
     if (!phyConfigureLanesPostClk(st, rateKhz, lanes, reverse)) return false;
+#endif
 
     const uintptr_t lnk = st->dpMmio.va + SHENG_DP_LINK_OFF;
     const uintptr_t aux = st->dpMmio.va + SHENG_DP_AUX_OFF;
@@ -782,6 +890,19 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
     uint8_t linkCfg[2];
     linkCfg[0] = sheng_dp_khz_to_bw_code(rateKhz);
     linkCfg[1] = static_cast<uint8_t>(lanes | (st->snap.dpcd.enhanced_frame ? 0x80u : 0x00u));
+#ifdef NX729J_PANEL
+    if (!(rd32(lnk,SHENG_DP_MAINLINK_CTRL)&1u) || !(rd32(aux,SHENG_DP_AUX_CTRL)&1u) ||
+        !nxTrainingCurrent(st) || !dpcdWrite(st,0x100,linkCfg,2)) return false;
+    const uint8_t coding[]={0,1}; // no SSC at the source, ANSI 8b/10b
+    if (!dpcdWrite(st,0x107,coding,2)) return false;
+    const bool equalized=nxTrainChannel(st,rateKhz,lanes);
+    const bool disabled=nxTrainingCurrent(st) && dpcdWriteByte(st,0x102,0);
+    wr32(lnk,SHENG_DP_STATE_CTRL,0u);
+    if (!equalized || !disabled) return false;
+    const unsigned interval=st->dpcdRaw[14]&0x7fu;
+    IODelay(interval ? interval*4000u : 400u);
+    const bool eqOk=nxTrainingCurrent(st);
+#else
     if (!dpcdWrite(st, 0x00100u, linkCfg, 2u)) return false;
     (void)dpcdWriteByte(st, 0x00107u, 0x00u);
     (void)dpcdWriteByte(st, 0x00108u, 0x01u); // ANSI 8b/10b
@@ -841,9 +962,10 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
     wr32(lnk, SHENG_DP_STATE_CTRL, 0u);
     IODelay(1000);
 
-    st->snap.eq_ok = eqOk ? 1u : 0u;
     st->snap.train_v = v;
     st->snap.train_p = p;
+#endif
+    st->snap.eq_ok = eqOk ? 1u : 0u;
     if (eqOk) {
         st->snap.trained = 1u;
         st->snap.link_rate_khz = rateKhz;
@@ -852,6 +974,25 @@ bool dpTrainAt(ShengDpState *st, uint32_t rateKhz, uint8_t lanes, bool reverse) 
         st->snap.stage = 6u;
     }
     return eqOk;
+}
+
+bool dpTrainAt(ShengDpState *st,uint32_t rateKhz,uint8_t lanes,bool reverse) {
+#ifdef NX729J_PANEL
+    const auto &s=st->snap;
+    if (!nxTrainingCurrent(st) || st->dpuActive || (s.reverse!=0)!=reverse ||
+        !nx_dp_mode::rate(rateKhz) || rateKhz>s.dpcd.max_link_rate_khz ||
+        !nx_dp_mode::lanes(lanes) || lanes>s.dpcd.max_lanes || lanes>(s.four_lane?4u:2u) ||
+        (st->dpcdRaw[14]&127u)>4) return false;
+    st->snap.active_mode_valid=st->snap.mainlink_ready=0;
+    st->snap.train_v=st->snap.train_p=0;
+    if (!dpTrainLink(st,rateKhz,lanes,reverse)) {
+        dpQuiesceLinkLocked(st,true);
+        return false;
+    }
+    return true;
+#else
+    return dpTrainLink(st,rateKhz,lanes,reverse);
+#endif
 }
 
 #ifdef NX729J_PANEL

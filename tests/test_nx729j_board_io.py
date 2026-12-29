@@ -16,7 +16,7 @@ UFS = Path(os.environ.get("NX729J_UFS_SOURCE", ROOT / "drivers/ShengUfs"))
 class BoardIO(unittest.TestCase):
     def exercise(self, name, extra=()):
         with tempfile.TemporaryDirectory() as folder:
-            if name in ("dp_display", "dp_buffers"):
+            if name in ("dp_display", "dp_buffers", "dp_training"):
                 source = (ROOT / "package/ShengDp.cpp").read_text(encoding="utf-8")
                 ext = (ROOT / "package/ShengExternalDisplay.cpp").read_text(encoding="utf-8")
                 def body(begin,end):
@@ -34,6 +34,10 @@ class BoardIO(unittest.TestCase):
                           ext[ext.index("    IOReturn setDigitalOutMode("):ext.index("    bool validateSwap(")])
                 for i,piece in enumerate(pieces):
                     (Path(folder)/f"nx_ext{i}.inc").write_text(piece,encoding="utf-8")
+                if name=="dp_training":
+                    train=(body("int dpAuxTransferOnce(","\n#ifdef NX729J_PANEL\nbool dpReadEdidBlock")+
+                           body("bool dpCtrlSetPattern(","\n#ifdef NX729J_PANEL\nbool nxDpCurrent("))
+                    (Path(folder)/"nx_train.inc").write_text(train,encoding="utf-8")
                 if name == "dp_buffers":
                     parts=(ext[ext.index("constexpr unsigned kExtSmmuSlotBase"):ext.index("// [0]=conn")],
                            ext[ext.index("    struct DirectSlot {"):ext.index("    struct SwapInfo {")] +
@@ -74,6 +78,9 @@ class BoardIO(unittest.TestCase):
 
     def test_external_display_buffers(self):
         self.exercise("dp_buffers", ("-DNX729J_PANEL=1",))
+
+    def test_external_display_training(self):
+        self.exercise("dp_training", ("-DNX729J_PANEL=1",))
 
     def test_fan_pwm(self):
         self.exercise("fan_pwm")
