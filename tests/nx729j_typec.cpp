@@ -110,6 +110,19 @@ void partners() {
     }
 }
 
+void onlineDirectCable() {
+    // 100eb67 on this phone, PC attached. A matching TLMM direction and
+    // stable local Rp must not stand in for the missing ADSP/PD reply.
+    const auto role=connectedSample([](uint32_t *,uint32_t *){return false;},[](){
+        return withDirection([](unsigned){return 1u;},[](){
+            return decode({2,0x5147,0x02ae,2,2,0x39,0xab});
+        });
+    },false);
+    assert(is(role.cc,"cc2") && role.directionMatches() && is(role.power,"sink"));
+    assert(is(role.peer,"rp-3") && is(role.vbus,"present") && is(role.data,"unknown"));
+    assert(!role.ucsiValid && !role.contact().valid && !role.generation && is(role.dp,"inactive"));
+}
+
 void poweredDock() {
     // Captured on 9def95e: PMIC sink bytes and TLMM input before
     // and after reversing the same powered dock. UCSI was offline.
@@ -584,6 +597,7 @@ void live() {
 int main() {
     unplugAndReplug();
     partners();
+    onlineDirectCable();
     poweredDock();
     ccEvidence();
     invalid();

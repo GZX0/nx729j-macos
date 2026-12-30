@@ -1018,6 +1018,7 @@ extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern int nx_battery_request(int) __attribute__((weak_import));
+extern int nx_ipcc_claim(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
@@ -1036,6 +1037,27 @@ static int nx_battery_start SYSCTL_HANDLER_ARGS {
 static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off, 1 armed, 2 claiming, 3 launched, 4 blocked)";
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_start, "I", d_nx_bat_start);
+
+// This action reserves only the APSS mailbox and masked INTID 261.
+// The driver serializes requests. Query 0 reads its cached state only.
+static int nx_ipcc_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!nx_ipcc_claim) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  int value = nx_ipcc_claim(0);
+  if (value < 0 || value > 3) return EIO;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (value != 1) return EINVAL;
+  const int rc = nx_ipcc_claim(1);
+  return rc < 0 ? -rc : rc;
+}
+static const char d_nx_ipcc[] BDE_DC =
+    "NX729J APSS IPCC trial result (write 1, read 0 idle, 1 claiming, 2 reserved masked, 3 quarantined until reboot)";
+SYSCTL_PROC(_kern, OID_AUTO, nxipcc_claim, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_ipcc_action, "I", d_nx_ipcc);
 
 static int nx_battery_source SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)

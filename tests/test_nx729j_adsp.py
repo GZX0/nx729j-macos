@@ -90,6 +90,7 @@ class Adsp(unittest.TestCase):
             (Path(folder) / "NxWatchdogRoute.inc").write_text(
                 block("// ---- NX729J watchdog route", "\n#endif"), encoding="utf-8")
             parts = (block("uint64_t nxBatteryClock() {", "void nxBatteryStopped()"),
+                     block("bool nxIpccStable(", "bool nxIpccExplicit("),
                      block("int allocItem(", "void readCrashReason("),
                      block("// ---- events ----", "void applyClients();"),
                      block("// Runs events until", "// ---- client glue"),

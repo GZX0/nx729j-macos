@@ -17,7 +17,8 @@ class BatterySysctl(unittest.TestCase):
         source = (ROOT / "package/BootDiagExport.c").read_text(encoding="utf-8")
         auth = source.index("static int unixnu_require_root(")
         start = source.index("static int nx_battery_start SYSCTL_HANDLER_ARGS")
-        # Keep the real authorization check and both registrations. Weak imports
+        self.assertIn("extern int nx_ipcc_claim(int) __attribute__((weak_import));", source[auth:start])
+        # Keep the real authorization checks and registrations. Weak imports
         # are optional function pointers in the harness, including on Windows.
         fragment = (source[auth:source.index("\n}", auth) + 2] + "\n"
                     + source[start:source.index("\n#endif", start)] + "\n")

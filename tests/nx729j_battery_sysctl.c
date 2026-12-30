@@ -9,7 +9,7 @@
 struct sysctl_req {
     const void *newptr;
     size_t newlen;
-    int copy_error, old_value;
+    int copy_error, old_value, copyin_error;
 };
 static unsigned uid;
 static unsigned kauth_cred_get(void) { return uid; }
@@ -33,6 +33,7 @@ static int sysctl_handle_int(void *oidp, int *value, int arg, struct sysctl_req 
     if (req->copy_error) return req->copy_error;
     if (req->newptr) {
         assert(!uid && req->newlen == sizeof *value);
+        if (req->copyin_error) return req->copyin_error;
         memcpy(value, req->newptr, sizeof *value);
     }
     return 0;
@@ -70,6 +71,7 @@ static int capture(struct sysctl_req *req, const char *out, size_t size) {
 }
 
 static int (*nx_battery_request)(int);
+static int (*nx_ipcc_claim)(int);
 static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -133,6 +135,87 @@ static void test_start(void) {
         assert(run(&nxbat_start, &write) == (results[i] < 0 ? -results[i] : results[i]));
         assert(write.old_value == 1 && command.starts == (int)i + 1);
     }
+}
+
+static struct {
+    int state, queries, requests, result;
+} ipcc;
+static int claim(int action) {
+    if (!action) { ++ipcc.queries; return ipcc.state; }
+    assert(!uid && action == 1);
+    ++ipcc.requests;
+    if (ipcc.state) return ipcc.state == 2 ? -EALREADY : -EBUSY;
+    if (!ipcc.result) ipcc.state = 2;
+    else if (ipcc.result == -EIO) ipcc.state = 3;
+    return ipcc.result;
+}
+
+static void test_ipcc(void) {
+    const int starts = command.starts, queries = command.queries, copies = command.copies;
+    assert(nxipcc_claim.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxipcc_claim.format, "I"));
+    int value = 1;
+    struct sysctl_req read = {0}, write = {.newptr = &value, .newlen = sizeof value};
+    uid = 0;
+    assert(run(&nxipcc_claim, &read) == ENOTSUP && run(&nxipcc_claim, &write) == ENOTSUP);
+    nx_ipcc_claim = claim;
+    uid = 501;
+    assert(run(&nxipcc_claim, &write) == EPERM);
+    uid = 0;
+    const size_t sizes[] = {0, 1, sizeof value - 1, sizeof value + 1, (size_t)-1};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        write.newlen = sizes[i];
+        assert(run(&nxipcc_claim, &write) == EINVAL);
+    }
+    assert(!ipcc.queries && !ipcc.requests && copies == command.copies);
+    write.newlen = sizeof value;
+    uid = 501;
+    for (int state = 0; state <= 3; ++state) {
+        ipcc.state = state;
+        assert(run(&nxipcc_claim, &read) == 0 && read.old_value == state);
+        assert(ipcc.queries == state + 1 && !ipcc.requests);
+    }
+    uid = 0;
+    // A corrupt cached state must never reach copyout or the action.
+    ipcc.state = 4;
+    assert(run(&nxipcc_claim, &read) == EIO);
+    ipcc.state = -EIO;
+    assert(run(&nxipcc_claim, &write) == EIO && command.copies == copies + 4);
+    // The cached "claiming" state equals the command value. An incomplete
+    // user copy must never be interpreted as permission to request it.
+    ipcc.state = 1;
+    read.copy_error = EFAULT;
+    assert(run(&nxipcc_claim, &read) == EFAULT);
+    read.copy_error = 0;
+    write.copy_error = ENOMEM;
+    assert(run(&nxipcc_claim, &write) == ENOMEM);
+    write.copy_error = 0;
+    write.copyin_error = EFAULT;
+    assert(run(&nxipcc_claim, &write) == EFAULT);
+    write.copyin_error = 0;
+    const int invalid[] = {INT_MIN, -1, 0, 2, 3, INT_MAX};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        value = invalid[i];
+        assert(run(&nxipcc_claim, &write) == EINVAL);
+    }
+    assert(!ipcc.requests);
+    value = 1;
+    assert(run(&nxipcc_claim, &write) == EBUSY && write.old_value == 1);
+    ipcc.state = 0;
+    const int results[] = {-EBUSY, ENOTSUP, -EAGAIN, 0};
+    for (size_t i = 0; i < sizeof results / sizeof *results; ++i) {
+        ipcc.result = results[i];
+        assert(run(&nxipcc_claim, &write) == (results[i] < 0 ? -results[i] : results[i]));
+        assert(!write.old_value && ipcc.requests == (int)i + 2);
+    }
+    assert(run(&nxipcc_claim, &read) == 0 && read.old_value == 2);
+    assert(run(&nxipcc_claim, &write) == EALREADY && write.old_value == 2);
+    ipcc.state = 0;
+    ipcc.result = -EIO;
+    assert(run(&nxipcc_claim, &write) == EIO);
+    assert(run(&nxipcc_claim, &read) == 0 && read.old_value == 3);
+    assert(run(&nxipcc_claim, &write) == EBUSY && write.old_value == 3);
+    assert(ipcc.requests == 8 && command.starts == starts && command.queries == queries);
 }
 
 static unsigned source_reads, source_writes;
@@ -209,6 +292,7 @@ static void test_previous(void) {
 
 int main(void) {
     test_start();
+    test_ipcc();
     test_publish();
     test_previous();
     return 0;

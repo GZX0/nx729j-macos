@@ -292,6 +292,8 @@ void reset() {
     nxSmp2pPaused = nxClientPending = false;
     nxRscHandoff = {};
     nxIpccOwned = nxIpccExpected = 0;
+    nxIpccTrial = 0;
+    nxIpccTrialMode = UINT32_MAX;
     nxIpccInherited = UINT32_MAX;
     nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
     slotFault=slotAt=slotPasses=writesAtChange=0;
@@ -361,6 +363,22 @@ void onlineMailbox() {
     };
     const uint32_t event=qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS,QCOM_IPCC_SIGNAL_SMP2P);
     const unsigned modes[]={0,1,0x21,0x20,0x80000101};
+    for (unsigned fault=0;fault<6;++fault) {
+        prepare(0x20);
+        installed=2;
+        callbacks[1]=ipccIrq;
+        nxIpccAttached=true;
+        nxIpccTrialMode=0x20;
+        nxIpccTrial=2;
+        if (fault==1) ipccCfg=0x21;
+        if (fault==2) nxIpccAttached=false;
+        if (fault==3) {routeErrorId=261; routeErrorBits=4;}
+        if (fault==4) nxRscHandoff={};
+        if (fault==5) ipccId=event;
+        assert(attachIrqs()==!fault && !cfgWrites && !ipccClears);
+        if (!fault) assert(attaches==2 && unmasked==7 && nxIpccOwned && recvReads==1);
+        else assert(!unmasked && !nxIpccOwned && !enables && recvReads==unsigned(fault==5));
+    }
     for (auto cfg:modes) {
         prepare(cfg);
         assert(attachIrqs() && cfgWrites==(cfg&1) && recvReads==1 && !ipccClears && enables==3);

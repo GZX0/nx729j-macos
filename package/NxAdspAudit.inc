@@ -130,7 +130,11 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     }, d);
     unmap(obs);
     const char *ack = "";
-    if (gate == 1 && d.version && !((first.unknown() | first.conflict()) & 2u)) {
+    // The normal conflict mask still counts our reserved handler. Distinguish
+    // this one owner only with the complete masked route and a live claim.
+    const bool held = gate == 1 && d.version && nxIpccPrimed() && nxIpccAttached &&
+                      gIpcc.va && first.matches(2, 2);
+    if (gate == 1 && d.version && (held || !((first.unknown() | first.conflict()) & 2u))) {
         const int rc = nxIpccPreflight(ready);
         if (rc == -EBUSY) return rc;
         ack = !rc ? " ipcc_ack=explicit" : rc == -ENOTSUP ? " ipcc_ack=read" : " ipcc_ack=na";
@@ -139,10 +143,10 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     if (!d.version) return state == nx_wcn::Drv2State::Changed ? -EBUSY : -EIO;
     const int n = snprintf(text, size,
         "ADSP rsc=%02x ipcc=%02x wdog=%02x conflict=%x unknown=%x pdc6=unchecked "
-        "drv2=%d issues=%x irq=%x/%x wait=%x/%x/%x commands=%u xo=unknown%s applied=0",
+        "drv2=%d issues=%x irq=%x/%x wait=%x/%x/%x commands=%u xo=unknown%s%s applied=0",
         last.flags[0], last.flags[1], last.flags[2], last.conflict(), last.unknown(),
         int(state), d.issues, d.irqEnable, d.irqStatus, d.tcs[0].wait, d.tcs[1].wait, d.tcs[2].wait,
-        unsigned(d.config >> 27), ack);
+        unsigned(d.config >> 27), ack, held ? " ipcc_held=1" : "");
     return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
 }
 

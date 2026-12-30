@@ -44,6 +44,7 @@ static bool nxAuditAwake() {
 }
 extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *);
 extern "C" int nx_battery_request(int);
+extern "C" int nx_ipcc_claim(int);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -329,7 +330,12 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
     return spiError ? -EIO : 0;
 }
 
+// Optional early APSS-only claim. Its cached state reports the result of
+// that transaction, not the current IRQ status. Every later use rechecks.
+uint32_t nxIpccTrial, nxIpccTrialMode = UINT32_MAX;
+bool nxIpccPrimed() {return __atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE) == 2;}
 int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
+    if (!attached && nxIpccPrimed()) {attached = 2; masked = 2;}
     nx_adsp::IrqSurvey first{}, last{};
     if (!nxScanIrqs(first, nxAuditAwake) || !first.matches(attached, masked)) return -EBUSY;
     NxPdcSample route{};
@@ -1200,6 +1206,7 @@ void pumpSends() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxIpccCandidate(uint32_t &mode) {
     if (!nxIpccStable(mode)) return false;
+    if (nxIpccPrimed() && (mode != nxIpccTrialMode || (mode & QCOM_IPCC_CLEAR_ON_RECV_RD))) return false;
     if (!nxRscHandoff.version) return !(mode & QCOM_IPCC_CLEAR_ON_RECV_RD);
     return mode == nxIpccInherited;
 }
@@ -1255,8 +1262,10 @@ bool attachIrqs() {
     const Line lines[] = {{32 + kSpiIpcc,2,ipccIrq,&nxIpccAttached},
                           {32 + kSpiRsc,1,rscIrq,&nxRscAttached},
                           {Pin::intid,4,nxWatchdogIrq,&nxWdogAttached}};
-    unsigned held = 0;
+    unsigned held = nxIpccPrimed() ? 2u : 0u;
+    if (held && (!nxIpccAttached || !nxRscHandoff.version)) {fail(StDoorbells,-EBUSY); return false;}
     for (const auto &line : lines) {
+        if (line.bit & held) continue;
         if (!nxDoorbellsAvailable()) return false;
         if (const int rc = nxCheckIrqs(held, nullptr, held)) {fail(StDoorbells,rc); return false;}
         if (const int rc = armcpu_nx_adsp_reserve(line.id,line.handler)) {
@@ -1832,7 +1841,12 @@ void adspThread(void *, wait_result_t) {
     // asynchronous fatal notification, or a failed proxy handover.
     struct StopOnExit { ~StopOnExit() {nxStop();} } stopOnExit;
 #endif
-    if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) || !mapWindow(gIpcc, kIpcc, 0x1000) ||
+    if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) ||
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        (nxIpccPrimed() ? (!nxIpccAttached || !gIpcc.va) : !mapWindow(gIpcc, kIpcc, 0x1000)) ||
+#else
+        !mapWindow(gIpcc, kIpcc, 0x1000) ||
+#endif
         !mapWindow(gAoss, kAoss, 0x1000) || !mapWindow(gRsc, kRscDrv, 0x10000)) {
         fail(StMapped, -12);
         return;
@@ -2041,6 +2055,59 @@ static int launchAdsp(unsigned mode, bool clients) {
 // creating the ADSP thread fails.
 static unsigned nxOnlineState;
 #include "NxAdspAudit.inc"
+// A separate administrator action can prepare the APSS mailbox with DSP
+// off, even if PDC6 is not yet usable. Do not enable the GIC line, access
+// RECV_ID, change RX masks, ring a peer or take the Wi-Fi power handoff.
+// After registration, keep the mapping and the exclusive reservation even
+// on failure. A failed postcondition is terminal until reboot.
+extern "C" int nx_ipcc_claim(int request) {
+    if (!request) return int(__atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE));
+    if (request != 1) return -EINVAL;
+    NxAuditLease guard;
+    unsigned gate = 0;
+    if (const int rc = nxAuditGate(guard, gate)) return rc;
+    if (gate != 1) return -ENOTSUP;
+    if (__atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE) || nxIpccAttached || gIpcc.va) return -EALREADY;
+    // Serialize with the one-shot DSP start before any writable mapping.
+    unsigned armed = 1;
+    if (!__atomic_compare_exchange_n(&nxOnlineState, &armed, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -EBUSY;
+    __atomic_store_n(&nxIpccTrial, 1u, __ATOMIC_RELEASE);
+    auto finish = [](int rc) {
+        const bool quarantine = rc && nxIpccAttached;
+        if (rc && !nxIpccAttached) unmap(gIpcc);
+        __atomic_store_n(&nxIpccTrial, rc ? (quarantine ? 3u : 0u) : 2u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, quarantine ? 4u : 1u, __ATOMIC_RELEASE);
+        return rc;
+    };
+    const auto ready = []() {
+        return nxAuditStillReady(2) && !nxBlocked() && !nxWatchdog.tripped();
+    };
+    nx_adsp::IrqSurvey before{}, check{};
+    if (!nxScanIrqs(before, ready) || !before.clear()) return finish(-EBUSY);
+    uint32_t cfg = UINT32_MAX;
+    if (const int rc = nxIpccPreflight(ready, &cfg)) return finish(rc);
+    if (!ready() || !mapWindow(gIpcc, kIpcc, 0x1000)) return finish(-EIO);
+    uint32_t mode;
+    if (!ready() || !nxIpccStable(mode) || mode != cfg ||
+        !nxScanIrqs(check, ready) || !before.same(check)) return finish(-EBUSY);
+    if (const int rc = armcpu_nx_adsp_reserve(32 + kSpiIpcc, ipccIrq)) return finish(rc);
+    nxIpccAttached = true;
+    auto held = [&](uint32_t expected) {
+        nx_adsp::IrqSurvey s{};
+        return nxScanIrqs(s, ready) && s.matches(2, 2) &&
+               s.flags[0] == before.flags[0] && s.routes[0] == before.routes[0] &&
+               s.flags[2] == before.flags[2] && s.routes[2] == before.routes[2] &&
+               nxIpccStable(mode) && mode == expected && ready();
+    };
+    if (!held(cfg) || !held(cfg)) return finish(-EBUSY);
+    const uint32_t explicitMode = cfg & ~QCOM_IPCC_CLEAR_ON_RECV_RD;
+    if (explicitMode != cfg) wr(gIpcc, QCOM_IPCC_CONFIG, explicitMode);
+    if (!held(explicitMode) || !held(explicitMode)) return finish(-EIO);
+    nxIpccTrialMode = explicitMode;
+    return finish(0);
+}
+
 extern "C" int nx_battery_request(int start) {
     if (!start) return int(__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE));
     if (start != 1) return -EINVAL;
@@ -2073,15 +2140,15 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return irq;
     }
-    // Pin the complete bootloader configuration before sealing WLAN.
-    // Only the worker with all three GIC routes reserved can change it.
+    // Pin the complete current configuration before sealing WLAN. A
+    // successful standalone claim must still match its saved mode.
     uint32_t inherited = UINT32_MAX;
     const int mailbox = nxIpccPreflight([] {
         return nxAuditAwake() && nx_touch_supply_ready() && !native_adsp_stats[0];
     }, &inherited);
-    if (mailbox) {
+    if (mailbox || (nxIpccPrimed() && inherited != nxIpccTrialMode)) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
-        return mailbox;
+        return mailbox ? mailbox : -EBUSY;
     }
     if (!nxAuditAwake() || !nx_touch_supply_ready()) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);

@@ -60,6 +60,8 @@ static unsigned pdcReads, flipAt;
 static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
 static uint32_t ipccConfig;
 static unsigned mailboxReads, mailboxChange;
+static bool nxIpccAttached, pendingOnReserve, refuseReserve, staleConfig;
+static unsigned configWrites, reservations;
 static bool requestDuringAudit;
 static bool mockAttached;
 extern "C" int nx_battery_request(int);
@@ -70,6 +72,7 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route)
     if (requestDuringAudit) assert(nx_battery_request(1) == -EBUSY);
     if (irqFault == id) return -2;
     *flags = mockAttached ? (id == 518 ? 0x73 : 0x63) : 0x60;
+    if (id == 261 && nxIpccAttached) *flags = pendingOnReserve ? 0x65 : 0x61;
     if (irqConflict == id) *flags = 0x60 | 2;
     if (irqConflict == id + 1000) *flags = 0;
     *route = changedAt == auditCalls ? 1u : 0u;
@@ -77,9 +80,11 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route)
 }
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
-    assert(flags == (kIOMapInhibitCache | kIOMapReadOnly));
+    const bool claim = &w == &gIpcc && base == kIpcc && size == 0x1000;
+    assert(flags == (claim ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
     if (++maps == failAt) return false;
-    if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
+    if (claim) w.va = reinterpret_cast<uint8_t *>(&ipccConfig);
+    else if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
     else if (base==kSmem && size==sizeof smem) {
         w.va=reinterpret_cast<uint8_t *>(smem);
         w.map=&socMap;
@@ -220,6 +225,22 @@ QcomRscLayout gLayout;
 QcomRpmhResource gLcx, gLmx;
 static bool blocked;
 bool nxBlocked() { return blocked; }
+extern "C" int nx_ipcc_claim(int);
+void ipccIrq(void *) { abort(); }
+int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
+    assert(id==261 && handler==ipccIrq && !nxIpccAttached && !reservations);
+    ++reservations;
+    assert(nx_ipcc_claim(0)==1 && nx_ipcc_claim(1)==-EBUSY);
+    assert(nx_battery_request(0)==2 && nx_battery_request(1)==-EALREADY);
+    return refuseReserve ? -EBUSY : 0;
+}
+void wr(const Window &w, uint64_t off, uint32_t value) {
+    assert(&w==&gIpcc && w.va==reinterpret_cast<uint8_t *>(&ipccConfig));
+    assert(nxIpccAttached && !pendingOnReserve && reservations==1 && nx_ipcc_claim(0)==1);
+    assert(off==QCOM_IPCC_CONFIG && (ipccConfig&1) && value==(ipccConfig&~1u));
+    ++configWrites;
+    if (!staleConfig) ipccConfig=value;
+}
 bool nxDoorbellsAvailable() { return true; }
 void nxStop() { abort(); }
 struct Image;
@@ -1051,6 +1072,85 @@ static void interruptedAudit() {
     maps=releases=0;
 }
 
+static void standaloneMailbox() {
+    const auto init=[](uint32_t cfg) {
+        // Simulate a fresh boot for every case, including quarantines.
+        nxOnlineState=1;
+        gIpcc={};
+        nxIpccTrial=0;
+        nxIpccTrialMode=UINT32_MAX;
+        nxIpccAttached=pendingOnReserve=refuseReserve=staleConfig=false;
+        failAt=irqConflict=mailboxChange=mailboxReads=configWrites=reservations=0;
+        maps=releases=0;
+        ipccConfig=cfg;
+        pdcVer=0x30000; pdcCfg=4; pdcBank=0; spiCfg=UINT32_MAX;
+    };
+    init(0x21);
+    unsigned calls=auditCalls, pins=pdcReads, spi=spiReads;
+    assert(nx_ipcc_claim(0)==0 && nx_ipcc_claim(2)==-EINVAL);
+    nxAuditBusy=1;
+    assert(nx_ipcc_claim(1)==-EBUSY);
+    nxAuditBusy=0;
+    touchSeen=false;
+    assert(nx_ipcc_claim(1)==-EBUSY);
+    touchSeen=true;
+    assert(!maps && !mailboxReads && auditCalls==calls);
+    for (unsigned fault=0;fault<11;++fault) {
+        init(0x21);
+        if (fault==0) ipccConfig=UINT32_MAX;
+        if (fault==1) mailboxChange=2;
+        if (fault==2) mailboxChange=4;
+        if (fault==3) irqConflict=261;
+        if (fault==4) failAt=1;
+        if (fault==5) failAt=2;
+        if (fault==6) refuseReserve=true;
+        if (fault==7) pendingOnReserve=true;
+        if (fault==8) mailboxChange=8;
+        if (fault==9) staleConfig=true;
+        if (fault==10) mailboxChange=12;
+        assert(nx_ipcc_claim(1)<0 && !nxAuditBusy && !nxIpccPrimed());
+        assert(configWrites==unsigned(fault>=9));
+        if (fault<7) {
+            assert(!gIpcc.va && !nxIpccAttached && !nx_ipcc_claim(0) && nx_battery_request(0)==1);
+            assert(maps==releases+unsigned(failAt!=0));
+        } else {
+            assert(gIpcc.va && nxIpccAttached && nx_ipcc_claim(0)==3 && nx_battery_request(0)==4);
+            assert(nx_ipcc_claim(1)==-EBUSY && nx_battery_request(1)==-EALREADY);
+        }
+    }
+    const uint32_t modes[]={0, 0x20, 1, 0x21, 0x80000101};
+    for (uint32_t cfg:modes) {
+        init(cfg);
+        assert(!nx_ipcc_claim(1) && nxIpccPrimed() && nxIpccAttached && gIpcc.va);
+        assert(reservations==1 && configWrites==(cfg&1) && ipccConfig==(cfg&~1u));
+        assert(nxIpccTrialMode==ipccConfig && nx_battery_request(0)==1 && !nxAuditBusy);
+        calls=auditCalls;
+        const auto reads=mailboxReads;
+        assert(nx_ipcc_claim(0)==2 && nx_ipcc_claim(1)==-EALREADY);
+        assert(calls==auditCalls && reads==mailboxReads && maps==2 && releases==1);
+    }
+    assert(pdcReads==pins && spiReads==spi && !claims && !threads && !routers && !tcsReads);
+    char report[256];
+    assert(nx_adsp_status(report,sizeof report)>0);
+    assert(!strcmp(report,"ADSP rsc=60 ipcc=61 wdog=60 conflict=2 unknown=0 pdc6=unchecked "
+                   "drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16 xo=unknown "
+                   "ipcc_ack=explicit ipcc_held=1 applied=0"));
+    ipccConfig|=1;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report,"ipcc_ack=read ipcc_held=1 "));
+    ipccConfig=UINT32_MAX;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report,"ipcc_ack=na ipcc_held=1 "));
+    ipccConfig=nxIpccTrialMode;
+    assert(nxCheckIrqs(0)==-ENOTSUP && spiReads==spi);
+    pdcVer=0x30200; pdcCfg=14;
+    assert(!nxCheckIrqs(0));
+    pendingOnReserve=true;
+    assert(nxCheckIrqs(0)==-EBUSY);
+    const auto reads=mailboxReads;
+    assert(nx_adsp_status(report,sizeof report)>0 && !strstr(report,"ipcc_") && reads==mailboxReads);
+    init(0);
+    spiCfg=0;
+}
+
 static void onlineProfile() {
     assert(!nx_battery_request(0) && nx_battery_request(1) == -ENOTSUP);
     assert(nx_battery_request(2) == -EINVAL);
@@ -1104,6 +1204,7 @@ static void onlineProfile() {
     auditTests();
     interruptedAudit();
     socTests();
+    standaloneMailbox();
     touchSeen = false;
     assert(nx_battery_request(1) == -EAGAIN && !claims && !maps);
     touchSeen = true;
