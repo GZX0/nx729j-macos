@@ -62,20 +62,31 @@ struct Pdc3 {
 private:
     struct Words {
         uint32_t ver, cfg, bank;
-        bool same(const Words &w) const { return ver==w.ver && cfg==w.cfg && bank==w.bank; }
+        uint32_t spi = UINT32_MAX;
+        bool same(const Words &w) const {
+            return ver==w.ver && cfg==w.cfg && bank==w.bank && spi==w.spi;
+        }
     };
-    template<class Bus> static bool quiet(Bus &b) {
+    template<class Bus> static bool held(Bus &b) {
+        return b.owned() && b.stopped() && b.maskedQuiet(Pdc6::intid);
+    }
+    template<class Bus> static bool quiet(Bus &b, Words &s) {
         uint32_t spi=UINT32_MAX;
-        return b.owned() && b.stopped() && b.maskedQuiet(Pdc6::intid) &&
-               b.readSpi(Pdc6::spiOffset,spi) && Pdc6::spiLevel(spi)==0;
+        // The lease or masked state can change while readSpi is in flight,
+        // including the last check before a write. As in nxReadPdc6, reject
+        // movement anywhere in the shared word during this operation.
+        if (!held(b) || !b.readSpi(Pdc6::spiOffset,spi) || Pdc6::spiLevel(spi)!=0 ||
+            !held(b) || (s.spi!=UINT32_MAX && s.spi!=spi)) return false;
+        s.spi=spi;
+        return true;
     }
     template<class Bus> static bool snapshot(Bus &b, Words &out) {
         for (unsigned pass=0;pass<2;++pass) {
             Words s{};
-            if (!quiet(b) || !b.read(Pdc6::versionOffset,s.ver) || s.ver!=version ||
-                !quiet(b) || !b.read(Pdc6::configOffset,s.cfg) || s.cfg==UINT32_MAX ||
-                !quiet(b) || !b.read(Pdc6::bankOffset,s.bank) || s.bank==UINT32_MAX ||
-                !quiet(b)) return false;
+            if (!quiet(b,s) || !b.read(Pdc6::versionOffset,s.ver) || s.ver!=version ||
+                !quiet(b,s) || !b.read(Pdc6::configOffset,s.cfg) || s.cfg==UINT32_MAX ||
+                !quiet(b,s) || !b.read(Pdc6::bankOffset,s.bank) || s.bank==UINT32_MAX ||
+                !quiet(b,s)) return false;
             if (pass && !s.same(out)) return false;
             out=s;
         }

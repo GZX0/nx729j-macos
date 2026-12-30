@@ -61,6 +61,8 @@ using nx_adsp::Pdc3;
 struct Bank {
     unsigned ver = 0x30000, cfg = 4, bits = 0x81;
     unsigned spi=0x80000002, spiReads=0, spiFlip=0;
+    enum Fault { None, Unreadable, Revoke, Resume, Unmask, Neighbor } spiFault = None;
+    unsigned faultAt = 0, writesAtFault = 0, readsAtFault = 0;
     unsigned reads = 0, writes = 0, checks = 0, change = 0, lost = 0, missed = 0;
     bool phantom = false, running = false, revoked = false, parent = true;
     bool owned() {
@@ -71,6 +73,15 @@ struct Bank {
     bool readSpi(unsigned off,uint32_t &v) {
         assert(!revoked && !running && parent && off==0x3c);
         if (++spiReads==spiFlip) spi^=0x40;
+        if (spiReads==faultAt) {
+            writesAtFault=writes;
+            readsAtFault=reads;
+            if (spiFault==Unreadable) return false;
+            if (spiFault==Revoke) revoked=true;
+            if (spiFault==Resume) running=true;
+            if (spiFault==Unmask) parent=false;
+            if (spiFault==Neighbor) spi^=0x80;
+        }
         v=spi;
         return true;
     }
@@ -101,9 +112,26 @@ void sharedBank() {
     assert(c.arm(good) == Pdc3::Armed && good.bits == 0xc1 && good.cfg == 6);
     const unsigned armChecks = good.checks, armReads = good.reads, armSpi = good.spiReads;
     good.bits ^= 0x80000002; // another pin changes between leases
+    good.spi ^= 0x80;
     assert(c.release(good) == Pdc3::Off && good.cfg == 4 && good.bits == 0x80000083);
     assert(good.writes == 4);
-    assert(good.spi==0x80000002);
+    assert(good.spi==0x80000082);
+    // A read can complete after a lease or the parent's quiet state is
+    // lost. Include the final SPI read before each write and return.
+    constexpr Bank::Fault faults[]={Bank::Unreadable,Bank::Revoke,Bank::Resume,Bank::Unmask,Bank::Neighbor};
+    for (auto fault: faults) {
+        for (unsigned n=1;n<=good.spiReads;++n) {
+            if (fault==Bank::Neighbor && (n==1 || n==armSpi+1)) continue;
+            Bank b{};
+            b.faultAt=n;
+            b.spiFault=fault;
+            c={};
+            if (n<=armSpi) assert(c.arm(b)!=Pdc3::Armed);
+            else assert(c.arm(b)==Pdc3::Armed && c.release(b)==Pdc3::Uncertain);
+            assert(b.writes==b.writesAtFault);
+            if (fault!=Bank::Neighbor) assert(b.reads==b.readsAtFault && b.spiReads==n);
+        }
+    }
     for (unsigned i=0;i<11;++i) {
         Bank b{};
         if (i == 0) b.ver = 0x30200;
