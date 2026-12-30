@@ -4,27 +4,34 @@
 // native_buttons_stats: [0] 4 waiting for all keys up, 5 polling, -10..-14
 // failed. [2] valid samples delivered, [3] raw mask, [4,5] APIDs, [6] read
 // failures, [8] last error. IRQ-related fields [1,7,9] remain zero.
+#include "NxUsbObserver.h"
 extern "C" int nx_keys_sample(unsigned mask, bool valid);
 
 namespace nxbuttons {
+static bool mapKeys(Window &window, uint64_t base, uint64_t size) {
+    // Use the same complete aperture check as the other SPMI readers.
+    // run() owns partial mappings, including a map with no valid address.
+    return mapWindow(window, base, size) && nx_usb::covers(window, size);
+}
 static bool prepare() {
     gArb.ee = 0;
-    if (!mapWindow(gCore, kCore, 0x3000)) { fail(11, -12); return false; }
+    if (!mapKeys(gCore, kCore, 0x3000)) { fail(11, -12); return false; }
     const uint32_t ver = gCore.va[0];
     if (ver < BR_VERSION_V7_MIN || ver >= BR_VERSION_V8_MIN) { fail(12, -19); return false; }
     gApids = gCore.va[BR_FEATURES / 4] & BR_FEATURES_APIDS_MASK;
     // The APID map starts at 0x2000. Only 0x1000 bytes remain in core.
     if (!gApids || gApids > (0x3000u - BR_APID_MAP) / 4) { fail(12, -22); return false; }
-    if (!mapWindow(gCnfg, kCnfg, 0x4000)) { fail(11, -12); return false; }
+    if (!mapKeys(gCnfg, kCnfg, 0x4000)) { fail(11, -12); return false; }
     gArb.core = gCore.va;
     gArb.cnfg = gCnfg.va;
     gPon = findApid(kPonPpid);
     gGpio = findApid(kGpioPpid);
     native_buttons_stats[4] = gPon;
     native_buttons_stats[5] = gGpio;
-    if (gPon < 0 || gGpio < 0 || gGpio == gPon) { fail(13, -2); return false; }
+    if (gPon < 0 || gGpio < 0 || gGpio == gPon ||
+        unsigned(gPon) >= gApids || unsigned(gGpio) >= gApids) { fail(13, -2); return false; }
     const uint64_t bytes = (uint64_t(BR_OBS_APID_STRIDE) * gApids + 0xfff) & ~0xfffull;
-    if (!mapWindow(gObs, kObsrvr, bytes)) { fail(11, -12); return false; }
+    if (!mapKeys(gObs, kObsrvr, bytes)) { fail(11, -12); return false; }
     return true;
 }
 
@@ -54,7 +61,7 @@ static void poll() {
             if (rc == 1) pending = gGpio;
         }
         if (rc) {
-            native_buttons_stats[6] = native_buttons_stats[6] + 1;
+            native_buttons_stats[6] = int32_t(uint32_t(native_buttons_stats[6]) + 1u);
             native_buttons_stats[8] = rc;
             nx_keys_sample(0, false);
             if (++errors == 8) { fail(14, rc); return; }
@@ -72,7 +79,7 @@ static void poll() {
             armed = true;
             native_buttons_stats[0] = 5;
         }
-        native_buttons_stats[2] = native_buttons_stats[2] + 1;
+        native_buttons_stats[2] = int32_t(uint32_t(native_buttons_stats[2]) + 1u);
         rc = nx_keys_sample(mask, true);
         if (rc) native_buttons_stats[8] = rc;
     }

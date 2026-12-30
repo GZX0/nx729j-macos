@@ -36,7 +36,7 @@ using thread_t = void *;
 using wait_result_t = int;
 enum {kIOMapAnywhere=1,kIOMapInhibitCache=2,KERN_SUCCESS=0};
 static unsigned reads, threads, reports;
-struct IOMemoryMap { uintptr_t getVirtualAddress(); void release(); };
+struct IOMemoryMap { uintptr_t getVirtualAddress(); uint64_t getLength() const {return 0;} void release(); };
 struct IODeviceMemory {
     static IODeviceMemory *withRange(uint64_t, uint64_t) { assert(false); return nullptr; }
     IOMemoryMap *map(unsigned) { return nullptr; }

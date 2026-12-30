@@ -13,12 +13,17 @@ static br_arbiter gArb;
 static int gPon, gGpio;
 static uint32_t gApids;
 static unsigned buttons, touch, threads, maps, live, failMap, ticks, delivered, terminated;
-static bool missing, threadFail;
+static bool missing, threadFail, badApid;
+static unsigned badMap, badKind;
 static uint32_t core[0x3000 / 4], cnfg[0x4000 / 4], obs[0x8000 / 4];
-struct Mapping { void release() { assert(live); --live; } };
+struct Mapping {
+    uint64_t size;
+    uint64_t getLength() const {return size;}
+    void release() { assert(live); --live; }
+};
 struct Window { Mapping *map; volatile uint32_t *va; };
 static Window gCore, gCnfg, gObs;
-static Mapping mapping;
+static Mapping mapping[3];
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
 
 static bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -27,14 +32,21 @@ static bool mapWindow(Window &w, uint64_t base, uint64_t size) {
     else if (maps == 2) { assert(base == kCnfg && size == sizeof cnfg); w.va = cnfg; }
     else { assert(maps == 3 && base == kObsrvr && size == sizeof obs); w.va = obs; }
     if (maps == failMap) { w.va = nullptr; return false; }
-    w.map = &mapping;
+    w.map = &mapping[maps-1];
+    w.map->size = size;
+    if (badMap == maps) {
+        if (badKind==0) --w.map->size;
+        if (badKind==1) w.va=nullptr;
+        if (badKind==2) w.va=reinterpret_cast<uint32_t *>(uintptr_t(w.va)+1u);
+        if (badKind==3) w.va=reinterpret_cast<uint32_t *>(UINTPTR_MAX-3u);
+    }
     ++live;
     return true;
 }
 static int findApid(uint32_t ppid) {
     assert(gArb.core == core && gArb.cnfg == cnfg && gArb.ee == 0 && gApids == 1024);
     assert(ppid == kPonPpid || ppid == kGpioPpid);
-    return ppid == kPonPpid ? 0 : (missing ? -1 : 1023);
+    return ppid == kPonPpid ? 0 : (missing ? -1 : badApid ? 1024 : 1023);
 }
 static void fail(int stage, int rc) { native_buttons_stats[0] = -stage; native_buttons_stats[8] = rc; }
 static bool PE_parse_boot_argn(const char *arg, unsigned *out, size_t len) {
@@ -99,7 +111,8 @@ static void reset() {
     assert(!live && !gCore.va && !gCnfg.va && !gObs.va);
     for (auto &s : native_buttons_stats) s = 0;
     threads = maps = failMap = ticks = delivered = terminated = 0;
-    missing = threadFail = false;
+    missing = threadFail = badApid = false;
+    badMap = badKind = 0;
     buttons = touch = 2;
     core[0] = BR_VERSION_V7_MIN;
     core[BR_FEATURES / 4] = 1024;
@@ -118,6 +131,10 @@ int main() {
     for (unsigned i = 1; i <= 3; ++i) {
         reset(); failMap = i; nx_buttons_begin();
         assert(maps == i && native_buttons_stats[0] == -11 && terminated == 1);
+        for (unsigned k = 0; k < 4; ++k) {
+            reset(); badMap=i; badKind=k; nx_buttons_begin();
+            assert(maps==i && !ticks && !live && native_buttons_stats[0]==-11 && terminated==1);
+        }
     }
     for (unsigned i = 0; i < 4; ++i) {
         reset();
@@ -128,6 +145,11 @@ int main() {
     }
     reset(); missing = true; nx_buttons_begin();
     assert(maps == 2 && !ticks && native_buttons_stats[0] == -13);
+    reset(); badApid = true; nx_buttons_begin();
+    assert(maps == 2 && !ticks && !live && native_buttons_stats[0] == -13);
+    reset(); native_buttons_stats[2]=INT32_MAX; native_buttons_stats[6]=-1;
+    nx_buttons_begin();
+    assert(uint32_t(native_buttons_stats[2])==uint32_t(INT32_MAX)+count && native_buttons_stats[6]==16);
     reset(); nx_buttons_begin(); nx_buttons_begin();
     assert(threads == 1 && terminated == 1 && maps == 3 && !live && ticks == count + 19 && delivered == ticks - 2);
     assert(native_buttons_stats[0] == -14 && native_buttons_stats[2] == int(count));
