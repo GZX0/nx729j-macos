@@ -32,7 +32,7 @@ define void @test_{name}(ptr %src, ptr %dst, {declaration}ptr %params, i32 %x, i
   %p = addrspacecast ptr %params to ptr addrspace(2)
   %one = insertelement <2 x i32> poison, i32 %x, i32 0
   %gid = insertelement <2 x i32> %one, i32 %y, i32 1
-  call void @nx729j_rotate_{name}(ptr addrspace(1) %s, ptr addrspace(1) %d,
+  call void @nx729j_rotate_{"u8" if convert else name}(ptr addrspace(1) %s, ptr addrspace(1) %d,
                                  {argument}ptr addrspace(2) %p, <2 x i32> %gid)
   ret void
 }}

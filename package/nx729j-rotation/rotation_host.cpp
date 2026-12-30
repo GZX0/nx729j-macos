@@ -13,14 +13,14 @@
 #endif
 
 extern "C" void test_bgra(const void *, void *, const uint32_t *, uint32_t, uint32_t);
-extern "C" void test_convert(const void *, void *, const uint32_t *, const uint32_t *, uint32_t, uint32_t);
+extern "C" void test_convert(const void *, void *, const uint8_t *, const uint32_t *, uint32_t, uint32_t);
 
 namespace {
 constexpr unsigned W = nxland::panelW, H = nxland::panelH, pad = 32;
 constexpr uint32_t sentinel = 0x5ad3e1c7;
 alignas(64) uint32_t output[(W + 17) * (H + 8) + 2 * pad], reference[(W + 17) * (H + 8) + 2 * pad];
 alignas(64) uint32_t source[(H * 2 + 16) * W];
-uint32_t lut[65536];
+uint8_t lut[65536];
 uint8_t cpuLut[32768];
 
 void makeTable(bool encoded) {

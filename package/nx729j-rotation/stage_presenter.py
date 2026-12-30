@@ -27,16 +27,22 @@ def stage(directory):
         if hashlib.sha256(data).hexdigest() != sha:
             raise ValueError("wrong AdrenoMetal revision for " + name)
         inputs[name] = data.decode("utf-8")
-    # The pinned shader and the two new kernels have identical argument ABI.
-    # Reuse the existing metadata nodes without changing the original functions.
+    # Keep the upstream 32-bit table for non-rotated frames. Rotation uses a
+    # separate uchar table and entry point so a stale library cannot mix ABIs.
     ir = inputs["shaders/scanout_convert.ll"]
     extra = (HERE / "scanout_rotate.ll").read_text(encoding="ascii")
     functions = extra[extra.index("define void @"):extra.index("attributes #0")]
     ir = change(ir, "attributes #0", functions + "attributes #0")
     ir = change(ir, "!air.kernel = !{!9, !22}", "!air.kernel = !{!9, !22, !26, !27}")
-    ir += "\n!26 = !{ptr @nx729j_rotate_convert, !10, !11}\n!27 = !{ptr @nx729j_rotate_bgra, !10, !23}\n"
+    table = next(line for line in extra.splitlines() if line.startswith("!14 = "))
+    if '!"uchar"' not in table or table.count('size", i32 1,') != 2:
+        raise ValueError("expected one-byte LUT metadata")
+    ir += "\n!26 = !{ptr @nx729j_rotate_u8, !10, !28}\n!27 = !{ptr @nx729j_rotate_bgra, !10, !23}\n"
+    ir += "!28 = !{!12, !13, !29, !15, !16}\n" + change(table, "!14 = ", "!29 = ") + "\n"
     presenter = inputs["GpuScanoutPresenter.h"]
     presenter = change(presenter, '#include <atomic>', '#include <atomic>\n#include "RotationLayout.h"')
+    setup = "    bool ready() const { return target_ != nil; }"
+    presenter = change(presenter, setup, setup + "\n    void prepareRotation() { nxPrepare(); }")
     start = "    Result present(const Frame &frame) {\n        if (!ready()) return kBadScanout;"
     presenter = change(presenter, start, start + """
         if (scanout_.width == 1116 && scanout_.height == 2480 &&
@@ -44,6 +50,34 @@ def stage(directory):
             return nxRotate(frame);""")
     presenter = change(presenter, "private:\n", 'private:\n#include "NativeRotation.inc"\n')
     client = inputs["GpuScanoutClient.h"]
+    # The source and target buffers are imports over memory owned by the
+    # transport. Release the ARC references before returning those mappings.
+    # A second open cannot silently replace a live transport or leak a queue.
+    client = change(client, "class Client {\npublic:", """class Client {
+public:
+    Client() = default;
+    Client(const Client &) = delete;
+    Client &operator=(const Client &) = delete;
+    ~Client() { delete presenter_; }""")
+    client = change(client, "        transport_ = transport;", """        if (presenter_ || !device || !stats ||
+            !transport.call || !transport.mapScanout) return false;
+        transport_ = transport;""")
+    client = change(client, "if (!presenter_->ready()) return fail(3, 0);", """if (!presenter_ || !presenter_->ready()) {
+            delete presenter_;
+            presenter_ = nullptr;
+            return fail(3, 0);
+        }""")
+    client = change(client, "        NGPWait wait = {timeoutMs};", """        if (!presenter_) return false;
+        NGPWait wait = {timeoutMs};""")
+    client = change(client, "        stats_->step = 4;",
+                    "        presenter_->prepareRotation();\n        stats_->step = 4;")
+    client = change(client, "mode.stride < mode.width * 4 || mode.bytes < mode.stride * mode.height",
+                    """mode.width > UINT32_MAX || mode.height > UINT32_MAX ||
+            mode.stride < mode.width * 4 || mode.height > mode.bytes / mode.stride""")
+    client = change(client, "if (status || !address || length < mode.bytes)", """if (status || !address ||
+            (page != 4096 && page != 16384) || mode.bytes > UINT64_MAX - (page - 1) ||
+            (address & (page - 1)) || length < ((mode.bytes + page - 1) & ~(page - 1)) ||
+            address > UINT64_MAX - ((mode.bytes + page - 1) & ~(page - 1)))""")
     orig = "        const gpupresent::Result r = presenter_->present("
     client = change(client, orig, """
         // Check the actual mapped length before the transport rounds to pages.
@@ -75,12 +109,31 @@ def stage(directory):
             **{f: (HERE / f).read_text(encoding="ascii") for f in ("NativeRotation.inc", "RotationLayout.h")}}
 
 
+def stage_offscreen(directory):
+    """Stage just the desktop-independent test header and local companions."""
+    bundle = stage(directory)
+    inc = bundle["NativeRotation.inc"]
+    for kind in ("Bgra", "Half"):
+        matcher = "pipeline(nx" + kind
+        if inc.count(matcher) != 2:
+            raise ValueError("unexpected cold or warm pipeline call")
+        inc = inc.replace(matcher, "nxCheckPipeline(nx" + kind)
+    adapter = (HERE / "OffscreenPipeline.inc").read_text(encoding="ascii")
+    return {"GpuScanoutPresenter.h": bundle["GpuScanoutPresenter.h"],
+            "GpuScanoutClient.h": bundle["GpuScanoutClient.h"],
+            "RotationLayout.h": bundle["RotationLayout.h"],
+            "NativeRotation.inc": adapter + "\n" + inc,
+            "presenter_check.mm": (HERE / "presenter_check.mm").read_text(encoding="ascii")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adreno", type=Path)
     parser.add_argument("output", type=Path, help="new scratch directory")
+    parser.add_argument("--offscreen", action="store_true",
+                        help="only the public Metal test fixture, never package this as a plugin")
     args = parser.parse_args()
-    outputs = stage(args.adreno)
+    outputs = (stage_offscreen if args.offscreen else stage)(args.adreno)
     args.output.mkdir(exist_ok=False)
     for name, text in outputs.items():
         path = args.output / name
