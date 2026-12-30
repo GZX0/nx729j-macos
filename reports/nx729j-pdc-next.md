@@ -1,6 +1,26 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
-## 当前结论
+## 下一版的独立测试
+
+2026-12-30，`ab2de2b` 只在本地源码和内存模拟中验证。手机仍运行 `70fd20c`，没有 `kern.nxpdc_pin`。再次通过 SSH 查询得到 `nxipcc_claim=2 nxpdc_parent=2 nxbat_start=4`、`ucsi=offline gen=0` 和 `wifi st=17 err=0`。保持电脑直连即可。现阶段接 Hub 无法验证主机角色。
+
+### 为什么可以单独测这一条线路
+
+[SM8550 的 OS DRV 窗口](https://github.com/torvalds/linux/commit/02f185df7dec9603)从 `0x0b220000` 开始，长 64 KiB。[主线 PDC 驱动](https://github.com/torvalds/linux/blob/d793f5346645/drivers/irqchip/qcom-pdc.c)用 `IRQ_PARAM` 的低 8 位判断哪些引脚是直接 SPI。3.0 版该寄存器位于 `+0x100c`，下一字节给出 GPIO 数。红魔设备树有 143 个映射，USB 用到 17，SM8550 的 GPIO 唤醒表最小编号是 47。47 和 96 是模拟输入，尚未从手机读到。主线没有写第二窗，早期[驱动讨论](https://lore.kernel.org/linux-arm-msm/1573756521-27373-1-git-send-email-ilina@codeaurora.org/)提到固件预配置。不能据此推定本机固件已设置为边沿。
+
+### 下一轮同一次启动可完成的操作
+
+1. 在新版在线配置下确认 IPCC 和 GIC518 手动试验的结果都为 2。若为其他值就停下。只有这个组合允许在 `nxbat_start=4` 时刷新第 7 项。两个旧的动作仍各自独立，读取状态不会触发它们。
+2. 管理员采集 `kern.nxprobe=7` 后读 `kern.nxpdc6`。新格式带 `masked=1 wdog=71`。检查直接 SPI 数、GPIO 数，以及第二窗七个已映射字中返回全 1 的个数。只读范围为 `+04 +1c +3c +40 +44 +4c +58`。不输出其他线路的配置位，也不能从某个邻字可读推断 SPI486 可写。
+3. [SMEM 检查](../package/NxAdspActivity.h)比较 host 2 的 606、613 和 634 项。位图 1、2、4 分别代表睡眠、低功耗岛和 Q6 负载时间戳。还要检查第 443 项的唯一 `slave-kernel` 槽、版本、重启标志及数值。增长、回退、格式错误和非零对端状态会阻止试写。计数不动或项目缺失无法证明停机。正式启动在 Wi-Fi 资源交接前记录基线，直至 DSP 认证前仍会复查。
+4. 只有 `direct=1 type_bits=4 enable_bit=0 veto=0` 且采样过去 0.5 至 30 秒时，才考虑独立的管理员请求 `kern.nxpdc_pin=1`。[实现](../package/NxPdcDirect.inc)会重新核对三条中断、IPCC、共享内存和两个窗口。唯一写入目标为主窗 `0x0b220128`，尝试将高电平 4 改成上升沿 6。禁止改写共享使能字和第二窗，禁止清除待处理中断。读回失败后不重试，不触发 DSP 供电和复位。
+5. [电脑侧只读检查](../scripts/nx729j-live.py)支持 `--hardware pdc-pin`。0 表示未写入，1 正执行，2 读回一致且仍屏蔽，3 写入后结果不确定。之后再刷新第 7 项核对当前值。即使是 2，本次启动仍禁用 DSP，不能当作中断已实际送达。启动流程仍拒绝无法确认的 SPI486。连接 Hub 和显示器要等 ADSP READY、PMIC 通道和 UCSI 读取均通过之后。
+
+### 验证范围
+
+在工作区运行的 177 项驱动和工具回归、3 项 ramdisk 检查、27 项接线及硬件工具测试均通过。另有 4244 条 ADSP 核心 C 断言。SSH 在手机临时目录用 Apple Clang 和 UBSan 复跑 11 组用户态测试，含 226 条 QRTR 检查和 58 个独立 SMEM 读取扰动。尚未构建或加载这一批内核代码。这些测试不操作实际 PDC、UCSI、电源或 USB 控制器。
+
+## 70fd20c 真机结论
 
 2026-12-30，手机运行 `70fd20c` 在线版，SSH 实测接管了 APSS 的中断与确认方式。**GIC 父线改成边沿后，第二段 SPI486 所在的 32 位配置字仍全 1。** 在这次初始状态下，仅配置 GIC 不足以让该字反映边沿。没有验证看门狗事件实际到达，也没有改写 PDC6 或共享 SPI 字。
 

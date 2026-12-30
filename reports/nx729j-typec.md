@@ -1,5 +1,16 @@
 # NX729J 的 USB-C 角色识别
 
+## 待上机的红魔协议修正
+
+2026-12-30，使用用户提供的 HyperOS 4 移植包 `vendor_boot.img` 核对。[模块检查器](../scripts/nx729j_ramdisk.py)现验证 17 个模块的指纹，包括本轮新增的 `ucsi_glink`、`qrtr` 和 `sysmon_subsystem_stats`。这三项的关键字段另有 23 个单独的修改拒绝测试。未在手机加载 Android 模块。
+
+| 本地提交 | 证据与修复 | 仍需上机验证 |
+| --- | --- | --- |
+| `553be24` | A17 的 QRTR 和 [Linux 6.18](https://github.com/gregkh/linux/blob/v6.18.66/net/qrtr/af_qrtr.c)都将流控确认发回原发送端，正文标识原接收端。[QRTR](../package/QcomQrtr.c)原先把确认发到控制端口，可能导致对方停止继续发送。现接收 v1 和线值为 3 的 v2，仍以 v1 发出。 | 确认服务发现和传感器长序列收包。Wi-Fi 使用独立的实现。 |
+| `8a8613b` | A17 的 `ucsi_callback` 对 24 字节通知在偏移 12、16 读取 CCI 和努比亚方向码。旧版把后者按上游 receiver 解释，CC1 和 CC2 均被当成坏包。[新实现](../package/NxUcsi.h)接受 0、1、2，核对 GET 和 ACK 阶段。只用 READ_BUF 确认结果。 | 核实实际 UCSI 版本、响应长度和端口状态。不会根据方向码推断供电、角色或接通 DP。 |
+
+在手机的 ARM64 用户态运行了 GLINK 双端、UCSI、QRTR 和电池模拟。有效完成通知应保留周期供电样本。手动 USB 电压、电流查询与 UCSI 仍互斥。错相通知、插头方向中途改变或连接器变化会使结果失效。手机当前内核仍停在 ADSP 之前，尚未收到真实 UCSI 回包。
+
 ## ADSP 与 UCSI 的通信进度
 
 2026-12-30 已部署 `70fd20c`。通过 SSH 单独接管 IPCC，随后测试保持屏蔽的 GIC518。在父线试验前后都读到 `sink=02 sm=39 misc=ab in11=1 cc_match=1`，电脑直连、CC2 受电。端口的 USB 数据角色仍为未知，DP 未启用。试验后 `nxbat_start=4`，`ucsi=offline gen=0 version=0000`，IOUSB 主机设备数为 0。此阶段没有发起 UCSI GET、打开 USB 主机或要求用户接入 Hub。详见 [中断实测结果](nx729j-pdc-next.md)。
