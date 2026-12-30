@@ -1,5 +1,20 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 中断分步验证版 70fd20c
+
+[构建 52687819266](https://github.com/GZX0/nx729j-macos/actions/runs/52687819266) 已成功。[源码 70fd20c](https://github.com/GZX0/nx729j-macos/commit/70fd20cc8f6b588a84e99ebb3ba9cc913eac8ae4) 包含 100eb67 以后的 7 个提交。macOS 26 构建机运行 14 分 22 秒，沿用 `target=kernel`、`screen_settings=true` 和原安装的 Data 配对。两份镜像位于本机 `ci-52687819266` 目录内。**未刷写，手机最近实测版本为 100eb67。**
+
+| boot_a 镜像 | 用途 | SHA-256 |
+| --- | --- | --- |
+| nx729j-70fd20c-adsp-online.img | 优先实测。进桌面后通过 SSH 分步验证 IPCC 和 GIC518，ADSP 不自动启动 | `43db9ff645afc3615ffdb03d9036afd0161aa730943ea6f8d84e5b63b9de3797` |
+| nx729j-70fd20c-control-center.img | 同内核的日常启动配置，ADSP 关闭 | `38543c0015e056a62cf5dd63651496e51433019e833393c62ed9c65fd5746e02` |
+
+两份均为 71,491,584 字节，低于 96 MiB。各自的两项菜单和 995 字节启动参数与 100eb67 对应版本一致。保留原生横屏 2×、直触、亮度、按键、KeyStore、Wi-Fi 和 SSH。没有重建 Data 或系统卷，也未启用 USB 主机、升压或主动切换角色。系统启动时仍可能正常更新 Data 上的钥匙串文件。
+
+- 在按仓库原始换行格式检出的独立副本上，174 项相关回归测试及 4244 条底层 C 检查通过。加密归档摘要和 GitHub 一致，解密后内核 SHA-256 与构建日志一致，为 `b75b111b890fd178b15c38a64b302e8650c6da73fc58b2d1f6226f25e239acbf`。
+- 在 Mach-O 内核中验证了 57 个函数定义，以及 `kern.nxipcc_claim`、`kern.nxpdc_parent`、`kern.nxbat_start` 的注册表和处理函数。镜像独立回读验证 29 个接口名、引导头、UEFI、DTB、两份 FAT、Data 配对、无线组件、GPU、信任和根卷策略。换入 A740 固件后两份嵌入内核 SHA-256 均为 `9f4a41b5129ef72190ecc46fc360684a8606b0dd070a7dc39e141fb3704b037c`。
+- [两项试验](nx729j-pdc-next.md)均需管理员单独发起。GIC518 试验开始预留后会禁止本次开机继续启动 ADSP。优先验证 IPCC，再决定是否测试 GIC518。只有取得真实的 READY、GLINK、charger_pd 以及 UCSI 新回执后，才可继续判断电量和 Hub 能力。
+
 ## 2026-12-30 手动 ADSP 与日常版 100eb67
 
 [构建 52678896575](https://github.com/GZX0/nx729j-macos/actions/runs/52678896575) 已成功。[内核源码 100eb67](https://github.com/GZX0/nx729j-macos/commit/100eb67c8bb7f559a91988d6f966670c9683ebf9) 合并了自 9def95e 起的 21 个提交。macOS 26 运行机耗时 12 分 56 秒，使用 `target=kernel` 和 `screen_settings=true`。在线版随后写入手机的 `boot_a`，已进入桌面并恢复自动联网与 SSH。ADSP 未启动，UCSI 离线。
@@ -26,7 +41,7 @@ fastboot 自动尝试读取 super 开头时报告 `unknown command`。发送、�
 
 ### 100eb67 之后的本地开发
 
-截至 `e36f46e` 的新内核代码未上传、未构建镜像、未刷机。电脑上 149 项相关回归测试通过。在手机通过普通 SSH 账户用 Apple Clang 21 编译并运行 9 组 ARM64 用户态测试，最后一轮启用 UBSan，均通过，临时目录已删除。范围包括 GLINK、sysctl 权限、GIC、看门狗、资源交接、在线启动检查、USB-C、UCSI 与 PMIC 客户端。测试用内存模拟寄存器及远端服务，未加载新驱动。两项新的管理员操作在 `100eb67` 上均不可用。
+构建 70fd20c 前，电脑上 149 项相关回归测试通过。在手机通过普通 SSH 账户用 Apple Clang 21 编译并运行 9 组 ARM64 用户态测试，最后一轮启用 UBSan，均通过，临时目录已删除。范围包括 GLINK、sysctl 权限、GIC、看门狗、资源交接、在线启动检查、USB-C、UCSI 与 PMIC 客户端。测试用内存模拟寄存器及远端服务，未加载新驱动。两项新的管理员操作在 `100eb67` 上均不可用。
 
 ## 2026-12-30 早期记录，部署 100eb67 之前
 
