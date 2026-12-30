@@ -67,14 +67,15 @@ class DesktopControls(unittest.TestCase):
     def test_ac_bridge(self):
         def function(file, name):
             src = (ROOT / "package" / file).read_text(encoding="utf-8")
-            start = src.index('extern "C" int ' + name + "(int ")
+            start = src.index('extern "C" int ' + name + "(")
             return src[start:src.index("\n}", start)+2]
 
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             (Path(folder) / "nx_ac_impl.inc").write_text(
                 function("ShengPowerPolicy.cpp", "nx_ac_notify").replace("nx_ac_notify(", "deliver(") +
                 '\nstatic auto nx_ac_notify=&deliver;\n' +
-                function("WifiProbe.cpp", "nx_ac_sync"), encoding="utf-8")
+                function("WifiProbe.cpp", "nx_ac_sync") + "\n" +
+                function("WifiProbe.cpp", "nx_power_input_cached"), encoding="utf-8")
             self.compile_run("nx729j_ac_bridge.cpp", extra=("-I", folder))
 
     def test_adc(self):

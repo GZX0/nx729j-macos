@@ -17,6 +17,7 @@ struct Probe {
     int capacity = -1, online = -1;
     int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
     bool connected() const { return channel && channel->up; }
+    bool supplyChanged() const { return changed; }
     nx_alt::Sample alt{};
     nx_alt::Subscription pan{};
     nx_ucsi::Query connector{};
@@ -104,13 +105,18 @@ struct Probe {
             return;
         }
         const int rc = qcom_glink_send(&link, channel, body, sizeof body);
-        if (rc == QcomGlinkOk) phase = phase == NeedCapacity ? WaitCapacity : phase == NeedUsb ? WaitUsb : WaitDetail;
+        if (rc == QcomGlinkOk) {
+            // Only a genuinely new six-GET sequence can clear the marker.
+            // Never reset it on a deferred send or in a receive callback.
+            if (phase == NeedCapacity) changed = false;
+            phase = phase == NeedCapacity ? WaitCapacity : phase == NeedUsb ? WaitUsb : WaitDetail;
+        }
         else if (rc != QcomGlinkAgain) phase = Stopped;
     }
 
 private:
     uint64_t (*altClock)() = nullptr;
-    bool periodic = false;
+    bool periodic = false, changed = false;
     Query detailQuery = Query::Status;
     QcomGlinkChannel *channel = nullptr;
     uint8_t storage[4 * 1024] = {};
@@ -141,6 +147,7 @@ private:
             Notice bell{};
             if (self.connector.receive(data, length, now, &bell)) {
                 const auto &port = self.connector.view;
+                if (bell==Notice::External || bell==Notice::Malformed) self.changed=true;
                 if (bell!=Notice::None) {
                     self.input.invalidate();
                     self.power.invalidate();
@@ -159,6 +166,7 @@ private:
                 self.power.invalidate();
             if (length>=12 && detail::le32(data)==owner && detail::le32(data+8)==7 &&
                 (length==12 || data[12]==0x32)) {
+                self.changed=true;
                 self.alt.withdraw(length==16 && detail::le32(data+4)==2 ? Alt::Change : Alt::Frame);
                 self.input.invalidate();
                 self.connector.cableChanged();

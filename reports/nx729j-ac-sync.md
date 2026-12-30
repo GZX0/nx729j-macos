@@ -26,7 +26,17 @@
 
 [电源策略](../package/ShengPowerPolicy.cpp)在观察通道和映射均释放后向 IOPMrootDomain 发送 `kIOPMSetACAdaptorConnected`，连接时加 `kIOPMSetValue`。这会请求 XNU 更新供电策略。系统接收通知、powerd 刷新和电池菜单显示需分别验证。参见 [XNU 根电源域](https://github.com/apple-oss-distributions/xnu/blob/main/iokit/Kernel/IOPMrootDomain.cpp)。
 
-## 一次 SSH 验证
+## 独立 ADSP 电池模式的插拔处理
+
+本节只适用于将来满足中断和共享资源条件、启动电池服务并允许发布电源的配置。日常配置不调用这条路径。两种配置共享根电源域通知函数，数据来源与时钟各自独立。
+
+1. [PMIC 客户端](../package/NxBatteryProbe.h)依次查询电量、USB 在线状态、电池状态、电压、电流、温度。实际复现过在这六条回复之间收到 USB 变化通知后，旧实现仍可提交整轮数据。现在收到 USB 变化或外部、异常 UCSI 通知时，[周期采样](../package/NxBatterySample.h)会撤回对外读数。单纯电池通知和已匹配的 UCSI 命令完成通知不视为拔线。
+2. 已发出的查询没有事务号，继续接收其回复。只在下一轮完整、未受干扰的读取结束后重新发布。[传输时序](../package/NxBatterySession.h)独立保留，以收完进行中的应答。[工作线程](../package/NxUcsiBridge.inc)取消已经排队但尚未发出的旧连接请求。
+3. [系统电源服务](../package/NxPowerSource.inc)只在两轮不同时间、有效期内且 USB 状态一致时通知 XNU。电池放电时仍可能接有 USB。通知失败等下一轮再确认。服务注册和更新后再读一次缓存，阻止延迟期间已失效的数据进入供电通知。撤销或超时时回到未知状态，不生成一次虚假的拔线。此前已交付给系统的电池数值可能保留到下一次有效更新或原有 30 秒过期时间。
+
+[真实 GLINK 队列的主机测试](../tests/nx729j_battery_sample.cpp)覆盖 5 种消息在 8 个时间点到达，包括最后一次属性回复后、同一轮接收中紧跟插拔通知。另测 UCSI、USB 电流及扩展电源请求排队后发生拔插。[电源服务测试](../tests/nx729j_power_source.cpp)覆盖从电池启动、接电但仍放电、重复采样、通知失败、注册期间数据失效与撤销。
+
+## 日常模式的一次 SSH 验证
 
 新内核启用后，先确认电量充足、Wi-Fi 和 SSH 稳定。经 SSH 在前台以管理员权限运行 [nx729j-ac-sync.sh](../scripts/nx729j-ac-sync.sh)。脚本拒绝参数与已启用 DSP 的电池配置，至多采样 30 次，间隔 2 秒，错误即停，不安装常驻任务。结束前恢复电脑直连并等待至少两次采样，避免系统停留在旧状态。
 

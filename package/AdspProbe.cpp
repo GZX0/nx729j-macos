@@ -972,6 +972,7 @@ void serviceGlink() {
     }
 #if defined(NX729J_ADSP) && NX729J_ADSP
     const auto before = gNxBattery.report.phase;
+    const bool hadCapacity = gNxBattery.report.capacity >= 0;
     gNxBattery.poll(gGlink, false);
     if (!nxWatchdogOK()) return;
 #endif
@@ -981,11 +982,14 @@ void serviceGlink() {
     gNxBattery.poll(gGlink, true);
     if (!nxWatchdogOK()) return;
     const auto &view = gNxBattery.report;
-    if (before != view.phase)
+    // A USB notification during a GET can invalidate the previous
+    // reading without a phase transition. Withdraw it from all readers.
+    const bool changed = before != view.phase || hadCapacity != (view.capacity >= 0);
+    if (changed)
         nxStoreBattery(nx_battery::Reading::capture(view));
     nxPortService();
     if (!nxWatchdogOK()) return;
-    if (before != view.phase) {
+    if (changed) {
         IOLog("NXBAT phase=%u percent=%d usb_online=%d\n", unsigned(view.phase), view.capacity, view.usbOnline);
     }
 #endif

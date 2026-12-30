@@ -9,6 +9,7 @@
 #endif
 
 extern "C" int nx_battery_request(int);
+extern "C" int nx_ac_notify(int);
 extern "C" bool nx_register_battery_class(void);
 
 class NxPowerSource : public IOPMPowerSource {
@@ -44,11 +45,13 @@ private:
 OSDefineMetaClassAndStructors(NxPowerSource, IOPMPowerSource)
 
 // The online sampler is started separately, after Wi-Fi ownership checks.
-// This additional opt-in affects only IOPMPowerSource, never the DSP, charger
-// or radio. There is no automatic restart after teardown in the same boot.
+// This additional opt-in publishes to IOPMPowerSource and the root power
+// domain. There is no automatic restart after teardown in the same boot.
 namespace nx_publish {
 enum : unsigned { Off, Ready, Starting, Live, Withdrawing, Ended };
 static unsigned state;
+static uint64_t confirmed;
+static void cache(uint64_t word) { __atomic_store_n(&confirmed,word,__ATOMIC_RELEASE); }
 static unsigned load() { return __atomic_load_n(&state, __ATOMIC_ACQUIRE); }
 static bool change(unsigned from, unsigned to) {
     return __atomic_compare_exchange_n(&state, &from, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
@@ -61,7 +64,47 @@ static bool eligible() {
     const auto now = nx_battery_copy(&r);
     return r.phase == 6 && r.fresh(now, nx_battery::Reading::maxAgeMs).publishable();
 }
+
+// The daily SCPQ sampler is excluded by the ADSP profile. This path
+// only consumes USB_ONLINE from complete, timed PMIC GET sequences.
+// Never derive external supply from battery current or charging status.
+struct Adapter {
+    int candidate=-1, sent=-1;
+    uint64_t sampled=0;
+    void invalidate() {
+        cache(0);
+        candidate=-1;
+    }
+    void observe(const nx_battery::Reading &r,uint64_t now,bool attached) {
+        constexpr auto limit=nx_battery::Reading::maxAgeMs;
+        if (!r.fresh(now,limit).publishable()) { invalidate(); return; }
+        if (candidate==r.usb && r.sampledMs==sampled) return;
+        const bool agree=attached && candidate==r.usb && r.sampledMs>sampled &&
+                         now>=sampled && now-sampled<limit;
+        candidate=r.usb;
+        sampled=r.sampledMs;
+        if (!agree || (sent!=candidate && nx_ac_notify(candidate))) {
+            cache(0);
+            return;
+        }
+        sent=candidate;
+        cache(sampled <= (UINT64_MAX>>2) ? (sampled<<2) | unsigned(sent+1) : 0);
+    }
+};
 } // namespace nx_publish
+
+// Recheck the live sample even when the publisher is between wakeups.
+// This reads a cached value only. No GLINK traffic or source registration.
+extern "C" int nx_battery_ac_cached(void) {
+    const auto word=__atomic_load_n(&nx_publish::confirmed,__ATOMIC_ACQUIRE);
+    if (!word || nx_publish::load()==nx_publish::Withdrawing) return -1;
+    const int input=int(word&3)-1;
+    nx_battery::Reading r{};
+    const auto now=nx_battery_copy(&r);
+    return r.sampledMs==(word>>2) && r.usb==input && r.fresh(now,nx_battery::Reading::maxAgeMs).publishable() &&
+           __atomic_load_n(&nx_publish::confirmed,__ATOMIC_ACQUIRE)==word &&
+           nx_publish::load()!=nx_publish::Withdrawing ? input : -1;
+}
 
 // PMIC traffic must not wait for service matching or powerd notifications.
 // Start only after two distinct, valid 10 s rounds. If the session stops,
@@ -69,6 +112,7 @@ static bool eligible() {
 static void nxPowerThread(void *manual, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx-battery");
     NxPowerSource *source = nullptr;
+    nx_publish::Adapter adapter{};
     uint64_t last = 0;
     bool seen = false;
     unsigned invalid = 0;
@@ -77,7 +121,8 @@ static void nxPowerThread(void *manual, wait_result_t) {
         if (manual && nx_publish::load() == nx_publish::Withdrawing) break;
         nx_battery::Reading r{};
         const auto now = nx_battery_copy(&r);
-        if (!r.publishable()) {
+        if (!r.fresh(now,nx_battery::Reading::maxAgeMs).publishable()) {
+            adapter.invalidate();
             // Do not create a second service when the cable changes between
             // GETs. Never refresh powerd with an incoherent reading. Drop the
             // service once the last value sent to powerd is 30 s old.
@@ -94,7 +139,7 @@ static void nxPowerThread(void *manual, wait_result_t) {
             seen = false;
         if (seen && r.sampledMs == last) continue;
         last = r.sampledMs;
-        if (!seen) { seen = true; continue; }
+        if (!seen) { seen = true; adapter.observe(r,now,false); continue; }
         if (!source) {
             if (manual && !nx_register_battery_class()) return;
             source = OSTypeAlloc(NxPowerSource);
@@ -112,7 +157,16 @@ static void nxPowerThread(void *manual, wait_result_t) {
             source->apply(r);
             source->registerService();
         } else source->apply(r);
+        // Service matching and updateStatus may sleep. Recheck after
+        // both and never send an old AC edge after withdrawal.
+        nx_battery::Reading check{};
+        const auto checkedAt=nx_battery_copy(&check);
+        if (manual && nx_publish::load()!=nx_publish::Live) break;
+        if (check.sampledMs==last && check.usb==r.usb)
+            adapter.observe(check,checkedAt,true);
+        else adapter.invalidate();
     }
+    adapter.invalidate();
     if (source) {
         source->terminate();
         source->release();

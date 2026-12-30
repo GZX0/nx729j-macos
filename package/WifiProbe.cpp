@@ -2489,8 +2489,12 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
 }
 
 static nx_scpq::InputCache nxInputCache{};
+extern "C" int nx_battery_ac_cached(void) __attribute__((weak_import));
 extern "C" int nx_power_input_cached(void) {
-    return nxInputCache.read(pBootNs() / 1000000);
+    // Daily profile uses SCPQ. With the separate ADSP publisher active
+    // there is no SCPQ sampler and the time base belongs to the DSP client.
+    const int input=nxInputCache.read(pBootNs() / 1000000);
+    return input>=0 || !nx_battery_ac_cached ? input : nx_battery_ac_cached();
 }
 
 // Use only the same EE0 observer aperture as the Type-C reader, after

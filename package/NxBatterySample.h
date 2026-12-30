@@ -18,6 +18,15 @@ struct Sample {
     };
     static constexpr uint64_t discoveryMs = 15000, requestMs = 2000, validityMs = 30000, refreshMs = 10000;
 
+    // A cable notification withdraws all battery data immediately. Keep
+    // the wire schedule private so an in-flight UCSI command can still
+    // drain its reply/ACK without using a battery reading as a timer.
+    uint64_t serviceAge(uint64_t now) const {
+        if (phase!=Complete || published.status<0 || now<published.sampledMs ||
+            now-published.sampledMs>=validityMs) return UINT64_MAX;
+        return now-published.sampledMs;
+    }
+
     bool begin(unsigned adsp, unsigned battery, uint64_t now) {
         if (adsp != 2 || (battery != 1 && battery != 2) || phase != Off) return false;
         periodic = battery == 2;
@@ -48,6 +57,7 @@ struct Sample {
         if (now < last || pd.failed() || probe.phase == Probe::Stopped ||
             (phase != Waiting && (!pmicUp || !ready || pd.outages() != losses))) return stop();
         last = now;
+        if (periodic && probe.supplyChanged()) withdrawn=true;
         if ((published.capacity >= 0 && now - published.sampledMs >= validityMs) ||
             (phase == Complete && published.capacity < 0 && now - since >= validityMs)) {
             phase = Expired;
@@ -116,8 +126,10 @@ struct Sample {
                 since = now;
                 phase = AskDetail;
             } else if (probe.phase == Probe::Done) {
-                // Publish a coherent round. During a refresh the prior view
-                // remains valid until superseded, lost, expired or timed out.
+                // The transport has no transaction ID. Finish the round
+                // even if a USB change made its fields unusable. A new
+                // request alone cannot make the withdrawn data fresh.
+                withdrawn=probe.supplyChanged();
                 if (probe.status < 0 || probe.status > 4 || probe.voltageUv <= 0 ||
                     probe.currentUa == INT32_MIN || probe.temperatureDeciC == INT32_MIN) return stop();
                 published.capacity = probe.capacity;
@@ -139,15 +151,15 @@ struct Sample {
 
 private:
     Phase phase = Off;
-    bool periodic = false;
+    bool periodic = false, withdrawn = false;
     View published{};
     unsigned losses = 0;
     uint64_t last = 0, since = 0, captured = 0;
     View view() const {
-        View result = published;
+        View result = withdrawn ? View{} : published;
         // Don't announce a completed sample or admit a UCSI request
         // while waiting to replace a withdrawn round.
-        result.phase = phase == Complete && published.capacity < 0 ? Waiting : phase;
+        result.phase = phase == Complete && result.capacity < 0 ? Waiting : phase;
         result.maySend = phase == AskCapacity || phase == AskUsb || phase == AskDetail;
         return result;
     }

@@ -14,6 +14,17 @@ static int manualState, classes, cancelAt;
 static bool failLoad, failThread, loseWhenAttaching;
 static uint64_t age;
 static Reading current{};
+static unsigned edges, edgeCalls;
+static int lastInput=-1;
+static bool reject, loseDuringUpdate;
+extern "C" int nx_ac_notify(int input) {
+    assert(input==0 || input==1);
+    ++edgeCalls;
+    if (reject) return -EIO;
+    ++edges;
+    lastInput=input;
+    return 0;
+}
 uint64_t nx_battery_copy(Reading *out) { *out = current; return current.sampledMs + age; }
 extern "C" int nx_battery_request(int start) { assert(!start); return manualState; }
 extern "C" bool nx_register_battery_class() {
@@ -103,7 +114,16 @@ struct IOPMPowerSource {
     void setPSProperty(const OSSymbol *key, OSNumber *n) {
         assert(!strcmp(key->key, "Temperature") && n->value == (ticks == 4 ? 2350u : 2440u));
     }
-    void updateStatus() { assert(ticks == 4 || ticks == 6 || ticks == 9); ++notifications; }
+    void updateStatus() {
+        assert(ticks == 4 || ticks == 6 || ticks == 9);
+        ++notifications;
+        if (loseDuringUpdate) {
+            // Clear the wire sample, but do not rewind the synthetic clock.
+            const auto stamp=current.sampledMs;
+            current={1};
+            current.sampledMs=stamp;
+        }
+    }
     void registerService() { assert(notifications == 1 && ticks == 4); ++registrations; }
     void terminate() {
         assert(ticks == (loseWhenAttaching ? 4 : cancelAt ? cancelAt : stale ? 9 : 10));
@@ -112,7 +132,40 @@ struct IOPMPowerSource {
     void release() { ++releases; }
 };
 #include "NxPowerSource.inc"
+
+static void adapterTests() {
+    nx_publish::Adapter adapter;
+    auto next=[&](int input,uint64_t when,bool attached=true) {
+        // A connected but discharging phone must still report AC.
+        current={6,45,input,2,8800000,-188000,263,when};
+        adapter.observe(current,when,attached);
+        return nx_battery_ac_cached();
+    };
+    assert(next(0,0,false)==-1 && next(0,0)==-1 && !edges);
+    assert(next(0,10000)==0 && edges==1 && lastInput==0);
+    assert(next(0,20000)==0 && edges==1);
+    age=Reading::maxAgeMs; assert(nx_battery_ac_cached()==-1); age=0;
+    current.sampledMs++; assert(nx_battery_ac_cached()==-1);
+    assert(next(1,30000)==-1 && edges==1);
+    reject=true;
+    assert(next(1,40000)==-1 && edges==1 && edgeCalls==2);
+    assert(next(1,40000)==-1 && edgeCalls==2);
+    reject=false;
+    assert(next(1,50000)==1 && edges==2 && lastInput==1);
+    current={1};
+    assert(nx_battery_ac_cached()==-1);
+    adapter.observe(current,51000,true);
+    assert(next(0,60000)==-1 && next(0,90000)==-1 && edges==2);
+    assert(next(0,100000)==0 && edges==3 && lastInput==0);
+    nx_publish::state=nx_publish::Withdrawing;
+    assert(nx_battery_ac_cached()==-1);
+    nx_publish::state=nx_publish::Off;
+    adapter.invalidate();
+    assert(nx_battery_ac_cached()==-1 && edges==3);
+    current={}; edges=edgeCalls=0; lastInput=-1;
+}
 int main() {
+    adapterTests();
     silent = true;
     nx_power_source_start();
     assert(ticks == 120 && !attached && !registrations && !notifications);
@@ -126,11 +179,18 @@ int main() {
     nx_power_source_start();
     assert(ticks == 4 && attached == 1 && !registrations && !notifications);
     assert(withdrawals == 1 && releases == 1 && !classes);
+    assert(!edges && nx_battery_ac_cached()==-1);
     ticks = attached = withdrawals = releases = 0;
     loseWhenAttaching = false;
     nx_power_source_start();
     assert(ticks == 10 && attached == 1 && notifications == 3 && registrations == 1);
     assert(withdrawals == 1 && releases == 1);
+    assert(edges==1 && lastInput==1 && nx_battery_ac_cached()==-1);
+    ticks = attached = notifications = registrations = withdrawals = releases = 0;
+    loseDuringUpdate=true;
+    nx_power_source_start();
+    assert(edges==1 && nx_battery_ac_cached()==-1);
+    loseDuringUpdate=false;
     ticks = attached = notifications = registrations = withdrawals = releases = 0;
     stale = true;
     nx_power_source_start();
@@ -158,6 +218,7 @@ int main() {
     assert(nx_battery_publish(0) == -EALREADY && nx_battery_publish(2) == -EINVAL);
     assert(nx_battery_publish(-1) == 1 && !classes);
     for (unsigned kind = 0; kind < 6; ++kind) {
+        const unsigned prior=edges;
         // Each case starts with a fresh boot. No second worker in a session.
         nx_publish::state = 0;
         ticks = attached = notifications = registrations = withdrawals = releases = classes = 0;
@@ -173,5 +234,6 @@ int main() {
         assert(attached == int(kind >= 3) && withdrawals == attached && releases == attached);
         assert(registrations == int(kind == 3 || kind == 5));
         assert(notifications == (kind == 3 ? 1 : kind == 5 ? 3 : 0));
+        assert(edges==prior+unsigned(kind==3 || kind==5) && nx_battery_ac_cached()==-1);
     }
 }

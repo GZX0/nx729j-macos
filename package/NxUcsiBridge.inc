@@ -271,7 +271,10 @@ static void nxPortService() {
     if (!lock) return;
     const auto now = nxBatteryClock();
     IOLockLock(lock);
-    const bool timely = now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
+    // A cable event can withdraw the battery sample between enqueue
+    // and this worker pass. Existing wire transactions still drain.
+    const bool timely = nxBatteryReading.phase == nx_battery::Sample::Complete &&
+                        now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const bool take = nxPortPending && timely;
     const bool takeInput = nxInputPending && timely;
     const unsigned power = timely ? nxPowerPending : 0;

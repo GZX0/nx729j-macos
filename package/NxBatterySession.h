@@ -130,7 +130,7 @@ struct Session {
         }
         if (requested && !sensors.running() && !burst.view.running() && windowValid(link, now) &&
             !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
-            now - report.sampledMs < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
+            sample.serviceAge(now) < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
             probe.pan.start(now);
         probe.servicePan(link, now);
         return panView();
@@ -146,7 +146,7 @@ struct Session {
         const bool blocked=sensors.running() || burst.view.running() || probe.connector.running() ||
                            probe.input.running() || pan.state==nx_alt::Subscription::Enabling ||
                            pan.waiting || (pan.state==nx_alt::Subscription::Listening && pan.notices!=pan.confirmed);
-        if (requested && (blocked || now-report.sampledMs>=Sample::refreshMs-PowerSensors::budgetMs ||
+        if (requested && (blocked || sample.serviceAge(now)>=Sample::refreshMs-PowerSensors::budgetMs ||
                           !p.start(requested,now))) p.queuedExpired(requested);
         if (blocked && p.running()) p.invalidate();
         probe.servicePower(link,now);
@@ -161,7 +161,7 @@ struct Session {
             return u.view;
         }
         if (requested && (sensors.running() || burst.view.running() || probe.connector.running() || probe.power.running() ||
-                          now - report.sampledMs >= Sample::refreshMs - UsbInput::budgetMs ||
+                          sample.serviceAge(now) >= Sample::refreshMs - UsbInput::budgetMs ||
                           !u.start(now))) u.fail(UsbInput::Link);
         probe.serviceInput(link, now);
         if (!probe.connector.running() && u.view.phase == UsbInput::View::Offline)
@@ -180,7 +180,7 @@ struct Session {
             return c.view.phase == View::Failed ? c.view : View{};
         }
         if (requested && (sensors.running() || burst.view.running() || probe.input.running() || probe.power.running() ||
-                          now - report.sampledMs >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
+                          sample.serviceAge(now) >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
                           !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
@@ -225,12 +225,11 @@ private:
         return windowValid(link, now) && !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
                pan.state != nx_alt::Subscription::Enabling && !pan.waiting &&
                (pan.state != nx_alt::Subscription::Listening || pan.notices == pan.confirmed) &&
-               now - report.sampledMs < Sample::refreshMs - (running ? 0 : nx_qsh::Survey::budgetMs);
+               sample.serviceAge(now) < Sample::refreshMs - (running ? 0 : nx_qsh::Survey::budgetMs);
     }
     bool windowValid(const QcomGlink &link, uint64_t now) const {
-        return report.phase == Sample::Complete && probe.phase == Probe::Done &&
-               probe.connected() && !link.broken && report.status >= 0 && clockMs &&
-               now >= report.sampledMs;
+        return probe.phase == Probe::Done && probe.connected() && !link.broken && clockMs &&
+               sample.serviceAge(now)!=UINT64_MAX;
     }
     void send(const ChargerPd::Packet &packet) {
         if (qcom_qrtr_send_data(router, client, pd.peerNode(), pd.peerPort(), packet.data, packet.length))

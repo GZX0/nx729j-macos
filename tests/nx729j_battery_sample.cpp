@@ -392,13 +392,13 @@ struct Integration : Registry {
         assert(!qcom_qrtr_send_data(&dsp, 21, 1, to, data, N));
         pump();
     }
-    void property(uint8_t id, int32_t value, bool usb = false) {
+    void property(uint8_t id, int32_t value, bool usb = false, bool drain = true) {
         uint8_t packet[24] = {0x0a, 0x80, 0, 0, 1};
         packet[8] = usb ? 0x32 : 0x30;
         packet[12] = id;
         for (unsigned i = 0; i < 4; ++i) packet[16 + i] = uint8_t(uint32_t(value) >> (8 * i));
         assert(!qcom_glink_send(&remote, pmic, packet, sizeof packet));
-        pump();
+        if (drain) pump();
     }
     void complete() {
         property(4, 5099); property(0, 1, true); property(0, 3);
@@ -1445,6 +1445,42 @@ static void inputs() {
     nxInputView={}; nxInputPending=false;
 }
 
+// No manual command from the previous cable may leave the worker queue.
+static void revokedWindow() {
+    mode=3;
+    nxBatteryLock=&guard;
+    for (unsigned kind=0;kind<3;++kind) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPowerView={};
+        nxPanView={}; nxPanPending=nxPortPending=nxInputPending=false;
+        nxPowerPending=0;
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
+        s.notify(initialUp); s.complete(); pump();
+        auto request=[&]() {
+            return kind==0 ? nx_ucsi_submit() : kind==1 ? nx_usb_input_submit() :
+                   nx_power_sensor_submit(PowerSensors::Cycles);
+        };
+        assert(!request());
+        const uint8_t msg[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
+        assert(!qcom_glink_send(&s.remote,s.pmic,msg,sizeof msg));
+        pump();
+        assert(!nxBatteryReading.publishable() && !nxPortWindow(tick));
+        assert(!s.connectorPackets && !s.inputs && !s.powerReads && !guard.held);
+        assert(!nxPortPending && !nxInputPending && !nxPowerPending && request()==-EAGAIN);
+        tick+=Sample::refreshMs; pump(); s.complete(); pump();
+        assert(nxBatteryReading.publishable() && nxPortWindow(tick) && !request());
+        tick+=1000; pump();
+        assert(!s.connectorPackets && !s.inputs && !s.powerReads);
+    }
+    nxBatteryLock=nullptr; fixture=nullptr; mode=0;
+    nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPowerView={};
+}
 // The same PMIC channel carries UCSI, power changes and PAN. Reproduce
 // cable swaps (including two frames stamped in the very same millisecond)
 // across the real GLINK FIFOs and sysctl/worker interlock.
@@ -1844,6 +1880,51 @@ void withdrawn(const Integration &s) {
     assert(v.voltageUv == INT32_MIN && v.currentUa == INT32_MIN && v.temperatureDeciC == INT32_MIN);
 }
 
+// USB changes can arrive between any two property replies, or just
+// after the temperature reply in the same RX drain. The wire has no
+// transaction numbers, so consume replies without publishing the mix.
+void supplyTransitionTests() {
+    constexpr uint8_t ids[]={4,0,0,7,9,12};
+    constexpr int values[]={5100,1,2,8840000,-188000,2350};
+    for (unsigned event=0;event<5;++event) for (unsigned slot=0;slot<=7;++slot) {
+        Integration s(2);
+        s.notify(initialUp);
+        s.complete();
+        tick=Sample::refreshMs;
+        s.pump();
+        auto changed=[&]() {
+            uint8_t msg[24]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
+            unsigned n=16;
+            if (event==1) n=12;
+            if (event==2 || event==3) {
+                msg[0]=0x0b; msg[8]=0x13; n=event==2 ? 24 : 23;
+            }
+            if (event==4) msg[12]=0x30; // battery-only update, no USB transition
+            assert(!qcom_glink_send(&s.remote,s.pmic,msg,n));
+            s.pump();
+        };
+        auto check=[&]() {
+            const auto r=Reading::capture(s.live.report);
+            if (event==4) { assert(r.publishable()); return; }
+            assert(!r.publishable() && r.percent==-1 && r.usb==-1 && r.status==-1);
+            assert(r.uv==INT32_MIN && r.ua==INT32_MIN && r.deciC==INT32_MIN);
+        };
+        for (unsigned i=0;i<6;++i) {
+            if (slot==i) { changed(); check(); }
+            s.property(ids[i],values[i],i==1,!(slot==7 && i==5));
+            if (i>=slot) check();
+        }
+        if (slot>=6) changed(); // slot 7 queues the change behind the last reply
+        check();
+        assert(s.gets==12 && s.live.timed());
+        tick+=Sample::refreshMs;
+        s.pump();
+        check(); // the new request must not resurrect the discarded sample
+        s.complete();
+        assert(s.gets==18 && s.messages==1);
+    }
+}
+
 void periodicTests() {
     Integration s(2);
     s.notify(initialUp);
@@ -1924,9 +2005,11 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    supplyTransitionTests();
     bridge::powerSensors();
     bridge::inputs();
     bridge::insertions();
+    bridge::revokedWindow();
     bridge::subscriptions();
     bridge::gaps();
     bridge::test();

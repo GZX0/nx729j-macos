@@ -21,6 +21,9 @@ namespace nx_wcn_dma { static bool ready(){return dma;} }
 static auto nx_battery_request=+[](int v){assert(!v);return owner;};
 static void sheng_power_policy_set_ac(int v) {pm=v;}
 static nx_scpq::InputCache nxInputCache{};
+static int (*nx_battery_ac_cached)();
+static int fakeBatteryInput=-1;
+static unsigned cachedCalls=0;
 static nx_ac::Sync nxAc{};
 struct IOPMrootDomain {
     int receivePowerNotification(UInt32 mask) {
@@ -61,6 +64,9 @@ static int nx_monitor_call(bool (*ready)(),Sample sample) {
 int main() {
     auto next=[](){nowMs+=1500; return nx_ac_sync(1);};
     assert(nx_ac_sync(0)==-1 && nx_ac_sync(2)==-EINVAL);
+    assert(nx_power_input_cached()==-1);
+    nx_battery_ac_cached=+[](){ ++cachedCalls; return fakeBatteryInput; };
+    assert(nx_power_input_cached()==-1 && cachedCalls==1);
     daily=false; assert(next()==-ENOTSUP); daily=true;
     owner=1; assert(next()==-ENOTSUP); owner=0;
     awake=false; assert(next()==-EBUSY); awake=true;
@@ -68,6 +74,7 @@ int main() {
     assert(!samples && !events && pm==-1);
     assert(!next() && nx_ac_sync(0)==-1 && nxInputCache.read(nowMs)==-1);
     assert(!next() && nx_ac_sync(0)==1 && nxInputCache.read(nowMs)==1);
+    assert(nx_power_input_cached()==1 && cachedCalls==1);
     assert(!next() && events==1 && pm==1 && samples==3);
     connected=false;
     assert(!next() && nx_ac_sync(0)==-1 && nxInputCache.read(nowMs)==-1);
@@ -77,5 +84,10 @@ int main() {
     assert(nxInputCache.read(nowMs)==0);
     nowMs+=4000;
     assert(nx_ac_sync(0)==-1 && nxInputCache.read(nowMs)==-1 && events==2);
+    fakeBatteryInput=1;
+    assert(nx_power_input_cached()==1 && cachedCalls==2);
+    fakeBatteryInput=0;
+    assert(nx_power_input_cached()==0 && cachedCalls==3);
+    assert(events==2);
     assert(deliver(2)==-EINVAL);
 }
