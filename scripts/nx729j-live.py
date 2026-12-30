@@ -1069,15 +1069,18 @@ def _cache_report(data):
             raise ValueError(changed)
     rows, missing, invalid = [], [], []
     for (mode, _, slot), value in zip(_CACHE_ROWS, values[1:-1]):
-        if value is None:
-            missing.append(mode)
-            continue
-        prefix = mode
+        # macOS sysctl -n may exit successfully with no output for an
+        # unsampled slot. A reported age (including zero) still requires
+        # a value, and a value still requires an age on a timed kernel.
+        ms = None
         if slot and after is not None:
             ms = after[1][slot-1]
-            if ms is None:
+            if bool(value) != (ms is not None):
                 raise ValueError(changed)
-            prefix += f" age_ms={ms}"
+        if not value:
+            missing.append(mode)
+            continue
+        prefix = mode if ms is None else f"{mode} age_ms={ms}"
         try:
             if mode == "temperature":
                 display = temperature_report(value)

@@ -78,6 +78,34 @@ class CachedSnapshot(unittest.TestCase):
         self.assertEqual({k for _, k, i in live["_CACHE_ROWS"] if not i},
                          {"nxbt","nxrpc","nxsensors","nxsample","nxpower","nxusbinput"})
 
+    def test_empty_success_before_first_sample(self):
+        stamp = self.stamp(gen=0, temp="na", charge="na")
+        empty = {key: b"" for _, key, _ in live["_CACHE_ROWS"]}
+        data = self.frame(stamp, stamp, **empty)
+        summary = live["hardware_report"](data, "snapshot")
+        self.assertEqual(summary, "cached_only manual_gen=0 decoded=0/21\nunavailable=" +
+                         ",".join(mode for mode, _, _ in live["_CACHE_ROWS"]))
+        empty["nxusbinput"] = b"usb_input=offline gen=0 err=0 window_ms=0"
+        summary = live["hardware_report"](self.frame(stamp, stamp, **empty), "snapshot")
+        self.assertIn("manual_gen=0 decoded=1/21\n[input] usb_input=offline", summary)
+        self.assertNotIn("unrecognized=", summary)
+        legacy = live["hardware_report"](self.frame(nxtemp=b"", nxcharge=self.charge), "snapshot")
+        self.assertIn("manual_age=unknown decoded=1/21", legacy)
+        self.assertIn("unavailable=temperature,", legacy)
+
+    def test_manual_value_presence_must_match_age(self):
+        stamp = self.stamp(temp=0, charge="na")
+        summary = live["hardware_report"](self.frame(stamp, stamp, nxtemp=self.temp, nxcharge=b""), "snapshot")
+        self.assertIn("[temperature age_ms=0]", summary)
+        for missing in (None, b""):
+            with self.assertRaisesRegex(ValueError, "Manual cache changed.*Raw output withheld"):
+                live["hardware_report"](self.frame(stamp, stamp, nxtemp=missing), "snapshot")
+        idle = self.stamp(gen=0, temp="na", charge="na")
+        with self.assertRaisesRegex(ValueError, "Manual cache changed.*Raw output withheld"):
+            live["hardware_report"](self.frame(idle, idle, nxtemp=b"private"), "snapshot")
+        with self.assertRaisesRegex(ValueError, "Invalid manual cache times.*Raw output withheld"):
+            live["hardware_report"](self.frame(b"", b""), "snapshot")
+
     def test_legacy_and_unrecognized(self):
         summary = live["hardware_report"](self.frame(nxtemp=self.temp, nxgame=b"private",
                                   nxfan=b"\x1b[0Jprivate",nxcharge=self.charge),"snapshot")
@@ -89,17 +117,17 @@ class CachedSnapshot(unittest.TestCase):
 
     def test_changed_or_malformed_snapshot(self):
         ok = self.stamp()
-        valid = self.frame(ok,ok,nxtemp=self.temp)
+        valid = self.frame(ok,ok,nxtemp=self.temp,nxcharge=self.charge)
         malformed = [b"private\n"+valid, valid+b"private\n", valid[:-1],
                      valid.replace(b"nxbt|na|",b"nxbt|na|private"),
                      valid.replace(b"nxadc|na|",b"nxadc|ok|hidden|private"),
-                     valid.replace(b"nxadc|na|",b"nxrpc|na|"),self.frame(ok,ok,nxadc=b"private"),
-                     self.frame(ok,ok,nxtemp=b"A"*512),b"0"*16385]
+                     valid.replace(b"nxadc|na|",b"nxrpc|na|"),valid.replace(b"nxadc|na|",b"nxadc|ok|private"),
+                     self.frame(ok,ok,nxtemp=b"A"*512,nxcharge=self.charge),b"0"*16385]
         for bad in (None,ok+b"/na", self.stamp(gen=3), self.stamp(temp=899),
                     self.stamp(charge=2502),self.stamp(index=9),self.stamp(index=0),
                     self.stamp(charge="na"),self.stamp(gen=2**64),self.stamp(gen=0),
                     self.stamp(temp=18446744073710),self.stamp(temp="00")):
-            malformed.append(self.frame(ok,bad))
+            malformed.append(self.frame(ok,bad,nxtemp=self.temp,nxcharge=self.charge))
         for data in malformed:
             with self.assertRaisesRegex(ValueError,"Raw output withheld"):
                 live["hardware_report"](data,"snapshot")
