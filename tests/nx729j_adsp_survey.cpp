@@ -62,6 +62,8 @@ static uint32_t ipccConfig;
 static unsigned mailboxReads, mailboxChange;
 static bool nxIpccAttached, pendingOnReserve, refuseReserve, staleConfig;
 static unsigned configWrites, reservations;
+static bool nxWdogAttached;
+static unsigned parentFault, parentRequests;
 static bool requestDuringAudit;
 static bool mockAttached;
 extern "C" int nx_battery_request(int);
@@ -73,6 +75,7 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route)
     if (irqFault == id) return -2;
     *flags = mockAttached ? (id == 518 ? 0x73 : 0x63) : 0x60;
     if (id == 261 && nxIpccAttached) *flags = pendingOnReserve ? 0x65 : 0x61;
+    if (id == 518 && nxWdogAttached) *flags = parentFault==3 ? 0x75 : 0x71;
     if (irqConflict == id) *flags = 0x60 | 2;
     if (irqConflict == id + 1000) *flags = 0;
     *route = changedAt == auditCalls ? 1u : 0u;
@@ -226,8 +229,29 @@ QcomRpmhResource gLcx, gLmx;
 static bool blocked;
 bool nxBlocked() { return blocked; }
 extern "C" int nx_ipcc_claim(int);
+extern "C" int nx_pdc_parent(int);
+void nxWatchdogIrq(void *) { abort(); }
 void ipccIrq(void *) { abort(); }
 int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
+    if (id==518) {
+        assert(handler==nxWatchdogIrq && !nxWdogAttached && !parentRequests);
+        assert(nxIpccAttached && reservations==1 && nx_pdc_parent(0)==1);
+        assert(nx_pdc_parent(1)==-EBUSY && nx_ipcc_claim(1)==-EBUSY);
+        assert(nx_battery_request(0)==2 && nx_battery_request(1)==-EALREADY);
+        assert(pdcBank==0 && pdcCfg==4 && spiCfg==UINT32_MAX);
+        ++parentRequests;
+        if (parentFault==2) return -EBUSY;
+        // Model the SPI word independently of GICD_ICFGR. The driver
+        // itself can only reserve the masked line.
+        if (parentFault==1) spiCfg^=0x40;
+        if (parentFault==4) spiCfg^=0x41;
+        if (parentFault==5) pdcBank=1;
+        if (parentFault==6) pdcCfg=6;
+        if (parentFault==7) spiChange=spiReads+4;
+        if (parentFault==8) ipccConfig^=1;
+        if (parentFault==9) failAt=maps+2;
+        return 0;
+    }
     assert(id==261 && handler==ipccIrq && !nxIpccAttached && !reservations);
     ++reservations;
     assert(nx_ipcc_claim(0)==1 && nx_ipcc_claim(1)==-EBUSY);
@@ -1080,6 +1104,8 @@ static void standaloneMailbox() {
         nxIpccTrial=0;
         nxIpccTrialMode=UINT32_MAX;
         nxIpccAttached=pendingOnReserve=refuseReserve=staleConfig=false;
+        parentFault=parentRequests=nxParentTrial=spiChange=0;
+        nxWdogAttached=false;
         failAt=irqConflict=mailboxChange=mailboxReads=configWrites=reservations=0;
         maps=releases=0;
         ipccConfig=cfg;
@@ -1147,6 +1173,39 @@ static void standaloneMailbox() {
     assert(nxCheckIrqs(0)==-EBUSY);
     const auto reads=mailboxReads;
     assert(nx_adsp_status(report,sizeof report)>0 && !strstr(report,"ipcc_") && reads==mailboxReads);
+    init(1);
+    assert(!nx_pdc_parent(0) && nx_pdc_parent(2)==-EINVAL && nx_pdc_parent(1)==-ENOTSUP);
+    assert(!maps && !parentRequests && !reservations);
+    for (unsigned fault=0;fault<10;++fault) {
+        init(1);
+        assert(!nx_ipcc_claim(1));
+        parentFault=fault;
+        const unsigned before=spiReads;
+        const int rc=nx_pdc_parent(1);
+        const int cached=fault==0 ? 2 : fault==1 ? 3 : 4;
+        assert(rc==(fault==2 ? -EBUSY : fault>2 ? -EIO : 0));
+        assert(nx_pdc_parent(0)==cached && parentRequests==1 && nxWdogAttached==(fault!=2));
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+        assert(nx_pdc_parent(1)==-EBUSY && nx_ipcc_claim(1)==-EBUSY);
+        assert(configWrites==1 && !claims && !threads && !routers && !tcsReads && !nxAuditBusy);
+        if (fault<=1) assert(spiReads==before+8 && maps==releases+1);
+    }
+    for (unsigned fault=0;fault<10;++fault) {
+        init(0);
+        assert(!nx_ipcc_claim(1));
+        if (fault==0) pdcCfg=6;
+        if (fault==1) pdcBank=64;
+        if (fault==2) spiCfg=0;
+        if (fault==3) spiCfg=0x40;
+        if (fault==4) spiChange=spiReads+4;
+        if (fault==5) irqConflict=518;
+        if (fault==6) pendingOnReserve=true;
+        if (fault==7) ipccConfig^=2;
+        if (fault==8) failAt=maps+2;
+        if (fault==9) pdcVer=0x30200;
+        assert(nx_pdc_parent(1)==-EBUSY && !nx_pdc_parent(0) && !nxAuditBusy);
+        assert(nx_battery_request(0)==1 && !parentRequests && !nxWdogAttached && !configWrites);
+    }
     init(0);
     spiCfg=0;
 }

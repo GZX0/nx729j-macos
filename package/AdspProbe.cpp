@@ -45,6 +45,7 @@ static bool nxAuditAwake() {
 extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *);
 extern "C" int nx_battery_request(int);
 extern "C" int nx_ipcc_claim(int);
+extern "C" int nx_pdc_parent(int);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -250,6 +251,9 @@ struct NxPdcSample {
     // Diagnostic labels only. A partial sample always returns -EIO and
     // cannot be used by nxCheckIrqs to admit the ADSP worker.
     const char *error = nullptr, *spiError = nullptr;
+    // Internal comparison only. Never export unrelated interrupt bits.
+    uint32_t bank = UINT32_MAX, spiWord = UINT32_MAX;
+    bool spiRead = false;
 };
 // Keep all three IRQ reads under the same constraints as the two
 // MMIO windows. The owner must reject an interrupted observation.
@@ -302,6 +306,8 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
                           (audit || (cfg == nx_adsp::Pdc3::rising && (bank & nx_adsp::Pdc3::bit)));
     int level = -1;
     const char *spiError = nullptr;
+    uint32_t spiWord = UINT32_MAX;
+    bool spiRead = false;
     if (checkSpi) {
         Mapping mode{};
         if (!ready()) return -EBUSY;
@@ -312,6 +318,8 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
             if (!read(mode.w, Pin::spiOffset, first) ||
                 !read(mode.w, Pin::spiOffset, second) || first != second) return -EBUSY;
             level = Pin::spiLevel(first);
+            spiWord = first;
+            spiRead = true;
             if (level < 0) spiError = "ones";
         }
         if (spiError && !audit) return -EIO;
@@ -327,6 +335,9 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
         return -EIO;
     }
     out = {pin, ver, cfg, level, !spiError && nx_adsp::Pdc3::candidate(ver, cfg, bank), nullptr, spiError};
+    out.bank = bank;
+    out.spiWord = spiWord;
+    out.spiRead = spiRead;
     return spiError ? -EIO : 0;
 }
 
@@ -2106,6 +2117,72 @@ extern "C" int nx_ipcc_claim(int request) {
     if (!held(explicitMode) || !held(explicitMode)) return finish(-EIO);
     nxIpccTrialMode = explicitMode;
     return finish(0);
+}
+
+// Optional last step for the measured 3.0.0 reset state only. Compare the
+// A17 SPI word across a masked GIC configuration change. No PDC programming,
+// pending-bit clear, unmask, peer notification or PAS call. A registered
+// parent is retained; this experiment deliberately blocks DSP start until
+// reboot even if the SPI bit moves. A matching change cannot prove ownership.
+static unsigned nxParentTrial;
+extern "C" int nx_pdc_parent(int request) {
+    using Pin = nx_adsp::Pdc6;
+    if (!request) return int(__atomic_load_n(&nxParentTrial, __ATOMIC_ACQUIRE));
+    if (request != 1) return -EINVAL;
+    NxAuditLease guard;
+    unsigned gate = 0;
+    if (const int rc = nxAuditGate(guard, gate)) return rc;
+    if (gate != 1 || !nxIpccPrimed() || !nxIpccAttached || !gIpcc.va) return -ENOTSUP;
+    if (__atomic_load_n(&nxParentTrial, __ATOMIC_ACQUIRE) || nxWdogAttached) return -EALREADY;
+    unsigned armed = 1;
+    if (!__atomic_compare_exchange_n(&nxOnlineState, &armed, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return -EBUSY;
+    __atomic_store_n(&nxParentTrial, 1u, __ATOMIC_RELEASE);
+    const auto finish = [](unsigned result, int rc) {
+        __atomic_store_n(&nxParentTrial, result, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, result ? 4u : 1u, __ATOMIC_RELEASE);
+        return rc;
+    };
+    const auto ready = []() {
+        return nxAuditStillReady(2) && !nxBlocked() && !nxWatchdog.tripped();
+    };
+    nx_adsp::IrqSurvey initial{};
+    if (!nxScanIrqs(initial, ready) || !initial.matches(2,2) ||
+        initial.flags[2] != (nx_adsp::IrqSurvey::Group1 | nx_adsp::IrqSurvey::Boot))
+        return finish(0, -EBUSY);
+    const auto unchanged = [&](bool reserved) {
+        uint32_t mode;
+        nx_adsp::IrqSurvey check{};
+        if (!nxScanIrqs(check, ready) || !nxIpccStable(mode) || mode != nxIpccTrialMode ||
+            (mode & QCOM_IPCC_CLEAR_ON_RECV_RD) || !ready()) return false;
+        if (reserved) {
+            if (!check.matches(6,6)) return false;
+            check.flags[2] = initial.flags[2];
+        }
+        return initial.same(check);
+    };
+    uint32_t bank = UINT32_MAX, after = 0;
+    const auto sample = [&](bool reserved) {
+        NxPdcSample p{};
+        if (!unchanged(reserved)) return false;
+        const int rc = nxReadPdc6(p, true, ready);
+        if (!p.spiRead || (rc && !(rc == -EIO && p.spiWord == UINT32_MAX)) ||
+            !nx_adsp::Pdc3::candidate(p.version, p.config, p.bank) ||
+            !unchanged(reserved)) return false;
+        if (bank == UINT32_MAX) bank = p.bank;
+        if (p.bank != bank) return false;
+        if (!reserved) return p.spiWord == UINT32_MAX;
+        if (p.spiWord != UINT32_MAX && p.spiWord != (UINT32_MAX ^ Pin::spiMask)) return false;
+        if (!after) after = p.spiWord;
+        return after == p.spiWord;
+    };
+    if (!sample(false) || !sample(false)) return finish(0, -EBUSY);
+    // ArmCpu may have changed ICFGR before rejecting a reservation. Do not
+    // retry or allow a DSP start in this boot after attempting this call.
+    if (const int rc = armcpu_nx_adsp_reserve(Pin::intid, nxWatchdogIrq)) return finish(4, rc);
+    nxWdogAttached = true;
+    if (!sample(true) || !sample(true)) return finish(4, -EIO);
+    return finish(after == UINT32_MAX ? 2u : 3u, 0);
 }
 
 extern "C" int nx_battery_request(int start) {

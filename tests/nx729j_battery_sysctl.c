@@ -72,6 +72,7 @@ static int capture(struct sysctl_req *req, const char *out, size_t size) {
 
 static int (*nx_battery_request)(int);
 static int (*nx_ipcc_claim)(int);
+static int (*nx_pdc_parent)(int);
 static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -218,6 +219,30 @@ static void test_ipcc(void) {
     assert(ipcc.requests == 8 && command.starts == starts && command.queries == queries);
 }
 
+static void test_parent(void) {
+    const int previous = ipcc.requests, starts = command.starts;
+    struct sysctl_req read = {0};
+    int value = 1;
+    struct sysctl_req write = {.newptr = &value, .newlen = sizeof value};
+    assert(nxpdc_parent.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxpdc_parent.format, "I") && run(&nxpdc_parent,&read)==ENOTSUP);
+    nx_pdc_parent = claim;
+    nx_ipcc_claim = NULL;
+    uid=501;
+    for (ipcc.state=0;ipcc.state<=4;++ipcc.state) {
+        assert(!run(&nxpdc_parent,&read) && read.old_value==ipcc.state);
+        assert(run(&nxpdc_parent,&write)==EPERM);
+    }
+    uid=0;
+    assert(run(&nxpdc_parent,&read)==EIO);
+    ipcc.state=0;
+    ipcc.result=-ENOTSUP;
+    value=2;
+    assert(run(&nxpdc_parent,&write)==EINVAL && ipcc.requests==previous);
+    value=1;
+    assert(run(&nxpdc_parent,&write)==ENOTSUP && ipcc.requests==previous+1 && command.starts==starts);
+}
+
 static unsigned source_reads, source_writes;
 static int publish(int action) {
     if (action == -1) { ++source_reads; return 1; }
@@ -293,6 +318,7 @@ static void test_previous(void) {
 int main(void) {
     test_start();
     test_ipcc();
+    test_parent();
     test_publish();
     test_previous();
     return 0;

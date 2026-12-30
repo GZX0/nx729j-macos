@@ -1019,6 +1019,7 @@ extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern int nx_battery_request(int) __attribute__((weak_import));
 extern int nx_ipcc_claim(int) __attribute__((weak_import));
+extern int nx_pdc_parent(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
@@ -1038,22 +1039,32 @@ static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_start, "I", d_nx_bat_start);
 
-// This action reserves only the APSS mailbox and masked INTID 261.
-// The driver serializes requests. Query 0 reads its cached state only.
-static int nx_ipcc_action SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
-  if (!nx_ipcc_claim) return ENOTSUP;
+// Both controls are cached reads. They never implicitly chain writes.
+static int nx_irq_trial(void *oidp, struct sysctl_req *req, int (*action)(int), int maximum) {
+  if (!action) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
   if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
-  int value = nx_ipcc_claim(0);
-  if (value < 0 || value > 3) return EIO;
+  int value = action(0);
+  if (value < 0 || value > maximum) return EIO;
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
   if (value != 1) return EINVAL;
-  const int rc = nx_ipcc_claim(1);
+  const int rc = action(1);
   return rc < 0 ? -rc : rc;
 }
+static int nx_ipcc_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_ipcc_claim, 3);
+}
+static int nx_parent_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_pdc_parent, 4);
+}
+static const char d_nx_parent[] BDE_DC =
+    "NX729J masked GIC518 trial after IPCC (write 1, 0 idle, 1 active, 2 SPI all ones, 3 SPI486 changed, 4 failed; 2-4 block DSP until reboot)";
+SYSCTL_PROC(_kern, OID_AUTO, nxpdc_parent, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_parent_action, "I", d_nx_parent);
 static const char d_nx_ipcc[] BDE_DC =
     "NX729J APSS IPCC trial result (write 1, read 0 idle, 1 claiming, 2 reserved masked, 3 quarantined until reboot)";
 SYSCTL_PROC(_kern, OID_AUTO, nxipcc_claim, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

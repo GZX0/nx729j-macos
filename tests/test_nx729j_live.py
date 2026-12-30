@@ -653,6 +653,51 @@ class HardwareReports(unittest.TestCase):
     def test_adsp_cache_only_over_ssh(self):
         self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
 
+    def test_ipcc_standalone_cache_only(self):
+        self.assertNotIn("nxipcc_claim", live["HARDWARE_QUERIES"]["snapshot"])
+        for state, name in enumerate(("idle", "claiming", "reserved_masked", "failed_masked")):
+            self.check_cache("ipcc", "/usr/sbin/sysctl -n kern.nxipcc_claim", str(state).encode(),
+                             f"ipcc_claim={state} state={name}")
+        for bad in (b"", b"4", b"-1", b"01", b" 2", b"2 ", b"2\r\n", b"2\n\n", b"2\nprivate",
+                    b"1\x00", b"3\xff", b"ipcc_claim=2", b"0" * 512):
+            with self.subTest(data=bad), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                live["hardware_report"](bad, "ipcc")
+
+    def test_adsp_reserved_ipcc_requires_exact_owner_and_quiet_peers(self):
+        irq = self.irq.replace(b"ipcc=30", b"ipcc=61").replace(b"conflict=0", b"conflict=2")
+        # Another kernel client may own that IRQ. The unmarked legacy
+        # conflict report has no ACK claim and must stay visible.
+        self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", irq + self.drv2)
+        for mode in (b"explicit", b"read", b"na"):
+            ack = b" ipcc_ack=" + mode
+            row = irq + self.drv2.replace(b" applied", ack + b" ipcc_held=1 applied")
+            self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", row)
+            for peer in (b"20", b"30", b"60", b"70"):
+                quiet = row.replace(b"rsc=60", b"rsc=" + peer).replace(b"wdog=20", b"wdog=" + peer)
+                self.assertEqual(live["hardware_report"](quiet, "adsp"), quiet.decode())
+            bad = [row.replace(ack, b""), row.replace(b" ipcc_held=1", b""),
+                   row.replace(b"ipcc_held=1", b"ipcc_held=0"),
+                   row.replace(b"ipcc_held=1", b"ipcc_held=1 ipcc_held=1"),
+                   row.replace(b"ipcc=61", b"ipcc=60").replace(b"conflict=2", b"conflict=0"),
+                   row.replace(b"rsc=60", b"rsc=61").replace(b"conflict=2", b"conflict=3"),
+                   row.replace(b"wdog=20", b"wdog=24").replace(b"conflict=2", b"conflict=6"),
+                   row.replace(b"rsc=60", b"rsc=40").replace(b"unknown=0", b"unknown=1"),
+                   row.replace(b"wdog=20", b"wdog=00").replace(b"unknown=0", b"unknown=4")]
+            bad.extend(row.replace(b"ipcc=61", b"ipcc=" + f)
+                       for f in (b"21", b"62", b"63", b"65", b"69", b"71"))
+            for data in bad:
+                with self.subTest(data=data), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                    live["hardware_report"](data, "adsp")
+
+    def test_pdc_parent_result_only(self):
+        self.assertNotIn("nxpdc_parent", live["HARDWARE_QUERIES"]["snapshot"])
+        for i, label in enumerate(("idle", "testing", "spi_all_ones", "spi486_changed", "failed")):
+            self.check_cache("pdc-parent", "/usr/sbin/sysctl -n kern.nxpdc_parent", str(i).encode(),
+                             f"pdc_parent={i} result={label}")
+        for bad in (b"", b"5", b"04", b"-1", b"3\n0", b"blocked", b"1 "):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](bad, "pdc-parent")
+
     def test_adsp_ipcc_config_is_not_a_received_id(self):
         for mode in (b"explicit", b"read", b"na"):
             row = self.irq + self.drv2.replace(b" applied", b" ipcc_ack=" + mode + b" applied")
@@ -1143,21 +1188,23 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(row=data), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](data, "sample")
 
-    def check_cache(self, mode, query, sample):
+    def check_cache(self, mode, query, sample, expected=None):
+        if expected is None:
+            expected = sample.decode()
         with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
             run.return_value.stdout = sample + b"\n"
             live["main"](["--ssh", TARGET, "--hardware", mode])
             run.assert_called_once()
             self.assertEqual(run.call_args.kwargs["input"], query.encode() + b"\n")
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
-            self.assertEqual(out.getvalue(), sample.decode() + "\n")
+            self.assertEqual(out.getvalue(), expected + "\n")
         with patch("subprocess.run") as run, patch("sys.stdout", io.StringIO()) as out:
             run.side_effect = [subprocess.CompletedProcess([], 0, r) for r in (ROW, KEYGEN, sample)]
             args = ["--connect", TARGET, "--fingerprint", PRINT, "--hardware", mode]
             self.assertEqual(live["main"](args), 0)
             self.assertEqual(run.call_args.args[0][-3:], ["-n", TARGET, query])
             self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
-            self.assertEqual(out.getvalue(), sample.decode() + "\n")
+            self.assertEqual(out.getvalue(), expected + "\n")
 
     def test_no_local_or_mixed_queries_or_unfiltered_output(self):
         with patch("subprocess.run") as run, patch("sys.platform", "darwin"), patch("sys.stderr", io.StringIO()):

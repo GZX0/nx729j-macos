@@ -68,6 +68,8 @@ echo "BT staged=$staged marker_match=$marker daemon_match=$daemon running=$runni
 '"""
 HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
+    "ipcc": "/usr/sbin/sysctl -n kern.nxipcc_claim",
+    "pdc-parent": "/usr/sbin/sysctl -n kern.nxpdc_parent",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
@@ -400,7 +402,7 @@ _ADSP_STATUS = re.compile(
     rb"conflict=([0-7]) unknown=([0-7]) pdc6=unchecked drv2=(2|-[6-9]|-1[01]) "
     rb"issues=(0|[1-9a-f][0-9a-f]{0,2}) irq=" + b"/".join([_ADSP_WORD] * 2) +
     rb" wait=" + b"/".join([_ADSP_WORD] * 3) + rb" commands=(?:[3-9]|1[0-6]) xo=unknown"
-    rb"(?: ipcc_ack=(?:explicit|read|na))? applied=0\n?")
+    rb"(?: ipcc_ack=(?:explicit|read|na)(?: ipcc_held=1)?)? applied=0\n?")
 
 
 _GAME_CONFIG = rb"([0-9a-f]{3}|[1-9a-f][0-9a-f]{3,7})"
@@ -1142,6 +1144,18 @@ def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "snapshot":
         return _cache_report(data)
+    if mode == "ipcc":
+        if not re.fullmatch(rb"[0-3]\n?", data):
+            raise ValueError("Unexpected IPCC claim state. Raw output withheld.")
+        state = int(data)
+        names = ("idle", "claiming", "reserved_masked", "failed_masked")
+        return f"ipcc_claim={state} state={names[state]}"
+    if mode == "pdc-parent":
+        if not re.fullmatch(rb"[0-4]\n?", data):
+            raise ValueError("Unexpected PDC parent result. Raw output withheld.")
+        state = int(data)
+        names = ("idle", "testing", "spi_all_ones", "spi486_changed", "failed")
+        return f"pdc_parent={state} result={names[state]}"
     if mode == "sensor-routes":
         error = "Unexpected ADSP FastRPC route report. Raw output withheld."
         if data in (b"rpc=uncertain applied=0", b"rpc=uncertain applied=0\n"):
@@ -1229,7 +1243,13 @@ def hardware_report(data, mode):
     unknown = sum(1 << i for i, value in enumerate(flags) if not value & 0x20)
     if (conflict, unknown) != (int(match[4]), int(match[5])):
         raise ValueError(message)
-    if (conflict | unknown) & 2 and b" ipcc_ack=" in data:
+    # Match IrqSurvey::matches(2, 2). Only our masked, boot-routed
+    # handler may accompany an ACK observation on a claimed line.
+    # A changed or unreadable CONFIG still leaves the route reserved.
+    if b" ipcc_held=1" in data:
+        if (flags[1], conflict, unknown) != (0x61, 2, 0):
+            raise ValueError(message)
+    elif (conflict | unknown) & 2 and b" ipcc_ack=" in data:
         raise ValueError(message)
     state = int(match[6])
     issues, enable, status, *wait = (int(value, 16) for value in match.groups()[6:])
