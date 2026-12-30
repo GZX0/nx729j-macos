@@ -76,6 +76,7 @@ HARDWARE_QUERIES = {
     "adsp-start": "/usr/sbin/sysctl -n kern.nxadsp_start",
     "glink-start": "/usr/sbin/sysctl -n kern.nxglink_start",
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
+    "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
@@ -1146,10 +1147,62 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+def _io_preview(data):
+    """Decode the read-only RPMh preview, including the original mask-only ABI."""
+    error = "Unexpected USB/DP resource preview. Raw output withheld."
+    if not data or len(data) > 384:
+        raise ValueError(error)
+    lines = data.removesuffix(b"\n").split(b"\n")
+    corner = rb"(-1|[1-9]|1[0-5])"
+    header = re.fullmatch(
+        rb"io=preview vrm=([0-3][0-9a-f]) bcm=([0-7][0-9a-f]) xo=([01]) mx=" + corner +
+        rb" cx=" + corner + rb" mmcx=" + b"/".join([corner]*4) +
+        rb" baseline=unknown applied=0(?: vrm_check=([0-7]{6}))?", lines[0])
+    if not header:
+        raise ValueError(error)
+    vrm, bcm = (int(header[i], 16) for i in (1, 2))
+    levels = [int(header[i]) for i in range(6, 10)]
+    if any(a == -1 or a > b for a, b in zip(levels, levels[1:]) if b != -1):
+        raise ValueError(error)
+    checks = header[10]
+    labels = ("ok", "missing", "table", "route", "duplicate", "alias", "short", "kind")
+    failures = []
+    for i, rail in enumerate(("L1E", "L3E", "L15B", "L5B", "L3F", "L16B")):
+        passed = bool(vrm & (1 << i))
+        if checks and (checks[i] == ord("0")) != passed:
+            raise ValueError(error)
+        if not passed:
+            failures.append(rail + "=" + (labels[checks[i]-48] if checks else "unresolved"))
+    if len(lines) != (2 if bcm == 0x7f else 1):
+        raise ValueError(error)
+    if bcm == 0x7f:
+        rows = lines[1].split(b" ")
+        names = (b"SN2", b"SN0", b"SH1", b"SH0", b"MC0", b"ACV", b"CN0")
+        if len(rows) != len(names):
+            raise ValueError(error)
+        field = rb"(0|[1-9][0-9]{0,4})"
+        fixed = {b"ACV": (0,8,0,8), b"SH1": (0,1,0,1), b"CN0": (1,1,1,1)}
+        for name, row in zip(names, rows):
+            match = re.fullmatch(name + b"@" + field + b"=" + field + b"/" + field + b"," +
+                                 field + b"/" + field, row)
+            if not match:
+                raise ValueError(error)
+            vcd, x, y, sx, sy = map(int, match.groups())
+            if (vcd > 255 or max(x,y,sx,sy) > 16383 or x > sx or y > sy or
+                    (name in fixed and fixed[name] != (x,y,sx,sy)) or
+                    (name not in fixed and not min(x,y,sx,sy))):
+                raise ValueError(error)
+    # Rail metadata is not the state of a regulator. No fallback to probing.
+    suffix = (" ".join(failures) or "all-checked") + " (metadata only, power unknown)"
+    return b"\n".join(lines).decode("ascii") + "\nrail_checks " + suffix
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "snapshot":
         return _cache_report(data)
+    if mode == "io-plan":
+        return _io_preview(data)
     if mode == "ipcc":
         if not re.fullmatch(rb"[0-3]\n?", data):
             raise ValueError("Unexpected IPCC claim state. Raw output withheld.")

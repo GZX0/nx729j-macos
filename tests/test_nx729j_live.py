@@ -734,6 +734,29 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](bad, "pdc-spi")
 
+    def test_io_plan_legacy_and_detailed(self):
+        header = (b"io=preview vrm=3b bcm=7f xo=1 mx=7 cx=5 mmcx=1/1/3/4 "
+                  b"baseline=unknown applied=0")
+        traffic = (b"\nSN2@3=452/1320,1886/4716 SN0@3=452/1320,1886/4716 SH1@1=0/1,0/1 "
+                   b"SH0@1=57/666,238/2380 MC0@0=57/666,238/2380 ACV@12=0/8,0/8 CN0@5=1/1,1/1")
+        one = header + traffic
+        bad = [one+b"\nprivate", one+b"\n\n", header, header+b" vrm_check=000000"+traffic]
+        for marker,reason in [(b"", "unresolved"), (b" vrm_check=005000", "alias"),
+                              (b" vrm_check=006000", "short"), (b" vrm_check=007000", "kind")]:
+            data = header+marker+traffic
+            expected = data.decode()+f"\nrail_checks L15B={reason} (metadata only, power unknown)"
+            self.check_cache("io-plan", "/usr/sbin/sysctl -n kern.nxio_plan", data, expected)
+        for a,b in [(b"vrm=3b",b"vrm=7b"),(b"7f",b"3f"),(b"1/1/3/4",b"1/-1/3/4"),
+                    (b"7 cx",b"16 cx"), (b"applied=0",b"applied=1"), (b"SN0@",b"SN2@"),
+                    (b"@12",b"@256"), (b"1886",b"100"), (b"4716",b"16384"),
+                    (b"0/8,0/8",b"0/8,0/7"), (b"CN0@5=1",b"CN0@5=0")]:
+            bad.append(one.replace(a,b))
+        for sample in bad:
+            with self.assertRaisesRegex(ValueError, "withheld"):
+                live["hardware_report"](sample,"io-plan")
+        limited = header.replace(b"7f",b"38").replace(b"3b",b"3f")+b" vrm_check=000000"
+        self.assertIn("all-checked", live["hardware_report"](limited,"io-plan"))
+
     def test_online_stage_queries(self):
         for name, good in (("pdc-enable", "uncertain"), ("adsp-start", "smp2p_ready"),
                            ("glink-start", "connector_window_seen"), ("ucsi-start", "reply_received")):

@@ -23,16 +23,28 @@ struct Traffic {
     Vote row[Count]{};
     bool valid=false;
 };
+// Hardware inventory only. Neither a good record nor a known alias
+// permits a software vote on a rail shared with WCN, audio or storage.
+enum class RailCheck : unsigned char {
+    Ok, Missing, Table, Route, Duplicate, Alias, Short, Kind
+};
 struct Record {
     const uint8_t *data=nullptr;
     unsigned size=0;
     // Verify the complete table and every possible alias. VRM voltage,
     // enable and mode share one 16-byte group. ARC and BCM use full words.
-    static bool find(const uint8_t *db,size_t bytes,const char *name,unsigned type,Record &out) {
+    static bool find(const uint8_t *db,size_t bytes,const char *name,unsigned type,Record &out,
+                     RailCheck *why=nullptr) {
         out={};
+        const auto reject=[&](RailCheck cause) {
+            if (why) *why=cause;
+            return false;
+        };
         QcomRpmhResource r{};
-        if (qcom_cmd_db_find(db,bytes,name,&r) || r.address>>16!=type ||
-            (r.address & (type==nx_wcn::Vrm ? 15u : 3u))) return false;
+        const int status=qcom_cmd_db_find(db,bytes,name,&r);
+        if (status) return reject(status==QcomRpmhMissing ? RailCheck::Missing : RailCheck::Table);
+        if (r.address>>16!=type || (r.address & (type==nx_wcn::Vrm ? 15u : 3u)))
+            return reject(RailCheck::Route);
         const uint32_t mask=type==nx_wcn::Vrm ? 0xffff0u : ~0u;
         Record one{};
         using nx_wcn::word;
@@ -40,7 +52,7 @@ struct Record {
             const auto *slave=db+8+i*16;
             if (!word(slave)) break;
             const unsigned start=144u+word(slave+2), count=word(slave+6);
-            if (start>bytes || count>(bytes-start)/24) return false;
+            if (start>bytes || count>(bytes-start)/24) return reject(RailCheck::Table);
             for (unsigned j=0;j<count;++j) {
                 const auto *e=db+start+24*j;
                 const uint32_t addr=word(e+16)|(uint32_t(word(e+18))<<16);
@@ -53,14 +65,17 @@ struct Record {
                     if (e[k]!=uint8_t(name[k])) {same=false;break;}
                 }
                 if (!same && ((addr^r.address)&mask)) continue;
-                if (!same || addr!=r.address || word(slave)!=type || one.data) return false;
+                if (!same) return reject(RailCheck::Alias);
+                if (one.data || addr!=r.address) return reject(RailCheck::Duplicate);
+                if (word(slave)!=type) return reject(RailCheck::Route);
                 const unsigned pos=144u+word(slave+4)+word(e+22), length=word(e+20);
-                if (pos>bytes || length>bytes-pos) return false;
+                if (pos>bytes || length>bytes-pos) return reject(RailCheck::Table);
                 one={db+pos,length};
             }
         }
-        if (!one.data) return false;
+        if (!one.data) return reject(RailCheck::Missing);
         out=one;
+        if (why) *why=RailCheck::Ok;
         return true;
     }
     // ARC may be zero-padded. Never accept a clamped corner if the
@@ -83,6 +98,7 @@ struct Record {
 
 struct Plan {
     unsigned vrm=0,bcm=0;
+    RailCheck check[railCount]{};
     bool xo=false;
     int mx=-1,cx=-1,mmcx[4]={-1,-1,-1,-1};
     nx_wcn::BcmData info[Count]{};
@@ -91,8 +107,10 @@ struct Plan {
         *this={};
         Record r{};
         for (unsigned i=0;i<railCount;++i) {
-            if (Record::find(db,bytes,rails[i],nx_wcn::Vrm,r) &&
-                r.size>=4 && (r.data[0]&15u)==1) vrm|=1u<<i;
+            if (!Record::find(db,bytes,rails[i],nx_wcn::Vrm,r,&check[i])) continue;
+            if (r.size<4) check[i]=RailCheck::Short;
+            else if ((r.data[0]&15u)!=1) check[i]=RailCheck::Kind;
+            else vrm|=1u<<i;
         }
         xo=Record::find(db,bytes,"xo.lvl",nx_wcn::Arc,r) &&
             !(r.size&1u) && r.size<=2*QCOM_RPMH_MAX_LEVELS;

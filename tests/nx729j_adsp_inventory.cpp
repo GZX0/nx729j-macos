@@ -305,7 +305,7 @@ static void boardIo() {
     assert(p.bcm==127 && p.vrm==63 && p.mx==5 && p.cx==4 && p.xo);
     Request req{};
     assert(!nxio_plan(&req));
-    assert(!strcmp(req.text,"io=preview vrm=3f bcm=7f xo=1 mx=5 cx=4 mmcx=1/2/3/4 baseline=unknown applied=0\n"
+    assert(!strcmp(req.text,"io=preview vrm=3f bcm=7f xo=1 mx=5 cx=4 mmcx=1/2/3/4 baseline=unknown applied=0 vrm_check=000000\n"
           "SN2@10=240/700,1000/2500 SN0@11=240/700,1000/2500 SH1@12=0/1,0/1 SH0@13=60/700,250/2500 "
           "MC0@14=240/2800,1000/10000 ACV@15=0/8,0/8 CN0@16=1/1,1/1"));
     assert(nx_io_plan_text(req.text,strlen(req.text))==-EOVERFLOW && !req.text[0]);
@@ -327,6 +327,29 @@ static void boardIo() {
     assert(active.row[MC0].x==16383 && active.row[MC0].y==16383);
     // Different names aliasing the same VRM include +4/+8.
     Plan check{};
+    // L15B did not pass the e495789 inventory. Prove that each distinct
+    // cause can be reported while the blocked bit stays blocked.
+    constexpr unsigned key=2;
+    for (unsigned cause=0;cause<=7;++cause) {
+        if (cause==1) db[entry(key)]='X';
+        if (cause==2) {put16(entry(key)+20,0xffff); put16(entry(key)+22,0xffff);}
+        if (cause==3) put32(entry(key)+16,0x40024);
+        if (cause==4) memcpy(db+entry(5),rails[key],6);
+        if (cause==5) put32(entry(5)+16,0x40028);
+        if (cause==6) put16(entry(key)+20,3);
+        if (cause==7) db[base+16*key]=2;
+        check.inspect(db,sizeof db);
+        assert(unsigned(check.check[key])==cause && bool(check.vrm&(1u<<key))==!cause);
+        assert((check.vrm&dpRails)==dpRails && check.bcm==127);
+        if (cause && cause!=4 && cause!=5) assert(check.vrm==0x3b);
+        memcpy(db+entry(key),rails[key],6);
+        put16(entry(key)+20,4);
+        put16(entry(key)+22,16*key);
+        put32(entry(key)+16,0x40020);
+        memcpy(db+entry(5),rails[5],6);
+        put32(entry(5)+16,0x40050);
+        db[base+16*key]=1;
+    }
     put32(entry(5)+16,0x40004); check.inspect(db,sizeof db);
     assert((check.vrm&0x21)==0);
     put32(entry(5)+16,0x40050); db[base+5*16]=2; check.inspect(db,sizeof db);
@@ -421,7 +444,7 @@ int main() {
                        "both rc=-1 count=0 domains=0 batches=0 max=0 commit=00 end=00"));
         assert(nx_battery_bw_text(r.text, strlen(r.text)) == -EOVERFLOW);
         assert(nx_battery_bw_text(nullptr, 0) == -EINVAL);
-        assert(!nxio_plan(&r) && !strcmp(r.text,"io=preview vrm=00 bcm=38 xo=1 mx=-1 cx=-1 mmcx=-1/-1/-1/-1 baseline=unknown applied=0"));
+        assert(!nxio_plan(&r) && !strcmp(r.text,"io=preview vrm=00 bcm=38 xo=1 mx=-1 cx=-1 mmcx=-1/-1/-1/-1 baseline=unknown applied=0 vrm_check=111111"));
         assert(nx_io_plan_text(r.text,strlen(r.text))==-EOVERFLOW && !r.text[0]);
         assert(nx_io_plan_text(nullptr,0)==-EINVAL);
         assert(allocs == frees && frees == 2 && maps == 2 && reads == kCmdDbSize / 4 && releases == 1);

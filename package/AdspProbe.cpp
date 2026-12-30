@@ -2378,9 +2378,11 @@ extern "C" int nx_io_plan_text(char *buf, size_t bytes) {
     if (const int rc=nxAdspResources(snapshot,false)) return rc;
     const auto &p=snapshot.ports;
     const auto hs=p.preview(nx_io::Speed::High),ss=p.preview(nx_io::Speed::Super);
+    char checks[nx_io::railCount+1]={};
+    for (unsigned i=0;i<nx_io::railCount;++i) checks[i]=char('0'+unsigned(p.check[i]));
     const int n=snprintf(buf,bytes,"io=preview vrm=%02x bcm=%02x xo=%u mx=%d cx=%d mmcx=%d/%d/%d/%d "
-                         "baseline=unknown applied=0",p.vrm,p.bcm,unsigned(p.xo),p.mx,p.cx,
-                         p.mmcx[0],p.mmcx[1],p.mmcx[2],p.mmcx[3]);
+                         "baseline=unknown applied=0 vrm_check=%s",p.vrm,p.bcm,unsigned(p.xo),p.mx,p.cx,
+                         p.mmcx[0],p.mmcx[1],p.mmcx[2],p.mmcx[3],checks);
     if (n<=0 || size_t(n)>=bytes) {buf[0]=0;return -EOVERFLOW;}
     if (!hs.valid || !ss.valid) return n;
     size_t pos=size_t(n);
