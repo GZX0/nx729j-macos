@@ -2,18 +2,19 @@
 
 ## 2026-12-30 中断分步验证版 70fd20c
 
-[构建 52687819266](https://github.com/GZX0/nx729j-macos/actions/runs/52687819266) 已成功。[源码 70fd20c](https://github.com/GZX0/nx729j-macos/commit/70fd20cc8f6b588a84e99ebb3ba9cc913eac8ae4) 包含 100eb67 以后的 7 个提交。macOS 26 构建机运行 14 分 22 秒，沿用 `target=kernel`、`screen_settings=true` 和原安装的 Data 配对。两份镜像位于本机 `ci-52687819266` 目录内。**未刷写，手机最近实测版本为 100eb67。**
+[构建 52687819266](https://github.com/GZX0/nx729j-macos/actions/runs/52687819266) 已成功。[源码 70fd20c](https://github.com/GZX0/nx729j-macos/commit/70fd20cc8f6b588a84e99ebb3ba9cc913eac8ae4) 包含 100eb67 以后的 7 个提交。macOS 26 构建机运行 14 分 22 秒，沿用 `target=kernel`、`screen_settings=true` 和原安装的 Data 配对。两份镜像位于本机 `ci-52687819266` 目录内。**在线版已写入 boot_a，已进入桌面、自动联网并完成两项 SSH 测试。**
 
 | boot_a 镜像 | 用途 | SHA-256 |
 | --- | --- | --- |
-| nx729j-70fd20c-adsp-online.img | 优先实测。进桌面后通过 SSH 分步验证 IPCC 和 GIC518，ADSP 不自动启动 | `43db9ff645afc3615ffdb03d9036afd0161aa730943ea6f8d84e5b63b9de3797` |
+| nx729j-70fd20c-adsp-online.img | 当前实机版本。可通过 SSH 验证 IPCC 和 GIC518，ADSP 不自动启动 | `43db9ff645afc3615ffdb03d9036afd0161aa730943ea6f8d84e5b63b9de3797` |
 | nx729j-70fd20c-control-center.img | 同内核的日常启动配置，ADSP 关闭 | `38543c0015e056a62cf5dd63651496e51433019e833393c62ed9c65fd5746e02` |
 
 两份均为 71,491,584 字节，低于 96 MiB。各自的两项菜单和 995 字节启动参数与 100eb67 对应版本一致。保留原生横屏 2×、直触、亮度、按键、KeyStore、Wi-Fi 和 SSH。没有重建 Data 或系统卷，也未启用 USB 主机、升压或主动切换角色。系统启动时仍可能正常更新 Data 上的钥匙串文件。
 
 - 在按仓库原始换行格式检出的独立副本上，174 项相关回归测试及 4244 条底层 C 检查通过。加密归档摘要和 GitHub 一致，解密后内核 SHA-256 与构建日志一致，为 `b75b111b890fd178b15c38a64b302e8650c6da73fc58b2d1f6226f25e239acbf`。
 - 在 Mach-O 内核中验证了 57 个函数定义，以及 `kern.nxipcc_claim`、`kern.nxpdc_parent`、`kern.nxbat_start` 的注册表和处理函数。镜像独立回读验证 29 个接口名、引导头、UEFI、DTB、两份 FAT、Data 配对、无线组件、GPU、信任和根卷策略。换入 A740 固件后两份嵌入内核 SHA-256 均为 `9f4a41b5129ef72190ecc46fc360684a8606b0dd070a7dc39e141fb3704b037c`。
-- [两项试验](nx729j-pdc-next.md)均需管理员单独发起。GIC518 试验开始预留后会禁止本次开机继续启动 ADSP。优先验证 IPCC，再决定是否测试 GIC518。只有取得真实的 READY、GLINK、charger_pd 以及 UCSI 新回执后，才可继续判断电量和 Hub 能力。
+- 刷写前核对了两份本机备份中的设备编号、槽位、解锁状态、分区容量和镜像摘要。fastboot 自动读取 super 前 1 MiB 时返回 `unknown command`，发送和写入 boot_a 均为 OKAY。确认失败行只涉及读取 super 后单独发出重启，返回 OKAY。没有重复刷写、写入其他分区或从手机回读 boot_a。
+- [两项实测](nx729j-pdc-next.md)后，IPCC 已切到显式确认，GIC518 已预留并屏蔽，SPI486 配置字仍全 1。本次开机内 ADSP 启动被测试逻辑禁止，UCSI 仍离线。面板亮度目标和回读均为 2007，前后两次采样的 41 个温度点均有效且无告警。电脑直连期间 USB 受电和 Wi-Fi 正常。实机结果单独保存在本机 `ci-52687819266/device-trials.json`，保留原始构建清单不变。
 
 ## 2026-12-30 手动 ADSP 与日常版 100eb67
 

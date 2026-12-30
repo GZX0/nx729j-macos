@@ -2,6 +2,21 @@
 
 ## 当前结论
 
+2026-12-30，手机运行 `70fd20c` 在线版，SSH 实测接管了 APSS 的中断与确认方式。**GIC 父线改成边沿后，第二段 SPI486 所在的 32 位配置字仍全 1。** 在这次初始状态下，仅配置 GIC 不足以让该字反映边沿。没有验证看门狗事件实际到达，也没有改写 PDC6 或共享 SPI 字。
+
+| 阶段 | 实机读数 | 结论 |
+| --- | --- | --- |
+| 启动 | `nxipcc_claim=0 nxpdc_parent=0 nxbat_start=1`，线路均为 `60`，`ipcc_ack=read` | 没有自动接管，和上版基线相同 |
+| 手动接管 IPCC 一次 | `nxipcc_claim=2`，两次重新采样都得到 `rsc=60 ipcc=61 wdog=60 conflict=2 unknown=0 ipcc_ack=explicit ipcc_held=1` | 标志中的 2 对应本驱动预留且保持屏蔽的 INTID 261。此时未验证 DSP 消息收发 |
+| 父线试验前 | `version=30000 type_bits=4 enable_bit=0 wdog=60 spi_level=na spi_error=ones` | 接管 IPCC 未改变 PDC6 配置 |
+| 手动试验父线一次 | `nxpdc_parent=2 nxbat_start=4 nxbat_publish=0`，`ucsi=offline gen=0` | GIC 已切为上升沿并保持屏蔽，SPI 配置字未变。按照试验设计，直到重启都不能启动 ADSP |
+
+之后的 `nxadsp` 与 `nxpdc6` 仍是父线试验之前的缓存。请以 `nxpdc_parent` 的本轮结果为准。全 1 的原因仍未确定，不能按可写的复位默认值处理。下一步需要核对 A17 对该窗的访问权限，并与同机 Linux 的实际中断配置对照。Wi-Fi 仍为 `st=17 err=0`，USB-C 仍为 CC2 受电。
+
+板级 UEFI 的 `MemoryMapLib.c` 把 `0x17000000` 起的 32 MiB 标为 `APSS_HM`。红魔设备树给 RIMPS 的首段为 `0x17400000 + 0x10`，给 PDC 的第二段为 `0x174000f0 + 0x64`。二者同页但互不重叠。RIMPS 的可读性不能证明 SPI 配置字可访问。A17 的 `qcom-pdc.ko` 明确使用 GIC-SPI 编号，但现有资料未提供该字的有效位掩码或复位值。
+
+## 100eb67 在线版基线
+
 2026-12-30，手机已运行 `100eb67` 在线版。SSH 三轮读到相同结果。PDC 主窗有效，第二段 SPI486 配置字连续返回全 1。这解释了上一版的 I/O 错误，无法由此判断全部线路确为电平还是配置字受限。看门狗的主窗类型为 4、使能为 0，单独这一项已足以阻止启动。另外，APSS IPCC 继承了读后清除模式。当前 ADSP、[UCSI](nx729j-typec.md) 和依赖它们的电量、传感器服务均未上线。
 
 ```text
@@ -13,7 +28,7 @@ PDC6 version=30000 type_bits=4 enable_bit=0 wdog=60 spi_level=na spi_error=ones 
 
 ## 已加入源码的分步验证
 
-下列功能已编入 [70fd20c 在线版](nx729j-build.md)，内核注册项和镜像均已验证，尚未部署。手机的 Apple Clang 21 已运行包含这两条新路径的用户态模拟。两项都没有开机自动写入，不能通过读缓存触发。
+下列功能已编入 [70fd20c 在线版](nx729j-build.md) 并完成上面的实机验证。手机的 Apple Clang 21 另已运行包含这两条新路径的用户态模拟。两项都没有开机自动写入，不能通过读缓存触发。
 
 1. `bb97ff7` 加入独立的管理员请求 `kern.nxipcc_claim=1`。仅限在线版等待启动时，预留并屏蔽 INTID 261。验证三条线路、CONFIG、触摸供电和系统唤醒状态后，按 Linux 的方式只清 CONFIG 第 0 位。原本已显式确认时不写。不读 RECV_ID，不给 DSP 上电。预留成功后再采第 5 项，应见 `ipcc=61 conflict=2 ipcc_ack=explicit ipcc_held=1`，其余线路仍空闲。第 5 项旧缓存不会自动刷新。完整启动仍需单独检查 PDC6、陈旧消息和其他中断。
 2. `6813d02` 加入单独的管理员请求 `kern.nxpdc_parent=1`，仅限上一步成功后，主窗仍为 3.0.0、类型 4、未使能，第二段完整字仍为全 1，且父线为静默的启动核 Group 1 电平线路。实际动作是预留 INTID 518 并将 GIC 父线设为上升沿，保持屏蔽。在前后各采两份完整快照。绝不写入 PDC 或第二段 SPI 字，也不清除待处理中断。开始预留后本次开机将禁止启动 DSP，`nxbat_start` 变为 4。

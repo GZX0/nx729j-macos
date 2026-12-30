@@ -2,6 +2,10 @@
 
 ## ADSP 与 UCSI 的通信进度
 
+2026-12-30 已部署 `70fd20c`。通过 SSH 单独接管 IPCC，随后测试保持屏蔽的 GIC518。在父线试验前后都读到 `sink=02 sm=39 misc=ab in11=1 cc_match=1`，电脑直连、CC2 受电。端口的 USB 数据角色仍为未知，DP 未启用。试验后 `nxbat_start=4`，`ucsi=offline gen=0 version=0000`，IOUSB 主机设备数为 0。此阶段没有发起 UCSI GET、打开 USB 主机或要求用户接入 Hub。详见 [中断实测结果](nx729j-pdc-next.md)。
+
+## 100eb67 的对照结果
+
 2026-12-30 的在线版 `100eb67` 已在真机启动。电脑直连时读到 `sink=02 sm=39 misc=ab`，CC2、VBUS 存在、手机受电。GPIO11 两次独立采样均为 1，方向一致。USB 数据角色未知，DP 未激活，IOUSB 上的主机外设数为 0。主机控制器启动参数为 `usb=0`。已将这次连接的读数加入[方向与数据角色测试](../tests/nx729j_typec.cpp)。
 
 SSH 提交 `kern.nxucsi_query=1` 返回 `value is not available`，退出码 1。前后均为 `ucsi=offline gen=0 version=0000 err=0 window_ms=0`，未产生新的 UCSI 事务。当前 `nxbat_start=1`，按 [nxManualSubmit](../package/NxUcsiBridge.inc) 的准入条件，必须先到 3 才能排队。这里的 `err=0` 只表示没有远端事务错误记录。先要通过 [PDC6 和共享资源检查](nx729j-pdc-next.md)，再验证 PAS、SMP2P READY、GLINK、QRTR 和 `msm/adsp/charger_pd`。下表来自内存中的双端协议测试。
