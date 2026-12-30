@@ -1,6 +1,29 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Run only by the opt-in Aqua agent upon a fresh power-button release.
 // No synthetic HID, elevated commands or immediate shutdown/restart events.
+// NxButtonPoll keeps the last SPMI error even after a successful read.
+// 1 and 2 are br_wait_status results. Other failures (including HID)
+// must not be treated as a recovered observer. Never rely on age alone.
+function nxMenuState(text) {
+    var lines = text.split(/[\r\n]+/);
+    var keys = /^keys st=5 samples=(\d+) reports=(\d+) readerr=(\d+) err=([012])$/.exec(lines[1]);
+    var panel = /^display off=0 validated=\d+ copy=[1-9]\d* blank=(\d+) retired=[1-9]\d* transfers=\d+ err=0$/.exec(lines[2]);
+    var press = /^power down=(\d+) up=(\d+) sleep_taps=\d+$/.exec(lines[3]);
+    if (lines.length !== 4 || !keys || !panel || !press || press[1] !== press[2] ||
+        Number(keys[1]) > 4294967295 || Number(keys[2]) > 4294967295 ||
+        Number(keys[3]) > 4294967295 || (keys[4] !== "0" && !Number(keys[3])))
+        throw Error("display or keys unavailable");
+    return {samples: Number(keys[1]), recovered: keys[4] !== "0",
+        signature: [keys[2], keys[3], keys[4], panel[1], lines[3]].join("/")};
+}
+function nxMenuStable(a, b) {
+    var advance = (b.samples - a.samples) >>> 0;
+    // Sampling is paced at 10 ms. Reject a stalled worker, resets,
+    // an intervening key or display event and any new bus error.
+    if (a.signature !== b.signature || advance < 2 || advance > 50)
+        throw Error("key sample changed or stale");
+    return b.signature;
+}
 function run(args) {
     if (args.length !== 1 || !/^[1-9][0-9]{0,9}$/.test(args[0]) ||
         Number(args[0]) > 4294967295) return;
@@ -25,13 +48,10 @@ function run(args) {
         "sysctl -n kern.nxinput"
     ].join("\n");
     function active() {
-        var lines = app.doShellScript(status).split(/[\r\n]+/);
-        var keys = /^keys st=5 samples=\d+ reports=(\d+) readerr=(\d+) err=0$/.exec(lines[1]);
-        var panel = /^display off=0 validated=\d+ copy=[1-9]\d* blank=(\d+) retired=[1-9]\d* transfers=\d+ err=0$/.exec(lines[2]);
-        var press = /^power down=(\d+) up=(\d+) sleep_taps=\d+$/.exec(lines[3]);
-        if (lines.length !== 4 || !keys || !panel || !press || press[1] !== press[2])
-            throw Error("display or keys unavailable");
-        return [keys[1], keys[2], panel[1], lines[3]].join("/");
+        var first = nxMenuState(app.doShellScript(status));
+        if (!first.recovered) return first.signature;
+        $.NSThread.sleepForTimeInterval(0.06);
+        return nxMenuStable(first, nxMenuState(app.doShellScript(status)));
     }
     function ask(message, buttons) {
         var start = Date.now();

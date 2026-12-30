@@ -19,7 +19,9 @@ function exercise(options = {}) {
             }
             ++checks;
             if (options.lockedAt === checks) throw Error("locked");
-            return ["touch", "keys st=5 samples=604 reports=16 readerr=0 err=0",
+            const samples = options.stalled ? 604 : (604 + checks * 6);
+            const errors = options.newErrorAt === checks ? 3 : options.readerr || 0;
+            return ["touch", "keys st=5 samples=" + samples + " reports=16 readerr=" + errors + " err=" + (options.err || 0),
                     "display off=0 validated=12 copy=12 blank=" + (options.blankAt === checks ? 2 : 1) +
                     " retired=12 transfers=12 err=0", "power down=2 up=2 sleep_taps=1"].join("\r");
         },
@@ -48,10 +50,11 @@ function exercise(options = {}) {
     };
     const ctx = vm.createContext({
         Application: {currentApplication: () => app}, ObjC: {import() {}},
-        $: {NSAppleEventDescriptor: descriptor}, Ref: () => []
+        $: {NSAppleEventDescriptor: descriptor, NSThread: {sleepForTimeInterval(s) { assert.equal(s, 0.06); }}}, Ref: () => []
     });
     vm.runInContext(source, ctx);
     if (options.lockedAt) assert.throws(() => ctx.run(["65"]), /locked/);
+    else if (options.reject) assert.throws(() => ctx.run(["65"]), /keys unavailable|key sample changed/);
     else ctx.run(options.args || ["65"]);
     assert.equal(prompts.length, options.prompts === undefined ? 2 : options.prompts);
     assert.deepEqual(sent, options.sent || []);
@@ -69,3 +72,20 @@ exercise({timeoutAt: 1, prompts: 1});
 exercise({timeoutAt: 2});
 exercise({choices: [1, 1], sent: [0x72727374]});
 exercise({sent: [0x7273646e]});
+for (const err of [1, 2]) {
+    exercise({readerr: 2, err, choices: [0], prompts: 1});
+    exercise({readerr: 2, err, choices: [1, 1], sent: [0x72727374]});
+    exercise({readerr: 2, err, timeoutAt: 1, prompts: 1});
+    exercise({readerr: 2, err, serial: "0", prompts: 0});
+    exercise({readerr: 2, err, stalled: true, reject: true, prompts: 0});
+    exercise({readerr: 2, err, lockedAt: 2, prompts: 0});
+    exercise({readerr: 2, err, lockedAt: 4, prompts: 1});
+    exercise({readerr: 2, err, lockedAt: 6});
+    for (const at of [2, 4, 6]) {
+        exercise({readerr: 2, err, newErrorAt: at, reject: true, prompts: at/2 - 1});
+        exercise({readerr: 2, err, blankAt: at, reject: true, prompts: at/2 - 1});
+    }
+    exercise({readerr: 0, err, reject: true, prompts: 0});
+}
+for (const err of [-1, 3, -536870212]) exercise({readerr: 2, err, reject: true, prompts: 0});
+exercise({readerr: 4294967296, err: 2, reject: true, prompts: 0});
