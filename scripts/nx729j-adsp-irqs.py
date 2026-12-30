@@ -85,6 +85,14 @@ def rpmh_resources(rsc, adsp, pcie, resolve):
     require(len(drivers) == 1 and drivers[0].cells("qcom,tcs-offset") == [0xd00],
             "wrong apps_rsc DRV2 or TCS offset")
     drv = drivers[0]
+    # The DRV configuration register reports capacity only. The A17
+    # channel assigns the first three slots to active requests in order.
+    channels = [n for n in drv.children if n.enabled() and
+                (n.name.startswith("channel@") or "qcom,tcs-config" in n.properties)]
+    require(len(channels) == 1 and channels[0].name == "channel@0"
+            and channels[0].cells("qcom,tcs-config") == [2, 3, 0, 2, 1, 2, 3, 0, 4, 1]
+            and all("qcom,tcs-config" not in n.properties for n in (rsc, drv)),
+            "review apps_rsc DRV2 TCS layout")
     names, windows = rsc.strings("reg-names"), registers(rsc)
     require(rsc.cells("qcom,drv-count") == [3] and len(windows) == len(names) == 3
             and set(names) == {"drv-0", "drv-1", "drv-2"}, "ambiguous apps_rsc windows")

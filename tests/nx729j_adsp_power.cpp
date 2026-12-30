@@ -32,6 +32,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, unsigned flags) {
 uint32_t rsc[0x2000 / 4], mailbox[0x400 / 4];
 constexpr unsigned wcn=0xd20/4, touch=0x1260/4;
 unsigned peerFault,peerAt,peerReads,peerChange;
+unsigned slotFault,slotAt,slotPasses,writesAtChange;
 QcomRscLayout gLayout;
 QcomQmp gQmp;
 uint32_t gRscIrqBits;
@@ -66,6 +67,11 @@ uint32_t rd(const Window &w, uint64_t at) {
     const unsigned reg = unsigned(at / 4);
 #if NX729J_ADSP
     if (reg==3 || (reg>=wcn && reg<wcn+4) || (reg>=touch && reg<touch+4)) {
+        // The DRV config is read once per pass, before any active slot.
+        if (reg==3 && slotFault && ++slotPasses==slotAt) {
+            rsc[slotFault]^=slotFault==status ? 0x80u : slotFault==control ? active : 1u;
+            writesAtChange=writes;
+        }
         if (reg==peerFault && ++peerReads==peerAt) rsc[reg]^=peerChange;
         return rsc[reg];
     }
@@ -256,6 +262,7 @@ void reset() {
 #if NX729J_ADSP
     nxSmp2pPaused = nxClientPending = false;
     nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
+    slotFault=slotAt=slotPasses=writesAtChange=0;
     rsc[3]=(8u<<12)|(16u<<27);
     rsc[wcn]=1; rsc[touch]=7;
     rsc[wcn+2]=rsc[touch+2]=1;
@@ -292,6 +299,22 @@ void voteChecks() {
         assert(attachIrqs() && !vote(5,6) && !vote(0,0));
         assert(!nxRscIrqPair && rsc[irqEnable]==1 && !rsc[irqStatus] &&
                rsc[wcn]==a && rsc[touch]==b && !rsc[slotWait]);
+    }
+    // A stable but wrong TCS1 value in both passes is just as unsafe as
+    // a change between them. No write or W1C may follow either fault.
+    constexpr unsigned own[]={slotWait,control,status,enable};
+    for (unsigned reg : own) {
+        for (unsigned when=1;when<=14;++when) {
+            reset();
+            rsc[irqEnable]=3; rsc[irqStatus]=0;
+            assert(attachIrqs());
+            slotFault=reg; slotAt=when;
+            assert(vote(5,6)<0 && slotPasses>=when && writes==writesAtChange);
+            if (when<=2) assert(!writes && !nxVoteInFlight);
+            else assert(nxVoteInFlight && vote(0,0)==-16 && writes==writesAtChange);
+            if (when<=10) assert(!clears);
+            assert(rsc[wcn]==1 && rsc[touch]==7);
+        }
     }
     constexpr unsigned neighbors[]={3,wcn,wcn+1,wcn+2,wcn+3,touch,touch+1,touch+2,touch+3};
     for (unsigned reg : neighbors) {

@@ -50,6 +50,16 @@ class Adsp(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             self.compile_host(folder, ())("nx729j_socinfo", 1)
 
+    def test_pdc_mapping(self):
+        # The survey mock starts at the resource base. Exercise the actual
+        # physical-page alignment and offset recovery separately.
+        source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
+        start = source.index("struct Window {")
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            (Path(folder) / "NxPdcMap.inc").write_text(
+                source[start:source.index("void wr(", start)], encoding="utf-8")
+            self.compile_host(folder, ())("nx729j_adsp_pdc_map", 1)
+
     def test_read_only_cmd_db(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")
         export = (PACKAGE / "BootDiagExport.c").read_text(encoding="utf-8")

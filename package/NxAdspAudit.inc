@@ -81,14 +81,24 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     if (pdcOnly) {
         if ((first.unknown() | first.conflict()) & 4u) return -EBUSY;
         NxPdcSample route{};
-        if (const int rc = nxReadPdc6(route, true, ready)) return rc;
+        const int rc = nxReadPdc6(route, true, ready);
+        if (rc && (rc != -EIO || (!route.error && !route.spiError))) return rc;
         if (!nxScanIrqs(last, ready) || !first.same(last)) return -EBUSY;
         // Even a valid readback cannot rule out read-as-zero registers.
         // Do not export the other 31 pins in a legacy enable word.
         const char *spi = route.level < 0 ? "" : route.level ? " spi_level=1" : " spi_level=0";
-        const int n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x%s v30_reset=%u applied=0",
-                               route.version, route.pin.trigger, route.pin.enabled,
-                               last.flags[2], spi, unsigned(route.reset));
+        int n;
+        if (route.error) {
+            n = snprintf(text, size, "PDC6 error=%s wdog=%02x applied=0", route.error, last.flags[2]);
+        } else if (route.spiError) {
+            n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x "
+                         "spi_level=na spi_error=%s applied=0", route.version, route.pin.trigger,
+                         route.pin.enabled, last.flags[2], route.spiError);
+        } else {
+            n = snprintf(text, size, "PDC6 version=%x type_bits=%d enable_bit=%d wdog=%02x%s v30_reset=%u applied=0",
+                         route.version, route.pin.trigger, route.pin.enabled,
+                         last.flags[2], spi, unsigned(route.reset));
+        }
         return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
     }
     if (!mapWindow(obs, kRscDrv, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {

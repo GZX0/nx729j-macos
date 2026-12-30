@@ -243,6 +243,9 @@ struct NxPdcSample {
     uint32_t version = 0, config = UINT32_MAX;
     int level = -1;
     bool reset = false;
+    // Diagnostic labels only. A partial sample always returns -EIO and
+    // cannot be used by nxCheckIrqs to admit the ADSP worker.
+    const char *error = nullptr, *spiError = nullptr;
 };
 // Keep all three IRQ reads under the same constraints as the two
 // MMIO windows. The owner must reject an interrupted observation.
@@ -262,14 +265,22 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
     out = {};
     if (!ready()) return -EBUSY;
     Mapping pdc{};
-    if (!mapWindow(pdc.w, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
+    if (!mapWindow(pdc.w, 0xb220000, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
+        if (audit) out.error = "pdc_map";
+        return ready() ? -EIO : -EBUSY;
+    }
     auto read = [&](const Window &w, uint32_t offset, uint32_t &value) {
         if (!ready()) return false;
         value = rd(w, offset);
         return ready();
     };
-    uint32_t ver = 0, cfg = 0, bank = 0;
+    uint32_t ver = 0, cfg = 0, bank = 0, verify = 0;
     if (!read(pdc.w, Pin::versionOffset, ver)) return -EBUSY;
+    if (ver == UINT32_MAX && audit) {
+        if (!read(pdc.w, Pin::versionOffset, verify) || verify != ver) return -EBUSY;
+        out.error = "version_ones";
+        return -EIO;
+    }
     if (ver >> 16 != 3) return -ENOTSUP;
     const bool legacy = ver < Pin::perPinEnable;
     if (!read(pdc.w, Pin::configOffset, cfg) ||
@@ -277,27 +288,37 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
     // The A17 DT explicitly exposes an MMIO SPI config word for PDC v3.0.
     // No SCM fallback or mutation. A normal blocked preflight needs no
     // second mapping. A manual audit can also check the reset state.
-    const bool checkSpi = ver == nx_adsp::Pdc3::version && cfg != UINT32_MAX && bank != UINT32_MAX &&
+    const auto pin = Pin::decode(ver, cfg, bank);
+    const bool checkSpi = ver == nx_adsp::Pdc3::version && pin.trigger >= 0 && pin.enabled >= 0 &&
                           (audit || (cfg == nx_adsp::Pdc3::rising && (bank & nx_adsp::Pdc3::bit)));
     int level = -1;
+    const char *spiError = nullptr;
     if (checkSpi) {
         Mapping mode{};
         if (!ready()) return -EBUSY;
-        if (!mapWindow(mode.w, Pin::spiBase, Pin::spiBytes, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
-        uint32_t first = 0, second = 0;
-        if (!read(mode.w, Pin::spiOffset, first) ||
-            !read(mode.w, Pin::spiOffset, second) || first != second) return -EBUSY;
-        level = Pin::spiLevel(first);
-        if (level < 0) return -EIO;
+        if (!mapWindow(mode.w, Pin::spiBase, Pin::spiBytes, kIOMapInhibitCache | kIOMapReadOnly)) {
+            spiError = "map";
+        } else {
+            uint32_t first = 0, second = 0;
+            if (!read(mode.w, Pin::spiOffset, first) ||
+                !read(mode.w, Pin::spiOffset, second) || first != second) return -EBUSY;
+            level = Pin::spiLevel(first);
+            if (level < 0) spiError = "ones";
+        }
+        if (spiError && !audit) return -EIO;
     }
-    uint32_t verify = 0;
+    // An unavailable SPI word never implies edge or level. Keep the
+    // independently stable pin fields for an explicit observation only.
     if (!read(pdc.w, Pin::versionOffset, verify) || verify != ver ||
         !read(pdc.w, Pin::configOffset, verify) || verify != cfg ||
         (legacy && (!read(pdc.w, Pin::bankOffset, verify) || verify != bank))) return -EBUSY;
-    const auto pin = Pin::decode(ver, cfg, bank);
-    if (pin.trigger < 0 || pin.enabled < 0) return -EIO;
-    out = {pin, ver, cfg, level, nx_adsp::Pdc3::candidate(ver, cfg, bank)};
-    return 0;
+    if (pin.trigger < 0 || pin.enabled < 0) {
+        if (audit) out.error = cfg == UINT32_MAX ? "config_ones" :
+                               bank == UINT32_MAX ? "bank_ones" : "reserved";
+        return -EIO;
+    }
+    out = {pin, ver, cfg, level, !spiError && nx_adsp::Pdc3::candidate(ver, cfg, bank), nullptr, spiError};
+    return spiError ? -EIO : 0;
 }
 
 int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
@@ -579,27 +600,39 @@ bool gIrq;
 // Only the ADSP thread owns this flag. A failed transaction, including
 // failed cleanup, must never be reused by rollback or a second vote.
 bool nxVoteInFlight;
+constexpr uint32_t nxActive = 1u << 16, nxTriggered = nxActive | (1u << 24);
 // Read only the three AP active slots. The boot-time wireless seal is
 // not proof that the other slots stayed unchanged through this IRQ.
 // Only used with the full active RSC mapping, never the 4 KiB survey.
 struct NxRscPeers {
+    enum Phase { Idle, Prepared, Completed, Retired };
     nx_wcn::Drv2Snapshot first{};
-    bool check(uint32_t enabled, bool completed=false) {
+    bool check(uint32_t enabled, Phase phase) {
         nx_wcn::Drv2Snapshot d{};
         nx_wcn::observeDrv2([](uint32_t off,uint32_t &v) {
             if ((off&3u) || off>=0x2000 || nxBlocked()) return false;
             v=rd(gRsc,off);
             return true;
         },d);
+        const bool completed = phase == Completed || phase == Retired;
         if (!d.version || d.irqEnable!=enabled || (d.irqStatus&~7u) ||
             bool(d.irqStatus&kNxIrq)!=completed || nxBlocked()) return false;
+        // Bind our own slot to the same double-read snapshot as its peers.
+        // The wait words retained by WLAN/Goodix are not TCS1 ownership.
+        // Both votes must be intact before the trigger and after completion,
+        // then disabled before acknowledging our pending IRQ.
+        const auto &own = d.tcs[kNxTcs];
+        const uint32_t control = phase == Prepared ? nxActive : phase == Completed ? nxTriggered : 0;
+        const uint32_t commands = control ? 3u : 0u;
+        if (own.status != 1 || own.control != control ||
+            own.wait != commands || own.enabled != commands) return false;
         for (unsigned i=0;i<=2;i+=2) {
             const auto &t=d.tcs[i];
             if (t.status!=1 || t.control || t.enabled ||
                 (t.wait && t.wait!=(i?7u:1u))) return false;
         }
         if (!first.version) {
-            if (completed || (enabled&d.irqStatus)) return false;
+            if (phase != Idle || (enabled&d.irqStatus)) return false;
             first=d;
         }
         return first.version==d.version && first.config==d.config &&
@@ -608,7 +641,6 @@ struct NxRscPeers {
                first.irqStatus==(d.irqStatus&~kNxIrq);
     }
 };
-constexpr uint32_t nxActive = 1u << 16, nxTriggered = nxActive | (1u << 24);
 constexpr uint32_t nxIssued = 1u << 8, nxComplete = 1u << 16;
 
 bool nxVotePending(uint32_t masked) {
@@ -646,7 +678,7 @@ int vote(uint32_t lcx, uint32_t lmx) {
     const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
     const uint32_t masked = irqEnable & ~kNxIrq, armed = irqEnable | kNxIrq;
     NxRscPeers peers{};
-    if (!peers.check(irqEnable)) return -16;
+    if (!peers.check(irqEnable, NxRscPeers::Idle)) return -16;
     auto put = [&](uint64_t off, uint32_t value) {
         if (nxBlocked()) return false;
         wr(gRsc, off, value);
@@ -674,10 +706,10 @@ int vote(uint32_t lcx, uint32_t lmx) {
         if (writes[i].offset != gLayout.irq_clear && !put(kRscTcs + writes[i].offset, writes[i].value)) return -5;
     const uint32_t status = rd(gRsc, base + gLayout.status);
     if (!(status & 1u) || status == UINT32_MAX || !matches(nxActive) ||
-        !peers.check(irqEnable) || rd(gRsc, kRscTcs) != irqEnable ||
+        !peers.check(irqEnable, NxRscPeers::Prepared) || rd(gRsc, kRscTcs) != irqEnable ||
         (rd(gRsc, kRscTcs + gLayout.irq_status) & armed) ||
         (armed != irqEnable && !put(kRscTcs, armed)) ||
-        !peers.check(armed) || (rd(gRsc, kRscTcs + gLayout.irq_status) & armed)) return -5;
+        !peers.check(armed, NxRscPeers::Prepared) || (rd(gRsc, kRscTcs + gLayout.irq_status) & armed)) return -5;
     __atomic_store_n(&nxRscIrqPair, armed | ((peers.first.irqStatus|kNxIrq)<<8), __ATOMIC_RELEASE);
     __atomic_store_n(&gRscIrqBits, kNxIrq, __ATOMIC_RELEASE);
     if (!put(base + gLayout.control, nxTriggered)) return -5;
@@ -695,17 +727,17 @@ int vote(uint32_t lcx, uint32_t lmx) {
     if (done <= 0) return done ? done : -60;
     // Linux rpmh-rsc.c __tcs_set_trigger(false): clear trigger before
     // clearing active mode. Retire the two slots before acknowledging IRQ.
-    if (!matches(nxTriggered) || !peers.check(masked,true) || !put(base + gLayout.control, nxActive) ||
+    if (!matches(nxTriggered) || !peers.check(masked, NxRscPeers::Completed) || !put(base + gLayout.control, nxActive) ||
         !put(base + gLayout.control, 0) || !put(base + gLayout.cmd_enable, 0) ||
-        !put(base + gLayout.wait_for_cmpl, 0) || !peers.check(masked,true) || !nxVotePending(masked)) return -5;
+        !put(base + gLayout.wait_for_cmpl, 0) || !peers.check(masked, NxRscPeers::Retired) || !nxVotePending(masked)) return -5;
     wr(gRsc, kRscTcs + gLayout.irq_clear, kNxIrq);
     uint32_t current;
-    if (!nxRscAvailable(&current) || current != masked || !peers.check(masked)) return -5;
+    if (!nxRscAvailable(&current) || current != masked || !peers.check(masked, NxRscPeers::Idle)) return -5;
     __atomic_store_n(&gRscIrqBits, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&nxRscIrqPair, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
     if (irqEnable != masked && (rd(gRsc, kRscTcs) != masked || !put(kRscTcs, irqEnable))) return -5;
-    if (!peers.check(irqEnable)) return -5;
+    if (!peers.check(irqEnable, NxRscPeers::Idle)) return -5;
     nxVoteInFlight = false;
     native_adsp_stats[15] = native_adsp_stats[15] & ~(1 << 15);
     return 0;

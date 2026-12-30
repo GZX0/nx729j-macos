@@ -46,6 +46,7 @@ def tree(*changes):
                  "reg": (0x17a00000, 0x10000, 0x17a10000, 0x10000, 0x17a20000, 0x10000),
                  "interrupts": (0, 3, 4, 0, 4, 4, 0, 5, 4)},
         "/rsc/drv": {"qcom,drv-id": 2, "qcom,tcs-offset": 0xd00},
+        "/rsc/drv/channel@0": {"qcom,tcs-config": (2, 3, 0, 2, 1, 2, 3, 0, 4, 1)},
         "/rsc/drv/xo": {"compatible": "qcom,kalama-rpmh-clk", "#clock-cells": 1, "phandle": 6},
         "/rsc/drv/other": {"compatible": "qcom,kalama-rpmh-clk", "#clock-cells": 1, "phandle": 7},
         "/rsc/drv/cx": {"compatible": "qcom,rpmh-arc-regulator", "qcom,resource-name": "lcx.lvl"},
@@ -135,6 +136,21 @@ class AdspIrqs(unittest.TestCase):
         other_id = tree(("/adsp", "clocks", (6, 1)), ("/pcie", "clocks", (10, 6, 1, 11, 6, 0)))
         with self.assertRaisesRegex(ValueError, "RPMh clock 0"):
             CHECK(io.BytesIO(image(other_id)))
+
+    def test_drv2_active_slot_assignment_in_all_trees(self):
+        good = tree()
+        key = "qcom,tcs-config"
+        for change in (
+            ("/rsc/drv/channel@0", "status", "disabled"),
+            ("/rsc/drv/channel@0", key, ()),
+            ("/rsc/drv/channel@0", key, (0, 2, 2, 3, 1, 2, 3, 0, 4, 1)),
+            ("/rsc/drv/channel@0", key, (2, 2, 0, 3, 1, 2, 3, 0, 4, 1)),
+            ("/rsc/drv/channel@0", key, (2, 3, 0, 2, 1, 2, 3, 0)),
+            ("/rsc/drv", key, (2, 3)),
+            ("/rsc/drv/other", key, (2, 3)),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "DTB 7: .*DRV2 TCS"):
+                CHECK(io.BytesIO(image(*([good] * 6), tree(change))))
 
     def test_wrong_rpmh_resources_rejected_in_last_tree(self):
         good = tree()

@@ -833,10 +833,46 @@ static void auditTests() {
     spiChange=spiReads+2;
     assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report && maps==releases);
     spiCfg=UINT32_MAX;
-    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report && maps==releases);
+    assert(nx_pdc_status(report,sizeof report)>0 && maps==releases);
+    assert(!strcmp(report,"PDC6 version=30000 type_bits=4 enable_bit=0 wdog=60 "
+                   "spi_level=na spi_error=ones applied=0"));
+    assert(nx_pdc_status(report,8)==-EOVERFLOW && !nxAuditBusy);
+    NxPdcSample sample{};
+    assert(nxReadPdc6(sample,true,nxAuditAwake)==-EIO && sample.level<0 && !sample.reset);
+    for (unsigned offset=4;offset<=6;++offset) {
+        flipAt=pdcReads+offset;
+        assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    }
+    changedAt=auditCalls+6;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    const unsigned beforeSpiMap=spiReads;
     failAt=maps+2;
-    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report && maps==releases+1);
+    assert(nx_pdc_status(report,sizeof report)>0 && maps==releases+1 && spiReads==beforeSpiMap);
+    assert(!strcmp(report,"PDC6 version=30000 type_bits=4 enable_bit=0 wdog=60 "
+                   "spi_level=na spi_error=map applied=0"));
+    --maps;
+    failAt=maps+2;
+    flipAt=pdcReads+5;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report && maps==releases+1);
+    --maps;
+    failAt=maps+1;
+    assert(nx_pdc_status(report,sizeof report)>0 && maps==releases+1);
+    assert(!strcmp(report,"PDC6 error=pdc_map wdog=60 applied=0"));
+    --maps;
+    failAt=maps+1;
+    changedAt=auditCalls+4;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report && maps==releases+1);
+    --maps;
+    // No diagnostic can admit a worker, even with an otherwise valid pin.
+    pdcCfg=6; pdcBank=64;
+    failAt=maps+1;
+    assert(nxCheckIrqs(0)==-EIO && maps==releases+1);
+    --maps;
+    failAt=maps+2;
+    assert(nxCheckIrqs(0)==-EIO && maps==releases+1);
     --maps; failAt=0;
+    assert(nxCheckIrqs(0)==-EIO && maps==releases);
+    pdcCfg=4; pdcBank=0x80;
     awake=false;
     assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
     awake=true;
@@ -861,16 +897,29 @@ static void auditTests() {
         assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
     }
     pdcBank = UINT32_MAX;
-    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report);
+    const unsigned beforeBadPin=spiReads;
+    assert(nx_pdc_status(report,sizeof report)>0 && !strcmp(report,"PDC6 error=bank_ones wdog=60 applied=0"));
+    assert(nxCheckIrqs(0)==-EIO);
+    pdcBank = 0;
+    pdcCfg = UINT32_MAX;
+    assert(nx_pdc_status(report,sizeof report)>0 && !strcmp(report,"PDC6 error=config_ones wdog=60 applied=0"));
+    assert(nxCheckIrqs(0)==-EIO);
+    pdcCfg = 5;
+    assert(nx_pdc_status(report,sizeof report)>0 && !strcmp(report,"PDC6 error=reserved wdog=60 applied=0"));
+    assert(nxCheckIrqs(0)==-EIO && spiReads==beforeBadPin);
     pdcVer = 0x30201;
     pdcCfg = 3;
-    assert(nx_pdc_status(report,sizeof report)==-EIO && !*report);
+    assert(nx_pdc_status(report,sizeof report)>0 && !strcmp(report,"PDC6 error=reserved wdog=60 applied=0"));
     pdcCfg = 6;
     changedAt = auditCalls + 6;
     assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
     pdcVer = UINT32_MAX;
     flipAt = pdcReads + 2;
-    assert(nx_pdc_status(report,sizeof report)==-ENOTSUP && pdcReads+1 == flipAt);
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report && pdcReads==flipAt);
+    assert(nx_pdc_status(report,sizeof report)>0 && !strcmp(report,"PDC6 error=version_ones wdog=60 applied=0"));
+    assert(nxCheckIrqs(0)==-ENOTSUP);
+    pdcVer = 0x20000;
+    assert(nx_pdc_status(report,sizeof report)==-ENOTSUP && !*report);
     assert(maps == releases && auditReads == beforeRsc && !nxAuditBusy);
     nxOnlineState=3;
     assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
@@ -889,7 +938,8 @@ static void interruptedAudit() {
     pdcVer=0x30000; pdcCfg=4; pdcBank=0; spiCfg=0;
     flipAt=changedAt=spiChange=0;
     char report[256];
-    for (unsigned pin=0;pin<2;++pin) {
+    for (unsigned pin=0;pin<3;++pin) {
+        spiCfg=pin==2 ? UINT32_MAX : 0;
         auto status=pin?nx_pdc_status:nx_adsp_status;
         const unsigned count=6+(pin?8:32);
         for (unsigned fault=0;fault<2;++fault) {
@@ -910,6 +960,7 @@ static void interruptedAudit() {
         assert(nx_battery_request(1)==-EAGAIN && nxOnlineState==1 && !claims);
         awake=true;
     }
+    spiCfg=0;
     maps=releases=0;
 }
 
