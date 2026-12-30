@@ -21,6 +21,20 @@ sysctl() {
         kern.nxbat) echo "phase=0 percent=-1 usb=-1 details=0" ;;
         kern.nxalt) echo 'alt=offline port=0 events=0' ;;
         kern.nxucsi) echo 'ucsi=offline gen=0 version=0000 err=0 window_ms=0' ;;
+        kern.nxcache)
+            if [ "$mode" = old ]; then return 1; fi
+            n=37
+            if [ "$mode" = stale ] && [ -f .cache ]; then n=38; fi
+            : > .cache
+            echo "cache=1 gen=$n age_ms=na/153/109/30/312/7/53/na/na/na/17/16/na/na/na/na/na/na" ;;
+        kern.nxtemp)
+            cpu=527
+            if [ "$mode" = bad ]; then cpu=2201; fi
+            echo "TSENS st=ok units=dC cpu=$cpu gpu=412 cpu0_2=432 cpu3_6=527 cpu7=448 ddr=400 mapped=7 ready=7 valid=ffff/ffff/1ff enabled=ffff/ffff/1ff alarm=0/0/0 v=20080000/20080000/20080000 cpu0=432 fan_curve=0/0 applied=0 zones=408,440,436,467,451,436,440,487,527,499,487,459,471,448,436,440/396,432,420,424,388,388,372,384,408,400,380,376,384,376,384,376/400,412,392,404,396,404,404,396,404"
+            echo private ;;
+        kern.nxadsp_start) echo 4; echo private ;;
+        kern.nxglink_start) echo "3 private" ;;
+        kern.nxsensors) echo 'sensors=offline sent=0 err=0 window_ms=0' ;;
         kern.nxdpsw) echo 'DPSW st=changed applied=0' ;;
         kern.nxpanel) echo 'DSI0 gate=ready stopped=0 rc=16 verified=1735 writes=25 cmd=private phase=admit fired=0 retries=24 edges=2' ;;
         kern.nxbt) echo 'bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched'; echo private ;;
@@ -43,14 +57,14 @@ launchctl() { [ "$*" = "print gui/501/local.nx729j.displaykey" ] || exit 98; pri
 
 @unittest.skipUnless(SH, "requires POSIX shell")
 class Snapshot(unittest.TestCase):
-    def run_fixture(self, board, *args):
+    def run_fixture(self, board, *args, mode="ok"):
         script = (ROOT / "scripts/nx729j-verify.sh").read_text(encoding="utf-8")
         self.assertNotRegex(script, r"\bsudo\b|sysctl\s+-w|kern\.nxprobe|kickstart")
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             f = Path(tmp) / "capture.sh"
             f.write_bytes((MOCK + script).encode())
-            return subprocess.run([SH, str(f), *args], capture_output=True, text=True, timeout=20,
-                                  env=dict(os.environ, board=board))
+            return subprocess.run([SH, str(f), *args], cwd=tmp, capture_output=True, text=True, timeout=20,
+                                  env=dict(os.environ, board=board, mode=mode))
 
     def test_cached_only(self):
         p = self.run_fixture("NX729J data writes=9 errors=0 read_errors=0")
@@ -59,10 +73,21 @@ class Snapshot(unittest.TestCase):
                      "nodes AppleARMBacklight 1", "nodes IOAudioDevice unavailable", "nodes NxPowerSource 0",
                      "nodes AppleUSBXHCI unavailable", "cached nxalt alt=offline", "cached nxucsi ucsi=offline",
                      "cached nxdpsw DPSW st=changed applied=0",
+                     "state nxadsp_start 4", "cached nxsensors sensors=offline",
+                     "cached nxtemp TSENS st=ok units=dC cpu=527 gpu=412 ddr=400 valid=ffff/ffff/1ff alarm=0/0/0 age_ms=109",
                      'panel "NXPanelDeferrals" 2', 'panel "NXPanelError" 16', "cached nxbt bt: state=done",
                      "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25", "retries=24 edges=2"):
             self.assertIn(part, p.stdout)
-        self.assertNotRegex(p.stdout + p.stderr, "private|forbidden|incomplete")
+        self.assertNotRegex(p.stdout + p.stderr, "private|forbidden|incomplete|zones=|nxglink_start")
+
+    def test_cache_version_and_bounds(self):
+        for mode in ("old", "bad", "stale"):
+            with self.subTest(mode=mode):
+                p = self.run_fixture("NX729J data writes=9 errors=0 read_errors=0", mode=mode)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual("age_ms=unknown" in p.stdout, mode == "old")
+                self.assertEqual("cache changed" in p.stdout, mode == "stale")
+                self.assertEqual("cached nxtemp" in p.stdout, mode == "old")
 
     def test_no_other_target_or_commands(self):
         self.assertEqual(self.run_fixture("unknown").returncode, 1)
