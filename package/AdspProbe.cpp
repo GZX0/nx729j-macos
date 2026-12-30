@@ -174,6 +174,7 @@ void nxStoreBattery(const nx_battery::Reading &value) {
         nxPanView = {};
         nxPanPending = false;
         nxPortPending = false;
+        nxPortDiagnostic = false;
         nxPortView = {};
         nxInputPending = false;
         nxInputView = {};

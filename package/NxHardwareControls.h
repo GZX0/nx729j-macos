@@ -203,7 +203,7 @@ static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
   text[n] = 0;
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
-static const char d_nx_query[] BDE_DC = "NX729J manual UCSI GET_CONNECTOR_STATUS after battery sampling";
+static const char d_nx_query[] BDE_DC = "NX729J manual UCSI GET_CONNECTOR_STATUS on a live PMIC channel";
 static const char d_nx_ucsi[] BDE_DC = "NX729J cached connector query (no role change)";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_query, "I", d_nx_query);

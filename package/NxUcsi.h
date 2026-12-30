@@ -59,7 +59,7 @@ struct Query {
         view = {View::Running, view.generation + 1};
         since = last = next = now;
         step = Check;
-        candidate = 0;
+        priorCci = 0;
         changed = false;
         return true;
     }
@@ -70,6 +70,15 @@ struct Query {
     }
     void invalidate() {
         if (view.phase == View::Ready) { view.phase = View::Expired; view.status = 0; }
+    }
+    // Only for a missed local scheduling window on a healthy link. Check
+    // has sent nothing. Get has consumed the idle READ_BUF response but
+    // the command has not been accepted. Every other active step owes a
+    // response or a completion ACK and cannot safely restart.
+    bool expireUnsent() {
+        if (view.phase == View::Failed || (running() && step != Check && step != Get)) return false;
+        view = {View::Expired, view.generation};
+        return true;
     }
     // An external USB/Alt Mode event is not a UCSI command-complete
     // doorbell. Even during GET/ACK it invalidates this whole transaction.
@@ -84,7 +93,7 @@ struct Query {
     // from a GLINK receive callback, or retry an already queued request.
     template<class SendPacket>
     void tick(uint64_t now, SendPacket send) {
-        if (!active(now) || now < next) return;
+        if (!active(now, true) || now < next) return;
         uint8_t packet[maxBytes] = {0x0b,0x80,0,0, 1,0,0,0, 0x11};
         unsigned bytes = 12;
         Step waiting;
@@ -138,29 +147,39 @@ struct Query {
         if ((version != 0x110 && version != 0x120) ||
             (step != WaitCheck && version != view.version)) { stop(Version); return true; }
         constexpr uint32_t ack = 1u<<29, complete = 1u<<31;
+        // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
+        const unsigned bytes = version == 0x120 ? 11 : 9;
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
             else if (changed) view.phase = View::Expired;
-            else step = Get;
+            else { priorCci = cci; step = Get; }
         } else if (step != WaitRead && step != WaitVerify) stop(Protocol);
-        else if (!cci || cci == (1u<<28)) {
+        else if (!cci || cci == (1u<<28) || cci == priorCci) {
+            // WRITE_BUF confirms transport delivery. As in Linux
+            // ucsi_notify_common, the other completion bit does not
+            // finish our command. Poll only while the *same* previous
+            // CCI is visible. Do not replay the write or reset the timer.
+            if (!cci || cci == (1u<<28)) priorCci = 0;
+            else if (step == WaitVerify) {
+                for (unsigned i=0; i<bytes; ++i)
+                    if (candidate[i] != p[28+i]) { stop(Rejected); return true; }
+            }
             step = step == WaitRead ? Read : Verify;
             next = now + 50;
         } else if (step == WaitRead) {
-            // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
             // Reject change indications, error flags, and short responses.
-            const unsigned bytes = version == 0x120 ? 11 : 9;
             if (cci != (complete | (bytes<<8))) stop(Rejected);
             else {
-                candidate = word(p+28);
+                priorCci = cci;
+                for (unsigned i=0; i<bytes; ++i) candidate[i] = p[28+i];
                 view.sampled = now;
                 step = Ack;
             }
         } else if (cci != ack) stop(Rejected);
         else {
             view.phase = changed ? View::Expired : View::Ready;
-            view.status = changed ? 0 : candidate;
+            view.status = changed ? 0 : word(candidate);
         }
         return true;
     }
@@ -168,14 +187,18 @@ private:
     enum Step { Check, WaitCheck, Get, WaitGet, Read, WaitRead, Ack, WaitAck, Verify, WaitVerify };
     Step step = Check;
     uint64_t since = 0, last = 0, next = 0;
-    uint32_t candidate = 0;
+    uint32_t priorCci = 0;
+    uint8_t candidate[11]{};
     bool changed = false;
     static uint32_t word(const uint8_t *p) {
         return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
     }
-    bool active(uint64_t now) {
+    bool active(uint64_t now, bool localTick=false) {
         if (!running()) return false;
-        if (now < last || now-since >= budgetMs) { stop(Timeout); return false; }
+        if (now < last || now-since >= budgetMs) {
+            if (now < last || !localTick || !expireUnsent()) stop(Timeout);
+            return false;
+        }
         last = now;
         return true;
     }

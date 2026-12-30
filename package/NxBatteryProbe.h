@@ -12,7 +12,7 @@
 namespace nx_battery {
 struct Probe {
     enum Phase : unsigned { Off, Opening, NeedCapacity, WaitCapacity, NeedUsb, WaitUsb, Done, Stopped,
-                            NeedDetail, WaitDetail };
+                            NeedDetail, WaitDetail, ConnectorOnly };
     Phase phase = Off;
     int capacity = -1, online = -1;
     int status = -1, voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
@@ -56,10 +56,23 @@ struct Probe {
         });
     }
 
-    // A caller must have completed the periodic battery round. No
-    // conflicting requests, second channel, or sends from callbacks.
+    // Permanently retire the unnumbered battery GETs. The distinct
+    // UCSI owner can still query a healthy charger_pd on this channel.
+    // Never match a late property or publish any of the partial round.
+    void abandonProperties() {
+        phase = ConnectorOnly;
+        capacity = online = status = -1;
+        voltageUv = currentUa = temperatureDeciC = INT32_MIN;
+    }
+    bool takeDiagnosticChange() {
+        if (phase != ConnectorOnly || !changed) return false;
+        changed = false;
+        return true;
+    }
+
+    // No conflicting requests, second channel, or sends from callbacks.
     void serviceConnector(QcomGlink &link, uint64_t now) {
-        if (!periodic || phase != Done || !connected() || link.broken) {
+        if (!periodic || (phase != Done && phase != ConnectorOnly) || !connected() || link.broken) {
             if (connector.running()) connector.stop(nx_ucsi::Query::Link);
             connector.invalidate();
             return;
@@ -184,6 +197,7 @@ private:
                 self.input.invalidate();
                 self.power.invalidate();
                 self.connector.cableChanged();
+                if (self.phase==ConnectorOnly) self.changed=true;
                 const auto previous=self.alt;
                 if (self.alt.observe(data, length, now)) {
                     // A port-0 PAN can be the first or only indication of

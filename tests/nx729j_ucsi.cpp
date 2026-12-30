@@ -89,6 +89,56 @@ int main() {
         s.notify(); assert(s.q.view.phase==View::Expired && !s.q.view.status);
         assert(!s.q.view.invalidatesSupply(1));
         assert(s.q.start(s.now) && s.q.view.generation==2);
+        // WRITE_BUF completion can precede the new CCI. Never send
+        // another GET or ACK while the prior result is still visible.
+        const uint32_t done=complete|(size<<8);
+        Fixture lag(version);
+        lag.tick(1); lag.read(ack); lag.tick(2); lag.done();
+        lag.now+=20; lag.tick(1);
+        auto deferred=[&](uint32_t previous) {
+            lag.read(previous);
+            assert(lag.q.running() && !lag.q.view.status);
+            lag.now+=49; lag.tick(0); ++lag.now; lag.tick(1);
+        };
+        deferred(ack); deferred(ack);
+        lag.read(done);
+        const auto measured=lag.now;
+        lag.verify();
+        deferred(done); deferred(done);
+        lag.read(ack);
+        assert(lag.q.view.fresh(lag.now) && lag.q.view.status==0x40000000 &&
+               lag.q.view.sampled==measured && lag.sent==9);
+        // A different message, even past the status word, is not a
+        // delayed ACK. Never publish the preceding cable in that case.
+        for(unsigned i=0;i<size;++i) {
+            Fixture other(version);
+            other.get(); other.read(done); other.verify();
+            other.data[28+i]^=1;
+            assert(other.q.receive(other.data,sizeof other.data,other.now));
+            other.failed(Query::Rejected);
+        }
+        Fixture unsolicited(version);
+        unsolicited.get(); unsolicited.read(ack); unsolicited.failed(Query::Rejected);
+        constexpr uint32_t transitions[]={0u,1u<<28};
+        for (uint32_t cleared : transitions) {
+            Fixture replay(version);
+            replay.get(); replay.read(done); replay.verify();
+            replay.read(cleared); replay.now+=50; replay.tick(1);
+            replay.read(done); replay.failed(Query::Rejected);
+        }
+        Fixture swapped(version);
+        swapped.get(); swapped.read(done); swapped.verify(); swapped.read(done);
+        swapped.q.cableChanged(); swapped.now+=50; swapped.tick(1); swapped.read(ack);
+        assert(swapped.q.view.phase==View::Expired && !swapped.q.view.status);
+        Fixture stuck(version);
+        stuck.get(); stuck.read(done); stuck.verify();
+        while(stuck.now<10+Query::budgetMs) {
+            stuck.read(done);
+            assert(stuck.q.running() && !stuck.q.view.status);
+            stuck.now+=50;
+            if(stuck.now<10+Query::budgetMs) stuck.tick(1);
+        }
+        stuck.tick(0); stuck.failed(Query::Timeout);
         for(unsigned i=0;i<=16;++i) {
             if (i==size) continue;
             Fixture bad(version);
@@ -110,6 +160,35 @@ int main() {
     Fixture invalid(0x200); invalid.tick(1); invalid.read(0); invalid.failed(Query::Version);
     Fixture refused; refused.tick(1,-1); refused.tick(0); refused.now+=50;
     refused.tick(1,-2); refused.failed(Query::Send);
+    assert(!refused.q.expireUnsent());
+    Fixture broken; broken.tick(1,-1); broken.q.stop(Query::Link);
+    assert(!broken.q.expireUnsent()); broken.failed(Query::Link);
+    Fixture backwards; backwards.tick(1,-1); --backwards.now;
+    backwards.tick(0); backwards.failed(Query::Timeout);
+    // No READ_BUF was accepted, or its idle response was consumed but
+    // GET was never queued. Neither case leaves an ambiguous transaction.
+    for (unsigned idle=0;idle<=1;++idle) {
+        Fixture f;
+        if (idle) { f.tick(1); f.read(0); }
+        f.tick(idle ? 2 : 1,-1);
+        f.now+=Query::budgetMs;
+        f.tick(0);
+        assert(f.q.view.phase==View::Expired && !f.q.view.status && !f.q.view.error &&
+               f.sent==idle && f.q.start(f.now) && f.q.view.generation==2);
+        f.get(); f.read(complete|(9u<<8)); f.verify(); f.read(ack);
+        assert(f.q.view.fresh(f.now) && f.q.view.status==0x40000000);
+    }
+    // Once the transport has accepted a request, timeouts must remain
+    // terminal, even if only the ACK is still waiting for FIFO space.
+    for (unsigned step=0;step<4;++step) {
+        Fixture f;
+        f.tick(1);
+        if (step>=1) { f.read(0); f.tick(2); }
+        if (step>=2) { f.done(); f.now+=20; f.tick(1,step==2 ? -1 : 0); }
+        if (step==3) { f.read(complete|(9u<<8)); f.tick(3,-1); }
+        assert(!f.q.expireUnsent() && f.q.running());
+        f.now+=Query::budgetMs; f.tick(0); f.failed(Query::Timeout);
+    }
     Fixture overlap; overlap.get(); overlap.read(complete | (9u<<8)); overlap.notify();
     overlap.verify(); overlap.read(ack); assert(overlap.q.view.phase==View::Expired);
     // A notice can precede the delayed idle CCI, arrive between that CCI

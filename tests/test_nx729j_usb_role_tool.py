@@ -56,7 +56,9 @@ fake_sysctl() {
                        first=READY, second=READY, third=READY, after=READY, port=PORT, deny="")
         fixture["next_window"] = "ucsi=idle gen=5 window_ms=4000"
         fixture.update(changes)
-        proc = subprocess.run([SHELL, "-c", mock + SOURCE.replace("/usr/sbin/sysctl", "fake_sysctl"), "test", *args],
+        # Avoid the Windows Git shell launcher's command-line length limit.
+        proc = subprocess.run([SHELL, "-s", "--", *args],
+                              input=mock + SOURCE.replace("/usr/sbin/sysctl", "fake_sysctl"),
                               env=dict(os.environ, **fixture), capture_output=True, text=True, timeout=15)
         self.assertNotIn("unexpected", proc.stderr)
         writes = [s for s in proc.stderr.splitlines() if s.startswith("-w ")]
@@ -98,6 +100,44 @@ fake_sysctl() {
                 self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
                 self.assertIn("Snapshots agree on UCSI gen=6 status=402b004d", p.stdout)
                 self.assertIn("enumeration remains unverified", p.stdout)
+
+    def test_diagnostic_only_queries_ucsi(self):
+        marker = " diagnostic=1"
+        idle = "ucsi=idle gen=5 window_ms=999" + marker
+        ready = READY + " window_ms=800" + marker
+        for case in (dict(initial=idle, first=ready),
+                     dict(initial=idle.replace("999", "250"), next_window=idle,
+                          first="ucsi=pending gen=5" + marker, second="ucsi=running gen=6" + marker,
+                          third=ready)):
+            with self.subTest(case=case):
+                # The diagnostic owner can work with no local probe handler.
+                p, writes = self.run_tool("sample", deny="kern.nxprobe", **case)
+                self.assertEqual((p.returncode, writes), (0, [QUERY]), p.stderr)
+                self.assertIn(ready, p.stdout)
+                self.assertIn("UCSI diagnostic succeeded", p.stdout)
+                self.assertIn("USB role and enumeration remain unverified", p.stdout)
+                self.assertNotIn("Snapshots agree", p.stdout)
+                self.assertNotIn(PORT, p.stdout)
+
+    def test_diagnostic_rejects_malformed_changed_or_stale_reports(self):
+        marker = " diagnostic=1"
+        idle = "ucsi=idle gen=5 window_ms=980" + marker
+        for suffix in (" diagnostic", " diagnostic=0", " diagnostic=01", marker + marker,
+                       marker + " window_ms=1000"):
+            with self.subTest(suffix=suffix):
+                p, writes = self.run_tool("sample", initial="ucsi=idle gen=5" + suffix)
+                self.assertEqual((p.returncode, writes), (1, []), p.stderr)
+        p, writes = self.run_tool("sample", initial=idle.replace("980", "0"))
+        self.assertEqual((p.returncode, writes), (1, []), p.stderr)
+        for case in (dict(initial=idle), dict(first=READY + marker),
+                     dict(initial=idle, first="ucsi=pending gen=5" + marker, second=READY),
+                     dict(initial=idle, first=READY.replace("gen=6", "gen=5") + marker),
+                     dict(initial=idle, first="ucsi=failed gen=6" + marker),
+                     dict(initial=idle, first=READY + marker + marker)):
+            with self.subTest(case=case):
+                p, writes = self.run_tool("sample", **case)
+                self.assertEqual((p.returncode, writes), (1, [QUERY]), p.stderr)
+                self.assertNotIn("diagnostic succeeded", p.stdout)
 
     def test_power_and_data_are_separate(self):
         for word, power, data in (("402b004d", "sink", "host"), ("203b004d", "source", "device"),

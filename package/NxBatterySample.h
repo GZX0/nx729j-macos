@@ -15,6 +15,7 @@ struct Sample {
         int status = -1, charging = -1; // Linux STATUS, -1 unavailable. STATUS=0 means unknown.
         uint64_t sampledMs = 0;         // time of the published capacity. Zero can be a valid clock reading.
         int voltageUv = INT32_MIN, currentUa = INT32_MIN, temperatureDeciC = INT32_MIN;
+        uint64_t completedMs = 0;       // the refresh timer starts after the last GET
     };
     static constexpr uint64_t discoveryMs = 15000, requestMs = 2000, validityMs = 30000, refreshMs = 10000;
 
@@ -22,9 +23,15 @@ struct Sample {
     // the wire schedule private so an in-flight UCSI command can still
     // drain its reply/ACK without using a battery reading as a timer.
     uint64_t serviceAge(uint64_t now) const {
-        if (phase!=Complete || published.status<0 || now<published.sampledMs ||
+        if (phase!=Complete || published.status<0 || now<published.completedMs ||
+            published.completedMs<published.sampledMs ||
             now-published.sampledMs>=validityMs) return UINT64_MAX;
-        return now-published.sampledMs;
+        return now-published.completedMs;
+    }
+    bool sameDomain(ChargerPd &pd, uint64_t now) {
+        if (now < last || !pd.ready(now) || pd.outages() != losses) return false;
+        last = now;
+        return true;
     }
 
     bool begin(unsigned adsp, unsigned battery, uint64_t now) {
@@ -66,6 +73,7 @@ struct Sample {
         }
         if (periodic && phase == Complete && now - since >= refreshMs) {
             if (!probe.refresh()) return stop();
+            refreshed = true;
             since = now;
             phase = AskCapacity;
         }
@@ -78,6 +86,24 @@ struct Sample {
             phase = AskCapacity;
         }
         if (now - since >= requestMs) {
+            // Only an outstanding property timeout in the first round
+            // qualifies. No other clients could have been started then.
+            // A PDR/GLINK failure or gap must still terminate everything.
+            // The GLINK callback can cross the deadline between the two
+            // polls. Accept the matching send or response transition, but
+            // discard any property received at or after the deadline.
+            const auto issued = [&](Phase ask, Phase wait, Probe::Phase pending, Probe::Phase received) {
+                return ((phase==ask || phase==wait) && probe.phase==pending) ||
+                       (phase==wait && probe.phase==received);
+            };
+            if (periodic && !refreshed && !probe.supplyChanged() && now-since < validityMs &&
+                (issued(AskCapacity, AwaitCapacity, Probe::WaitCapacity, Probe::NeedUsb) ||
+                 issued(AskUsb, AwaitUsb, Probe::WaitUsb, Probe::NeedDetail) ||
+                 issued(AskDetail, AwaitDetail, Probe::WaitDetail, Probe::NeedDetail) ||
+                 (phase==AwaitDetail && probe.phase==Probe::Done))) {
+                probe.abandonProperties();
+                return stop();
+            }
             if (phase == AskCapacity || phase == AwaitCapacity || phase == AskDetail || phase == AwaitDetail)
                 return stop();
             if (phase == AskUsb || phase == AwaitUsb) {
@@ -140,6 +166,7 @@ struct Sample {
                 published.currentUa = probe.currentUa;
                 published.temperatureDeciC = probe.temperatureDeciC;
                 published.sampledMs = captured;
+                published.completedMs = now;
                 since = now;
                 phase = Complete;
             } else if (probe.phase != Probe::WaitDetail) return stop();
@@ -151,7 +178,7 @@ struct Sample {
 
 private:
     Phase phase = Off;
-    bool periodic = false, withdrawn = false;
+    bool periodic = false, withdrawn = false, refreshed = false;
     View published{};
     unsigned losses = 0;
     uint64_t last = 0, since = 0, captured = 0;

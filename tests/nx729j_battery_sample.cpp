@@ -272,7 +272,11 @@ void sampleTests() {
     assert(absent.view().phase == Sample::Stopped && !absent.gets);
 }
 uint64_t tick = 0;
-uint64_t timeMs() { return tick; }
+static bool crossDeadline;
+uint64_t timeMs() {
+    if (crossDeadline) { crossDeadline=false; return tick++; }
+    return tick;
+}
 
 // Exercise the same session object and both transport callbacks used by XNU.
 struct Integration : Registry {
@@ -448,7 +452,8 @@ static int mode=0;
 extern "C" int nx_battery_request(int start) { assert(!start); return mode; }
 static uint64_t nxBatteryClock() { return tick; }
 static void IOLockLock(IOLock *p) { assert(!p->held); p->held=true; }
-static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; }
+static unsigned workerDelay;
+static void IOLockUnlock(IOLock *p) { assert(p->held); p->held=false; tick+=workerDelay; workerDelay=0; }
 static nx_battery::Reading nxBatteryReading{};
 static nx_alt::Sample nxAltReading{};
 static Integration *fixture;
@@ -1611,6 +1616,136 @@ static void insertions() {
     nxPanPending=nxPortPending=nxInputPending=false;
 }
 
+// The periodic battery and UCSI owners share a FIFO but not reply IDs.
+// Delay each property, or drop exactly one from the very first round.
+static void independentConnector() {
+    mode=3;
+    nxBatteryLock=&guard;
+    constexpr uint8_t ids[]={4,0,0,7,9,12};
+    constexpr int values[]={5100,1,3,3980000,-120000,2325};
+    for (unsigned missing=0;missing<=6;++missing) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxPortPending=nxPanPending=nxInputPending=false;
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
+        auto remote=[&](const uint8_t *p,unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,p,n));
+            pump();
+        };
+        s.notify(initialUp);
+        for (unsigned i=0;i<missing;++i) {
+            tick+=1000;
+            s.property(ids[i],values[i],i==1);
+        }
+        if (missing<6) tick+=Sample::requestMs;
+        pump();
+        const unsigned sent=s.gets;
+        if (missing<6) {
+            assert(sent==missing+1 && !nxBatteryReading.publishable() && !s.live.timed());
+            assert(!nxPortWindow(tick) && nx_usb_input_submit()==-EAGAIN && nx_pan_submit()==-EAGAIN);
+            assert(nx_sensors_submit()==-EAGAIN && nx_power_sensor_submit(1)==-EAGAIN);
+            assert(!nx_ucsi_submit());
+            if (missing==0) workerDelay=1001;
+            else if (missing==1) {
+                uint8_t usb[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32};
+                assert(!qcom_glink_send(&s.remote,s.pmic,usb,sizeof usb));
+            } else {
+                uint8_t pan[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff};
+                assert(!qcom_glink_send(&s.remote,s.pmic,pan,sizeof pan));
+            }
+            pump();
+            assert(!s.connectorPackets && nxPortView.phase==nx_ucsi::View::Expired);
+            pump();
+        } else {
+            assert(nxBatteryReading.publishable() && nxBatteryReading.sampledMs==1000 && tick==6000);
+            assert(nxPortWindow(tick)==5000);
+        }
+        assert(!s.connectorPackets && !nx_ucsi_submit());
+        pump();
+        assert(s.connectorPackets==1 && s.live.pollMs()==20);
+        // An abandoned reply cannot complete the connector request or
+        // replace the unavailable battery, even on the exact property.
+        if (missing<6) s.property(ids[missing],values[missing],missing==1);
+        uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
+        uint8_t write[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+        remote(read,64); remote(write,16); tick+=20; pump();
+        read[17]=9; read[19]=0x80; read[30]=0x2b; read[31]=0x40;
+        remote(read,64); remote(write,16); tick+=20; pump();
+        read[17]=0; read[19]=0x20;
+        remote(read,64);
+        char line[144]{};
+        assert(nx_ucsi_text(line,sizeof line)>0 && strstr(line,"ucsi=ready gen=1 version=0110 status=402b0000"));
+        assert(bool(strstr(line," diagnostic=1"))==(missing<6));
+        assert(s.connectorPackets==5 && s.gets==sent && !s.inputs && !s.enables && !s.powerReads);
+        if (missing==6) {
+            assert(nxPortWindow(10999)==1 && !nxPortWindow(11000));
+            tick=16000; pump();
+            assert(s.gets==7);
+            continue;
+        }
+        assert(!nxBatteryReading.publishable() && !nxPortWindow(tick));
+        uint32_t gen=0,status=0;
+        assert(!nx_ucsi_connection(&gen,&status)); // diagnostics only
+        if (missing==0) s.host.hello_received=0;
+        if (missing==1) s.host.service_hook(s.host.service_hook_context,&s.host,0x42,0x4a01,2,21,0);
+        if (missing==2) s.apps.channel[0].up=0;
+        if (missing==3) nxBatteryInterrupted();
+        if (missing==4) s.host.data_hook=nullptr;
+        if (missing==5) {
+            tick+=1000;
+            assert(nx_ucsi_submit()==-EAGAIN); // no fresh worker heartbeat
+            pump();
+            assert(!nx_ucsi_submit());
+            s.apps.broken=1;
+        }
+        s.live.poll(s.apps,false);
+        nxPortService();
+        assert(nx_ucsi_submit()==-EAGAIN && !s.live.pollMs());
+        assert(nx_ucsi_text(line,sizeof line)>0 && strstr(line,"ucsi=offline"));
+        assert(s.connectorPackets==5 && s.gets==sent && !nxBatteryReading.publishable());
+    }
+    // A response at the deadline can move the probe one step ahead of
+    // the timer. The value is still too old to be published.
+    for (unsigned late=0;late<6;++late) {
+        Integration s(2);
+        s.notify(initialUp);
+        for (unsigned j=0;j<late;++j) s.property(ids[j],values[j],j==1);
+        tick=Sample::requestMs-1;
+        s.property(ids[late],values[late],late==1,false);
+        s.live.poll(s.apps,false);
+        assert(qcom_glink_poll(&s.apps)>0);
+        ++tick;
+        s.live.poll(s.apps,true);
+        assert(s.live.connectorOnly() && !s.live.timed() && s.live.report.capacity<0 && s.gets==late+1);
+    }
+    // Late completion of a send may also straddle the deadline. A
+    // timeout without an accepted send is not a property failure.
+    for (unsigned delivered=0;delivered<2;++delivered) {
+        Integration s(2);
+        auto &intent=s.apps.channel[0].remote[0];
+        assert(intent.valid && !intent.busy);
+        intent.busy=1;
+        s.notify(initialUp);
+        assert(s.live.report.phase==Sample::AskCapacity);
+        if (delivered) intent.busy=0;
+        tick=Sample::requestMs-1;
+        crossDeadline=true;
+        s.live.poll(s.apps,true);
+        assert(!crossDeadline && tick==Sample::requestMs);
+        assert(qcom_glink_poll(&s.remote)>=0);
+        assert(s.live.connectorOnly()==bool(delivered) && s.gets==delivered);
+    }
+    mode=0; nxBatteryLock=nullptr; fixture=nullptr;
+    nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+    nxPanPending=nxPortPending=nxInputPending=false;
+}
+
 static void subscriptions() {
     char buf[128]{};
     auto check=[&](const char *expected) {
@@ -1765,6 +1900,67 @@ static void gaps() {
     nxBatteryReading={};
 }
 
+// A preempted worker or absent PMIC receive intent must not retire the
+// UCSI owner before any command has reached the PPM. Preserve the same
+// GLINK channels, PDR subscription and query generation across refresh.
+static void missedWindow() {
+    mode=3;
+    nxBatteryLock=&guard;
+    for (unsigned fault=0;fault<4;++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxPortView={}; nxPortPending=false;
+        auto pump=[&]() {
+            s.pump(); nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService(); s.pump();
+        };
+        uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
+        uint8_t sent[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+        auto answer=[&](const uint8_t *p,unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,p,n));
+            pump();
+        };
+        s.notify(initialUp); s.complete(); pump();
+        tick=fault ? 0 : 4999;
+        assert(!nx_ucsi_submit());
+        if (!fault) {
+            // Still timely before releasing the worker lock, but too
+            // late for a four-second query when the owner reads time.
+            tick+=999; workerDelay=2; pump();
+            assert(tick==6000 && !s.connectorPackets && !nxPortView.generation);
+        } else {
+            auto &intent=s.apps.channel[0].remote[0];
+            if (fault>=2) { pump(); assert(s.connectorPackets==1); }
+            assert(intent.valid && !intent.busy);
+            intent.busy=1;
+            if (fault==2) answer(read,sizeof read);
+            else pump();
+            assert(nxPortView.phase==nx_ucsi::View::Running);
+            tick+=nx_ucsi::Query::budgetMs; pump();
+            intent.busy=0;
+            assert(s.connectorPackets==unsigned(fault>=2) && nxPortView.generation==1);
+            if (fault==3) {
+                assert(nxPortView.phase==nx_ucsi::View::Failed && nx_ucsi_submit()==-EIO);
+                continue;
+            }
+        }
+        assert(nxPortView.phase==nx_ucsi::View::Expired && !nxPortView.error && !nxPortView.status);
+        const unsigned old=nxPortView.generation, before=s.connectorPackets;
+        tick=Sample::refreshMs; pump(); s.complete(); pump();
+        assert(!nx_ucsi_submit()); pump();
+        answer(read,sizeof read); answer(sent,sizeof sent); tick+=20; pump();
+        read[17]=9; read[19]=0x80; read[30]=0x2b; read[31]=0x40;
+        answer(read,sizeof read); answer(sent,sizeof sent); tick+=20; pump();
+        read[17]=0; read[19]=0x20;
+        answer(read,sizeof read);
+        uint32_t gen=0, status=0;
+        assert(nx_ucsi_connection(&gen,&status) && gen==old+1 && status==0x402b0000 &&
+               s.connectorPackets==before+5 && s.gets==12 && s.messages==1 && !guard.held);
+    }
+    nxBatteryLock=nullptr; fixture=nullptr; mode=0;
+    nxBatteryReading={}; nxPortView={}; nxPortPending=false;
+}
+
 static void test() {
     Integration s(2);
     fixture=&s;
@@ -1816,14 +2012,22 @@ static void test() {
     pump(); expect(1,0);
     check("ucsi=running gen=1");
     assert(!nx_ucsi_connection(&generation,&status) && nx_ucsi_submit()==-EBUSY);
-    response(64,0); expect(2,1);
+    // The firmware can expose the old ACK and then the prior GET for
+    // a poll after each WRITE_BUF. Only additional READ_BUFs are due.
+    response(64,0x20000000); expect(2,1);
     response(16,0); expect(2,1);
     tick+=250; pump(); expect(3,0);
-    response(64,0x80000900,0x402b0000); expect(4,2);
+    response(64,0x20000000); expect(3,0);
+    assert(nx_ucsi_submit()==-EBUSY && nx_usb_input_submit()==-EBUSY);
+    tick+=50; pump(); expect(4,0);
+    response(64,0x80000900,0x402b0000); expect(5,2);
     assert(!nx_ucsi_connection(&generation,&status));
-    response(16,0); tick+=250; pump(); expect(5,0);
+    response(16,0); tick+=250; pump(); expect(6,0);
+    response(64,0x80000900,0x402b0000); expect(6,0);
+    assert(!nx_ucsi_connection(&generation,&status) && s.gets==6 && s.live.pollMs()==20);
+    tick+=50; pump(); expect(7,0);
     response(64,0x20000000);
-    check("ucsi=ready gen=1 version=0110 status=402b0000 age_ms=250");
+    check("ucsi=ready gen=1 version=0110 status=402b0000 age_ms=300");
     assert(nx_ucsi_connection(&generation,&status) && generation==1 && status==0x402b0000);
     uint8_t notice[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff};
     notice[12]=1; // Ignore an unrelated port, including its detach.
@@ -1845,12 +2049,12 @@ static void test() {
     nxBatteryReading=Reading::capture(s.live.report);
     pump();
     assert(!nx_ucsi_submit());
-    pump(); expect(6,0);
+    pump(); expect(8,0);
     tick+=nx_ucsi::Query::budgetMs;
     pump();
     check("ucsi=failed gen=2");
     response(64,0);
-    assert(nx_ucsi_submit()==-EIO && s.gets==12 && s.connectorPackets==6);
+    assert(nx_ucsi_submit()==-EIO && s.gets==12 && s.connectorPackets==8);
     tick=2*Sample::refreshMs;
     s.pump();
     assert(s.gets==13 && !s.apps.broken && !s.remote.broken && !guard.held);
@@ -2046,9 +2250,11 @@ int main() {
     bridge::powerSensors();
     bridge::inputs();
     bridge::insertions();
+    bridge::independentConnector();
     bridge::revokedWindow();
     bridge::subscriptions();
     bridge::gaps();
+    bridge::missedWindow();
     bridge::test();
     bridge::sensors();
     bridge::sensorTrials();

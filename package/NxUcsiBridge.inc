@@ -5,6 +5,10 @@
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
+// A short worker heartbeat after a first-round battery timeout permits
+// an explicit UCSI query only. Never infer a role for the PHY from it.
+static bool nxPortDiagnostic;
+static uint64_t nxPortVerifiedAt;
 using NxInputView = nx_battery::UsbInput::View;
 static NxInputView nxInputView{};
 static bool nxInputPending;
@@ -51,6 +55,7 @@ static void nxBatteryInterrupted() {
     const auto port = gNxBattery.interrupted();
     IOLockLock(lock);
     nxPortPending = false;
+    nxPortDiagnostic = false;
     nxPortView = port;
     nxInputPending = false;
     nxInputView = gNxBattery.inputView();
@@ -70,8 +75,16 @@ static void nxBatteryInterrupted() {
 static unsigned nxPortWindow(uint64_t now) {
     constexpr uint64_t limit = nx_battery::Sample::refreshMs - nx_ucsi::Query::budgetMs - 1000;
     if (nxBatteryReading.phase != nx_battery::Sample::Complete ||
-        now < nxBatteryReading.sampledMs || now - nxBatteryReading.sampledMs >= limit) return 0;
-    return unsigned(limit - (now - nxBatteryReading.sampledMs));
+        nxBatteryReading.completedMs < nxBatteryReading.sampledMs ||
+        now < nxBatteryReading.completedMs || now - nxBatteryReading.completedMs >= limit ||
+        now - nxBatteryReading.sampledMs >= nx_battery::Reading::maxAgeMs) return 0;
+    return unsigned(limit - (now - nxBatteryReading.completedMs));
+}
+static unsigned nxConnectorWindow(uint64_t now) {
+    if (!nxPortDiagnostic) return nxPortWindow(now);
+    if (nxBatteryReading.phase != nx_battery::Sample::Stopped ||
+        now < nxPortVerifiedAt || now-nxPortVerifiedAt >= 1000) return 0;
+    return unsigned(1000 - (now-nxPortVerifiedAt));
 }
 
 enum class NxManual { Connector, Current, Notifications, Sensors, Trial, Power };
@@ -145,7 +158,7 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     }
     else if (input ? nxInputView.phase == NxInputView::Failed : nxPortView.phase == nx_ucsi::View::Failed)
         rc = -EIO;
-    else if (!nxPortWindow(now) ||
+    else if (!(input ? nxPortWindow(now) : nxConnectorWindow(now)) ||
              (input ? nxInputView.phase == NxInputView::Offline : nxPortView.phase == nx_ucsi::View::Offline))
         rc = -EAGAIN;
     else {
@@ -275,7 +288,10 @@ static void nxPortService() {
     // and this worker pass. Existing wire transactions still drain.
     const bool timely = nxBatteryReading.phase == nx_battery::Sample::Complete &&
                         now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
-    const bool take = nxPortPending && timely;
+    const uint64_t queuedAt = nxPortRequestedAt;
+    const bool take = nxPortPending && (timely ||
+        (nxPortDiagnostic && gNxBattery.connectorOnly() && nxConnectorWindow(now) &&
+         now>=nxPortRequestedAt && now-nxPortRequestedAt<1000));
     const bool takeInput = nxInputPending && timely;
     const unsigned power = timely ? nxPowerPending : 0;
     const unsigned expiredPower = timely ? 0 : nxPowerPending;
@@ -283,7 +299,7 @@ static void nxPortService() {
     const bool takeSensors = nxSensorsPending && timely;
     const unsigned trial = timely ? nxTrialPending : 0;
     const bool newTrial = nxTrialPending != 0;
-    const bool expiredPort = nxPortPending && !timely;
+    const bool expiredPort = nxPortPending && !take;
     const bool expiredInput = nxInputPending && !timely;
     if (expiredPort) nxPortView = {nx_ucsi::View::Expired, nxPortView.generation};
     if (expiredInput) nxInputView = {NxInputView::Expired, nxInputView.generation};
@@ -317,15 +333,18 @@ static void nxPortService() {
     IOLockUnlock(lock);
     gNxBattery.expireQueued(expiredPort,expiredInput,newTrial,expiredPower);
     auto pan = gNxBattery.notifications(gGlink, takePan);
-    auto view = gNxBattery.connector(gGlink, take);
+    auto view = gNxBattery.connector(gGlink, take, queuedAt);
     auto input = gNxBattery.input(gGlink, takeInput);
     auto powerView = gNxBattery.power(gGlink,power);
     auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
     auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
     auto alt = gNxBattery.altMode();
     IOLockLock(lock);
+    nxPortDiagnostic = gNxBattery.connectorOnly();
+    nxPortVerifiedAt = now;
     if (nxBatteryReading.phase == nx_battery::Sample::Stopped) {
-        view = {}; input = {}; alt = {}; pan = {}; sensors = {}; powerView = {};
+        if (!nxPortDiagnostic) view = {};
+        input = {}; alt = {}; pan = {}; sensors = {}; powerView = {};
         nxTrialWithdraw();
         sample = nxTrialView;
     }
@@ -380,8 +399,9 @@ extern "C" int nx_usb_input_text(char *buf, size_t size) {
                     v.generation, v.uv, v.ua, unsigned(now-v.sampled), window);
 }
 
-static nx_ucsi::View nxPortCopy(bool &pending, unsigned *window=nullptr) {
+static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *window=nullptr) {
     pending = false;
+    diagnostic = false;
     if (window) *window = 0;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return {};
@@ -389,7 +409,9 @@ static nx_ucsi::View nxPortCopy(bool &pending, unsigned *window=nullptr) {
     IOLockLock(lock);
     auto view = nxPortView;
     pending = nxPortPending;
-    if (window) *window = nxPortWindow(now);
+    if (window) *window = nxConnectorWindow(now);
+    diagnostic = nxPortDiagnostic;
+    if (diagnostic && !nxConnectorWindow(now)) view = {};
     IOLockUnlock(lock);
     return view;
 }
@@ -397,21 +419,22 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
     if (generation) *generation = 0;
     if (status) *status = 0;
     if (!generation || !status || generation==status) return false;
-    bool pending;
-    const auto v = nxPortCopy(pending);
-    if (pending || !v.fresh(nxBatteryClock())) return false;
+    bool pending, diagnostic;
+    const auto v = nxPortCopy(pending,diagnostic);
+    if (pending || diagnostic || !v.fresh(nxBatteryClock())) return false;
     *generation = v.generation;
     *status = v.status;
     return true;
 }
 extern "C" int nx_ucsi_text(char *buf, size_t size) {
-    bool pending;
+    bool pending, diagnostic;
     unsigned window;
-    const auto v = nxPortCopy(pending, &window);
+    const auto v = nxPortCopy(pending, diagnostic, &window);
+    const char *tag = diagnostic ? " diagnostic=1" : "";
     const auto now = nxBatteryClock();
     if (pending || !v.fresh(now))
-        return snprintf(buf, size, "ucsi=%s gen=%u version=%04x err=%u window_ms=%u",
-                        pending ? "pending" : v.name(now), v.generation, v.version, v.error, window);
-    return snprintf(buf, size, "ucsi=ready gen=%u version=%04x status=%08x age_ms=%u window_ms=%u",
-                    v.generation, v.version, v.status, unsigned(now-v.sampled), window);
+        return snprintf(buf, size, "ucsi=%s gen=%u version=%04x err=%u window_ms=%u%s",
+                        pending ? "pending" : v.name(now), v.generation, v.version, v.error, window, tag);
+    return snprintf(buf, size, "ucsi=ready gen=%u version=%04x status=%08x age_ms=%u window_ms=%u%s",
+                    v.generation, v.version, v.status, unsigned(now-v.sampled), window, tag);
 }

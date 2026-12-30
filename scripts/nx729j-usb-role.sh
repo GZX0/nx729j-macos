@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Read cached reports by default. An explicit sample requests one UCSI
-# observation and one local Type-C cross-check. Never request a role swap.
+# observation. Only the full battery session permits a local Type-C
+# cross-check. Never request a role swap.
 set -eu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
@@ -38,6 +39,8 @@ esac
 
 # Accept one line with one state and a canonical generation. Never eval
 # kernel output or let a second field override an earlier observation.
+# A diagnostic session must stay diagnostic throughout the query.
+diagnostic=
 read_ucsi() {
     report=$(/usr/sbin/sysctl -n kern.nxucsi 2>/dev/null) || fail 'UCSI query interface unavailable.'
     parsed=$(printf '%s\n' "$report" | awk '
@@ -49,6 +52,10 @@ read_ucsi() {
             for(i=3;i<=NF;i++) {
                 if ($i~/^(ucsi|gen)=/) exit 1
                 if ($i~/^status=/) {count++; v=substr($i,8)}
+                if ($i~/^diagnostic(=|$)/) {
+                    if (i!=NF || $i!="diagnostic=1") exit 1
+                    diag=1
+                }
                 if ($i~/^window_ms=/) {
                     if (++windows>1 || $i!~/^window_ms=(0|[1-9][0-9]*)$/) exit 1
                     ms=substr($i,11)
@@ -56,8 +63,12 @@ read_ucsi() {
                 }
             }
             if ($1=="ucsi=ready" && (count!=1 || length(v)!=8 || v!~/^[[:xdigit:]]+$/)) exit 1
-            print (windows ? ms : "-"),substr($1,6),g,($1=="ucsi=ready" ? tolower(v) : "-")
+            print (diag ? 1 : 0),(windows ? ms : "-"),substr($1,6),g,($1=="ucsi=ready" ? tolower(v) : "-")
         }') || fail 'Invalid UCSI report.'
+    reported_mode=${parsed%% *}
+    [ -z "$diagnostic" ] || [ "$diagnostic" = "$reported_mode" ] || fail 'UCSI diagnostic mode changed.'
+    diagnostic=$reported_mode
+    parsed=${parsed#* }
     window=${parsed%% *}
     parsed=${parsed#* }
     phase=${parsed%% *}
@@ -88,9 +99,9 @@ while [ "$window" != - ] && [ "$window" -lt 500 ]; do
         *) fail 'Port query unavailable while waiting.' ;;
     esac
 done
-# Both action handlers return zero on a read, without triggering a sample.
-# Reject a partial kernel before requesting anything from the PMIC service.
+# Preflight only the controls this session can use. Reading returns zero.
 for control in kern.nxucsi_query kern.nxprobe; do
+    if [ "$diagnostic" = 1 ] && [ "$control" = kern.nxprobe ]; then continue; fi
     value=$(/usr/sbin/sysctl -n "$control" 2>/dev/null) || fail "$control unavailable."
     [ "$value" = 0 ] || fail "Unexpected $control interface."
 done
@@ -110,6 +121,10 @@ while :; do
     esac
 done
 printf '%s\n' "$report"
+if [ "$diagnostic" = 1 ]; then
+    echo 'UCSI diagnostic succeeded. Local Type-C check skipped. USB role and enumeration remain unverified.'
+    exit 0
+fi
 observed=$pair
 /usr/sbin/sysctl -w kern.nxprobe=2 >/dev/null || fail 'Type-C observation failed.'
 port=$(/usr/sbin/sysctl -n kern.nxtypec) || fail 'Type-C report unavailable.'

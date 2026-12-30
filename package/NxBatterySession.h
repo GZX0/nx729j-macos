@@ -28,11 +28,12 @@ struct Session {
     bool timed() const {
         return report.phase != Sample::Off && report.phase != Sample::Stopped && report.phase != Sample::Expired;
     }
+    bool connectorOnly() const { return probe.phase == Probe::ConnectorOnly; }
     // Only the worker reads the live state. While manual deadlines or
     // an ACK debt are outstanding retry deferred work within 20 ms. A
     // passive subscription and cached results retain the slow cadence.
     unsigned pollMs() const {
-        if (!timed()) return 0;
+        if (!timed() && !connectorOnly()) return 0;
         const auto &pan=probe.pan.view;
         return probe.connector.running() || probe.input.running() || probe.power.running() ||
                pan.state==nx_alt::Subscription::Enabling ||
@@ -47,6 +48,7 @@ struct Session {
     // ADSP worker only. This never sends or resets a channel. UCSI has
     // no request ID, so a partially sent command cannot be retried.
     nx_ucsi::View interrupted() {
+        if (connectorOnly()) probe.phase = Probe::Stopped;
         report = sample.interrupted();
         probe.input.offline();
         probe.power.offline();
@@ -170,24 +172,39 @@ struct Session {
     }
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
-    nx_ucsi::View connector(QcomGlink &link, bool requested) {
+    nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt) {
         using namespace nx_ucsi;
         auto &c = probe.connector;
         const uint64_t now = clockMs ? clockMs() : 0;
-        if (!windowValid(link, now)) {
-            if (c.running() || requested) c.stop(nx_ucsi::Query::Link);
+        const bool alone = connectorOnly();
+        if (alone && !checkConnectorLink(link, now)) return {};
+        const bool changed = alone && probe.takeDiagnosticChange();
+        if (!alone && (requested || c.running()) && (!sensorLink(link, now) || !router->hello_received)) {
+            c.stop(nx_ucsi::Query::Link);
+            return c.view;
+        }
+        if (!alone && !windowValid(link, now)) {
+            if ((c.running() || requested) && !c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
         }
-        if (requested && (sensors.running() || burst.view.running() || probe.input.running() || probe.power.running() ||
-                          sample.serviceAge(now) >= Sample::refreshMs - nx_ucsi::Query::budgetMs ||
-                          !c.start(now))) c.stop(nx_ucsi::Query::Link);
+        // The worker may have lost its last millisecond of headroom
+        // after dropping the sysctl lock. Do not arm a late request.
+        if (requested && (changed || now < queuedAt || now-queuedAt >= 1000 ||
+                          (!alone && sample.serviceAge(now) >= Sample::refreshMs - nx_ucsi::Query::budgetMs))) {
+            if (!c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
+        } else if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
+                                 probe.power.running() || !c.start(now))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
         return c.view;
     }
     // Run on both sides of qcom_glink_poll. Only the second call may send.
     void poll(QcomGlink &link, bool after) {
+        if (connectorOnly()) {
+            checkConnectorLink(link, clockMs());
+            return;
+        }
         if (!timed()) return;
         if (link.broken || probe.phase == Probe::Stopped || router->data_hook != receive || router->data_hook_context != this ||
             router->service_hook != service || router->service_hook_context != this ||
@@ -213,6 +230,19 @@ private:
     nx_qsh::Burst burst{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
+    // Owner 32779 does not depend on a property reply from 32778.
+    // Require the original live QRTR notifier and PMIC channel on both
+    // sides of GLINK polling, including before the very first UCSI send.
+    bool checkConnectorLink(const QcomGlink &link, uint64_t now) {
+        if (router && router->hello_received && !link.broken && probe.connected() &&
+            router->data_hook == receive && router->data_hook_context == this &&
+            router->service_hook == service && router->service_hook_context == this &&
+            sample.sameDomain(pd, now)) return true;
+        probe.phase = Probe::Stopped;
+        if (probe.connector.running()) probe.connector.stop(nx_ucsi::Query::Link);
+        probe.connector.invalidate();
+        return false;
+    }
     bool sensorLink(const QcomGlink &link, uint64_t now) {
         return timed() && clockMs && router && !link.broken &&
                router->data_hook == receive && router->data_hook_context == this &&

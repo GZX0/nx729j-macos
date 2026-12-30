@@ -10,10 +10,11 @@ struct Reading {
     int percent = -1, usb = -1, status = -1;
     int uv = INT32_MIN, ua = INT32_MIN, deciC = INT32_MIN;
     uint64_t sampledMs = 0;
+    uint64_t completedMs = 0;
 
     template<class View> static Reading capture(const View &v) {
         return {unsigned(v.phase), v.capacity, v.usbOnline, v.status, v.voltageUv,
-                v.currentUa, v.temperatureDeciC, v.sampledMs};
+                v.currentUa, v.temperatureDeciC, v.sampledMs, v.completedMs};
     }
     Reading fresh(uint64_t now, uint64_t lifetime) const {
         if (percent < 0 || (now >= sampledMs && now - sampledMs < lifetime)) return *this;
