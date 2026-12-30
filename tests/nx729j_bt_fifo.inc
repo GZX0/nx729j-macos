@@ -15,7 +15,7 @@ Lease allowed() {
     for (unsigned i=0;i<4;++i) g.pins[i]=uartPinConfig(76+i,true);
     g.pins[4]=0x3c0;
     g.clock.state=nx_bt::UartClock::Stable;
-    g.clock.votes=0x40f; g.clock.source=7372800; g.clock.pllVote=true;
+    g.clock.votes=0x40f; g.clock.cfg=0x2601; g.clock.source=7372800; g.clock.pllVote=true;
     assert(g.valid());
     return g;
 }
@@ -150,7 +150,7 @@ R trial(Port &p,Lease g=allowed()) {
     return r;
 }
 void rejected() {
-    for (unsigned j=0;j<26;++j) {
+    for (unsigned j=0;j<28;++j) {
         Port p;
         auto g=allowed();
         switch (j) {
@@ -175,6 +175,8 @@ void rejected() {
         case 18: g.clock.votes&=~2u; break;
         case 19: g.pins[0]=0x804; break;
         case 20: g.pins[2]=7|0x1000; break;
+        case 26: g.clock.cfg=1; break;
+        case 27: g.clock.cfg=1; g.clock.source=19200000; break;
         default: g.pins[j-21]^=1; break;
         }
         assert(trial(p,g).error==R::Denied && !p.accesses && !p.checks && !p.writes);

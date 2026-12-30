@@ -784,6 +784,8 @@ namespace {
 // A separate executor, not a Bluetooth power state. No MAC publication,
 // TTY, UART access, DMA, IRQ attachment or WCN votes. Only after
 // verifying all files, inspect five CFG words and the UART14 GIC route.
+bool nxBtReady();
+
 struct NxBtPins {
     enum State { Skipped, Unmapped, Invalid, Changed, Stable } state;
     uint32_t cfg[5];
@@ -792,9 +794,12 @@ struct NxBtPins {
     template<class Read> void sample(Read read) {
         constexpr unsigned pins[] = {76, 77, 78, 79, 81};
         uint32_t first[5], second[5];
+        if (!nxBtReady()) { state = Changed; return; }
         for (unsigned i = 0; i < 5; ++i) first[i] = read(pins[i]);
         barrier();
+        if (!nxBtReady()) { state = Changed; return; }
         for (unsigned i = 0; i < 5; ++i) second[i] = read(pins[i]);
+        if (!nxBtReady()) { state = Changed; return; }
         for (unsigned i = 0; i < 5; ++i) {
             if (first[i] != second[i]) { state = Changed; return; }
             if (first[i] == UINT32_MAX) { state = Invalid; return; }
@@ -832,6 +837,14 @@ struct NxBtPins {
             sample([&](unsigned pin) { return base[(pin - 76) * stride / sizeof(uint32_t)]; });
         }
         mapping->release();
+    }
+
+    bool unchanged() const {
+        NxBtPins end{};
+        end.capture();
+        if (state != Stable || end.state != Stable) return false;
+        for (unsigned i = 0; i < 5; ++i) if (cfg[i] != end.cfg[i]) return false;
+        return true;
     }
 
     int format(char *text, unsigned size) const {
@@ -921,14 +934,24 @@ void nxBtClocks() {
         return;
     }
     if (!nxBtReady()) return;
+    bool interrupted = false;
     result.sample([&](unsigned offset) {
+        if (interrupted) return uint32_t(UINT32_MAX);
         return offset >= 0x52000 ? votes.read(offset) :
                offset >= 0x23000 ? shared.read(offset) : serial.read(offset);
-    }, []() { barrier(); });
+    }, [&]() { barrier(); interrupted = !nxBtReady(); });
     uint32_t flags = 0;
-    if (!nxBtReady() || armcpu_nx_uart14_irq(&flags) || flags != nxAudit.irqFlags || !nxBtReady()) {
+    if (interrupted || !nxBtReady() || armcpu_nx_uart14_irq(&flags) ||
+        flags != nxAudit.irqFlags || !nxBtReady()) {
         result = {};
         result.state = Clock::Changed;
+    } else if (result.state == Clock::Stable && !nxAudit.pins.unchanged()) {
+        // Both TLMM passes may have agreed before the GCC snapshot yet
+        // become obsolete during it. Do not publish a mixed tuple.
+        nxAudit.pins = {};
+        nxAudit.pins.state = NxBtPins::Changed;
+        nxAudit.irqValid = false;
+        result = {};
     }
 }
 
@@ -1001,8 +1024,9 @@ extern "C" int nx_bt_audit_snapshot(char *text, unsigned capacity) {
     const auto &c = nxAudit.clocks;
     const unsigned pos = unsigned(offset+irq);
     const int clocks = c.state == nx_bt::UartClock::Stable ?
-        snprintf(text+pos, capacity-pos, " gcc=stable votes=%03x off=%03x pll=%u dfs=%u update=%u source=%u",
-                 c.votes,c.off,unsigned(c.pllVote),unsigned(c.dfs),unsigned(c.updating),c.source) :
+        snprintf(text+pos, capacity-pos,
+                 " gcc=stable votes=%03x off=%03x pll=%u dfs=%u update=%u source=%u cfg=%06x hwcg=%u",
+                 c.votes,c.off,unsigned(c.pllVote),unsigned(c.dfs),unsigned(c.updating),c.source,c.cfg,c.hwcg) :
         snprintf(text+pos, capacity-pos, " gcc=%s", c.name());
     if (clocks <= 0 || unsigned(clocks) >= capacity-pos) { text[0] = 0; return -EOVERFLOW; }
     return int(pos)+clocks;

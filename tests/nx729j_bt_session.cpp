@@ -265,10 +265,14 @@ static uint32_t tlmm[0x5004 / 4];
 static uint32_t se[0x778/4], wrapper[0x3d8/4], vote[0x1c/4];
 static unsigned clockRanges, clockReleases, clockStep, glitch, clockFail, clockIrq;
 static bool clockActive;
+static unsigned pinGlitch, ahbGlitch, revokeAt;
 static void barrier() {
     ++fences;
     if (unstable) tlmm[0x2000 / 4] ^= 1u << 11;
     if (clockActive && glitch) vote[4]^=glitch;
+    if (clockActive && pinGlitch) { tlmm[pinGlitch-1]^=1; pinGlitch=0; }
+    if (clockActive && ahbGlitch) wrapper[ahbGlitch/4]^=2;
+    if (fences==revokeAt) owners=3;
 }
 struct IOMemoryMap {
     uintptr_t address;
@@ -468,7 +472,7 @@ static void checkAudit() {
     }
     clockFail=0;
     reboot(0);
-    assert(strstr(out,"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800"));
+    assert(strstr(out,"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800 cfg=002601 hwcg=0"));
     assert(nxAudit.clocks.matchesInitial() && !clockActive);
     const auto readsBefore=clockRanges;
     assert(nx_bt_audit_snapshot(out,sizeof out)>0 && readsBefore==clockRanges);
@@ -493,6 +497,63 @@ static void checkAudit() {
     se[0x760/4]=UINT32_MAX;
     reboot(0);
     assert(strstr(out,"gcc=invalid") && !strstr(out,"source=") && !clockActive);
+    // 9def95e observed these exact pin, IRQ, branch and AP vote fields.
+    // The masked CFG and AHB controls are synthetic: they were absent
+    // from the original record. Do not infer ownership from this state.
+    constexpr unsigned offsets[]={0,0x1000,0x2000,0x3000,0x5000};
+    constexpr unsigned rest[]={1,1,3,1,1};
+    for (unsigned i=0;i<5;++i) tlmm[offsets[i]/4]=rest[i];
+    vote[4]=0;
+    se[0x760/4]=0;
+    se[0x754/4]=0x80000000;
+    se[0x764/4]=0;
+    wrapper[0x3d0/4]=0x80000000;
+    reboot(0);
+    assert(strstr(out,"pins=stable cfg76=00000001 cfg77=00000001 cfg78=00000003 cfg79=00000001"
+                      " cfg81=00000001 egpio=00 claimed=00 unknown=00 irq493=60"
+                      " gcc=stable votes=000 off=412 pll=1 dfs=0 update=0 source=0 cfg=000000 hwcg=0"));
+    assert(!nxAudit.clocks.matchesInitial());
+    se[0x764/4]=1; // TCXO bypass, stale M/N/D must not select 51.2 MHz
+    for (unsigned bits=0;bits<4;++bits) {
+        wrapper[0x3d0/4]=0x80000000|((bits&1)<<1);
+        wrapper[0x3cc/4]=bits&2;
+        reboot(0);
+        assert(strstr(out,"off=412 pll=1 dfs=0 update=0 source=19200000 cfg=000001 hwcg="));
+        assert(nxAudit.clocks.hwcg==bits && !nxAudit.clocks.matchesInitial());
+    }
+    for (unsigned i=0;i<2;++i) {
+        const unsigned index=(i?0x760:0x774)/4;
+        se[index]=1;
+        reboot(0);
+        assert(strstr(out,"source=0 cfg=000001 hwcg=3"));
+        se[index]=0;
+        ahbGlitch=i?0x3cc:0x3d0;
+        reboot(0);
+        assert(strstr(out,"gcc=changed") && !strstr(out,"hwcg="));
+        wrapper[ahbGlitch/4]^=2;
+        ahbGlitch=0;
+    }
+    se[0x764/4]=0x100001;
+    reboot(0);
+    assert(strstr(out,"source=0 cfg=100001 hwcg=3"));
+    for (unsigned offset:offsets) {
+        pinGlitch=1+offset/4;
+        reboot(0);
+        assert(strstr(out,"pins=changed irq493=na gcc=skipped") && !strstr(out,"cfg76="));
+        tlmm[offset/4]^=1;
+    }
+    // Withdraw WLAN ownership at each midpoint (TLMM, GCC, TLMM).
+    for (unsigned i=1;i<=3;++i) {
+        revokeAt=fences+i;
+        const unsigned before=clockRanges;
+        reboot(0);
+        assert(owners==3 && fences==revokeAt && !clockActive && !strstr(out,"source="));
+        assert(clockRanges==before+(i==1?0:3));
+        if (i==2) assert(strstr(out,"irq493=60 gcc=changed"));
+        else assert(strstr(out,"pins=changed irq493=na gcc=skipped"));
+        owners=1;
+    }
+    revokeAt=0;
     assert(clockReleases+3==clockRanges); // three failed opens above
     for (unsigned change = 0; change <= 5; ++change) {
         NxBtPins pins{};

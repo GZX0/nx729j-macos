@@ -10,10 +10,12 @@ struct UartClock {
     State state=Skipped;
     unsigned votes=0, off=0;
     bool pllVote=false, dfs=false, updating=false;
-    unsigned source=0; // only the two reviewed rates, or zero if not recognized
+    unsigned source=0; // nominal configured Hz, never a measurement
+    unsigned cfg=0, hwcg=0;
     // Bits 0..3 are shared core, slave AHB, master AHB and core 2x.
     // Bit 4 is SE0 (left shoulder). Bit 10 is SE6 (UART14).
-    static constexpr unsigned relevant=0x41f;
+    static constexpr unsigned relevant=0x41f, cfgMask=0x10371f;
+    static constexpr unsigned halted=1u<<31, autoGate=1u<<1;
     enum : unsigned { Se0=0x1e004, Se6=0x1e754, Cmd=0x1e760, Dfs=0x1e774,
                       Double=0x23004, Master=0x233cc, Slave=0x233d0, Core=0x233d4,
                       Vote=0x52010, Pll=0x52018 };
@@ -21,13 +23,13 @@ struct UartClock {
     // Read only the selected status fields, not the UART, TLMM, RX FIFO,
     // IRQ status, clock enables on other wrappers or DRV2 TCS.
     static constexpr Field fields[]={
-        {Vote,relevant},{Pll,1},{Core,0x80000000u},{Slave,0x80000000u},
-        {Master,0x80000000u},{Double,0x80000000u},{Se0,0x80000000u},{Se6,0x80000000u},
-        {Dfs,1},{Cmd,1},{Cmd+4,0x10371f},{Cmd+8,0xffff},{Cmd+12,0xffff},{Cmd+16,0xffff}
+        {Vote,relevant},{Pll,1},{Core,halted},{Slave,halted|autoGate},
+        {Master,halted|autoGate},{Double,halted},{Se0,halted},{Se6,halted},
+        {Dfs,1},{Cmd,1},{Cmd+4,cfgMask},{Cmd+8,0xffff},{Cmd+12,0xffff},{Cmd+16,0xffff}
     };
     static constexpr unsigned fieldCount=sizeof(fields)/sizeof(fields[0]);
     bool matchesInitial() const {
-        return state==Stable && !dfs && !updating && source==7372800 && pllVote &&
+        return state==Stable && !dfs && !updating && cfg==0x2601 && source==7372800 && pllVote &&
                (votes&0x40f)==0x40f && !(off&0x40f);
     }
     // A source match does not mean the branch is on or that we own it.
@@ -50,12 +52,20 @@ struct UartClock {
         state=Stable;
         votes=data[0];
         pllVote=data[1]!=0;
-        for (unsigned i=0;i<6;++i) if (data[i+2]) off|=1u<<(i==5?10:i);
+        for (unsigned i=0;i<6;++i) if (data[i+2]&halted) off|=1u<<(i==5?10:i);
+        // The two AHB CBCRs have separate hardware clock gating controls.
+        // A halted branch with this bit set may simply be idle.
+        hwcg=((data[3]&autoGate)?1u:0u) | ((data[4]&autoGate)?2u:0u);
         dfs=data[8]!=0;
         updating=data[9]!=0;
+        cfg=data[10];
+        if (dfs || updating) return;
+        // SM8550 parent map 8 mux 0, HID=1, bypass. In this mode M/N/D
+        // can retain the previous fractional settings and are ignored.
+        if (cfg==1) { source=19200000; return; }
         // GPLL0 even output, divide by one, dual edge M/N. The actual
         // oscillator rate, post-divider and PLL lock remain unmeasured.
-        if (dfs || updating || data[10]!=0x2601) return;
+        if (cfg!=0x2601) return;
         const auto fraction=[&](unsigned m,unsigned n) {
             return data[11]==m && data[12]==((~(n-m))&65535u) && data[13]==((~n)&65535u);
         };
