@@ -1174,7 +1174,7 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDisplayStandby.cpp', 'ShengDisplayStandby.h', 'ShengPanelPower.cpp', 'ShengPanelPower.h',
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'QcomAdc7Therm.h', 'ShengChargeThermal.h',
-            'AdspProbe.cpp', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'QcomGlink.c', 'QcomGlink.h',
+            'AdspProbe.cpp', 'QcomScm.h', 'QcomSmem.c', 'QcomSmem.h', 'QcomSmp2p.c', 'QcomSmp2p.h', 'QcomGlink.c', 'QcomGlink.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h')]
 if not MACOS:
     sources += [KITS / name for name in ('ShengAls.c', 'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h',
@@ -1221,7 +1221,7 @@ if MACOS:
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]
     if not USE_UPSTREAM_QCOM_DEVAUTH:
-        sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
+        sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',
                                              'ShengDevauth.c', 'ShengDevauth.h')]
     sources += [ROOT / 'drivers/SoftwareAES/NativeAES.cpp', ROOT / 'drivers/SoftwareAES/OriginalAESABI.h',
                 KITS / 'SoftwareAesProbe.cpp', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h',

@@ -368,12 +368,27 @@ void nxBlockSpi(uint32_t spi) {
     wake(kEvRsc);
 }
 bool nxBlocked() {return __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE) != 0;}
+// APSS IPCC is shared with other firmware clients. With CLEAR_ON_RECV_RD
+// even *looking* at a foreign ID consumes it. Never write CONFIG to change
+// the mode of the entire frame, or clear an ID in a changed mode.
+bool nxIpccExplicit() {
+    if (nxBlocked() || !nxAuditAwake()) return false;
+    const uint32_t mode = rd(gIpcc, QCOM_IPCC_CONFIG);
+    return mode != UINT32_MAX && !(mode & QCOM_IPCC_CLEAR_ON_RECV_RD) &&
+           rd(gIpcc, QCOM_IPCC_CONFIG) == mode && !nxBlocked() && nxAuditAwake();
+}
 #endif
 void ipccIrq(void *) {
     uint32_t bits = 0;
     for (unsigned n = 0; n < 32; ++n) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (!nxIpccExplicit()) {nxBlockSpi(kSpiIpcc); break;}
+#endif
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (!nxIpccExplicit()) {nxBlockSpi(kSpiIpcc); break;}
+#endif
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
@@ -1175,6 +1190,7 @@ void pumpSends() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxDoorbellsAvailable() {
     if (!armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
+    if (!nxIpccExplicit()) {fail(StDoorbells, -ENOTSUP); return false;}
     // Online preflight precedes the first SMEM write. Keep the same
     // constraint while reserving and enabling the three interrupt lines.
     NxRscPeers peers{};
@@ -1238,7 +1254,12 @@ bool attachIrqs() {
     const uint32_t enable[3] = {qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP),
                                 qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)};
-    for (uint32_t id : enable) wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
+    for (uint32_t id : enable) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (!nxIpccExplicit()) {fail(StDoorbells, -ENOTSUP); return false;}
+#endif
+        wr(gIpcc, QCOM_IPCC_RECV_ENABLE, id);
+    }
     gIrq = true;
     return true;
 }
@@ -2002,6 +2023,14 @@ extern "C" int nx_battery_request(int start) {
     if (const int irq = nxCheckIrqs(0)) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return irq;
+    }
+    // Reject a read-to-clear mailbox before sealing WLAN. No ID read.
+    const int mailbox = nxIpccPreflight([] {
+        return nxAuditAwake() && nx_touch_supply_ready() && !native_adsp_stats[0];
+    });
+    if (mailbox) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return mailbox;
     }
     if (!nxAuditAwake() || !nx_touch_supply_ready()) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);

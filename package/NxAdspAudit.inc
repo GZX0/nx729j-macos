@@ -68,6 +68,20 @@ extern "C" int nx_soc_status(char *text, unsigned size) {
     return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
 }
 
+// The manual online profile can check CONFIG without taking the shared
+// interrupt or draining RECV_ID. No IPCC mapping for the daily profile.
+template<class Ready> static int nxIpccPreflight(Ready ready) {
+    if (!ready()) return -EBUSY;
+    Window w{};
+    if (!mapWindow(w, kIpcc, 0x1000, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
+    const uint32_t a = ready() ? rd(w, QCOM_IPCC_CONFIG) : UINT32_MAX;
+    const uint32_t b = ready() ? rd(w, QCOM_IPCC_CONFIG) : UINT32_MAX;
+    unmap(w);
+    if (!ready() || a != b) return -EBUSY;
+    if (a == UINT32_MAX) return -EIO;
+    return a & QCOM_IPCC_CLEAR_ON_RECV_RD ? -ENOTSUP : 0;
+}
+
 static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
     if (!text || size < 2) return -EINVAL;
     text[0] = 0;
@@ -112,14 +126,20 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
         return ready();
     }, d);
     unmap(obs);
+    const char *ack = "";
+    if (gate == 1 && d.version && !((first.unknown() | first.conflict()) & 2u)) {
+        const int rc = nxIpccPreflight(ready);
+        if (rc == -EBUSY) return rc;
+        ack = !rc ? " ipcc_ack=explicit" : rc == -ENOTSUP ? " ipcc_ack=read" : " ipcc_ack=na";
+    }
     if (!nxScanIrqs(last, ready) || !first.same(last)) return -EBUSY;
     if (!d.version) return state == nx_wcn::Drv2State::Changed ? -EBUSY : -EIO;
     const int n = snprintf(text, size,
         "ADSP rsc=%02x ipcc=%02x wdog=%02x conflict=%x unknown=%x pdc6=unchecked "
-        "drv2=%d issues=%x irq=%x/%x wait=%x/%x/%x commands=%u xo=unknown applied=0",
+        "drv2=%d issues=%x irq=%x/%x wait=%x/%x/%x commands=%u xo=unknown%s applied=0",
         last.flags[0], last.flags[1], last.flags[2], last.conflict(), last.unknown(),
         int(state), d.issues, d.irqEnable, d.irqStatus, d.tcs[0].wait, d.tcs[1].wait, d.tcs[2].wait,
-        unsigned(d.config >> 27));
+        unsigned(d.config >> 27), ack);
     return n > 0 && unsigned(n) < size ? n : -EOVERFLOW;
 }
 

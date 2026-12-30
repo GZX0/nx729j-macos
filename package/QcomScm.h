@@ -41,6 +41,8 @@ static inline uint32_t qcom_scm_args4(unsigned count, unsigned t0, unsigned t1, 
 }
 
 /* IPCC (the inter-processor doorbells): a doorbell id is client << 16 | signal. */
+#define QCOM_IPCC_CONFIG 0x08u
+#define QCOM_IPCC_CLEAR_ON_RECV_RD 1u
 #define QCOM_IPCC_SEND 0x0cu
 #define QCOM_IPCC_RECV_ID 0x10u
 #define QCOM_IPCC_RECV_ENABLE 0x14u

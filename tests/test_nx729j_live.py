@@ -653,6 +653,16 @@ class HardwareReports(unittest.TestCase):
     def test_adsp_cache_only_over_ssh(self):
         self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
 
+    def test_adsp_ipcc_config_is_not_a_received_id(self):
+        for mode in (b"explicit", b"read", b"na"):
+            row = self.irq + self.drv2.replace(b" applied", b" ipcc_ack=" + mode + b" applied")
+            self.assertEqual(live["hardware_report"](row, "adsp"), row.decode())
+            for bad in (row.replace(b"ipcc_ack=", b"ipcc_ack=1"),
+                        row.replace(b"ipcc=30", b"ipcc=32").replace(b"conflict=0", b"conflict=2"),
+                        row.replace(b"ipcc=30", b"ipcc=10").replace(b"unknown=0", b"unknown=2")):
+                with self.assertRaises(ValueError):
+                    live["hardware_report"](bad, "adsp")
+
     def test_usb_supply_without_changing_role(self):
         base = (b"USBSUPPLY st=2 path=usb chgr=87 dcdc=e2 rt=11 bst=00 apsd=01 result=84 "
                 b"icl=3c321e14 otg=disabled apsd_port=cdp icl_ma=3000/2500/1500/1000 applied=0")

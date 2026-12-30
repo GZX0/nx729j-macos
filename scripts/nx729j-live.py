@@ -399,7 +399,8 @@ _ADSP_STATUS = re.compile(
     rb"ADSP rsc=([0-7][0-9a-f]) ipcc=([0-7][0-9a-f]) wdog=([0-7][0-9a-f]) "
     rb"conflict=([0-7]) unknown=([0-7]) pdc6=unchecked drv2=(2|-[6-9]|-1[01]) "
     rb"issues=(0|[1-9a-f][0-9a-f]{0,2}) irq=" + b"/".join([_ADSP_WORD] * 2) +
-    rb" wait=" + b"/".join([_ADSP_WORD] * 3) + rb" commands=(?:[3-9]|1[0-6]) xo=unknown applied=0\n?")
+    rb" wait=" + b"/".join([_ADSP_WORD] * 3) + rb" commands=(?:[3-9]|1[0-6]) xo=unknown"
+    rb"(?: ipcc_ack=(?:explicit|read|na))? applied=0\n?")
 
 
 _GAME_CONFIG = rb"([0-9a-f]{3}|[1-9a-f][0-9a-f]{3,7})"
@@ -1227,6 +1228,8 @@ def hardware_report(data, mode):
     conflict = sum(1 << i for i, value in enumerate(flags) if value & 0x0f)
     unknown = sum(1 << i for i, value in enumerate(flags) if not value & 0x20)
     if (conflict, unknown) != (int(match[4]), int(match[5])):
+        raise ValueError(message)
+    if (conflict | unknown) & 2 and b" ipcc_ack=" in data:
         raise ValueError(message)
     state = int(match[6])
     issues, enable, status, *wait = (int(value, 16) for value in match.groups()[6:])

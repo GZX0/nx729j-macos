@@ -40,6 +40,7 @@ volatile uint32_t gPending, gRscDone;
 int32_t native_adsp_stats[16];
 unsigned writes, clears, enables, ipccError, rscError, attaches, kicks, waits;
 unsigned masked, ipccId, ipccClears, shutdowns, pasError, stopped[2], releases, smemReads;
+unsigned ipccCfg, cfgReads, cfgFlipAt, recvReads, queued;
 QcomSmp2p gP2p;
 uint32_t incoming[QCOM_SMP2P_ITEM_BYTES / 4], outgoing[QCOM_SMP2P_ITEM_BYTES / 4];
 bool gGlinkStarted;
@@ -62,7 +63,17 @@ uint32_t rd(const Window &w, uint64_t at) {
         return at == 0x1000 ? pdcVersion : at == 0x128 ? pdcConfig : 64;
     }
 #endif
-    if (&w == &gIpcc) { assert(at == QCOM_IPCC_RECV_ID); return ipccId; }
+    if (&w == &gIpcc) {
+        if (at == QCOM_IPCC_CONFIG) {
+            if (++cfgReads == cfgFlipAt) ipccCfg ^= 1;
+            return ipccCfg;
+        }
+        assert(at == QCOM_IPCC_RECV_ID);
+        ++recvReads;
+        const uint32_t value = ipccId;
+        if (ipccCfg & 1) ipccId = QCOM_IPCC_NONE;
+        return value;
+    }
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
     const unsigned reg = unsigned(at / 4);
 #if NX729J_ADSP
@@ -84,7 +95,8 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
     if (&w == &gIpcc) {
         if (at == QCOM_IPCC_RECV_CLEAR) {
             assert(value == ipccId);
-            ipccId = QCOM_IPCC_NONE;
+            if (queued) --queued;
+            else ipccId = QCOM_IPCC_NONE;
             ++ipccClears;
             return;
         }
@@ -245,6 +257,7 @@ void reset() {
     now = gPending = gRscDone = gRscIrqBits = 0;
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     ipccId = QCOM_IPCC_NONE;
+    ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
     nxCompleted = 0;
     failWrite = badReg = 0;
     gLcx.address = 0x30010;
@@ -289,6 +302,37 @@ void reset() {
     gQmp.state = QcomQmpOpen;
 }
 #if NX729J_ADSP
+void ipccModes() {
+    const uint32_t event = qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P);
+    for (unsigned fault = 0; fault < 3; ++fault) {
+        reset();
+        ipccCfg = fault == 0 ? 1u : fault == 1 ? UINT32_MAX : 0u;
+        if (fault == 2) cfgFlipAt = 2;
+        assert(!attachIrqs() && !attaches && !enables && !gIrq && !recvReads && !ipccClears);
+        assert(native_adsp_stats[0] == -StDoorbells);
+    }
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        reset();
+        ipccCfg = 0x20;
+        assert(attachIrqs() && enables == 3);
+        ipccId = event;
+        if (fault == 0) ipccCfg |= 1;
+        if (fault == 1) ipccCfg = UINT32_MAX;
+        if (fault >= 2) cfgFlipAt = cfgReads + fault;
+        ipccIrq(nullptr);
+        assert(nxBlocked() && masked == 1 && !ipccClears && ipccId == event);
+        assert(recvReads == (fault == 3 ? 1u : 0u) && !(gPending & kEvSmp2p));
+    }
+    reset();
+    ipccCfg = 0x20;
+    assert(attachIrqs());
+    ipccId = event;
+    queued = 32;
+    ipccIrq(nullptr);
+    assert(recvReads == 32 && ipccClears == 32 && ipccId == event && !masked);
+    ipccIrq(nullptr);
+    assert(recvReads == 34 && ipccClears == 33 && ipccId == QCOM_IPCC_NONE && !masked);
+}
 void onlineVotes() {
     auto seal = [](unsigned irq, unsigned a, unsigned b) {
         reset();
@@ -697,6 +741,7 @@ int main() {
     mailbox[17] = 0x12345678;
     assert(sendLoadState() == QcomQmpBusy && !kicks && !waits);
     assert(mailbox[16] == 5 && mailbox[17] == 0x12345678);
+    ipccModes();
     reset();
     armcpu_spi_attach = nullptr;
     assert(attachIrqs() && gIrq && unmasked == 7); // NX uses the masked registration API

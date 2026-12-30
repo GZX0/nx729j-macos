@@ -58,6 +58,8 @@ static uint32_t pdcVer, pdcCfg, pdcBank;
 static uint32_t spiCfg, spiReads, spiChange;
 static unsigned pdcReads, flipAt;
 static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
+static uint32_t ipccConfig;
+static unsigned mailboxReads, mailboxChange;
 static bool requestDuringAudit;
 static bool mockAttached;
 extern "C" int nx_battery_request(int);
@@ -85,6 +87,7 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     else if (&w == &gAoss && base == 0xc300000 && size == sizeof aoss) w.va = reinterpret_cast<uint8_t *>(aoss);
     else if (&w == &gRsc && base == 0x17a20000 && size == sizeof rsc) w.va = reinterpret_cast<uint8_t *>(rsc);
     else if (&w != &gRsc && base == 0x17a20000 && size == sizeof auditRsc) w.va = reinterpret_cast<uint8_t *>(auditRsc);
+    else if (base == kIpcc && size == 0x1000 && &w != &gIpcc) w.va = reinterpret_cast<uint8_t *>(&ipccConfig);
     else if (base == 0xb220000 && size == 0x2000) w.va = reinterpret_cast<uint8_t *>(&pdcVer);
     else if (base == 0x174000f0 && size == 0x64) w.va = reinterpret_cast<uint8_t *>(&spiCfg);
     else if ((mode == 3 || mode == 2) && base == 0x81c60000 && size == sizeof dbBytes) {
@@ -101,6 +104,10 @@ void unmap(Window &w) {
 }
 uint32_t rd(const Window &w, uint64_t at) {
     observeAccess();
+    if (w.va == reinterpret_cast<uint8_t *>(&ipccConfig)) {
+        assert(at == QCOM_IPCC_CONFIG);
+        return ipccConfig ^ (++mailboxReads == mailboxChange ? 2u : 0u);
+    }
     if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
         assert(at==0x3c && pdcVer==0x30000);
         return spiCfg ^ (++spiReads==spiChange ? 0x80000000u : 0u);
@@ -850,14 +857,24 @@ static void auditTests() {
     assert(nx_adsp_status(report,sizeof report)>0);
     requestDuringAudit = false;
     assert(!strcmp(report,"ADSP rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0 pdc6=unchecked "
-                   "drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16 xo=unknown applied=0"));
-    assert(maps==1 && releases==1 && auditCalls==6 && auditReads==32 && !nxAuditBusy);
+                   "drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16 xo=unknown ipcc_ack=explicit applied=0"));
+    assert(maps==2 && releases==2 && auditCalls==6 && auditReads==32 && mailboxReads==2 && !nxAuditBusy);
     assert(!memcmp(auditRsc,before,sizeof before));
     irqFault=261;
-    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==1);
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==2);
     irqFault=0;
     changedAt=auditCalls+6;
-    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==2 && releases==2);
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==4 && releases==4);
+    irqConflict=261;
+    assert(nx_adsp_status(report,sizeof report)>0 && !strstr(report,"ipcc_ack=") && mailboxReads==4);
+    irqConflict=0;
+    ipccConfig=1;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report," ipcc_ack=read "));
+    ipccConfig=UINT32_MAX;
+    assert(nx_adsp_status(report,sizeof report)>0 && strstr(report," ipcc_ack=na "));
+    ipccConfig=0;
+    mailboxChange=mailboxReads+2;
+    assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report && maps==releases);
     irqConflict=518;
     assert(nx_adsp_status(report,sizeof report)>0 && strstr(report,"conflict=4 unknown=0"));
     irqConflict=1037;
@@ -996,7 +1013,7 @@ static void auditTests() {
     assert(nx_adsp_status(report,sizeof report)==-EBUSY && !*report);
     nxOnlineState=0;
     mode=0;
-    if (lookup(menuArgs,"nx-panel")[0]=='4') assert(nx_adsp_status(report,sizeof report)>0);
+    if (lookup(menuArgs,"nx-panel")[0]=='4') assert(nx_adsp_status(report,sizeof report)>0 && !strstr(report,"ipcc_ack="));
     else assert(nx_adsp_status(report,sizeof report)==-ENOTSUP);
     mode=2;
     nxOnlineState=1;
@@ -1011,7 +1028,7 @@ static void interruptedAudit() {
     for (unsigned pin=0;pin<3;++pin) {
         spiCfg=pin==2 ? UINT32_MAX : 0;
         auto status=pin?nx_pdc_status:nx_adsp_status;
-        const unsigned count=6+(pin?8:32);
+        const unsigned count=6+(pin?8:34);
         for (unsigned fault=0;fault<2;++fault) {
             loseTouch=bool(fault);
             for (unsigned pos=1;pos<=count;++pos) {
@@ -1167,12 +1184,19 @@ static void onlineProfile() {
     assert(nx_battery_request(1) == -EBUSY && !claims && nx_battery_request(0) == 1);
     flipAt = pdcReads + 4;
     assert(nx_battery_request(1) == -EBUSY && !claims && maps == releases);
+    ipccConfig=1;
+    assert(nx_battery_request(1)==-ENOTSUP && !claims && nx_battery_request(0)==1);
+    ipccConfig=UINT32_MAX;
+    assert(nx_battery_request(1)==-EIO && !claims && nx_battery_request(0)==1);
+    ipccConfig=0;
+    mailboxChange=mailboxReads+2;
+    assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1 && maps==releases);
     maps=releases=0;
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
-    assert(nx_battery_request(0) == 1 && releases == 2);
+    assert(nx_battery_request(0) == 1 && releases == 3);
     claimResult = 0;
-    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 4);
+    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 6);
     assert(nxRscHandoff.version == 0x30000 && nxRscHandoff.irqEnable == 1 &&
            nxRscHandoff.wait0 == 1 && nxRscHandoff.wait2 == 7);
     sheng_adsp_probe();
