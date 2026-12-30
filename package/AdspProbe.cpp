@@ -1578,13 +1578,32 @@ struct NxAdspInventory {
             plan.vendor[i] = plan.maximum[i] = -1;
             if (!result[i + 1]) plan.rail(i, rails[i + 1], index[i + 1]);
         }
-        // Keep the original inventory ABI and the online LPASS gate.
-        // Additional SCM path observations do not enable or veto PAS.
+        // Keep low-domain LPASS profiles independent of the SCM path.
+        // The sparse NX729J layout requires complete evidence for both.
         for (unsigned i = 0; i < nx_adsp::LinkCount; ++i) {
             const int rc = plan.inspectLink(db, kCmdDbSize, i);
             if (i <= nx_adsp::ACV) result[3 + i] = rc;
         }
+        validateBoardDomains();
         ports.inspect(db,kCmdDbSize);
+    }
+    void validateBoardDomains() {
+        using namespace nx_adsp;
+        using Check = nx_wcn::BcmCheck;
+        if (!plan.boardDomains()) return;
+        for (unsigned i = 0; i < LinkCount; ++i) {
+            const auto expected = (i == LP0 || i == ACV) ? Check::PreviewOnly : Check::Ok;
+            if (plan.check[i] != expected) return;
+        }
+        // Validate packet boundaries, addresses and reply positions
+        // using this copy of cmd-db. Never submit or infer a peer vote.
+        constexpr unsigned paths[] = {Bandwidth::Lpass, Bandwidth::Scm, Bandwidth::Both};
+        for (const unsigned path : paths) {
+            Bandwidth bw{};
+            if (Requests::preview(plan, path, bw) != Bandwidth::Ok) return;
+        }
+        plan.check[LP0] = plan.check[ACV] = Check::Ok;
+        result[3 + LP0] = result[3 + ACV] = QcomRpmhOk;
     }
     const char *status(unsigned i) const {
         if (!result[i]) return "present";

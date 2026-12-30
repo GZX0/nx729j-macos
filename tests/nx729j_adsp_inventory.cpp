@@ -211,6 +211,61 @@ static void plans() {
     assert(p.link[LP0].y == -2 && p.link[SH0].y == -2 && inv.admissionError() == -EINVAL);
     assert(p.xo == -1 && p.vendor[0] == -1 && p.maximum[0] == -1);
 }
+static void phoneDatabase() {
+    using namespace nx_adsp;
+    fixture();
+    memmove(db + aux(0) + 64, db + aux(0), 7 * 8);
+    put16(12, 320); put16(28, 320); put16(30, 8);
+    constexpr uint8_t labels[LinkCount] = {10,1,0,12,6,3,3,1};
+    for (unsigned i = 0; i < LinkCount; ++i) {
+        const unsigned slot = 3+i, at = aux(slot)+64;
+        memcpy(db+entry(slot),linkNames[i],strlen(linkNames[i]));
+        put32(entry(slot)+16,0x50000+4*slot);
+        put16(entry(slot)+20,8); put16(entry(slot)+22,slot*8);
+        if (i!=ACV && i!=SH1) {put32(at,1000); put16(at+4,16);}
+        db[at+6]=labels[i];
+    }
+}
+static void phoneDomains() {
+    using namespace nx_adsp;
+    NxAdspInventory inv{};
+    phoneDatabase();
+    inv.inspect(db);
+    assert(!inv.admissionError() && inv.plan.boardDomains());
+    for (auto code:inv.plan.check) assert(code==nx_wcn::BcmCheck::Ok);
+    Bandwidth bw{};
+    assert(!Requests::preview(inv.plan,Bandwidth::Both,bw));
+    assert(bw.count==8 && bw.domains==6 && bw.batches==3 && bw.commitMask==0xf5 && bw.endMask==0xc4);
+    Bandwidth::Baseline peers{};
+    assert(bw.transition(inv.plan,0,Bandwidth::Both,peers)==Bandwidth::UnknownBaseline);
+    for (auto &load:peers.link) load={0,0};
+    assert(!bw.transition(inv.plan,0,Bandwidth::Both,peers));
+    // No stale acceptance when the next copy changes one field.
+    for (unsigned i=0;i<LinkCount;++i) {
+        const unsigned slot=3+i, at=aux(slot)+64;
+        for (unsigned label=0; label<=255; ++label) {
+            const auto saved=db[at+6];
+            if (saved==label) continue;
+            db[at+6]=uint8_t(label);
+            inv.inspect(db);
+            assert(inv.admissionError()==-EINVAL);
+            db[at+6]=saved;
+        }
+        for (unsigned fault=0; fault<5; ++fault) {
+            phoneDatabase();
+            if (fault==0) db[at+7]=1;
+            if (fault==1) put16(entry(slot)+20,7);
+            if (fault==2) put32(entry(slot)+16,0x50000+4*(3+(i+1)%LinkCount));
+            if (fault==3) put32(entry(slot)+16,0x40000+4*slot);
+            if (fault==4) db[entry(slot)]='z';
+            inv.inspect(db);
+            assert(inv.admissionError());
+        }
+        phoneDatabase();
+        inv.inspect(db);
+        assert(!inv.admissionError());
+    }
+}
 static void boardIo() {
     using namespace nx_io;
     constexpr unsigned base=144+1024;
@@ -383,5 +438,6 @@ int main() {
     assert(!nxbat_plan(&r) && strstr(r.text, "applied=0 bcm=70071111\nLP0=16383@255 SH0=16383@0 MC0=16383@0 ACV=8@13 "));
     assert(!nxbat_bw(&r) && strstr(r.text, "lpass rc=0 count=4 domains=3 batches=1 max=2 commit=0e end=08"));
     assert(allocs == frees && frees == 3 && maps == 3 && reads == kCmdDbSize / 4 && releases == 2);
+    phoneDomains();
     boardIo();
 }

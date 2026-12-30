@@ -1381,6 +1381,22 @@ class BatteryReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report(plan.replace(before, after), "plan")
 
+    def test_nx729j_sparse_adsp_domains(self):
+        report = live["battery_report"]
+        plan = (b"cmd_db=plan xo=3 lcx=7/7 lmx=4/4 applied=0 bcm=00000000\n"
+                b"LP0=16383@10 SH0=16383@1 MC0=16383@0 ACV=8@12 CE0=16383@6 SN3=16383@3 SN0=16383@3 SH1=1@1")
+        for reasons in (b"00000000", b"70070000"):
+            row = plan.replace(b"00000000", reasons)
+            self.assertEqual(report(row, "plan"), row.decode())
+        for i in range(8):
+            cells = plan.split(b"\n")[1].split()
+            cells[i] = cells[i].partition(b"@")[0] + b"@11"
+            with self.assertRaises(ValueError):
+                report(plan.split(b"\n")[0] + b"\n" + b" ".join(cells), "plan")
+        for bad in (b"70000000", b"00070000"):
+            with self.assertRaises(ValueError):
+                report(plan.replace(b"00000000", bad), "plan")
+
     def test_reject_bad_vote_plan(self):
         for before, after in ((b"xo=3", b"xo=4"), (b"3/4", b"5/4"), (b"3/4", b"3/-1"),
                               (b"3/4", b"4/16"), (b"applied=0", b"applied=1"), (b"16383", b"16384"),

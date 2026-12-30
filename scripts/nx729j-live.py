@@ -242,6 +242,11 @@ def battery_report(data, mode):
         if len(cells) != len(keys):
             raise ValueError(message)
         reasons = match[5]
+        # New kernels can accept the two high labels together only on
+        # the complete NX729J layout. Keep parsing older preview reports.
+        board = (reasons == b"00000000" and
+                 [cell.rpartition(b"@")[2] for cell in cells] ==
+                 [b"10", b"1", b"0", b"12", b"6", b"3", b"3", b"1"])
         for i, (name, cell) in enumerate(zip(keys, cells)):
             reason = int(reasons[i:i+1]) if reasons else None
             if cell in (name + b"=-1@-1", name + b"=-2@-1"):
@@ -250,7 +255,7 @@ def battery_report(data, mode):
                 continue
             m = re.fullmatch(name + rb"=([1-9][0-9]{0,4})@(0|[1-9][0-9]{0,2})", cell)
             if (not m or int(m[1]) > 16383 or int(m[2]) > 255 or
-                    (reason or 0) != (7 if int(m[2]) >= 10 else 0) or (name == b"ACV" and m[1] != b"8")
+                    (reason or 0) != (7 if int(m[2]) >= 10 and not board else 0) or (name == b"ACV" and m[1] != b"8")
                     or (name == b"SH1" and m[1] != b"1")):
                 raise ValueError(message)
         return b"\n".join(lines).decode("ascii")

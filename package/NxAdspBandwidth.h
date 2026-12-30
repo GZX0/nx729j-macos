@@ -61,10 +61,13 @@ private:
             // VCD is an opaque u8 sort label. The actual board has LP0
             // and ACV in domains 10 and 12. Simulate their handover only
             // if the parser accepted the record layout and unique address.
-            // The separate online inventory still rejects PreviewOnly.
+            // The board inventory can also validate the two sparse
+            // labels together after checking all three packet layouts.
             using Check = nx_wcn::BcmCheck;
             const auto expected = id < nx_wcn::onlineVcdLimit ? Check::Ok : Check::PreviewOnly;
-            if (base && plan.check[i] != expected) return Invalid;
+            if (base && plan.check[i] != expected &&
+                !(expected == Check::PreviewOnly && plan.check[i] == Check::Ok && plan.boardDomains()))
+                return Invalid;
             unsigned at = 0;
             while (at < groupCount && groups[at].id < id) ++at;
             if (at == groupCount || groups[at].id != id) {

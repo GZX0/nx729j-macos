@@ -38,6 +38,16 @@ struct Plan {
     uint32_t arcAddress[3]{}; // XO, LCX, LMX
     uint32_t linkAddress[LinkCount]{};
 
+    // On NX729J MAX_VCD is a batch bound, not the largest legal
+    // identifier. Only the full layout observed on this board can
+    // resolve a high-label warning from the shared cmd-db decoder.
+    bool boardDomains() const {
+        constexpr uint8_t domains[] = {10, 1, 0, 12, 6, 3, 3, 1};
+        static_assert(sizeof domains == LinkCount, "check all LPASS and SCM links");
+        for (unsigned i = 0; i < LinkCount; ++i)
+            if (link[i].vcd != domains[i]) return false;
+        return true;
+    }
     void rail(unsigned i, const QcomRpmhResource &resource, int index) {
         maximum[i] = index;
         uint32_t id = 0;
@@ -71,7 +81,7 @@ struct Plan {
         }
         link[i] = {int(peakY(i, preview.data, UINT32_MAX)), int(preview.data.vcd)};
         linkAddress[i] = resource.address;
-        return rc; // PreviewOnly still fails admission.
+        return rc; // No single record establishes the board grouping.
     }
 };
 } // namespace nx_adsp

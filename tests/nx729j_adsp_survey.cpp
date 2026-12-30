@@ -705,22 +705,29 @@ void activeProfile() {
     assert(nxWaitForTouch() && now == 2100);
 }
 
-static void onlineDatabase() {
+static void onlineDatabase(bool phone = false) {
     memset(dbBytes, 0, sizeof dbBytes);
     put32(dbBytes + 4, QCOM_CMD_DB_MAGIC);
     put16(dbBytes + 8, 3); put16(dbBytes + 12, 256); put16(dbBytes + 14, 3);
     put16(dbBytes + 24, 5); put16(dbBytes + 26, 3 * 24); put16(dbBytes + 28, 256); put16(dbBytes + 30, 4);
-    constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV"};
-    for (unsigned i = 0; i < 7; ++i) {
+    constexpr const char *names[] = {"xo.lvl", "lcx.lvl", "lmx.lvl", "LP0", "SH0", "MC0", "ACV",
+                                     "CE0", "SN3", "SN0", "SH1"};
+    // Domain labels and peaks seen on 9def95e. The table offsets,
+    // addresses and scale factors here are synthetic.
+    constexpr uint8_t domains[] = {10, 1, 0, 12, 6, 3, 3, 1};
+    const unsigned base = phone ? 320 : 256;
+    put16(dbBytes + 12, base); put16(dbBytes + 28, base); put16(dbBytes + 30, phone ? 8 : 4);
+    for (unsigned i = 0; i < (phone ? 11u : 7u); ++i) {
         uint8_t *entry = dbBytes + 144 + 24 * i;
-        uint8_t *aux = dbBytes + 144 + 256 + 8 * i;
+        uint8_t *aux = dbBytes + 144 + base + 8 * i;
         memcpy(entry, names[i], strlen(names[i]));
         put32(entry + 16, (i < 3 ? 0x30000 : 0x50000) + i * 4);
         if (i == 0) continue; // bi_tcxo_div2 needs no voltage level list.
         put16(entry + 20, 8); put16(entry + 22, uint16_t(i * 8));
         if (i < 3) put16(aux + 2, 0x180);
-        else if (i == 6) aux[6] = 1; // ACV enable mask, zero unit/width
+        else if (i == 6 || i == 10) aux[6] = 1; // enable masks, zero unit/width
         else { put32(aux, 1000); put16(aux + 4, 16); }
+        if (phone && i>=3) aux[6] = domains[i-3];
     }
 }
 
@@ -1073,7 +1080,19 @@ static void onlineProfile() {
         nxOnlineState = 0;
         run(2);
     }
-    onlineDatabase();
+    onlineDatabase(true);
+    pdcVer = 0x30000;
+    pdcCfg = 4;
+    pdcBank = 0;
+    // Both high VCDs must pass together, but must not confer ownership.
+    // The unarmed watchdog actually seen on the phone still stops here.
+    const unsigned beforePins=pdcReads;
+    assert(nx_battery_request(1)==-ENOTSUP && nx_battery_request(0)==1);
+    assert(!claims && !threads && !routers && pdcReads>beforePins);
+    assert(nx_battery_db_text(report, sizeof report)>0 && strstr(report,"LP0=present SH0=present MC0=present ACV=present"));
+    char plan[320];
+    assert(nx_battery_plan_text(plan,sizeof plan)>0 && strstr(plan,"bcm=00000000"));
+    assert(strstr(plan,"LP0=16383@10 SH0=16383@1 MC0=16383@0 ACV=8@12 CE0=16383@6 SN3=16383@3 SN0=16383@3 SH1=1@1"));
     for (unsigned id : nx_adsp::IrqSurvey::ids) {
         irqFault = id;
         assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1);
