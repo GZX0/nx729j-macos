@@ -1,6 +1,45 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -1969,6 +1969,205 @@
+@@ -422,6 +422,20 @@
+ static volatile uint32_t gSpiParkedToBoot = 0;
+ static uint32_t gSpiNormalTargetMask = 0;
+ static IOLock *gSpiRegistrationLock;
++// NX729J ADSP reservations last until reboot, even if enable fails.
++// The registration lock protects these fields. IRQ dispatch continues
++// to use the normal release-published route table without taking a lock.
++struct NxAdspOwner { uint32_t route; void (*handler) (void *); };
++static NxAdspOwner gNxAdspOwners[3];
++static NxAdspOwner *nxAdspOwnerLocked (uint32_t id)
++{
++  switch (id) {
++    case 37:  return &gNxAdspOwners[0];
++    case 261: return &gNxAdspOwners[1];
++    case 518: return &gNxAdspOwners[2];
++    default:  return nullptr;
++  }
++}
+ extern "C" {
+ volatile uint32_t armcpu_spi_target_mask = 0;
+ volatile uint32_t armcpu_spi_retargeted = 0;
+@@ -1876,6 +1890,8 @@
+                                    uint32_t *readback, uint64_t *router)
+ {
+   if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
++  const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
++  if (owner && owner->route) { return kIOReturnExclusiveAccess; }
+   const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
+   if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+@@ -1928,6 +1944,8 @@
+   IOLock *lock = spiRegistrationLock ();
+   if (lock == nullptr) { return kIOReturnNoResources; }
+   IOLockLock (lock);
++  const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
++  if (owner && owner->route) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }
+   const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
+   bool found = false; IOReturn result = kIOReturnSuccess;
+   for (uint32_t slot = 0; slot < used; ++slot) {
+@@ -1969,6 +1987,219 @@
    return 0;
  }
 
@@ -36,6 +75,15 @@
 +      if (gSpi[slot].id == intid) { routes |= 1U << slot; }
 +    }
 +    if (routes != __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { break; }
++    if (!uart) {
++      const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
++      if (!owner || (routes && (routes & (routes - 1U)))) { break; }
++      if (owner->route) {
++        if (routes != owner->route) { break; }
++        const ArmCpuSpi &spi = gSpi[__builtin_ctz (routes)];
++        if (spi.handler != owner->handler || spi.context || spi.targetAffinity != gBootAffinity) { break; }
++      }
++    }
 +    // Software-pended IPIs bypass the normal handler table.
 +    const bool ipi = gSpiIpi && intid >= kIpiSpiBase && intid < kIpiSpiBase + ARMCPU_SMP_SLOTS;
 +    // Recheck capacity during partial registration as well as before
@@ -130,6 +178,8 @@
 +  IOLockLock (lock);
 +  int rc = -2;
 +  do {
++    NxAdspOwner *owner = nxAdspOwnerLocked (id);
++    if (!owner || owner->route) { break; }
 +    uint32_t flags = 0;
 +    uint64_t target = 0;
 +    if (!nxAdspRouteReady () || nxAdspReadLocked (id, &flags, &target) ||
@@ -158,6 +208,7 @@
 +        gDist != dist || read8 (dist, 0x400 + id) != 0xa0 || read32 (dist, cfg) != after ||
 +        !nxAdspRouteReady ()) { break; }
 +    gSpi[used] = {id, handler, nullptr, 0, gBootAffinity};
++    *owner = {1U << used, handler};
 +    __atomic_store_n (&gSpiUsed, used + 1, __ATOMIC_RELEASE);
 +    __atomic_fetch_or (&gSpiRoutes[id], 1U << used, __ATOMIC_RELEASE);
 +    rc = 0;
@@ -177,6 +228,8 @@
 +  IOLockLock (lock);
 +  int rc = -2;
 +  do {
++    const NxAdspOwner *owner = nxAdspOwnerLocked (id);
++    if (!owner || !owner->route || owner->handler != handler) { break; }
 +    uint32_t flags = 0;
 +    uint64_t affinity = 0;
 +    const uint32_t want = 32U | 64U | 1U | (id == 518 ? 16U : 0U);

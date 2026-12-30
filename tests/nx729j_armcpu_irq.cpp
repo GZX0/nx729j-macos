@@ -2,6 +2,7 @@
 // No real MMIO. Assert every distributor store including its single-bit scope.
 #include <assert.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 struct IOLock { bool held; };
@@ -87,6 +88,16 @@ static void write32(uintptr_t base, unsigned off, uint32_t value) {
 }
 
 #include "Reader.inc"
+#ifdef NX_GENERIC_SPI_TEST
+using IOReturn = int;
+enum { kIOReturnSuccess, kIOReturnNotReady, kIOReturnBadArgument, kIOReturnExclusiveAccess,
+       kIOReturnNoResources, kIOReturnTimeout };
+static IOLock *spiRegistrationLock() { return gSpiRegistrationLock; }
+static unsigned gSpiRrCursor, armcpu_spi_retargeted;
+static uint64_t spiSelectAffinity(unsigned, uint32_t *) { abort(); }
+static bool waitClear(uintptr_t, unsigned, unsigned) { abort(); }
+#include "Generic.inc"
+#endif
 
 static void arrange(unsigned value = 0) {
     stores = lose = newPending = quiesceAt = 0;
@@ -98,11 +109,12 @@ static void arrange(unsigned value = 0) {
     typer = 31;
     memset(gSpiRoutes, 0, sizeof gSpiRoutes);
     memset(gSpi, 0, sizeof gSpi);
-    gSpiUsed = (value & 1U) ? 3 : 1;
+    memset(gNxAdspOwners, 0, sizeof gNxAdspOwners);
+    gSpiUsed = (value & 1U) ? 2 : 1;
     gSpi[0].id = 240;
     if (value & 1U) {
-        gSpi[1].id = gSpi[2].id = line.id;
-        gSpiRoutes[line.id] = 6;
+        gSpi[1].id = line.id;
+        gSpiRoutes[line.id] = 2;
     }
     // Neighbouring lines have the opposite state, including shared word bits.
     auto set = [&](unsigned off, unsigned mask, unsigned flag) {
@@ -132,7 +144,62 @@ static void reject(unsigned id) {
 
 static void handler(void *) { assert(false); }
 static void wrong(void *) { assert(false); }
+#ifdef NX_GENERIC_SPI_TEST
+static void exclusive(unsigned id) {
+    const unsigned n = stores, used = gSpiUsed, mask = gSpiRoutes[id], before = reads;
+    assert(armcpu_spi_attach(id, false, wrong, nullptr, nullptr, nullptr) == kIOReturnExclusiveAccess);
+    assert(armcpu_spi_share(id, wrong, nullptr) == kIOReturnExclusiveAccess);
+    assert(armcpu_spi_share(id, handler, &lock) == kIOReturnExclusiveAccess);
+    assert(!lock.held && gSpiUsed == used && gSpiRoutes[id] == mask && stores == n && reads == before);
+}
+static void sharing() {
+    const Line candidates[] = {lines[0], lines[1], lines[2], {493, 0x3c, 0x2000, 0xc78, 0x08000000, 0x6f68}};
+    for (const auto &l : candidates) {
+        line = l;
+        arrange(32);
+        // A legacy route won registration first. The NX claim must
+        // fail without converting this level interrupt into an exclusive one.
+        gSpi[1] = {l.id, handler, nullptr, 0, gBootAffinity};
+        gSpiUsed = 2;
+        gSpiRoutes[l.id] = 2;
+        assert(armcpu_nx_adsp_reserve(l.id, wrong) && !stores);
+        assert(!armcpu_spi_share(l.id, wrong, &lock) && gSpiUsed == 3 && gSpiRoutes[l.id] == 6);
+        assert(!armcpu_spi_share(l.id, wrong, &lock) && gSpiUsed == 3);
+        assert(armcpu_spi_attach(l.id, false, handler, nullptr, nullptr, nullptr) == kIOReturnExclusiveAccess);
+        assert(!lock.held && !stores);
+    }
+}
+#endif
 static void reservations() {
+    // Match the real reservation order. Each owner must survive when
+    // the next line is acquired. Other routes can still be shared.
+    line = lines[1];
+    arrange();
+    router = gBootAffinity;
+    const Line order[] = {lines[1], lines[0], lines[2]};
+    for (const auto &l : order) {
+        line = l;
+        registers[(0x80 + l.word) / 4] = l.bit;
+        registers[(0x100 + l.word) / 4] = registers[(0x200 + l.word) / 4] =
+            registers[(0x300 + l.word) / 4] = 0;
+        registers[l.cfg / 4] = l.id == 518 ? l.edge : 0;
+        assert(!armcpu_nx_adsp_reserve(l.id, handler));
+    }
+    assert(gSpiUsed == 4 && stores == 3);
+#ifdef NX_GENERIC_SPI_TEST
+    line = {240, 0x1c, 0x10000, 0xc3c, 2, 0x6780};
+    registers[line.cfg / 4] = 0;
+    gSpiRoutes[240] = 1;
+    assert(!armcpu_spi_share(240, wrong, &lock) && gSpiUsed == 5 && gSpiRoutes[240] == 17);
+#endif
+    for (const auto &l : order) {
+        line = l;
+        reads = routes = 0;
+        check(l.id == 518 ? 0x71 : 0x61);
+#ifdef NX_GENERIC_SPI_TEST
+        exclusive(l.id);
+#endif
+    }
     for (const auto &l : lines) {
         line = l;
         const unsigned id = l.id;
@@ -142,6 +209,15 @@ static void reservations() {
         uint32_t observed = 0;
         auto reserve = [&] {return armcpu_nx_adsp_reserve(id, handler);};
         auto enable = [&] {return armcpu_nx_adsp_enable(id, handler, &observed);};
+        // A matching callback in a generic slot is not an NX reservation.
+        arrange(ready);
+        gSpi[1] = {id, handler, nullptr, 0, gBootAffinity};
+        priority = 0xa0;
+        assert(enable() && !observed && !stores);
+        gSpi[2].id = id;
+        gSpiRoutes[id] = 6;
+        ++gSpiUsed;
+        reject(id);
         arrange(base);
         assert(armcpu_nx_adsp_reserve(240, handler) && armcpu_nx_adsp_reserve(id, nullptr));
         assert(armcpu_nx_adsp_enable(240, handler, &observed) && enable() && !stores && !lock.held);
@@ -156,11 +232,17 @@ static void reservations() {
             }
             assert(!reserve() && gSpiUsed == 2 && gSpiRoutes[id] == 2 && gSpi[1].handler == handler);
             assert(priority == 0xa0 && router == gBootAffinity && !lock.held);
+#ifdef NX_GENERIC_SPI_TEST
+            exclusive(id);
+#endif
             reads = routes = 0; check(ready);
             const auto n = stores;
             assert(reserve() && armcpu_nx_adsp_enable(id, wrong, &observed) && !observed);
             assert(armcpu_nx_adsp_enable(id, handler, nullptr) && stores == n);
             assert(!enable() && stores == n + 1 && observed == (id == 518 ? 0xa007u : 0xa003u));
+#ifdef NX_GENERIC_SPI_TEST
+            exclusive(id);
+#endif
             reads = routes = 0; check(ready | 2);
             assert(enable() && !observed && stores == n + 1 && !lock.held);
         }
@@ -168,13 +250,19 @@ static void reservations() {
             for (unsigned fault=0; fault < 3; ++fault) {
                 arrange(base);
                 (fault == 0 ? lose : fault == 1 ? newPending : quiesceAt) = at;
-                if (at < 4) assert(reserve() && gSpiUsed == 1 && !gSpiRoutes[id]);
+                if (at < 4) {
+                    assert(reserve() && gSpiUsed == 1 && !gSpiRoutes[id]);
+                    for (const auto &owner : gNxAdspOwners) assert(!owner.route && !owner.handler);
+                }
                 else assert(!reserve() && enable() && !observed && gSpiUsed == 2 && gSpiRoutes[id] == 2);
+#ifdef NX_GENERIC_SPI_TEST
+                if (at == 4) exclusive(id);
+#endif
                 assert(!lock.held && !(registers[(0x100 + l.word) / 4] & l.bit));
                 if (fault == 1) assert(registers[(0x200 + l.word) / 4] & l.bit);
             }
         }
-        for (unsigned fault=0; fault < 6; ++fault) {
+        for (unsigned fault=0; fault < 9; ++fault) {
             arrange(base);
             assert(!reserve() && stores == 3);
             if (fault == 0) priority = 0;
@@ -183,7 +271,17 @@ static void reservations() {
             if (fault == 3) gSpi[1].targetAffinity ^= 1;
             if (fault == 4) { gSpi[2].id=id; gSpiRoutes[id]=6; ++gSpiUsed; }
             if (fault == 5) registers[(0x200 + l.word) / 4] |= l.bit;
+            if (fault == 6) gSpi[1].handler = wrong;
+            if (fault == 7) { gSpi[1].id = 240; gSpiRoutes[id] = 0; }
+            if (fault == 8) {
+                gSpi[2] = {id, handler, nullptr, 0, gBootAffinity};
+                gSpi[1].id = 240; gSpiRoutes[id] = 4; ++gSpiUsed;
+            }
+            if (fault >= 2 && fault != 5) reject(id);
             assert(enable() && !observed && stores == 3 && !lock.held);
+#ifdef NX_GENERIC_SPI_TEST
+            exclusive(id);
+#endif
         }
     }
 }
@@ -191,6 +289,12 @@ static void uart_observer() {
     line = {493, 0x3c, 0x2000, 0xc78, 0x08000000, 0x6f68};
     for (unsigned value = 0; value < 128; ++value) {
         arrange(value);
+        if (value & 1) {
+            // Shared UART routes are still valid for the UART observer.
+            gSpi[2].id = line.id;
+            gSpiRoutes[line.id] = 6;
+            ++gSpiUsed;
+        }
         uint32_t flags = ~0u;
         assert(!armcpu_nx_uart14_irq(&flags) && flags == value && routes == 2);
         assert(!stores && !lock.held);
@@ -213,6 +317,9 @@ static void uart_observer() {
     assert(!armcpu_nx_uart14_irq(&flags) && flags == 0x60 && !stores && !lock.held);
 }
 int main() {
+#ifdef NX_GENERIC_SPI_TEST
+    sharing();
+#endif
     uart_observer();
     line = lines[2];
     arrange();
