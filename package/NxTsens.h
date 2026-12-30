@@ -229,6 +229,11 @@ static int monitorStatus(char *text,unsigned size,Observer observe) {
 }
 } // namespace nx_tsens
 
+// Power-source updates are mutually exclusive with a DSP battery owner.
+// The static boot profile is checked before mapping any SPMI windows.
+extern "C" bool nx_ac_profile(void) { return nx_tsens::passiveProfile(); }
+extern "C" bool nx_ac_awake(void) { return !native_thermal_info[0] && !readSleeping(); }
+
 extern "C" int nx_adc_status(char *text,unsigned size) {
 #ifdef KERNEL
     return nx_tsens::monitorStatus(text,size,nx_adc_observe);

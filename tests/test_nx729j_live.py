@@ -872,6 +872,18 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^Unexpected thermal alarm report. Raw output withheld.$"):
                 live["hardware_report"](bad, "alarms")
 
+    def test_pmic_alarm_bus_failures(self):
+        row = b"PMALARM page=10a st=-2 page=70a st=-2 page=70c st=-4 fail=70c/46/1 bus=05 applied=0"
+        for ok in (row, row.replace(b"70c/46/1", b"701/04/2"),
+                   row.replace(b"-4 fail=70c/46/1 bus=05", b"-3 fail=70c/10/2 bus=0e"),
+                   row.replace(b"10a st=-2", b"10a st=-4 fail=101/05/1 bus=03")):
+            self.assertEqual(live["hardware_report"](ok, "alarms"), ok.decode())
+        for old, new in ((b"-4", b"-2"), (b"-4", b"-3"), (b"/1 ", b"/0 "), (b"05 ", b"01 "),
+                         (b"05 ", b"08 "), (b"70c/", b"701/"), (b"70c/", b"70a/"),
+                         (b"46/", b"48/"), (b"46/", b"08/"), (b"46/", b"ff/")):
+            with self.assertRaisesRegex(ValueError, "Unexpected thermal alarm"):
+                live["hardware_report"](row.replace(old, new), "alarms")
+
     def test_bcl_recomputes_monitor_values(self):
         row = b"BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0"
         self.check_cache("bcl", "/usr/sbin/sysctl -n kern.nxbcl", row)
@@ -974,6 +986,30 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row.replace(old,new), "fan")
 
+    def test_pdc_read_failures(self):
+        partial = b"PDC6 version=30000 type_bits=4 enable_bit=0 wdog=60 spi_level=na spi_error=map applied=0"
+        main = b"PDC6 error=pdc_map wdog=60 applied=0"
+        for data in (partial, partial.replace(b"map", b"ones"),
+                     *(main.replace(b"pdc_map", e) for e in
+                       (b"pdc_map", b"version_ones", b"config_ones", b"bank_ones", b"reserved"))):
+            self.assertEqual(live["hardware_report"](data + b"\n", "pdc"), data.decode())
+        for data in (main.replace(b"pdc_map", b"map"), main.replace(b"60", b"61"),
+                     partial.replace(b"30000", b"30200"), partial.replace(b"na ", b"1 "),
+                     partial.replace(b"map ", b"ones v30_reset=1 "), partial.replace(b"map", b"raw"),
+                     partial.replace(b"applied=0", b"applied=1"), partial + b"\nextra"):
+            with self.assertRaisesRegex(ValueError, "Unexpected PDC6"):
+                live["hardware_report"](data, "pdc")
+
+    def test_bcl_observed_identity(self):
+        row = b"BCL st=-5 page=747 reg=04 observed=ab12 applied=0"
+        for data in (row, row.replace(b"04 observed=ab12", b"05 observed=0d10")):
+            self.assertEqual(live["hardware_report"](data, "bcl"), data.decode())
+        for bad in (row.replace(b"747", b"701"), row.replace(b"-5", b"-6"),
+                    row.replace(b"04 ", b"05 "), row.replace(b"04 observed=ab", b"05 observed=0d"),
+                    *(row.replace(b"ab12", v) for v in (b"0d13", b"AB12", b"00ab", b"ffab", b"ab00", b"abff"))):
+            with self.assertRaisesRegex(ValueError, "Unexpected BCL"):
+                live["hardware_report"](bad, "bcl")
+
     def test_uart14_clock_snapshot(self):
         prefix = b"bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched "
         pins = (b"pins=stable cfg76=00001804 cfg77=00001805 cfg78=00000007 cfg79=00000004"
@@ -981,6 +1017,18 @@ class HardwareReports(unittest.TestCase):
         clk = b"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800"
         row = prefix + pins + clk
         self.check_cache("bt", "/usr/sbin/sysctl -n kern.nxbt", row)
+        active = row + b" cfg=002601 hwcg=3"
+        parked = prefix + pins + b"gcc=stable votes=000 off=412 pll=1 dfs=0 update=0 source=19200000 cfg=000001 hwcg=0"
+        for data in (active, active.replace(b"7372800", b"51200000"), parked,
+                     parked.replace(b"19200000", b"0").replace(b"dfs=0", b"dfs=1"),
+                     active.replace(b"7372800", b"0")):
+            self.assertEqual(live["hardware_report"](data, "bt"), data.decode())
+        for bad in (active.replace(b"002601", b"000001"), active.replace(b" hwcg=3", b""),
+                    parked.replace(b"19200000", b"0"), parked.replace(b"000001", b"100001"),
+                    parked.replace(b"dfs=0", b"dfs=1"), parked.replace(b"hwcg=0", b"hwcg=4"),
+                    active.replace(b"7372800", b"0").replace(b"002601", b"400001")):
+            with self.assertRaisesRegex(ValueError, "Unexpected UART14"):
+                live["hardware_report"](bad, "bt")
         for data in (b"bt: state=running radio=untouched", prefix + b"pins=invalid irq493=na gcc=skipped",
                      prefix + pins + b"gcc=changed",
                      prefix.replace(b"46 check=0 errno=0", b"1 check=5 errno=5") + b"pins=skipped irq493=na gcc=skipped",

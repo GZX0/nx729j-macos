@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Synthetic Kohala SPMI observer. No SPMI writer or device access.
 #include "NxScpq.h"
+#include "NxAcSync.h"
 #include "NxUsbObserver.h"
 #include <assert.h>
 #include <stdio.h>
@@ -314,6 +315,68 @@ void timeout(unsigned n) {
 }
 } // namespace usbSupply
 
+void acSync() {
+    using nx_ac::Sync;
+    Sync state{};
+    usbSupply::Probe p;
+    auto usb=p.get();
+    // Captured PM8550B plugged state. Disabled charger is not an
+    // unplug event. ICL and APSD do not establish the power source.
+    usb.result=4;
+    for (auto &limit:usb.icl) limit=60;
+    auto battery=usb;
+    battery.source.chgr=7; battery.source.dcdc=1; battery.source.usb=4;
+    assert(Sync::path(usb)==1 && Sync::path(battery)==0);
+    auto input=usb;
+    int events[8]{}, n=0, readError=0, notifyError=0, reads=0;
+    unsigned delay=0;
+    auto step=[&](uint64_t t) {
+        return state.update([&](){return t;},[&](nx_scpq::Supply &sample){
+            ++reads; t+=delay; sample=input; return readError;
+        },[&](int power){
+            nx_usb::ObserverGuard guard;
+            assert(guard.ready() && n<8);
+            if (!notifyError) events[n++]=power;
+            return notifyError;
+        });
+    };
+    assert(state.cached(0)==-1);
+    assert(!step(0) && !n && state.cached(0)==-1);
+    assert(step(749)==-EBUSY && reads==1 && !n);
+    assert(!step(750) && n==1 && events[0]==1 && state.cached(751)==1);
+    assert(!step(2000) && state.cached(5999)==1 && state.cached(6000)==-1);
+    assert(!step(6000) && state.cached(6000)==-1 && n==1);
+    assert(!step(7000) && state.cached(7000)==1 && n==1);
+    input=battery;
+    assert(!step(8000) && state.cached(8000)==-1 && n==1);
+    input=usb; assert(!step(9000) && state.cached(9000)==-1 && n==1);
+    input=battery; assert(!step(10000) && n==1);
+    readError=-EBUSY;
+    assert(step(11000)==-EBUSY && state.cached(11000)==-1 && n==1);
+    readError=0; assert(!step(12000) && n==1);
+    notifyError=-EIO;
+    assert(step(13000)==-EIO && state.cached(13000)==-1 && state.sent==1 && n==1);
+    notifyError=0;
+    assert(!step(14000) && !step(15000) && state.cached(15000)==0 && n==2 && !events[1]);
+    input=usb;
+    for (unsigned v=1;v<=255;++v) {
+        input.boost=v;
+        assert(Sync::path(input)==-1);
+    }
+    input=usb; input.source.usb=0x91;
+    assert(step(16000)==-EIO && state.cached(16000)==-1 && n==2);
+    input=usb; input.source.chgr|=8;
+    assert(step(17000)==-EIO && n==2);
+    input=usb; delay=800;
+    assert(step(18000)==-EIO && n==2);
+    delay=0;
+    assert(!step(20000) && !step(19000) && state.cached(19000)==-1 && n==2);
+    assert(!step(21000) && state.cached(21000)==1 && n==3 && events[2]==1);
+    assert(state.cached(20000)==-1);
+    state={}; input=battery;
+    assert(!step(0) && !step(1000) && n==4 && !events[3]);
+}
+
 // A timed-out operation may complete later. The lease must stay retired.
 void timeoutLast() {
     Bus bus;
@@ -332,6 +395,7 @@ void timeoutLast() {
 int main(int argc,char **argv) {
     if (argc==2) { usbSupply::timeout(unsigned(atoi(argv[1]))); return 0; }
     usbSupply::check();
+    acSync();
     capture();
     topology();
     faults();

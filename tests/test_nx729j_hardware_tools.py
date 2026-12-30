@@ -13,6 +13,52 @@ NODE = os.environ.get("NODE") or shutil.which("node")
 
 
 class Controls(unittest.TestCase):
+    @unittest.skipUnless(SHELL, "sh required")
+    def test_ac_sync_is_bounded_and_stops_on_first_failure(self):
+        source = (ROOT / "scripts/nx729j-ac-sync.sh").read_text(encoding="utf8")
+        fixture = r"""
+ident() { echo "$user"; }
+pause() { test "$1" = 2; }
+first() { IFS= read -r one && echo "$one"; }
+power() {
+    test "$*" = "-g batt" || exit 90
+    case "$count" in
+        1) echo 'private' ;;
+        2|3|4|5|6) echo "Now drawing from 'AC Power'" ;;
+        *) echo "Now drawing from 'Battery Power'" ;;
+    esac
+    echo private
+}
+ctl() {
+    case "$*" in
+        '-n kern.nxbat_start') echo "$armed" ;;
+        '-n kern.nxbat_publish') echo 0 ;;
+        '-n kern.nxacsync')
+            case "$count" in 0|1|5) echo -1;; 2|3|4) echo 1;; *) echo 0;; esac ;;
+        '-w kern.nxacsync=1')
+            count=$((count+1))
+            echo sample >&2
+            test "$count" != "$fail" ;;
+        *) exit 90 ;;
+    esac
+}
+count=0
+"""
+        cmd = self.mock_script(fixture, source.replace("/usr/bin/id", "ident")
+                               .replace("/bin/sleep", "pause").replace("/usr/sbin/sysctl", "ctl")
+                               .replace("/usr/bin/pmset", "power").replace("/usr/bin/head", "first"))
+        for uid, armed, fail, n in ((501,0,0,0), (0,1,0,0), (0,0,3,3), (0,0,0,30)):
+            result = subprocess.run(cmd, env=dict(os.environ, user=str(uid), armed=str(armed), fail=str(fail)),
+                                    capture_output=True, text=True, timeout=10)
+            self.assertEqual(result.returncode == 0, n == 30)
+            self.assertEqual(result.stderr.splitlines(), ["sample"]*n)
+            if n == 30:
+                self.assertNotIn("private", result.stdout)
+                self.assertEqual(result.stdout.splitlines()[0], "sample=1 input=pending pmset=unknown")
+                self.assertEqual(result.stdout.splitlines()[1], "sample=2 input=usb pmset=ac")
+                self.assertEqual(result.stdout.splitlines()[5], "sample=6 input=battery pmset=ac")
+                self.assertEqual(result.stdout.splitlines()[-1], "sample=30 input=battery pmset=battery")
+
     def mock_script(self, fixture, source):
         # A long -c argument can be truncated by Git for Windows sh.exe.
         folder = tempfile.TemporaryDirectory(dir=ROOT if os.name=="nt" else None)

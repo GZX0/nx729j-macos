@@ -14,6 +14,10 @@ struct Reading {
                  Denied=-4, Identity=-5, Invalid=-6, Changed=-7, Busy=-8 };
     int state=Skipped;
     uint8_t sub=0,major=0,minor=0,ctl=0,status=0,config[3]{};
+    // Keep arbiter errors separate from thermal/IRQ status. Denied is
+    // the legacy aggregate return code for any completed command error.
+    unsigned failedPage=0;
+    uint8_t failedReg=0,failedPass=0,bus=0;
     unsigned count() const { return sub==0xc0 ? 2u : major>=2 ? 3u : 1u; }
     unsigned offset(unsigned i) const { return sub==0xc0 ? 0x50+i : major>=2 ? 0x47+i : 0x40; }
     unsigned stage() const {
@@ -58,6 +62,9 @@ struct Snapshot {
         for (unsigned i=0;i<3;++i) {
             const auto &r=sensor[i];
             if (!append(" page=%03x st=%d",pages[i],r.state)) return -1;
+            if ((r.state==Reading::Denied || r.state==Reading::Timeout) && r.failedPass &&
+                !append(" fail=%03x/%02x/%u bus=%02x",r.failedPage,unsigned(r.failedReg),
+                        unsigned(r.failedPass),unsigned(r.bus))) return -1;
             if (r.state<=0) continue;
             if (!append(" rev=%02x/%02x ctl=%02x",unsigned(r.major),unsigned(r.minor),unsigned(r.ctl))) return -1;
             if (r.state==Reading::Inactive) continue;
@@ -75,7 +82,9 @@ struct Snapshot {
     }
 };
 
-template<class Read,class Available>
+// A status-capable reader returns the last poll of this exact transaction
+// via its fourth argument. Never issue an extra poll or retry a failed read.
+template<bool capture=false,class Read,class Available>
 Snapshot sample(const br_arbiter &arb,Read read,Available available) {
     using namespace nx_usb::sense_detail;
     using R=Reading;
@@ -97,12 +106,23 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
             if (!layout(arb) || !r.valid(arb) || !a.valid(arb)) { result.state=R::Changed; return false; }
             return true;
         };
+        unsigned pass=0;
         auto get=[&](const Channel &channel,unsigned reg,uint8_t &value) {
             if (!bound()) return false;
-            const int rc=read(channel.apid,uint8_t(reg),&value);
+            uint32_t status=0;
+            int rc;
+            if constexpr (capture) rc=read(channel.apid,uint8_t(reg),&value,&status);
+            else rc=read(channel.apid,uint8_t(reg),&value);
             if (rc) {
                 if (rc==1) guard.poison();
                 result.state=rc==1 ? R::Timeout : R::Denied;
+                if (capture && ((rc==1 && !(status&BR_STATUS_DONE)) ||
+                    (rc==2 && (status&BR_STATUS_DONE) && (status&BR_STATUS_ERRORS)))) {
+                    result.failedPage=(channel.map>>8)&0xfff;
+                    result.failedReg=uint8_t(reg);
+                    result.failedPass=uint8_t(pass);
+                    result.bus=uint8_t(status&(BR_STATUS_DONE|BR_STATUS_ERRORS));
+                }
                 return false;
             }
             if (!bound()) return false;
@@ -116,6 +136,7 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
             return true;
         };
         auto observe=[&](R &v,const R *previous) {
+            ++pass;
             v.sub=uint8_t(subtype);
             if (!device(r,id) || !device(a,0x900|subtype) || !get(a,1,v.major) ||
                 !get(a,0,v.minor) || !get(a,0x46,v.ctl)) return false;

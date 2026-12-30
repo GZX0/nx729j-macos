@@ -3,9 +3,8 @@
 // ThermalProbe supplies the board and awake checks. Only the requested
 // observation runs. This path never programs a peripheral.
 template<class Sample>
-static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sample sample) {
-    if (!awake || !text || size<2) return -EINVAL;
-    text[0]=0;
+static int nx_monitor_call(bool (*awake)(void),Sample sample) {
+    if (!awake) return -EINVAL;
     const auto ready=[&]() {
         return awake() && __atomic_load_n(&nxWcnStackStarted,__ATOMIC_ACQUIRE) &&
                nx_wcn_dma::ready() && nx_touch_supply_ready();
@@ -23,16 +22,25 @@ static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sampl
     if (mapped(core,kSpmiCore,0x3000,ro) && mapped(config,kSpmiCnfg,0x4000,ro) &&
         mapped(observer,kSpmiObs,0x6000,kIOMapInhibitCache)) {
         const br_arbiter arb{core.va,config.va,0};
-        const auto result=sample(arb,[&](int apid,uint8_t reg,uint8_t *value) {
+        rc=sample(arb,[&](int apid,uint8_t reg,uint8_t *value,uint32_t *failure=nullptr) {
+            if (failure) return br_read8_status(observer.va,&arb,apid,reg,value,failure);
             return br_read8(observer.va,&arb,apid,reg,value);
         },ready);
-        rc=result.format(text,size,snprintf);
-        if (rc<0) rc=-EOVERFLOW;
     }
     release(observer);
     release(config);
     release(core);
-    if (!ready()) { text[0]=0; return -EBUSY; }
+    return ready() ? rc : -EBUSY;
+}
+template<class Sample>
+static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sample sample) {
+    if (!text || size<2) return -EINVAL;
+    text[0]=0;
+    const int rc=nx_monitor_call(awake,[&](const br_arbiter &arb,auto read,auto ready) {
+        const int n=sample(arb,read,ready).format(text,size,snprintf);
+        return n<0 ? -EOVERFLOW : n;
+    });
+    if (rc<0) text[0]=0;
     return rc;
 }
 extern "C" int nx_adc_observe(char *text,unsigned size,bool (*awake)(void)) {
@@ -47,7 +55,7 @@ extern "C" int nx_bcl_observe(char *text,unsigned size,bool (*awake)(void)) {
 }
 extern "C" int nx_alarm_observe(char *text,unsigned size,bool (*awake)(void)) {
     return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
-        return nx_alarm::sample(arb,read,ready);
+        return nx_alarm::sample<true>(arb,read,ready);
     });
 }
 extern "C" int nx_supply_observe(char *text,unsigned size,bool (*awake)(void)) {

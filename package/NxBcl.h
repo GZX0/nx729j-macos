@@ -24,7 +24,7 @@ struct Snapshot {
     enum : int { Layout=-1, Mapping=-2, Timeout=-3, Denied=-4, Identity=-5,
                  Invalid=-6, Changed=-7, Busy=-8, Off=1, On=2 };
     int state=Layout;
-    unsigned at=0, reg=0;
+    unsigned at=0, reg=0, observed=0;
     uint8_t major=0, minor=0, ctl=0, cap=0;
     uint8_t v[2]={}, i[2]={};
     bool hasVoltage() const { return major>=4 ? (cap&1u)!=0 : cap!=0; }
@@ -49,6 +49,8 @@ struct Snapshot {
         } else if (state==Off) {
             n=print(text,size,"BCL st=1 rev=%02x/%02x ctl=%02x applied=0",
                     unsigned(major),unsigned(minor),unsigned(ctl));
+        } else if (state==Identity && at==page && observed) {
+            n=print(text,size,"BCL st=-5 page=%03x reg=%02x observed=%04x applied=0",at,reg,observed);
         } else {
             n=print(text,size,"BCL st=%d page=%03x reg=%02x applied=0",state,at,reg);
         }
@@ -72,6 +74,15 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
             (j && route[0].apid==route[1].apid)) return {S::Mapping,pages[j]};
     S result{},error{};
     auto valid=[&]() { return layout(arb) && route[0].valid(arb) && route[1].valid(arb); };
+    auto finish=[&](S snapshot) -> S {
+        for (unsigned j=0;j<2;++j) {
+            Channel end{};
+            if (!valid() || !end.find(arb,pages[j]) || end.apid!=route[j].apid ||
+                end.map!=route[j].map || end.owner!=route[j].owner || !valid()) return {S::Changed,pages[j]};
+        }
+        if (!available()) return {S::Busy};
+        return snapshot;
+    };
     auto get=[&](unsigned idx,unsigned off,uint8_t &out) {
         if (!available()) { error={S::Busy}; return false; }
         error={S::Changed,pages[idx],off};
@@ -101,8 +112,25 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
         field=value;
         return true;
     };
-    if (!identity(0) || !identity(1) || !stable(1,result.major,true) ||
-        !stable(0,result.minor,true) || !stable(enable,result.ctl,true)) return error;
+    // The older FG_BCL enum need not describe the peripheral on this board.
+    // Report a rejected pair only on entry, after a second sample in reverse
+    // order and a closing PMIC check. Never probe any other unknown offsets.
+    uint8_t type=0,subtype=0;
+    if (!identity(0) || !get(1,4,type)) return error;
+    if (!type || type==255) return {S::Identity,page,4};
+    if (!get(1,5,subtype)) return error;
+    const unsigned observed=(unsigned(type)<<8)|subtype;
+    if (observed!=kind) {
+        const unsigned offset=type==(kind>>8)?5:4;
+        if (!subtype || subtype==255) return {S::Identity,page,offset};
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        uint8_t again=0;
+        if (!get(1,5,again) || again!=subtype || !get(1,4,again) || again!=type ||
+            !identity(0)) return error;
+        return finish({S::Identity,page,offset,observed});
+    }
+    if (!stable(1,result.major,true) || !stable(0,result.minor,true) ||
+        !stable(enable,result.ctl,true)) return error;
     if (result.ctl&0x80) {
         // From major 4 the voltage capability is bit 0 of +0x0e.
         // Older BCL versions require a non-zero +0x72 instead.
@@ -118,12 +146,6 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
     } else result.state=S::Off;
     if (!stable(enable,result.ctl,false) || !stable(0,result.minor,false) ||
         !stable(1,result.major,false) || !identity(1) || !identity(0)) return error;
-    for (unsigned j=0;j<2;++j) {
-        Channel end{};
-        if (!valid() || !end.find(arb,pages[j]) || end.apid!=route[j].apid ||
-            end.map!=route[j].map || end.owner!=route[j].owner || !valid()) return {S::Changed,pages[j]};
-    }
-    if (!available()) return {S::Busy};
-    return result;
+    return finish(result);
 }
 } // namespace nx_bcl

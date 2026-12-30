@@ -17,6 +17,29 @@ static unsigned nx_hw_busy;
 // asynchronous Bluetooth audit has an independent snapshot and no age.
 static uint64_t nx_hw_generation, nx_hw_started[NX_LAST_READ];
 
+// Independent of nxprobe. Writing 1 requests one measurement, never a
+// desired AC value. Do not hold the hardware lease across user copyout.
+static int nx_ac_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!nx_ac_sync) return ENOTSUP;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
+  if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+  int value = nx_ac_sync(0);
+  __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 1) return EINVAL;
+  if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+  const int rc = nx_ac_sync(1);
+  __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
+  return rc < 0 ? -rc : rc;
+}
+static const char d_nx_ac[] BDE_DC = "NX729J external input (-1 unknown, 0 battery, 1 USB). Write 1 to sample once";
+SYSCTL_PROC(_kern, OID_AUTO, nxacsync, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_ac_action, "I", d_nx_ac);
+
 static int nx_hw_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)
   const int auth = unixnu_require_root(req);

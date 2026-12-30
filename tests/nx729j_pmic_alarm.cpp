@@ -17,7 +17,7 @@ struct Bus {
     br_arbiter arb{core,cfg,0};
     uint8_t bytes[5][256]{};
     unsigned calls=0,stop=count+1,fail=count,change=count,bad=count,flip=count;
-    unsigned code=2,mode=0;
+    unsigned code=2,mode=0,raw=5;
     uint32_t &map(unsigned k) {return core[BR_APID_MAP/4+id[k]];}
     uint32_t &owner(unsigned k) {return cfg[BR_CNFG_OWNER/4+id[k]];}
     Bus() {
@@ -58,12 +58,35 @@ struct Bus {
         *out=n==bad ? 255 : bytes[k][reg]^(n==flip);
         return 0;
     }
-    Snapshot run() {
+    Snapshot run(bool capture=true) {
         calls=0;
-        return sample(arb,[&](int k,uint8_t off,uint8_t *v){return read(k,off,v);},[&](){return calls<stop;});
+        auto ready=[&](){return calls<stop;};
+        if (!capture) return sample(arb,[&](int k,uint8_t off,uint8_t *v){return read(k,off,v);},ready);
+        return sample<true>(arb,[&](int k,uint8_t off,uint8_t *v,uint32_t *failure) {
+            assert(failure && !*failure);
+            int rc=read(k,off,v);
+            if (rc) *failure=0xbaad0000|raw;
+            return rc;
+        },ready);
     }
 };
 unsigned indexOf(unsigned n) {return n<22?0:n<44?1:2;}
+void checkFailure(const Snapshot &s,unsigned n,unsigned bus,int reason) {
+    const unsigned sensor=indexOf(n), span=sensor==2?10:11;
+    const unsigned pos=(n-sensor*22)%span, pass=1+(n-sensor*22)/span;
+    constexpr unsigned gen2[]={4,5,4,5,1,0,0x46,8,0x47,0x48,0x49};
+    constexpr unsigned lite[]={4,5,4,5,1,0,0x46,0x10,0x50,0x51};
+    const unsigned reg=sensor==2?lite[pos]:gen2[pos],page=pos<2?(sensor?0x701:0x101):pages[sensor];
+    const auto &r=s.sensor[sensor];
+    assert(r.state==reason && r.failedPage==page && r.failedReg==reg &&
+           r.failedPass==pass && r.bus==bus && !r.major && !r.status && !r.config[0]);
+    char line[512],part[96];
+    assert(s.format(line,sizeof line,snprintf)>0);
+    snprintf(part,sizeof part,"page=%03x st=%d fail=%03x/%02x/%u bus=%02x ",
+             pages[sensor],reason,page,reg,pass,bus);
+    assert(strstr(line,part) && !strstr(line,"baad"));
+    assert(s.format(line,unsigned(strlen(line)),snprintf)==-1 && !*line);
+}
 void stopped(const Snapshot &s,unsigned n,int reason) {
     const unsigned at=indexOf(n);
     for (unsigned i=0;i<3;++i) {
@@ -131,7 +154,11 @@ void faults() {
     for(unsigned i=0;i<count;++i) {
         const unsigned k=indexOf(i), slot=(i-k*22)%(k==2?10:11);
         Bus denied; denied.fail=i;
-        assert(denied.run().sensor[k].state==R::Denied);
+        for (unsigned bus=3;bus<16;bus+=2) {
+            denied.raw=bus;
+            checkFailure(denied.run(),i,bus,R::Denied);
+            assert(denied.calls==i+1+(k==2?0:k==1?20:42));
+        }
         Bus invalid; invalid.bad=i;
         assert(invalid.run().sensor[k].state==R::Invalid);
         Bus expired; expired.stop=i;
@@ -149,13 +176,42 @@ void faults() {
         }
     }
 }
+void busErrors() {
+    Bus b;
+    b.fail=50; // Lite, first pass at CTRL.
+    char text[512];
+    auto old=b.run(false);
+    assert(old.format(text,sizeof text,snprintf)>0 && strstr(text,"page=70c st=-4 applied=0"));
+    for (unsigned raw=0;raw<16;++raw) {
+        if ((raw&1) && raw>1) continue;
+        b.raw=raw;
+        assert(b.run().format(text,sizeof text,snprintf)>0 && strstr(text,"page=70c st=-4 applied=0"));
+    }
+    // Exercise br_read8_status itself. All three fail at their REVID
+    // TYPE, so a page labelled 70c can in fact have failed on 701.
+    uint32_t obs[0x6000/4]{};
+    auto channel=[&](unsigned k){return obs+BR_OBS_APID_STRIDE*id[k]/4;};
+    channel(0)[BR_STATUS/4]=0xa5000003;
+    channel(2)[BR_STATUS/4]=0x5a000009;
+    auto mapped=sample<true>(b.arb,[&](int apid,uint8_t reg,uint8_t *v,uint32_t *failure){
+        return br_read8_status(obs,&b.arb,apid,reg,v,failure);
+    },[](){return true;});
+    assert(mapped.format(text,sizeof text,snprintf)>0 &&
+           !strcmp(text,"PMALARM page=10a st=-4 fail=101/04/1 bus=03"
+                        " page=70a st=-4 fail=701/04/1 bus=09 page=70c st=-4 fail=701/04/1 bus=09 applied=0"));
+    for (unsigned k=0;k<5;++k)
+        assert(channel(k)[BR_CMD/4]==((k==0 || k==2)?br_cmd(BR_OP_EXT_READL,4,0):0));
+}
 } // namespace
 int main(int argc,char **argv) {
     if (argc==2) {
         Bus b; b.fail=unsigned(atoi(argv[1]));b.code=1;assert(b.fail<count);
-        stopped(b.run(),b.fail,R::Timeout);
+        b.raw=(2*b.fail)&15;
+        const auto result=b.run();
+        stopped(result,b.fail,R::Timeout);
+        checkFailure(result,b.fail,b.raw,R::Timeout);
         assert(b.calls==b.fail+1);
         stopped(b.run(),0,R::Busy);
         assert(!b.calls);
-    } else {good();faults();}
+    } else {good();faults();busErrors();}
 }

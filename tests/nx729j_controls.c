@@ -57,6 +57,14 @@ static int (*nx_adsp_status)(char *, unsigned);
 static int (*nx_game_status)(char *, unsigned);
 static int (*nx_pdc_status)(char *, unsigned);
 static int (*nx_charge_status)(char *, unsigned);
+static int (*nx_ac_sync)(int);
+static int syncCalls, syncError;
+static int acSync(int request) {
+    if (!request) return -1;
+    assert(request==1 && !uid);
+    ++syncCalls;
+    return syncError;
+}
 static int (*nx_audio_status)(char *, unsigned);
 static int (*nx_bt_audit_status)(char *, unsigned);
 static int (*nx_bt_audit_snapshot)(char *, unsigned);
@@ -207,6 +215,24 @@ static int run(struct registration reg, struct sysctl_req *req) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(run(nxacsync,&write)==ENOTSUP);
+    nx_ac_sync=acSync;
+    uid=501;
+    assert(!run(nxacsync,&read) && run(nxacsync,&write)==EPERM && !syncCalls);
+    uid=0;
+    write.newlen=1;
+    assert(run(nxacsync,&write)==EINVAL);
+    write.newlen=sizeof value; write.copy_error=EFAULT;
+    assert(run(nxacsync,&write)==EFAULT);
+    write.copy_error=0;
+    value=0; assert(run(nxacsync,&write)==EINVAL);
+    value=2; assert(run(nxacsync,&write)==EINVAL);
+    value=1; nx_hw_busy=1;
+    assert(run(nxacsync,&write)==EBUSY && !syncCalls);
+    nx_hw_busy=0; syncError=-EIO;
+    assert(run(nxacsync,&write)==EIO && syncCalls==1 && !nx_hw_busy);
+    syncError=0;
+    assert(!run(nxacsync,&write) && syncCalls==2 && !nx_hw_busy && !nx_hw_generation);
     uid=501;
     assert(run(nxcache,&write)==EPERM && !run(nxcache,&read));
     assert(!strcmp(output,"cache=1 gen=0 age_ms=na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na/na"));

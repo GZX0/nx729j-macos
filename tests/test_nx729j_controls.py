@@ -64,12 +64,25 @@ class DesktopControls(unittest.TestCase):
     def test_scpq(self):
         self.compile_run("nx729j_scpq.cpp", cases=range(44))
 
+    def test_ac_bridge(self):
+        def function(file, name):
+            src = (ROOT / "package" / file).read_text(encoding="utf-8")
+            start = src.index('extern "C" int ' + name + "(int ")
+            return src[start:src.index("\n}", start)+2]
+
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            (Path(folder) / "nx_ac_impl.inc").write_text(
+                function("ShengPowerPolicy.cpp", "nx_ac_notify").replace("nx_ac_notify(", "deliver(") +
+                '\nstatic auto nx_ac_notify=&deliver;\n' +
+                function("WifiProbe.cpp", "nx_ac_sync"), encoding="utf-8")
+            self.compile_run("nx729j_ac_bridge.cpp", extra=("-I", folder))
+
     def test_adc(self):
         # Each observer timeout retires the shared guard until the next boot.
         self.compile_run("nx729j_adc.cpp", cases=range(36))
 
     def test_bcl(self):
-        self.compile_run("nx729j_bcl.cpp", cases=range(20))
+        self.compile_run("nx729j_bcl.cpp", cases=range(28))
 
     def test_pmic_alarm(self):
         self.compile_run("nx729j_pmic_alarm.cpp", cases=range(64))

@@ -12,6 +12,9 @@ constexpr unsigned pages[]={0x701,0x747};
 constexpr int ids[]={4,767};
 constexpr unsigned count=20;
 constexpr uint8_t off[count]={4,5,4,5,1,0,0x46,0x0e,0x76,0x86,0x86,0x76,0x0e,0x46,0,1,4,5,4,5};
+// On an unknown peripheral only TYPE and SUBTYPE may be accessed.
+constexpr unsigned rejected[]={0,1,2,3,17,16,18,19};
+constexpr unsigned shortCount=sizeof rejected / sizeof *rejected;
 constexpr char on[]="BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0";
 struct Bus {
     uint32_t core[0x3000/4]{},cfg[0x4000/4]{};
@@ -19,6 +22,12 @@ struct Bus {
     uint8_t data[count]={0x51,0x47,0x0d,0x12,4,2,0x80,1,80,250,250,80,1,0x80,2,4,0x0d,0x12,0x51,0x47};
     unsigned calls=0, fail=count, stop=count+1, change=count, mode=0, target=0, readsV=0, readsI=0;
     int code=2;
+    bool mismatch=false;
+    void reject(uint8_t type=0x21,uint8_t subtype=0x42) {
+        data[2]=data[16]=type;
+        data[3]=data[17]=subtype;
+        mismatch=true;
+    }
     uint32_t &map(unsigned n) { return core[BR_APID_MAP/4+ids[n]]; }
     uint32_t &owner(unsigned n) { return cfg[BR_CNFG_OWNER/4+ids[n]]; }
     Bus() {
@@ -30,7 +39,8 @@ struct Bus {
         nx_usb::ObserverGuard guard;
         assert(!guard.ready() && dst && calls<count);
         unsigned n=calls++;
-        if (!(data[6]&128) && n>=7) n+=6;
+        if (mismatch) { assert(n<shortCount); n=rejected[n]; }
+        else if (!(data[6]&128) && n>=7) n+=6;
         else if ((data[6]&128) && (data[4]>=4?!(data[7]&1):!data[7])) {
             if (n>=8) ++n;
             if (n>=11) ++n;
@@ -54,11 +64,12 @@ struct Bus {
                               [&](){return calls<stop;});
     }
 };
-void bad(S s,int expected) {
+void bad(S s,int expected,unsigned observed=0) {
     assert(s.state==expected && !s.validI() && !s.validV());
-    assert(!s.ctl && !s.cap && !s.i[0] && !s.i[1] && !s.v[0] && !s.v[1]);
+    assert(!s.major && !s.minor && !s.ctl && !s.cap && !s.i[0] && !s.i[1] && !s.v[0] && !s.v[1]);
     char out[128];
     assert(s.format(out,sizeof out,snprintf)>0 && !strstr(out,"mon_") && strstr(out,"applied=0"));
+    assert(s.observed==observed && (strstr(out,"observed=")!=nullptr)==(observed!=0));
 }
 void good() {
     Bus b;
@@ -116,10 +127,10 @@ void faults() {
         bad(b.run(),S::Denied); assert(b.calls==n+1);
         Bus x; x.stop=n;
         bad(x.run(),S::Busy); assert(x.calls==n);
-        if (n<4 || n>=16) {
+        if (n<2 || n>=16) {
             Bus c; ++c.data[n];
             bad(c.run(),S::Identity); assert(c.calls==n+1);
-        } else if (n<8 || n>11) {
+        } else if ((n>=4 && n<8) || n>11) {
             Bus c; c.data[n]=255;
             bad(c.run(),S::Invalid); assert(c.calls==n+1);
             if (n>11) { Bus d; d.data[n]^=2; bad(d.run(),S::Changed); }
@@ -133,12 +144,46 @@ void faults() {
     Bus x; x.stop=count; bad(x.run(),S::Busy);
     Bus y; y.data[4]=0; bad(y.run(),S::Invalid); assert(y.calls==5);
 }
+void unknown() {
+    for (unsigned i=0;i<2;++i) {
+        Bus b; b.reject(i?0x0d:0x21);
+        S s=b.run();
+        bad(s,S::Identity,i?0x0d42:0x2142);
+        assert(b.calls==shortCount && !b.readsI && !b.readsV && s.at==pages[1] && s.reg==4+i);
+        char out[128];
+        assert(s.format(out,sizeof out,snprintf)>0);
+        assert(!strcmp(out,i?"BCL st=-5 page=747 reg=05 observed=0d42 applied=0":
+                             "BCL st=-5 page=747 reg=04 observed=2142 applied=0"));
+        assert(s.format(out,strlen(out),snprintf)<0 && !*out);
+        const uint8_t invalid=i?255:0;
+        Bus x; x.reject(invalid,0x12); bad(x.run(),S::Identity); assert(x.calls==3);
+        Bus y; y.reject(0x0d,invalid); bad(y.run(),S::Identity); assert(y.calls==4);
+        Bus z; z.reject(0x21,invalid); bad(z.run(),S::Identity); assert(z.calls==4);
+    }
+    for (unsigned n=0;n<shortCount;++n) {
+        Bus b; b.reject(); b.fail=n;
+        bad(b.run(),S::Denied); assert(b.calls==n+1);
+        Bus x; x.reject(); x.stop=n;
+        bad(x.run(),S::Busy); assert(x.calls==n);
+        if (n>=4) {
+            Bus y; y.reject(); y.data[rejected[n]]^=1;
+            bad(y.run(),n<6?S::Changed:S::Identity); assert(y.calls==n+1);
+        }
+        for (unsigned m=0;m<4;++m) for (unsigned j=0;j<2;++j) {
+            Bus d; d.reject(); d.change=n; d.mode=m; d.target=j;
+            bad(d.run(),S::Changed);
+            if (m!=3) assert(d.calls==n+1);
+        }
+    }
+    Bus b; b.reject(); b.stop=shortCount; bad(b.run(),S::Busy);
+}
 } // namespace
 int main(int argc,char **argv) {
     if (argc==2) {
         Bus b; b.fail=unsigned(atoi(argv[1])); b.code=1;
+        if (b.fail>=count) { b.fail-=count; assert(b.fail<shortCount); b.reject(); }
         assert(b.fail<count); bad(b.run(),S::Timeout); assert(b.calls==b.fail+1);
         bad(b.run(),S::Busy); assert(!b.calls);
         nx_usb::ObserverGuard g; assert(!g.ready());
-    } else { good(); faults(); }
+    } else { good(); faults(); unknown(); }
 }

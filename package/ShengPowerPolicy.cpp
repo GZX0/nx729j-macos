@@ -5,6 +5,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <kern/thread.h>
+#include <sys/errno.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
@@ -194,6 +195,20 @@ extern "C" void sheng_power_policy_set_ac(int connected) {
     const bool now = connected != 0;
     if (was != now) __atomic_fetch_add(&sheng_power_policy_stats[3], 1, __ATOMIC_RELAXED);
 }
+
+#if defined(NX729J_POWER) && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// XNU updates acAdaptorConnected and posts the BSD power-source event.
+// This is not a pack reading and does not publish an IOPMPowerSource.
+extern "C" int nx_ac_notify(int connected) {
+    if (connected!=0 && connected!=1) return -EINVAL;
+    IOPMrootDomain *root=IOService::getPMRootDomain();
+    if (!root) return -EBUSY;
+    const UInt32 mask=kIOPMSetACAdaptorConnected | (connected ? UInt32(kIOPMSetValue) : 0u);
+    if (root->receivePowerNotification(mask)!=kIOReturnSuccess) return -EIO;
+    sheng_power_policy_set_ac(connected);
+    return 0;
+}
+#endif
 
 extern "C" void sheng_power_policy_probe(void) {
     int32_t expected = 0;

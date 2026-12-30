@@ -463,12 +463,23 @@ def _alarm_report(data):
         match = re.fullmatch(rb"([0-9a-f]{3}) st=(-[1-8]|[012])"
                              rb"(?: rev=([0-9a-f]{2})/([0-9a-f]{2}) ctl=([0-9a-f]{2}))?"
                              rb"(?: status=([0-9a-f]{2}) stage=([0-3])"
-                             rb" cfg=([0-9a-f]{2}(?:/[0-9a-f]{2}){0,2}) trip_mc=([na0-9/]+))?", field)
+                             rb" cfg=([0-9a-f]{2}(?:/[0-9a-f]{2}){0,2}) trip_mc=([na0-9/]+))?"
+                             rb"(?: fail=([0-9a-f]{3})/([0-9a-f]{2})/[12] bus=(0[0-9a-f]))?", field)
         if not match or match[1] != page:
             raise ValueError(error)
         st = int(match[2])
         if ((st==0) != stop or (st>0) != bool(match[3]) or (st==2) != bool(match[6])):
             raise ValueError(error)
+        if match[10]:
+            rev = b"101" if page == b"10a" else b"701"
+            bus = int(match[12], 16)
+            allowed = {4, 5}
+            if match[10] == page:
+                allowed.update((0, 1, 0x46))
+                allowed.update((0x10, 0x50, 0x51) if page == b"70c" else (8, 0x40, 0x47, 0x48, 0x49))
+            if (match[10] not in (rev, page) or int(match[11], 16) not in allowed
+                    or st not in (-3, -4) or (st == -4) != bool(bus & 1) or bus == 1):
+                raise ValueError(error)
         if st<=0:
             stop = stop or st in (-1,-3,-7,-8)
             continue
@@ -504,6 +515,14 @@ def _bcl_report(data):
     error = "Unexpected BCL report. Raw output withheld."
     if len(data) > 128:
         raise ValueError(error)
+    mismatch = re.fullmatch(
+        rb"BCL st=-5 page=747 reg=(04|05) observed=([0-9a-f]{2})([0-9a-f]{2}) applied=0\n?", data)
+    if mismatch:
+        kind, subtype = mismatch[2], mismatch[3]
+        if (kind in (b"00", b"ff") or subtype in (b"00", b"ff") or
+                (kind == b"0d") != (mismatch[1] == b"05") or (kind, subtype) == (b"0d", b"12")):
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
     fail = re.fullmatch(rb"BCL st=-([1-8]) page=(000|701|747) reg=([0-9a-f]{2}) applied=0\n?", data)
     if fail:
         state, page, reg = int(fail[1]), int(fail[2], 16), int(fail[3], 16)
@@ -986,7 +1005,8 @@ def _bt_report(data):
         rb"(?: cfg76=([0-9a-f]{8}) cfg77=([0-9a-f]{8}) cfg78=([0-9a-f]{8}) cfg79=([0-9a-f]{8}) cfg81=([0-9a-f]{8})"
         rb" egpio=([01][0-9a-f]) claimed=([01][0-9a-f]) unknown=([01][0-9a-f]))?"
         rb" irq493=(na|[0-7][0-9a-f]) gcc=(skipped|unmapped|changed|invalid|stable)"
-        rb"(?: votes=([0-9a-f]{3}) off=([0-9a-f]{3}) pll=[01] dfs=([01]) update=([01]) source=(0|7372800|51200000))?\n?", data)
+        rb"(?: votes=([0-9a-f]{3}) off=([0-9a-f]{3}) pll=[01] dfs=([01]) update=([01]) source=(0|7372800|19200000|51200000)"
+        rb"(?: cfg=([0-9a-f]{6}) hwcg=[0-3])?)?\n?", data)
     if not m:
         raise ValueError(error)
     transport, files, check, err = map(int, m.groups()[:4])
@@ -1014,6 +1034,16 @@ def _bt_report(data):
             raise ValueError(error)
         if m[16] and ((int(m[16],16) | int(m[17],16)) & ~0x41f or
                       (m[20] != b"0" and b"1" in (m[18], m[19]))):
+            raise ValueError(error)
+        # A stopped, parked clock can report its nominal crystal frequency.
+        # Neither that frequency nor the control bits imply UART ownership.
+        if m[21]:
+            cfg = int(m[21], 16)
+            crystal = cfg == 1 and m[18] == m[19] == b"0"
+            if (cfg & ~0x10371f or (m[20] == b"19200000") != crystal or
+                    (m[20] in (b"7372800", b"51200000") and cfg != 0x2601)):
+                raise ValueError(error)
+        elif m[20] == b"19200000":
             raise ValueError(error)
     return data.removesuffix(b"\n").decode("ascii")
 
@@ -1164,6 +1194,11 @@ def hardware_report(data, mode):
             raise ValueError(error)
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "pdc":
+        if len(data) <= 112 and re.fullmatch(
+                rb"PDC6 (?:error=(?:pdc_map|version_ones|config_ones|bank_ones|reserved) wdog=[2367]0"
+                rb"|version=30000 type_bits=[02467] enable_bit=[01] wdog=[2367]0 spi_level=na spi_error=(?:map|ones))"
+                rb" applied=0\n?", data):
+            return data.removesuffix(b"\n").decode("ascii")
         # Only a visible, inactive and unregistered Group 1 SPI. Boot
         # affinity and edge configuration are independent observations.
         match = len(data) <= 112 and re.fullmatch(

@@ -32,6 +32,7 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxScpq.h"
+#include "NxAcSync.h"
 #include "NxAdc.h"
 #include "NxBcl.h"
 #include "NxPmicAlarm.h"
@@ -2566,6 +2567,35 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
 }
 
 #include "NxAdcBridge.inc"
+
+extern "C" bool nx_ac_profile(void) __attribute__((weak_import));
+extern "C" bool nx_ac_awake(void) __attribute__((weak_import));
+extern "C" int nx_battery_request(int) __attribute__((weak_import));
+extern "C" int nx_ac_notify(int) __attribute__((weak_import));
+static nx_ac::Sync nxAc{};
+// All calls hold nx_hw_busy. A read never consults SPMI. Notifications
+// happen after releasing the observer lease and all three mappings.
+extern "C" int nx_ac_sync(int request) {
+    const auto clockMs=[]() { return pBootNs()/1000000; };
+    if (!request) return nxAc.cached(clockMs());
+    if (request!=1) return -EINVAL;
+    if (!nx_ac_profile || !nx_ac_awake || !nx_ac_notify || !nx_battery_request ||
+        !nx_ac_profile() || nx_battery_request(0)!=0) return -ENOTSUP;
+    nx_scpq::Supply latest{};
+    const int rc=nxAc.update(clockMs,[&](nx_scpq::Supply &s) {
+        nxInputCache.clear();
+        return nx_monitor_call(nx_ac_awake,[&](const br_arbiter &arb,auto read,auto ready) {
+            latest=s=nx_scpq::supply(arb,read,ready);
+            return 0;
+        });
+    },[](int connected) {
+        if (!nx_ac_awake() || nx_battery_request(0)!=0 || !nx_touch_supply_ready() ||
+            !__atomic_load_n(&nxWcnStackStarted,__ATOMIC_ACQUIRE) || !nx_wcn_dma::ready()) return -EBUSY;
+        return nx_ac_notify(connected);
+    });
+    if (!rc && nxAc.cached(clockMs())>=0) nxInputCache.update(latest.source,nxAc.last);
+    return rc;
+}
 
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and
 // Goodix leave their wait masks programmed after disabling the commands.
