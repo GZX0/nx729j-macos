@@ -41,6 +41,10 @@ int32_t native_adsp_stats[16];
 unsigned writes, clears, enables, ipccError, rscError, attaches, kicks, waits;
 unsigned masked, ipccId, ipccClears, shutdowns, pasError, stopped[2], releases, smemReads;
 unsigned ipccCfg, cfgReads, cfgFlipAt, recvReads, queued;
+unsigned cfgWrites, cfgFailure;
+#if NX729J_ADSP
+static unsigned installed, unmasked;
+#endif
 QcomSmp2p gP2p;
 uint32_t incoming[QCOM_SMP2P_ITEM_BYTES / 4], outgoing[QCOM_SMP2P_ITEM_BYTES / 4];
 bool gGlinkStarted;
@@ -93,6 +97,15 @@ uint32_t rd(const Window &w, uint64_t at) {
 }
 void wr(const Window &w, uint64_t at, uint32_t value) {
     if (&w == &gIpcc) {
+#if NX729J_ADSP
+        if (at == QCOM_IPCC_CONFIG) {
+            assert(installed==7 && !unmasked && !enables && !recvReads && !cfgWrites);
+            assert((ipccCfg & 1) && value==(ipccCfg & ~1u));
+            ++cfgWrites;
+            if (cfgFailure != 1) ipccCfg = value ^ (cfgFailure == 2 ? 2u : 0u);
+            return;
+        }
+#endif
         if (at == QCOM_IPCC_RECV_CLEAR) {
             assert(value == ipccId);
             if (queued) --queued;
@@ -153,7 +166,9 @@ bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) 
 }
 static void (*irqCallback)(void *);
 static bool cleanupEdge, maskError, loseMask;
+#if !NX729J_ADSP
 static unsigned unmasked;
+#endif
 int maskSpi(uint32_t spi, bool mask) {
     assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc || spi == 518));
     masked |= spi == 32 + kSpiIpcc ? 1u : spi == 518 ? 4u : 2u;
@@ -167,7 +182,7 @@ int maskSpi(uint32_t spi, bool mask) {
 auto armcpu_spi_mask = maskSpi;
 #if NX729J_ADSP
 unsigned blockedIrq, badAttach, badFlags;
-static unsigned installed, routeErrorId, routeErrorBits, wdogError;
+static unsigned routeErrorId, routeErrorBits, wdogError;
 static bool attachEdge;
 int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     const unsigned bit = id == 37 ? 1u : id == 261 ? 2u : 4u;
@@ -258,6 +273,7 @@ void reset() {
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     ipccId = QCOM_IPCC_NONE;
     ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
+    cfgWrites = cfgFailure = 0;
     nxCompleted = 0;
     failWrite = badReg = 0;
     gLcx.address = 0x30010;
@@ -275,6 +291,8 @@ void reset() {
 #if NX729J_ADSP
     nxSmp2pPaused = nxClientPending = false;
     nxRscHandoff = {};
+    nxIpccOwned = nxIpccExpected = 0;
+    nxIpccInherited = UINT32_MAX;
     nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
     slotFault=slotAt=slotPasses=writesAtChange=0;
     rsc[3]=(8u<<12)|(16u<<27);
@@ -333,6 +351,51 @@ void ipccModes() {
     ipccIrq(nullptr);
     assert(recvReads == 34 && ipccClears == 33 && ipccId == QCOM_IPCC_NONE && !masked);
 }
+void onlineMailbox() {
+    auto prepare=[](unsigned cfg) {
+        reset();
+        nxIpccInherited=ipccCfg=cfg;
+        rsc[irqEnable]=1;
+        rsc[irqStatus]=0;
+        nxRscHandoff={rsc[0],rsc[3],1,1,7};
+    };
+    const uint32_t event=qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS,QCOM_IPCC_SIGNAL_SMP2P);
+    const unsigned modes[]={0,1,0x21,0x20,0x80000101};
+    for (auto cfg:modes) {
+        prepare(cfg);
+        assert(attachIrqs() && cfgWrites==(cfg&1) && recvReads==1 && !ipccClears && enables==3);
+        assert(ipccCfg==(cfg&~1u) && nxIpccExpected==ipccCfg && nxIpccOwned);
+        ipccId=event;
+        ipccIrq(nullptr);
+        assert(!masked && ipccClears==1 && (gPending&kEvSmp2p));
+        const auto reads=recvReads;
+        nxStop();
+        ipccId=event;
+        ipccIrq(nullptr);
+        assert(!nxIpccOwned && recvReads==reads && ipccId==event && cfgWrites==(cfg&1));
+    }
+    for (unsigned fault=0;fault<10;++fault) {
+        prepare(0x21);
+        if (fault==0) ipccCfg=0x23;
+        if (fault==1) ipccCfg=0x20;
+        if (fault==2) ipccCfg=UINT32_MAX;
+        if (fault==3) wdogError=34;
+        if (fault==4) {pdcVersion=0x30000; pdcConfig=4;}
+        if (fault==5) {routeErrorId=261; routeErrorBits=4;}
+        if (fault==6 || fault==7) cfgFailure=fault-5;
+        if (fault==8) ipccId=event;
+        if (fault==9) ipccId=0x40002;
+        const unsigned prior=ipccId;
+        assert(!attachIrqs() && !gIrq && !enables && !ipccClears && !unmasked && !nxIpccOwned);
+        assert(cfgWrites==unsigned(fault>=6) && recvReads==unsigned(fault>=8) && ipccId==prior);
+    }
+    prepare(0x21);
+    assert(attachIrqs());
+    ipccCfg^=2;
+    ipccId=event;
+    ipccIrq(nullptr);
+    assert(masked==1 && nxBlocked() && recvReads==1 && !ipccClears && ipccId==event);
+}
 void onlineVotes() {
     auto seal = [](unsigned irq, unsigned a, unsigned b) {
         reset();
@@ -341,6 +404,7 @@ void onlineVotes() {
         rsc[wcn] = a;
         rsc[touch] = b;
         nxRscHandoff = {rsc[0], rsc[3], irq, a, b};
+        nxIpccInherited = ipccCfg;
     };
     // All states admitted by WLAN must survive TCS1's temporary IRQ
     // mask, including the case where TCS1 was already enabled.
@@ -742,6 +806,7 @@ int main() {
     assert(sendLoadState() == QcomQmpBusy && !kicks && !waits);
     assert(mailbox[16] == 5 && mailbox[17] == 0x12345678);
     ipccModes();
+    onlineMailbox();
     reset();
     armcpu_spi_attach = nullptr;
     assert(attachIrqs() && gIrq && unmasked == 7); // NX uses the masked registration API

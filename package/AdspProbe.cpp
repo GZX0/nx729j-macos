@@ -342,6 +342,9 @@ int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned mas
     return 0;
 }
 nx_adsp::Watchdog nxWatchdog{};
+// Set only by a successful online claim, before the worker is created.
+// The legacy isolated profile can only use an already explicit frame.
+uint32_t nxIpccInherited = UINT32_MAX;
 bool nxWatchdogOK() {
     if (!nxWatchdog.tripped()) return true;
     if (native_adsp_stats[0] >= 0) fail(StDoorbells, -EIO);
@@ -368,14 +371,21 @@ void nxBlockSpi(uint32_t spi) {
     wake(kEvRsc);
 }
 bool nxBlocked() {return __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE) != 0;}
-// APSS IPCC is shared with other firmware clients. With CLEAR_ON_RECV_RD
-// even *looking* at a foreign ID consumes it. Never write CONFIG to change
-// the mode of the entire frame, or clear an ID in a changed mode.
-bool nxIpccExplicit() {
+// Published before the first unmask and immutable until reboot. Never
+// inspect RECV_ID while the APSS frame can consume it on read.
+uint32_t nxIpccExpected, nxIpccOwned;
+bool nxIpccStable(uint32_t &mode) {
     if (nxBlocked() || !nxAuditAwake()) return false;
-    const uint32_t mode = rd(gIpcc, QCOM_IPCC_CONFIG);
-    return mode != UINT32_MAX && !(mode & QCOM_IPCC_CLEAR_ON_RECV_RD) &&
+    mode = rd(gIpcc, QCOM_IPCC_CONFIG);
+    return mode != UINT32_MAX && nxAuditAwake() && !nxBlocked() &&
            rd(gIpcc, QCOM_IPCC_CONFIG) == mode && !nxBlocked() && nxAuditAwake();
+}
+bool nxIpccExplicit() {
+    uint32_t mode;
+    return __atomic_load_n(&nxIpccOwned, __ATOMIC_ACQUIRE) &&
+           nxIpccStable(mode) && mode == nxIpccExpected &&
+           !(mode & QCOM_IPCC_CLEAR_ON_RECV_RD) &&
+           __atomic_load_n(&nxIpccOwned, __ATOMIC_ACQUIRE);
 }
 #endif
 void ipccIrq(void *) {
@@ -1188,9 +1198,18 @@ void pumpSends() {
 
 // ---- the bring-up ----
 #if defined(NX729J_ADSP) && NX729J_ADSP
+bool nxIpccCandidate(uint32_t &mode) {
+    if (!nxIpccStable(mode)) return false;
+    if (!nxRscHandoff.version) return !(mode & QCOM_IPCC_CLEAR_ON_RECV_RD);
+    return mode == nxIpccInherited;
+}
 bool nxDoorbellsAvailable() {
     if (!armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
-    if (!nxIpccExplicit()) {fail(StDoorbells, -ENOTSUP); return false;}
+    uint32_t mode;
+    if (!(__atomic_load_n(&nxIpccOwned, __ATOMIC_ACQUIRE) ? nxIpccExplicit() : nxIpccCandidate(mode))) {
+        fail(StDoorbells, -ENOTSUP);
+        return false;
+    }
     // Online preflight precedes the first SMEM write. Keep the same
     // constraint while reserving and enabling the three interrupt lines.
     NxRscPeers peers{};
@@ -1199,6 +1218,32 @@ bool nxDoorbellsAvailable() {
         return false;
     }
     return true;
+}
+// Like Linux qcom-ipcc.c probe, take ownership for the life of this boot.
+// ArmCpu reserves 261 exclusively and keeps all three parents masked.
+// No RX enable, pending clear, DSP release or power request in this step.
+int nxIpccAdoptMasked() {
+    if (!nxIpccAttached || !nxWdogAttached || !nxRscAttached ||
+        __atomic_load_n(&nxIpccOwned, __ATOMIC_ACQUIRE)) return -EBUSY;
+    uint32_t before, mode;
+    if (!nxIpccCandidate(before)) return -EBUSY;
+    const uint32_t desired = before & ~QCOM_IPCC_CLEAR_ON_RECV_RD;
+    if (before != desired) {
+        if (!nxRscHandoff.version || !nxDoorbellsAvailable() || !nxWatchdogOK()) return -EBUSY;
+        if (const int rc = nxCheckIrqs(7, nullptr, 7)) return rc;
+        if (!nxIpccCandidate(mode) || mode != before) return -EBUSY;
+        wr(gIpcc, QCOM_IPCC_CONFIG, desired);
+    }
+    if (!nxIpccStable(mode) || mode != desired) return -EIO;
+    // Do not drain even a familiar stale message from a prior owner.
+    if (nxRscHandoff.version) {
+        if (const int rc = nxCheckIrqs(7, nullptr, 7)) return rc;
+        if (!nxIpccStable(mode) || mode != desired || rd(gIpcc, QCOM_IPCC_RECV_ID) != QCOM_IPCC_NONE ||
+            !nxIpccStable(mode) || mode != desired) return -EBUSY;
+    }
+    nxIpccExpected = desired;
+    __atomic_store_n(&nxIpccOwned, 1u, __ATOMIC_RELEASE);
+    return 0;
 }
 #endif
 bool attachIrqs() {
@@ -1223,6 +1268,7 @@ bool attachIrqs() {
         held |= line.bit;
     }
     if (const int rc = nxCheckIrqs(7, nullptr, held)) {fail(StDoorbells,rc); return false;}
+    if (const int rc = nxIpccAdoptMasked()) {fail(StDoorbells,rc); return false;}
     const unsigned order[] = {2,0,1};
     for (unsigned i : order) {
         if (!nxWatchdogOK() || !nxDoorbellsAvailable()) return false;
@@ -1397,6 +1443,9 @@ void nxStop() {
     // their MMIO alive for a racing dispatch even after masking the SPI.
     if (nxRscAttached) (void)armcpu_spi_mask(32 + kSpiRsc, true);
     else unmap(gRsc);
+    // Leave CONFIG explicit. The registration and mapping outlive this
+    // worker. A late callback must not consume another mailbox message.
+    __atomic_store_n(&nxIpccOwned, 0u, __ATOMIC_RELEASE);
     if (nxIpccAttached) (void)armcpu_spi_mask(32 + kSpiIpcc, true);
     else unmap(gIpcc);
     gIrq = false;
@@ -2024,10 +2073,12 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return irq;
     }
-    // Reject a read-to-clear mailbox before sealing WLAN. No ID read.
+    // Pin the complete bootloader configuration before sealing WLAN.
+    // Only the worker with all three GIC routes reserved can change it.
+    uint32_t inherited = UINT32_MAX;
     const int mailbox = nxIpccPreflight([] {
         return nxAuditAwake() && nx_touch_supply_ready() && !native_adsp_stats[0];
-    });
+    }, &inherited);
     if (mailbox) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return mailbox;
@@ -2045,6 +2096,7 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
         return -EIO;
     }
+    nxIpccInherited = inherited;
     const int rc = launchAdsp(2, true);
     __atomic_store_n(&nxOnlineState, rc ? 4u : 3u, __ATOMIC_RELEASE);
     return rc;

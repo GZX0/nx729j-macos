@@ -1184,19 +1184,32 @@ static void onlineProfile() {
     assert(nx_battery_request(1) == -EBUSY && !claims && nx_battery_request(0) == 1);
     flipAt = pdcReads + 4;
     assert(nx_battery_request(1) == -EBUSY && !claims && maps == releases);
+    // Both blockers from 100eb67 together. The read-clear candidate
+    // never grants a PDC bypass or permission to take the WLAN seal.
     ipccConfig=1;
+    pdcVer=0x30000;
+    pdcCfg=4;
+    pdcBank=0;
+    spiCfg=UINT32_MAX;
+    const unsigned beforeMailbox=mailboxReads;
     assert(nx_battery_request(1)==-ENOTSUP && !claims && nx_battery_request(0)==1);
+    assert(mailboxReads==beforeMailbox && nxIpccInherited==UINT32_MAX);
+    pdcVer=0x30200;
+    pdcCfg=14;
     ipccConfig=UINT32_MAX;
     assert(nx_battery_request(1)==-EIO && !claims && nx_battery_request(0)==1);
     ipccConfig=0;
     mailboxChange=mailboxReads+2;
     assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1 && maps==releases);
     maps=releases=0;
+    ipccConfig=0x21;
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
+    assert(nxIpccInherited==UINT32_MAX && ipccConfig==0x21);
     assert(nx_battery_request(0) == 1 && releases == 3);
     claimResult = 0;
     assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 6);
+    assert(nxIpccInherited==0x21 && ipccConfig==0x21);
     assert(nxRscHandoff.version == 0x30000 && nxRscHandoff.irqEnable == 1 &&
            nxRscHandoff.wait0 == 1 && nxRscHandoff.wait2 == 7);
     sheng_adsp_probe();

@@ -70,7 +70,7 @@ extern "C" int nx_soc_status(char *text, unsigned size) {
 
 // The manual online profile can check CONFIG without taking the shared
 // interrupt or draining RECV_ID. No IPCC mapping for the daily profile.
-template<class Ready> static int nxIpccPreflight(Ready ready) {
+template<class Ready> static int nxIpccPreflight(Ready ready, uint32_t *candidate = nullptr) {
     if (!ready()) return -EBUSY;
     Window w{};
     if (!mapWindow(w, kIpcc, 0x1000, kIOMapInhibitCache | kIOMapReadOnly)) return -EIO;
@@ -79,6 +79,9 @@ template<class Ready> static int nxIpccPreflight(Ready ready) {
     unmap(w);
     if (!ready() || a != b) return -EBUSY;
     if (a == UINT32_MAX) return -EIO;
+    // A manual online start may retain a candidate, never a write grant.
+    // Keep the public probe read-only and report its actual inherited mode.
+    if (candidate) { *candidate = a; return 0; }
     return a & QCOM_IPCC_CLEAR_ON_RECV_RD ? -ENOTSUP : 0;
 }
 
