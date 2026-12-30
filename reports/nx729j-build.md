@@ -1,5 +1,27 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 手动 ADSP 与日常版 100eb67
+
+[构建 52678896575](https://github.com/GZX0/nx729j-macos/actions/runs/52678896575) 已成功。[内核源码 100eb67](https://github.com/GZX0/nx729j-macos/commit/100eb67c8bb7f559a91988d6f966670c9683ebf9) 合并了自 9def95e 起的 21 个提交。macOS 26 运行机耗时 12 分 56 秒，使用 `target=kernel` 和 `screen_settings=true`。本次只制作镜像，未重启手机或刷写分区。该版尚未在真机启动。
+
+| boot_a 文件 | 使用场景 | SHA-256 |
+| --- | --- | --- |
+| nx729j-100eb67-adsp-online.img | 下次先测试。保留联网与桌面，管理员可手动请求 ADSP | `b12e5207a5b4dfc30876b3e61d1c73e57149a7fb49899361d45ced409ebf2e1c` |
+| nx729j-100eb67-control-center.img | 同一内核，日常启动，沿用已验证的菜单，ADSP 关闭 | `d1954ee06af57d9c05c1c458b5dfc34c80236c32c4e02f272f838784edd71107` |
+| nx729j-9def95e-control-center.img | 上一版已实测可联网和调光，保留回退 | `06f14f028a77df27c9a7784db265ab3eda31aea32dd171bf7bbba2901286e236` |
+
+两份新镜像各 71,483,392 字节，低于 96 MiB 的 boot_a 容量。均保留 macOS 与 Power off 两项、原生横屏 2×、单指直触、控制中心亮度、按键、KeyStore、唤醒策略、Wi-Fi 和 SSH 自启。在线版的 `adsp=2 nx-co=1 battery=2` 只允许手动请求。该配置会停用部分独立电源观测。两版均未开启 USB 主机或主动换向。未打包新账户或新 Data。
+
+### 本机复核
+
+- 487 项主机测试通过，无跳过。ADSP 底层 C 测试另有 4244 条断言通过。核对内核可执行段的 18 个手动采样入口和 33 个相关函数，以及镜像中的 27 个接口名。
+- 对照 GitHub 归档摘要及构建日志，核对解密内核 SHA-256 `63da637af12fb28603290067a47ef2510133ac466638b3e516373125f839e335`。换入手机 A740 固件后，两份镜像中的内核 SHA-256 均为 `0c1d1956c1a9127b3ba141beaba614be9279f4904ad8c6c46d99eb4fb47cfddf`。
+- 从磁盘重新解包并验证启动头、UEFI、DTB、FAT 镜像和两份分配表、192 GiB Data 配对、无线载荷、信任缓存及根卷策略。两份菜单参数均为 995 字节，已核对内核内置的看门狗参数。
+
+### 下一轮实机顺序
+
+在确认用户已准备好后，仅更新 boot_a。先核对桌面、SSH、触控、亮度和唤醒。之后按[通信检查](nx729j-pdc-next.md)复查 `kern.nxbat_start`、资源表、第 5 项的 IPCC 与 DRV2、第 7 项的 PDC6 与 SPI486。启动前应看到 `start=1`、`bcm=00000000` 和 `ipcc_ack=explicit`。若 PDC 3.0.0 仍为类型 4、使能 0，或 SPI 无法判断，停止启动尝试，保留 Wi-Fi。仅当资源归属、路由和供电条件可靠时继续。确认证据依次为 READY、GLINK、charger_pd 和 [UCSI 查询](nx729j-typec.md)的新回执。没有新回执不能认定 Hub、DP 输出或电量可用。
+
 ## 2026-12-30 ADSP 与 UCSI 联测，尚未部署
 
 SSH 复查结果为 `adsp=0 usb=0 wifi=5`、`phase=0 percent=-1 usb=-1 details=0`、`ucsi=offline gen=0`。手机仍运行 `9def95e`。这轮没有构建内核、刷写、启动 DSP 或切换端口。以下列出下一次合并验证的顺序。

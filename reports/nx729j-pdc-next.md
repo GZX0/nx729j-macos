@@ -6,6 +6,31 @@
 
 2026-12-30 复查时 `adsp=0`、`usb=0`、`wifi=5`。SSH 读取 `kern.nxbat_start` 和 `kern.nxbat_publish` 均为 0，`kern.nxucsi` 为 `offline gen=0 version=0000`。手动采集 ADSP 状态得到 `rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0` 和 `drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16`。这次没有看到线路冲突，仍需核对单独的 PDC6 读数。下述修改已通过主机测试，手机尚未运行新内核。
 
+## 100eb67 的在线通信检查
+
+本次合并新增了三个检查点。它们均已用模拟设备测试，真机仍在运行 `9def95e`。下次使用带 `--battery online` 的镜像时，先看 `kern.nxbat_start` 是否为 1。1 仅表示等待管理员发起请求。后续采样都不需要插拔 Hub。
+
+| 环节 | 旧行为和复现方法 | 新行为 |
+| --- | --- | --- |
+| [AP 与 LPASS 共享内存](../package/QcomSmem.c) | 缓存端条目损坏时，分配器把查询错误当成未分配，仍可能往上增长。 | 在硬件互斥锁内，只有明确缺失才能分配。检查两端边界、分区标识、长度、填充和所查 ID 的重复项。写入前和公布新边界前再次核对。兼容 340 字节的 SMP2P 记录。 |
+| [Wi-Fi 资源交接](../package/NxWcnDrv2.h) | 固件读取期间相邻槽位变化后即使连续两次读数一致，仍可能和交接时不同。 | 保存持锁交接时的版本、容量、中断使能和相邻等待掩码。在写入 SMP2P 前、注册中断期间、每轮申请和释放资源前核对。未交接的隔离模式保持原样。 |
+| [IPCC 接收](../package/AdspProbe.cpp) | 若继承读后清除模式，读到其他客户的通知时已经清除，接着写清除寄存器还可能误清同一来源的新通知。 | 单独读取 CONFIG。在线接管前、中断注册和使能时、读取消息编号前后均验证显式确认模式。模式不适用时停止，不改共享 CONFIG。 |
+
+### 从桌面判断 IPCC 和 PDC6
+
+在手动在线配置下，管理员发起一次 `kern.nxprobe=5` 后读 `kern.nxadsp`。仅当 IPCC 父线可见且未占用时才会额外只读映射 APSS IPCC，连续读取两次偏移 `0x08` 的 CONFIG，不读取可能带有清除副作用的 `RECV_ID`。日常配置沿用旧格式。用 `kern.nxcache` 对照代数和第 5 项年龄。之后单独采集第 7 项 PDC6，和下表一起判断。
+
+| 第 5 项字段 | 处理 |
+| --- | --- |
+| `ipcc_ack=explicit` | CONFIG 位 0 为 0。表示接收确认方式匹配，仍需核对第 7 项和资源归属。 |
+| `ipcc_ack=read` | 读取会清除通知。不得读取消息编号或在共享帧上尝试切换模式。 |
+| `ipcc_ack=na` | 未能映射或读数全 1。没有建立可靠的确认方式。 |
+| 无此字段或返回忙 | 核对启动配置、IPCC 中断是否已占用、缓存时间和采样期间的休眠状态。 |
+
+[Linux 6.18.66 的 IPCC 驱动](https://github.com/gregkh/linux/blob/v6.18.66/drivers/mailbox/qcom-ipcc.c#L303-L316)在接管 APSS 帧时会清除读后自动确认位。红魔 A17 的 `qcom_ipcc.ko` 在接收时读取 `0x10` 后显式写 `0x1c`，未确认交接时 CONFIG 的实际值。该帧还连接其他子系统，GIC 上的独立注册不能证明可改写整个 IPCC 帧。ADSP 的 READY 经 IPCC 的 SMP2P 通知和共享内存传递，PDC6 负责看门狗。两个中断的作用不同。
+
+[C 测试](../package/tests/qcom_adsp_host.c)在加入损坏目录场景时重现了旧版错误，修复后共 4244 条检查通过。[资源与中断测试](../tests/nx729j_adsp_power.cpp)包含 8 组合法交接、7 种变化各 4 个时点、读后清除模式、未知 ID、注册后变化、同一 ID 连续 33 次等场景。[在线测试](../tests/nx729j_adsp_survey.cpp)还确认 IPCC 模式不兼容时不会接管 Wi-Fi。
+
 ## 进入 PDC 检查前的时钟域误判
 
 这台手机的 `kern.nxbat_plan` 为 `xo=3 lcx=7/7 lmx=4/4 applied=0 bcm=70070000`。旧代码把 LP0 和 ACV 的域号 10 和 12 当成超限，手动请求会在触及 PDC6 之前因资源无效而终止。对照 Linux 6.18.66 的 [icc-rpmh.h](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/icc-rpmh.h) 与 [bcm-voter.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/bcm-voter.c#L157-L193)，VCD 是 8 位分组标签，批次数组容量不限制标签的数值。
