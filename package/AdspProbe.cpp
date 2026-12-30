@@ -284,9 +284,11 @@ struct NxPdcSample {
 // Keep all three IRQ reads under the same constraints as the two
 // MMIO windows. The owner must reject an interrupted observation.
 template<class Ready>
-bool nxScanIrqs(nx_adsp::IrqSurvey &survey, Ready ready) {
+bool nxScanIrqs(nx_adsp::IrqSurvey &survey, Ready ready, unsigned *failed = nullptr) {
     return survey.scan([&](uint32_t id, uint32_t *flags, uint64_t *route) -> int {
-        return ready() ? armcpu_nx_adsp_irq(id, flags, route) : -EBUSY;
+        const int rc = ready() ? armcpu_nx_adsp_irq(id, flags, route) : -EBUSY;
+        if (failed && (rc || (*flags & ~127u) || *route == UINT64_MAX)) *failed = id;
+        return rc;
     }) && ready();
 }
 template<class Ready>
@@ -371,22 +373,57 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
 // that transaction, not the current IRQ status. Every later use rechecks.
 uint32_t nxIpccTrial, nxIpccTrialMode = UINT32_MAX;
 bool nxIpccPrimed() {return __atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE) == 2;}
-int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
+// A single worker owns this snapshot. Preserve the first rejection even
+// when an in-progress IPCC dispatch retires before the next observation.
+struct NxIrqCheck {
+    enum Step : unsigned {
+        Ok, Scan, Match, PdcRead, Rescan, Changed, Pin, Version, Bank, Spi, Trigger, Owner, NoAck, Peer
+    };
+    unsigned step = Ok, id = 0;
+    uint32_t flags[3]{};
+    bool busy = false;
+};
+int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0,
+                NxIrqCheck *trace = nullptr) {
     if (!attached && nxStagedBoot()) {
         if (!nxIpccPrimed()) return -EBUSY;
         attached = masked = 6;
     } else if (!attached && nxIpccPrimed()) {attached = 2; masked = 2;}
-    nx_adsp::IrqSurvey first{}, last{};
-    if (!nxScanIrqs(first, nxAuditAwake) || !first.matches(attached, masked)) return -EBUSY;
+    using S = nx_adsp::IrqSurvey;
+    using T = NxIrqCheck;
+    S first{}, last{};
+    unsigned id = 0;
+    auto reject = [&](T::Step step, const S &sample, int rc = -EBUSY) {
+        if (trace) {
+            trace->step = step;
+            trace->id = id;
+            for (unsigned i=0; i<3; ++i) trace->flags[i] = sample.flags[i];
+            // Classification only. Never admit this sample, acknowledge
+            // a pending source, or wait on RSC or a watchdog edge.
+            if (attached == 7 && !masked && (step == T::Match || step == T::Changed)) {
+                S quiet = sample;
+                quiet.flags[1] &= ~(S::Pending | S::Active);
+                trace->busy = quiet.flags[1] != sample.flags[1] && quiet.matches(7) &&
+                              (step == T::Match || first.same(quiet));
+            }
+        }
+        return rc;
+    };
+    if (!nxScanIrqs(first, nxAuditAwake, &id)) return reject(T::Scan, first);
+    if (!first.matches(attached, masked)) return reject(T::Match, first);
     NxPdcSample route{};
-    if (const int rc = nxReadPdc6(route, false, nxAuditAwake)) return rc;
-    if (!nxScanIrqs(last, nxAuditAwake) || !first.same(last)) return -EBUSY;
-    if (route.pin.trigger != 6 || route.pin.enabled != 1) return -ENOTSUP;
-    if (nxStagedBoot() && (route.version != nx_adsp::Pdc3::version ||
-        route.bank != nx_adsp::Pdc3::bit || !route.spiRead ||
-        route.spiWord != (UINT32_MAX ^ nx_adsp::Pdc6::spiMask))) return -EBUSY;
+    if (const int rc = nxReadPdc6(route, false, nxAuditAwake)) return reject(T::PdcRead, first, rc);
+    if (!nxScanIrqs(last, nxAuditAwake, &id)) return reject(T::Rescan, last);
+    if (route.pin.trigger != 6 || route.pin.enabled != 1) return reject(T::Pin, last, -ENOTSUP);
+    if (nxStagedBoot()) {
+        if (route.version != nx_adsp::Pdc3::version) return reject(T::Version, last);
+        if (route.bank != nx_adsp::Pdc3::bit) return reject(T::Bank, last);
+        if (!route.spiRead || route.spiWord != (UINT32_MAX ^ nx_adsp::Pdc6::spiMask)) return reject(T::Spi, last);
+    }
     if (route.version == nx_adsp::Pdc3::version &&
-        (route.level != 0 || route.config != nx_adsp::Pdc3::rising)) return -ENOTSUP;
+        (route.level != 0 || route.config != nx_adsp::Pdc3::rising)) return reject(T::Trigger, last, -ENOTSUP);
+    if (!first.same(last)) return reject(T::Changed, last);
+    if (trace) for (unsigned i=0; i<3; ++i) trace->flags[i] = last.flags[i];
     if (result) *result = route.pin;
     return 0;
 }
@@ -409,6 +446,13 @@ void nxWatchdogIrq(void *) {
     if (nxWatchdog.edge()) wake(kEvWdog);
 }
 uint32_t nxBlockedSpi;
+// Record the first rejected IPCC delivery without logging or waiting
+// in IRQ context. A late callback must not overwrite the original cause.
+enum NxIpccPhase : uint32_t { IpccLive, IpccCleanup, IpccPowerReturned, IpccRetired };
+enum NxIpccFault : uint32_t { IpccBefore = 1, IpccAfter, IpccUnknown };
+uint32_t nxIpccPhase, nxIpccAcks;
+uint64_t nxIpccFault;
+static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "IPCC IRQ trace");
 // The worker publishes the expected shared IRQ pair before the trigger.
 // Bits 0..2 are IRQ_ENABLE, 8..10 are the pending bits at completion.
 uint32_t nxRscIrqPair;
@@ -416,8 +460,16 @@ uint32_t nxRscIrqPair;
 // our GIC route, without consuming or masking the other client's request.
 void nxBlockSpi(uint32_t spi) {
     (void)armcpu_spi_mask(32 + spi, true);
-    __atomic_store_n(&nxBlockedSpi, 32 + spi, __ATOMIC_RELEASE);
+    uint32_t empty = 0;
+    (void)__atomic_compare_exchange_n(&nxBlockedSpi, &empty, 32 + spi, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
     wake(kEvRsc);
+}
+void nxBlockIpcc(NxIpccFault reason, uint32_t id = QCOM_IPCC_NONE) {
+    const uint64_t phase = __atomic_load_n(&nxIpccPhase, __ATOMIC_ACQUIRE);
+    const uint64_t fault = (phase << 40) | (uint64_t(reason) << 32) | id;
+    uint64_t empty = 0;
+    (void)__atomic_compare_exchange_n(&nxIpccFault, &empty, fault, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    nxBlockSpi(kSpiIpcc);
 }
 bool nxBlocked() {return __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE) != 0;}
 // Published before the first unmask and immutable until reboot. Never
@@ -441,20 +493,23 @@ void ipccIrq(void *) {
     uint32_t bits = 0;
     for (unsigned n = 0; n < 32; ++n) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
-        if (!nxIpccExplicit()) {nxBlockSpi(kSpiIpcc); break;}
+        if (!nxIpccExplicit()) {nxBlockIpcc(IpccBefore); break;}
 #endif
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         if (id == QCOM_IPCC_NONE) break;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-        if (!nxIpccExplicit()) {nxBlockSpi(kSpiIpcc); break;}
+        if (!nxIpccExplicit()) {nxBlockIpcc(IpccAfter, id); break;}
 #endif
         if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_SMP2P)) bits |= kEvSmp2p;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvGlink;
         else if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP)) bits |= kEvAop;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-        else {nxBlockSpi(kSpiIpcc); break;}
+        else {nxBlockIpcc(IpccUnknown, id); break;}
 #endif
         wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        __atomic_fetch_add(&nxIpccAcks, 1u, __ATOMIC_RELEASE);
+#endif
     }
     native_adsp_stats[2] = native_adsp_stats[2] + 1;
     if (bits) wake(bits);
@@ -1583,6 +1638,59 @@ bool nxCanLoad() {
     return true;
 }
 
+// Final check before PAS1. An AOP ACK can be visible in shared memory
+// before the IPCC handler has returned and the GIC has retired INTID261.
+// Only the ordinary ISR can acknowledge it. The worker never consumes
+// RECV_ID, changes masks, replays a vote or retries a PAS call here.
+bool nxFinalIrqs() {
+    NxIrqCheck first{};
+    unsigned waits = 0;
+    const uint32_t before = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
+    uint32_t baseline = before;
+    bool pending = false;
+    for (;;) {
+        NxIrqCheck check{};
+        const uint32_t prior = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
+        int rc = nxCheckIrqs(7, nullptr, 0, &check);
+        if (!waits) first = check;
+        if ((!rc || check.busy) && (!nxIpccExplicit() ||
+            nxWatchdog.state() != nx_adsp::Watchdog::Attached ||
+            (nxStagedBoot() && !nx_touch_supply_ready()))) {
+            check.step = NxIrqCheck::Owner;
+            check.busy = false;
+            rc = -EBUSY;
+        }
+        if (check.busy && nxStagedBoot() && waits < 3) {
+            if (check.flags[1] & nx_adsp::IrqSurvey::Pending) {
+                pending = true;
+                baseline = prior;
+            }
+            ++waits;
+            IOSleep(1);
+            if (nxCanLoad()) continue;
+            check.step = NxIrqCheck::Peer;
+            rc = native_adsp_stats[1];
+        }
+        // Pending requires an ACK since the last pending sample. Active
+        // alone can be the tail of a previously acknowledged interrupt.
+        const uint32_t after = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
+        if (!rc && waits && (!after || (pending && after == baseline))) {
+            check.step = NxIrqCheck::NoAck;
+            rc = -EBUSY;
+        }
+        if (rc || waits)
+            IOLog("NXADSP gate rc=%d first=%u id=%u flags=%x/%x/%x waits=%u last=%u id=%u flags=%x/%x/%x ack=%u/%u\n",
+                  rc, first.step, first.id, first.flags[0], first.flags[1], first.flags[2], waits,
+                  check.step, check.id, check.flags[0], check.flags[1], check.flags[2], before, after);
+        if (check.step == NxIrqCheck::Peer) return false; // preserve SMEM/IRQ error
+        if (rc) {fail(StDoorbells, rc); return false;}
+        // Check SMEM again after the PDC mappings, even on the fast path.
+        if (!nxCanLoad()) return false;
+        if (!nxIpccExplicit()) {fail(StDoorbells, -EBUSY); return false;}
+        return true;
+    }
+}
+
 // Stop only authenticated images, in reverse order. Do not drop power
 // from an image that failed to stop or reuse a timed-out TCS. A pending
 // load_state message is left intact, never abandoned or overwritten.
@@ -1596,6 +1704,8 @@ int nxReleasePower() {
     return 0;
 }
 void nxStop() {
+    const uint32_t pre = __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&nxIpccPhase, IpccCleanup, __ATOMIC_RELEASE);
     nxWatchdog.beginCleanup();
     // ICENABLER is posted. A successful mask request alone does not prove
     // that a callback has retired or that it is safe to release the route.
@@ -1604,6 +1714,7 @@ void nxStop() {
     nxBatteryStopped();
     gGlinkStarted = false;
     const int rc = nxReleasePower();
+    __atomic_store_n(&nxIpccPhase, IpccPowerReturned, __ATOMIC_RELEASE);
     if (nxWdogAttached && !masked) {
         using S = nx_adsp::IrqSurvey;
         uint32_t flags = 0;
@@ -1618,6 +1729,7 @@ void nxStop() {
     else unmap(gRsc);
     // Leave CONFIG explicit. The registration and mapping outlive this
     // worker. A late callback must not consume another mailbox message.
+    __atomic_store_n(&nxIpccPhase, IpccRetired, __ATOMIC_RELEASE);
     __atomic_store_n(&nxIpccOwned, 0u, __ATOMIC_RELEASE);
     if (nxIpccAttached) (void)armcpu_spi_mask(32 + kSpiIpcc, true);
     else unmap(gIpcc);
@@ -1625,6 +1737,11 @@ void nxStop() {
     gSmem = {}; gPart = {};
     unmap(gMutex); unmap(gAoss); unmap(gSmemW);
     release(gDtbImage); release(gAdspImage);
+    const uint64_t fault = __atomic_load_n(&nxIpccFault, __ATOMIC_ACQUIRE);
+    IOLog("NXADSP ipcc pre=%u phase=%u fault=%u id=%x ack=%u votes=%x\n",
+          pre, unsigned(fault >> 40), unsigned((fault >> 32) & 255u), unsigned(fault),
+          __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE),
+          unsigned(__atomic_load_n(&native_adsp_stats[15], __ATOMIC_ACQUIRE)));
     IOLog("NXADSP exit stage=%d err=%d last=%d cleanup=%d spi=%u watchdog=%u mask=%d\n",
           native_adsp_stats[0], native_adsp_stats[1], nxCompleted, rc,
           __atomic_load_n(&nxBlockedSpi, __ATOMIC_ACQUIRE), unsigned(nxWatchdog.state()), masked);
@@ -1720,8 +1837,7 @@ bool start() {
     }
     stage(StLoaded);
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (!nxCanLoad()) return false;
-    if (const int check = nxCheckIrqs(7)) {fail(StDoorbells, check); return false;}
+    if (!nxCanLoad() || !nxFinalIrqs()) return false;
     if (!nxWatchdog.beginStart()) {fail(StDoorbells, -EIO); return false;}
 #endif
     const uint64_t began = mach_absolute_time();

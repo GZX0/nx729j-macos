@@ -172,7 +172,7 @@ class Adsp(unittest.TestCase):
                      block("QcomRpmhResource gLcx,", "// ---- secure world calls ----"),
                      block("// ---- events ----", "void applyClients();"),
                      block("// ---- the bring-up ----", "// NX729J reads both images"),
-                     "#if NX729J_ADSP", block("// Stop only authenticated images", "bool start()"))
+                     "#if NX729J_ADSP", block("bool nxFinalIrqs()", "bool start()"))
             (Path(folder) / "NxPower.inc").write_text("\n".join(parts), encoding="utf-8")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomRpmh", "QcomQmp", "QcomSmp2p"))

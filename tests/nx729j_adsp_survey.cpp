@@ -268,6 +268,8 @@ QcomRscLayout gLayout;
 QcomRpmhResource gLcx, gLmx;
 static bool blocked;
 bool nxBlocked() { return blocked; }
+static uint32_t nxIpccAcks;
+bool nxIpccExplicit() { return awake && !blocked; }
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
 extern "C" int nx_pdc_pin(int);

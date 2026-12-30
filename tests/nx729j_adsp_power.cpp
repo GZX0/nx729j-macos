@@ -2,6 +2,8 @@
 // Feed the board IRQ, RPMh and load_state code simulated MMIO and deadlines.
 #include <assert.h>
 #include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "NxAdspLayout.h"
@@ -176,7 +178,15 @@ void unmap(Window &w) {
     (void)w;
 #endif
 }
-void IOLog(const char *, ...) {}
+static char gateLog[192], ipccLog[192], exitLog[192];
+void IOLog(const char *fmt, ...) {
+    char *row = strstr(fmt, "NXADSP gate ") ? gateLog : strstr(fmt, "NXADSP ipcc ") ? ipccLog : exitLog;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(row, sizeof gateLog, fmt, ap);
+    va_end(ap);
+    assert(n > 0 && n < int(sizeof gateLog));
+}
 bool scmOk(bool success) { return success; }
 bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) {
     assert(command == QCOM_SCM_PAS_SHUTDOWN && args == 1 && !b && !c && shutdowns < 2 && !writes && !kicks);
@@ -184,6 +194,7 @@ bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) 
     return pas != pasError;
 }
 static void (*irqCallback)(void *);
+static void (*lateCallback)(void *);
 static bool cleanupEdge, maskError, loseMask;
 #if !NX729J_ADSP
 static unsigned unmasked;
@@ -195,6 +206,14 @@ int maskSpi(uint32_t spi, bool mask) {
     if (spi == 32 + kSpiRsc) {
         if (maskFail) return -1;
         unmasked &= ~1u;
+    }
+    if (spi == 32 + kSpiIpcc) {
+        unmasked &= ~2u;
+        if (lateCallback) {
+            const auto late = lateCallback;
+            lateCallback = nullptr;
+            late(nullptr);
+        }
     }
 #endif
     if (spi == 518) {
@@ -208,13 +227,16 @@ auto armcpu_spi_mask = maskSpi;
 #if NX729J_ADSP
 unsigned blockedIrq, badAttach, badFlags;
 static unsigned routeErrorId, routeErrorBits, wdogError;
+static unsigned irqReads, changeAt, invalidAt, routeAt;
 static bool attachEdge;
 int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     const unsigned bit = id == 37 ? 1u : id == 261 ? 2u : 4u;
     *flags = installed & bit ? ((id == 518 ? 0x71u : 0x61u) | ((unmasked & bit) ? 2u : 0u)) :
              id == blockedIrq ? 0x22u : 0x20u;
-    if ((installed & bit) && id == routeErrorId) *flags ^= routeErrorBits;
-    *route = 0;
+    ++irqReads;
+    if (irqReads == invalidAt) return -2;
+    if ((installed & bit) && id == routeErrorId && irqReads >= changeAt) *flags ^= routeErrorBits;
+    *route = irqReads == routeAt ? 1 : 0;
     return 0;
 }
 static unsigned enableFail;
@@ -262,7 +284,12 @@ int attach(uint32_t spi, bool edge, void (*callback)(void *), void *, uint32_t *
 }
 auto armcpu_spi_attach = attach;
 constexpr int kIOReturnNotReady = -10, kMillisecondScale = 1000000;
-void IOSleep(unsigned) { abort(); }
+static void (*duringWait)();
+void IOSleep(unsigned ms) {
+    assert(ms == 1 && duringWait);
+    ++waits;
+    duringWait();
+}
 void clock_interval_to_deadline(unsigned ms, int, uint64_t *out) { *out = now + ms; }
 uint64_t mach_absolute_time() { return now; }
 void service(uint32_t) {}
@@ -276,11 +303,19 @@ template<class F> bool waitUntil(uint32_t ms, F done) {
 #if NX729J_ADSP
 static unsigned batteryStops;
 static unsigned interruptions;
+bool nxCanLoad();
 void nxBatteryInterrupted() { ++interruptions; }
 void nxBatteryStopped() { ++batteryStops; }
 #endif
 bool nxAuditAwake() { return true; }
 #include "NxPower.inc"
+#if NX729J_ADSP
+bool nxCanLoad() {
+    if (!nxWatchdogOK()) return false;
+    if (nxBlocked()) {fail(StDoorbells, -EBUSY); return false;}
+    return true;
+}
+#endif
 
 uint32_t waitEvents(uint32_t ms) {
     const uint64_t start = now;
@@ -311,6 +346,9 @@ void reset() {
     writes = clears = enables = ipccError = rscError = attaches = kicks = waits = 0;
     now = gPending = gRscDone = gRscIrqBits = 0;
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
+    lateCallback = nullptr;
+    duringWait = nullptr;
+    gateLog[0] = ipccLog[0] = exitLog[0] = 0;
     ipccId = QCOM_IPCC_NONE;
     ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
     cfgWrites = cfgFailure = 0;
@@ -353,6 +391,9 @@ void reset() {
     unmasked = enableFail = 0;
     nxWatchdog = {};
     installed = routeErrorId = routeErrorBits = wdogError = 0;
+    irqReads = changeAt = invalidAt = routeAt = 0;
+    nxIpccPhase = nxIpccAcks = 0;
+    nxIpccFault = 0;
     pdcMaps = pdcFail = pdcChange = 0;
     pdcVersion = 0x30200;
     pdcConfig = 14;
@@ -389,6 +430,8 @@ void ipccModes() {
         ipccIrq(nullptr);
         assert(nxBlocked() && masked == 1 && !ipccClears && ipccId == event);
         assert(recvReads == (fault == 3 ? 1u : 0u) && !(gPending & kEvSmp2p));
+        assert((nxIpccFault >> 32) == (fault == 3 ? IpccAfter : IpccBefore));
+        assert(uint32_t(nxIpccFault) == (fault == 3 ? event : QCOM_IPCC_NONE));
     }
     reset();
     ipccCfg = 0x20;
@@ -484,6 +527,117 @@ void onlineMailbox() {
     ipccId=event;
     ipccIrq(nullptr);
     assert(masked==1 && nxBlocked() && recvReads==1 && !ipccClears && ipccId==event);
+}
+void finalIrqs() {
+    const auto prepare = [] {
+        reset();
+        pdcVersion = 0x30000;
+        pdcConfig = 6;
+        assert(attachIrqs());
+        nxStagedClaim = true;
+        nxCompleted = native_adsp_stats[0] = StLoaded;
+        irqReads = 0;
+        routeErrorId = 261;
+        routeErrorBits = 4;
+    };
+    for (unsigned firstRead = 2; firstRead <= 5; firstRead += 3) {
+        // Either scan can meet the ISR. The worker must never touch
+        // RECV_ID or clear it itself. One ordinary AOP dispatch suffices.
+        for (unsigned bits = 4; bits <= 12; bits += 4) {
+            prepare();
+            changeAt = firstRead;
+            routeErrorBits = bits;
+            ipccId = qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
+            duringWait = [] {
+                assert(waits == 1 && !recvReads && !ipccClears && !masked);
+                ipccIrq(nullptr);
+                routeErrorBits = 0;
+            };
+            const unsigned maps = pdcMaps;
+            assert(nxFinalIrqs() && waits == 1 && !writes && !masked);
+            assert(ipccClears == 1 && recvReads == 2 && nxIpccAcks == 1 && gPending == kEvAop);
+            assert(pdcMaps == maps + (firstRead == 2 ? 1 : 2) && irqReads == firstRead + 7);
+            assert(strstr(gateLog, firstRead == 2 ? "rc=0 first=2 " : "rc=0 first=5 "));
+            assert(strstr(gateLog, "waits=1 last=0 id=0 flags=63/63/73 ack=0/1"));
+        }
+    }
+    prepare();
+    duringWait = [] {};
+    assert(!nxFinalIrqs() && waits == 3 && !writes && !recvReads && !ipccClears);
+    assert(strstr(gateLog, "waits=3 last=2 id=0 flags=63/67/73"));
+    prepare();
+    duringWait = [] { routeErrorBits = 0; };
+    assert(!nxFinalIrqs() && waits == 1 && strstr(gateLog, "last=12 "));
+    prepare();
+    duringWait = [] {
+        if (waits == 1) { ipccId = 0; ipccIrq(nullptr); }
+        else routeErrorBits = 0;
+    };
+    assert(!nxFinalIrqs() && waits == 2 && nxIpccAcks == 1 && strstr(gateLog, "last=12 "));
+    // If only Active remains after the ISR already acknowledged the ID,
+    // no second ACK will arrive.
+    prepare();
+    ipccId = 0;
+    ipccIrq(nullptr);
+    routeErrorBits = 8;
+    duringWait = [] { routeErrorBits = 0; };
+    assert(nxFinalIrqs() && waits == 1 && ipccClears == 1);
+    prepare();
+    duringWait = [] { ipccId = 0x40002; ipccIrq(nullptr); };
+    assert(!nxFinalIrqs() && waits == 1 && nxBlocked() && !ipccClears && ipccId == 0x40002);
+    assert(strstr(gateLog, "first=2 ") && strstr(gateLog, "last=13 "));
+    assert(nxIpccFault == (uint64_t(IpccUnknown) << 32 | 0x40002));
+    prepare();
+    duringWait = [] { nxWatchdogIrq(nullptr); };
+    assert(!nxFinalIrqs() && waits == 1 && nxWatchdog.tripped());
+    prepare();
+    duringWait = [] { routeErrorBits = 0; ipccCfg = 1; };
+    assert(!nxFinalIrqs() && waits == 1 && !recvReads && strstr(gateLog, "last=11 "));
+    for (unsigned n=1; n<=6; ++n) {
+        prepare();
+        invalidAt = n;
+        routeErrorBits = 0;
+        assert(!nxFinalIrqs() && !waits && !recvReads);
+        assert(strstr(gateLog, n < 4 ? "first=1 " : "first=4 "));
+        assert(strstr(gateLog, n%3 == 1 ? "id=37 " : n%3 == 2 ? "id=261 " : "id=518 "));
+    }
+    for (unsigned n=0; n<8; ++n) {
+        prepare();
+        if (n == 0) routeErrorId = 37;
+        if (n == 1) routeErrorId = 518;
+        if (n == 2) routeErrorBits |= 2;
+        if (n == 3) routeErrorBits |= 64;
+        if (n == 4) { changeAt = 5; routeAt = 5; }
+        if (n == 5) { changeAt = 5; levelWord ^= 1; }
+        if (n == 6) { changeAt = 5; pdcFail = pdcMaps + 1; }
+        if (n == 7) nxStagedClaim = false;
+        assert(!nxFinalIrqs() && !waits && !writes && !recvReads && !ipccClears);
+    }
+    // Same exit suffix as 7ecc54f, two very different causes. Revoke
+    // ownership before a late IRQ and verify no read or clear is issued.
+    prepare();
+    ack = true;
+    lateCallback = ipccIrq;
+    ipccId = 0;
+    fail(StDoorbells, -16);
+    nxStop();
+    assert(strstr(exitLog, "last=9 cleanup=0 spi=261 watchdog=6 mask=0"));
+    assert(strstr(ipccLog, "pre=0 phase=3 fault=1 id=ffffffff"));
+    assert(!recvReads && !ipccClears && !unmasked && clears == 1 && kicks == 1);
+    prepare();
+    ipccId = 0x40002;
+    ipccIrq(nullptr);
+    const auto fault = nxIpccFault;
+    lateCallback = ipccIrq;
+    fail(StDoorbells, -16);
+    nxStop();
+    assert(strstr(exitLog, "last=9 cleanup=-7 spi=261 watchdog=6 mask=0"));
+    assert(strstr(ipccLog, "pre=261 phase=0 fault=3 id=40002") && nxIpccFault == fault);
+    assert(recvReads == 1 && !ipccClears && !writes && !kicks);
+    reset();
+    nxBlockSpi(kSpiRsc);
+    ipccIrq(nullptr);
+    assert(nxBlockedSpi == 37 && masked == 3 && !recvReads && !ipccClears);
 }
 void onlineVotes() {
     auto seal = [](unsigned irq, unsigned a, unsigned b) {
@@ -952,6 +1106,7 @@ int main() {
     assert(mailbox[16] == 5 && mailbox[17] == 0x12345678);
     ipccModes();
     onlineMailbox();
+    finalIrqs();
     reset();
     armcpu_spi_attach = nullptr;
     assert(attachIrqs() && gIrq && unmasked == 7); // NX uses the masked registration API
