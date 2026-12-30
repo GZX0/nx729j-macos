@@ -37,6 +37,35 @@ static bool nxAuditStillReady(unsigned gate) {
            gate == __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE) && nx_touch_supply_ready();
 }
 
+// Only use the interval BEFORE the first IPCC claim. A failed launch,
+// a completed rollback, or an armed PDC configuration is not an idle DSP.
+// The thermal driver's independent awake check is mandatory for SPMI too.
+#ifdef KERNEL
+extern "C" bool nx_ac_awake(void) __attribute__((weak_import));
+#endif
+static bool nxBeforeClaimReady() {
+#ifdef KERNEL
+    if (!nx_ac_awake) return false;
+#endif
+    return nxAuditStillReady(1) && nx_ac_awake() &&
+           !__atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE) &&
+           !nxIpccAttached && !gIpcc.va && !nxWdogAttached && !nxRscAttached && !nxBlocked();
+}
+extern "C" int nx_adsp_before_claim(char *text, unsigned size,
+                                    int (*sample)(char *, unsigned, bool (*)())) {
+    if (!text || size < 2 || !sample) return -EINVAL;
+    text[0]=0;
+    NxAuditLease guard;
+    if (!guard.acquired || __atomic_load_n(&nxOnlineState,__ATOMIC_ACQUIRE)!=1) return -EBUSY;
+    unsigned gate=0;
+    if (const int rc=nxAuditGate(guard,gate)) return rc;
+    if (gate!=1 || !nx_online::digit("nx-panel",4) || !nxBeforeClaimReady()) return -EBUSY;
+    const int n=sample(text,size,nxBeforeClaimReady);
+    if (!nxBeforeClaimReady()) { text[0]=0; return -EBUSY; }
+    if (n<=0 || unsigned(n)>=size || text[n]) { text[0]=0; return n<0?n:-EOVERFLOW; }
+    return n;
+}
+
 extern "C" int nx_soc_status(char *text, unsigned size) {
     static_assert(kSmem == 0x81d00000 && kSmemSize == nx_soc::bytes, "NX729J SMEM layout");
     if (!text || size < 2) return -EINVAL;

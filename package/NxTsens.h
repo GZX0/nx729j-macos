@@ -13,6 +13,7 @@
 #include <errno.h>
 #endif
 
+#include "NxBeforeClaim.h"
 namespace nx_tsens {
 // 7/7 NX729J vendor DTBs. The three banks expose 16/16/9 named
 // thermal zones. Only read valid status registers for enabled sensors.
@@ -220,7 +221,11 @@ using Observer = int (*)(char *,unsigned,bool (*)(void));
 static int monitorStatus(char *text,unsigned size,Observer observe) {
     if (!text || size < 2) return -EINVAL;
     text[0]=0;
-    if (!observe || !passiveProfile()) return -ENOTSUP;
+    if (!observe) return -ENOTSUP;
+    if (!passiveProfile()) {
+        if (!profile()) return -ENOTSUP;
+        return nx_before_claim::run(text,size,observe);
+    }
     auto available=[]() { return !native_thermal_info[0] && !readSleeping(); };
     if (!available()) return -EBUSY;
     const int rc=observe(text,size,available);
@@ -269,7 +274,14 @@ extern "C" int nx_supply_status(char *text,unsigned size) {
 extern "C" int nx_buses_status(char *text, unsigned size) {
     if (!text || size < 2) return -EINVAL;
     text[0] = 0;
-    if (!nx_tsens::passiveProfile()) return -ENOTSUP;
+    if (!nx_tsens::passiveProfile()) {
+        if (!nx_tsens::profile()) return -ENOTSUP;
+        return nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+            return nx_pads::snapshot<nx_tsens::Region>(s,cap,[&]() {
+                return !ready() || native_thermal_info[0] || readSleeping();
+            });
+        });
+    }
     return nx_pads::snapshot<nx_tsens::Region>(text,size,[]() {
         return native_thermal_info[0] || readSleeping();
     });

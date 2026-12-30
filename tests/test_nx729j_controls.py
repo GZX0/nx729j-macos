@@ -72,6 +72,14 @@ class DesktopControls(unittest.TestCase):
     def test_scpq(self):
         self.compile_run("nx729j_scpq.cpp", cases=range(44))
 
+    def test_charge_entry(self):
+        src = (ROOT / "package/WifiProbe.cpp").read_text(encoding="utf-8")
+        start = src.index('extern "C" int nx_charge_status(')
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            (Path(folder) / "nx_charge_impl.inc").write_text(
+                src[start:src.index("\n}", start)+2], encoding="utf-8")
+            self.compile_run("nx729j_charge_entry.cpp", extra=("-I", folder))
+
     def test_ac_bridge(self):
         def function(file, name):
             src = (ROOT / "package" / file).read_text(encoding="utf-8")

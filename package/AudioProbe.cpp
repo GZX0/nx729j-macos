@@ -2080,6 +2080,7 @@ extern "C" int sheng_audio_request(uint32_t selector) {
 }
 
 #if defined(NX729J_AUDIO) && NX729J_AUDIO
+#include "NxBeforeClaim.h"
 extern "C" int nx_audio_status(char *text, unsigned size) {
     struct Window {
         Region tlmm;
@@ -2091,6 +2092,13 @@ extern "C" int nx_audio_status(char *text, unsigned size) {
             return *reinterpret_cast<const volatile uint32_t *>(tlmm.va + offset);
         }
     };
+    if (!nx_audio::profile()) {
+        return nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+            return nx_audio::observe<Window>(s,cap,[&] {
+                return !ready() || native_audio_stats[0] || native_mic_stats[0] || gAudioStorage;
+            });
+        });
+    }
     return nx_audio::status<Window>(text, size, []() -> bool {
         return native_audio_stats[0] || native_mic_stats[0] || gAudioStorage;
     });

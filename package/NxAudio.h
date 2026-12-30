@@ -45,12 +45,8 @@ static bool profile() {
     return true;
 }
 
-template<class Window>
-int status(char *text, unsigned size, bool (*busy)()) {
-    if (!text || !size) return -EINVAL;
-    text[0] = 0;
-    if (!busy || size < 2) return -EINVAL;
-    if (!profile()) return -ENOTSUP;
+template<class Window,class Busy>
+static int observe(char *text, unsigned size, Busy busy) {
     if (busy()) return -EBUSY;
     Window win[count];
     for (unsigned i = 0; i < count; ++i) {
@@ -98,5 +94,13 @@ int status(char *text, unsigned size, bool (*busy)()) {
         level[0], level[1], level[2], level[3], level[4]);
     if (n <= 0 || unsigned(n) >= size) { text[0] = 0; return -EOVERFLOW; }
     return n;
+}
+template<class Window>
+int status(char *text, unsigned size, bool (*busy)()) {
+    if (!text || !size) return -EINVAL;
+    text[0] = 0;
+    if (!busy || size < 2) return -EINVAL;
+    if (!profile()) return -ENOTSUP;
+    return observe<Window>(text,size,busy);
 }
 } // namespace nx_audio

@@ -63,3 +63,9 @@ extern "C" int nx_supply_observe(char *text,unsigned size,bool (*awake)(void)) {
         return nx_scpq::supply(arb,read,ready);
     });
 }
+// This one-shot check never feeds nxInputCache or publishes an AC change.
+extern "C" int nx_scpq_before_claim(char *text,unsigned size,bool (*awake)(void)) {
+    return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {
+        return nx_scpq::observe(arb,read,ready,nullptr);
+    });
+}

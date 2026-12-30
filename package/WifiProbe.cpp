@@ -2511,6 +2511,8 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     return nx_port_live::format(text, capacity, port, snprintf);
 }
 
+#include "NxBeforeClaim.h"
+extern "C" int nx_scpq_before_claim(char *,unsigned,bool (*)(void));
 static nx_scpq::InputCache nxInputCache{};
 extern "C" int nx_battery_ac_cached(void) __attribute__((weak_import));
 extern "C" int nx_power_input_cached(void) {
@@ -2523,6 +2525,10 @@ extern "C" int nx_power_input_cached(void) {
 // Use only the same EE0 observer aperture as the Type-C reader, after
 // Wi-Fi and touch initialization. The charger remains firmware-owned.
 extern "C" int nx_charge_status(char *text, unsigned capacity) {
+    // A manual observation must not invalidate or publish a power source
+    // owned by another profile, even on rejection or a lost lease.
+    if (nx_online::selected())
+        return nx_before_claim::run(text,capacity,nx_scpq_before_claim);
     nxInputCache.clear();
     if (!text || capacity < 2) return -EINVAL;
     text[0] = 0;

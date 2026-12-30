@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -42,10 +43,23 @@ int main() {
     }
 }
 """, encoding="utf-8")
-            for file in [ROOT / "tests/nx729j_audio.cpp", ROOT / "tests/nx729j_wcd.cpp", source]:
+            reader = src.index('extern "C" int nx_audio_status(')
+            (Path(folder) / "audio_reader.inc").write_text(
+                src[reader:src.index("\n}", reader)+2], encoding="utf-8")
+            for file in [ROOT / "tests/nx729j_audio.cpp", ROOT / "tests/nx729j_wcd.cpp", source,
+                         ROOT / "tests/nx729j_audio_before_claim.cpp"]:
                 exe = Path(folder) / (file.stem + (".exe" if os.name == "nt" else ""))
-                subprocess.run([*flags, file, "-o", exe], **opts)
+                subprocess.run([*flags, "-I", folder, file, "-o", exe], **opts)
                 lines = subprocess.check_output([exe], timeout=10, cwd=folder).splitlines()
+                if os.name == "nt":
+                    for attempt in range(10):
+                        try:
+                            exe.unlink()
+                            break
+                        except PermissionError:
+                            if attempt == 9:
+                                raise
+                            time.sleep(0.1)
                 if file.name == "nx729j_audio.cpp":
                     self.assertEqual(len(lines), 10)
                     parse = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["hardware_report"]

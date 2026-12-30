@@ -5,7 +5,8 @@
 #include "../package/ThermalProbe.h"
 
 static volatile uint32_t native_thermal_info[9];
-static bool asleep, badProfile;
+static bool asleep, badProfile, online, granted;
+static unsigned attempts;
 static unsigned badBusArg;
 static bool readSleeping() { return asleep; }
 static bool PE_parse_boot_arg_str(const char *key, char *dst, int n) {
@@ -17,6 +18,7 @@ static bool PE_parse_boot_arg_str(const char *key, char *dst, int n) {
         if (badBusArg==(dsp?3u:4u)) v="2";
         if (badBusArg==(dsp?5u:6u)) v="00";
     }
+    if (online && !strcmp(key,"nx-co")) v="1";
     if (!strcmp(key,"buttons") || !strcmp(key,"nx-touch")) v = "2";
     if (!strcmp(key,"nx-panel")) v = "4";
     if (!strcmp(key,"wifi")) v = "5";
@@ -74,7 +76,16 @@ static void IOSleep(unsigned ms) {
     if (action == 4) regs[1].words[1] ^= 1;
     if (action == 5) regs[0].words[1] = ~0u;
 }
+#define NX_BEFORE_CLAIM_TEST 1
 #include "../package/NxTsens.h"
+static bool awakeBeforeClaim() { return granted && !asleep && !native_thermal_info[0]; }
+extern "C" int nx_adsp_before_claim(char *text, unsigned size, nx_before_claim::Reader reader) {
+    ++attempts;
+    if (!awakeBeforeClaim()) return -EBUSY;
+    const int n=reader(text,size,awakeBeforeClaim);
+    if (!awakeBeforeClaim()) { text[0]=0; return -EBUSY; }
+    return n;
+}
 
 static void reset() {
     assert(!refs && !live);
@@ -333,6 +344,23 @@ static void adcQuery() {
     }
     reset();
     assert(run()==3 && !strcmp(text,"ADC") && opened==1);
+    reset();
+    // Merely finding adsp=2 must not authorize an observer. The exact
+    // profile and a lease from the ADSP owner are separate requirements.
+    badBusArg=3;
+    assert(run()==-ENOTSUP && !attempts && !opened);
+    online=true;
+    assert(run()==-EBUSY && attempts==1 && !opened);
+    granted=true;
+    assert(run()==3 && !strcmp(text,"ADC") && attempts==2 && opened==1);
+    assert(!nx_ac_profile());
+    action=1;
+    assert(run()==-EBUSY && !*text && attempts==3 && opened==2);
+    reset(); badBusArg=3; buses=true;
+    assert(nx_buses_status(text,sizeof text)>0 && attempts==4 && opened==14 && !live && !refs);
+    reset(); badBusArg=3; buses=true; granted=false;
+    assert(nx_buses_status(text,sizeof text)==-EBUSY && !*text && !opened && attempts==5);
+    online=false;
     reset();
 }
 

@@ -41,6 +41,8 @@ static void observeAccess() {
     }
 }
 bool nxAuditAwake() { return awake; }
+static bool thermalBusy=false;
+bool nx_ac_awake() { return awake && !thermalBusy; }
 Window gSmemW, gAoss, gRsc, gMutex, gIpcc;
 QcomSmem gSmem;
 QcomSmemPartition gPart;
@@ -980,6 +982,61 @@ static void onlineDatabase(bool phone = false) {
     }
 }
 
+static unsigned beforeClaimCalls, beforeClaimFault;
+static int beforeClaimReader(char *text, unsigned size, bool (*ready)()) {
+    assert(nxAuditBusy && nxOnlineState==1 && ready());
+    ++beforeClaimCalls;
+    char temp[64];
+    assert(nx_adsp_before_claim(temp,sizeof temp,beforeClaimReader)==-EBUSY && !*temp);
+    assert(nx_ipcc_claim(1)==-EBUSY);
+    assert(nx_battery_request(1)==-EBUSY && nxOnlineState==1);
+    assert(ready());
+    if (beforeClaimFault==1) touchSeen=false;
+    if (beforeClaimFault==2) thermalBusy=true;
+    if (beforeClaimFault==3) awake=false;
+    if (beforeClaimFault==4) nxOnlineState=2;
+    assert(ready()==(beforeClaimFault==0 || beforeClaimFault>4));
+    if (beforeClaimFault==5) return -EIO;
+    if (beforeClaimFault==6) return int(size);
+    if (beforeClaimFault==7) { text[1]='x'; return 1; }
+    return snprintf(text,size,"cached");
+}
+static void beforeClaimTests() {
+    char text[64];
+    const auto run=[&]() {
+        memset(text,'x',sizeof text);
+        return nx_adsp_before_claim(text,sizeof text,beforeClaimReader);
+    };
+    assert(!nxAuditBusy && nxOnlineState==1 && !nxIpccTrial && !nxIpccAttached);
+    assert(nx_adsp_before_claim(nullptr,0,beforeClaimReader)==-EINVAL);
+    assert(nx_adsp_before_claim(text,sizeof text,nullptr)==-EINVAL);
+    const unsigned refused[]={0,2,3,4};
+    for (unsigned state:refused) {
+        nxOnlineState=state;
+        assert(run()==-EBUSY && !*text && !nxAuditBusy);
+    }
+    nxOnlineState=1;
+    nxIpccTrial=2; assert(run()==-EBUSY); nxIpccTrial=0;
+    nxIpccAttached=true; assert(run()==-EBUSY); nxIpccAttached=false;
+    nxWdogAttached=true; assert(run()==-EBUSY); nxWdogAttached=false;
+    nxRscAttached=true; assert(run()==-EBUSY); nxRscAttached=false;
+    native_adsp_stats[0]=-5; assert(run()==-EBUSY); native_adsp_stats[0]=0;
+    blocked=true; assert(run()==-EBUSY); blocked=false;
+    thermalBusy=true; assert(run()==-EBUSY); thermalBusy=false;
+    assert(!beforeClaimCalls && !nxAuditBusy);
+    if (!nx_online::digit("nx-panel",4)) {
+        assert(run()==-EBUSY && !beforeClaimCalls && !nxAuditBusy);
+        return;
+    }
+    for (beforeClaimFault=1;beforeClaimFault<=7;++beforeClaimFault) {
+        assert(run()==(beforeClaimFault<5?-EBUSY:beforeClaimFault==5?-EIO:-EOVERFLOW));
+        assert(!*text && !nxAuditBusy);
+        nxOnlineState=1; thermalBusy=false; awake=touchSeen=true;
+    }
+    beforeClaimFault=0;
+    assert(run()==6 && !strcmp(text,"cached") && beforeClaimCalls==8);
+    assert(!nxAuditBusy && !nxIpccTrial && !maps && !threads && !claims);
+}
 static void socTests() {
     char report[192];
     const unsigned irq=auditCalls, pins=pdcReads, beforeRsc=auditReads;
@@ -1784,6 +1841,7 @@ static void onlineProfile() {
     assert(nx_battery_request(0) == 1 && !claims && !routers);
     auditTests();
     interruptedAudit();
+    beforeClaimTests();
     socTests();
     standaloneMailbox();
     touchSeen = false;

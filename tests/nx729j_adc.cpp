@@ -198,6 +198,12 @@ static void bridge() {
     assert(nx_supply_observe(out,sizeof out,[](){return awake;})>0);
     assert(!strcmp(out,"USBSUPPLY st=-2 page=701 reg=00 applied=0") && opened==3 && !active && !b.calls);
     opened=0;
+    assert(nx_scpq_before_claim(out,sizeof out,[](){return awake;})>0);
+    assert(opened==3 && !active && !b.calls);
+    awake=false; opened=0;
+    assert(nx_scpq_before_claim(out,sizeof out,[](){return awake;})==-EBUSY && !*out && !opened);
+    awake=true;
+    opened=0;
     assert(nx_alarm_observe(out,sizeof out,[](){return awake;})>0);
     assert(!strcmp(out,"PMALARM page=10a st=-2 page=70a st=-2 page=70c st=-2 applied=0"));
     assert(opened==3 && !active && !b.calls);
