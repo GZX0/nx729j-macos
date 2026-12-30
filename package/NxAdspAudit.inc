@@ -151,4 +151,8 @@ static int nxAuditStatus(char *text, unsigned size, bool pdcOnly) {
 }
 
 extern "C" int nx_adsp_status(char *text, unsigned size) { return nxAuditStatus(text, size, false); }
-extern "C" int nx_pdc_status(char *text, unsigned size) { return nxAuditStatus(text, size, true); }
+static int nxDirectStatus(char *, unsigned);
+extern "C" int nx_pdc_status(char *text, unsigned size) {
+    if (__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE) == 4) return nxDirectStatus(text, size);
+    return nxAuditStatus(text, size, true);
+}

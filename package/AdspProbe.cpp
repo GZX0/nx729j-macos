@@ -29,6 +29,7 @@
 #include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxAdspActivity.h"
 #include "NxSocInfo.h"
 #include "NxPdc3.h"
 #include "NxAdspOnline.h"
@@ -46,6 +47,7 @@ extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *);
 extern "C" int nx_battery_request(int);
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
+extern "C" int nx_pdc_pin(int);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -242,6 +244,7 @@ void wake(uint32_t bits) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // ---- NX729J watchdog route, thread context only ----
 // Never reprogram a PDC trigger or clear a pending edge to pass admission.
+// The independent, masked pin experiment cannot return to this start path.
 // Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
 struct NxPdcSample {
     nx_adsp::Pdc6 pin{};
@@ -1392,7 +1395,59 @@ int openFirmware(Image &dtb, Image &adsp, char *path, size_t size, const char *c
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxPreflight(bool active);
 bool nxCanLoad();
+// Preserve a private baseline across the firmware reads and the entire
+// pre-PAS sequence. Absence of activity is never a grant of ownership.
+static NxAdspActivity nxBeforeLoad;
+static QcomSmemPartition nxLoadPartition;
+static bool nxSamePartition(const QcomSmemPartition &a, const QcomSmemPartition &b) {
+    return a.host0 == b.host0 && a.host1 == b.host1 && a.offset == b.offset &&
+           a.size == b.size && a.cacheline == b.cacheline;
+}
+// Unlike normal post-reset negotiation, a peer changing its layout or
+// restart flags before PAS is evidence against taking over the channel.
+struct NxSilentPeer {
+    uint32_t input=0, bytes=0, features=0, counts=0, flags=0, slave=0;
+    int slot=-1;
+    bool same(const NxSilentPeer &x) const {
+        return input==x.input && bytes==x.bytes && features==x.features &&
+               counts==x.counts && flags==x.flags && slot==x.slot && slave==x.slave;
+    }
+    bool observe(const QcomSmem &s, const QcomSmemPartition &p) {
+        *this={};
+        for (unsigned pass=0;pass<2;++pass) {
+            NxSilentPeer x{};
+            const int rc=qcom_smem_find(&s,&p,kItemIn,&x.input,&x.bytes);
+            if (rc!=QcomSmemMissing) {
+                if (rc || (x.input&3u) || x.bytes<QCOM_SMP2P_ITEM_BYTES) return false;
+                QcomSmp2p view{};
+                view.in=reinterpret_cast<volatile uint32_t *>(s.base+x.input);
+                if (qcom_smp2p_check_in(view.in,0,kRemotePid)) return false;
+                x.features=view.in[1];
+                x.counts=view.in[3];
+                x.flags=view.in[4];
+                x.slot=qcom_smp2p_unique_in(view.in,"slave-kernel",x.counts);
+                if (x.slot<0 || x.flags==UINT32_MAX) return false;
+                x.slave=qcom_smp2p_in_value(&view,x.slot);
+            }
+            if (pass && !same(x)) return false;
+            *this=x;
+        }
+        return true;
+    }
+};
+static NxSilentPeer nxLoadPeer;
+static bool nxLoadBaseline(const QcomSmem &s) {
+    nxBeforeLoad={};
+    return !qcom_smem_partition(&s,QCOM_SMEM_HOST_APPS,kRemotePid,&nxLoadPartition) &&
+           !nx_adsp_activity_sample(&s,&nxLoadPartition,&nxBeforeLoad) &&
+           nxLoadPeer.observe(s,nxLoadPartition);
+}
 bool nxPrepareStart() {
+    // A deferred launch already has a sample from before the WLAN handoff.
+    if (!nxRscHandoff.version && !nxLoadBaseline(gSmem)) {
+        fail(StSmp2p, QcomSmemCorrupt);
+        return false;
+    }
     __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
     if (!nxPreflight(true)) return false;
     // UFS readiness can take seconds. Refresh SMEM and the RSC immediately
@@ -1414,19 +1469,25 @@ bool nxCanLoad() {
     // negotiate or acknowledge SMP2P here. Only an absent item or a valid
     // slave-kernel at zero is consistent with this DSP still being down.
     if (gSlave) {fail(StSmp2p, -114); return false;}
-    bool missing = false;
-    QcomSmp2p view = {};
-    view.in = reinterpret_cast<volatile uint32_t *>(item(kItemIn, nullptr, &missing));
-    if (missing && !gP2p.in) return true;
-    if (!view.in || (gP2p.in && gP2p.in != view.in) || qcom_smp2p_check_in(view.in, 0, kRemotePid)) {
+    NxAdspActivity current{};
+    QcomSmemPartition live{};
+    if (qcom_smem_partition(&gSmem, QCOM_SMEM_HOST_APPS, kRemotePid, &live) ||
+        !nxSamePartition(live, nxLoadPartition) || !nxSamePartition(live, gPart) ||
+        nx_adsp_activity_sample(&gSmem, &live, &current)) {
         fail(StSmp2p, QcomSmemCorrupt);
         return false;
     }
-    const int index = qcom_smp2p_find_in(&view, "slave-kernel");
-    if (index < 0) {fail(StSmp2p, QcomSmemCorrupt); return false;}
-    const uint32_t value = qcom_smp2p_in_value(&view, index);
-    native_adsp_stats[3] = int32_t(value);
-    if (value) {fail(StSmp2p, -114); return false;}
+    const int motion = nx_adsp_activity_compare(&nxBeforeLoad, &current);
+    if (motion) {fail(StSmp2p, motion > 0 ? -114 : int(QcomSmemCorrupt)); return false;}
+    NxSilentPeer peer{};
+    if (!peer.observe(gSmem,live) ||
+        (gP2p.in && (!peer.input || gP2p.in!=reinterpret_cast<volatile uint32_t *>(gSmem.base+peer.input)))) {
+        fail(StSmp2p, QcomSmemCorrupt);
+        return false;
+    }
+    native_adsp_stats[3] = peer.input ? int32_t(peer.slave) : -1;
+    if (peer.slave || nxLoadPeer.slave) {fail(StSmp2p, -114); return false;}
+    if (!peer.same(nxLoadPeer)) {fail(StSmp2p, QcomSmemCorrupt); return false;}
     return true;
 }
 
@@ -2128,6 +2189,8 @@ extern "C" int nx_ipcc_claim(int request) {
 // parent is retained; this experiment deliberately blocks DSP start until
 // reboot even if the SPI bit moves. A matching change cannot prove ownership.
 static unsigned nxParentTrial;
+static uint32_t nxParentBank;
+static nx_adsp::IrqSurvey nxParentLines;
 extern "C" int nx_pdc_parent(int request) {
     using Pin = nx_adsp::Pdc6;
     if (!request) return int(__atomic_load_n(&nxParentTrial, __ATOMIC_ACQUIRE));
@@ -2185,8 +2248,13 @@ extern "C" int nx_pdc_parent(int request) {
     if (const int rc = armcpu_nx_adsp_reserve(Pin::intid, nxWatchdogIrq)) return finish(4, rc);
     nxWdogAttached = true;
     if (!sample(true) || !sample(true)) return finish(4, -EIO);
+    nxParentBank = bank;
+    nxParentLines = initial;
+    nxParentLines.flags[2] |= nx_adsp::IrqSurvey::Registered | nx_adsp::IrqSurvey::Edge;
     return finish(after == UINT32_MAX ? 2u : 3u, 0);
 }
+
+#include "NxPdcDirect.inc"
 
 extern "C" int nx_battery_request(int start) {
     if (!start) return int(__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE));
@@ -2231,6 +2299,21 @@ extern "C" int nx_battery_request(int start) {
         return mailbox ? mailbox : -EBUSY;
     }
     if (!nxAuditAwake() || !nx_touch_supply_ready()) {
+        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        return -EBUSY;
+    }
+    // Detect a nonzero or malformed peer before consuming WLAN's one
+    // handoff. Preserve this baseline for the worker's pre-write checks.
+    {
+        NxDirectWindow memory{};
+        if (!mapWindow(memory.w,kSmem,kSmemSize,kIOMapInhibitCache|kIOMapReadOnly) ||
+            !memory.w.map || memory.w.map->getLength()!=kSmemSize || !nxAuditStillReady(2) ||
+            !nxLoadBaseline({memory.w.va,uint32_t(kSmemSize)}) || nxLoadPeer.slave) {
+            __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+            return -EBUSY;
+        }
+    }
+    if (!nxAuditStillReady(2)) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return -EBUSY;
     }

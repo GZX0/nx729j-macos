@@ -89,6 +89,20 @@ int qcom_smp2p_find_in(const QcomSmp2p *s, const char *name)
 
 uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index) {return s->in[W_ENTRY(index) + 4];}
 
+int qcom_smp2p_unique_in(const volatile uint32_t *in, const char *name, uint32_t counts)
+{
+    const unsigned valid = counts >> 16;
+    if (!in || !name || valid > (counts & 0xffff) || (counts & 0xffff) > QCOM_SMP2P_MAX_ENTRIES ||
+        in[W_COUNTS] != counts) return -1;
+    int slot = -1;
+    for (unsigned i = 0; i < valid; ++i) {
+        if (!same_name(&in[W_ENTRY(i)], name)) continue;
+        if (slot >= 0) return -1;
+        slot = (int)i;
+    }
+    return in[W_COUNTS] == counts ? slot : -1;
+}
+
 static int negotiate(QcomSmp2p *s)
 {
     int ring = 0;

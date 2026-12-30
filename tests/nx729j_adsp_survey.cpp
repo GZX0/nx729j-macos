@@ -11,6 +11,7 @@
 #include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxAdspActivity.h"
 #include "NxBatteryState.h"
 #include "NxSocInfo.h"
 #include "NxPdc3.h"
@@ -55,6 +56,9 @@ char logLine[160];
 static bool requestDuringRead;
 static uint32_t auditRsc[0x2000 / 4];
 static uint32_t pdcVer, pdcCfg, pdcBank;
+static uint32_t irqParam, otherSpi;
+static unsigned pinWrites, pinFault;
+static bool pinMap;
 static uint32_t spiCfg, spiReads, spiChange;
 static unsigned pdcReads, flipAt;
 static unsigned auditCalls, auditReads, irqFault, irqConflict, changedAt;
@@ -84,7 +88,12 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route)
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
     const bool claim = &w == &gIpcc && base == kIpcc && size == 0x1000;
-    assert(flags == (claim ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
+    const bool pin=base==0xb220000 && size==0x2000 && flags==kIOMapInhibitCache;
+    if (pin) {
+        assert(nxWdogAttached && nxIpccAttached && nx_battery_request(0)==4);
+        pinMap=true;
+    }
+    assert(flags == (claim || pin ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
     if (++maps == failAt) return false;
     if (claim) w.va = reinterpret_cast<uint8_t *>(&ipccConfig);
     else if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
@@ -117,6 +126,10 @@ uint32_t rd(const Window &w, uint64_t at) {
         return ipccConfig ^ (++mailboxReads == mailboxChange ? 2u : 0u);
     }
     if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
+        if (at!=0x3c) {
+            assert(nxWdogAttached && (at==4 || at==0x1c || at==0x40 || at==0x44 || at==0x4c || at==0x58));
+            return at==4 ? otherSpi : UINT32_MAX;
+        }
         assert(at==0x3c && pdcVer==0x30000);
         return spiCfg ^ (++spiReads==spiChange ? 0x80000000u : 0u);
     }
@@ -128,6 +141,7 @@ uint32_t rd(const Window &w, uint64_t at) {
         return smem[at/4] ^ (at/4==changeWord && socReads>=changeAt ? 1u : 0u);
     }
     if (w.va == reinterpret_cast<uint8_t *>(&pdcVer)) {
+        if (at==0x100c) {assert(nxWdogAttached); return irqParam;}
         assert(at == 0x1000 || at == 0x128 || (pdcVer < 0x30200 && at == 0x10));
         const uint32_t word = at == 0x1000 ? pdcVer : at == 0x128 ? pdcCfg : pdcBank;
         return word ^ (++pdcReads == flipAt ? 1u : 0u);
@@ -230,6 +244,7 @@ static bool blocked;
 bool nxBlocked() { return blocked; }
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
+extern "C" int nx_pdc_pin(int);
 void nxWatchdogIrq(void *) { abort(); }
 void ipccIrq(void *) { abort(); }
 int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
@@ -259,6 +274,20 @@ int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
     return refuseReserve ? -EBUSY : 0;
 }
 void wr(const Window &w, uint64_t off, uint32_t value) {
+    if (w.va==reinterpret_cast<uint8_t *>(&pdcVer)) {
+        assert(pinMap && ++pinWrites==1 && off==0x128 && value==6 && pdcCfg==4);
+        assert(nx_pdc_pin(0)==1 && nx_pdc_pin(1)==-EBUSY);
+        assert(awake && touchSeen && !pdcBank && spiCfg==UINT32_MAX && nx_battery_request(0)==4);
+        if (pinFault!=1) pdcCfg=value;
+        if (pinFault==2) parentFault=3;
+        if (pinFault==3) pdcBank=1;
+        if (pinFault==4) spiCfg^=64;
+        if (pinFault==5) ipccConfig^=1;
+        if (pinFault==6) awake=false;
+        if (pinFault==7) otherSpi=0x55;
+        if (pinFault==8) smem[4096/4+12+9]=kReady;
+        return;
+    }
     assert(&w==&gIpcc && w.va==reinterpret_cast<uint8_t *>(&ipccConfig));
     assert(nxIpccAttached && !pendingOnReserve && reservations==1 && nx_ipcc_claim(0)==1);
     assert(off==QCOM_IPCC_CONFIG && (ipccConfig&1) && value==(ipccConfig&~1u));
@@ -753,11 +782,12 @@ void delayedDoorbells() {
     blocked = nxSmp2pPaused = false;
     gSlave = 0;
     // Absence is distinct from a malformed or truncated inherited item.
-    for (unsigned fault = 0; fault < 11; ++fault) {
+    for (unsigned fault = 0; fault < 16; ++fault) {
         checkFixture();
         gP2p = {};
         *remoteValue = 0;
         if (fault == 1) smem[part + 3] = 32; // absent
+        assert(nxLoadBaseline(gSmem));
         if (fault == 2) smem[part + 9] -= 4;
         if (fault == 3) smem[part + 12] = 0; // magic
         if (fault == 4) smem[part + 12 + 2] = 0; // wrong peer
@@ -767,15 +797,40 @@ void delayedDoorbells() {
         if (fault == 8) *remoteValue = UINT32_MAX;
         if (fault == 9) *remoteValue = kFatal;
         if (fault == 10) *remoteValue = kHandover;
+        if (fault == 11) smem[part+12+4]^=1; // SSR changed
+        if (fault == 12) smem[part+12+1]^=256;
+        if (fault == 13) smem[part+3]=32; // present, then disappeared
+        if (fault == 14) {
+            smem[part+12+3]+=1u<<16;
+            memcpy(&smem[part+22],&smem[part+17],20);
+            smem[part+26]=kReady;
+            NxSilentPeer peer{};
+            assert(!peer.observe(gSmem,gPart));
+        }
+        if (fault == 15) smem[toc+12]=16;
         static uint32_t before[kSmemSize / 4];
         memcpy(before, smem, sizeof smem);
         assert(nxCanLoad() == (fault < 2));
         if (fault >= 2) {
             assert(native_adsp_stats[0] == -StSmp2p);
-            assert(native_adsp_stats[1] == (fault < 8 ? int(QcomSmemCorrupt) : -114));
+            assert(native_adsp_stats[1] == (fault < 8 || fault>10 ? int(QcomSmemCorrupt) : -114));
         }
         assert(!gP2p.in && !gP2p.negotiated && !memcmp(before, smem, sizeof smem));
     }
+    // A moving Q6 timestamp supersedes slave-kernel==0 even when the
+    // average load is zero. A malformed record must fail independently.
+    checkFixture();
+    *remoteValue=0;
+    const unsigned itemAt=part+smem[part+3]/4;
+    smem[part+3]+=32;
+    smem[itemAt]=0xa5a5|(634u<<16);
+    smem[itemAt+1]=16;
+    smem[itemAt+4]=0x10100001;
+    assert(nxLoadBaseline(gSmem) && nxCanLoad());
+    ++smem[itemAt+6];
+    assert(!nxCanLoad() && native_adsp_stats[0]==-StSmp2p && native_adsp_stats[1]==-114);
+    smem[itemAt+4]=0;
+    assert(!nxCanLoad() && native_adsp_stats[1]==QcomSmemCorrupt);
 }
 
 void activeProfile() {
@@ -1105,6 +1160,11 @@ static void standaloneMailbox() {
         nxIpccTrialMode=UINT32_MAX;
         nxIpccAttached=pendingOnReserve=refuseReserve=staleConfig=false;
         parentFault=parentRequests=nxParentTrial=spiChange=0;
+        pinMap=nxPinVeto=false;
+        pinWrites=nxPinTrial=pinFault=0;
+        nxPinPrevious={};
+        irqParam=0x602f;
+        otherSpi=UINT32_MAX;
         nxWdogAttached=false;
         failAt=irqConflict=mailboxChange=mailboxReads=configWrites=reservations=0;
         maps=releases=0;
@@ -1207,6 +1267,108 @@ static void standaloneMailbox() {
         assert(nx_pdc_parent(1)==-EBUSY && !nx_pdc_parent(0) && !nxAuditBusy);
         assert(nx_battery_request(0)==1 && !parentRequests && !nxWdogAttached && !configWrites);
     }
+    assert(!nx_pdc_pin(0) && nx_pdc_pin(1)==-EBUSY && nx_pdc_pin(2)==-EINVAL);
+    const auto masked=[&]() {
+        init(1);
+        fixture();
+        smem[part+12+9]=0;
+        now=1000000;
+        assert(!nx_ipcc_claim(1) && !nx_pdc_parent(1) && nx_pdc_parent(0)==2);
+        assert(!nx_pdc_pin(0) && nx_pdc_pin(1)==-ENOTSUP && !pinMap);
+    };
+    for (unsigned i=0;i<=8;++i) {
+        masked();
+        pinFault=i;
+        assert(nx_pdc_status(report,sizeof report)>0 && !pinMap);
+        assert(!strcmp(report,"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                             "direct=1 spi_ones=7/7 smem=0 change=0 slave=zero veto=0 applied=0"));
+        assert(nx_pdc_pin(1)==-EAGAIN && !pinMap);
+        now+=500000000;
+        assert(nx_pdc_pin(1)==(i?-EIO:0));
+        awake=true;
+        assert(nx_pdc_pin(0)==(i?3:2) && pinWrites==1 && nx_pdc_pin(1)==-EALREADY);
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY && !nxAuditBusy);
+        assert(!claims && !threads && !routers && !tcsReads && maps==releases+1);
+        if (!i) assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"type_bits=6"));
+    }
+    for (unsigned i=0;i<20;++i) {
+        masked();
+        if (i==0) irqParam=0;
+        if (i==1) irqParam=UINT32_MAX;
+        if (i==2) irqParam=0x602e;
+        if (i==3) irqParam=0x8906;
+        if (i==4) smem[part+12+9]=kReady;
+        if (i==5) irqParam=0x5f30;
+        if (i==6) smem[part+3]=32;
+        assert(nx_pdc_status(report,sizeof report)>0);
+        now+=1000000000;
+        if (i==6) {assert(strstr(report,"slave=absent")); now+=30000000000ull;}
+        if (i==7) smem[part+12+9]=kHandover;
+        if (i==8) irqParam=0x612e;
+        if (i==9) pdcBank=1;
+        if (i==10) pendingOnReserve=true;
+        if (i==11) pdcCfg=6;
+        if (i==12) otherSpi=0;
+        if (i==13) ipccConfig^=2;
+        if (i==14) parentFault=3;
+        if (i==15) failAt=maps+2;
+        if (i==16) smem[part+8]=0;
+        if (i==17) nxParentLines.routes[2]^=1;
+        if (i==18) touchSeen=false;
+        if (i==19) smem[toc+2]=0;
+        assert(nx_pdc_pin(1)<0 && !pinWrites && !nx_pdc_pin(0) && !nxAuditBusy);
+        touchSeen=true;
+        assert(nx_battery_request(0)==4 && !claims && !threads && !routers);
+    }
+    masked();
+    const unsigned slot=part+smem[part+3]/4;
+    smem[part+3]+=48;
+    smem[slot]=0xa5a5|(606u<<16);
+    smem[slot+1]=32;
+    otherSpi=0x40;
+    assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"spi_ones=6/7 smem=1 change=0"));
+    ++smem[slot+5];
+    now+=1000000000;
+    assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"change=1 slave=zero veto=1"));
+    now+=1000000000;
+    assert(nx_pdc_pin(1)==-ENOTSUP && !pinMap && !pinWrites);
+    masked();
+    assert(nx_pdc_status(report,sizeof report)>0);
+    failAt=maps+3;
+    assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+    now+=1000000000;
+    assert(nx_pdc_pin(1)==-ENOTSUP && !pinWrites);
+    // A torn sample, unexpected type, or a peer restart cannot be
+    // forgotten by reading a later, apparently idle snapshot.
+    for (unsigned i=0;i<4;++i) {
+        masked();
+        assert(nx_pdc_status(report,sizeof report)>0);
+        if (i==0) {
+            spiChange=spiReads+2;
+            assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+        } else {
+            if (i==1) pdcCfg=6;
+            if (i==2) smem[part+12+4]^=1;
+            if (i==3) smem[part+12+3]+=1u<<16;
+            assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"veto=1"));
+            pdcCfg=4;
+        }
+        assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"veto=1"));
+        now+=1000000000;
+        assert(nx_pdc_pin(1)==-ENOTSUP && !pinWrites && !pinMap);
+    }
+    // Interrupt the final recheck immediately before the only store.
+    // Two passes perform 2 * 3 PDC reads, plus the last three.
+    for (unsigned pos=7;pos<=9;++pos) {
+        masked();
+        assert(nx_pdc_status(report,sizeof report)>0);
+        now+=1000000000;
+        flipAt=pdcReads+pos;
+        assert(nx_pdc_pin(1)==-EBUSY && !pinWrites && nxPinVeto);
+        flipAt=0;
+    }
+    fixture();
+    now=0;
     init(0);
     spiCfg=0;
 }
@@ -1364,12 +1526,20 @@ static void onlineProfile() {
     assert(nx_battery_request(1)==-EBUSY && !claims && nx_battery_request(0)==1 && maps==releases);
     maps=releases=0;
     ipccConfig=0x21;
+    fixture();
+    assert(nx_battery_request(1)==-EBUSY && !claims && !threads && !routers);
+    smem[part+12+9]=0;
+    smem[part+12+5]=0;
+    assert(nx_battery_request(1)==-EBUSY && !claims && maps==releases);
+    fixture();
+    smem[part+12+9]=0;
+    maps=releases=0;
     claimResult = -EBUSY;
     assert(nx_battery_request(1) == -EBUSY && claims == 1 && !threads && !routers);
     assert(nxIpccInherited==UINT32_MAX && ipccConfig==0x21);
-    assert(nx_battery_request(0) == 1 && releases == 3);
+    assert(nx_battery_request(0) == 1 && releases == 4);
     claimResult = 0;
-    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 6);
+    assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 8);
     assert(nxIpccInherited==0x21 && ipccConfig==0x21);
     assert(nxRscHandoff.version == 0x30000 && nxRscHandoff.irqEnable == 1 &&
            nxRscHandoff.wait0 == 1 && nxRscHandoff.wait2 == 7);
@@ -1383,6 +1553,9 @@ static void onlineProfile() {
     assert(nx_battery_request(1) == -ENOMEM && nx_battery_request(0) == 4);
     assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 3);
     online = rejectThread = false;
+    fixture();
+    nxRscHandoff={};
+    nxBeforeLoad={};
     gClientLock = nullptr;
     nxOnlineState = 0;
 }

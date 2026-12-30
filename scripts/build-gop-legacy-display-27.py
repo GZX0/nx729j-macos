@@ -1217,6 +1217,7 @@ if MACOS:
                                         'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc', 'NxSensorRequest.h',
                                         'NxUcsi.h', 'NxUcsiBridge.inc', 'NxUsbInput.h', 'NxAdspWatchdog.h',
                                         'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc', 'NxPdc3.h', 'NxSocInfo.h',
+                                        'NxAdspActivity.h', 'NxPdcDirect.inc',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]

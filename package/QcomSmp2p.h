@@ -38,6 +38,8 @@ uint32_t qcom_smp2p_out_value(const QcomSmp2p *s, int index);
 int qcom_smp2p_check_in(const volatile uint32_t *in, uint16_t local_pid, uint16_t remote_pid);
 /* Index of the named inbound entry, -1 when the remote has not added it. */
 int qcom_smp2p_find_in(const QcomSmp2p *s, const char *name);
+/* For passive ownership checks, reject ambiguous names and count changes. */
+int qcom_smp2p_unique_in(const volatile uint32_t *in, const char *name, uint32_t counts);
 uint32_t qcom_smp2p_in_value(const QcomSmp2p *s, int index);
 
 /* Called on every doorbell from the remote. Agrees on the features once, answers a restart with the restart ack flag, and reports the

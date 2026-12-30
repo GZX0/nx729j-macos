@@ -698,6 +698,29 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](bad, "pdc-parent")
 
+    def test_masked_direct_pin(self):
+        self.assertNotIn("nxpdc_pin", live["HARDWARE_QUERIES"]["snapshot"])
+        for i, label in enumerate(("idle", "testing", "type_verified_masked", "uncertain")):
+            self.check_cache("pdc-pin", "/usr/sbin/sysctl -n kern.nxpdc_pin", str(i).encode(),
+                             f"pdc_pin={i} result={label}")
+        for data in (b"", b"4", b"02", b"1 2", b"1\n1"):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](data, "pdc-pin")
+        sample = (b"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 direct=1 "
+                  b"spi_ones=7/7 smem=5 change=0 slave=zero veto=0 applied=0")
+        for row in (sample, sample.replace(b"type_bits=4", b"type_bits=6"),
+                    sample.replace(b"change=0", b"change=4").replace(b"veto=0", b"veto=1"),
+                    sample.replace(b"spis=47 gpios=96 direct=1", b"spis=255 gpios=255 direct=0")):
+            self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", row, row.decode())
+        for old, new in ((b"masked=1", b"masked=0"), (b"enable_bit=0", b"enable_bit=1"),
+                         (b"wdog=71", b"wdog=75"), (b"spis=47", b"spis=6"),
+                         (b"gpios=96", b"gpios=256"), (b"ones=7", b"ones=0"),
+                         (b"change=0", b"change=-1"), (b"change=0", b"change=4"),
+                         (b"change=0", b"change=2 veto=1"), (b"zero", b"busy"),
+                         (b"applied=0", b"applied=1")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](sample.replace(old, new), "pdc")
+
     def test_adsp_ipcc_config_is_not_a_received_id(self):
         for mode in (b"explicit", b"read", b"na"):
             row = self.irq + self.drv2.replace(b" applied", b" ipcc_ack=" + mode + b" applied")

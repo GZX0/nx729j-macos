@@ -15,6 +15,16 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 
 @unittest.skipUnless(CXX, "a C++17 compiler is required for ADSP tests")
 class Adsp(unittest.TestCase):
+    def test_activity(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            compiler = [CXX, "cc"] if Path(CXX).stem == "zig" else [CXX]
+            exe = Path(folder) / ("activity.exe" if os.name == "nt" else "activity")
+            opts = dict(check=True, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
+            subprocess.run([*compiler, "-x", "c", "-std=c11", "-O2", "-UNDEBUG", "-Wall", "-Wextra",
+                            "-Werror", "-I", PACKAGE, ROOT / "tests/nx729j_adsp_activity.c",
+                            PACKAGE / "QcomSmem.c", "-o", exe], **opts)
+            subprocess.run([exe], timeout=15, **opts)
+
     def test_partition_limits(self):
         source = (PACKAGE / "AdspFirmware.c").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:

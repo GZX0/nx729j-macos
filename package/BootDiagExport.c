@@ -1020,6 +1020,7 @@ extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 extern int nx_battery_request(int) __attribute__((weak_import));
 extern int nx_ipcc_claim(int) __attribute__((weak_import));
 extern int nx_pdc_parent(int) __attribute__((weak_import));
+extern int nx_pdc_pin(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
@@ -1039,7 +1040,7 @@ static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_start, "I", d_nx_bat_start);
 
-// Both controls are cached reads. They never implicitly chain writes.
+// IRQ controls are cached reads. They never implicitly chain writes.
 static int nx_irq_trial(void *oidp, struct sysctl_req *req, int (*action)(int), int maximum) {
   if (!action) return ENOTSUP;
   const int auth = unixnu_require_root(req);
@@ -1061,6 +1062,14 @@ static int nx_parent_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   return nx_irq_trial(oidp, req, nx_pdc_parent, 4);
 }
+static int nx_pin_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_pdc_pin, 3);
+}
+static const char d_nx_pin[] BDE_DC =
+    "NX729J masked PDC6 type trial after parent (write 1, 0 idle, 1 active, 2 verified, 3 uncertain, DSP stays blocked)";
+SYSCTL_PROC(_kern, OID_AUTO, nxpdc_pin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_pin_action, "I", d_nx_pin);
 static const char d_nx_parent[] BDE_DC =
     "NX729J masked GIC518 trial after IPCC (write 1, 0 idle, 1 active, 2 SPI all ones, 3 SPI486 changed, 4 failed; 2-4 block DSP until reboot)";
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc_parent, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

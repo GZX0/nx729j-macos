@@ -19,6 +19,7 @@ class BatterySysctl(unittest.TestCase):
         start = source.index("static int nx_battery_start SYSCTL_HANDLER_ARGS")
         self.assertIn("extern int nx_ipcc_claim(int) __attribute__((weak_import));", source[auth:start])
         self.assertIn("extern int nx_pdc_parent(int) __attribute__((weak_import));", source[auth:start])
+        self.assertIn("extern int nx_pdc_pin(int) __attribute__((weak_import));", source[auth:start])
         # Keep the real authorization checks and registrations. Weak imports
         # are optional function pointers in the harness, including on Windows.
         fragment = (source[auth:source.index("\n}", auth) + 2] + "\n"

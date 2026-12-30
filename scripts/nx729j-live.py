@@ -70,6 +70,7 @@ HARDWARE_QUERIES = {
     "adsp": "/usr/sbin/sysctl -n kern.nxadsp",
     "ipcc": "/usr/sbin/sysctl -n kern.nxipcc_claim",
     "pdc-parent": "/usr/sbin/sysctl -n kern.nxpdc_parent",
+    "pdc-pin": "/usr/sbin/sysctl -n kern.nxpdc_pin",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
@@ -1156,6 +1157,12 @@ def hardware_report(data, mode):
         state = int(data)
         names = ("idle", "testing", "spi_all_ones", "spi486_changed", "failed")
         return f"pdc_parent={state} result={names[state]}"
+    if mode == "pdc-pin":
+        if not re.fullmatch(rb"[0-3]\n?", data):
+            raise ValueError("Unexpected PDC pin result. Raw output withheld.")
+        state = int(data)
+        names = ("idle", "testing", "type_verified_masked", "uncertain")
+        return f"pdc_pin={state} result={names[state]}"
     if mode == "sensor-routes":
         error = "Unexpected ADSP FastRPC route report. Raw output withheld."
         if data in (b"rpc=uncertain applied=0", b"rpc=uncertain applied=0\n"):
@@ -1214,6 +1221,21 @@ def hardware_report(data, mode):
             raise ValueError(error)
         return data.removesuffix(b"\n").decode("ascii")
     if mode == "pdc":
+        if data.startswith(b"PDC6 masked="):
+            error = "Unexpected masked PDC6 sample. Raw output withheld."
+            masked = len(data) <= 180 and re.fullmatch(
+                rb"PDC6 masked=1 type_bits=[46] enable_bit=0 wdog=71 "
+                rb"spis=(0|[1-9][0-9]{0,2}) gpios=(0|[1-9][0-9]{0,2}) direct=([01]) "
+                rb"spi_ones=[1-7]/7 smem=([0-7]) change=(-1|[0-7]) slave=(absent|zero|busy) "
+                rb"veto=([01]) applied=0\n?", data)
+            if not masked:
+                raise ValueError(error)
+            spis, gpios, direct, smem, change = map(int, masked.groups()[:5])
+            if (max(spis, gpios) > 255 or bool(direct) != (17 < spis <= 47 and spis + gpios == 143)
+                    or (change > 0 and change & ~smem)
+                    or (masked[7] == b"0" and (change or masked[6] == b"busy"))):
+                raise ValueError(error)
+            return data.removesuffix(b"\n").decode("ascii")
         if len(data) <= 112 and re.fullmatch(
                 rb"PDC6 (?:error=(?:pdc_map|version_ones|config_ones|bank_ones|reserved) wdog=[2367]0"
                 rb"|version=30000 type_bits=[02467] enable_bit=[01] wdog=[2367]0 spi_level=na spi_error=(?:map|ones))"
