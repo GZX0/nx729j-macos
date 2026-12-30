@@ -50,6 +50,7 @@ void reset(Integration &s) {
     nxPortView={}; nxInputView={}; nxPowerView={}; nxSensorsView={};
     nxPanView={}; nxTrialView={};
     nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
+    nxPortUnsent=false;
     nxTrialPending=nxPowerPending=nxExpectedPort=0;
     opens=pass=wakes=nxGlinkState=nxUcsiState=0;
     nxPortRequestedAt=nxPortVerifiedAt=0;
@@ -106,6 +107,48 @@ static void boundaries() {
     }
 }
 
+// Interpose between the real dequeue and staged worker. No field by itself
+// (including an unchanged generation) proves it is safe to accept a new read.
+static void missedWindowFaults() {
+    for (unsigned fault=0;fault<18;++fault) {
+        Integration s(2);
+        reset(s);
+        nxGlinkState=NxActive;
+        nxBatteryLock=&guard;
+        s.notify(initialUp);
+        s.complete();
+        pump(s);
+        assert(!nx_ucsi_start(1) && nxPortPending && !s.connectorPackets);
+        tick+=1000;
+        if (fault==15) nxPortView.error=nx_ucsi::Query::Protocol;
+        if (fault==16) nxBatteryReading.phase=nx_battery::Sample::Stopped;
+        nxPortService();
+        assert(!nxPortPending && !s.connectorPackets);
+        assert(nxPortUnsent==(fault!=15 && fault!=16));
+        switch(fault) {
+            case 0: ++nxPortView.generation; break;
+            case 1: nxPortView.error=nx_ucsi::Query::Timeout; break;
+            case 2: nxSmp2pPaused=true; break;
+            case 3: gSlave=kReady|kFatal; break;
+            case 4: s.apps.version_agreed=0; break;
+            case 5: s.apps.broken=1; break;
+            case 6: nxGlinkState=NxFailed; break;
+            case 7: awake=false; break;
+            case 8: touch=false; break;
+            case 9: blocked=true; break;
+            case 10: nxPanView.waiting=true; break;
+            case 11: nxPortRequestedAt=tick+1; break;
+            case 12: tick+=Sample::refreshMs; break;
+            case 13: nxBatteryInterrupted(); break;
+            case 14: nxStagedAbort(); break;
+            case 17: nxExpectedPort=0; break;
+        }
+        nxStagedProgress(tick);
+        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && !nxPortUnsent);
+        assert(!s.connectorPackets && !nxPortPending && !s.powerReads && !s.enables);
+    }
+}
+
 static void connector() {
     for (unsigned fault=0;fault<5;++fault) {
         Integration s(2);
@@ -133,7 +176,14 @@ static void connector() {
         if (fault==1) tick+=1000;
         if (fault==2) nxStagedAbort();
         pump(s);
-        if (fault==1 || fault==2) {
+        if (fault==1) {
+            assert(nx_ucsi_start(0)==1 && !s.connectorPackets && !nxPortPending && !nxPortUnsent);
+            pump(s);
+            assert(nx_ucsi_start(0)==1 && !s.connectorPackets && !nxPortView.generation);
+            assert(!nx_ucsi_start(1) && nx_ucsi_start(1)==-EBUSY);
+            pump(s);
+        }
+        if (fault==2) {
             assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && !s.connectorPackets);
             continue;
         }
@@ -164,7 +214,15 @@ static void connector() {
         assert(!nx_ucsi_start(1) && nx_ucsi_start(0)==2);
         tick+=1000;
         pump(s);
-        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==5);
+        // A second missed local window must not expose the last role.
+        assert(nx_ucsi_start(0)==1 && !nxPortView.fresh(tick) && nxPortView.generation==1 &&
+               nxPortView.phase==nx_ucsi::View::Expired && !nxPortView.status && s.connectorPackets==5);
+        assert(!nx_ucsi_start(1));
+        pump(s);
+        assert(nx_ucsi_start(0)==2 && nxPortView.generation==2 && s.connectorPackets==6);
+        tick+=nx_ucsi::Query::budgetMs;
+        pump(s);
+        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==6);
     }
 }
 } // namespace bridge
@@ -173,5 +231,6 @@ static void connector() {
 int main() {
     batteryBasics();
     bridge::boundaries();
+    bridge::missedWindowFaults();
     bridge::connector();
 }

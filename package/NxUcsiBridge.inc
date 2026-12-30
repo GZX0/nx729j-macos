@@ -5,6 +5,12 @@
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
 static bool nxPortPending;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Protected by nxBatteryLock. Evidence that an explicit connector request
+// expired in our own queue before handing it to the GLINK query machine.
+// Do not infer this from an idle transport or the absence of a response.
+static bool nxPortUnsent;
+#endif
 // A short worker heartbeat after a first-round battery timeout permits
 // an explicit UCSI query only. Never infer a role for the PHY from it.
 static bool nxPortDiagnostic;
@@ -54,6 +60,9 @@ static void nxBatteryInterrupted() {
     if (!lock) return;
     const auto port = gNxBattery.interrupted();
     IOLockLock(lock);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    nxPortUnsent = false;
+#endif
     nxPortPending = false;
     nxPortDiagnostic = false;
     nxPortView = port;
@@ -307,6 +316,15 @@ static void nxPortService() {
     const unsigned trial = timely ? nxTrialPending : 0;
     const bool newTrial = nxTrialPending != 0;
     const bool expiredPort = nxPortPending && !take;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxPortPending)
+        nxPortUnsent = nxStagedBoot() && expiredPort && !nxPortView.error &&
+                       now >= queuedAt && now - queuedAt >= 1000 &&
+                       ((nxPortDiagnostic && gNxBattery.connectorOnly()) ||
+                        (!nxPortDiagnostic && nxPortWindow(now))) &&
+                       (nxPortView.phase == nx_ucsi::View::Idle || nxPortView.phase == nx_ucsi::View::Ready ||
+                        nxPortView.phase == nx_ucsi::View::Expired);
+#endif
     const bool expiredInput = nxInputPending && !timely;
     if (expiredPort) nxPortView = {nx_ucsi::View::Expired, nxPortView.generation};
     if (expiredInput) nxInputView = {NxInputView::Expired, nxInputView.generation};

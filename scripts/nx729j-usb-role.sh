@@ -149,7 +149,11 @@ next_generation=$((previous + 1))
 while :; do
     if [ "$staged" = 1 ]; then
         read_stages
-        case "$gate" in 2|3) ;; *) fail 'Staged UCSI request failed.' ;; esac
+        case "$gate" in
+            2|3) ;;
+            1) fail 'No confirmed UCSI result. Local queue may have expired. Check status before a new manual sample. No retry sent.' ;;
+            *) fail 'Staged UCSI request failed.' ;;
+        esac
     fi
     read_ucsi
     case "$phase" in

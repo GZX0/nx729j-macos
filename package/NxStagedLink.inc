@@ -28,6 +28,7 @@ static void nxStagedAbort() {
     if (lock) IOLockLock(lock);
     nxLinkSet(nxUcsiState, NxFailed);
     nxPortPending = false;
+    nxPortUnsent = false;
     if (lock) IOLockUnlock(lock);
 }
 // Called under nxBatteryLock after nxPortService. Readiness includes a
@@ -46,7 +47,20 @@ static void nxStagedProgress(uint64_t now) {
     if (state == NxActive) {
         if (!nxPortPending && nxPortView.phase != nx_ucsi::View::Running) {
             const bool valid = nxPortView.generation == nxExpectedPort && nxPortView.fresh(now);
-            nxLinkSet(nxUcsiState, valid ? NxComplete : NxFailed);
+            // A stalled local queue must not require reboot. Only re-arm
+            // when the worker proves it never submitted the request and
+            // the original generation is unchanged. No automatic replay.
+            // A wire timeout, unconsumed ACK or changed owner is terminal.
+            const bool unsent = nxPortUnsent && nxExpectedPort && !nxPortView.error &&
+                nxPortView.generation == nxExpectedPort - 1 &&
+                (nxPortView.phase == nx_ucsi::View::Idle || nxPortView.phase == nx_ucsi::View::Expired) &&
+                now >= nxPortRequestedAt && now - nxPortRequestedAt >= 1000 &&
+                nxLinkRead(nxGlinkState)==NxComplete && gGlink.version_agreed && !gGlink.broken &&
+                nxLinkLive() && !nxSmp2pPaused && (gSlave & (kReady | kFatal)) == kReady &&
+                nxCanReadPort(now);
+            nxLinkSet(nxUcsiState, nxPortUnsent ? (unsent ? NxAvailable : NxFailed)
+                                                : (valid ? NxComplete : NxFailed));
+            nxPortUnsent = false;
         }
     } else if (state == NxWaiting || state == NxAvailable) {
         const bool ready = gGlink.version_agreed && nxCanReadPort(now);
@@ -122,6 +136,7 @@ extern "C" int nx_ucsi_start(int request) {
         // when a queued command is withdrawn before it goes on the wire.
         nxExpectedPort = nxPortView.generation + 1;
         nxPortRequestedAt = now;
+        nxPortUnsent = false;
         nxPortPending = true;
         nxLinkSet(nxUcsiState, NxActive);
     }

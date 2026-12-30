@@ -166,6 +166,15 @@ fake_sysctl() {
             p, writes = self.staged(initial=idle, first=first)
             self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
 
+    def test_staged_local_expiry_is_not_success_or_a_retry(self):
+        for gate in (1, 2):
+            p, writes = self.staged(first_gate=str(gate), last_gate="1",
+                                    first=IDLE.replace("idle", "pending"))
+            self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
+            self.assertIn("Local queue may have expired", p.stderr)
+            self.assertIn("No retry sent", p.stderr)
+            self.assertNotIn("Snapshots agree", p.stdout)
+
     def test_staged_no_retry_after_submission(self):
         bad = [dict(deny="staged"), dict(first_gate="2", last_gate="2"),
                dict(first_gate="2", first=IDLE.replace("idle", "pending").replace("gen=5", "gen=7")),
