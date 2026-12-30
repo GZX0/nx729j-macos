@@ -6,7 +6,7 @@ import struct
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 pack = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/nx729j-wifi-image.py"))
@@ -197,6 +197,9 @@ class WifiImage(unittest.TestCase):
             main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore",
                   "--screen-settings", "--two-finger-scroll", "--control-center"])
             self.assertEqual(calls[3], dict(calls[2], two_finger_scroll=True, control_center=True))
+            main(["r5.img", "kernel", "--native-hidpi", "--ssh-on-boot", "--simple-menu", "--keystore",
+                  "--screen-settings", "--two-finger-scroll", "--control-center", "--battery", "online"])
+            self.assertEqual(calls[4], dict(calls[3], battery="online"))
 
     def test_simple_menu_optional_native_controls(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)
@@ -228,8 +231,116 @@ class WifiImage(unittest.TestCase):
                                      "wifi=5", "enable-jobs=com.openssh.sshd", "adsp=0"} <= set(args.split()))
                     cfg["entry"][0]["args"] = original
                     self.assertEqual(cfg, initial)
-                with self.assertRaisesRegex(ValueError, "exclude battery"):
-                    simple(base, online=True, **opts)
+
+    def test_online_desktop_preserves_manual_gate_and_effective_watchdog(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        simple = pack["simple_r5_menu"]
+        defaults = (b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0 "
+                    b"thermal=1 platform-sleep=1 board-clock=7 boot-payload-release=1\0")
+        check = pack["check_daily_defaults"]
+        original = tomllib.loads(simple(base, online=True).decode())
+        # Dimensions are KeyStore, scroll and slider, in this order.
+        lengths = [[[1000, 999], [987, 995]], [[996, 995], [999, 997]]]
+        for aks in (False, True):
+            for scroll in (False, True):
+                for slider in (False, True):
+                    opts = dict(keystore=aks, two_finger_scroll=scroll, control_center=slider)
+                    with self.subTest(**opts):
+                        data = simple(base, online=True, **opts)
+                        menu = tomllib.loads(data.decode())
+                        self.assertLessEqual(len(data), pack["CLUSTER"])
+                        check(defaults, data, online=True)
+                        args = menu["entry"][0]["args"]
+                        self.assertEqual(len(args), lengths[aks][scroll][slider])
+                        expected = original["entry"][0]["args"].split()
+                        if aks:
+                            expected.append("offline-key-events=1")
+                        if scroll:
+                            expected.append("nx-scroll=1")
+                        if slider:
+                            expected.append("nx-bl=1")
+                        if aks or scroll or slider:
+                            expected.remove("nx-run=2")
+                        if aks or scroll:
+                            expected.remove("uefi-watchdog=1")
+                        if aks and (scroll or slider):
+                            expected.remove("serial=3")
+                        if aks and scroll and slider:
+                            expected.remove("vc-text=1")
+                        self.assertEqual(args, " ".join(expected))
+                        self.assertTrue({"adsp=2", "battery=2", "nx-co=1", "nx-wdt=1", "audio=0", "als=0",
+                                         "wifi=5", "log-audio=1", "enable-jobs=com.openssh.sshd",
+                                         "nx-panel=4", "nx-touch=2", "native-ufs-wb=0"} <= set(args.split()))
+                        self.assertNotIn(b"nx-batt-ps", data)
+                        menu["entry"][0]["args"] = original["entry"][0]["args"]
+                        self.assertEqual(menu, original)
+
+    def test_combined_online_desktop_rejects_conflicts(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        simple = pack["simple_r5_menu"]
+        opts = dict(online=True, keystore=True, two_finger_scroll=True, control_center=True)
+        data = simple(base, **opts)
+        check = pack["check_daily_defaults"]
+        default = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0"
+        for extra in (b"nx-bl=1", b"nx-scroll=1", b"battery=2", b"nx-co=1", b"adsp=2", b"nx-wait=8",
+                      b"nx-run=2", b"vc-text=1", b"serial=3", b"nx-batt-ps=1", b"dp=1", b"charge-auth=1",
+                      b"enable-jobs=com.openssh.sshd", b"disable-jobs=test,com.openssh.sshd", b"panel-bias-sleep=1"):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                check(default + b" " + extra + b"\0", data, online=True)
+        with self.assertRaises(ValueError):
+            check(default.replace(b"uefi-watchdog=1", b"uefi-watchdog=0") + b"\0", data, online=True)
+        for token in (b"nx-co=1", b"battery=2", b"als=0", b"adsp=2", b"log-audio=1", b"nx-wdt=1",
+                      b"enable-jobs=com.openssh.sshd"):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                check(default + b"\0", data.replace(token, b""), online=True)
+        full = pack["edit_r5_menu"](base, battery="online", keystore=True, ssh_on_boot=True, native_hidpi=True)
+        for bad in (b"nx-co=0", b"nx-co=1 battery=2", b"nx-co=1 adsp-fw=bad", b"nx-co=1 nx-bl=1"):
+            with self.subTest(bad=bad), patch.dict(simple.__globals__,
+                    edit_r5_menu=lambda *a, **kw: full.replace(b"nx-co=1", bad)):
+                with self.assertRaises(ValueError):
+                    simple(base, **opts)
+
+    def test_combined_preflight_checks_online_slider_before_replacing_files(self):
+        base = pack["edit_menu"](r5_source_menu(), revision=5)
+        defaults = b"owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 gpu-pool=0"
+        hooks = [b"nx-lfw", b"nx-bl", b"NX729J-DSI-slider-v1", b"nx-scroll",
+                 b"_nx_screen_update", b"_nx_screen_rest_release", b"_nx_screen_configure",
+                 b"_nx_screen_seconds", b"_nx_screen_idle_delay", b"/private/var/.nx729j-screen-delay-v1",
+                 b"com.apple.private.admin.writeconfig"]
+        old = b"\0".join([defaults, *hooks, b""])
+        new = old + b"NX729J-DSI-online-v1\0"
+        source, kernel = Mock(), Mock()
+        source.stat.return_value.st_size = 4
+        source.read_bytes.return_value = b"mock"
+        battery_check = Mock()
+        # No real image or kernel. Stop before FAT writes or compression.
+        noop = lambda *a, **kw: None
+        stubs = dict(R5_SHA=pack["sha"](b"mock"), WLAN_ADT_SHA=pack["sha"](b"tree"),
+                     repack=dict(PREFIX=0, read_image=lambda *a: (b"", b"", b"")),
+                     unpack=noop, tables=lambda _: [0], fixed_payloads=noop,
+                     read_file=lambda raw, links, key: ([], base if key == pack["MENU"] else b"tree"),
+                     wifi_revision=lambda _: 5, check_r5_kernel=noop, check_ssh_kernel=noop,
+                     check_native_hidpi_kernel=noop, check_battery_kernel=battery_check,
+                     prepare_kernel=lambda raw, orig, data, *a, **kw: data,
+                     replace_file=Mock(side_effect=RuntimeError("preflight complete")))
+        opts = dict(ssh_on_boot=True, native_hidpi=True, simple_menu=True, battery="online",
+                    keystore=True, screen_settings=True, control_center=True, two_finger_scroll=True)
+        build = pack["build"]
+        with patch.dict(build.__globals__, **stubs), patch("builtins.print"):
+            for data, msg in ((old, "online Control Center"),
+                              (new.replace(b"gpu-pool=0", b"gpu-pool=1"), "disabled GPU pool"),
+                              (new.replace(b"gpu-pool=0", b"gpu-pool=0 charge-auth=1"), "charge-auth"),
+                              (new, None)):
+                kernel.read_bytes.return_value = data
+                if msg:
+                    with self.assertRaisesRegex(ValueError, msg):
+                        build(source, kernel, **opts)
+                    stubs["replace_file"].assert_not_called()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "preflight complete"):
+                        build(source, kernel, **opts)
+                    stubs["replace_file"].assert_called_once()
+                battery_check.assert_called_with(data, "online")
 
     def test_control_profile_and_preflight(self):
         base = pack["edit_menu"](r5_source_menu(), revision=5)
@@ -237,7 +348,7 @@ class WifiImage(unittest.TestCase):
         for scroll, slider in ((True, False), (False, True), (True, True)):
             opts = dict(two_finger_scroll=scroll, control_center=slider)
             for change in (dict(simple_menu=False), dict(native_hidpi=False), dict(ssh_on_boot=False),
-                           dict(battery="online"), dict(battery="sample"), dict(battery="publish"),
+                           dict(battery="sample"), dict(battery="publish"),
                            dict(test_only=True)):
                 flags = dict(simple_menu=True, native_hidpi=True, ssh_on_boot=True, **opts)
                 with self.subTest(**opts, **change), self.assertRaisesRegex(ValueError, "controls require"):
@@ -259,6 +370,13 @@ class WifiImage(unittest.TestCase):
             markers = (pan if scroll else []) + (bl if slider else [])
             kernel = b"\0".join([default, *markers, b""])
             check(kernel, **opts)
+            check(kernel + b"NX729J-DSI-online-v1\0", **opts, online=True)
+            if slider:
+                for old in (kernel, kernel + b"NX729J-DSI-online-v10\0"):
+                    with self.assertRaisesRegex(ValueError, "online Control Center"):
+                        check(old, **opts, online=True)
+            else:
+                check(kernel, **opts, online=True)
             for marker in markers:
                 with self.subTest(marker=marker), self.assertRaisesRegex(ValueError, "kernel lacks"):
                     check(kernel.replace(marker + b"\0", marker + b"_old\0"), **opts)
@@ -310,8 +428,6 @@ class WifiImage(unittest.TestCase):
         self.assertNotIn(b"battery=", result)
         self.assertNotIn(b"nx-co=", result)
         self.assertNotIn(b"offline-keystore", result)
-        with self.assertRaisesRegex(ValueError, "excludes battery"):
-            pack["simple_r5_menu"](base, online=True, keystore=True)
         with self.assertRaisesRegex(ValueError, "unexpected R5 menu"):
             pack["simple_r5_menu"](base.replace(b"aks-keybag=1", b"aks-keybag=0"), online=False, keystore=True)
         for bad in (b"offline-key-events=0", b"offline-key-events=1 passcode-reset=1",
@@ -342,7 +458,7 @@ class WifiImage(unittest.TestCase):
                 build(source, source, **opts)
             with patch.dict(build.__globals__, R5_SHA=pack["sha"](b"mock")):
                 for bad in (dict(native_hidpi=False), dict(ssh_on_boot=False), dict(battery="sample"),
-                            dict(battery="publish"), dict(battery="online")):
+                            dict(battery="publish")):
                     with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "simple menu requires"):
                         build(source, source, **{**opts, **bad})
                 with self.assertRaisesRegex(ValueError, "full kernel checks"):

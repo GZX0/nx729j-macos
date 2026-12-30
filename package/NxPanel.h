@@ -8,6 +8,7 @@
 #include <pexpert/pexpert.h>
 #include <libkern/libkern.h>
 #include "NxPanelCore.h"
+#include "NxAdspOnline.h"
 
 extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
@@ -154,17 +155,23 @@ extern "C" bool nx_panel_slider_selected() {
     struct Setting { const char *key; char value; };
     constexpr Setting on[]={{"nx-panel",'4'},{"offline-legacy-unit-scale",'2'},
         {"offline-legacy-phase",'4'},{"offline-legacy-gop",'1'},{"fb-gpu",'0'},
-        {"adsp",'0'},{"usb",'0'},{"cam",'0'},{"buttons",'2'},{"native-ufs-root",'1'}};
+        {"usb",'0'},{"cam",'0'},{"buttons",'2'},{"native-ufs-root",'1'}};
     for (const auto &item:on) {
         char v[3]={};
         if (!PE_parse_boot_arg_str(item.key,v,sizeof v) || v[0]!=item.value || v[1]) return false;
     }
-    constexpr const char *exclude[]={"backlight","nx-co","battery","nx-batt-ps","adsp-fw","nx-wait"};
+    constexpr const char *exclude[]={"backlight","nx-batt-ps","adsp-fw","nx-wait"};
     for (const char *key:exclude) {
         char v[3]={};
         if (PE_parse_boot_arg_str(key,v,sizeof v)) return false;
     }
-    return true;
+    // The online entry only arms a manual request. Require the same
+    // complete profile as Wi-Fi and ADSP, even before a request is made.
+    static constexpr char policy[] __attribute__((used)) = "NX729J-DSI-online-v1";
+    char value[3]={};
+    if (PE_parse_boot_arg_str("nx-co",value,sizeof value))
+        return nx_online::selected() && nx_online::allowed();
+    return nx_online::digit("adsp",0) && !PE_parse_boot_arg_str("battery",value,sizeof value);
 }
 extern "C" bool nx_panel_epoch(uint32_t *epoch) {
     nx_panel::Bus bus;

@@ -5,7 +5,71 @@
 #include <assert.h>
 #include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+
+#include "Profiles.inc"
+static const char *menu, *overrideKey, *overrideValue;
+static const char *lookup(const char *line, const char *key) {
+    const size_t n=strlen(key);
+    while (*line) {
+        if (!strncmp(line,key,n) && line[n]=='=') return line+n+1;
+        line+=strcspn(line," \t");
+        line+=strspn(line," \t");
+    }
+    return nullptr;
+}
+static const char *argument(const char *key) {
+    if (overrideKey && !strcmp(overrideKey,key)) return overrideValue;
+    const char *arg=lookup(menu,key);
+    return arg ? arg : lookup(PE_builtin_boot_args,key);
+}
+static bool PE_parse_boot_argn(const char *key, unsigned *out, size_t bytes) {
+    assert(bytes==sizeof *out);
+    const char *arg=argument(key);
+    if (!arg) return false;
+    *out=unsigned(strtoull(arg,nullptr,0));
+    return true;
+}
+static bool PE_parse_boot_arg_str(const char *key, char *out, size_t bytes) {
+    assert(bytes>=3);
+    const char *arg=argument(key);
+    if (!arg) return false;
+    size_t n=strcspn(arg," \t");
+    if (n>=bytes) n=bytes-1;
+    memcpy(out,arg,n);
+    out[n]=0;
+    return true;
+}
+#include "NxAdspOnline.h"
+#include "Selection.inc"
+
+static void profiles() {
+    struct Reject { const char *key, *value; };
+    const Reject common[]={{"nx-bl",nullptr},{"nx-bl","1x"},{"nx-panel","3"},{"fb-gpu","1"},
+        {"offline-legacy-unit-scale","1"},{"offline-legacy-gop","0"},{"offline-legacy-phase","0"},
+        {"dpu-vblank","1"},{"dpu-ubwc","1"},{"backlight","0"},{"nx-batt-ps","0"},
+        {"nx-wait","0"},{"adsp-fw","file"},{"usb","1"},{"cam","1"},{"buttons","0"}};
+    const Reject daily[]={{"adsp",nullptr},{"adsp","2"},{"adsp","00"},{"battery","0"},
+        {"battery","2"},{"nx-co","0"},{"nx-co","1"}};
+    const Reject online[]={{"adsp","0"},{"adsp","2x"},{"battery",nullptr},{"battery","1"},
+        {"battery","4294967298"},{"nx-co",nullptr},{"nx-co","0"},{"nx-co","01"},
+        {"audio","1"},{"log-audio",nullptr},{"gpu-pool","1"},{"ethernet","0"},{"dp","0"}};
+    auto reject=[](Reject r) {
+        overrideKey=r.key;
+        overrideValue=r.value;
+        assert(!nx_panel_slider_selected());
+        overrideKey=nullptr;
+    };
+    for (const auto *args:menus) {
+        menu=args;
+        assert(nx_panel_slider_selected());
+        for (auto r:common) reject(r);
+        if (menu==menus[0]) { for (auto r:daily) reject(r); }
+        else { for (auto r:online) reject(r); }
+        assert(nx_panel_slider_selected());
+    }
+}
 
 static int format(char *out, unsigned capacity, const nx_panel::Session &state, const nx_panel::Sample &s) {
 #include "Diagnostic.inc"
@@ -202,6 +266,7 @@ static void dragOnPanel() {
 }
 
 int main() {
+    profiles();
     diagnostic();
     dragOnPanel();
     interleavings();

@@ -4,11 +4,11 @@
 Usage: python scripts/nx729j-wifi-image.py wifi5-io80211-power.img kernel.out out.img
    or: python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho out.img
        --ssh-on-boot --native-hidpi --simple-menu
-Add --battery online only for the separate manual DSP experiment.
-Use --keystore alone with the two-item menu to test service registration.
+Add --battery online to arm the administrator-only DSP request.
+Use --keystore with the two-item menu to test service registration.
 Add --screen-settings to require the kernel's optional display-delay writer.
 Use --two-finger-scroll and/or --control-center only with the native R5 SSH
-two-item menu, without battery experiments. Both are opt-in.
+two-item menu. Combined online brightness requires a matching kernel.
 Booting that test may create or update software KeyStore files on Data.
 Omit out.img to check the entire round trip in memory.
 Requires uefi_firmware. No USB access or changes to the source image.
@@ -233,7 +233,7 @@ def boot_values(tokens):
     return values
 
 
-def check_daily_defaults(kernel, menu):
+def check_daily_defaults(kernel, menu, *, online=False):
     """Verify the two-item desktop after resolving XNU's hidden fallback."""
     entries = tomllib.loads(menu.decode("ascii"))["entry"]
     require(len(entries) == 2 and entries[0].get("type") == "xnu" and
@@ -248,6 +248,17 @@ def check_daily_defaults(kernel, menu):
         "boot-payload-release=0 usb=0 cam=0 adsp=0 audio=0 sheng-video=0 dpu-scanout=0 fb-gpu=0 "
         "nx-panel=4 nx-touch=2 buttons=2 native-ufs-root=1 data-persist=2 "
         "wifi=5 ethernet=1 nx-dma=1 nx-wcn-power=1")
+    if online:
+        # Mirror the extended desktop only. The old standalone online
+        # entry and multi-entry experiments keep their existing checks.
+        check_online_defaults(kernel, menu)
+        required.update(boot_values(
+            "adsp=2 nx-co=1 battery=2 als=0 nx-wdt=1 uefi-watchdog=1 enable-jobs=com.openssh.sshd"))
+        require({"nx-co", "adsp", "battery", "nx-wait", "nx-run", "serial", "vc-text",
+                 "enable-jobs"}.isdisjoint(defaults) and "nx-wait" not in explicit and
+                effective.get("panel-bias-sleep", "0") == "0" and
+                "com.openssh.sshd" not in effective.get("disable-jobs", "").split(","),
+                "unexpected implicit online desktop policy")
     for key, value in required.items():
         require(effective.get(key) == value, f"unexpected NX729J desktop setting for {key}")
     # Omission is normal. Only an exact zero can explicitly disable these
@@ -256,7 +267,8 @@ def check_daily_defaults(kernel, menu):
                 "dp dpu dpu-vblank dpu-ubwc disp-standby nx-acm nx-acm-preflight nx-acm-early "
                 "nx-rails nx-kiwi nx-lfw nx-rsc-owner nx-co nx-batt-ps battery charge-auth "
                 "charge-thermal usb-sdp-ma native-ufs-probe gpu-pool").split():
-        require(effective.get(key, "0") == "0", f"unexpected NX729J desktop driver {key}")
+        if not (online and key in ("nx-co", "battery")):
+            require(effective.get(key, "0") == "0", f"unexpected NX729J desktop driver {key}")
     for key in ("adsp-fw", "data-reset", "autoreset", "setup", "passcode-reset"):
         require(key not in effective, f"unexpected NX729J desktop argument {key}")
     for key in ("nx-scroll", "nx-bl"):
@@ -454,7 +466,7 @@ def native_hidpi_menu(source):
     return text.encode("ascii")
 
 
-def check_control_kernel(kernel, *, two_finger_scroll, control_center):
+def check_control_kernel(kernel, *, two_finger_scroll, control_center, online=False):
     """Keep the new controls local to this board, independent of tablet backlight."""
     defaults = {t.partition("=")[0] for t in xnu_defaults(kernel).split()}
     blocked = {"nx-scroll", "nx-bl", "backlight", "nx-panel", "nx-touch", "nx-wait",
@@ -466,6 +478,8 @@ def check_control_kernel(kernel, *, two_finger_scroll, control_center):
     if control_center:
         require(b"nx-bl\0" in kernel and b"NX729J-DSI-slider-v1\0" in kernel,
                 "kernel lacks NX729J Control Center brightness")
+        require(not online or b"NX729J-DSI-online-v1\0" in kernel,
+                "kernel lacks NX729J online Control Center brightness")
 
 
 def control_args(args, *, two_finger_scroll, control_center):
@@ -492,12 +506,38 @@ def control_args(args, *, two_finger_scroll, control_center):
     return " ".join(tokens)
 
 
+def online_desktop_args(record, online, *, keystore, two_finger_scroll, control_center):
+    # Only combine the two digest-checked profiles after confirming every
+    # difference. Keep the manual guard and SSH opt-in within XNU's limit.
+    expected = boot_values(record)
+    require(expected.pop("log-wifi", None) == "1" and expected.get("adsp") == "0" and
+            {"nx-co", "battery", "als", "log-audio", "nx-scroll", "nx-bl", "offline-key-events",
+             "nx-wait", "nx-batt-ps", "adsp-fw"}.isdisjoint(expected), "unexpected desktop source")
+    expected.update(boot_values("nx-co=1 adsp=2 battery=2 als=0 log-audio=1"))
+    require(boot_values(online) == expected, "online test changed desktop arguments")
+    tokens = online.split()
+    if keystore:
+        tokens.append("offline-key-events=1")
+    if two_finger_scroll:
+        tokens.append("nx-scroll=1")
+    if control_center:
+        tokens.append("nx-bl=1")
+    # The original online entry already occupies 1000 bytes. The kernel
+    # fallback is checked for the identical uefi-watchdog=1. Keep nx-wdt,
+    # normal boot logging and ADSP logging. Only the largest combination
+    # omits the on-screen text console. Never truncate an argument.
+    for token in ("nx-run=2", "uefi-watchdog=1", "serial=3", "vc-text=1"):
+        if len(" ".join(tokens)) <= 1000:
+            break
+        require(token in tokens, "missing compact desktop argument")
+        tokens.remove(token)
+    return " ".join(tokens)
+
+
 def simple_r5_menu(source, *, online, keystore=False, two_finger_scroll=False, control_center=False):
     """Ship just the selected native macOS entry and the original shutdown action."""
     # Start from the digest-checked R5 base and the same tested boot arguments.
     # 'online' only arms an administrator request. It cannot launch ADSP at boot.
-    require(not (keystore and online), "simple KeyStore test excludes battery experiments")
-    require(not (online and (two_finger_scroll or control_center)), "NX729J controls exclude battery experiments")
     full = edit_r5_menu(source, battery="online" if online else None, keystore=keystore,
                         ssh_on_boot=True, native_hidpi=True)
     cfg = tomllib.loads(full.decode("ascii"))
@@ -512,7 +552,13 @@ def simple_r5_menu(source, *, online, keystore=False, two_finger_scroll=False, c
         args = desktop["args"].replace(" offline-key-events=1 ", " ")
         require(dict(desktop, args=args) == normal and "offline-key-events=1" in desktop["args"].split(),
                 "KeyStore test changed daily arguments")
-    if two_finger_scroll or control_center:
+    if online and (keystore or two_finger_scroll or control_center):
+        battery = next(e for e in entries if e["id"] == "battery")
+        require(dict(battery, args=entries[1]["args"], id="xnu", title="macOS") ==
+                dict(entries[1], id="xnu", title="macOS"), "unexpected online payload")
+        desktop["args"] = online_desktop_args(entries[1]["args"], battery["args"], keystore=keystore,
+                                              two_finger_scroll=two_finger_scroll, control_center=control_center)
+    elif two_finger_scroll or control_center:
         desktop["args"] = control_args(desktop["args"], two_finger_scroll=two_finger_scroll,
                                        control_center=control_center)
     off = entries[-1]
@@ -692,16 +738,16 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
           two_finger_scroll=False, control_center=False):
     require(not screen_settings or (keystore and simple_menu), "--screen-settings requires --keystore --simple-menu")
     controls = two_finger_scroll or control_center
-    require(not controls or (simple_menu and native_hidpi and ssh_on_boot and battery is None and not test_only),
-            "NX729J controls require --simple-menu --native-hidpi --ssh-on-boot without --battery or --test-only")
+    require(not controls or (simple_menu and native_hidpi and ssh_on_boot and
+                             battery in (None, "online") and not test_only),
+            "NX729J controls require --simple-menu --native-hidpi --ssh-on-boot with optional --battery online")
     require(output is None or not output.exists(), "refusing to overwrite an existing image")
     require(not test_only or output is None or output.name == "rep-test-only.img",
             "test images require rep-test-only.img")
     require(source.stat().st_size <= check["BOOT_LIMIT"], "oversize boot image")
     from_r5 = sha(source.read_bytes()) == R5_SHA
-    require(not simple_menu or (from_r5 and ssh_on_boot and native_hidpi and
-            (battery is None or (battery == "online" and not keystore))),
-            "simple menu requires native R5 SSH with at most one of --keystore or --battery online")
+    require(not simple_menu or (from_r5 and ssh_on_boot and native_hidpi and battery in (None, "online")),
+            "simple menu requires native R5 SSH with optional --keystore and --battery online")
     require(not keystore or from_r5, "KeyStore requires the original R5 image")
     require(not (from_r5 and test_only), "R5 requires the full kernel checks")
     header, arm, dtb = repack["read_image"](source, R5_SHA if from_r5 else BASE_SHA)
@@ -737,7 +783,8 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
             check_simple_keystore_kernel(kernel, screen_settings=screen_settings)
             print("KeyStore test only. Booting may create or update software KeyStore files on Data.")
         if controls:
-            check_control_kernel(kernel, two_finger_scroll=two_finger_scroll, control_center=control_center)
+            check_control_kernel(kernel, two_finger_scroll=two_finger_scroll, control_center=control_center,
+                                 online=battery == "online")
         menu = simple_r5_menu(menu, online=battery == "online", keystore=keystore,
                               two_finger_scroll=two_finger_scroll, control_center=control_center)
     elif from_r5:
@@ -752,6 +799,8 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
     kernel = prepare_kernel(raw, old, kernel, test_only, from_r5=from_r5)
     if simple_menu and battery is None:
         check_daily_defaults(kernel, menu)
+    elif simple_menu and battery == "online" and (keystore or controls):
+        check_daily_defaults(kernel, menu, online=True)
     del old
     free = links[2:].count(0)
     new_kc = replace_file(raw, links, KERNEL, kc, kernel)
@@ -804,7 +853,7 @@ def main(argv=None):
                         help="use native 2480x1116 landscape with 2x and 1x networked desktops on R5")
     parser.add_argument("--simple-menu", action="store_true",
                         help="only macOS and Power off, with --native-hidpi --ssh-on-boot and optional "
-                             "--battery online or --keystore")
+                             "--battery online and/or --keystore")
     parser.add_argument("--ssh-on-boot", action="store_true",
                         help="enable Remote Login on the R5 desktop, online battery and KeyStore entries")
     parser.add_argument("--two-finger-scroll", action="store_true",

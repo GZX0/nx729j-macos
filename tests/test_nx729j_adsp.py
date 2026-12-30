@@ -113,18 +113,25 @@ class Adsp(unittest.TestCase):
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomSmem", "QcomSmp2p", "QcomRpmh", "QcomMdt", "QcomQmp"))
             r5 = fixture["pack"]["edit_menu"](fixture["r5_source_menu"](), revision=5)
-            for native in (False, True):
-                with self.subTest(native=native):
+            for native, combined in ((False, False), (True, False), (True, True)):
+                with self.subTest(native=native, combined=combined):
                     menu = fixture["pack"]["edit_r5_menu"](r5, battery="online", native_hidpi=native,
                                                            ssh_on_boot=native, keystore=native)
                     entries = tomllib.loads(menu.decode())["entry"]
                     self.assertEqual(entries[4]["id"], "battery")
                     online_args = entries[4]["args"]
                     if native:
-                        compact = fixture["pack"]["simple_r5_menu"](r5, online=True)
+                        compact = fixture["pack"]["simple_r5_menu"](
+                            r5, online=True, keystore=combined, control_center=combined, two_finger_scroll=combined)
                         desktop, off = tomllib.loads(compact.decode())["entry"]
                         self.assertEqual(off["action"], "shutdown")
-                        self.assertEqual(desktop["args"], online_args)
+                        if combined:
+                            self.assertLessEqual(len(desktop["args"]), 1000)
+                            for opt in ("offline-key-events=1", "nx-bl=1", "nx-scroll=1",
+                                        "enable-jobs=com.openssh.sshd"):
+                                self.assertIn(opt, desktop["args"].split())
+                        else:
+                            self.assertEqual(desktop["args"], online_args)
                         online_args = desktop["args"]
                     args = online_args.split()
                     self.assertIn("adsp=2", args)
