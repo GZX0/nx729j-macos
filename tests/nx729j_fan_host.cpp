@@ -352,6 +352,22 @@ static void records() {
         idle.rail=lpg.rail;
         emit(idle);
     }
+    // 9def95e, read-only replay. An enabled PMIC GPIO and a programmed
+    // 2.8 V selector do not mean a routed PWM or an active supply.
+    constexpr uint8_t gpio9[]={0x51,0x49,0x10,0x13,0,0,4,0,0,1,0x80};
+    for (unsigned i=0;i<22;++i) f.bytes[i]=gpio9[i%11];
+    f.wire.bytes[3]=f.wire.bytes[13]=0x0b;
+    f.wire.bytes[4]=f.wire.bytes[14]=0;
+    auto real=f.wire.run();
+    real.route=f.run();
+    SupplyObserver rail(2800,0,3);
+    rail.b[3]=rail.b[13]=0x93;
+    real.rail=rail.run();
+    emit(real);
+    assert(!strcmp(line,"FAN st=egpio cfg=00000801 end=00000801 level=na pwm_en=0 rpm=na"
+        " lpg=2 kind=130b duty_bp=na period_ns=na enable=00"
+        " pmgpio9=2 subtype=13 ctrl=00/00/04/00/00/01/80 func1=0 route_match=0"
+        " l16b=2 ldo_sub=93 status=03 en_ctl=00 request_mv=2800 ready=0 shared=1 applied=0"));
 }
 int main(int argc, char **) {
     if (argc==4) { records(); return 0; }

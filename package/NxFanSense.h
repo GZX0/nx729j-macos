@@ -318,15 +318,21 @@ struct TachWindow {
     uint32_t cfg = 0, fallingEdges = 0, elapsedUs = 0;
     unsigned calibratedPpr = 0, maxRpm = 0;
 
-    int rpm(uint32_t verifiedCfg) const {
+    // A partial turn while coasting can be a valid observation, but
+    // it is insufficient to publish an RPM or accept powered feedback.
+    bool withinLimit(uint32_t verifiedCfg) const {
         if (!complete || cfg != verifiedCfg || configuration(cfg) != State::Ok ||
             (calibratedPpr != 2 && calibratedPpr != 3) || !maxRpm || maxRpm > 0x7fffffffu ||
-            fallingEdges < calibratedPpr || fallingEdges == ~0u ||
-            elapsedUs < 500000 || elapsedUs == ~0u) return -1;
+            fallingEdges == ~0u || elapsedUs < 500000 || elapsedUs == ~0u) return false;
         const uint64_t pulsesPerMinute = uint64_t(fallingEdges) * 60000000;
         const uint64_t divisor = uint64_t(elapsedUs) * calibratedPpr;
         // Avoid a potentially overflowing maxRpm*elapsedUs*3.
-        if ((pulsesPerMinute+divisor-1) / divisor > maxRpm) return -1;
+        return (pulsesPerMinute+divisor-1) / divisor <= maxRpm;
+    }
+    int rpm(uint32_t verifiedCfg) const {
+        if (!withinLimit(verifiedCfg) || fallingEdges < calibratedPpr) return -1;
+        const uint64_t pulsesPerMinute = uint64_t(fallingEdges) * 60000000;
+        const uint64_t divisor = uint64_t(elapsedUs) * calibratedPpr;
         const uint64_t value = (pulsesPerMinute + divisor / 2) / divisor;
         return value ? int(value) : -1;
     }

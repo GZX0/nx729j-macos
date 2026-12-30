@@ -28,7 +28,7 @@ class FanSense(unittest.TestCase):
             subprocess.run([exe,"rail","l16b"], check=True, cwd=folder, timeout=10)
             rows = subprocess.check_output([exe, "cache", "fan", "records"], cwd=folder, timeout=10).splitlines()
             report = runpy.run_path(str(ROOT / "scripts/nx729j-live.py"))["hardware_report"]
-            self.assertEqual(len(rows), 39)
+            self.assertEqual(len(rows), 40)
             for row in rows:
                 with self.subTest(row=row):
                     self.assertEqual(report(row + b"\n", "fan"), row.decode("ascii"))

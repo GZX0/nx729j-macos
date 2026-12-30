@@ -41,6 +41,7 @@ struct Rail {
 struct Registers {
     uint8_t r[256]{};
     unsigned ops=0,writes=0,fail=0,checks=0,revoke=0,drop=0;
+    unsigned changedDuringWait=0;
     unsigned seq[128]{};
     bool dead=false;
     Rail &rail;
@@ -60,6 +61,10 @@ struct Registers {
     bool read(unsigned reg,uint8_t &v) {
         assert(reg==4 || reg==5 || (reg>=0x41 && reg<=0x46));
         if (!accessible()) return false;
+        if (changedDuringWait && rail.wait && rail.on) {
+            r[changedDuringWait]^=1;
+            changedDuringWait=0;
+        }
         v=r[reg];
         return true;
     }
@@ -67,7 +72,8 @@ struct Registers {
         assert(rail.state==C::Supply::Dedicated3312 && (!rail.on || rail.confirmed));
         assert(reg==0x41 || reg==0x42 || reg==0x43 || reg==0x46 || reg==0x47);
         assert(reg!=0x47 || v==1);
-        assert(rail.wait==10 && (rail.on || reg==0x46 || reg==0x47));
+        assert(rail.wait==10 && (rail.on || reg==0x46 || reg==0x47 ||
+                               (reg==0x43 && !(r[0x46]&0x80) && v==0x20)));
         if (!accessible()) return false;
         seq[writes++]=reg;
         if (writes!=drop) r[reg]=v;
@@ -136,6 +142,41 @@ void transitions(unsigned sub) {
     assert(c.apply(1,io,p)==C::Set && p.takes==2 && p.on);
     io.r[0x44]^=1;
     assert(c.apply(3,io,p)==C::Verify && !p.on && c.retired);
+}
+void idleStates(unsigned sub) {
+    // The real 9def95e snapshot was subtype 0x0b with enable=00.
+    // Test the four accepted idle controls and both idle type settings
+    // with a separate synthetic dedicated rail. No route is claimed.
+    constexpr unsigned idle[]={0,4,0x20,0x24};
+    for (auto en:idle) for (unsigned mode=0;mode<=0x20;mode+=0x20) {
+        Rail p; Registers io(p,sub); C c{};
+        io.r[0x46]=uint8_t(en);
+        io.r[0x43]=uint8_t(mode);
+        assert(c.apply(2,io,p)==C::Set);
+        assert(io.r[0x46]==0xa4 && io.r[0x43]==0 && p.takes==1);
+        assert(c.apply(5,io,p)==C::Set);
+        assert(io.r[0x46]==0xa4 && io.r[0x43]==0 && p.takes==1);
+        assert(c.apply(0,io,p)==C::Off);
+        assert(io.r[0x46]==en && io.r[0x43]==mode && p.drops==1 && !p.on);
+    }
+    constexpr unsigned changed[]={4,5,0x43,0x46};
+    for (auto reg:changed) {
+        Rail p; Registers io(p,sub); C c{};
+        io.changedDuringWait=reg;
+        assert(c.apply(1,io,p)==C::Changed);
+        assert(!io.writes && c.retired && p.takes==1 && p.drops==1 && !p.on);
+    }
+    Rail p; Registers io(p,sub); C c{};
+    io.r[0x46]=0;
+    io.drop=1; // Acknowledged but lost glitch-control write
+    assert(c.apply(4,io,p)==C::Verify && c.retired && !p.on);
+    assert(io.writes==1 && io.r[0x46]==0 && p.drops==1);
+    Rail q; Registers lost(q,sub); C stop{};
+    lost.r[0x43]=0x20;
+    assert(stop.apply(3,lost,q)==C::Set);
+    lost.drop=lost.writes+3; // Acknowledged but lost type restore
+    assert(stop.apply(0,lost,q)==C::Verify && stop.retired && !q.on);
+    assert(q.drops==1 && lost.r[0x46]==0x24 && lost.r[0x43]==0);
 }
 void faults() {
     Rail rp; Registers ref(rp); C ok{};
@@ -222,6 +263,10 @@ static void feedback(unsigned ppr,uint32_t cfg) {
     constexpr unsigned limit=24000;
     const auto spec=Calibration::confirm(x,y,limit);
     assert(spec.pulses()==ppr && spec.matches(c));
+    TachWindow partial{true,cfg,ppr-1,500000,ppr,120*(ppr-1)/ppr};
+    assert(partial.withinLimit(cfg) && partial.rpm(cfg)<0);
+    --partial.maxRpm;
+    assert(!partial.withinLimit(cfg) && partial.rpm(cfg)<0);
     assert(!spec.matches(a) && !spec.matches(b));
     assert(!x.sample.raw().calibratedPpr && x.sample.raw().rpm(cfg)==-1);
     assert(!Calibration::confirm(x,x,limit).pulses());
@@ -273,11 +318,16 @@ static void feedback(unsigned ppr,uint32_t cfg) {
     assert(tick(150*ppr,819)==F::Running && f.grade()==4);
     assert(tick(120*ppr,440)==F::Off && !f.grade() && !p.on && io.r[0x46]==0x24);
     assert(tick(2*ppr,600)==F::Waiting && !p.on);
+    const auto ops=io.ops;
+    for (unsigned k=ppr-1;k>0;--k) {
+        assert(tick(k,600)==F::Waiting && !p.on && !f.retired() && f.measuredRpm()<0);
+        assert(!f.grade() && p.takes==1 && io.ops==ops);
+    }
     assert(tick(0,600)==F::Running && f.grade()==2 && p.takes==2);
     assert(tick(0,600)==F::Stopped && !p.on && f.retired());
     assert(tick(0,600)==F::Retired && p.takes==p.drops);
 
-    for(unsigned j=0;j<4;++j) {
+    for(unsigned j=0;j<5;++j) {
         Rail power; Registers regs(power); F run(spec);
         auto count=c;
         assert(run.tick(count,550,count.timeUs,regs,power)==F::Waiting);
@@ -287,7 +337,8 @@ static void feedback(unsigned ppr,uint32_t cfg) {
         if (j==1) count.owner++;
         if (j==2) power.release=false;
         if (j==3) regs.revoke=regs.checks+1;
-        assert(run.close(count,regs,power)==(j==0?F::Off:j==1?F::Lost:j==2?F::Outstanding:F::Driver));
+        if (j==4) ++count.edges; // Same timestamp, conflicting counter
+        assert(run.close(count,regs,power)==(j==0?F::Off:(j==1||j==4)?F::Lost:j==2?F::Outstanding:F::Driver));
         assert(run.retired() && power.drops==1 && power.on==(j==2));
         if (!j) assert(regs.r[0x46]==0x24);
         else assert(regs.writes==before);
@@ -330,5 +381,6 @@ static void feedback(unsigned ppr,uint32_t cfg) {
 }
 int main() {
     thermal();periods(0x130b);periods(0x130c);transitions(11);transitions(12);faults();
+    idleStates(11);idleStates(12);
     feedback(2,0x1c3);feedback(3,0x1c3);feedback(2,0x19c3);feedback(3,0x19c3);
 }

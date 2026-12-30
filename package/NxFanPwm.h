@@ -111,14 +111,17 @@ struct Controller {
         const unsigned id=(unsigned(type)<<8)|sub;
         if (!program(id,next)) return powered ? stop(Changed) : Unsupported;
         if (!get(0x46,ctrl) || !get(0x43,flags)) return stop(Io);
-        const auto disabled=uint8_t((ctrl&0x20u)|4u);
-        const auto enabled=uint8_t(disabled|0x80u);
+        // lpg_apply_control always sets BUFFER_TRISTATE along with
+        // SRC_PWM and OUTPUT. 9def95e starts at 0x00, so copying bit 5
+        // from the disabled word would program 0x84 instead of 0xa4.
+        constexpr uint8_t enabled=0x80u|0x20u|0x04u;
+        constexpr uint8_t glitchMask=0x20u;
         if (!powered) {
             if ((ctrl & ~0x24u) || (flags & ~0x20u)) return Busy;
             savedEnable=ctrl;
             savedType=flags;
             kind=id;
-        } else if (kind!=id || ctrl!=uint8_t(savedEnable|0x84) || flags!=savedType ||
+        } else if (kind!=id || ctrl!=enabled || flags!=0 ||
                    !power.at(supplyUv)) return stop(Changed);
         auto verify=[&](unsigned level) {
             const auto expected=program(id,level);
@@ -126,7 +129,7 @@ struct Controller {
             if (!get(0x41,c) || !get(0x42,d) || !get(0x44,lo) || !get(0x45,hi) ||
                 !get(0x43,mode) || !get(0x46,last)) return Io;
             if (c!=expected.clock || d!=expected.divider ||
-                (lo|(unsigned(hi)<<8))!=expected.ticks || mode!=savedType ||
+                (lo|(unsigned(hi)<<8))!=expected.ticks || mode!=0 ||
                 last!=enabled || !power.at(supplyUv)) return Verify;
             return Set;
         };
@@ -142,6 +145,10 @@ struct Controller {
             grade=0;
             if (!put(0x46,savedEnable) || !put(0x47,1) || !get(0x46,ctrl)) return stop(Io);
             if (ctrl!=savedEnable) return stop(Verify);
+            if (savedType) {
+                if (!put(0x43,savedType) || !get(0x43,flags)) return stop(Io);
+                if (flags!=savedType) return stop(Verify);
+            }
             return Off;
         }
         if (!powered) {
@@ -153,16 +160,20 @@ struct Controller {
             if (!io.current() || power.line()!=Supply::Dedicated3312) return stop(Changed);
             power.waitMs(settleMs);
             if (power.line()!=Supply::Dedicated3312 || !power.at(supplyUv)) return stop(Rail);
-            uint8_t t=0;
-            if (!get(0x46,ctrl) || !get(0x43,t)) return stop(Io);
-            if (ctrl!=savedEnable || t!=savedType) return stop(Changed);
+            // An ownership check alone cannot validate the peripheral
+            // identity or the idle state across the power-up delay.
+            if (!get(4,type) || !get(5,sub) || !get(0x46,ctrl) || !get(0x43,flags)) return stop(Io);
+            if (((unsigned(type)<<8)|sub)!=kind || ctrl!=savedEnable || flags!=savedType)
+                return stop(Changed);
         }
         const auto p=program(kind,next);
         // LPG glitch suppression while changing frequency. Rewrite PWM
         // once after enabling, per the Linux lpg_apply_control erratum.
-        if (!put(0x43,savedType|0x20) || !put(0x41,p.clock) || !put(0x42,p.divider) ||
+        if (!put(0x43,glitchMask) || !get(0x43,flags)) return stop(Io);
+        if (flags!=glitchMask) return stop(Verify);
+        if (!put(0x41,p.clock) || !put(0x42,p.divider) ||
             !pair(p.ticks) || !put(0x46,enabled) || !pair(p.ticks) || !put(0x47,1) ||
-            !put(0x43,savedType)) return stop(Io);
+            !put(0x43,0)) return stop(Io);
         const auto rc=verify(next);
         if (rc!=Set) return stop(rc);
         grade=next;

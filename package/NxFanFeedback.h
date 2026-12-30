@@ -110,7 +110,7 @@ public:
         lastRpm=-1;
         if (motor.retired) return motor.powered?Outstanding:Retired;
         const bool current=calibration.matches(now) && now.timeUs>=prior.timeUs &&
-                           now.edges>=prior.edges;
+                           now.edges>=prior.edges && (now.timeUs!=prior.timeUs || now.edges==prior.edges);
         const auto rc=current?motor.apply(0,io,power):Controller::Changed;
         if (!motor.retired) motor.retire(rc,power);
         if (motor.powered) return Outstanding;
@@ -135,6 +135,10 @@ public:
         prior=now;
         lastRpm=window.rpm(now.cfg);
         if (motor.powered && !window.fallingEdges) return fault(Stopped);
+        // The final one or two edges during coast-down are not a full
+        // revolution. Keep waiting for a quiet window without a new vote.
+        if (!motor.powered && window.fallingEdges && window.fallingEdges<window.calibratedPpr &&
+            window.withinLimit(now.cfg)) return Waiting;
         if (window.fallingEdges && lastRpm<0) return fault(Speed);
         if (!motor.powered && window.fallingEdges) return Waiting;
         const auto rc=motor.apply(unsigned(next),io,power);
