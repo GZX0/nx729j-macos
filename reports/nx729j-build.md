@@ -1,5 +1,20 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 7ecc54f USB 通信前置修复
+
+[构建 52726370189](https://github.com/GZX0/nx729j-macos/actions/runs/52726370189) 对应 [7ecc54f](https://github.com/GZX0/nx729j-macos/commit/7ecc54fe12de10a2e61df8cc587fa9af33e96d5e)。只构建了一次 kernel，macOS 26 构建机用时 15 分 25 秒。两份本机镜像均已独立回读，未写入手机或要求重启。手机最后实测版本仍为 f66edbc。
+
+| 本机目录 `ci-52726370189` | SHA-256 |
+| --- | --- |
+| 分阶段验证 `nx729j-7ecc54f-adsp-online.img` | `dd1b393077bba9fa65fa4c8a72cd5176039bd7b474c804ab4b738975af1ef9d0` |
+| 关闭 ADSP 的备用版 `nx729j-7ecc54f-control-center.img` | `627dfe94c00fcf6f66cd704ab05da21fa9d18e56bbf095a98883f4a1a54309d5` |
+
+两份镜像各 71,512,064 字节，目标分区 boot_a 为 96 MiB。两项菜单、995 字节的启动参数、A740、WCN7850、192 GiB Data 配对、启动信任与系统卷策略均通过检查。保留 2× 横屏、触控、亮度、按键、Wi-Fi 和 SSH。系统运行时仍可正常更新 Data 上的 KeyStore 文件。
+
+基础检查包括 66 个强函数定义、9 个整数控制项、35 个接口名。额外校验确认 `rscIrq` 调用 `armcpu_spi_mask`，`vote` 调用 `armcpu_nx_rsc_rearm`，首次失败记录及其格式串存在。旧内核未包含这三项新增内容。本机保存了 `verified-tcs1.json`、`linked-handlers.json`、`call-sites.json` 与 `SHA256SUMS.txt`。
+
+变更依据见 [TCS1 对照实验](nx729j-pdc-next.md)。分阶段镜像不会自动启动 DSP。下一轮先检查 PDC6 和 ADSP，再根据真实 READY 放行 GLINK 和 UCSI。USB 主机和 DP 均未打开。电脑端 [分阶段查询脚本](../scripts/nx729j-usb-role.sh) 在发起构建后单独完成，使用时通过 SSH 传入。含该工具的 37 项 USB 回归通过，包含 17 项查询测试。模拟无法确认真机枚举。
+
 ## 2026-12-30 f66edbc 分阶段版
 
 [构建 52717551011](https://github.com/GZX0/nx729j-macos/actions/runs/52717551011) 对应 [f66edbc](https://github.com/GZX0/nx729j-macos/commit/f66edbc4bb6e9289ff62df2658e2b574f113b647)。macOS 26 运行机用时 13 分 11 秒。只刷入在线版 boot_a。用户确认桌面和自动联网，SSH 通过本地热点和 Tailscale 验证。保留原有系统、Data 及两项菜单。fastboot 发送、写入和重启成功，独立回读针对电脑镜像，未回读手机分区。
