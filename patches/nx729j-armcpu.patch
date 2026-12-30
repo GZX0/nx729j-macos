@@ -50,7 +50,7 @@
    write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
    return kIOReturnSuccess;
-@@ -1969,6 +1991,296 @@
+@@ -1969,6 +1991,332 @@
    return 0;
  }
 
@@ -228,9 +228,30 @@
 +  return rc;
 +}
 +
++// Protected by the registration lock. A successful initial enable
++// authorizes only the next SPI5 delivery. Never reuse an old count.
++static uint32_t gNxRscExpected;
++
++// The callback masks SPI5 and wakes the worker before the boot core
++// writes EOIR. Allow the posted disable and level to settle after the
++// worker has retired its request. Never clear GIC pending/active bits.
++static bool nxRscRetiredLocked (void)
++{
++  constexpr uint32_t word = 4 * (37 / 32), bit = 1U << (37 % 32);
++  const uintptr_t dist = gDist;
++  for (unsigned pass = 0; pass < 64; ++pass) {
++    if (!nxAdspRouteReady () || gDist != dist) { return false; }
++    const uint32_t ctl = read32 (dist, 0);
++    if (ctl == 0xffffffffU || (ctl & 0x12U) != 0x12U) { return false; }
++    if (!(ctl & 0x80000000U) && !(read32 (dist, 0x300 + word) & bit) &&
++        !(read32 (dist, 0x200 + word) & bit)) { return true; }
++  }
++  return false;
++}
++
 +// Only the exact handler that reserved a single route may enable it.
 +// Recheck after ISENABLER. The caller masks all reserved SPIs on error.
-+extern "C" int armcpu_nx_adsp_enable (uint32_t id, void (*handler) (void *), uint32_t *observed)
++static int nxAdspEnable (uint32_t id, void (*handler) (void *), uint32_t *observed, uint32_t expectedCount)
 +{
 +  if (observed) { *observed = 0; }
 +  if (!observed || !handler || !nxAdspRouteReady ()) { return -1; }
@@ -241,6 +262,7 @@
 +  do {
 +    const NxAdspOwner *owner = nxAdspOwnerLocked (id);
 +    if (!owner || !owner->route || owner->handler != handler) { break; }
++    if (expectedCount && (id != 37 || expectedCount != gNxRscExpected || !nxRscRetiredLocked ())) { break; }
 +    uint32_t flags = 0;
 +    uint64_t affinity = 0;
 +    const uint32_t want = 32U | 64U | 1U | (id == 518 ? 16U : 0U);
@@ -248,23 +270,37 @@
 +    const uint32_t slots = __atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE);
 +    if (!slots || (slots & (slots - 1U))) { break; }
 +    const ArmCpuSpi &spi = gSpi[__builtin_ctz (slots)];
-+    if (spi.handler != handler || spi.context || spi.targetAffinity != gBootAffinity || spi.count ||
++    if (spi.handler != handler || spi.context || spi.targetAffinity != gBootAffinity || spi.count != expectedCount ||
 +        read8 (gDist, 0x400 + id) != 0xa0 || !nxAdspRouteReady ()) { break; }
 +    const uint32_t bit = 1U << (id % 32), word = 4 * (id / 32);
++    if (id == 37) { gNxRscExpected = 0; }
 +    nxAdspSync ();
 +    write32 (gDist, 0x100 + word, bit);
 +    nxAdspSync ();
 +    if (nxAdspReadLocked (id, &flags, &affinity) || flags != (want | 2U) ||
-+        !nxAdspRouteReady () || read8 (gDist, 0x400 + id) != 0xa0 || spi.count) {
++        !nxAdspRouteReady () || read8 (gDist, 0x400 + id) != 0xa0 || spi.count != expectedCount) {
 +      write32 (gDist, 0x180 + word, bit);
 +      nxAdspSync ();
 +      break;
 +    }
++    if (id == 37) { gNxRscExpected = expectedCount + 1U; }
 +    *observed = 0xa003U | (id == 518 ? 4U : 0U);
 +    rc = 0;
 +  } while (false);
 +  IOLockUnlock (lock);
 +  return rc;
++}
++
++extern "C" int armcpu_nx_adsp_enable (uint32_t id, void (*handler) (void *), uint32_t *observed)
++{
++  return nxAdspEnable (id, handler, observed, 0);
++}
++
++extern "C" int armcpu_nx_rsc_rearm (void (*handler) (void *), uint32_t expectedCount)
++{
++  if (!expectedCount) { return -1; }
++  uint32_t observed = 0;
++  return nxAdspEnable (37, handler, &observed, expectedCount);
 +}
 +
 +// The AP PDC word for SPI480..511 is shared by INTIDs 512..543.

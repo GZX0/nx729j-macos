@@ -89,6 +89,48 @@ class BoardStatusReader(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode(DATA + EMPTY + suffix)
 
+    def test_online_tcs1_failure(self):
+        # f66edbc with synthetic counters. The new tcs1 failure rows below
+        # are simulated, since the deployed kernel has no vote detail.
+        board = (b"NX729J data writes=123 errors=0 read_errors=0\n"
+                 b"adsp st=-7 err=-5 slave=-1 items=30c aoss=1704 rsc=30000 tcs=1\n"
+                 + EMPTY.replace(b"st=0", b"st=17") +
+                 b"fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=7 lmx=4\n"
+                 b"rails st=0 err=0 wcn=0 guard=0 pcie=0 tcs0=-1\n"
+                 b"gcc pcie=-1/-1 usb=-1/-1 reset=-1 off=-1 amss=0\n")
+        drv = b"drv2 st=-9 issues=5 off=ffffffff cfg=800c8104 irq=1/0 wait=1/0/7 ver=30000\n"
+        sample = board + drv
+        report = decode(sample)
+        self.assertIn("ADSP st=-7 rails failed err=-5", report)
+        self.assertIn("WCN st=17 PCIe configuration read", report)
+        self.assertIn("WAIT=1/0/7", report)
+        self.assertNotIn("TCS1 first failure", report)
+        row = b"tcs1 step=7 votes=18407 irq=3/2 status=1 cmd=10101/ffffffff off=fc4 value=1010000\n"
+        text = decode(sample + row)
+        self.assertIn("TCS1 first failure step=7 (completion check)", text)
+        self.assertIn("LCX=7 LMX=4 in_flight=1 IRQ count=1", text)
+        self.assertIn("IRQ enable=0x3 pending=0x2 status=0x1 cmd=0x10101/0xffffffff", text)
+        self.assertIn("last write offset=0xfc4 readback=0x1010000", text)
+        self.assertIn("WAIT=1/0/7", text)
+        self.assertEqual(text, decode(b"kern.rm8: " + (sample + row).replace(b"\n", b"\r\n")))
+        steps = ("inherited CMD status", "program", "prepared", "arm", "trigger", "wait",
+                 "completion check", "retire", "ack", "restore", "GIC rearm")
+        for i, step in enumerate(steps, 1):
+            result = decode(board + row.replace(b"step=7", f"step={i}".encode()))
+            self.assertIn(f"step={i} ({step})", result)
+        missing = (b"tcs1 step=1 votes=ffffffff irq=ffffffff/ffffffff status=ffffffff "
+                   b"cmd=ffffffff/ffffffff off=ffffffff value=ffffffff")
+        self.assertIn("vote fields unavailable", decode(sample + missing))
+        for old, new in ((b"step=7", b"step=0"), (b"step=7", b"step=12"), (b"step=7", b"step=07"),
+                         (b"18407", b"100000000"), (b"3/2", b"3/-1"), (b"10101/", b"abcdeghi/"),
+                         (b"fc4", b"d08"), (b"fc4", b"fcc0"), (b" value=1010000", b"")):
+            with self.subTest(bad=new), self.assertRaises(ValueError):
+                decode(sample + row.replace(old, new))
+        for bad in (row, FRAME + row, sample + row + row, sample + row + b"private", board + row + drv,
+                    sample.replace(b" amss=0", b"") + row, sample.replace(b"amss=0", b"amss=6008896") + row):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                decode(bad)
+
     def test_wire_vset_and_drv2(self):
         v = b"vset st=-10 kind=1c11 req=1304 applied=1304 status=87878f87 en=80\n"
         d = b"drv2 st=-6 issues=104 off=ffffffff cfg=80008000 irq=1/6 wait=0/0/7 ver=30000\n"

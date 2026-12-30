@@ -42,9 +42,13 @@ static uint64_t peerRouter[2];
 static uint8_t ipccPriority;
 static unsigned stores, lose, newPending, quiesceAt;
 static unsigned irqStore, groupRead, changedGroupRead;
+static unsigned delayedDisable, delayedEoi, delayedLevel, dispatchAt;
 static uint32_t read32(uintptr_t base, unsigned off) {
     assert(lock.held && base == 0x17100000);
     ++reads;
+    if (!off && delayedDisable) { --delayedDisable; return control | (1U << 31); }
+    if (off == 0x300 + line.word && delayedEoi) { --delayedEoi; return line.bit; }
+    if (off == 0x200 + line.word && delayedLevel) { --delayedLevel; return line.bit; }
     const bool flip = off == changeAt && ++flips == 2;
     if (!off) return control ^ (flip ? 1U << 31 : 0);
     if (off == 4) return typer ^ (flip ? 1U : 0);
@@ -72,6 +76,7 @@ static uint64_t read64(uintptr_t base, unsigned off) {
 static bool store() {
     assert(lock.held);
     ++stores;
+    if (stores == dispatchAt) ++gSpi[1].count;
     if (stores == newPending) registers[(0x200 + line.word) / 4] |= line.bit;
     if (stores == quiesceAt) quiescing = true;
     return stores != lose;
@@ -125,6 +130,7 @@ static bool waitClear(uintptr_t, unsigned, unsigned) { abort(); }
 
 static void arrange(unsigned value = 0) {
     stores = lose = newPending = quiesceAt = 0;
+    delayedDisable = delayedEoi = delayedLevel = dispatchAt = gNxRscExpected = 0;
     irqStore = groupRead = changedGroupRead = 0;
     priority = 0;
     quiescing = false;
@@ -315,6 +321,70 @@ static void reservations() {
             exclusive(id);
 #endif
         }
+    }
+}
+static void rsc_rearm() {
+    // Even with the same callback, IPCC and the watchdog cannot authorize SPI5.
+    for (const auto &l : lines) {
+        line = l;
+        arrange(0x60);
+        assert(!armcpu_nx_adsp_reserve(l.id, handler));
+        const auto n = stores;
+        gSpi[1].count = 1;
+        assert(armcpu_nx_rsc_rearm(handler, 1) && stores == n && !lock.held);
+    }
+    line = lines[0];
+    auto &enabled = registers[(0x100 + line.word) / 4];
+    uint32_t observed = 0;
+    auto setup = [&]() {
+        arrange(0x60);
+        assert(!armcpu_nx_adsp_reserve(37, handler));
+        assert(!armcpu_nx_adsp_enable(37, handler, &observed) && observed == 0xa003);
+        assert(armcpu_nx_rsc_rearm(handler, 1) && stores == 2 && !lock.held);
+        // spiDispatch increments count before calling the masking handler.
+        ++gSpi[1].count;
+        enabled &= ~line.bit;
+        stores = 0;
+    };
+    setup();
+    assert(armcpu_nx_rsc_rearm(nullptr, 1) && armcpu_nx_rsc_rearm(wrong, 1));
+    assert(armcpu_nx_rsc_rearm(handler, 0) && armcpu_nx_rsc_rearm(handler, 2));
+    assert(armcpu_nx_adsp_enable(37, handler, &observed) && !observed && !stores);
+    for (unsigned count = 1; count <= 3; ++count) {
+        gSpi[1].count = count;
+        delayedDisable = delayedEoi = delayedLevel = 3;
+        assert(!armcpu_nx_rsc_rearm(handler, count) && stores == count && !lock.held);
+        assert(!delayedDisable && !delayedEoi && !delayedLevel && enabled == UINT32_MAX);
+        enabled &= ~line.bit;
+        assert(armcpu_nx_rsc_rearm(handler, count) && stores == count && !lock.held);
+    }
+    for (unsigned fault = 0; fault < 18; ++fault) {
+        setup();
+        switch (fault) {
+        case 0: gSpi[1].count = 0; break;
+        case 1: gSpi[1].count = 2; break;
+        case 2: gSpi[1].count = (1ULL << 32) | 1; break;
+        case 3: gSpi[1].context = &lock; break;
+        case 4: gSpi[1].handler = wrong; break;
+        case 5: gNxAdspOwners[0].route = 0; break;
+        case 6: gSpiRoutes[37] |= 1; break;
+        case 7: enabled |= line.bit; break;
+        case 8: priority ^= 1; break;
+        case 9: router ^= 1; break;
+        case 10: registers[line.cfg / 4] |= line.edge; break;
+        case 11: delayedDisable = 65; break;
+        case 12: delayedEoi = 65; break;
+        case 13: delayedLevel = 65; break;
+        case 14: lose = 1; break;
+        case 15: quiesceAt = 1; break;
+        case 16: newPending = 1; break;
+        case 17: dispatchAt = 1; break;
+        }
+        assert(armcpu_nx_rsc_rearm(handler, 1) && !lock.held);
+        assert(stores == (fault >= 14 ? 2u : 0u));
+        assert(bool(enabled & line.bit) == (fault == 7));
+        if (fault == 16) assert(registers[(0x200 + line.word) / 4] & line.bit);
+        if (fault == 14) assert(armcpu_nx_rsc_rearm(handler, 1) && stores == 2);
     }
 }
 // GIC word covering PDC pins 0..31. The callback runs under the
@@ -540,6 +610,7 @@ int main() {
         arrange(); router = gBootAffinity | (1U << 31); check(0); // IRM
     }
     reservations();
+    rsc_rearm();
     sleepFlag = nullptr; // weak import absent
     gBootAffinity = 0;
     arrange(64); check(64); // route matches numerically, no Group 1 evidence

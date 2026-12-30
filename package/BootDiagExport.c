@@ -633,6 +633,7 @@ extern volatile int32_t nx_wcn_drv2[10] __attribute__((weak_import));
 extern volatile int32_t nx_usb_handoff[11] __attribute__((weak_import));
 extern volatile int32_t native_adsp_stats[16] __attribute__((weak_import));
 extern int32_t nx_rsc_sample __attribute__((weak_import));
+extern uint32_t nx_rsc_failure[9] __attribute__((weak_import));
 extern int32_t nx_adsp_preflight[6] __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_writes __attribute__((weak_import));
 extern volatile uint64_t native_data_persist_errors __attribute__((weak_import));
@@ -643,6 +644,9 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
       !&native_data_persist_writes || !&native_data_persist_errors || !&native_ufs_block_failures)
     return ENOTSUP;
   char text[1536];
+  // The ADSP worker publishes its first failure once, step last. Acquire
+  // before sampling the board so a new failure cannot join an older survey.
+  const unsigned step = &nx_rsc_failure ? __atomic_load_n(&nx_rsc_failure[0], __ATOMIC_ACQUIRE) : 0;
   uint32_t pins[11] = {0};
   int32_t gcc[6] = {-1, -1, -1, -1, -1, -1};
   const int w = (int)__atomic_load_n(&native_wifi_stats[0], __ATOMIC_ACQUIRE);
@@ -798,6 +802,16 @@ static int nx_board_status SYSCTL_HANDLER_ARGS {
     static const char acm_fmt[] BDE_DC = "\nacm st=%d sid=%d iso=%d active=%d vbus=%d map=%d phase=%d";
     const int count = snprintf(text + len, sizeof text - len, acm_fmt,
                                acm, a[0], a[1], a[2], a[3], a[4], a[5]);
+    if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
+    len += (size_t)count;
+  }
+  if (step) {
+    unsigned r[8];
+    for (unsigned i = 0; i < 8; ++i) r[i] = __atomic_load_n(&nx_rsc_failure[i + 1], __ATOMIC_RELAXED);
+    static const char tcs1_fmt[] BDE_DC =
+        "\ntcs1 step=%u votes=%x irq=%x/%x status=%x cmd=%x/%x off=%x value=%x";
+    const int count = snprintf(text + len, sizeof text - len, tcs1_fmt,
+                               step, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
     if (count < 0 || (size_t)count >= sizeof text - len) return EOVERFLOW;
     len += (size_t)count;
   }

@@ -7,7 +7,7 @@
 #include <string.h>
 
 static struct samples {
-    uint32_t wifi[29], uart[4], wcn[7];
+    uint32_t wifi[29], uart[4], wcn[7], failure[9];
     int32_t adsp[16], tcs, fw[6], rails[6], gcc[6], amss, spmi[32], usb[11], wire[23], port[7];
     uint64_t writes, errors, failures;
 } input;
@@ -30,6 +30,7 @@ static unsigned missing;
 #define nx_usb_handoff SAMPLE(14, usb)
 #define nx_usb_wire SAMPLE(15, wire)
 #define nx_typec SAMPLE(16, port)
+#define nx_rsc_failure SAMPLE(20, failure)
 static int32_t acm_state[7], vset[6], drv2[10];
 #define nx_wcn_vset (*(missing == 18 ? NULL : &vset))
 #define nx_wcn_drv2 (*(missing == 19 ? NULL : &drv2))
@@ -254,7 +255,32 @@ int main(void) {
         drv2[0] = 0;
     }
     missing = 0;
+    // The failure is appended after the wireless handoff. Its data words
+    // alone must never expose a row before the step is published.
+    input.wifi[0] = 17;
+    input.adsp[0] = -7; input.adsp[1] = -5; input.adsp[3] = -1;
+    input.adsp[4] = 0x30c; input.adsp[5] = 0x1704; input.adsp[6] = 0x30000;
+    input.tcs = 1;
+    const int32_t fw[] = {2, 0, 12, 66048, 7, 4};
+    const int32_t wait[] = {-9, 5, -1, (int32_t)0x800c8104, 1, 0, 1, 0, 7, 0x30000};
+    const uint32_t failure[] = {0, 0x18407, 3, 2, 1, 0x10101, UINT32_MAX, 0xfc4, 0x1010000};
+    memcpy(drv2, wait, sizeof wait);
+    memcpy(input.fw, fw, sizeof fw);
+    memcpy(input.failure, failure, sizeof failure);
+#define ADSP_RAILS "NX729J data writes=123 errors=45 read_errors=67\n" \
+        "adsp st=-7 err=-5 slave=-1 items=30c aoss=1704 rsc=30000 tcs=1\n" \
+        "wcn st=17 gdsc=0 off=0\nbt76-79 0 0 0 0\nwcn80-83 0 0 0 0  pcie94-96 0 0 0\n" \
+        "fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=7 lmx=4" NO_RAILS \
+        "\ndrv2 st=-9 issues=5 off=ffffffff cfg=800c8104 irq=1/0 wait=1/0/7 ver=30000"
+    check(ADSP_RAILS, 0);
+    input.failure[0] = 7;
+    missing = 20;
+    check(ADSP_RAILS, 0);
+    missing = 0;
+    check(ADSP_RAILS "\ntcs1 step=7 votes=18407 irq=3/2 status=1 cmd=10101/ffffffff off=fc4 value=1010000", 0);
+    drv2[0] = 0;
     memset(&input, 0xff, sizeof input);
+    input.failure[0] = 0;
     input.spmi[0] = 0;
     input.wifi[0] = 2;
     input.adsp[0] = input.adsp[1] = input.adsp[3] = INT32_MIN;

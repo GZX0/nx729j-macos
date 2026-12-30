@@ -50,7 +50,11 @@ unsigned masked, ipccId, ipccClears, shutdowns, pasError, stopped[2], releases, 
 unsigned ipccCfg, cfgReads, cfgFlipAt, recvReads, queued;
 unsigned cfgWrites, cfgFailure;
 #if NX729J_ADSP
-static unsigned installed, unmasked;
+static unsigned installed, unmasked, rearms, delayedReads, delays, triggers;
+static unsigned echoedControl, controlReads;
+static bool maskFail, rearmFail, gatedPending;
+uint32_t nx_rsc_failure[9];
+void IODelay(unsigned us) { assert(us == 1); ++delays; }
 #endif
 QcomSmp2p gP2p;
 uint32_t incoming[QCOM_SMP2P_ITEM_BYTES / 4], outgoing[QCOM_SMP2P_ITEM_BYTES / 4];
@@ -59,7 +63,7 @@ int nxCompleted, gSmem, gPart, gDtbImage, gAdspImage;
 bool ack;
 uint64_t now;
 enum Result { Success, LostIrq, Busy, Incomplete0, Incomplete1, Delayed, Foreign, ChangedMask,
-              LostPending, BadRead, Issued } result;
+              LostPending, BadRead, Issued, TriggeredDone, TriggeredOnly, UnknownBit, MissingIssued, Duplicate } result;
 unsigned failWrite, badReg;
 constexpr uint32_t active = 1u << 16, triggered = active | (1u << 24);
 static bool slotWrite(unsigned reg) {
@@ -89,6 +93,8 @@ uint32_t rd(const Window &w, uint64_t at) {
     assert(&w == &gRsc && !(at & 3) && at < sizeof rsc);
     const unsigned reg = unsigned(at / 4);
 #if NX729J_ADSP
+    if (reg==control && controlReads) { --controlReads; return echoedControl; }
+    if (reg==irqStatus && gatedPending) return rsc[reg]&rsc[irqEnable];
     if (reg==3 || (reg>=wcn && reg<wcn+4) || (reg>=touch && reg<touch+4)) {
         // The DRV config is read once per pass, before any active slot.
         if (reg==3 && slotFault && ++slotPasses==slotAt) {
@@ -134,6 +140,9 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
     if (reg == control && rsc[reg] == triggered) assert(value == active);
     if (reg == control && value == triggered)
         assert(rsc[reg] == active && rsc[slotWait] == 3 && !(rsc[irqStatus] & 2));
+    if (reg == control && value == triggered) ++triggers;
+    if (reg == control && rsc[reg]!=value) {echoedControl=rsc[reg]; controlReads=delayedReads;}
+    if (reg == irqEnable && (rsc[irqStatus]&2)) assert(value&2);
     if (failWrite == writes) return;
 #endif
     rsc[reg] = value;
@@ -141,6 +150,7 @@ void wr(const Window &w, uint64_t at, uint32_t value) {
         assert(value == 2);
 #if NX729J_ADSP
         assert((rsc[status] & 1) && (rsc[cmd0] & complete) && (rsc[cmd1] & complete));
+        assert(!(unmasked & 1) && (rsc[irqEnable] & 2));
         assert(!rsc[control] && !rsc[enable] && !rsc[slotWait] && (rsc[irqStatus] & 2));
 #endif
         ++clears;
@@ -181,6 +191,12 @@ static unsigned unmasked;
 int maskSpi(uint32_t spi, bool mask) {
     assert(mask && (spi == 32 + kSpiIpcc || spi == 32 + kSpiRsc || spi == 518));
     masked |= spi == 32 + kSpiIpcc ? 1u : spi == 518 ? 4u : 2u;
+#if NX729J_ADSP
+    if (spi == 32 + kSpiRsc) {
+        if (maskFail) return -1;
+        unmasked &= ~1u;
+    }
+#endif
     if (spi == 518) {
         if (cleanupEdge) irqCallback(nullptr);
         if (maskError) return -1;
@@ -203,6 +219,15 @@ int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
 }
 static unsigned enableFail;
 static void (*callbacks[3])(void *);
+int armcpu_nx_rsc_rearm(void (*cb)(void *), uint32_t count) {
+    assert(cb && cb==callbacks[0] && count==rearms+1 && count==clears);
+    assert((installed&1) && !(unmasked&1) && !(rsc[irqStatus]&2));
+    assert(!rsc[enable] && !rsc[slotWait] && !rsc[control] && !gRscDone && !gRscIrqBits);
+    if (rearmFail) return -2;
+    ++rearms;
+    unmasked|=1;
+    return 0;
+}
 static unsigned slot(uint32_t spi) {
     assert(spi == 37 || spi == 261 || spi == 518);
     return spi == 37 ? 0u : spi == 261 ? 1u : 2u;
@@ -266,9 +291,14 @@ uint32_t waitEvents(uint32_t ms) {
         if (result != Incomplete0) rsc[cmd0] = complete;
         if (result != Incomplete1 && result != Delayed) rsc[cmd1] = complete;
         if (result == Issued) { rsc[cmd0] |= 256; rsc[cmd1] |= 256; }
+        if (result == TriggeredDone) rsc[cmd0]=rsc[cmd1]=0x10101;
+        if (result == TriggeredOnly) rsc[cmd1]=0x101;
+        if (result == UnknownBit) rsc[cmd0]=0x10103;
+        if (result == MissingIssued) rsc[cmd0]=0x10001;
         if (result == Foreign) rsc[irqStatus] |= 4;
         if (result == BadRead) rsc[badReg] = UINT32_MAX;
         if (result != LostIrq) rscIrq(nullptr);
+        if (result == Duplicate) rscIrq(nullptr);
         if (result == ChangedMask) rsc[irqEnable] ^= 4;
         if (result == LostPending) rsc[irqStatus] &= ~2u;
     } else if (result == Delayed && start >= 20) rsc[cmd1] = complete;
@@ -299,6 +329,9 @@ void reset() {
     rsc[irqStatus] = rsc[status] = 1;
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
+    memset(nx_rsc_failure,0,sizeof nx_rsc_failure);
+    rearms=delayedReads=delays=triggers=echoedControl=controlReads=0;
+    maskFail=rearmFail=gatedPending=false;
     nxSmp2pPaused = nxClientPending = false;
     nxRscHandoff = {};
     nxIpccOwned = nxIpccExpected = 0;
@@ -499,6 +532,62 @@ void onlineVotes() {
         }
     }
 }
+void rscV3Checks() {
+    auto phone=[] {
+        reset();
+        gatedPending=true;
+        rsc[irqEnable]=1; rsc[irqStatus]=0;
+        nxRscHandoff={rsc[0],rsc[3],1,1,7};
+        nxIpccInherited=ipccCfg;
+        gLcx.level_count=8;
+        gLmx.level_count=5;
+        assert(attachIrqs());
+    };
+    // Exercise independent hazards, then both together. Never drop
+    // IRQ_ENABLE[1] while IRQ_STATUS[1] is still needed for ownership.
+    for (unsigned mode=0; mode<4; ++mode) {
+        phone();
+        gatedPending=mode&1;
+        result=(mode&2)?TriggeredDone:Issued;
+        delayedReads=3;
+        assert(!vote(7,4) && !vote(0,0));
+        assert(triggers==2 && rearms==2 && unmasked==7 && clears==2 && delays==24);
+        assert(!nx_rsc_failure[0] && !nxVoteInFlight && rsc[irqEnable]==1 && !rsc[irqStatus]);
+        assert(rsc[wcn]==1 && rsc[touch]==7 && native_adsp_stats[15]==0x20000);
+    }
+    const unsigned unsafe[]={1,0x100,0x101,0x10001,0x10103,UINT32_MAX};
+    for (unsigned v:unsafe) {
+        phone();
+        rsc[cmd1]=v;
+        assert(vote(7,4)==-5 && !writes && !triggers && !clears);
+        assert(nx_rsc_failure[0]==NxVoteTrace::Inherited && nx_rsc_failure[6]==v);
+    }
+    const Result faults[]={LostIrq,TriggeredOnly,UnknownBit,MissingIssued,Duplicate,LostPending};
+    for (Result fault:faults) {
+        phone();
+        rsc[cmd0]=rsc[cmd1]=0x10101;
+        result=fault;
+        const bool timeout=(fault==LostIrq || fault==TriggeredOnly);
+        assert(vote(7,4)==(timeout?-60:-5) && triggers==1 && !clears && !rearms && nxVoteInFlight);
+        assert(nx_rsc_failure[0]==NxVoteTrace::Wait);
+        assert(nx_rsc_failure[1]==(fault==LostIrq ? 0x8407u : 0x18407u));
+        if (fault==UnknownBit) assert(nx_rsc_failure[5]==0x10103 && nx_rsc_failure[6]==complete);
+        if (fault==LostPending) assert(nx_rsc_failure[2]==3 && !nx_rsc_failure[3]);
+        const unsigned before=writes;
+        assert(vote(0,0)==-16 && writes==before && nx_rsc_failure[0]==NxVoteTrace::Wait);
+    }
+    phone();
+    delayedReads=33;
+    assert(vote(7,4)==-5 && !triggers && !clears && delays==32 && nxVoteInFlight);
+    assert(nx_rsc_failure[0]==NxVoteTrace::Program && nx_rsc_failure[7]==0xfc4 && !nx_rsc_failure[8]);
+    phone();
+    maskFail=true;
+    assert(vote(7,4)==-5 && !clears && !rearms && nxBlocked() && !gRscDone);
+    phone();
+    rearmFail=true;
+    assert(vote(7,4)==-5 && clears==1 && !rearms && !(unmasked&1) && nxVoteInFlight);
+    assert(nx_rsc_failure[0]==NxVoteTrace::Rearm && rsc[irqEnable]==1 && vote(0,0)==-16);
+}
 void voteChecks() {
     // The actual phone retains 1/0/7. The trigger and acknowledge may
     // not touch TCS0/2 even if the peer changes during the second pass.
@@ -597,7 +686,7 @@ void voteChecks() {
         result = change;
         assert(attachIrqs() && vote(5, 6) < 0 && nxVoteInFlight && !clears);
         if (change == Foreign) assert(rsc[irqStatus] == 7 && masked == 2);
-        if (change == ChangedMask) assert(!rsc[irqEnable]);
+        if (change == ChangedMask) assert(rsc[irqEnable]==2);
     }
     // The legacy mask can start with or without TCS1 enabled. Lose one
     // state-changing write at each step, including the final W1C/restore.
@@ -949,11 +1038,12 @@ int main() {
         assert(gPending == kEvSmp2p && (native_adsp_stats[15] & 0x8000));
         // Even a delayed IRQ may only mask its own interrupt.
         if (failure == LostIrq) rscIrq(nullptr);
-        assert(rsc[irqEnable] == 4 && rsc[irqStatus] == 3 && !clears);
+        assert(rsc[irqEnable] == 6 && rsc[irqStatus] == 3 && !clears && !(unmasked & 1));
         const unsigned count = writes;
         assert(vote(0, 0) == -16 && writes == count && rsc[enable] == 3);
     }
     onlineVotes();
+    rscV3Checks();
     voteChecks();
     smpEvents();
     watchdogChecks();

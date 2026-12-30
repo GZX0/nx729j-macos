@@ -20,7 +20,8 @@ ROWS = (
 )
 ADSP = ("not sampled", "mapping", "survey", "firmware", "SMP2P", "doorbells",
         "load state", "rails", "DTB", "load", "start", "ready", "GLINK", "channel")
-WCN = {-7: "thread failed", -1: "mapping failed", 0: "not sampled", 1: "mapped", 2: "snapshot"}
+WCN = {-7: "thread failed", -1: "mapping failed", 0: "not sampled", 1: "mapped", 2: "snapshot",
+       17: "PCIe configuration read"}
 FIRMWARE = rf"fw st={INT} err={INT} dtb_kib={INT} dsp_kib={INT} lcx={INT} lmx={INT}"
 CHECKS = {0: "not sampled", 1: "running", 2: "checked", -1: "DTB", -2: "DSP",
           -3: "cmd-db copy", -4: "LCX", -5: "LMX"}
@@ -104,7 +105,7 @@ def firmware(line):
         raise ValueError("inconsistent firmware results")
     result = CHECKS[state] if state == 2 else f"first failure={CHECKS[state]} err={err}"
     return (f"Firmware {result} DTB={dtb}KiB DSP={dsp}KiB LCX={lcx} LMX={lmx}\n"
-            "Layout and ARC samples only. No DSP start or signature check.")
+            "The preflight checks layout and ARC indices only.")
 
 # https://github.com/gregkh/linux/blob/v6.18.66/drivers/pinctrl/qcom/pinctrl-sm8550.c#L1574-L1594
 # https://github.com/gregkh/linux/blob/v6.18.66/arch/arm64/boot/dts/qcom/sm8550.dtsi#L4903-L4917
@@ -535,6 +536,28 @@ def drv2_status(line):
             "Snapshot only. IRQ routing and exclusive ownership remain unverified.")
 
 
+def tcs1_failure(line):
+    form = (rf"tcs1 step=([1-9]|10|11) votes={HEX} irq={HEX}/{HEX} status={HEX} "
+            rf"cmd={HEX}/{HEX} off={HEX} value={HEX}")
+    match = re.fullmatch(form, line)
+    if not match:
+        raise ValueError("invalid TCS1 failure record")
+    step = int(match[1])
+    steps = ("inherited CMD status", "program", "prepared", "arm", "trigger", "wait",
+             "completion check", "retire", "ack", "restore", "GIC rearm")
+    votes, mask, pending, status, cmd0, cmd1, offset, value = (int(x, 16) for x in match.groups()[1:])
+    # The offset is relative to APPS DRV2. Only IRQ_ENABLE, TCS1 control,
+    # WAIT, CMD_ENABLE and two command triplets have a put/readback pair.
+    if offset not in (0xd00, 0xfc0, 0xfc4, 0xfcc, 0xfd4, 0xfd8, 0xfdc, 0xfec, 0xff0, 0xff4, 0xffffffff):
+        raise ValueError("unexpected TCS1 register")
+    levels = ("vote fields unavailable" if votes == 0xffffffff else
+              f"LCX={votes & 255} LMX={votes >> 8 & 127} in_flight={votes >> 15 & 1} IRQ count={votes >> 16}")
+    return (f"TCS1 first failure step={step} ({steps[step - 1]}) votes=0x{votes:x} {levels}\n"
+            f"IRQ enable=0x{mask:x} pending=0x{pending:x} status=0x{status:x} cmd=0x{cmd0:x}/0x{cmd1:x} "
+            f"last write offset=0x{offset:x} readback=0x{value:x}. "
+            "Latched values only. 0xffffffff may indicate an unavailable sample or failed read.")
+
+
 def acm_status(line):
     form = rf"acm st={INT} sid={INT} iso={INT} active={INT} vbus={INT} map={INT} phase={INT}"
     match = re.fullmatch(form, line)
@@ -570,6 +593,11 @@ def decode(data):
     if len(data) > LIMIT:
         raise ValueError("oversize report")
     lines = data.decode("ascii").replace("\r\n", "\n").removesuffix("\n").split("\n")
+    failure = None
+    if lines[-1].startswith("tcs1 "):
+        if len(lines) < len(ROWS) + 4 or not lines[len(ROWS)].startswith("fw st=2 ") or " amss=" not in lines[len(ROWS) + 2]:
+            raise ValueError("missing ADSP preflight or GCC record")
+        failure = tcs1_failure(lines.pop())
     drv = drv2_status(lines.pop()) if lines[-1].startswith("drv2 ") else None
     vset = s4g_vset(lines.pop()) if lines and lines[-1].startswith("vset ") else None
     handoff = drv and not vset and len(lines) == len(ROWS) + 3 and lines[2] == "wcn st=17 gdsc=0 off=0"
@@ -614,7 +642,9 @@ def decode(data):
     if tcs >= 0:
         if abs(stage) < 2 or ((rsc >> 16) & 255) != 3:
             raise ValueError("unexpected TCS sample")
-        report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1}")
+        report.append(f"TCS1 idle={tcs & 1} enabled={tcs >> 1 & 1} pending={tcs >> 2 & 1} (survey snapshot)")
+    if failure:
+        report.append(failure)
     if len(lines) > len(ROWS):
         report.append(firmware(lines[len(ROWS)]))
     if len(lines) >= len(ROWS) + 2:

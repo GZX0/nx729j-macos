@@ -75,6 +75,7 @@ extern "C" int armcpu_spi_mask(uint32_t, bool) __attribute__((weak_import));
 extern "C" int armcpu_nx_adsp_irq(uint32_t, uint32_t *, uint64_t *);
 extern "C" int armcpu_nx_adsp_reserve(uint32_t, void (*)(void *));
 extern "C" int armcpu_nx_adsp_enable(uint32_t, void (*)(void *), uint32_t *);
+extern "C" int armcpu_nx_rsc_rearm(void (*)(void *), uint32_t);
 #endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -85,6 +86,8 @@ extern "C" {volatile int32_t native_adsp_stats[16]; char native_adsp_text[96];}
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // One read-only snapshot of TCS1. -1 unavailable, bits 0..2 idle, commands enabled, IRQ pending.
 extern "C" {int32_t nx_rsc_sample = -1;}
+// First failed TCS1 transaction, published once by the ADSP worker.
+extern "C" {uint32_t nx_rsc_failure[9];}
 // [0] 0 off, 1 running, 2 complete, or first failure (-1 DTB, -2 DSP,
 // -3 database copy, -4 LCX, -5 LMX). [1] first error. [2..3] page-rounded
 // image spans in KiB. [4..5] maximum ARC indices. -1 means unavailable.
@@ -467,22 +470,24 @@ void rscIrq(void *) {
         return;
     }
     if (!status) return;
-    // Mask only our level interrupt. Never copy a failed read back into
-    // IRQ_ENABLE or acknowledge a request whose owner is ambiguous.
+    // On this RSC the pending indication may disappear with IRQ_ENABLE.
+    // Quiesce the owned level SPI at the GIC instead. Leave the RSC
+    // source enabled until both completions and the final W1C are checked.
     const uint32_t pair = __atomic_load_n(&nxRscIrqPair, __ATOMIC_ACQUIRE);
     if ((raw & ~7u) || pair != (enabled | (raw << 8)) ||
         rd(gRsc, kRscTcs + gLayout.irq_status) != raw || rd(gRsc, kRscTcs) != enabled) {
         nxBlockSpi(kSpiRsc);
         return;
     }
-    wr(gRsc, kRscTcs, enabled & ~status);
-    if (rd(gRsc, kRscTcs) != (enabled & ~status)) {nxBlockSpi(kSpiRsc); return;}
+    if (__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) ||
+        armcpu_spi_mask(32 + kSpiRsc, true) || rd(gRsc, kRscTcs) != enabled ||
+        rd(gRsc, kRscTcs + gLayout.irq_status) != raw) {nxBlockSpi(kSpiRsc); return;}
 #else
     const uint32_t status = rd(gRsc, kRscTcs + gLayout.irq_status) & gRscIrqBits;
     if (!status) return;
     wr(gRsc, kRscTcs + gLayout.irq_clear, status);
 #endif
-    native_adsp_stats[15] = native_adsp_stats[15] + (1 << 16);
+    __atomic_fetch_add(&native_adsp_stats[15], 1 << 16, __ATOMIC_RELAXED);
     __atomic_fetch_or(&gRscDone, status, __ATOMIC_RELEASE);
     wake(kEvRsc);
 }
@@ -726,26 +731,49 @@ struct NxRscPeers {
                first.irqStatus==(d.irqStatus&~kNxIrq);
     }
 };
-constexpr uint32_t nxIssued = 1u << 8, nxComplete = 1u << 16;
-
-bool nxVotePending(uint32_t masked) {
-    const uint32_t pending = rd(gRsc, kRscTcs + gLayout.irq_status);
-    return pending != UINT32_MAX && (pending & (masked | kNxIrq)) == kNxIrq &&
-           rd(gRsc, kRscTcs) == masked && !nxBlocked();
+// v3 CMD_STATUS: TRIGGERED[0], ISSUED[8], COMPLETED[16]. A retained
+// 0x10101 is legal at rest, but never substitutes for this vote's IRQ.
+constexpr uint32_t nxCmdTriggered = 1u, nxIssued = 1u << 8, nxComplete = 1u << 16;
+constexpr uint32_t nxCmdBits = nxCmdTriggered | nxIssued | nxComplete;
+struct NxVoteTrace {
+    enum Step : unsigned { Inherited = 1, Program, Prepared, Arm, Trigger, Wait,
+                           Completion, Retire, Ack, Restore, Rearm };
+    uint32_t enabled = UINT32_MAX, pending = UINT32_MAX, status = UINT32_MAX;
+    uint32_t cmd[2] = {UINT32_MAX, UINT32_MAX}, offset = UINT32_MAX, value = UINT32_MAX;
+    int error(Step step, int rc = -5) const {
+        // No extra MMIO on a failure path. These are the last observations
+        // made by the worker, not a live snapshot of the controller.
+        if (!__atomic_load_n(&nx_rsc_failure[0], __ATOMIC_ACQUIRE)) {
+            const uint32_t fields[] = {uint32_t(__atomic_load_n(&native_adsp_stats[15], __ATOMIC_ACQUIRE)),
+                                       enabled, pending, status, cmd[0], cmd[1], offset, value};
+            for (unsigned i = 0; i < 8; ++i)
+                __atomic_store_n(&nx_rsc_failure[i + 1], fields[i], __ATOMIC_RELAXED);
+            __atomic_store_n(&nx_rsc_failure[0], unsigned(step), __ATOMIC_RELEASE);
+        }
+        return rc;
+    }
+};
+bool nxVotePending(uint32_t armed, NxVoteTrace &trace) {
+    trace.pending = rd(gRsc, kRscTcs + gLayout.irq_status);
+    trace.enabled = rd(gRsc, kRscTcs);
+    return !(trace.pending & ~7u) && (trace.pending & armed) == kNxIrq &&
+           trace.enabled == armed && !nxBlocked();
 }
 // Wait for the interrupt and both command completions. A late CMD_STATUS
 // can be retried. A malformed read or changed ownership cannot.
-int nxVoteDone(uint32_t masked) {
+int nxVoteDone(uint32_t armed, NxVoteTrace &trace) {
     if (nxBlocked()) return -5;
     if (!(__atomic_load_n(&gRscDone, __ATOMIC_ACQUIRE) & kNxIrq)) return 0;
     const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
-    const uint32_t status = rd(gRsc, base + gLayout.status);
-    if (status == UINT32_MAX || !nxVotePending(masked)) return -5;
-    bool done = status & 1u;
-    for (unsigned i = 0; i < 2; ++i) {
-        const uint32_t cmd = rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride);
-        if (cmd & ~(nxIssued | nxComplete)) return -5;
+    trace.status = rd(gRsc, base + gLayout.status);
+    if (trace.status > 1 || !nxVotePending(armed, trace)) return -5;
+    for (unsigned i = 0; i < 2; ++i)
+        trace.cmd[i] = rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride);
+    bool done = trace.status == 1;
+    for (const auto cmd : trace.cmd) {
+        if (cmd & ~nxCmdBits) return -5;
         if (!(cmd & nxComplete)) done = false;
+        else if ((cmd & nxCmdTriggered) && !(cmd & nxIssued)) return -5;
     }
     return done ? 1 : 0;
 }
@@ -761,13 +789,28 @@ int vote(uint32_t lcx, uint32_t lmx) {
     const unsigned n = qcom_rpmh_active_request(&gLayout, kNxTcs, addresses, values, 2, writes, 16);
     if (!n) return -22;
     const uint64_t base = kRscTcs + kNxTcs * gLayout.tcs_stride;
-    const uint32_t masked = irqEnable & ~kNxIrq, armed = irqEnable | kNxIrq;
+    const uint32_t armed = irqEnable | kNxIrq;
     NxRscPeers peers{};
     if (!peers.check(irqEnable, NxRscPeers::Idle)) return -16;
-    auto put = [&](uint64_t off, uint32_t value) {
+    using T = NxVoteTrace;
+    T trace{};
+    trace.enabled = irqEnable;
+    trace.pending = peers.first.irqStatus;
+    auto put = [&](uint64_t off, uint32_t value, uint32_t prior = 0) {
         if (nxBlocked()) return false;
+        trace.offset = uint32_t(off);
         wr(gRsc, off, value);
-        return rd(gRsc, off) == value;
+        // rpmh-rsc.c write_tcs_reg_sync: CONTROL can be posted. Only
+        // wait on the known old value. Never rewrite a trigger on timeout.
+        trace.value = rd(gRsc, off);
+        if (off == base + gLayout.control) {
+            for (unsigned i = 0; i < 32 && trace.value == prior && prior != value; ++i) {
+                if (nxBlocked() || !nxAuditAwake()) return false;
+                IODelay(1);
+                trace.value = rd(gRsc, off);
+            }
+        }
+        return trace.value == value && !nxBlocked();
     };
     auto matches = [&](uint32_t control) {
         if (rd(gRsc, base + gLayout.control) != control ||
@@ -780,49 +823,64 @@ int vote(uint32_t lcx, uint32_t lmx) {
         }
         return true;
     };
-    for (unsigned i = 0; i < 2; ++i)
-        if (rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride) & ~(nxIssued | nxComplete)) return -5;
+    for (unsigned i = 0; i < 2; ++i) {
+        const uint32_t cmd = trace.cmd[i] = rd(gRsc, base + gLayout.cmd_data + 4u + i * gLayout.cmd_stride);
+        if (cmd && cmd != nxComplete && cmd != (nxIssued | nxComplete) && cmd != nxCmdBits)
+            return trace.error(T::Inherited);
+    }
+    trace.cmd[0] = trace.cmd[1] = UINT32_MAX;
     nxVoteInFlight = true;
     native_adsp_stats[15] = (native_adsp_stats[15] & ~0xffff) | int32_t(lcx | lmx << 8 | (1u << 15));
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
     // No pre-emptive IRQ acknowledgement. Verify both commands before
     // publishing the interrupt owner and issuing the final trigger.
     for (unsigned i = 0; i + 1 < n; ++i)
-        if (writes[i].offset != gLayout.irq_clear && !put(kRscTcs + writes[i].offset, writes[i].value)) return -5;
-    const uint32_t status = rd(gRsc, base + gLayout.status);
-    if (!(status & 1u) || status == UINT32_MAX || !matches(nxActive) ||
-        !peers.check(irqEnable, NxRscPeers::Prepared) || rd(gRsc, kRscTcs) != irqEnable ||
-        (rd(gRsc, kRscTcs + gLayout.irq_status) & armed) ||
-        (armed != irqEnable && !put(kRscTcs, armed)) ||
-        !peers.check(armed, NxRscPeers::Prepared) || (rd(gRsc, kRscTcs + gLayout.irq_status) & armed)) return -5;
+        if (writes[i].offset != gLayout.irq_clear && !put(kRscTcs + writes[i].offset, writes[i].value))
+            return trace.error(T::Program);
+    trace.status = rd(gRsc, base + gLayout.status);
+    if (trace.status != 1 || !matches(nxActive) || !peers.check(irqEnable, NxRscPeers::Prepared) ||
+        (trace.enabled = rd(gRsc, kRscTcs)) != irqEnable ||
+        (trace.pending = rd(gRsc, kRscTcs + gLayout.irq_status)) != peers.first.irqStatus)
+        return trace.error(T::Prepared);
+    if ((armed != irqEnable && !put(kRscTcs, armed)) || !peers.check(armed, NxRscPeers::Prepared) ||
+        (trace.enabled = rd(gRsc, kRscTcs)) != armed ||
+        (trace.pending = rd(gRsc, kRscTcs + gLayout.irq_status)) != peers.first.irqStatus)
+        return trace.error(T::Arm);
     __atomic_store_n(&nxRscIrqPair, armed | ((peers.first.irqStatus|kNxIrq)<<8), __ATOMIC_RELEASE);
     __atomic_store_n(&gRscIrqBits, kNxIrq, __ATOMIC_RELEASE);
-    if (!put(base + gLayout.control, nxTriggered)) return -5;
+    if (!put(base + gLayout.control, nxTriggered, nxActive)) return trace.error(T::Trigger);
+    trace.status = UINT32_MAX;
     uint64_t deadline;
     clock_interval_to_deadline(100, kMillisecondScale, &deadline);
     uint32_t deferred = 0;
     // A handover callback can itself vote. Keep other messages pending until
     // the caller has finished with TCS1 instead of recursing into service().
-    int done = nxVoteDone(masked);
+    int done = nxVoteDone(armed, trace);
     while (!done && mach_absolute_time() < deadline) {
         deferred |= waitEvents(10) & ~kEvRsc;
-        done = nxVoteDone(masked);
+        done = nxVoteDone(armed, trace);
     }
     if (deferred) __atomic_fetch_or(&gPending, deferred, __ATOMIC_RELEASE);
-    if (done <= 0) return done ? done : -60;
+    if (done <= 0) return trace.error(T::Wait, done ? done : -60);
     // Linux rpmh-rsc.c __tcs_set_trigger(false): clear trigger before
     // clearing active mode. Retire the two slots before acknowledging IRQ.
-    if (!matches(nxTriggered) || !peers.check(masked, NxRscPeers::Completed) || !put(base + gLayout.control, nxActive) ||
-        !put(base + gLayout.control, 0) || !put(base + gLayout.cmd_enable, 0) ||
-        !put(base + gLayout.wait_for_cmpl, 0) || !peers.check(masked, NxRscPeers::Retired) || !nxVotePending(masked)) return -5;
+    if (!matches(nxTriggered) || !peers.check(armed, NxRscPeers::Completed)) return trace.error(T::Completion);
+    if (!put(base + gLayout.control, nxActive, nxTriggered) || !put(base + gLayout.control, 0, nxActive) ||
+        !put(base + gLayout.cmd_enable, 0) || !put(base + gLayout.wait_for_cmpl, 0) ||
+        !peers.check(armed, NxRscPeers::Retired) || !nxVotePending(armed, trace) ||
+        trace.pending != (peers.first.irqStatus | kNxIrq)) return trace.error(T::Retire);
     wr(gRsc, kRscTcs + gLayout.irq_clear, kNxIrq);
-    uint32_t current;
-    if (!nxRscAvailable(&current) || current != masked || !peers.check(masked, NxRscPeers::Idle)) return -5;
+    trace.pending = rd(gRsc, kRscTcs + gLayout.irq_status);
+    if (trace.pending != peers.first.irqStatus || !nxRscAvailable(&trace.enabled) ||
+        trace.enabled != armed || !peers.check(armed, NxRscPeers::Idle)) return trace.error(T::Ack);
+    if ((irqEnable != armed && (rd(gRsc, kRscTcs) != armed || !put(kRscTcs, irqEnable))) ||
+        !peers.check(irqEnable, NxRscPeers::Idle)) return trace.error(T::Restore);
+    trace.enabled = irqEnable;
     __atomic_store_n(&gRscIrqBits, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&nxRscIrqPair, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gRscDone, 0, __ATOMIC_RELEASE);
-    if (irqEnable != masked && (rd(gRsc, kRscTcs) != masked || !put(kRscTcs, irqEnable))) return -5;
-    if (!peers.check(irqEnable, NxRscPeers::Idle)) return -5;
+    const uint32_t count = uint32_t(__atomic_load_n(&native_adsp_stats[15], __ATOMIC_ACQUIRE)) >> 16;
+    if (nxBlocked() || !count || armcpu_nx_rsc_rearm(rscIrq, count) || nxBlocked()) return trace.error(T::Rearm);
     nxVoteInFlight = false;
     native_adsp_stats[15] = native_adsp_stats[15] & ~(1 << 15);
     return 0;
