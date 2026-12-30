@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Run from the logged-in desktop account on macOS. No camera, recording,
-// screen capture, codec input, display mode changes or HID attachment.
+// screen capture, user media, display mode changes or HID attachment.
 // clang -fobjc-arc nx729j-av-check.m -o avcheck -framework Foundation -framework CoreAudio \
 //   -framework CoreGraphics -framework Metal -framework VideoToolbox -framework IOKit -framework CoreFoundation -framework CoreMedia
 #import <Foundation/Foundation.h>
@@ -141,6 +141,76 @@ static void requiredEncoder(void) {
     }
 }
 
+// Decoder configuration records for a single 1280x720, 30 Hz, 8-bit
+// YUV420 solid grey frame, generated with x264, x265 and SVT-AV1. The
+// reference MP4s decoded independently. No frame is submitted here.
+// The optional control checks format acceptance only if a required
+// hardware session fails. It must never count as hardware support.
+static void requiredDecoder(void) {
+    static const uint8_t avc[]={
+        0x01,0x64,0x00,0x1f,0xff,0xe1,0x00,0x19,0x67,0x64,0x00,0x1f,0xac,0xd9,0x40,0x50,
+        0x05,0xba,0x10,0x00,0x00,0x03,0x00,0x10,0x00,0x00,0x03,0x03,0xc0,0xf1,0x83,0x19,
+        0x60,0x01,0x00,0x04,0x68,0xef,0x8f,0xcb,0xfd,0xf8,0xf8,0x00
+    };
+    static const uint8_t hevc[]={
+        0x01,0x01,0x60,0x00,0x00,0x00,0x90,0x00,0x00,0x00,0x00,0x00,0x5d,0xf0,0x00,0xfc,
+        0xfd,0xf8,0xf8,0x00,0x00,0x0f,0x03,0x20,0x00,0x01,0x00,0x18,0x40,0x01,0x0c,0x01,
+        0xff,0xff,0x01,0x60,0x00,0x00,0x03,0x00,0x90,0x00,0x00,0x03,0x00,0x00,0x03,0x00,
+        0x5d,0x95,0x94,0x09,0x21,0x00,0x01,0x00,0x2a,0x42,0x01,0x01,0x01,0x60,0x00,0x00,
+        0x03,0x00,0x90,0x00,0x00,0x03,0x00,0x00,0x03,0x00,0x5d,0xa0,0x02,0x80,0x80,0x2d,
+        0x16,0x59,0x59,0x52,0x93,0x0b,0x9a,0x02,0x00,0x00,0x03,0x00,0x02,0x00,0x00,0x03,
+        0x00,0x3c,0x10,0x22,0x00,0x01,0x00,0x06,0x44,0x01,0xc0,0x73,0xc0,0x89
+    };
+    static const uint8_t av1[]={
+        0x81,0x05,0x0c,0x00,0x0a,0x0c,0x02,0x00,0x00,0x2d,0x2a,0x67,0xfd,0x9e,0x01,0x7c,
+        0x00,0x20
+    };
+    const struct {const char *name; CMVideoCodecType type; NSString *__unsafe_unretained atom;
+                  const uint8_t *bytes; size_t count;} configs[]={
+        {"avc",kCMVideoCodecType_H264,@"avcC",avc,sizeof avc},
+        {"hevc",kCMVideoCodecType_HEVC,@"hvcC",hevc,sizeof hevc},
+        {"av1",kCMVideoCodecType_AV1,@"av1C",av1,sizeof av1}
+    };
+    NSDictionary *required=@{(__bridge NSString *)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:@YES};
+    for (unsigned i=0;i<3;++i) @autoreleasepool {
+        NSData *atom=[NSData dataWithBytes:configs[i].bytes length:configs[i].count];
+        NSDictionary *extensions=@{(__bridge NSString *)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms:
+                                      @{configs[i].atom:atom}};
+        CMVideoFormatDescriptionRef fmt=NULL;
+        OSStatus desc=CMVideoFormatDescriptionCreate(NULL,configs[i].type,1280,720,
+                                                    (__bridge CFDictionaryRef)extensions,&fmt);
+        if (desc!=noErr || !fmt) {
+            printf("codec=%s decoder_format_rc=%d created=0\n",configs[i].name,(int)desc);
+            if (fmt) CFRelease(fmt);
+            continue;
+        }
+        int accepted=-1;
+        for (unsigned ireq=0;ireq<2;++ireq) {
+            VTDecompressionSessionRef session=NULL;
+            OSStatus rc=VTDecompressionSessionCreate(NULL,fmt,ireq?NULL:(__bridge CFDictionaryRef)required,
+                                                      NULL,NULL,&session);
+            int ok=rc==noErr && session!=NULL,active=-1;
+            if (ok) {
+                CFTypeRef value=NULL;
+                if (VTSessionCopyProperty(session,kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                          NULL,&value)==noErr && value && CFGetTypeID(value)==CFBooleanGetTypeID())
+                    active=CFBooleanGetValue((CFBooleanRef)value);
+                if (value) CFRelease(value);
+            }
+            if (session) {
+                VTDecompressionSessionInvalidate(session);
+                CFRelease(session);
+            }
+            if (!ireq) {
+                printf("codec=%s decoder_required_rc=%d created=%d active=%d ",configs[i].name,(int)rc,ok,active);
+                if (ok) break;
+            } else accepted=ok;
+        }
+        printf("format_control=%d\n",accepted);
+        CFRelease(fmt);
+    }
+}
+
 static void power(void) {
     CFTypeRef info=IOPSCopyPowerSourcesInfo();
     CFArrayRef sources=info?IOPSCopyPowerSourcesList(info):NULL;
@@ -156,6 +226,7 @@ int main(int argc,char **argv) {
         else if (!strcmp(argv[1],"display")) screen();
         else if (!strcmp(argv[1],"video")) codecs();
         else if (!strcmp(argv[1],"hardware")) requiredEncoder();
+        else if (!strcmp(argv[1],"decoder")) requiredDecoder();
         else if (!strcmp(argv[1],"power")) power();
         else return 2;
     }
