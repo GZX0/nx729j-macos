@@ -39,8 +39,10 @@ static bool (*qcom_ucsi_connection)(uint32_t *,uint32_t *);
 static bool (*sheng_dp_is_active)();
 
 struct Map {
-    unsigned getLength() const {return fault==Short ? 0xff : 0x100;}
+    unsigned length;
+    unsigned getLength() const {return length;}
 } maps[4];
+static unsigned badMap=4, badKind;
 struct Window {Map *map; volatile uint32_t *va;};
 static bool mapWindow(Window &w,uint64_t base,uint64_t size,IOOptionBits mode) {
     constexpr unsigned bases[]={kSpmiCore,kSpmiCnfg,kSpmiObs,0xf10b000};
@@ -51,9 +53,17 @@ static bool mapWindow(Window &w,uint64_t base,uint64_t size,IOOptionBits mode) {
     assert(i!=3 || (awake && fault!=NoTouch && fault!=DpInUse));
     // IOKit may return a map with no VA. The caller must release it too.
     w.map=&maps[mapped++];
+    w.map->length=unsigned(size)-(i==3 && fault==Short);
     if ((i<3 && int(fault)==FailedCore+int(i)) || (i==3 && fault==Unmapped)) return false;
     uint32_t *pages[]={core,config,observer,pin};
     w.va=reinterpret_cast<uint32_t *>(uintptr_t(pages[i])+(i==3 && fault==Misaligned));
+    if (i==badMap) {
+        if (badKind==1) --w.map->length;
+        if (badKind==2) w.va=nullptr;
+        if (badKind==3) w.va=reinterpret_cast<uint32_t *>(uintptr_t(w.va)+1);
+        if (badKind==4) w.va=reinterpret_cast<uint32_t *>(UINTPTR_MAX-3);
+        if (badKind==5) awake=false;
+    }
     return true;
 }
 static void release(Window &w) {
@@ -86,6 +96,16 @@ int main() {
     core[BR_FEATURES/4]=768;
     core[BR_APID_MAP/4]=0x170100;
     core[BR_APID_MAP/4+767]=0x1072b00;
+    fault=Ok;
+    nx_ac_awake=+[](){return awake;};
+    for (badMap=0;badMap<4;++badMap) for (badKind=1;badKind<=5;++badKind) {
+        awake=true; requested=samples=0;
+        char line[512]={};
+        const int rc=nx_port_status(line,sizeof line);
+        assert(!mapped && requested==badMap+1 && !strstr(line,"data=host"));
+        if (badMap<3 || badKind==5) assert(!samples);
+        else assert(rc>0 && samples==16 && strstr(line,"data=unknown"));
+    }
     for(int f=Ok;f<=FailedObs;++f)
     for(stopAt=1;stopAt<=((f==SleepDuring || f==DmaLoss) ? 16u : 1u);++stopAt) {
         fault=Fault(f);

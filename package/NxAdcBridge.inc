@@ -13,8 +13,7 @@ static int nx_monitor_call(bool (*awake)(void),Sample sample) {
     Window core{},config{},observer{};
     constexpr IOOptionBits ro=kIOMapInhibitCache|kIOMapReadOnly;
     auto mapped=[&](Window &w,uint64_t pa,unsigned bytes,IOOptionBits mode) {
-        return ready() && mapWindow(w,pa,bytes,mode) && w.map && w.va &&
-               w.map->getLength()>=bytes && !(reinterpret_cast<uintptr_t>(w.va)&3u);
+        return ready() && mapWindow(w,pa,bytes,mode) && nx_usb::covers(w,bytes) && ready();
     };
     int rc=-EIO;
     // The only writable aperture is the observer's EXT_READL command port.

@@ -5,6 +5,16 @@
 #include <stdint.h>
 
 namespace nx_usb {
+// Mapping success alone only confirms a non-null VA. Validate the complete
+// 32-bit aperture before using any of its offsets. The caller owns cleanup
+// even for a map with no VA or a shorter than requested span.
+template<class Window>
+inline bool covers(Window &w, uint64_t bytes) {
+    const uintptr_t start=reinterpret_cast<uintptr_t>(w.va);
+    return bytes && !(bytes&3u) && w.map && start && !(start&3u) &&
+           bytes-1<=UINTPTR_MAX-start && w.map->getLength()>=bytes;
+}
+
 class ObserverGuard final {
     // No allocation or waiting while another owner holds a peripheral
     // lease. A timed out command may still complete. Retire the channels.

@@ -2479,8 +2479,11 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     Window core{}, config{}, observer{}, direction{};
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     nx_port_live::Status port{};
-    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
-        mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+    const auto mapped=[&](Window &w,uint64_t pa,unsigned bytes,IOOptionBits mode) {
+        return ready() && mapWindow(w,pa,bytes,mode) && nx_usb::covers(w,bytes) && ready();
+    };
+    if (mapped(core, kSpmiCore, 0x3000, ro) && mapped(config, kSpmiCnfg, 0x4000, ro) &&
+        mapped(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
         // Same input and 0x100-byte read-only range as the board DP
         // observer. Never use an earlier DPSW snapshot for this cable.
@@ -2488,8 +2491,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
         const bool check=ready() && nx_touch_supply_ready() &&
             ((nx_ac_profile && nx_ac_profile()) || (nx_online::selected() && nx_online::allowed())) &&
             (!PE_parse_boot_arg_str("dp",dp,sizeof dp) || (dp[0]=='0' && !dp[1])) &&
-            mapWindow(direction,kTlmm+11*0x1000,0x100,ro) && direction.map->getLength()>=0x100 &&
-            !(reinterpret_cast<uintptr_t>(direction.va)&3u);
+            mapped(direction,kTlmm+11*0x1000,0x100,ro);
         const auto pin=[&](unsigned off) -> uint32_t {
             if (!check || (off && off!=4) || !ready() || !nx_touch_supply_ready()) return UINT32_MAX;
             return direction.va[off/4];
@@ -2548,8 +2550,11 @@ extern "C" int nx_charge_status(char *text, unsigned capacity) {
     Window core{}, config{}, observer{};
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     int rc = -EIO;
-    if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
-        mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
+    const auto mapped=[](Window &w,uint64_t pa,unsigned bytes,IOOptionBits mode) {
+        return mapWindow(w,pa,bytes,mode) && nx_usb::covers(w,bytes);
+    };
+    if (mapped(core, kSpmiCore, 0x3000, ro) && mapped(config, kSpmiCnfg, 0x4000, ro) &&
+        mapped(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
         const auto snapshot = nx_scpq::sample(arb, [&](int apid, uint8_t reg, uint8_t *value) {
             return br_read8(observer.va, &arb, apid, reg, value);
@@ -2578,8 +2583,7 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
     Window core{}, config{}, observer{};
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     auto mapped = [](Window &w, uint64_t pa, unsigned size, IOOptionBits mode) {
-        return mapWindow(w, pa, size, mode) && w.map->getLength() >= size &&
-               !(reinterpret_cast<uintptr_t>(w.va) & 3u);
+        return mapWindow(w, pa, size, mode) && nx_usb::covers(w,size);
     };
     *out = {nx_fan::Lpg::Mapping};
     if (mapped(core, kSpmiCore, 0x3000, ro) && mapped(config, kSpmiCnfg, 0x4000, ro) &&
