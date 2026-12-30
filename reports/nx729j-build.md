@@ -2,11 +2,11 @@
 
 ## 2026-12-30 手动 ADSP 与日常版 100eb67
 
-[构建 52678896575](https://github.com/GZX0/nx729j-macos/actions/runs/52678896575) 已成功。[内核源码 100eb67](https://github.com/GZX0/nx729j-macos/commit/100eb67c8bb7f559a91988d6f966670c9683ebf9) 合并了自 9def95e 起的 21 个提交。macOS 26 运行机耗时 12 分 56 秒，使用 `target=kernel` 和 `screen_settings=true`。本次只制作镜像，未重启手机或刷写分区。该版尚未在真机启动。
+[构建 52678896575](https://github.com/GZX0/nx729j-macos/actions/runs/52678896575) 已成功。[内核源码 100eb67](https://github.com/GZX0/nx729j-macos/commit/100eb67c8bb7f559a91988d6f966670c9683ebf9) 合并了自 9def95e 起的 21 个提交。macOS 26 运行机耗时 12 分 56 秒，使用 `target=kernel` 和 `screen_settings=true`。在线版随后写入手机的 `boot_a`，已进入桌面并恢复自动联网与 SSH。ADSP 未启动，UCSI 离线。
 
 | boot_a 文件 | 使用场景 | SHA-256 |
 | --- | --- | --- |
-| nx729j-100eb67-adsp-online.img | 下次先测试。保留联网与桌面，管理员可手动请求 ADSP | `b12e5207a5b4dfc30876b3e61d1c73e57149a7fb49899361d45ced409ebf2e1c` |
+| nx729j-100eb67-adsp-online.img | 当前实机版本。保留联网与桌面，管理员可手动请求 ADSP | `b12e5207a5b4dfc30876b3e61d1c73e57149a7fb49899361d45ced409ebf2e1c` |
 | nx729j-100eb67-control-center.img | 同一内核，日常启动，沿用已验证的菜单，ADSP 关闭 | `d1954ee06af57d9c05c1c458b5dfc34c80236c32c4e02f272f838784edd71107` |
 | nx729j-9def95e-control-center.img | 上一版已实测可联网和调光，保留回退 | `06f14f028a77df27c9a7784db265ab3eda31aea32dd171bf7bbba2901286e236` |
 
@@ -18,11 +18,17 @@
 - 对照 GitHub 归档摘要及构建日志，核对解密内核 SHA-256 `63da637af12fb28603290067a47ef2510133ac466638b3e516373125f839e335`。换入手机 A740 固件后，两份镜像中的内核 SHA-256 均为 `0c1d1956c1a9127b3ba141beaba614be9279f4904ad8c6c46d99eb4fb47cfddf`。
 - 从磁盘重新解包并验证启动头、UEFI、DTB、FAT 镜像和两份分配表、192 GiB Data 配对、无线载荷、信任缓存及根卷策略。两份菜单参数均为 995 字节，已核对内核内置的看门狗参数。
 
-### 下一轮实机顺序
+### 刷写和在线复核
 
-在确认用户已准备好后，仅更新 boot_a。先核对桌面、SSH、触控、亮度和唤醒。之后按[通信检查](nx729j-pdc-next.md)复查 `kern.nxbat_start`、资源表、第 5 项的 IPCC 与 DRV2、第 7 项的 PDC6 与 SPI486。启动前应看到 `start=1`、`bcm=00000000` 和 `ipcc_ack=explicit`。若 PDC 3.0.0 仍为类型 4、使能 0，或 SPI 无法判断，停止启动尝试，保留 Wi-Fi。仅当资源归属、路由和供电条件可靠时继续。确认证据依次为 READY、GLINK、charger_pd 和 [UCSI 查询](nx729j-typec.md)的新回执。没有新回执不能认定 Hub、DP 输出或电量可用。
+fastboot 自动尝试读取 super 开头时报告 `unknown command`。发送、写入 boot_a 和重启均返回 OKAY。没有写 super、系统卷或 Data。镜像校验针对电脑上的文件，未从手机分区回读。已确认桌面、WCN7850、SSH 和触控、侧键 HID 服务在线。面板目标和回读均为 2007，41 个温度点有效，采样时 CPU 最高 48.3 °C，GPU 40.4 °C，告警位均为 0。风扇测速脚仍显示 `egpio`，在线配置跳过 LPG 读取，`lpg=-9` 不代表风扇故障。
 
-## 2026-12-30 ADSP 与 UCSI 联测，尚未部署
+手动启动请求返回非零，仍为 `nxbat_start=1 nxbat_publish=0 phase=0`。复测到缓存第 14 代，三轮 [ADSP 与 PDC6](nx729j-pdc-next.md) 读数一致。系统运行约 35 分钟时 Wi-Fi 和 SSH 仍在线。当前没有电量、USB 主机或外接显示器成功运行的证据。
+
+### 100eb67 之后的本地开发
+
+截至 `e36f46e` 的新内核代码未上传、未构建镜像、未刷机。电脑上 149 项相关回归测试通过。在手机通过普通 SSH 账户用 Apple Clang 21 编译并运行 9 组 ARM64 用户态测试，最后一轮启用 UBSan，均通过，临时目录已删除。范围包括 GLINK、sysctl 权限、GIC、看门狗、资源交接、在线启动检查、USB-C、UCSI 与 PMIC 客户端。测试用内存模拟寄存器及远端服务，未加载新驱动。两项新的管理员操作在 `100eb67` 上均不可用。
+
+## 2026-12-30 早期记录，部署 100eb67 之前
 
 SSH 复查结果为 `adsp=0 usb=0 wifi=5`、`phase=0 percent=-1 usb=-1 details=0`、`ucsi=offline gen=0`。手机仍运行 `9def95e`。这轮没有构建内核、刷写、启动 DSP 或切换端口。以下列出下一次合并验证的顺序。
 

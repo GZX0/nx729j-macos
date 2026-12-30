@@ -2,7 +2,9 @@
 
 ## ADSP 与 UCSI 的通信进度
 
-2026-12-30 的手机仍运行 `9def95e`，`adsp=0`，`ucsi=offline gen=0`。先要通过 [PDC6 和共享资源检查](nx729j-pdc-next.md)，再验证 PAS、SMP2P READY、GLINK、QRTR 和 `msm/adsp/charger_pd`。下述结果均来自主机内存中的双端协议测试。
+2026-12-30 的在线版 `100eb67` 已在真机启动。电脑直连时读到 `sink=02 sm=39 misc=ab`，CC2、VBUS 存在、手机受电。GPIO11 两次独立采样均为 1，方向一致。USB 数据角色未知，DP 未激活，IOUSB 上的主机外设数为 0。主机控制器启动参数为 `usb=0`。已将这次连接的读数加入[方向与数据角色测试](../tests/nx729j_typec.cpp)。
+
+SSH 提交 `kern.nxucsi_query=1` 返回 `value is not available`，退出码 1。前后均为 `ucsi=offline gen=0 version=0000 err=0 window_ms=0`，未产生新的 UCSI 事务。当前 `nxbat_start=1`，按 [nxManualSubmit](../package/NxUcsiBridge.inc) 的准入条件，必须先到 3 才能排队。这里的 `err=0` 只表示没有远端事务错误记录。先要通过 [PDC6 和共享资源检查](nx729j-pdc-next.md)，再验证 PAS、SMP2P READY、GLINK、QRTR 和 `msm/adsp/charger_pd`。下表来自内存中的双端协议测试。
 
 | 环节 | 已在主机复现的问题 | 修改后的行为 |
 | --- | --- | --- |

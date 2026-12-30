@@ -2,13 +2,35 @@
 
 ## 当前结论
 
-手机运行的 `9def95e` 多次手动查询 PDC6 都没留下有效缓存，曾返回 I/O 错误。更早的内核读到过 PDC 3.0、类型 4、使能 0，当时没有第二处寄存器的读数。现有证据还不能确定本次失败在哪一处。ADSP 继续关闭，电量、[UCSI](nx729j-typec.md) 和传感器服务仍待验证。
+2026-12-30，手机已运行 `100eb67` 在线版。SSH 三轮读到相同结果。PDC 主窗有效，第二段 SPI486 配置字连续返回全 1。这解释了上一版的 I/O 错误，无法由此判断全部线路确为电平还是配置字受限。看门狗的主窗类型为 4、使能为 0，单独这一项已足以阻止启动。另外，APSS IPCC 继承了读后清除模式。当前 ADSP、[UCSI](nx729j-typec.md) 和依赖它们的电量、传感器服务均未上线。
 
-2026-12-30 复查时 `adsp=0`、`usb=0`、`wifi=5`。SSH 读取 `kern.nxbat_start` 和 `kern.nxbat_publish` 均为 0，`kern.nxucsi` 为 `offline gen=0 version=0000`。手动采集 ADSP 状态得到 `rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0` 和 `drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16`。这次没有看到线路冲突，仍需核对单独的 PDC6 读数。下述修改已通过主机测试，手机尚未运行新内核。
+```text
+ADSP rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0 pdc6=unchecked drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16 xo=unknown ipcc_ack=read applied=0
+PDC6 version=30000 type_bits=4 enable_bit=0 wdog=60 spi_level=na spi_error=ones applied=0
+```
+
+手动启动一次返回非零，未获得确切 errno，`nxbat_start` 仍为 1。在线配置的资源表已从 `bcm=70070000` 变为 `bcm=00000000`。三种带宽预览分别为 1、2、3 批，均为 `applied=0`。Wi-Fi 交接代码允许邻居已持有的 `wait=1/0/7`，尚未执行实际交接。GIC 初始化会先禁用 SPI，当前 `60` 只能证明观察时没有注册、使能、活动或待处理中断。
+
+## 已加入源码的分步验证
+
+下列功能只在本地代码中，未部署。手机的 Apple Clang 21 已运行包含这两条新路径的用户态模拟。内核实测需要下一次合并构建。两项都没有开机自动写入，不能通过读缓存触发。
+
+1. `bb97ff7` 加入独立的管理员请求 `kern.nxipcc_claim=1`。仅限在线版等待启动时，预留并屏蔽 INTID 261。验证三条线路、CONFIG、触摸供电和系统唤醒状态后，按 Linux 的方式只清 CONFIG 第 0 位。原本已显式确认时不写。不读 RECV_ID，不给 DSP 上电。预留成功后再采第 5 项，应见 `ipcc=61 conflict=2 ipcc_ack=explicit ipcc_held=1`，其余线路仍空闲。第 5 项旧缓存不会自动刷新。完整启动仍需单独检查 PDC6、陈旧消息和其他中断。
+2. `6813d02` 加入单独的管理员请求 `kern.nxpdc_parent=1`，仅限上一步成功后，主窗仍为 3.0.0、类型 4、未使能，第二段完整字仍为全 1，且父线为静默的启动核 Group 1 电平线路。实际动作是预留 INTID 518 并将 GIC 父线设为上升沿，保持屏蔽。在前后各采两份完整快照。绝不写入 PDC 或第二段 SPI 字，也不清除待处理中断。开始预留后本次开机将禁止启动 DSP，`nxbat_start` 变为 4。
+3. `e36f46e` 覆盖了 GIC 已开始配置、处理程序尚未注册就失败的情形。此时同样隔离到重启。任何接管状态都不能证明外部固件已放弃整个控制器。手机 A17 的 7 份基础设备树未提供可供 PAS 驱动检查运行状态的第二段 ADSP 资源，在 29 份覆盖树中也未找到补充该资源的目标。未使用 PAS 关停命令探测归属。
+
+| [电脑侧只读参数](../scripts/nx729j-live.py) | 读取的结果 |
+| --- | --- |
+| `--hardware ipcc` | 0 尚未接管，1 正在执行，2 试验成功且当时已屏蔽，3 失败隔离。该值记录历史结果。 |
+| `--hardware pdc-parent` | 0 空闲，1 正在执行，2 仍全 1，3 仅 SPI486 对应位从 1 变 0，4 预留失败或读数异常。3 仍需验证实际中断到达。 |
+
+## 旧版基线
+
+2026-12-30 刷写前，`9def95e` 使用 `adsp=0`、`usb=0`、`wifi=5`。SSH 读取 `kern.nxbat_start` 和 `kern.nxbat_publish` 均为 0，`kern.nxucsi` 为 `offline gen=0 version=0000`。当时三条线路和 DRV2 与本次相同，单独读取 PDC6 仅返回 I/O 错误，未留下有效缓存。
 
 ## 100eb67 的在线通信检查
 
-本次合并新增了三个检查点。它们均已用模拟设备测试，真机仍在运行 `9def95e`。下次使用带 `--battery online` 的镜像时，先看 `kern.nxbat_start` 是否为 1。1 仅表示等待管理员发起请求。后续采样都不需要插拔 Hub。
+本次合并新增了三个检查点。带 `--battery online` 的镜像中，`kern.nxbat_start` 为 1 仅表示等待管理员发起请求。下表记录的是实机内核 `100eb67` 的行为。
 
 | 环节 | 旧行为和复现方法 | 新行为 |
 | --- | --- | --- |
@@ -55,9 +77,9 @@
 - 在内存中核对 [A17 模块指纹](../scripts/nx729j_ramdisk.py) 后检查 `qcom-pdc.ko`。模块的 `qcom_pdc_init` 取资源序号 1，无上述属性时使用 MMIO。`qcom_pdc_gic_set_type` 将父级 INTID 减 32 后按 32 个 SPI 为一组。SPI 486 的字节偏移为 `0x3c`，实际位置是 `0x1740012c` 的第 6 位。上升沿要求该位为 0。
 - [Linux 6.18.66 qcom-pdc.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/irqchip/qcom-pdc.c) 可核对主窗的版本偏移 `0x1000`、引脚配置偏移 `0x128` 和旧版使能字偏移 `0x10`。3.2 起使能改看引脚配置位 3。第二处的具体处理依据上述 A17 模块。
 
-## 下一次合并内核后的判断
+## 如何判断 PDC6 的手动采样
 
-在桌面、触控供电就绪、DSP 关闭时，可按已有 SSH 流程显式请求一次 `kern.nxprobe=7`，读取同一轮 `kern.nxpdc6`。读取缓存本身不会触发硬件访问。下表均为预期分支，尚无本版真机结果。
+在桌面、触控供电就绪、DSP 关闭时，可按已有 SSH 流程显式请求一次 `kern.nxprobe=7`，读取同一轮 `kern.nxpdc6`。读取缓存本身不会触发硬件访问。本机三轮均为 `spi_error=ones`。
 
 | 结果 | 可确定的范围 |
 | --- | --- |
