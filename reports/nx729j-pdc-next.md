@@ -2,9 +2,26 @@
 
 ## 当前结论
 
-已刷的 `9def95e` 两次手动查询 PDC6 都没留下缓存，复测返回 I/O 错误。更早的内核读到过 PDC 3.0、类型 4、使能 0，当时没有第二处寄存器的读数。现有证据还不能确定本次失败在哪一处。ADSP 继续关闭，电量和传感器服务仍待验证。
+手机运行的 `9def95e` 多次手动查询 PDC6 都没留下有效缓存，曾返回 I/O 错误。更早的内核读到过 PDC 3.0、类型 4、使能 0，当时没有第二处寄存器的读数。现有证据还不能确定本次失败在哪一处。ADSP 继续关闭，电量、[UCSI](nx729j-typec.md) 和传感器服务仍待验证。
 
-本次修改只区分读取失败的阶段。它没有新增寄存器地址、修改中断、投票供电或启动 DSP。主机测试使用模拟映射，手机尚未运行这份改动。
+2026-12-30 复查时 `adsp=0`、`usb=0`、`wifi=5`。SSH 读取 `kern.nxbat_start` 和 `kern.nxbat_publish` 均为 0，`kern.nxucsi` 为 `offline gen=0 version=0000`。手动采集 ADSP 状态得到 `rsc=60 ipcc=60 wdog=60 conflict=0 unknown=0` 和 `drv2=-9 issues=5 irq=1/0 wait=1/0/7 commands=16`。这次没有看到线路冲突，仍需核对单独的 PDC6 读数。下述修改已通过主机测试，手机尚未运行新内核。
+
+## 进入 PDC 检查前的时钟域误判
+
+这台手机的 `kern.nxbat_plan` 为 `xo=3 lcx=7/7 lmx=4/4 applied=0 bcm=70070000`。旧代码把 LP0 和 ACV 的域号 10 和 12 当成超限，手动请求会在触及 PDC6 之前因资源无效而终止。对照 Linux 6.18.66 的 [icc-rpmh.h](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/icc-rpmh.h) 与 [bcm-voter.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/bcm-voter.c#L157-L193)，VCD 是 8 位分组标签，批次数组容量不限制标签的数值。
+
+| 实机资源顺序 | LP0 | SH0 | MC0 | ACV | CE0 | SN3 | SN0 | SH1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 峰值 Y | 16383 | 16383 | 16383 | 8 | 16383 | 16383 | 16383 | 1 |
+| VCD | 10 | 1 | 0 | 12 | 6 | 3 | 3 | 1 |
+
+[ADSP 资源检查](../package/AdspProbe.cpp)现在单独识别这组完整标签。八项必须通过地址唯一性、布局、掩码和比例检查。还需从同一份表成功编码 LPASS、SCM 和两者的组合，实机预览分别为 1、2、3 批。此时新版应报告 `bcm=00000000`。无线驱动沿用原解析规则。三种计划都保持 `baseline=unknown applied=0`，不能据此撤销其他设备的请求。
+
+[资源测试](../tests/nx729j_adsp_inventory.cpp)逐一替换 8 项中每项的其他 255 个编号，另测 40 个异常字段和别名组合。[启动测试](../tests/nx729j_adsp_survey.cpp)使用实机域标签和模拟寄存器，在旧横屏、原生横屏和保留桌面功能的两项菜单下都能到达 PDC6。模拟类型 4 和使能 0 时，仍在接管无线资源前退出。
+
+## PAS 启动后的就绪通知
+
+主机先重现 SMP2P 通知早于 READY 更新、随后没有第二条通知的超时。新逻辑只在 PAS 已成功、收到过对应 SMP2P 中断且已协商和固定槽位后，在原有 5 秒期限内安排一次至多 5 毫秒的短等待。复核同一 SMEM 地址、头部、对端、槽位及两次一致的状态后，仍由原处理函数判断 READY 和 fatal。没有中断、槽位改变、通道暂停或看门狗故障时不会靠超时进入运行。交接时若出现中断冲突，进入 READY 和建立 GLINK 前均会复核。此时序尚未在手机观察到。
 
 ## 红魔 A17 与 Linux 对照
 

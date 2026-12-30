@@ -1,5 +1,18 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 ADSP 与 UCSI 联测，尚未部署
+
+SSH 复查结果为 `adsp=0 usb=0 wifi=5`、`phase=0 percent=-1 usb=-1 details=0`、`ucsi=offline gen=0`。手机仍运行 `9def95e`。这轮没有构建内核、刷写、启动 DSP 或切换端口。以下列出下一次合并验证的顺序。
+
+| 检查 | 已完成 | 下一次实机判据 |
+| --- | --- | --- |
+| 桌面与启动参数 | [两项菜单](../scripts/nx729j-wifi-image.py)可合用 `--native-hidpi --ssh-on-boot --simple-menu --keystore --screen-settings --control-center --battery online`。组合中加入 `--two-finger-scroll` 后参数为 997 字节，省略部分启动诊断和文字显示。 | 保留原生 2×、SSH、亮度和唤醒策略。亮度需要带 `NX729J-DSI-online-v1` 标记的新内核。进入桌面只准备手动请求，`kern.nxbat_start` 应为 1。该配置会停用日常的 SCPQ 等独立观测。 |
+| [ADSP 资源与中断](nx729j-pdc-next.md) | 修复 LP0、ACV 域标签误判，已用实机标签回放。未接管共享电源。 | 先核对 `kern.nxbat_plan` 中的八个标签和 `bcm=00000000`。对照同一轮 PDC6 和 IRQ 结果。PDC 3.0.0 要求类型 6、使能 1、SPI486 为边沿。缺读、路由冲突或资源归属不清时停止。 |
+| 启动与通道 | 早到的 SMP2P 通知允许一次受限复核。GLINK 发送队列阻塞时保留 RX_DONE。 | 确认真实 READY、GLINK 协商、QRTR 服务和 `charger_pd` 上线。启动请求被接受只表示线程已建立。 |
+| [UCSI](nx729j-typec.md) | 复读相同旧回执，修正未发命令超时。首轮电池属性超时可单独检查 UCSI。 | 需要新一代 GET 状态及命令 ACK。`diagnostic=1` 仅证明本次查询有回执。正常模式还要核对 CC、供电方向和数据角色。Hub 需要另外验证 xHCI 和设备枚举。 |
+
+本机使用 A17 固件和内存模拟的硬件、GLINK 与 QRTR 做了 167 项回归，全部通过。覆盖 ADSP、带宽、中断、看门狗、电池、UCSI、端口工具、传感器、亮度、菜单和 SSH 解析。另用原有 C 测试核对 ADSP 底层组件，4184 条检查通过。未链接 macOS 内核，也未触发 GitHub Actions。
+
 ## 2026-12-30 带电 Hub 双向实测与端口复核
 
 手机仍在运行 `9def95e`。同一个[带电 Hub 正反插记录](nx729j-typec.md)均显示 USB 供电，手机端插头翻转时 CC2 转为 CC1，GPIO11 从 1 变为 0。两次的输入限流均为 1.5 A。电池充电阶段为停用，PD 协商结果和实际电流未知。UCSI 离线，未枚举 Hub。未接 HDMI 或下游外设。
@@ -350,7 +363,7 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 | `xo` | [RPMh 时钟](https://github.com/torvalds/linux/blob/v6.18/drivers/clk/qcom/clk-rpmh.c)中 XO 的目标值 3，无法验证为 −1 |
 | `lcx`、`lmx` | 两个索引依次对应厂商的 0x180 请求和[主线代理电源域](https://github.com/torvalds/linux/blob/v6.18/drivers/remoteproc/qcom_q6v5_pas.c)的最高档。−1 表示资源无效或不能满足请求 |
 | `LP0`、`SH0`、`MC0`、`ACV` | [ADSP 到内存](https://github.com/torvalds/linux/blob/v6.18/drivers/remoteproc/qcom_q6v5.c)所需的带宽资源 |
-| `CE0`、`SN3`、`SN0`、`SH1` | [SCM 调用](https://github.com/torvalds/linux/blob/v6.18/drivers/firmware/qcom/qcom_scm.c)所用的另一条路径，还共用 SH0、MC0、ACV。新增四项只供观察 |
+| `CE0`、`SN3`、`SN0`、`SH1` | [SCM 调用](https://github.com/torvalds/linux/blob/v6.18/drivers/firmware/qcom/qcom_scm.c)所用的另一条路径，还共用 SH0、MC0、ACV。最新源码用这四项复核红魔的完整时钟域分组 |
 
 每项带宽以 `Y@VCD` 表示峰值编码和时钟域编号。按 [SM8550](https://github.com/torvalds/linux/blob/v6.18/drivers/interconnect/qcom/sm8550.c) 和 [BCM 算法](https://github.com/torvalds/linux/blob/v6.18/drivers/interconnect/qcom/bcm-voter.c)计算单个零平均、最大峰值请求。ACV 和 SH1 使用固定掩码 8 和 1。缺项为 `-1@-1`，无效为 `-2@-1`。计算拒绝地址重用、未知数据布局和越界域号。保留此前对无线交接的七项检查。新接口始终标记 `applied=0`，没有提交带宽或时钟请求。仍须解决共享资源的归属、按域提交与撤销、看门狗处理和异常恢复，不能据此直接启动 DSP。
 
@@ -362,7 +375,7 @@ USB 供电时电池也可能未在充电。此读数不能证明充电功率、�
 
 [离线测试](../tests/nx729j_adsp_bandwidth.cpp)使用实机域标签和合成的其他客户请求。两个路径一起申请时，八项分成 3、4、1 条，回执掩码依次为 5、14、1。上电次序为带宽、LCX、LMX、XO。正常交接先撤销 XO、LCX、LMX，再释放带宽，同时保留其他客户的原请求。单次操作只允许增加或减少。只有确认下一批尚未发出、先前各批都已完成并且始终持有同一组资源，才会逆序恢复已完成的批次。触发后失去回执、归属变化或回退失败时停止。
 
-实机没有可核实的 AP 原始请求清单。空闲 TCS、PMIC 聚合输出、固件遗留的命令都不足以重建这个清单。新交接逻辑尚未接入硬件写入，原有高编号域和 PDC6 检查保留。不能把模拟用的空闲值作为实机初值。
+实机没有可核实的 AP 原始请求清单。空闲 TCS、PMIC 聚合输出、固件遗留的命令都不足以重建这个清单。新交接逻辑尚未接入硬件写入。高编号域按[完整的红魔标签表](nx729j-pdc-next.md)复核，PDC6 仍需独立确认。不能把模拟用的空闲值作为实机初值。
 
 #### TCS1 清理和看门狗
 

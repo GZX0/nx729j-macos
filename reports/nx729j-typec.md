@@ -1,5 +1,22 @@
 # NX729J 的 USB-C 角色识别
 
+## ADSP 与 UCSI 的通信进度
+
+2026-12-30 的手机仍运行 `9def95e`，`adsp=0`，`ucsi=offline gen=0`。先要通过 [PDC6 和共享资源检查](nx729j-pdc-next.md)，再验证 PAS、SMP2P READY、GLINK、QRTR 和 `msm/adsp/charger_pd`。下述结果均来自主机内存中的双端协议测试。
+
+| 环节 | 已在主机复现的问题 | 修改后的行为 |
+| --- | --- | --- |
+| [GLINK](../package/QcomGlink.c) | TX 队列满时丢失 RX_DONE，四个接收缓冲都可能被占住 | 记录未发的回执，队列腾出空间后补发。对端关闭或重开通道时清掉旧回执。 |
+| [UCSI](../package/NxUcsi.h) | GLINK 已确认写入，但控制器仍显示上一条 ACK 或 GET 结果 | 只对相同的旧 CCI 和相符的状态数据延迟 50 毫秒复读。4 秒总期限不变，不重发 GET 或 ACK。 |
+| 请求排队 | 发送前无空位或错过最后一毫秒，导致后续人工查询一直失败 | 未发第一条读请求或空闲回执已收且尚未发送 GET 时，可让请求过期。已投递但回执不明、链路故障和协议错误仍然停止。 |
+| 电池与端口 | 任一电池属性超时都会挡住 UCSI。六项成功但耗时较长时，端口查询窗口也可能已用完 | 计算下次刷新时间以末项完成为准，电量新鲜度仍从收到容量时计算。首次属性超时可进入下面的独立诊断流程。 |
+
+Linux 的 [PMIC GLINK 定义](https://github.com/gregkh/linux/blob/v6.18.66/include/linux/soc/qcom/pmic_glink.h)将电池、UCSI、PAN 分给 32778、32779、32780。依照 [PMIC 通道](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/pmic_glink.c)和 [UCSI 传输](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/typec/ucsi/ucsi_glink.c)，首次周期采样的某项 GET 已发出并超时，且通道和服务仍稳定时，永久停止该轮及后续电池 GET，丢弃迟到属性。只接受手动 UCSI 查询。若从未投递、域中断、连接更换或 QRTR 钩子失效，不启用这条路径。
+
+`kern.nxucsi` 末尾的 `diagnostic=1` 表示仅验证报文。工作线程必须在最近一秒确认原通道仍在线。[查询脚本](../scripts/nx729j-usb-role.sh)此时跳过本地 Type-C 采样。即使返回 `ready`，也不向 USB 控制器发布角色，不打开 PAN、切换 PHY、升压或发布电池。正常模式仍需本地引脚和端口状态交叉验证。
+
+[双端测试](../tests/nx729j_battery_sample.cpp)逐一模拟六项属性超时、跨越期限的回包、查询发出前的插拔、延迟和通道失效。正常 GET 加 ACK 需要 5 个请求包。两次旧回执使其增加到 7 个，写命令始终只有 2 个。[传输测试](../tests/nx729j_glink.c)覆盖复用与不复用接收缓冲、部分释放和通道重建。手机上的 PD、Hub 枚举和视频输出仍待验证。
+
 ## 红魔量产包的连线复核
 
 在仓库运行 `python scripts/nx729j-io-wiring.py <ROM目录>`。该[检查器](../scripts/nx729j-io-wiring.py)仅读取本地 vendor_boot.img 和 dtbo.img，可附加 `--modules-load <提取出的modules.load路径>`。不会装载设备驱动，不写手机。对子节点、外部符号、局部 phandle 和修正偏移逐项核对，未执行完整 DTBO 合并。即便结果符合，也需通过真机确认引脚归属和供电。
