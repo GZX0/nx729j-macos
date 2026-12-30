@@ -42,7 +42,7 @@ extern "C" volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
 static bool nxAuditAwake() {
     return &sheng_system_sleeping && !__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE);
 }
-extern "C" int nx_wifi_adsp_claim(void);
+extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *);
 extern "C" int nx_battery_request(int);
 #endif
 extern "C" {
@@ -540,6 +540,9 @@ int survey() {
 
 #if defined(NX729J_ADSP) && NX729J_ADSP
 constexpr unsigned kNxTcs = 1, kNxIrq = 1u << kNxTcs;
+// Written once before launching the online thread. Isolated boots leave
+// this empty and continue to validate each vote independently.
+nx_wcn::Drv2Handoff nxRscHandoff{};
 int nxRscState(uint32_t version) {
     // SM8550 apps RSC DRV2, active TCS1, Linux rpmh-rsc.c v3.0 layout.
     if (((version >> 16) & 0xff) != 3) return -1;
@@ -641,6 +644,9 @@ struct NxRscPeers {
         }
         if (!first.version) {
             if (phase != Idle || (enabled&d.irqStatus)) return false;
+            // An otherwise valid pair of reads can be stable at a new
+            // value after firmware I/O or between acquire and release.
+            if (nxRscHandoff.version && !nxRscHandoff.matchesIdle(d)) return false;
             first=d;
         }
         return first.version==d.version && first.config==d.config &&
@@ -1169,7 +1175,13 @@ void pumpSends() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
 bool nxDoorbellsAvailable() {
     if (!armcpu_spi_mask) {fail(StDoorbells, -19); return false;}
-    if (!nxRscAvailable()) {fail(StRails, -16); return false;}
+    // Online preflight precedes the first SMEM write. Keep the same
+    // constraint while reserving and enabling the three interrupt lines.
+    NxRscPeers peers{};
+    if (!nxRscAvailable() || (nxRscHandoff.version && !peers.check(nxRscHandoff.irqEnable, NxRscPeers::Idle))) {
+        fail(StRails, -16);
+        return false;
+    }
     return true;
 }
 #endif
@@ -1995,10 +2007,14 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return -EBUSY;
     }
-    const int claim = nx_wifi_adsp_claim();
+    const int claim = nx_wifi_adsp_claim(&nxRscHandoff);
     if (claim) {
         __atomic_store_n(&nxOnlineState, claim == -EALREADY ? 4u : 1u, __ATOMIC_RELEASE);
         return claim;
+    }
+    if (!nxRscHandoff.version) {
+        __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
+        return -EIO;
     }
     const int rc = launchAdsp(2, true);
     __atomic_store_n(&nxOnlineState, rc ? 4u : 3u, __ATOMIC_RELEASE);

@@ -261,6 +261,7 @@ void reset() {
     gLayout = qcom_rsc_layout(rsc[0]);
 #if NX729J_ADSP
     nxSmp2pPaused = nxClientPending = false;
+    nxRscHandoff = {};
     nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
     slotFault=slotAt=slotPasses=writesAtChange=0;
     rsc[3]=(8u<<12)|(16u<<27);
@@ -288,6 +289,52 @@ void reset() {
     gQmp.state = QcomQmpOpen;
 }
 #if NX729J_ADSP
+void onlineVotes() {
+    auto seal = [](unsigned irq, unsigned a, unsigned b) {
+        reset();
+        rsc[irqEnable] = irq;
+        rsc[irqStatus] = 0;
+        rsc[wcn] = a;
+        rsc[touch] = b;
+        nxRscHandoff = {rsc[0], rsc[3], irq, a, b};
+    };
+    // All states admitted by WLAN must survive TCS1's temporary IRQ
+    // mask, including the case where TCS1 was already enabled.
+    for (unsigned irq = 1; irq <= 3; irq += 2) {
+        for (unsigned wait = 0; wait < 4; ++wait) {
+            const unsigned a = wait & 1, b = wait & 2 ? 7u : 0u;
+            seal(irq, a, b);
+            assert(attachIrqs() && !vote(5, 6) && !vote(0, 0));
+            assert(!nxVoteInFlight && rsc[irqEnable] == irq && !rsc[irqStatus] &&
+                   rsc[wcn] == a && rsc[touch] == b && clears == 2);
+        }
+    }
+    // Stable changes evade a double read if each transaction adopts
+    // its own new baseline. Change only one field while the slot is idle.
+    constexpr struct { unsigned reg, delta; } faults[] = {
+        {0, 1}, {3, 1u << 12}, {irqEnable, 2}, {irqEnable, 4},
+        {irqStatus, 4}, {wcn, 1}, {touch, 7}
+    };
+    for (const auto &fault : faults) {
+        for (unsigned when = 0; when < 4; ++when) {
+            seal(1, 1, 7);
+            if (when) assert(attachIrqs());
+            if (when >= 2) assert(!vote(5, 6));
+            rsc[fault.reg] ^= fault.delta;
+            const unsigned before = writes, acks = clears;
+            if (!when) {
+                assert(!nxDoorbellsAvailable() && native_adsp_stats[0] == -StRails);
+                assert(!attaches && !enables);
+            } else if (when == 1) assert(vote(5, 6) == -16);
+            else if (when == 2) assert(vote(0, 0) == -16);
+            else {
+                nxCompleted = StRails;
+                assert(nxReleasePower() == -StRails && !kicks);
+            }
+            assert(writes == before && clears == acks && !nxVoteInFlight);
+        }
+    }
+}
 void voteChecks() {
     // The actual phone retains 1/0/7. The trigger and acknowledge may
     // not touch TCS0/2 even if the peer changes during the second pass.
@@ -740,6 +787,7 @@ int main() {
         const unsigned count = writes;
         assert(vote(0, 0) == -16 && writes == count && rsc[enable] == 3);
     }
+    onlineVotes();
     voteChecks();
     smpEvents();
     watchdogChecks();

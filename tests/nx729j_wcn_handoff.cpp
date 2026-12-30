@@ -103,7 +103,13 @@ static void check(int expected, bool sealed = false) {
     uint32_t saved[sizeof table / 4];
     memcpy(saved, table, sizeof table);
     const unsigned owners = gWcnOwners;
-    assert(nx_wifi_adsp_claim() == expected);
+    nx_wcn::Drv2Handoff handoff{};
+    assert(nx_wifi_adsp_claim(&handoff) == expected);
+    if (!expected) {
+        assert(handoff.version == saved[0] && handoff.config == saved[3] &&
+               handoff.irqEnable == saved[0xd00 / 4] && handoff.wait0 == saved[0xd20 / 4] &&
+               handoff.wait2 == saved[0x1260 / 4]);
+    } else assert(!handoff.version && !handoff.config && !handoff.irqEnable && !handoff.wait0 && !handoff.wait2);
     assert(!memcmp(saved, table, sizeof table));
     assert(maps == releases && !radio && !apps && nxWcnSealed == sealed && owners == gWcnOwners);
 }
@@ -171,6 +177,7 @@ int main(int argc, char **argv) {
     gWcnOwners = 3; check(-EBUSY);
     gWcnOwners = 1;
     assert(!nx_wcn_drv2[0]);
+    assert(nx_wifi_adsp_claim(nullptr) == -EINVAL && !nxWcnSealed);
     table[0xd04 / 4] = 1;
     check(-EBUSY);
     assert(nx_wcn_drv2[0] == int(nx_wcn::Drv2State::Pending) && nx_wcn_drv2[5] == 1);

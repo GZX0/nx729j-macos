@@ -2625,7 +2625,7 @@ extern "C" int nx_ac_sync(int request) {
 // Caller holds gWcnLock. Take the same lock order as powerRails. R5 and
 // Goodix leave their wait masks programmed after disabling the commands.
 // Do not clear a mask, acknowledge a pending IRQ or touch a power vote.
-static int nxWcnSeal(const volatile uint32_t *rsc) {
+static int nxWcnSeal(const volatile uint32_t *rsc, nx_wcn::Drv2Handoff &handoff) {
     if (nxWcnSealed) return -EALREADY;
     if (gWcnOwners != (1u << SHENG_WCN_WLAN)) return -EBUSY;
     AppsSmmuLock owner;
@@ -2647,14 +2647,17 @@ static int nxWcnSeal(const volatile uint32_t *rsc) {
         d.irqEnable != native_wifi_stats[27] || d.tcs[1].wait ||
         (d.tcs[0].wait && d.tcs[0].wait != 1) ||
         (d.tcs[2].wait && d.tcs[2].wait != 7)) return -EBUSY;
+    // The earlier diagnostic report may describe a refused claim. Only
+    // the successful, locked observation belongs to the ADSP worker.
+    handoff = {d.version, d.config, d.irqEnable, d.tcs[0].wait, d.tcs[2].wait};
     nxWcnSealed = true;
     return 0;
 }
 
 // Thread context only. The Wi-Fi data path continues over PCIe MSI 141.
 // All failures before sealing are retryable without any register writes.
-extern "C" int nx_wifi_adsp_claim(void) {
-    if (!nx_online::allowed()) return -EINVAL;
+extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *handoff) {
+    if (!handoff || !nx_online::allowed()) return -EINVAL;
     if (!__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_touch_supply_ready() ||
         !nx_wcn_dma::ready() || native_wifi_stats[0] != 17 || native_wifi_stats[15] != 0x110717cb ||
         native_wifi_stats[20] != 0x3f || !(native_wifi_pon[9] & (1u << 31)) ||
@@ -2674,7 +2677,7 @@ extern "C" int nx_wifi_adsp_claim(void) {
         return -ENXIO;
     }
     IOLockLock(lock);
-    const int rc = nxWcnSeal(rsc.va);
+    const int rc = nxWcnSeal(rsc.va, *handoff);
     IOLockUnlock(lock);
     release(rsc);
     return rc;

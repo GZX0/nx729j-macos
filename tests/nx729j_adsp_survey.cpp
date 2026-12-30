@@ -195,9 +195,11 @@ bool PE_parse_boot_argn(const char *name, unsigned *value, size_t size) {
     return true;
 }
 #include "NxAdspOnline.h"
-extern "C" int nx_wifi_adsp_claim() {
+extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *handoff) {
     assert(online && nx_battery_request(0) == 2 && nx_battery_request(1) == -EALREADY);
     assert(releases && !allocated && !opens && !tcsReads);
+    assert(handoff);
+    if (!claimResult) *handoff = {0x30000, 0x80008000, 1, 1, 7};
     ++claims;
     return claimResult;
 }
@@ -1171,6 +1173,8 @@ static void onlineProfile() {
     assert(nx_battery_request(0) == 1 && releases == 2);
     claimResult = 0;
     assert(!nx_battery_request(1) && nx_battery_request(0) == 3 && releases == 4);
+    assert(nxRscHandoff.version == 0x30000 && nxRscHandoff.irqEnable == 1 &&
+           nxRscHandoff.wait0 == 1 && nxRscHandoff.wait2 == 7);
     sheng_adsp_probe();
     assert(nx_battery_request(1) == -EALREADY && threads == 1 && claims == 2 && routers == 1);
     // A failed launch following a successful handoff is terminal too.

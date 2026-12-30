@@ -23,6 +23,18 @@ struct Drv2Snapshot {
     uint32_t issues;
 };
 
+// Captured under the WLAN owner locks on a successful claim only. This
+// stays fixed across firmware I/O, the proxy vote and its later release.
+// Compare only at rest: TCS1 temporarily changes IRQ_ENABLE while voting.
+struct Drv2Handoff {
+    uint32_t version, config, irqEnable, wait0, wait2;
+    bool matchesIdle(const Drv2Snapshot &d) const {
+        return version && d.version == version && d.config == config &&
+               d.irqEnable == irqEnable && !d.irqStatus && !(d.issues & ~Drv2Snapshot::WaitMask) &&
+               d.tcs[0].wait == wait0 && !d.tcs[1].wait && d.tcs[2].wait == wait2;
+    }
+};
+
 namespace drv2_detail {
 inline Drv2Read result(bool ok) { return ok ? Drv2Read::Ok : Drv2Read::Error; }
 inline Drv2Read result(Drv2Read value) { return value; }
