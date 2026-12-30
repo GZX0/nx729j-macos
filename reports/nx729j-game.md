@@ -1,5 +1,9 @@
 # NX729J 竞技拨键、肩键与线性马达
 
+## e495789 在线结果
+
+当前上档为 GPIO17/85 的 0/1。肩键中断 GPIO62/63 均为 0x1。马达相关 9/61 与 8/60 分别为 0x1/0x203 和 0x1/0x1，灯控复位 GPIO14 为 0。以上均为引脚配置，无法据此确认按压、器件 ID 或驱动能力。本轮没有访问外设寄存器，没有复位或输出波形。
+
 ## 竞技拨键
 
 旧版真机已读到上、下、上，对应 GPIO17/85 的 0/1、1/0、0/1。旧版会将扩展引脚的所有高位一律报为 `config`，同一轮两次读数之间拨动也可能拼出错误的接点组合。
@@ -51,7 +55,7 @@
 
 ## 共享总线
 
-在包含 [NxAccessoryPads.h](../package/NxAccessoryPads.h) 的内核上，`sudo sh scripts/nx729j-hardware.sh buses` 单独请求 `kern.nxprobe=13`。只接受原生桌面配置及明确的 `audio=0 adsp=0`。SSH 选项 `--hardware buses` 只读取已有的 `kern.nxbuses` 缓存并复算两组掩码。此版尚未在手机运行。
+在包含 [NxAccessoryPads.h](../package/NxAccessoryPads.h) 的内核上，`sudo sh scripts/nx729j-hardware.sh buses` 单独请求 `kern.nxprobe=13`。`audio=0 adsp=0` 日常配置保留原路径。新的分阶段路径只在 `audio=0 adsp=2 nx-co=1 nx-panel=4` 且首次接管 IPCC 前接受请求，还须通过板型、运行状态与独占检查。SSH 选项 `--hardware buses` 只读取已有的 `kern.nxbuses` 缓存并复算两组掩码。分阶段路径尚未加载到手机内核。
 
 按上表顺序观察 8 个 GPIO 的复用配置和 10 个 GCC 时钟分支。两组寄存器按正序及逆序各读一次，共 40 次，忽略无关投票。映射不足、读到全一、选定位变化、休眠或原温控驱动占用都使本次结果失效并清除旧缓存。不会读串行引擎、申请时钟或切换引脚。
 
@@ -79,4 +83,4 @@ HyperOS4 的 `i2c-msm-geni.ko`（SHA-256 前缀 `a8a7a30e1d7aa217`）给出了 4
 
 ## 验证范围
 
-`python -B -m unittest discover -s tests -p test_nx729j_game_switch.py -v` 覆盖全部 16 位引脚配置组合、单轮及跨轮变化、两侧肩键寄存器顺序与短读、两侧马达同地址消歧。主机 SSH 解析见 [HardwareReports](../tests/test_nx729j_live.py)。新代码仅通过主机模拟。肩键采样尚无真机总线提供者，未接入拨键查询、HID 或震动。原有触控、电源和音量键路径保持不变。
+`python -B -m unittest discover -s tests -p test_nx729j_game_switch.py -v` 覆盖全部 16 位引脚配置组合、单轮及跨轮变化、两侧肩键寄存器顺序与短读、两侧马达同地址消歧。主机 SSH 解析见 [HardwareReports](../tests/test_nx729j_live.py)。引脚路径已通过电脑端与手机用户进程模拟。肩键采样尚无真机总线提供者，未接入拨键查询、HID 或震动。原有触控、电源和音量键路径保持不变。

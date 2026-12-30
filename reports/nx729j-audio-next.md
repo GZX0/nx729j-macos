@@ -1,8 +1,14 @@
 # NX729J 音频硬件适配
 
+## e495789 在线结果
+
+本轮在已登录用户下查询 CoreAudio。设备总数 1，传输类型为 thun，默认输入和输出标识存在，内置设备和内置输入、输出均为 0。系统的 IOAudioEngine 数量也为 0。没有申请麦克风权限、录音、播放或开启功放。
+
+分阶段镜像的音频引脚查询在本次开机不可用。后续[本地代码](../package/NxBeforeClaim.h)允许在第一次接管 IPCC 前单独读取 GPIO108 和 121 至 124。手机用户进程已用模拟映射执行读取逻辑。真实器件、总线和准入仍待检查。L15B 同时涉及音频、无线与 USB，中继资源预览中它的表项尚未通过校验。
+
 ## 已接入的保护与观测
 
-`NX729J_AUDIO=1` 下，`AudioProbe.cpp` 在分配或创建线程前拒绝所有 Sheng 音频模式。保留默认 `audio=0 adsp=0`。小米 Pad 6S Pro 的二级 MI2S 会重配 GPIO121–124，恰好占用本机两颗 TFA 的复位和中断线。其六颗 CS35L43、GPIO90 共用复位以及两路功放 I²C 均不适用。原录音分支也先运行扬声器初始化，仅关闭 ADSP 无法消除风险。
+`NX729J_AUDIO=1` 下，`AudioProbe.cpp` 在分配或创建线程前拒绝所有 Sheng 音频模式。日常镜像保持 `audio=0 adsp=0`，本轮分阶段镜像为 `audio=0 adsp=2`。小米 Pad 6S Pro 的二级 MI2S 会重配 GPIO121–124，恰好占用本机两颗 TFA 的复位和中断线。其六颗 CS35L43、GPIO90 共用复位以及两路功放 I²C 均不适用。原录音分支也先运行扬声器初始化，仅关闭 ADSP 无法消除风险。
 
 `NxAudio.h` 只在显式请求时读取 TLMM。按正序、逆序各观察一遍，每次先后检查配置。任意一次变化即停止，不再访问已变更的引脚，整组配置和电平均丢弃。电脑端使用 [SSH 读取工具](../scripts/nx729j-live.py) 的 `--hardware audio` 核对 `kern.nxaudio` 缓存的方向、归属和有效位。按下表从左到右输出 `cfg` 和 `level`。
 
@@ -18,7 +24,7 @@
 1. [同机 Linux DTS](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L252-L331) 使用 WCD9385、GPIO108 低有效复位、L15B 1.8 V 和 BOB1。优先做 3.5 mm 耳机。需先单独验证 ADSP、共享供电和 SoundWire 双端身份，再按 `RX_CODEC_DMA_RX_0`、RX macro、swr1 构造耳机播放路径。录音走 `TX_CODEC_DMA_TX_3`、TX macro、swr2。现有 Sheng 录音只找 TX 首个设备，不能验证 RX 或插孔检测。
 2. HyperOS4 Release 的 `images/dtbo.img` 第 14 号条目（从 0 开始）片段 51、53、72 与本地 `compare/zte.dts` 第 21716、28300、28389、28535 行相符。WCD RX 和 TX 的从设备地址分别为 `<0xd 0x01170224>`、`<0xd 0x01170223>`。两颗 TFA 在 `qupv3_hub_i2c4`（0x00990000），与右侧马达共享总线。需核对功放型号、复位极性、固件、机型校准和保护参数后再考虑扬声器。[Linux 项目说明](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/README.md#L31) 确认 ALSA 拓扑和功放应答，未给出本机扬声器安全增益。
 
-主机模拟已通过 `python -B -m unittest discover -s tests -p test_nx729j_audio.py -v`。覆盖模式 0–16、地址、归属和高位、方向、变化、全一读数、忙碌、短缓冲及映射失败。尚未内核编译或真机验证。
+主机模拟已通过 `python -B -m unittest discover -s tests -p test_nx729j_audio.py -v`。覆盖模式 0–16、地址、归属和高位、方向、变化、全一读数、忙碌、短缓冲及映射失败。分阶段镜像接管前查询还需内核构建和真机验证。
 
 ## WCD9385 双端身份与通道
 

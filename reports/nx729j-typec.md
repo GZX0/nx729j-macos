@@ -6,6 +6,22 @@
 
 当前镜像为 `usb=0`。已确认的功能限于检测外部供电与插头方向。本轮未测试 Hub 或显示器。后续先验证 READY、GLINK 和新一代 UCSI 端口回复，再分别验证 PHY、DWC3、受限 DMA 和 xHCI 枚举。DP 还需要验证替代模式协商、信号切换与显示链路。
 
+### 同次开机的 SSH 复查
+
+[本地工具](../scripts/nx729j-live.py)增加 `--hardware usb-link`。一次只读会话先后核对 PDC、ADSP、GLINK、UCSI 控制状态和缓存时间，中间统计系统已发布的 USB 节点。没有调用硬件探测、触发角色协商或传出外设名。下列数据来自同一次查询，端口缓存距读回约 1.1 秒。
+
+```text
+stages pdc=2 adsp=4 glink=4 ucsi=4
+connector=offline gen=0 diagnostic=0
+typec_cache_ms=1114 st=2 cached_cc=cc2 cached_power=sink cached_vbus=present
+matched_data_role=unknown
+registered xhci=0 controllers=0 devices=0 interfaces=0
+```
+
+单独采样还得到 `5147/02ae sink=02 sm=39 misc=ab in11=1 cc_match=1 tune=08/03/05 profile=linux`。GLINK 与 UCSI 的控制值 4 源于前级保护退出，没有发出后两级请求。当前接线能证明手机受电，不能证明电池在充电，亦未建立 USB 数据连接。
+
+本地新代码增加 `ucsi_gen`，区分两次插入时相同的状态字。被动查询只有在完整的同代非诊断回包、三段就绪、端口采样不足 1 秒且不早于回包、GPIO11 和 CC 方向一致、PMIC 原始状态与角色和终端电阻一致时，才显示匹配的数据角色。刷新时间取整允许 1 毫秒偏差。过流、供电异常或缺少代次均返回未知。此跨查只用于诊断，不授予硬件访问权限。e495789 仍缺 `ucsi_gen`。
+
 ## f66edbc 与 7ecc54f 的分阶段验证
 
 2026-12-30，电脑直连手机。f66edbc 的 [PDC6 使能读回成功](nx729j-pdc-next.md)，ADSP 在申请供电资源时退出。7ecc54f 已通过供电申请、DTB 认证和固件装载，停在主 DSP 复位前检查。手机仍为 `cc=cc2 power=sink vbus=present in11=1 cc_match=1`。GLINK 尚未协商，`ucsi=offline gen=0`，数据角色未知。两版都没有打开 xHCI 或 DP。
@@ -21,6 +37,8 @@
 | 电脑直连一轮通过 | 接带 PD 供电的空 Hub，待端口稳定后再显式采一次 | 使用新的代次。即便两次都是受电，也应区分电脑对应的 device 和 Hub 可能对应的 host |
 
 该脚本由电脑发送到手机的 shell，更新脚本无需构建内核或安装系统服务。默认 `status` 只读缓存。旧 `sample` 使用 `kern.nxucsi_query`，分阶段内核只接受 `kern.nxucsi_start`。脚本不会自动从一类接口转试另一类，不会开启 ADSP、GLINK、VBUS 或改变数据角色。首次采样后可以显式请求下一个代次。发生超时、协议错误或代次变化时停止。结果中 `nxbat_publish=1` 只表明已有可发布的电池读数，无需发布即可核对端口。
+
+本地后续代码单独处理发包前的排队过期。排队达到 1 秒且能够证明请求从未提交、代次和链路未变、无错误时，允许下一次人工查询。已发包超时、异常或无法证明未发出的请求仍保持封闭。脚本不自动重发。旧内核无 `ucsi_gen` 时，主动采样仍按旧协议核对前后两个独立的 UCSI 回包。新版有该字段时须与本轮代次完全一致。
 
 ### 当前能验证的范围
 
@@ -229,6 +247,12 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 * `bcm` 按 SN2、SN0、SH1、SH0、MC0、ACV、CN0 排列，全有效为 7f。后续行格式为 `名称@VCD=HS平均/峰值,SS平均/峰值`。这些是按各自单位折算的请求值。VCD 是分组标签。SH1、ACV、CN0 使用掩码，CN0 在活动桶保留双字段。
 
 按 [DWC3 参考请求](https://github.com/gregkh/linux/blob/v6.18.66/drivers/usb/dwc3/dwc3-qcom.c#L46-L51)，HS 和 SS 内存通路分别为 240/700、1000/2500 MB/s，处理器至 USB 寄存器为 0/40 MB/s。依据 [互连聚合](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/bcm-voter.c#L61-L123)及 [SM8550 节点](https://github.com/gregkh/linux/blob/v6.18.66/drivers/interconnect/qcom/sm8550.c)，平均值除通道数，峰值不除。模拟验证了其他客户端的平均请求累加、峰值取大、删除 USB 贡献后保留同路径客户端。真实客户端基线仍未知。预览不代表 TCS 可写，也不会改变 ADSP 准入。
+
+### e495789 资源预览
+
+真机 `--hardware io-plan` 读到 `vrm=3b bcm=7f xo=1 mx=7 cx=5 mmcx=1/1/3/4 baseline=unknown applied=0`。六项中仅 L15B 未通过原始表项校验。它也供给 WCN 和 WCD9385，不能据此判断发生断电、修改请求或绕开检查。DP 对应的电源表、四个档位和七组带宽数据均可解析。当前没有同一时刻其他驱动的请求基线。
+
+下一版预览增加 `vrm_check`，从左到右与六个资源的顺序一致。0 表示通过，1 缺条目，2 表损坏，3 路由或对齐错误，4 重复，5 地址别名，6 附加数据过短，7 类型不符。旧版不会返回这个字段，电脑工具保留未确定的状态。
 
 ## 已有真机数据
 
