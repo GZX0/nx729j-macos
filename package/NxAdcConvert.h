@@ -10,7 +10,8 @@ enum class Input : unsigned {
     Xo=0x044, Skin=0x144, Flash=0x145, Wlan=0x146,
     Pa1=0x147, RearTof=0x148, Usb=0x747, Wls=0x749,
     PmkDie=0x003, PmDie=0x103, PmBDie=0x703, PmBLiteDie=0x718,
-    VscDie=0x203, VsdDie=0x303, VseDie=0x403, VsgDie=0x603, VeDie=0x503
+    VscDie=0x203, VsdDie=0x303, VseDie=0x403, VsgDie=0x603, VeDie=0x503,
+    PmVph=0x18e, PmBVph=0x78e, PmBVbatSnsQbg=0x78f
 };
 constexpr bool thermistor(Input input) {
     switch (input) {
@@ -26,6 +27,22 @@ constexpr bool die(Input input) {
         case Input::VsgDie: case Input::VeDie: return true;
         default: return false;
     }
+}
+constexpr bool voltage(Input input) {
+    return input==Input::PmVph || input==Input::PmBVph || input==Input::PmBVbatSnsQbg;
+}
+
+// A17 qcom_vadc_scale_hw_calib_volt. Preserve the source and round at
+// the ADC before undoing the 1:3 divider. Neither VPH rail nor VBAT_SNS_QBG
+// is a verified whole-pack reading on this two-cell board.
+struct Voltage {
+    Input input{};
+    unsigned microV=0;
+    bool valid() const { return voltage(input) && microV!=0; }
+};
+constexpr Voltage convertVoltage(Input input,unsigned code) {
+    if (!voltage(input) || !code || code>=0x8000) return {};
+    return {input,unsigned(uint64_t(code)*1875000/28900)*3u};
 }
 
 struct Temperature {
@@ -80,7 +97,7 @@ struct Lease {
     bool exclusive=false,irqPairReserved=false,otherClientsStopped=false;
     bool observerHeld=false,configHeld=false,tmDisabled=false,awake=false;
     bool valid() const {
-        return generation && (thermistor(input) || die(input)) && initial.state==Snapshot::Ok &&
+        return generation && (thermistor(input) || die(input) || voltage(input)) && initial.state==Snapshot::Ok &&
                initial.owner==7 && initial.subtype<255 && initial.bank[0].quiescent() &&
                initial.bank[1].quiescent() && exclusive && irqPairReserved &&
                otherClientsStopped && observerHeld && configHeld && tmDisabled && awake;
@@ -93,7 +110,9 @@ struct Reading {
     Error error=Denied;
     bool touched=false,retired=false;
     Temperature value{};
-    bool valid() const { return error==None && retired && touched && value.valid(); }
+    Voltage sensed{};
+    bool hasValue() const { return value.valid()!=sensed.valid(); }
+    bool valid() const { return error==None && retired && touched && hasValue(); }
     bool ownerRequired() const { return touched && !retired; }
 };
 
@@ -178,13 +197,13 @@ Reading oneShot(IO &io,const Lease &lease) {
     cfg[0]=uint8_t(unsigned(input)>>8);
     cfg[1]=0x80;
     cfg[2]=1;
-    // None of these 17 nodes overrides decimation. adc5_gen3_probe uses
+    // None of these nodes overrides decimation. adc5_gen3_probe uses
     // index 2 (1360) when the DT property is absent. Calib is 1 or 2.
-    const bool junction=die(input);
-    cfg[3]=uint8_t((cfg[3]&0xc3)|(junction?0x28:0x18));
+    const bool absolute=die(input) || voltage(input);
+    cfg[3]=uint8_t((cfg[3]&0xc3)|(absolute?0x28:0x18));
     cfg[4]=uint8_t((cfg[4]&0x78)|0x80); // average enabled, 1 sample
     cfg[5]=uint8_t(unsigned(input));
-    cfg[6]=uint8_t((cfg[6]&0xf0)|(junction?0:2)); // 15 or 200 us
+    cfg[6]=uint8_t((cfg[6]&0xf0)|(absolute?0:2)); // 15 or 200 us
     if (!idle() || !write(0x4f,cfg,7)) return r;
     uint8_t verify[7]{};
     if (!read(0x4f,verify,7)) return r;
@@ -203,8 +222,9 @@ Reading oneShot(IO &io,const Lease &lease) {
     if (!idle()) return r;
     r.retired=true;
     const unsigned code=raw[0]|(unsigned(raw[1])<<8);
-    r.value=junction?convertDie(code):convert(code);
-    r.error=r.value.valid()?R::None:R::Invalid;
+    if (voltage(input)) r.sensed=convertVoltage(input,code);
+    else r.value=die(input)?convertDie(code):convert(code);
+    r.error=r.hasValue()?R::None:R::Invalid;
     return r;
 }
 } // namespace nx_adc

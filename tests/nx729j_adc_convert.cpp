@@ -12,9 +12,11 @@ using R=Reading;
 constexpr Input all[]={Input::Xo,Input::Skin,Input::Flash,Input::Wlan,
                        Input::Pa1,Input::RearTof,Input::Usb,Input::Wls,
                        Input::PmkDie,Input::PmDie,Input::PmBDie,Input::PmBLiteDie,
-                       Input::VscDie,Input::VsdDie,Input::VseDie,Input::VsgDie,Input::VeDie};
+                       Input::VscDie,Input::VsdDie,Input::VseDie,Input::VsgDie,Input::VeDie,
+                       Input::PmVph,Input::PmBVph,Input::PmBVbatSnsQbg};
 constexpr unsigned ids[]={0x44,0x144,0x145,0x146,0x147,0x148,0x747,0x749,
-                          0x003,0x103,0x703,0x718,0x203,0x303,0x403,0x603,0x503};
+                          0x003,0x103,0x703,0x718,0x203,0x303,0x403,0x603,0x503,
+                          0x18e,0x78e,0x78f};
 static_assert(sizeof(ids)/sizeof(*ids)==sizeof(all)/sizeof(*all));
 Lease grant(Input input=Input::Skin) {
     Snapshot s{};
@@ -110,9 +112,10 @@ struct Bus {
         const unsigned regs[]={0x4f,0xe5,0x4b,0x50,0xe5};
         assert(reg==regs[stage] && n==(stage?1u:7u));
         if (!stage) {
-            const bool junction=(unsigned(input)&255)<0x44;
-            const uint8_t cmd[]={uint8_t(unsigned(input)>>8),0x80,1,uint8_t(junction?0xaa:0x9a),
-                                 0xa0,uint8_t(unsigned(input)),uint8_t(junction?0x40:0x42)};
+            const unsigned mux=unsigned(input)&255;
+            const bool absolute=mux<0x44 || mux==0x8e || mux==0x8f;
+            const uint8_t cmd[]={uint8_t(unsigned(input)>>8),0x80,1,uint8_t(absolute?0xaa:0x9a),
+                                 0xa0,uint8_t(unsigned(input)),uint8_t(absolute?0x40:0x42)};
             assert(!memcmp(data,cmd,7));
             memcpy(cfg,data,7);
         } else {
@@ -125,17 +128,19 @@ struct Bus {
 };
 void failed(const R &r,R::Error error) {
     assert(!r.valid() && r.error==error && !r.value.valid() && !r.value.milliC);
+    assert(!r.sensed.valid() && !r.sensed.microV && !unsigned(r.sensed.input));
     assert(r.touched==(r.retired || r.ownerRequired()));
 }
 void permits() {
     for (unsigned i=0;i<=0xffff;++i) {
-        bool ntc=false,junction=false;
+        bool ntc=false,junction=false,rail=false;
         for (unsigned k=0;k<sizeof(ids)/sizeof(*ids);++k) {
             assert(unsigned(all[k])==ids[k]);
-            if (i==ids[k]) (k<8?ntc:junction)=true;
+            if (i==ids[k]) (k<8?ntc:k<17?junction:rail)=true;
         }
         assert(thermistor(Input(i))==ntc && die(Input(i))==junction);
-        assert(grant(Input(i)).valid()==(ntc || junction));
+        assert(voltage(Input(i))==rail && convertVoltage(Input(i),8192).valid()==rail);
+        assert(grant(Input(i)).valid()==(ntc || junction || rail));
     }
     Lease l=grant();
     bool *bits[]={&l.exclusive,&l.irqPairReserved,&l.otherClientsStopped,
@@ -160,15 +165,20 @@ void exercise() {
     for (auto input:all) {
         Bus b(input); const auto r=b.run();
         assert(r.valid());
-        if (die(input)) {
+        if (voltage(input)) {
+            assert(!r.value.valid() && !r.value.milliC && r.sensed.valid());
+            assert(r.sensed.input==input && r.sensed.microV==1594461);
+        } else if (die(input)) {
             assert(!r.value.ohms && r.value.microV==531487 && r.value.milliC==-10236);
         } else {
             assert(r.value.ohms==100000 && !r.value.microV && r.value.milliC==25000);
         }
+        assert(r.sensed.valid()!=r.value.valid());
         assert(!r.ownerRequired() && b.steps==4 && b.writes==5 && b.readings==1);
     }
     const unsigned bad[]={0,1,0x3fff,0x4000,0x8000,0xffff};
     for (auto input:all) for (unsigned code:bad) {
+        if (voltage(input) && code && code<0x8000) continue;
         Bus b(input); b.code=code; auto r=b.run(); failed(r,R::Invalid);
         assert(r.retired && b.writes==5 && !r.ownerRequired());
     }
@@ -201,6 +211,33 @@ void exercise() {
         if (i==4 || i==14) assert(t.steps==(i==4?149u:151u));
     }
 }
+void voltages() {
+    constexpr Input rails[]={Input::PmVph,Input::PmBVph,Input::PmBVbatSnsQbg};
+    for (auto input:rails) {
+        assert(!convertVoltage(input,~0u).valid() && !convertVoltage(input,65536+8192).valid());
+        Bus success(input); success.code=28900;
+        assert(success.run().sensed.microV==5625000);
+        for (unsigned i=1;i<=success.holdsCount;++i) {
+            Bus b(input); b.revoke=i; failed(b.run(),R::Revoked);
+        }
+        for (unsigned i=1;i<=success.calls;++i) {
+            Bus b(input); b.fail=i; failed(b.run(),R::Io);
+        }
+        Bus stale(input); stale.variant=12; failed(stale.run(),R::Changed);
+        Bus busy(input); busy.variant=2; failed(busy.run(),R::Busy);
+        assert(!busy.writes && !busy.readings);
+    }
+    for (unsigned i=0;i<=65535;++i) {
+        printf("%u",i);
+        for (auto input:rails) {
+            const auto v=convertVoltage(input,i);
+            assert(v.valid()==bool(i && i<0x8000));
+            assert(v.input==(v.valid()?input:Input{}));
+            printf(" %u",v.microV);
+        }
+        printf("\n");
+    }
+}
 void temperatures() {
     assert(!convert(~0u).valid() && !convert(65536+8192).valid());
     assert(qcom_adc7_code_to_q10(1,nullptr)==-22);
@@ -231,5 +268,6 @@ int main(int argc,char **argv) {
     permits();
     exercise();
     if (argc==2 && !strcmp(argv[1],"die")) junctions();
+    else if (argc==2 && !strcmp(argv[1],"voltage")) voltages();
     else temperatures();
 }

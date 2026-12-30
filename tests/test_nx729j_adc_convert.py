@@ -1,4 +1,4 @@
-"""Verify both A17 ADC temperature conversions, including signed interpolation."""
+"""Verify A17 temperature and voltage scaling, including signed interpolation."""
 import bisect
 import hashlib
 import os
@@ -60,6 +60,16 @@ class RedMagicNtc(unittest.TestCase):
         self.assertEqual(accepted[-1][0], ((uv[-1]+1)*28900-1)//1875000)
         self.assertTrue(all(b[0] == a[0]+1 and b[1] > a[1] for a, b in zip(accepted, accepted[1:])))
 
+    def check_voltage_reference(self, rows):
+        self.assertEqual(len(rows), 65536)
+        for code, row in enumerate(rows):
+            # 1875000/28900 reduces to 18750/289. Truncate *before* undoing
+            # the divider. For example, code 1 produces 192 uV.
+            uv = 3*(code*18750//289) if 0 < code < 32768 else 0
+            self.assertEqual(list(map(int, row.split())), [code, uv, uv, uv])
+        self.assertEqual(rows[28900].split()[1], "5625000")
+        self.assertEqual(rows[32767].split()[1], "6377658")
+
     @unittest.skipUnless(CC, "requires C++17")
     def test_adc_reference(self):
         compiler = [CC, "cc"] if Path(CC).stem == "zig" else [CC]
@@ -71,7 +81,9 @@ class RedMagicNtc(unittest.TestCase):
                            env=dict(os.environ, TMP=folder, TEMP=folder))
             rows = subprocess.check_output([exe], cwd=folder, text=True, timeout=15).splitlines()
             die = subprocess.check_output([exe, "die"], cwd=folder, text=True, timeout=15).splitlines()
+            voltage = subprocess.check_output([exe, "voltage"], cwd=folder, text=True, timeout=15).splitlines()
         self.check_die_reference(die)
+        self.check_voltage_reference(voltage)
         x = self.curve()
         self.assertEqual(len(rows), 16384)
         accepted = []

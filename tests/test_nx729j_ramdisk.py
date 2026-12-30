@@ -73,6 +73,21 @@ class VendorModules(unittest.TestCase):
         self.assertEqual(report["die_adc"], {
             "table_sha256":"2b86d2da4f00a553fff67b4de324927ff0da93a2baf51d5edd3a9e751112e10c",
             "reference_uv":1875000, "full_scale":28900, "settle_us":15, "points":12})
+        self.assertEqual(report["voltage_adc"], {
+            "reference_uv":1875000, "full_scale":28900, "prescale":[1, 3],
+            "max_code":32767, "pack_voltage_verified":False})
+        controller = files["qcom-spmi-adc5-gen3"]
+        scale = files["qcom-vadc-common"]
+        for where in (0xb88+8, 0xbc0+32*0x8e+8, 0xbc0+32*0x8f+24):
+            bad = bytearray(controller)
+            bad[where] ^= 1
+            with self.assertRaises(ValueError):
+                ram["voltage_profile"](bad, scale)
+        for where in (0x654, 0x658, 0x5028, 0x4db8, 0x28c5, 0x28cc, 0x28ec, 0x28f4):
+            bad = bytearray(scale)
+            bad[where] ^= 1
+            with self.assertRaises(ValueError):
+                ram["voltage_profile"](controller, bad)
         self.assertEqual(len(report["matched_modules"]), 14)
         self.assertEqual(report["alarms"], {"gen2_stages":[0,1,1,2,2,3,3,3],
                                             "dac_max_mc":[119375,159375,159375], "lite_hw_trips":2})

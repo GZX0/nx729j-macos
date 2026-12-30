@@ -330,6 +330,9 @@ DIE_CHANNELS = (
     ("pm8550b_lite", 0x718), ("pm8550vs_c", 0x203), ("pm8550vs_d", 0x303),
     ("pm8550vs_e", 0x403), ("pm8550vs_g", 0x603), ("pm8550ve", 0x503),
 )
+VOLTAGE_CHANNELS = (
+    ("pm8550_vph_pwr", 0x18e), ("pm8550b_vph_pwr", 0x78e), ("pm8550b_vbat_sns_qbg", 0x78f),
+)
 
 
 def thermistors(o):
@@ -355,6 +358,12 @@ def thermistors(o):
                 and n.cells("qcom,pre-scaling") == [1, 1]
                 and set(n.properties) == {"label", "reg", "qcom,pre-scaling"},
                 "review die temperature ADC input " + label)
+    for label, channel in VOLTAGE_CHANNELS:
+        n = o.get(path + "/" + label)
+        require(n.strings("label") == [label] and n.cells("reg") == [channel]
+                and n.cells("qcom,pre-scaling") == [1, 3]
+                and set(n.properties) == {"label", "reg", "qcom,pre-scaling"},
+                "review NX729J voltage ADC input " + label)
     for label, zone, channel in THERMISTORS:
         n = o.get(path + "/" + label)
         require(n.strings("label") == [label] and n.cells("reg") == [channel]
@@ -866,6 +875,9 @@ def check(boot, table, qmp=None):
                             "channels": {zone: f"{channel:03x}" for _, zone, channel in THERMISTORS}},
             "die_adc": {"channels": {name: f"{channel:03x}" for name, channel in DIE_CHANNELS},
                         "calibration": "absolute", "prescale": [1, 1], "hardware_sampled": False},
+            "voltage_adc": {"channels": {name: f"{channel:03x}" for name, channel in VOLTAGE_CHANNELS},
+                            "calibration": "absolute", "prescale": [1, 3], "hardware_sampled": False,
+                            "pack_voltage_verified": False},
             "thermal": {"banks": list(map(len, TSENS)), "zones": sum(map(len, TSENS)),
                         "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False},
             "usb": {"sid": 64, "intid": 165, "role": "ucsi", "repeater": [10, 3, 4],

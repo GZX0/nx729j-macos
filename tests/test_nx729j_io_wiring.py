@@ -102,6 +102,10 @@ class Retail(unittest.TestCase):
         self.assertEqual(result["pmic_alarms"], {
             "pm8550":{"ppid":"10a","adc":"103"}, "pm8550b":{"ppid":"70a","adc":"703"},
             "pm8550b_lite":{"ppid":"70c","adc":"718"}})
+        self.assertEqual(result["voltage_adc"], {
+            "channels": {"pm8550_vph_pwr": "18e", "pm8550b_vph_pwr": "78e", "pm8550b_vbat_sns_qbg": "78f"},
+            "calibration": "absolute", "prescale": [1, 3], "hardware_sampled": False,
+            "pack_voltage_verified": False})
         self.assertEqual(result["bcl"], {"pm8550b_ppid":"747", "ibat_channels":[0,1],
                                          "pmic7_threshold":True, "qg_5a":False, "ccm":False,
                                          "nvmem_scale":False, "sampled":False})
@@ -135,6 +139,23 @@ class Retail(unittest.TestCase):
             n = self.overlay.get(base+name+"_die_temp")
             self.reject(n, "reg", props(channel ^ 1))
             self.reject(n, "qcom,pre-scaling", props(1, 3))
+            for key, value in (("qcom,decimation", props(85)), ("qcom,ratiometric", b""),
+                               ("qcom,hw-settle-time", props(200)), ("qcom,adc-tm-type", props(1))):
+                self.assertNotIn(key, n.properties)
+                try:
+                    n.properties[key] = value
+                    with self.assertRaises(ValueError):
+                        wire["check_overlay"](self.o)
+                finally:
+                    del n.properties[key]
+
+    def test_voltage_mux_and_defaults(self):
+        base = wire["fragment"](8) + "/qcom,pmk8550@0/vadc@9000/"
+        for name, channel in wire["VOLTAGE_CHANNELS"]:
+            n = self.overlay.get(base+name)
+            self.reject(n, "reg", props(channel ^ 0x200))
+            self.reject(n, "label", b"other\0")
+            self.reject(n, "qcom,pre-scaling", props(1, 1))
             for key, value in (("qcom,decimation", props(85)), ("qcom,ratiometric", b""),
                                ("qcom,hw-settle-time", props(200)), ("qcom,adc-tm-type", props(1))):
                 self.assertNotIn(key, n.properties)

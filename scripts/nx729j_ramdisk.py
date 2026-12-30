@@ -168,6 +168,30 @@ def fan_profile(image):
             "raw_multiplier":40, "display_offsets":floor, "calibrated_ppr":None}
 
 
+def voltage_profile(controller, scale):
+    """Pinned A17 adc5_chans_pmic, adc5_prescale_ratios and voltage conversion."""
+    require(len(controller) >= 0xbc0 + 32*0x90 and len(scale) >= 0x5040, "short ADC voltage profile")
+    # Both VPH_PWR muxes and VBAT_SNS_QBG use ratio index 1 and scale
+    # function 5. The latter resolves to qcom_vadc_scale_hw_calib_volt
+    # through the two ELF relocations for its CFI jump table entry.
+    ratio = struct.unpack_from("<II", scale, 0x654)
+    full_scale = struct.unpack_from("<I", controller, 0xb88+8)[0]
+    require(all(struct.unpack_from("<5I", controller, 0xbc0+32*n+8) == (1, 0, 2, 0, 5)
+                for n in (0x8e, 0x8f)) and ratio == (1, 3) and full_scale == 28900 and
+            struct.unpack_from("<QQq", scale, 0x5028) == (0x7b8, 0xb000000101, 0x1b08) and
+            struct.unpack_from("<QQq", scale, 0x4db8) == (0x1b0c, 0xb00000011a, 0x8bc),
+            "review A17 ADC voltage channels or divider")
+    # Signed input guard, reference voltage, ADC division, then ratio.
+    low, high = struct.unpack_from("<II", scale, 0x28c4)
+    reference_uv = ((low >> 5) & 65535) | (((high >> 5) & 65535) << 16)
+    require(reference_uv == 1875000 and
+            struct.unpack_from("<I", scale, 0x28cc)[0] == 0x0a683c48 and
+            struct.unpack_from("<4I", scale, 0x28ec) == (0x9ac80928, 0x2940240a, 0x9b097d08, 0x9aca0d08),
+            "review A17 ADC voltage code handling or scaling order")
+    return {"reference_uv": reference_uv, "full_scale": full_scale, "prescale": list(ratio),
+            "max_code": 0x7fff, "pack_voltage_verified": False}
+
+
 def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
@@ -240,6 +264,7 @@ def verify(files):
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},
             "die_adc": {"table_sha256": DIE_HASH, "reference_uv": reference_uv,
                         "full_scale": full_scale, "settle_us": settling[0], "points": len(die)//8},
+            "voltage_adc": voltage_profile(controller, scale),
             "scale_per_c": 1024, "decimation": decimation[2], "settle_us": settling[2],
             "hardware_sampled": False}
 
