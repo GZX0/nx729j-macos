@@ -23,10 +23,24 @@ sysctl() {
         kern.nxucsi) echo 'ucsi=offline gen=0 version=0000 err=0 window_ms=0' ;;
         kern.nxcache)
             if [ "$mode" = old ]; then return 1; fi
-            n=37
-            if [ "$mode" = stale ] && [ -f .cache ]; then n=38; fi
+            n=37; panel=8109; port=153
+            if [ "$mode" = wrap ]; then n=18446744073709551614; fi
+            if [ -f .cache ]; then
+                case "$mode" in
+                    stale) n=38 ;;
+                    wrap) n=18446744073709551615 ;;
+                    missing) return 1 ;;
+                    changed) port=na ;;
+                    drift) port=155 ;;
+                    backward) panel=8108 ;;
+                    rounded) panel=8110 ;;
+                esac
+            fi
+            if [ "$mode" = malformed ]; then port=099; fi
+            if [ "$mode" = absent ]; then panel=na; fi
             : > .cache
-            echo "cache=1 gen=$n age_ms=na/153/109/30/312/7/53/na/na/na/17/16/na/na/na/na/na/na" ;;
+            echo "cache=1 gen=$n age_ms=$panel/$port/109/30/312/7/53/na/na/na/17/16/na/na/na/na/na/na" ;;
+        kern.nxtypec) echo 'typec st=2 data=unknown' ;;
         kern.nxtemp)
             cpu=527
             if [ "$mode" = bad ]; then cpu=2201; fi
@@ -72,11 +86,12 @@ class Snapshot(unittest.TestCase):
         for part in ("wcn dma=2", "percent=-1", "displaysleep_min=10", "displaykey=running",
                      "nodes AppleARMBacklight 1", "nodes IOAudioDevice unavailable", "nodes NxPowerSource 0",
                      "nodes AppleUSBXHCI unavailable", "cached nxalt alt=offline", "cached nxucsi ucsi=offline",
-                     "cached nxdpsw DPSW st=changed applied=0",
+                     "cached nxdpsw DPSW st=changed applied=0 age_ms=16",
+                     "cached nxtypec typec st=2 data=unknown age_ms=153",
                      "state nxadsp_start 4", "cached nxsensors sensors=offline",
                      "cached nxtemp TSENS st=ok units=dC cpu=527 gpu=412 ddr=400 valid=ffff/ffff/1ff alarm=0/0/0 age_ms=109",
                      'panel "NXPanelDeferrals" 2', 'panel "NXPanelError" 16', "cached nxbt bt: state=done",
-                     "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25", "retries=24 edges=2"):
+                     "cached nxpanel DSI0 stopped=0 rc=16 verified=1735 writes=25", "retries=24 edges=2 age_ms=8109"):
             self.assertIn(part, p.stdout)
         self.assertNotRegex(p.stdout + p.stderr, "private|forbidden|incomplete|zones=|nxglink_start")
 
@@ -92,3 +107,15 @@ class Snapshot(unittest.TestCase):
     def test_no_other_target_or_commands(self):
         self.assertEqual(self.run_fixture("unknown").returncode, 1)
         self.assertEqual(self.run_fixture("unknown", "probe").returncode, 2)
+
+    def test_never_emit_mixed_manual_records(self):
+        board = "NX729J data writes=9 errors=0 read_errors=0"
+        p = self.run_fixture(board, mode="rounded")
+        self.assertIn("edges=2 age_ms=8110", p.stdout)
+        for mode in ("stale", "wrap", "missing", "changed", "drift", "backward", "malformed", "absent"):
+            with self.subTest(mode=mode):
+                p = self.run_fixture(board, mode=mode)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertIn("manual observations withheld", p.stdout)
+                self.assertIn("state nxadsp_start 4", p.stdout)
+                self.assertNotRegex(p.stdout, r"cached nx(panel|typec|temp|dpsw|bt)\b")

@@ -29,7 +29,9 @@ for cls in AppleARMBacklight NativeAdrenoGpuPublished NxTouchScreen \
     ShengEthernet ShengWifiInterface IOBluetoothHCIController \
     IOBluetoothHostControllerTransport IOAudioEngine IOAudioDevice \
     IOUserAudioDevice AppleUSBXHCI IOUSBHostController IOUSBHostDevice \
-    IOUSBHostInterface NxPowerSource IOHIDAmbientLightSensor
+    IOUSBHostInterface NxPowerSource IOPowerSource IOHIDAmbientLightSensor \
+    IOHIDAccelerometer IOHIDGyro IOHIDOrientationSensor \
+    IOHIDBiometricService IONFCController IOModemSerialStreamSync AppleCameraInterface
 do
     if rows=$(ioreg -p IOService -r -c "$cls" -d 1 -w 0 2>/dev/null); then
         printf '%s\n' "$rows" | awk -v c="$cls" '
@@ -57,12 +59,21 @@ do
     sysctl -n "kern.$key" 2>/dev/null | awk -v k="$key" 'NR==1 && /^[0-4]$/ {print "state", k, $1}'
 done
 cache() {
-    sysctl -n kern.nxcache 2>/dev/null | awk '
-        NR==1 && length<=512 && /^cache=1 gen=[0-9]+ age_ms=(na|[0-9]+)(\/(na|[0-9]+))+$/ {
-            sub(/^gen=/, "", $2)
-            sub(/^age_ms=/, "", $3)
-            if (split($3, ages, "/") == 18) print $2,ages[3]
-        }'
+    if stamp=$(sysctl -n kern.nxcache 2>/dev/null); then
+        printf '%s\n' "$stamp" | awk '
+            NR==1 && length<=512 && /^cache=1 gen=(0|[1-9][0-9]*) age_ms=(na|[0-9]+)(\/(na|[0-9]+))+$/ {
+                sub(/^gen=/, "", $2)
+                sub(/^age_ms=/, "", $3)
+                if (length($2)>20 || (length($2)==20 && ("g" $2) > "g18446744073709551615") ||
+                    split($3, ages, "/")!=18 || ages[10]!="na") exit
+                for (i=1; i<=18; ++i)
+                    if (ages[i]!="na" && ($2=="0" || ages[i]!~/^(0|[1-9][0-9]*)$/ || ages[i]+0>18446744073709)) exit
+                line=$2 " " $3
+            }
+            END {print (NR==1 && line!="" ? line : "invalid")}'
+    else
+        echo missing
+    fi
 }
 before=$(cache)
 # TSENS began appending 41 comma-separated zones. The generic filter below
@@ -79,24 +90,45 @@ temp=$(sysctl -n kern.nxtemp 2>/dev/null | awk '
         }
         print $1,$2,$3,$4,$5,$9,$12,$14
     }')
-for key in nxpanel nxtypec nxcharge nxfan nxgame nxaudio nxbt nxaccessory nxdpsw
+manual=$(for key in nxpanel nxtypec nxcharge nxfan nxgame nxaudio nxbt nxaccessory nxdpsw
 do
     sysctl -n "kern.$key" 2>/dev/null | awk -v k="$key" '
-        NR==1 && /^[a-zA-Z0-9_:-]+( [a-zA-Z0-9_]+=[a-zA-Z0-9_+.\/-]+)+$/ {
+        NR==1 && length<512 && /^[a-zA-Z0-9_:-]+( [a-zA-Z0-9_]+=[a-zA-Z0-9_+.\/-]+)+$/ {
             printf "cached %s %s", k, $1
             for (i=2; i<=NF; ++i)
-                if (k!="nxpanel" || $i~/^(rc|verified|writes|phase|fired|stopped|retries|admit_lanes|edges)=/) printf " %s", $i
+                if (k!="nxpanel" || $i~/^(rc|verified|target|observed|writes|phase|fired|stopped|retries|admit_lanes|edges)=/) printf " %s", $i
             print ""
         }'
 done
+if [ -n "$temp" ]; then printf 'cached nxtemp %s\n' "$temp"; fi)
 after=$(cache)
-if [ -n "$before" ] && [ -n "$after" ] && [ "${before%% *}" != "${after%% *}" ]; then
-    echo 'cache changed during snapshot, discard cached observations'
-elif [ -n "$temp" ]; then
-    age=unknown
-    if [ -n "$before" ] && [ -n "$after" ]; then
-        age="${after#* }"
-        [ "$age" != na ] || age=unknown
-    fi
-    echo "cached nxtemp $temp age_ms=$age"
-fi
+# Validate both clocks before releasing any manual record. Slot 10
+# belongs to a separate asynchronous Bluetooth audit without this age.
+printf '%s\n' "$manual" | awk -v first="$before" -v last="$after" '
+    BEGIN {
+        split("nxpanel nxtypec nxtemp nxfan nxadsp nxgame nxpdc6 nxcharge nxaudio nxbt nxaccessory nxdpsw",keys," ")
+        for (i in keys) slot[keys[i]]=i
+        legacy=(first=="missing" && last=="missing")
+        if (!legacy) {
+            if (split(first,a," ")!=2 || split(last,b," ")!=2 || ("g" a[1])!=("g" b[1]) ||
+                    split(a[2],left,"/")!=18 || split(b[2],right,"/")!=18) bad=1
+            for (i=1;i<=18 && !bad;++i) {
+                if ((left[i]=="na")!=(right[i]=="na")) bad=1
+                if (left[i]=="na") continue
+                elapsed=right[i]-left[i]
+                if (!n++ || elapsed<lo) lo=elapsed
+                if (elapsed>hi) hi=elapsed
+                if (elapsed<0 || hi-lo>1) bad=1
+            }
+        }
+    }
+    NF {
+        ix=slot[$2]
+        if (!ix || (!legacy && ix!=10 && right[ix]=="na")) bad=1
+        suffix=ix==10 ? "" : " age_ms=" (legacy ? "unknown" : right[ix])
+        line[++count]=$0 suffix
+    }
+    END {
+        if (bad) {print "cache changed or unavailable during snapshot, manual observations withheld"; exit}
+        for (i=1;i<=count;++i) print line[i]
+    }'

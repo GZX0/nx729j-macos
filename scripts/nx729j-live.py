@@ -1098,23 +1098,25 @@ def _parse_ages(data):
     return int(m[1]), ages
 
 
+_CACHE_CHANGED = "Manual cache changed or was busy during read. Raw output withheld."
+
+
 def _same_cache(before, after):
-    changed = "Manual cache changed or was busy during read. Raw output withheld."
     if (before is None) != (after is None):
-        raise ValueError(changed)
+        raise ValueError(_CACHE_CHANGED)
     if before is not None:
         if before[0] != after[0]:
-            raise ValueError(changed)
+            raise ValueError(_CACHE_CHANGED)
         deltas = []
         for old, new in zip(before[1], after[1]):
             if (old is None) != (new is None):
-                raise ValueError(changed)
+                raise ValueError(_CACHE_CHANGED)
             if old is not None:
                 deltas.append(new-old)
         # Two identical clocks sampled at two instants. Each slot's
         # integer conversion may differ by a single millisecond.
         if deltas and (min(deltas)<0 or max(deltas)-min(deltas)>1):
-            raise ValueError(changed)
+            raise ValueError(_CACHE_CHANGED)
 
 
 def _cache_report(data):
@@ -1143,7 +1145,7 @@ def _cache_report(data):
         if slot and after is not None:
             ms = after[1][slot-1]
             if bool(value) != (ms is not None):
-                raise ValueError(changed)
+                raise ValueError(_CACHE_CHANGED)
         if not value:
             missing.append(mode)
             continue
