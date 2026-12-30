@@ -1,4 +1,4 @@
-"""Host regression for IPCRTR packets arriving before GLINK's state(up)."""
+"""Host regressions for QRTR framing, flow control and GLINK link changes."""
 import os
 from pathlib import Path
 import shutil
@@ -13,6 +13,16 @@ CC = os.environ.get("CC") or os.environ.get("CXX") or shutil.which("clang") or s
 
 @unittest.skipUnless(CC, "requires a C11 compiler")
 class QrtrLink(unittest.TestCase):
+    def test_router_and_flow_control(self):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            compiler = [CC, "cc"] if Path(CC).stem == "zig" else [CC]
+            opts = dict(check=True, cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
+            exe = Path(folder) / ("router.exe" if os.name == "nt" else "router")
+            subprocess.run([*compiler, "-x", "c", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                            ROOT / "package/QcomQrtr.c", ROOT / "package/tests/qrtr_host.c", "-o", exe], **opts)
+            result = subprocess.run([exe], stdout=subprocess.PIPE, timeout=10, **opts)
+            self.assertRegex(result.stdout, rb"PASS qrtr and service locator: [1-9][0-9]+ checks")
+
     def test_worker_queue(self):
         source = (ROOT / "package/AdspProbe.cpp").read_text(encoding="utf-8")
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:

@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* The IPC router (QRTR, version 1 headers) on one link to one remote node, with the name service duties of this side: say hello, announce
+/* The IPC router (QRTR, v1 transmit and v1/v2 receive) on one link to one remote node, with the name service duties of this side: say hello, announce
  * our services to the remote once it has said hello, answer flow control, and keep the list of the services the remote announces. Our
  * services are ports with a receive callback. No allocation and no waiting: the owner feeds every received packet in and gives a send
  * callback that queues one packet (it may refuse; the counters show it). */

@@ -72,7 +72,14 @@ struct Registry {
     }
     bool input(const uint8_t *data, uint32_t length, unsigned port = 21) {
         handled = false;
-        assert(!qcom_qrtr_send_data(&dsp, port, 1, 9, data, length));
+        if (!length) {
+            // Empty QRTR DATA is invalid on the wire. Exercise the original
+            // zero-length QMI negative case separately at the callback.
+            assert(qcom_qrtr_send_data(&dsp, port, 1, 9, data, length) == -1);
+            receive(this, &host, 9, dsp.local_node, port, data, length);
+        } else {
+            assert(!qcom_qrtr_send_data(&dsp, port, 1, 9, data, length));
+        }
         return handled;
     }
     template<unsigned N> bool message(const uint8_t (&data)[N]) { return input(data, N); }

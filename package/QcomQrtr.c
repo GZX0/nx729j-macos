@@ -136,29 +136,71 @@ static void remote_server(QcomQrtr *q, const uint8_t *w, int add)
     if (q->service_hook) q->service_hook(q->service_hook_context, q, service, instance, node, port, 1);
 }
 
+/* As in Linux qrtr_send_resume_tx(), the header reverses the DATA endpoints.
+ * The sender indexes its pending flow by the original destination. A resume
+ * addressed to the name service, or naming the sender, cannot release it. */
+static void resume_tx(QcomQrtr *q, uint32_t dst_port, uint32_t src_node, uint32_t src_port)
+{
+    uint8_t body[CTRL_BYTES] = {0};
+    put32(body, QCOM_QRTR_RESUME_TX);
+    put32(body + 4, q->local_node);
+    put32(body + 8, dst_port);
+    if (!emit(q, QCOM_QRTR_RESUME_TX, dst_port, src_node, src_port, body, sizeof body)) q->resumes_sent++;
+}
+
 int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
 {
-    if (length < QCOM_QRTR_HEADER || le32(packet) != 1) {q->rx_bad++; return -1;}
-    const uint32_t type = le32(packet + 4), src_node = le32(packet + 8), src_port = le32(packet + 12);
-    const uint32_t confirm = le32(packet + 16), size = le32(packet + 20), dst_port = le32(packet + 28);
-    if (size > length - QCOM_QRTR_HEADER) {q->rx_bad++; return -1;}
-    const uint8_t *data = packet + QCOM_QRTR_HEADER;
+    uint32_t header, type, src_node, src_port, dst_node, dst_port, confirm, size;
+    const uint8_t *data;
+    if (!q) return -1;
+    if (!packet || length < 16 || (length & 3u)) goto bad;
+    if (le32(packet) == 1) {
+        header = QCOM_QRTR_HEADER;
+        if (length < header) goto bad;
+        type = le32(packet + 4);
+        src_node = le32(packet + 8); src_port = le32(packet + 12);
+        confirm = le32(packet + 16);
+        size = le32(packet + 20);
+        dst_node = le32(packet + 24); dst_port = le32(packet + 28);
+    } else if (packet[0] == 3) {
+        /* Linux QRTR_PROTO_VER_2 has wire value 3. Its optional header is
+         * counted in bytes. Replies still use the normal v1 encoder. */
+        header = 16u + packet[3];
+        type = packet[1];
+        confirm = packet[2] & 1u;
+        size = le32(packet + 4);
+        src_node = le16(packet + 8); src_port = le16(packet + 10);
+        dst_node = le16(packet + 12); dst_port = le16(packet + 14);
+        if (src_port == (uint16_t)QCOM_QRTR_PORT_CTRL) src_port = QCOM_QRTR_PORT_CTRL;
+        if (dst_port == (uint16_t)QCOM_QRTR_PORT_CTRL) dst_port = QCOM_QRTR_PORT_CTRL;
+    } else goto bad;
+    if (dst_port == 0xffffu) dst_port = QCOM_QRTR_PORT_CTRL;  /* legacy control port */
+    if (header > length || !size || size > length - header || ((size + 3u) & ~3u) != length - header) goto bad;
+    data = packet + header;
+    if (type == QCOM_QRTR_DATA) {
+        /* This endpoint cannot forward packets or grant credit on another
+         * node's behalf. The source can be behind the peer's router. */
+        if (dst_node != q->local_node || !src_node || src_node == q->local_node || src_node == QCOM_QRTR_NODE_BROADCAST ||
+            !src_port || src_port >= QCOM_QRTR_PORT_CTRL || !dst_port || dst_port >= QCOM_QRTR_PORT_CTRL) goto bad;
+    } else {
+        if (size < 4 || le32(data) != type) goto bad;
+        if (type != QCOM_QRTR_RESUME_TX && dst_port != QCOM_QRTR_PORT_CTRL) goto bad;
+        if ((type == QCOM_QRTR_NEW_SERVER || type == QCOM_QRTR_DEL_SERVER || type == QCOM_QRTR_RESUME_TX) &&
+            size < CTRL_BYTES) goto bad;
+    }
     q->rx_packets++;
     if (type == QCOM_QRTR_DATA) {
         q->rx_data++;
         unsigned i = 0;
         while (i < q->local_count && q->local[i].port != dst_port) ++i;
-        if (i < q->local_count) q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
-        else if (q->data_hook) q->data_hook(q->data_hook_context, q, dst_port, src_node, src_port, data, size);
-        else q->rx_unrouted++;
-        if (confirm) {  /* the sender waits for this before it sends more to the port */
-            const uint32_t words[4] = {src_node, src_port, 0, 0};
-            if (!control(q, QCOM_QRTR_RESUME_TX, words)) q->resumes_sent++;
-        }
+        if (i < q->local_count && q->local[i].receive)
+            q->local[i].receive(q->local[i].context, q, dst_port, src_node, src_port, data, size);
+        else if (i == q->local_count && q->data_hook)
+            q->data_hook(q->data_hook_context, q, dst_port, src_node, src_port, data, size);
+        else {q->rx_unrouted++; return 0;}
+        if (confirm) resume_tx(q, dst_port, src_node, src_port);
         return 0;
     }
-    /* control packets carry their command again in the payload */
-    if (size < 4) {q->rx_bad++; return -1;}
     switch (type) {
     case QCOM_QRTR_HELLO:
         q->remote_node = src_node;
@@ -168,7 +210,7 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         break;
     case QCOM_QRTR_NEW_SERVER:
     case QCOM_QRTR_DEL_SERVER:
-        if (size >= CTRL_BYTES) remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
+        remote_server(q, data + 4, type == QCOM_QRTR_NEW_SERVER);
         break;
     case QCOM_QRTR_BYE:
         if (q->service_hook) {
@@ -183,6 +225,9 @@ int qcom_qrtr_receive(QcomQrtr *q, const uint8_t *packet, uint32_t length)
         break;
     }
     return 0;
+bad:
+    q->rx_bad++;
+    return -1;
 }
 
 int qcom_qrtr_send_data(QcomQrtr *q, uint32_t from_port, uint32_t node, uint32_t port, const uint8_t *data, uint32_t length)

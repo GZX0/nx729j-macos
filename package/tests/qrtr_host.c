@@ -48,6 +48,18 @@ static void on_data(void *context, QcomQrtr *q, uint32_t port, uint32_t node, ui
     memcpy(got.data, data, length < sizeof got.data ? length : sizeof got.data);
 }
 
+/* An exact 52-byte v1 frame as emitted by Linux qrtr_send_resume_tx().
+ * In particular, the last two words and confirm_rx must all be zero. */
+static void expect_resume(const Wire *w, unsigned i, uint32_t local, uint32_t port, uint32_t node, uint32_t from)
+{
+    uint8_t packet[52], body[20] = {0};
+    wr32(body, QCOM_QRTR_RESUME_TX);
+    wr32(body + 4, local);
+    wr32(body + 8, port);
+    const uint32_t n = make(packet, QCOM_QRTR_RESUME_TX, local, port, 0, node, from, body, sizeof body);
+    CHECK(i < w->count && w->length[i] == n && !memcmp(w->packet[i], packet, n));
+}
+
 static void router(void)
 {
     static Wire w;
@@ -85,8 +97,7 @@ static void router(void)
     n = make(p, QCOM_QRTR_DATA, 5, 77, 1, 1, 1, msg, sizeof msg);
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 1 && got.port == 1 && got.node == 5 && got.from == 77 && got.length == 5);
     CHECK(!memcmp(got.data, msg, 5) && w.count == 4 && q.resumes_sent == 1);
-    const uint8_t *r = w.packet[3];
-    CHECK(rd32(r + 4) == QCOM_QRTR_RESUME_TX && rd32(r + 32) == QCOM_QRTR_RESUME_TX && rd32(r + 36) == 5 && rd32(r + 40) == 77);
+    expect_resume(&w, 3, 1, 1, 5, 77);
     /* without confirm_rx no answer; data to a port nobody has is counted */
     n = make(p, QCOM_QRTR_DATA, 5, 77, 0, 1, 2, msg, 3);
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && got.calls == 2 && got.length == 3 && w.count == 4);
@@ -111,6 +122,107 @@ static void router(void)
     /* bye forgets the remote's services and its hello */
     n = make_ctrl(p, QCOM_QRTR_BYE, 5, 0, 0, 0, 0);
     CHECK(qcom_qrtr_receive(&q, p, n) == 0 && q.remote_count == 0 && !q.hello_received);
+}
+
+static void flow_control(void)
+{
+    static Wire w;
+    QcomQrtr q, sender;
+    uint8_t p[128];
+    const uint8_t msg[] = {4, 0, 0, 0x22, 0, 0, 0};
+    const uint32_t node = 0x12340002, from = 0x43210009, port = 0x5209;
+    qcom_qrtr_init(&q, 1, capture, &w);
+    qcom_qrtr_init(&sender, node, capture, &w);
+    qcom_qrtr_set_data_hook(&q, on_data, NULL);
+    qcom_qrtr_set_data_hook(&sender, on_data, NULL);
+    got.calls = 0;
+    /* A client behind the peer router can send before HELLO. Neither a
+     * broadcast nor a remembered peer node belongs in the reply. */
+    uint32_t n = make(p, QCOM_QRTR_DATA, node, from, 1, 1, port, msg, sizeof msg);
+    CHECK(!qcom_qrtr_receive(&q, p, n) && got.calls == 1 && got.port == port && got.node == node && got.from == from);
+    CHECK(w.count == 1 && q.resumes_sent == 1 && q.tx_packets == 1 && q.remote_node == QCOM_QRTR_NODE_BROADCAST);
+    expect_resume(&w, 0, 1, port, node, from);
+    /* A resume ends the exchange even if a peer sets its confirm field. */
+    CHECK(!qcom_qrtr_receive(&sender, w.packet[0], w.length[0]));
+    wr32(w.packet[0] + 16, 1);
+    CHECK(!qcom_qrtr_receive(&sender, w.packet[0], w.length[0]));
+    CHECK(sender.rx_data == 0 && !sender.tx_packets && !sender.resumes_sent && got.calls == 1 && w.count == 1);
+
+    q.remote_node = 2;
+    w.refuse = 1;
+    CHECK(!qcom_qrtr_receive(&q, p, n) && got.calls == 2 && w.count == 1);
+    CHECK(q.tx_refused == 1 && q.tx_packets == 1 && q.resumes_sent == 1);
+    w.refuse = 0;
+    CHECK(!qcom_qrtr_receive(&q, p, n) && got.calls == 3 && w.count == 2 && q.resumes_sent == 2);
+    expect_resume(&w, 1, 1, port, node, from);
+
+    /* Compact QRTR v2 has wire version 3, 16-bit addresses, byte-counted
+     * options and a flags byte. Only bit 0 requests a resume. */
+    uint8_t compact[] = {
+        3, 1, 0x80, 4, 7, 0, 0, 0, 2, 0, 0x11, 0x22, 1, 0, 9, 0x52,
+        0xaa, 0xbb, 0xcc, 0xdd, 4, 0, 0, 0x22, 0, 0, 0, 0
+    };
+    CHECK(!qcom_qrtr_receive(&q, compact, sizeof compact) && got.calls == 4 && w.count == 2);
+    CHECK(got.port == port && got.node == 2 && got.from == 0x2211 && got.length == sizeof msg && !memcmp(got.data, msg, sizeof msg));
+    compact[2] |= 1;
+    CHECK(!qcom_qrtr_receive(&q, compact, sizeof compact) && got.calls == 5 && q.resumes_sent == 3 && w.count == 3);
+    expect_resume(&w, 2, 1, port, 2, 0x2211);
+    /* Both the compressed control port and its legacy destination alias. */
+    uint8_t hello[] = {3, 2, 1, 0, 4, 0, 0, 0, 2, 0, 0xfe, 0xff, 1, 0, 0xfe, 0xff, 2, 0, 0, 0};
+    CHECK(!qcom_qrtr_receive(&q, hello, sizeof hello) && q.hello_received && q.hello_sent && w.count == 4);
+    CHECK(rd32(w.packet[3] + 4) == QCOM_QRTR_HELLO && rd32(w.packet[3] + 12) == QCOM_QRTR_PORT_CTRL);
+    hello[14] = 0xff;
+    CHECK(!qcom_qrtr_receive(&q, hello, sizeof hello) && w.count == 4 && q.resumes_sent == 3);
+    qcom_qrtr_set_data_hook(&q, NULL, NULL);
+    CHECK(!qcom_qrtr_receive(&q, p, n) && q.rx_unrouted == 1 && got.calls == 5 && w.count == 4);
+}
+
+static void invalid_flow(void)
+{
+    static Wire w;
+    QcomQrtr q;
+    qcom_qrtr_init(&q, 1, capture, &w);
+    qcom_qrtr_set_data_hook(&q, on_data, NULL);
+    got.calls = 0;
+    uint8_t p[64] = {0}, body[20] = {0};
+    uint32_t n = make(p, QCOM_QRTR_DATA, 2, 33, 1, 1, 9, body, 5);
+    unsigned bad = 0;
+#define REJECT(p, n) do { CHECK(qcom_qrtr_receive(&q, (p), (n)) == -1); CHECK(q.rx_bad == ++bad); } while (0)
+    REJECT(NULL, n);
+    for (unsigned i = 0; i < n; ++i) REJECT(p, i);
+    REJECT(p, n + 4);
+    static const struct {uint32_t off, value;} invalid[] = {
+        {0, 2}, {0, 0x101}, {8, 0}, {8, 1}, {8, QCOM_QRTR_NODE_BROADCAST},
+        {12, 0}, {12, QCOM_QRTR_PORT_CTRL}, {20, 0}, {20, 9}, {20, UINT32_MAX},
+        {24, 2}, {24, QCOM_QRTR_NODE_BROADCAST}, {28, 0}, {28, 0xffff}, {28, QCOM_QRTR_PORT_CTRL}
+    };
+    for (unsigned i = 0; i < sizeof invalid / sizeof invalid[0]; ++i) {
+        uint8_t *field = p + invalid[i].off;
+        const uint32_t saved = rd32(field);
+        wr32(field, invalid[i].value);
+        REJECT(p, n);
+        wr32(field, saved);
+    }
+    wr32(body, QCOM_QRTR_RESUME_TX);
+    n = make(p, QCOM_QRTR_RESUME_TX, 2, 33, 1, 1, 9, body, 4);
+    REJECT(p, n);
+    n = make(p, QCOM_QRTR_RESUME_TX, 2, 33, 1, 1, 9, body, sizeof body);
+    wr32(p + 32, QCOM_QRTR_DATA);
+    REJECT(p, n);
+    n = make_ctrl(p, QCOM_QRTR_HELLO, 2, 0, 0, 0, 0);
+    wr32(p + 28, 9);
+    REJECT(p, n);
+    uint8_t compact[] = {3, 1, 1, 0, 1, 0, 0, 0, 2, 0, 33, 0, 1, 0, 9, 0, 0, 0, 0, 0};
+    for (unsigned i = 0; i < sizeof compact; ++i) REJECT(compact, i);
+    compact[3] = 255;
+    REJECT(compact, sizeof compact);
+    compact[3] = 4;
+    REJECT(compact, sizeof compact);
+    compact[3] = 0;
+    compact[10] = 0xfe; compact[11] = 0xff;
+    REJECT(compact, sizeof compact);
+    CHECK(!w.count && !got.calls && !q.rx_packets && !q.rx_data && !q.tx_packets && !q.resumes_sent && !q.hello_received);
+#undef REJECT
 }
 
 static const char *const audio[] = {"avs/audio", NULL};
@@ -179,6 +291,8 @@ static void locator(void)
 int main(void)
 {
     router();
+    flow_control();
+    invalid_flow();
     locator();
     printf("PASS qrtr and service locator: %u checks\n", checks);
     return 0;
