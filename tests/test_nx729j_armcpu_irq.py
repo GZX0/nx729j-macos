@@ -80,7 +80,7 @@ class ArmCpuIrq(unittest.TestCase):
                 subprocess.run(["git", "-c", "core.autocrlf=false", "apply", PATCH], cwd=work, check=True)
                 source = local.read_bytes()
                 begin = source.index(b"static IOReturn spiAttachUnlocked")
-                end = source.index(b'extern "C" IOReturn armcpu_spi_mask', begin)
+                end = source.index(b'extern "C" uint64_t armcpu_spi_count', begin)
                 generic = source[begin:end].replace(b'__asm__ volatile ("dsb sy" ::: "memory");',
                                                     b'__atomic_thread_fence (__ATOMIC_SEQ_CST);')
                 (temp / "Generic.inc").write_bytes(generic)

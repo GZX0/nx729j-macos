@@ -9,7 +9,8 @@ struct IOLock { bool held; };
 struct ArmCpuSpi { uint32_t id; void (*handler)(void *); void *context; volatile uint64_t count; uint64_t targetAffinity; };
 static int32_t gSpiCpuArg = -1;
 static volatile uint32_t gSmpSpiReady = 1;
-constexpr unsigned ARMCPU_SMP_SLOTS = 16, ARMCPU_SPI_SLOTS = 24, kIpiSpiBase = 1004;
+constexpr unsigned ARMCPU_SMP_SLOTS = 16, ARMCPU_SPI_SLOTS = 24;
+static unsigned kIpiSpiBase = 1004;
 static IOLock lock;
 static IOLock *gSpiRegistrationLock = &lock;
 static ArmCpuSpi gSpi[ARMCPU_SPI_SLOTS];
@@ -36,18 +37,32 @@ static unsigned reads, routes, flips, changeAt;
 static uint32_t control, typer, registers[0x1000 / 4];
 static uint64_t router;
 static uint8_t priority;
+static bool checkPeers;
+static uint64_t peerRouter[2];
+static uint8_t ipccPriority;
 static unsigned stores, lose, newPending, quiesceAt;
+static unsigned irqStore, groupRead, changedGroupRead;
 static uint32_t read32(uintptr_t base, unsigned off) {
     assert(lock.held && base == 0x17100000);
     ++reads;
     const bool flip = off == changeAt && ++flips == 2;
     if (!off) return control ^ (flip ? 1U << 31 : 0);
     if (off == 4) return typer ^ (flip ? 1U : 0);
+    if (checkPeers) for (unsigned i = 0; i < 2; ++i) {
+        const auto &p = lines[i];
+        if (off == 0x80 + p.word || off == 0x100 + p.word || off == 0x200 + p.word ||
+            off == 0x300 + p.word || off == p.cfg) return registers[off / 4];
+    }
+    if (off == 0xc0 && ++groupRead == changedGroupRead) return registers[off / 4] ^ 1U;
     assert(off == 0x80 + line.word || off == 0x100 + line.word || off == 0x200 + line.word ||
            off == 0x300 + line.word || off == line.cfg);
     return registers[off / 4] ^ (flip ? (off == line.cfg ? line.edge : line.bit) : 0);
 }
 static uint64_t read64(uintptr_t base, unsigned off) {
+    if (checkPeers) for (unsigned i = 0; i < 2; ++i) if (off == lines[i].router) {
+        assert(lock.held && base == 0x17100000);
+        return peerRouter[i];
+    }
     assert(lock.held && base == 0x17100000 && off == line.router);
     ++routes;
     if (routes == 2 && changeAt == 0xff00) sleeping = 1;
@@ -62,6 +77,10 @@ static bool store() {
     return stores != lose;
 }
 static uint8_t read8(uintptr_t base, unsigned off) {
+    if (checkPeers && off == 0x400 + 261) {
+        assert(lock.held && base == 0x17100000);
+        return ipccPriority;
+    }
     assert(lock.held && base == 0x17100000 && off == 0x400 + line.id);
     return priority;
 }
@@ -75,6 +94,11 @@ static void write64(uintptr_t base, unsigned off, uint64_t value) {
 }
 static void write32(uintptr_t base, unsigned off, uint32_t value) {
     assert(base == 0x17100000);
+    if (irqStore) {
+        assert(!lock.held && off == irqStore && value == line.bit);
+        irqStore = 0;
+        return;
+    }
     if (off == line.cfg) {
         assert((value ^ registers[off / 4]) == line.edge);
         assert(bool(value & line.edge) == (line.id == 518));
@@ -91,7 +115,7 @@ static void write32(uintptr_t base, unsigned off, uint32_t value) {
 #ifdef NX_GENERIC_SPI_TEST
 using IOReturn = int;
 enum { kIOReturnSuccess, kIOReturnNotReady, kIOReturnBadArgument, kIOReturnExclusiveAccess,
-       kIOReturnNoResources, kIOReturnTimeout };
+       kIOReturnNoResources, kIOReturnTimeout, kIOReturnNotFound };
 static IOLock *spiRegistrationLock() { return gSpiRegistrationLock; }
 static unsigned gSpiRrCursor, armcpu_spi_retargeted;
 static uint64_t spiSelectAffinity(unsigned, uint32_t *) { abort(); }
@@ -101,6 +125,7 @@ static bool waitClear(uintptr_t, unsigned, unsigned) { abort(); }
 
 static void arrange(unsigned value = 0) {
     stores = lose = newPending = quiesceAt = 0;
+    irqStore = groupRead = changedGroupRead = 0;
     priority = 0;
     quiescing = false;
     reads = routes = flips = 0;
@@ -150,6 +175,11 @@ static void exclusive(unsigned id) {
     assert(armcpu_spi_attach(id, false, wrong, nullptr, nullptr, nullptr) == kIOReturnExclusiveAccess);
     assert(armcpu_spi_share(id, wrong, nullptr) == kIOReturnExclusiveAccess);
     assert(armcpu_spi_share(id, handler, &lock) == kIOReturnExclusiveAccess);
+    assert(armcpu_spi_mask(id, false) == (mask ? kIOReturnExclusiveAccess : kIOReturnNotFound));
+    if (mask) {
+        irqStore = 0x180 + line.word;
+        assert(!armcpu_spi_mask(id, true) && !irqStore);
+    }
     assert(!lock.held && gSpiUsed == used && gSpiRoutes[id] == mask && stores == n && reads == before);
 }
 static void sharing() {
@@ -165,6 +195,8 @@ static void sharing() {
         assert(armcpu_nx_adsp_reserve(l.id, wrong) && !stores);
         assert(!armcpu_spi_share(l.id, wrong, &lock) && gSpiUsed == 3 && gSpiRoutes[l.id] == 6);
         assert(!armcpu_spi_share(l.id, wrong, &lock) && gSpiUsed == 3);
+        irqStore = 0x100 + line.word;
+        assert(!armcpu_spi_mask(l.id, false) && !irqStore);
         assert(armcpu_spi_attach(l.id, false, handler, nullptr, nullptr, nullptr) == kIOReturnExclusiveAccess);
         assert(!lock.held && !stores);
     }
@@ -285,6 +317,133 @@ static void reservations() {
         }
     }
 }
+// GIC word covering PDC pins 0..31. The callback runs under the
+// registration lock and must never be invoked a second time on failure.
+struct PdcCall {
+    unsigned calls = 0;
+    unsigned fault = 0, id = 518;
+    int result = 0;
+    void disturb() const {
+        const unsigned bit = 1U << (id - 512);
+        switch (fault) {
+        case 0: break;
+        case 1: registers[0xc0 / 4] &= ~bit; break;
+        case 2: registers[0x140 / 4] |= bit; break;
+        case 3: registers[0x240 / 4] |= bit; break;
+        case 4: registers[0x340 / 4] |= bit; break;
+        case 5: gSpiRoutes[id] |= 1; break;
+        case 6: gSpi[0].id = id; break; // missing route bitmap
+        case 7: gSpi[1].count = 1; break;
+        case 8: gSpi[1].handler = wrong; break;
+        case 9: gSpi[1].context = &lock; break;
+        case 10: gSpi[1].targetAffinity ^= 1; break;
+        case 11: priority = 0x80; break;
+        case 12: router ^= 1; break;
+        case 13: registers[line.cfg / 4] ^= line.edge; break;
+        case 14: gNxAdspOwners[2].route = 0; break;
+        case 15: gNxAdspOwners[2].route |= 1; break;
+        case 16: gNxAdspOwners[2].handler = wrong; break;
+        case 17: gSpiUsed = ARMCPU_SPI_SLOTS + 1; break;
+        case 18: kIpiSpiBase = 530; break; // software IPI on a sibling
+        case 19: quiescing = true; break;
+        case 20: control |= 1U << 31; break;
+        case 21: typer = 15; break;
+        case 22: gNxAdspOwners[2].route = 1U << 31; break;
+        case 23: gNxAdspOwners[1] = {}; break; // generic IPCC slot
+        case 24: gNxAdspOwners[1].handler = handler; break;
+        case 25: gSpi[2].count = 1; break;
+        case 26: ipccPriority = 0; break;
+        case 27: gSpi[2].context = &lock; break;
+        case 28: gSpi[2].targetAffinity ^= 1; break;
+        case 29: gSpiRoutes[261] |= 1; break;
+        case 30: gNxAdspOwners[1].route = 1U << 31; break;
+        case 31: gNxAdspOwners[0] = {1, wrong}; break;
+        case 32: gSpi[0].id = 37; gSpiRoutes[37] = 1; break;
+        case 33: case 34: peerRouter[fault - 33] ^= 1; break;
+        case 35: case 36: case 37: case 38: case 39:
+        case 40: case 41: case 42: case 43: case 44: {
+            const auto &p = lines[(fault - 35) / 5];
+            const unsigned offsets[] = {0x80 + p.word, 0x100 + p.word, 0x200 + p.word,
+                                        0x300 + p.word, p.cfg};
+            const unsigned field = (fault - 35) % 5;
+            registers[offsets[field] / 4] ^= field == 4 ? p.edge : p.bit;
+            break;
+        }
+        default: abort();
+        }
+    }
+    static int invoke(void *ctx) {
+        auto &c = *static_cast<PdcCall *>(ctx);
+        assert(lock.held && !c.calls++);
+        c.disturb();
+        return c.result;
+    }
+};
+static void pdc_guard() {
+    line = lines[2];
+    auto setup = []() {
+        checkPeers = false;
+        kIpiSpiBase = 1004;
+        arrange(0x70);
+        registers[0xc0 / 4] = UINT32_MAX;
+        registers[0x140 / 4] = registers[0x240 / 4] = registers[0x340 / 4] = 0;
+        assert(!armcpu_nx_adsp_reserve(518, handler));
+        for (unsigned i = 0; i < 2; ++i) {
+            const auto &p = lines[i];
+            registers[(0x80 + p.word) / 4] = p.bit;
+            registers[(0x100 + p.word) / 4] = registers[(0x200 + p.word) / 4] =
+                registers[(0x300 + p.word) / 4] = registers[p.cfg / 4] = 0;
+            peerRouter[i] = gBootAffinity;
+        }
+        line = lines[1];
+        assert(!armcpu_nx_adsp_reserve(261, wrong));
+        ipccPriority = priority;
+        line = lines[2];
+        checkPeers = true;
+        stores = groupRead = 0;
+    };
+    PdcCall c{};
+    auto run = [&]() {
+        const int rc = armcpu_nx_pdc_guard(handler, PdcCall::invoke, &c);
+        assert(!lock.held && !stores);
+        return rc;
+    };
+    setup();
+    assert(armcpu_nx_pdc_guard(nullptr, PdcCall::invoke, &c) == -1);
+    assert(armcpu_nx_pdc_guard(handler, nullptr, &c) == -1);
+    assert(armcpu_nx_pdc_guard(handler, PdcCall::invoke, nullptr) == -1);
+    assert(armcpu_nx_pdc_guard(wrong, PdcCall::invoke, &c) == -2);
+    gSpiRegistrationLock = nullptr;
+    assert(run() == -2 && !c.calls);
+    gSpiRegistrationLock = &lock;
+    for (int result = -5; result <= 5; result += 5) {
+        setup();
+        c = {};
+        c.result = result;
+        assert(run() == result && c.calls == 1);
+    }
+    for (unsigned post = 0; post < 2; ++post) {
+        for (unsigned fault = 1; fault <= 44; ++fault) {
+            for (unsigned id = 512; id < 544; ++id) {
+                if (fault > 6 && id != 518) continue;
+                setup();
+                c = {0, fault, id, -5};
+                if (!post) c.disturb();
+                const int why = id != 518 && fault <= 4 ? -100 - int(fault) : -2;
+                assert(run() == why && c.calls == post);
+            }
+        }
+    }
+    // Each pass has two 518-only reads followed by a whole-word read.
+    // Perturb just a neighboring bit in one of the four full samples.
+    for (unsigned pass = 1; pass <= 4; ++pass) {
+        setup();
+        changedGroupRead = 3 * pass;
+        c = {};
+        assert(run() == -101 && c.calls == unsigned(pass > 2));
+    }
+    checkPeers = false;
+}
 static void uart_observer() {
     line = {493, 0x3c, 0x2000, 0xc78, 0x08000000, 0x6f68};
     for (unsigned value = 0; value < 128; ++value) {
@@ -320,6 +479,7 @@ int main() {
 #ifdef NX_GENERIC_SPI_TEST
     sharing();
 #endif
+    pdc_guard();
     uart_observer();
     line = lines[2];
     arrange();

@@ -39,7 +39,18 @@
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
    bool found = false; IOReturn result = kIOReturnSuccess;
    for (uint32_t slot = 0; slot < used; ++slot) {
-@@ -1969,6 +1987,219 @@
+@@ -1955,6 +1973,10 @@
+ {
+   if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
+   if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
++  // IRQ callers may always mask. The acquire above observes the
++  // immutable owner published before the first route for this ID.
++  const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
++  if (!masked && owner && owner->route) { return kIOReturnExclusiveAccess; }
+   write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
+   __asm__ volatile ("dsb sy" ::: "memory");
+   return kIOReturnSuccess;
+@@ -1969,6 +1991,296 @@
    return 0;
  }
 
@@ -252,6 +263,83 @@
 +    *observed = 0xa003U | (id == 518 ? 4U : 0U);
 +    rc = 0;
 +  } while (false);
++  IOLockUnlock (lock);
++  return rc;
++}
++
++// The AP PDC word for SPI480..511 is shared by INTIDs 512..543.
++// Serialize generic registration and owner enables across a bounded,
++// pre-mapped MMIO callback. Never take another lock, sleep, acknowledge
++// or call an ArmCpu entry point in the callback. The GIC lock does not
++// establish ownership of a PDC register or exclude external firmware.
++extern "C" int armcpu_nx_pdc_guard (void (*handler) (void *), int (*action) (void *), void *context)
++{
++  if (!handler || !action || !context) { return -1; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock || !nxAdspRouteReady ()) { return -2; }
++  IOLockLock (lock);
++  constexpr uint32_t id = 518, first = 512, end = 544, word = 4 * (first / 32);
++  const uintptr_t dist = gDist;
++  const uint64_t boot = gBootAffinity;
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  const NxAdspOwner *owner = nxAdspOwnerLocked (id);
++  const uint32_t slotBit = owner->route;
++  // Retain the dedicated IPCC reservation and keep RSC unclaimed.
++  const NxAdspOwner *ipcc = nxAdspOwnerLocked (261), *rsc = nxAdspOwnerLocked (37);
++  const uint32_t ipccBit = ipcc->route;
++  const auto ipccHandler = ipcc->handler;
++  int reason = -2;
++  auto ready = [&]() {
++    return nxAdspRouteReady () && gDist == dist && gBootAffinity == boot &&
++           __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE) == lock &&
++           __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE) == used;
++  };
++  auto quiet = [&]() {
++    if (!ready () || used > ARMCPU_SPI_SLOTS || !slotBit || (slotBit & (slotBit - 1U)) ||
++        owner->route != slotBit || owner->handler != handler) { return false; }
++    if (rsc->route || rsc->handler || !ipccHandler || ipcc->handler != ipccHandler ||
++        !ipccBit || (ipccBit & (ipccBit - 1U)) || ipcc->route != ipccBit ||
++        unsigned (__builtin_ctz (ipccBit)) >= used) { return false; }
++    const ArmCpuSpi &mailbox = gSpi[__builtin_ctz (ipccBit)];
++    const unsigned slot = __builtin_ctz (slotBit);
++    if (slot >= used) { return false; }
++    const ArmCpuSpi &spi = gSpi[slot];
++    if (spi.id != id || spi.handler != handler || spi.context || spi.count ||
++        spi.targetAffinity != boot) { return false; }
++    for (uint32_t i = 0; i < used; ++i) {
++      if (i != slot && gSpi[i].id >= first && gSpi[i].id < end) { return false; }
++    }
++    for (uint32_t n = first; n < end; ++n) {
++      if ((gSpiIpi && n >= kIpiSpiBase && n < kIpiSpiBase + ARMCPU_SMP_SLOTS) ||
++          __atomic_load_n (&gSpiRoutes[n], __ATOMIC_ACQUIRE) != (n == id ? slotBit : 0U)) { return false; }
++    }
++    for (unsigned pass = 0; pass < 2; ++pass) {
++      uint32_t flags = 0;
++      uint64_t target = 0;
++      if (!ready () || nxAdspReadLocked (37, &flags, &target) || flags != 0x60U || target != boot ||
++          nxAdspReadLocked (261, &flags, &target) || flags != 0x61U || target != boot ||
++          !ready () || read8 (dist, 0x400 + 261) != 0xa0 || mailbox.count ||
++          nxAdspReadLocked (id, &flags, &target) || flags != 0x71U ||
++          target != boot || !ready () || read8 (dist, 0x400 + id) != 0xa0) { return false; }
++      // Internal refusal codes only. Do not export the sibling bitmap.
++      if (read32 (dist, 0x80 + word) != 0xffffffffU) { reason = -101; return false; }
++      if (read32 (dist, 0x100 + word)) { reason = -102; return false; }
++      if (read32 (dist, 0x200 + word)) { reason = -103; return false; }
++      if (read32 (dist, 0x300 + word)) { reason = -104; return false; }
++      if (spi.count || mailbox.count || !ready ()) { return false; }
++    }
++    return true;
++  };
++  int rc = -2;
++  if (quiet ()) {
++    nxAdspSync ();
++    const int result = action (context);
++    nxAdspSync ();
++    // A rejected postcheck may follow a store. The caller must track
++    // its own store attempt and never infer that retrying is safe.
++    if (quiet ()) { rc = result; }
++  }
++  if (reason != -2) { rc = reason; }
 +  IOLockUnlock (lock);
 +  return rc;
 +}
