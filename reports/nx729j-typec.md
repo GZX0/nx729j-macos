@@ -2,7 +2,7 @@
 
 ## f66edbc 与 7ecc54f 的分阶段验证
 
-2026-12-30，电脑直连手机。f66edbc 的 [PDC6 使能读回成功](nx729j-pdc-next.md)，ADSP 在申请供电资源时退出。手机的 `cc=cc2 power=sink vbus=present in11=1 cc_match=1` 仍然成立。由于没有进入 GLINK 协商，`ucsi=offline gen=0` 没有产生过真实的 USB 数据角色。7ecc54f 的改动集中在这里之前的 RSC 中断、命令完成和失败读数。两版都没有打开 xHCI 或 DP。
+2026-12-30，电脑直连手机。f66edbc 的 [PDC6 使能读回成功](nx729j-pdc-next.md)，ADSP 在申请供电资源时退出。7ecc54f 已通过供电申请、DTB 认证和固件装载，停在主 DSP 复位前检查。手机仍为 `cc=cc2 power=sink vbus=present in11=1 cc_match=1`。GLINK 尚未协商，`ucsi=offline gen=0`，数据角色未知。两版都没有打开 xHCI 或 DP。
 
 ### 在线验证顺序
 

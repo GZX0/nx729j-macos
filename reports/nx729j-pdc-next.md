@@ -1,5 +1,36 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
+## 7ecc54f 实机供电与复位前检查
+
+2026-12-30，在线版启动到桌面并自动联网。电脑 USB 直连。SSH 分别发出一次 IPCC 接管、父中断预留、PDC6 配置、SPI486 配置、PDC6 使能和启动请求。未发出 GLINK、UCSI 或角色切换请求。
+
+| 观察 | 实机证据 | 能确认的范围 |
+| --- | --- | --- |
+| 上次 f66edbc | 上一轮日志匹配到 `votes=18407` | LCX 7、LMX 4，TCS1 曾收到一次完成中断，退出时仍标有进行中的事务。未记录两个 CMD_STATUS 的实际值 |
+| 启动前 | 两次独立读到 `masked=1 type_bits=6 enable_bit=1 wdog=71 spi486=edge guard=1 veto=0` | 父中断在授权启动前仍屏蔽 |
+| 启动后 | `adsp st=-5 err=-16 slave=-1 items=30c aoss=1704 rsc=30000 tcs=1`，没有 TCS1 失败行 | 启动失败，未出现 SMP2P READY |
+| 退出 | `NXADSP exit stage=-5 err=-16 last=9 cleanup=0 spi=261 watchdog=6 mask=0` | 供电申请、DTB 认证、主固件装载已完成。尚未执行主 DSP 的 PAS1 AUTH_AND_RESET。撤回供电申请和 load_state 完成 |
+| 后续状态 | 控制项从 `2222220030` 变为 `2222244430`，`ucsi=offline gen=0` | 后续请求随启动失败关闭。未产生 USB 数据角色读数 |
+
+在 `StLoaded` 时尚未向 DSP 移交供电。若此时 `nxBlockedSpi` 已置位，[nxReleasePower](../package/AdspProbe.cpp) 内的 `vote(0,0)` 会因 `nxRscAvailable` 失败而返回 `cleanup=-7`。实机为 0，因此最早的拒绝点指向最后一次 `nxCheckIrqs(7)`。退出行中的 261 在清理后读取，不能据此推断收到了未知消息。AOP 共享邮箱可先归零，中断回调在撤销所有权后才抵达。模拟可复现该时序，实机缺少当时的三路标志。
+
+最后一次复测 Wi-Fi 为 `st=17 err=0`，CPU 47.5°C、GPU 39.6°C，41 个测温点有效，无温度告警。直连为 CC2 受电，VBUS 存在，DP 未激活。本机记录在 `ci-52726370189/device-trials.json`。
+
+## e495789 复位前的 IPCC 检查
+
+Linux 6.18.66 的 [sm8550.dtsi](https://github.com/gregkh/linux/blob/v6.18.66/arch/arm64/boot/dts/qcom/sm8550.dtsi) 和本机 A17 的七份基树都使用 SPI229 高电平汇总中断，GIC INTID 为 261。[qcom-ipcc.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/mailbox/qcom-ipcc.c) 使用显式清除。这里仍只处理 AOP QMP、LPASS GLINK 和 LPASS SMP2P，分别对应接收 ID `0`、`30000`、`30002`（十六进制）。
+
+仅在分阶段启动且三路中断标志唯一异常为 261 的 Pending 或 Active 时，最多等待三次，每次请求休眠 1 毫秒。每次仍须通过完整检查，等待中出现 Pending 还需比对该次采样后的确认计数。工作线程不读取 RECV_ID，不清除挂起位，不重发供电或 PAS 命令。读失败、未知消息、其他中断异常和配置变化仍阻止复位。
+
+| 数字日志 | 读法 |
+| --- | --- |
+| `NXADSP gate` | 失败或等待后打印。first 和 last 为首次及末次检查项。flags 顺序为 37、261、518，正常值为 `63/63/73`。id 只在单路读取失败时有意义，ack 为已确认消息计数 |
+| 检查项 0–5 | 0 通过，1 首轮读取失败，2 首轮标志不符，3 PDC 读取失败，4 复读失败，5 前后不一致 |
+| 检查项 6–13 | 6 引脚，7 版本，8 使能字，9 SPI 配置，10 触发类型，11 所有权或运行条件，12 缺少确认，13 等待后共享内存或中断保护拒绝 |
+| `NXADSP ipcc` | pre 为进入清理前首个受阻 INTID。phase 0 正常运行、1 清理中、2 供电清理函数已返回、3 正撤销或已撤销邮箱所有权。fault 0 无拒绝、1 读取前检查失败、2 读取后检查失败、3 未识别 ID。fault 1 时 id=ffffffff 表示未读取 |
+
+电脑端 181 项驱动回归、37 项 USB 回归和 8 项 SSH 工具测试通过。手机在普通用户临时目录运行状态、GIC 和供电三组 ARM64 UBSan 模拟，均通过。实机尚未加载 e495789。
+
 ## f66edbc 使能和首次启动实测
 
 2026-12-30，红魔 8 Pro 进入 macOS 27.3 后自动连接 Wi-Fi。通过 SSH 分步执行。开机没有自动申请启动，初始 `type_bits=4 enable_bit=0`。电脑 USB 直连，未接 Hub。
