@@ -1,8 +1,8 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
-## 下一版的独立测试
+## 8efec2c 的独立测试
 
-2026-12-30，`ab2de2b` 只在本地源码和内存模拟中验证。手机仍运行 `70fd20c`，没有 `kern.nxpdc_pin`。再次通过 SSH 查询得到 `nxipcc_claim=2 nxpdc_parent=2 nxbat_start=4`、`ucsi=offline gen=0` 和 `wifi st=17 err=0`。保持电脑直连即可。现阶段接 Hub 无法验证主机角色。
+2026-12-30，`ab2de2b` 已编入 [8efec2c 两份镜像](nx729j-build.md)，新增接口的实际注册已在内核文件中确认。手机仍运行 `70fd20c`，没有 `kern.nxpdc_pin`。再次通过 SSH 查询得到 `nxipcc_claim=2 nxpdc_parent=2 nxbat_start=4`、`ucsi=offline gen=0` 和 `wifi st=17 err=0`。保持电脑直连即可。现阶段接 Hub 无法验证主机角色。
 
 ### 为什么可以单独测这一条线路
 
@@ -18,7 +18,7 @@
 
 ### 验证范围
 
-在工作区运行的 177 项驱动和工具回归、3 项 ramdisk 检查、27 项接线及硬件工具测试均通过。另有 4244 条 ADSP 核心 C 断言。SSH 在手机临时目录用 Apple Clang 和 UBSan 复跑 11 组用户态测试，含 226 条 QRTR 检查和 58 个独立 SMEM 读取扰动。尚未构建或加载这一批内核代码。这些测试不操作实际 PDC、UCSI、电源或 USB 控制器。
+在工作区运行的 177 项驱动和工具回归、3 项 ramdisk 检查、27 项接线及硬件工具测试均通过。另有 4244 条 ADSP 核心 C 断言。SSH 在手机临时目录用 Apple Clang 和 UBSan 复跑 11 组用户态测试，含 226 条 QRTR 检查和 58 个独立 SMEM 读取扰动。已完成内核构建，尚未在手机加载。这些测试不操作实际 PDC、UCSI、电源或 USB 控制器。
 
 ## 70fd20c 真机结论
 

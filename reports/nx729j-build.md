@@ -1,5 +1,19 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 红魔 UCSI 通知与 PDC6 测试版 8efec2c
+
+[构建 52696630792](https://github.com/GZX0/nx729j-macos/actions/runs/52696630792) 使用 [源码 8efec2c](https://github.com/GZX0/nx729j-macos/commit/8efec2cc2d7a0bea5987e15aa5d0bcbdbbe8e13b)，macOS 26 运行机用时 12 分 41 秒。只构建一次内核，启用 `screen_settings`，沿用原有 192 GiB Data 的配对。**已打包并从电脑磁盘回读，未刷机，手机仍为 70fd20c。**
+
+| 本机 ci-52696630792 中的 boot_a 镜像 | 用途 | SHA-256 |
+| --- | --- | --- |
+| nx729j-8efec2c-adsp-online.img | 下轮 SSH 验证。ADSP 不自动启动，手动测试 PDC6 后本次开机仍禁止启动 DSP | `383ca0d1aaa63de7814ae7270bbd65108f471ce9178767ba66d899fcff5bd914` |
+| nx729j-8efec2c-control-center.img | 同一内核的日常配置，关闭 ADSP | `c56fc56cf3141078826ef1083f8fa3c98410b10ddaa8b68bb558a0f804062ef2` |
+
+- 两份各 71,503,872 字节，低于 96 MiB。两项菜单及 995 字节启动参数分别与 70fd20c 一致。保留原生横屏 2×、触摸、亮度、按键、KeyStore、Wi-Fi 和 SSH。系统和 Data 卷未重建，首次启动时系统仍可能更新钥匙串文件。
+- 独立源码检出通过 207 项测试和 4244 条 C 断言。加密 ZIP 的 SHA-256 与 GitHub 一致。解密内核的 SHA-256 与构建日志一致，为 `609ed09a661c74d0da13619b65a0d574cd96d533792e48d9474a415c80981790`。安装原有 A740 固件后，镜像内核均为 `e3203ddbdc17e3f5dd9790662a2ae64eaaa0a4761a267c1433708ce43a994d67`。
+- 核对 60 个可执行函数定义，检查了 `kern.nxipcc_claim`、`kern.nxpdc_parent`、`kern.nxpdc_pin`、`kern.nxbat_start` 的注册和处理函数。独立解包验证 30 个接口名、UEFI、DTB、两份 FAT、GPU、无线组件、Data 配对、信任及根卷策略。
+- 本版含 [QRTR 与 UCSI 修正](nx729j-typec.md)和 [PDC6 手动测试](nx729j-pdc-next.md)。尚未实测看门狗中断到达、ADSP 启动或 UCSI 回包，USB 主机和 DP 未启用。保留 `ci-52687819266` 中已实测进桌面和联网的上版在线镜像。
+
 ## 2026-12-30 中断分步验证版 70fd20c
 
 [构建 52687819266](https://github.com/GZX0/nx729j-macos/actions/runs/52687819266) 已成功。[源码 70fd20c](https://github.com/GZX0/nx729j-macos/commit/70fd20cc8f6b588a84e99ebb3ba9cc913eac8ae4) 包含 100eb67 以后的 7 个提交。macOS 26 构建机运行 14 分 22 秒，沿用 `target=kernel`、`screen_settings=true` 和原安装的 Data 配对。两份镜像位于本机 `ci-52687819266` 目录内。**在线版已写入 boot_a，已进入桌面、自动联网并完成两项 SSH 测试。**
