@@ -57,8 +57,8 @@ static bool requestDuringRead;
 static uint32_t auditRsc[0x2000 / 4];
 static uint32_t pdcVer, pdcCfg, pdcBank;
 static uint32_t irqParam, otherSpi;
-static uint32_t mixedA, mixedB;
-static bool spiMapped, spiGuarded, useShape;
+static uint32_t mixedA, mixedB, fullNeighbor;
+static bool spiMapped, spiGuarded;
 static unsigned spiWrites, spiFault;
 extern uint64_t now;
 static unsigned pinWrites, pinFault;
@@ -139,12 +139,14 @@ uint32_t rd(const Window &w, uint64_t at) {
         if (at!=0x3c) {
             assert(nxWdogAttached && (at==4 || at==0x1c || at==0x40 || at==0x44 || at==0x4c || at==0x58));
             if (mixedA) return at==mixedA || at==mixedB ? UINT32_MAX : 0u;
-            if (useShape) {
+            if (fullNeighbor) {
+                if (at==fullNeighbor || at==0x40) return UINT32_MAX;
                 if (at==4) return otherSpi;
                 if (at==0x1c) return 0xf8000000u;
                 if (at==0x44) return 0x3fffffffu;
-                if (at==0x58) return 0x00fff000u;
-                return UINT32_MAX;
+                if (at==0x4c) return 0xfffffffeu;
+                assert(at==0x58);
+                return 0x00fff000u;
             }
             return at==4 ? otherSpi : UINT32_MAX;
         }
@@ -1212,7 +1214,8 @@ static void standaloneMailbox() {
         pinMap=nxPinVeto=false;
         pinWrites=nxPinTrial=pinFault=0;
         spiWrites=nxSpiTrial=spiFault=0;
-        spiMapped=spiGuarded=useShape=false;
+        spiMapped=spiGuarded=false;
+        fullNeighbor=0;
         nxPinPrevious={};
         irqParam=0x602f;
         otherSpi=UINT32_MAX;
@@ -1343,8 +1346,8 @@ static void standaloneMailbox() {
         assert(!claims && !threads && !routers && !tcsReads && maps==releases+1);
         if (!i) assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"type_bits=6"));
     }
-    // The real phone reports three all-ones words, including SPI486.
-    // No individual neighbor was recorded. Cover all 15 possible pairs.
+    // A 3/7 count alone is insufficient. Reject all 15 pairs when
+    // the other four words have mapped bits low.
     constexpr unsigned neighbors[]={4,0x1c,0x40,0x44,0x4c,0x58};
     for (auto a : neighbors) for (auto b : neighbors) if (a<b) {
         masked();
@@ -1369,11 +1372,39 @@ static void standaloneMailbox() {
         assert(!pdcBank && spiCfg==UINT32_MAX && !claims && !threads && !routers && !tcsReads);
         assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
     }
-    // A synthetic layout covering all mapped inputs. The aggregate 3/7
-    // captured on hardware does not specify these individual values.
+    // Replay 3b03ab7 cache generations 7, 8, 11 and 14. With missing=0,
+    // +0x40 must be all ones, as all 32 bits are mapped. We did not
+    // capture which of the other five words was also all ones.
+    for (auto at : neighbors) if (at!=0x40) {
+        masked();
+        smem[part+3]=32;
+        fullNeighbor=at;
+        otherSpi=0x80000000;
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(!strcmp(report,"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                             "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 applied=0"));
+        now+=1000000000;
+        assert(!nx_pdc_pin(1) && nx_pdc_pin(0)==2);
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(!strcmp(report,"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                             "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 "
+                             "spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none applied=0"));
+        now+=1000000000;
+        assert(!nx_pdc_spi(1) && nx_pdc_spi(0)==2);
+        for (unsigned i=0;i<2;++i) {
+            now+=i ? 60000000000ull : 1000000000ull;
+            assert(nx_pdc_status(report,sizeof report)>0);
+            assert(!strcmp(report,"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                                 "direct=1 spi_ones=2/7 smem=0 change=0 slave=absent veto=0 "
+                                 "spi486=edge layout=1 bank_idle=1 guard=1 missing=0 block=none applied=0"));
+        }
+        assert(!pdcBank && pinWrites==1 && spiWrites==1 && spiCfg==0xffffffbf);
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+        assert(!claims && !threads && !routers && !tcsReads && maps==releases+1);
+    }
     const auto prepared=[&]() {
         masked();
-        useShape=true;
+        fullNeighbor=0x4c;
         otherSpi=0x80000000;
         assert(nx_pdc_spi(2)==-EINVAL && nx_pdc_spi(1)==-ENOTSUP);
         assert(nx_pdc_status(report,sizeof report)>0);

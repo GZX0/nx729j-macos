@@ -1,8 +1,28 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
-## 本地待合并的 SPI486 试验
+## 3b03ab7 真机验证结果
 
-2026-12-30。手机仍运行 `8efec2c`，新代码尚未编入内核。该版本本轮重新采集的第 7 项为 `type_bits=6 enable_bit=0 wdog=71 spi_ones=3/7 veto=0`。开机约 38 分钟时 SSH 仍在线，`wifi st=17 err=0`，`nxbat_start=4`，`ucsi=offline gen=0`。本次未写 SPI486、启用共享使能位或启动 DSP。
+2026-12-30，启动 [3b03ab7 在线版](nx729j-build.md)。**在 PDC6 使能关闭、GIC518 屏蔽的条件下，SPI486 通过一次写入和三次独立读回。** 原先全 1 的配置字可以改变目标位。该结论仅限这台 NX729J 本次启动。未触发看门狗，也没有验证中断投递、跨重启保持或共享窗口的独占权。
+
+| 缓存代次 | 实机操作及读数 | 结论 |
+| --- | --- | --- |
+| 4 | `claim/parent/pin/spi=0/0/0/0 start=1`，`type_bits=4 enable_bit=0 wdog=60 spi_error=ones` | 四项试验均未自动执行 |
+| 6 | `claim=2 ipcc=61 ipcc_ack=explicit ipcc_held=1` | IPCC 预留成功 |
+| 7 | `parent=2 start=4 wdog=71 type_bits=4 spi_ones=3/7` | GIC518 保持屏蔽，本次启动禁止开启 DSP |
+| 8、10 | `pin=2 type_bits=6 spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none` | 主窗触发方式已改，第二窗仍全 1 |
+| 11、14、15 | `spi=2 spi486=edge spi_ones=2/7 layout=1 bank_idle=1 guard=1 missing=0 block=none` | 三次新采样均符合写后条件，`enable_bit=0 change=0 veto=0` |
+
+本次复核了 HyperOS 4 包的七份基础树和 A17 驱动。PDC 第二段在普通 MMIO 资源内，未声明 `qcom,scm-spi-cfg`，与同平台 [Kalama 设备树](https://github.com/OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8550/blob/0241347436d48df011e2a6f6fe2d8740c26a379c/kernel_platform/qcom/proprietary/devicetree/qcom/kalama.dtsi#L1251-L1260)一致。读回通过表示驱动核对过完整的 `0xffffffbf`，未清 pending，未切换供电或 USB 角色。USB 直连保持 CC2 受电，Wi-Fi 为 `st=17 err=0`。三轮均有 41 个有效测温点，均无告警。第 5 项 ADSP 缓存停留在接管 IPCC 后，父线状态使用重新采样的第 7 项。
+
+实测的 `missing=0` 结合映射可知偏移 `+0x40` 的 32 位均为高。另一个全 1 字的具体位置未采集。[回放测试](../tests/nx729j_adsp_survey.cpp)覆盖其余五个可能位置，分别检查首读、改型、写入、延时复读和拒绝 DSP 启动。模拟值不代替实测。刷机后本机通过 86 项回归，未再次构建内核。
+
+### 下一步
+
+当前 `nxbat_start=4 nxbat_publish=0 ucsi=offline gen=0`。保留本轮的单次操作限制。下一阶段需在驱动中单独验证 PDC 3.0 共享使能字的所有权、受保护的使能与读回，以及真实中断发生前后的待处理位和异常退出处理。保持 GIC 屏蔽期间不能宣称已收到中断。启动路径也需处理已预留的看门狗线路，避免重复注册。待 ADSP READY、PMIC 通道和 UCSI 回包都通过后再试 Hub 或显示器。
+
+## 3b03ab7 试验依据与流程
+
+编译前的 `8efec2c` 对照结果为 `type_bits=6 enable_bit=0 wdog=71 spi_ones=3/7 veto=0`。开机约 38 分钟时 SSH 仍在线，`wifi st=17 err=0`，`nxbat_start=4`，`ucsi=offline gen=0`。该版本没有写 SPI486 的接口。
 
 ### 依据与限制
 
@@ -11,10 +31,10 @@
 - `2c144ff` 的 [ArmCpu 补丁](../patches/nx729j-armcpu.patch)禁止通用接口解除三条已预留中断的屏蔽。新接口持注册锁，回调前后复核 RSC 37、IPCC 261、看门狗 518 和 INTID 512–543 整组。锁只约束本机的注册操作，无法排除外部固件写入。
 - `2053650` 的 [SPI486 测试](../package/NxPdcDirect.inc)只接受单独的管理员请求。不会在开机、查询缓存、保留父线或设置主窗后自动写入。仅测试第二窗中的一位，不写 PDC 使能字、清 pending、改变供电、交接 Wi-Fi 或解除中断屏蔽。
 
-### 下次合并后如何判读
+### 如何判读
 
 1. 验收内核新增 `armcpu_nx_pdc_guard`、`nx_pdc_spi` 和 `kern.nxpdc_spi` 的注册与处理函数。按下文 `8efec2c` 的三步分别采样和读回。任何异常、掉线或不确定结果都停止，不能把写命令的旧值回显当成新状态。
-2. 主窗试验返回 2 后，重新采集第 7 项。先只看 `kern.nxpdc6`。要求 `type_bits=6 enable_bit=0 wdog=71 direct=1 change=0 veto=0 spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none`。其中 `missing` 统计除目标位外的映射位中有多少为低。要求 47 条直接 SPI、96 个 GPIO、此前测得的 3 个全 1 字和全部已映射位为高。这是一组保守的试验条件，尚未在手机上确认。即便通过，也不能证明独占访问。
+2. 主窗试验返回 2 后，重新采集第 7 项。先只看 `kern.nxpdc6`。要求 `type_bits=6 enable_bit=0 wdog=71 direct=1 change=0 veto=0 spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none`。其中 `missing` 统计除目标位外的映射位中有多少为低。要求 47 条直接 SPI、96 个 GPIO、此前测得的 3 个全 1 字和全部已映射位为高。即便通过，也不能证明独占访问。
 3. 严格区分已测到的 `3/7` 和模拟的具体位分布。未核实共享字的访问条件前保留只读结果。若安排独立试验，新样本有效期为 0.5–30 秒。管理员接口 `kern.nxpdc_spi` 只接受请求 1。先以只读映射检查，随后重做完整检查，锁内复核 SMEM、IPCC、主窗和第二窗。仅允许在地址 `0x1740012c` 尝试一次 `0xffffffff → 0xffffffbf`。任一写后检查失败都不重试或回写旧值。
 4. 通过[电脑侧只读命令](../scripts/nx729j-live.py)的 `--hardware pdc-spi` 读取结果。0 尚未执行，1 进行中，2 屏蔽下写入及读回一致，3 写后不确定，4 写前拒绝。返回 2 时须重新采集第 7 项，预期 `spi486=edge spi_ones=2/7`。即使成功仍保持 `nxbat_start=4`，真实中断、ADSP、UCSI、Hub 和 DP 需另行验证。
 

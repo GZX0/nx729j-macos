@@ -1,5 +1,20 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 SPI486 屏蔽测试版 3b03ab7
+
+[构建 52707442961](https://github.com/GZX0/nx729j-macos/actions/runs/52707442961) 对应 [3b03ab7](https://github.com/GZX0/nx729j-macos/commit/3b03ab78297be8086c8b9dd9688b4b6ed306069b)，包含自 8efec2c 起的 7 个提交。macOS 26 运行机用时 12 分 57 秒。使用 `target=kernel` 和 `screen_settings=true`，仅编译一次。**在线版已写入 boot_a，用户确认进桌面和自动联网。SSH 已完成 [SPI486 屏蔽下的写入及三次采样](nx729j-pdc-next.md)。**
+
+| 本机 ci-52707442961 中的镜像 | 用途 | SHA-256 |
+| --- | --- | --- |
+| nx729j-3b03ab7-adsp-online.img | 已刷入。可从 SSH 单独测试 SPI486，开机不会启动 ADSP | `fdaa26415dc397424e604a42aa26c96847f845800b50bbc37a27f5589acce5e5` |
+| nx729j-3b03ab7-control-center.img | 同内核备用版，关闭 ADSP，未刷入 | `d101dbf9cca62cefcb7b57ab407b683e8138f29b1c56eb852e050d9ed7cb13a4` |
+
+- 两份均为 71,503,872 字节，保留两项菜单和 995 字节启动参数，沿用原有 192 GiB Data。原生横屏 2×、直触、硬件亮度、按键、KeyStore、无线和 SSH 沿用上版配置。
+- 源码快照通过 234 项回归及 4244 条 ADSP 核心检查。加密 ZIP 的 SHA-256 为 `598b5210ca845edf9fedbcedf56969e536d460bcd190ae1bd086acca30900253`，解密后内核为 `dc12ad611e0ed6afae717b579de4bbd8891ea3734b60890acc25bbf81a5a82bc`。独立解包确认两份镜像装入 A740 固件后的内核均为 `d8f03ca126dface8c6f4e6a2070d31b6b0c315c28138c272abe38bdbeb88ecc6`。
+- 验证 62 个强函数定义、5 个 sysctl 注册和 31 个接口名。核对实际调用 `_nx_spi_action → _nx_pdc_spi → _armcpu_nx_pdc_guard`。检查结果保存在产物目录下的 `linked-handlers.json` 和 `call-sites.json`。
+- 核对三份备份的设备编号、kalama、槽位 a、解锁状态、引导程序模式和 96 MiB 分区容量。fastboot 预读 super 不受支持，发送和写入 boot_a 以及重启均为 OKAY。没有回读手机分区，没有写入 super 或重建系统和 Data。上一版实测可回退镜像位于 `ci-52696630792/nx729j-8efec2c-adsp-online.img`，刷前已核对摘要。
+- 手机 macOS 27.3 26C5035r。在该次启动中 SPI486 由全 1 变为边沿，PDC6 使能位始终为 0。ADSP 保持关闭，UCSI 离线。实测记录单独写入本机 `ci-52707442961/device-trials.json`，保留打包时的静态记录。
+
 ## 2026-12-30 红魔 UCSI 通知与 PDC6 测试版 8efec2c
 
 [构建 52696630792](https://github.com/GZX0/nx729j-macos/actions/runs/52696630792) 使用 [源码 8efec2c](https://github.com/GZX0/nx729j-macos/commit/8efec2cc2d7a0bea5987e15aa5d0bcbdbbe8e13b)，macOS 26 运行机用时 12 分 41 秒。只构建一次内核，启用 `screen_settings`，沿用原有 192 GiB Data 的配对。**在线版已写入 boot_a，用户确认进桌面并自动联网，SSH 可用。**
