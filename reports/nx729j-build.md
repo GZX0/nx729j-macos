@@ -1,5 +1,33 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 合并内核 9def95e，镜像已回读，尚未上机
+
+[构建 52640420820](https://github.com/GZX0/nx729j-macos/actions/runs/52640420820) 在 macOS 26 上成功，运行机用时 12 分 42 秒。设备分支 `fix/nx729j-wcn7850-dma` 的提交为 [9def95e](https://github.com/GZX0/nx729j-macos/commit/9def95eae369b6f4d4c54473a69485c9a03888d8)，包含上次上机以来的 80 个提交。目标为 `kernel`，使用 `screen_settings=true`，保留原安装的 192 GiB Data。没有创建新账户、重建卷、刷写手机或重启。
+
+| 启动镜像 | 用途 | SHA-256 |
+| --- | --- | --- |
+| nx729j-9def95e-control-center.img | 优先验证，单指直触，控制中心调光 | `06f14f028a77df27c9a7784db265ab3eda31aea32dd171bf7bbba2901286e236` |
+| nx729j-9def95e-control-scroll.img | 同内核，双指竖滑兼容，可能误拖 | `bf4abf0f1ebba7d9374c4fbca8b9420ef13230abbe7faf4001240b16bee297de` |
+| nx729j-bd4cf97-control-center.img | 上次真机版，保留回退，调光存在已知停用问题 | `473e181258cc4e5cb193bd502d128262b6b63bd97da455221a0fc4b081534ff8` |
+
+两份新镜像均为 71,471,104 字节，适用于这台手机的 96 MiB `boot_a`。本机用未经修改的 R5 启动包和下载的内核打包。以下命令在设备仓库目录执行，文件名代表配套的私有输入，已有输出会被拒绝。
+
+```sh
+KERNEL_SHA256=b976f7b116d537a2a08a2b8ddbcdf2354b2f9bdc2ff03acf6b2ce00001f04aa8
+python scripts/nx729j-wifi-image.py wifi-wcn7850.img nx729j.macho nx729j-9def95e-control-center.img \
+  --kernel-sha256 "$KERNEL_SHA256" --native-hidpi --ssh-on-boot --simple-menu --keystore --screen-settings --control-center
+python scripts/check-nx729j-boot.py nx729j-9def95e-control-center.img
+```
+
+双指兼容版单独改输出文件名并加 `--two-finger-scroll`。两份菜单与 `bd4cf97` 对应版本分别相同，只有 macOS 和 Power off 两项。保留 2480×1116 横屏 2×、触控、实体键、Wi-Fi、SSH 启动和锁屏策略。日常配置保持 `adsp=0 usb=0 audio=0 cam=0`，未启动蓝牙射频、风扇控制或外接显示。
+
+### 构建验收与下一轮真机检查
+
+- 在干净源码检出指定的 Ath12kWifi 子模块后，466 项主机回归全部通过，耗时 392.965 秒。未跳过无线收包对齐和关联时序检查。
+- 已核对 Actions 归档与解密内核的 SHA-256。本地换入手机 A740 固件后，内嵌内核 SHA-256 为 `73506a171bea5ee99daf13d77f507d4d408bae261ea6a7c62328d189edb7c401`。两份磁盘镜像均已重新解包，核对了启动头、UEFI、DTB、两份 FAT、内核、菜单、Data 配对、无线载荷、信任缓存和根卷策略。未读取手机分区。
+- 在内核的 `__TEXT_EXEC,__text` 中确认了全部 18 个手动采样函数和另外 22 个相关函数。上一版有 8 个采样函数。新增检查涉及音频引脚、蓝牙、肩键等外设、DP 切换、总线、ADC、平台识别、BCL、USB 输入和电源芯片告警。硬件结果一律待上机核对。
+- 首次启动先验证桌面、触控、Wi-Fi、SSH、短按熄屏和唤醒，再小幅调节控制中心亮度，检查 `NXPanelDeferrals`、`admit_lanes`、`edges`、`writes` 和错误。按需读取[手动采样缓存](nx729j-sensors.md#一次-ssh-会话读取缓存)。不得用缓存推断未采集的状态。风扇转速、蓝牙配对、扬声器、Hub 枚举、DP 与 HDMI 输出、SSC 实际读数及电池电量仍未通过真机验收。
+
 ## 2026-12-29 切换接入点后的复核与待测改动
 
 真机仍为 `bd4cf97`。新接入点在 2412 MHz，读数约 −62 dBm。下表是通过虚拟网络到手机的往返时间，五组共 180 个请求全部收到回复。后四组未建立虚拟网络直连通道，延迟包含中转，不能直接归因于无线芯片。
