@@ -224,6 +224,60 @@ def link_profile(files):
             "resume_body": "destination", "smem_host": 2, "smem_items": [606, 613, 634]}
 
 
+def pdc_spi_profile(pdc):
+    """Check only the fingerprinted A17 qcom-pdc.ko, without executing it."""
+    error = "review A17 qcom-pdc SPI configuration"
+    # File offsets in this ELF64 relocatable module. A BL instruction
+    # alone does not identify its target. Verify its CALL26 relocation
+    # against .text or the named undefined symbol in .symtab/.strtab.
+    require(len(pdc) >= 0x8207, error)
+
+    def call(rel, at, target):
+        offset, info, addend = struct.unpack_from("<QQq", pdc, rel)
+        index = info >> 32
+        require(offset == at - 0x1000 and info & 0xffffffff == 283 and index < 222
+                and struct.unpack_from("<I", pdc, at)[0] == 0x94000000, error)
+        name, kind, _, section = struct.unpack_from("<IBBH", pdc, 0x5f98 + 24 * index)
+        if isinstance(target, int):
+            require(kind == 3 and section == 4 and addend == target - 0x1000, error)
+        else:
+            require(kind == 16 and section == 0 and not addend and name < 0xc1a
+                    and pdc.startswith(target + b"\0", 0x75ed + name), error)
+
+    call(0x3c28, 0x161c, b"of_address_to_resource")
+    call(0x3ec8, 0x16e8, b"of_find_property")
+    call(0x3f28, 0x1740, b"__ioremap")
+    call(0x5110, 0x211c, b"_raw_spin_lock_irqsave")
+    call(0x5158, 0x2154, 0x2214)  # readl
+    call(0x51a0, 0x219c, 0x2294)  # writel
+    call(0x5260, 0x21d0, b"_raw_spin_unlock_irqrestore")
+    call(0x5278, 0x21e0, b"irq_chip_set_type_parent")
+    # ADRP / ADD pairs reference the property name in .rodata and
+    # the same lock at .bss + 0x24 for acquisition and release.
+    for rel, high, low, symbol, addend in ((0x3e98, 0x16d8, 0x16e0, 137, 0x127),
+                                           (0x50e0, 0x2108, 0x2114, 135, 0x24),
+                                           (0x5230, 0x21c4, 0x21cc, 135, 0x24)):
+        for pos, at, kind in ((rel, high, 275), (rel + 24, low, 277)):
+            require(struct.unpack_from("<QQq", pdc, pos) ==
+                    (at - 0x1000, (symbol << 32) | kind, addend), error)
+    ops = (
+        # Resource 1, presence of qcom,scm-spi-cfg, MMIO if absent.
+        (0x1618, 0x52800021), (0x16fc, 0x1a9f07eb), (0x1704, 0x3900412b), (0x1710, 0xb40000a8),
+        # Parent INTID - 32, word index * 4, low five bits select a single bit.
+        (0x204c, 0xf9400515), (0x20c4, 0x510082b7), (0x20d4, 0x52800028), (0x20dc, 0x1a97b129),
+        (0x20ec, 0x13057d38), (0x20f0, 0x531e7715),
+        (0x2104, 0x121b6929), (0x2110, 0x4b0902f9), (0x2118, 0x9ad9211c),
+        # MMIO branch, BIC for edge, ORR for level, same address for writel.
+        (0x212c, 0x34000109), (0x2150, 0x8b150100), (0x215c, 0x121d7b6a), (0x2160, 0x0a3c0009),
+        (0x2164, 0x2a1c000b), (0x2168, 0x71000d5f), (0x2174, 0x1a890161), (0x2178, 0x340000aa),
+        (0x2190, 0x2a0103e0), (0x2194, 0x8b150108), (0x2198, 0xaa0803e1),
+        # LDR W, DMB OSHLD and DMB OSHST, STR W.
+        (0x2248, 0xb9400268), (0x224c, 0xd50331bf), (0x22d4, 0xd50332bf), (0x22d8, 0xb9000275))
+    require(all(struct.unpack_from("<I", pdc, at)[0] == op for at, op in ops), error)
+    return {"resource": 1, "intid_bias": 32, "word_bits": 32, "edge_bit": 0, "level_bit": 1,
+            "locked_rmw": True, "reset_value": None, "hardware_verified": False}
+
+
 def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
@@ -292,6 +346,7 @@ def verify(files):
             "fan": fan_profile(files["soc_fan"]),
             "bcl": {"ibat_ua_per_code": ibat, "vbat_uv_per_code": vbat, "threshold_major": 4},
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
+            "pdc_spi": pdc_spi_profile(pdc),
             "adsp_link": link_profile(files),
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},

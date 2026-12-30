@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Check ADSP interrupts, shared clocks and supply requests in every Kalama base DTB.
 
-Usage: python scripts/nx729j-adsp-irqs.py path/to/images/vendor_boot.img
+Usage: python scripts/nx729j-adsp-irqs.py [--a17-spi-word] path/to/images/vendor_boot.img
+--a17-spi-word also checks SPI 480..511 consumers across all seven A17 base DTBs.
 Uses the sibling UniXNU checkout or UNIXNU_ROOT. No overlays are applied.
 Static wiring cannot establish live IRQ ownership, rail or clock state, or PAS readiness.
 """
@@ -125,7 +126,98 @@ def rpmh_resources(rsc, adsp, pcie, resolve):
             "rails": rails}
 
 
-def route(root):
+def shared_spi_word(root, segments, pdc, gic, resolve, interrupt_parent):
+    """A17 static declarations only. The reported masks are not register values."""
+    mapping, parents = {}, set()
+    for pin, spi, count in segments:
+        require(count and pin + count <= 143 and spi + count <= 0x64 * 8,
+                "invalid A17 PDC range")
+        for i in range(count):
+            require(pin + i not in mapping and spi + i not in parents, "overlapping A17 PDC ranges")
+            mapping[pin + i] = spi + i
+            parents.add(spi + i)
+    require([mapping.get(pin) for pin in range(32)] == list(range(480, 512)),
+            "wrong shared SPI word mapping")
+    # Validate the six neighboring read-only samples as well as the
+    # target. The kernel compares only mapped bits, not reserved holes.
+    covered = {}
+    for spi in parents:
+        at = (spi // 32) * 4
+        covered[at] = covered.get(at, 0) | (1 << (spi % 32))
+    require(len(mapping) == 143 and covered == {
+        0x04: 0x80000000, 0x1c: 0xf8000000, 0x3c: 0xffffffff, 0x40: 0xffffffff,
+        0x44: 0x3fffffff, 0x4c: 0xfffffffe, 0x58: 0x00fff000,
+    }, "review A17 PDC aperture coverage")
+
+    def specifiers(node):
+        # An extended list may mix interrupt providers of different widths.
+        extended = "interrupts-extended" in node.properties
+        if extended:
+            require("interrupts" not in node.properties, "ambiguous interrupt list")
+            cells = node.cells("interrupts-extended")
+        else:
+            provider = interrupt_parent(node)
+            cells = node.cells("interrupts")
+        require(cells, "empty IRQ specifier list")
+        pos = 0
+        while pos < len(cells):
+            if extended:
+                provider = resolve(cells[pos])
+                pos += 1
+            width = provider.scalar("#interrupt-cells")
+            require(0 < width <= len(cells) - pos, "bad IRQ specifier length")
+            yield provider, cells[pos:pos + width]
+            pos += width
+
+    # Include direct GIC references separately. An SPI number in this
+    # range does not prove that a consumer traverses the PDC.
+    expected = {
+        481: (pdc, "qcom,spmi-pmic-arb", 0xc42d000, "periph_irq", 4),
+        483: (pdc, "qcom,spmi-pmic-arb", 0xc432000, "periph_irq", 4),
+        486: (pdc, "qcom,kalama-adsp-pas", 0x3000000, "wdog", 1),
+        491: (pdc, "qcom,msm-eud", 0x88e0000, "eud_irq", 4),
+        494: (pdc, "qcom,dwc-usb3-msm", 0xa600000, "dp_hs_phy_irq", 1),
+        495: (pdc, "qcom,dwc-usb3-msm", 0xa600000, "dm_hs_phy_irq", 1),
+        497: (pdc, "qcom,dwc-usb3-msm", 0xa600000, "ss_phy_irq", 4),
+        **{506 + i: (gic, "qcom,tsens-v2", 0xc271000 + 0x1000 * i, "uplow", 4) for i in range(3)},
+    }
+    seen = set()
+    for node in root.walk():
+        if not node.enabled():
+            continue
+        require("interrupt-map" not in node.properties, "review A17 interrupt nexus")
+        if not ("interrupts" in node.properties or "interrupts-extended" in node.properties):
+            continue
+        irqs = list(specifiers(node))
+        for index, (provider, spec) in enumerate(irqs):
+            if provider is pdc:
+                require(spec[0] in mapping, "unmapped PDC interrupt")
+                spi = mapping[spec[0]]
+            elif provider is gic and spec[0] == 0:
+                spi = spec[1]
+            else:
+                continue
+            if not 480 <= spi < 512:
+                continue
+            require(spi in expected and spi not in seen, "unrecognized or duplicate shared SPI")
+            parent, compat, address, name, mode = expected[spi]
+            names = node.strings("interrupt-names")
+            require(provider is parent and spec[-1] == mode and compat in node.strings("compatible")
+                    and region(node)[0] == address and len(irqs) == len(names) == len(set(names))
+                    and names[index] == name, f"wrong shared SPI {spi} consumer or trigger")
+            seen.add(spi)
+    require(seen == set(expected), "missing shared SPI consumer")
+
+    def mask(controller, mode):
+        return sum(1 << (spi - 480) for spi, entry in expected.items()
+                   if entry[0] is controller and entry[-1] == mode)
+
+    return {"first_spi": 480, "last_spi": 511, "first_pin": 0, "last_pin": 31,
+            "offset": 0x3c, "address": 0x1740012c, "pdc_rising": mask(pdc, 1),
+            "pdc_high": mask(pdc, 4), "direct_gic_high": mask(gic, 4)}
+
+
+def route(root, *, a17_spi_word=False):
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "wrong SoC family")
     handles, processors, apps, pcie0 = {}, [], [], []
     for node in root.walk():
@@ -190,6 +282,8 @@ def route(root):
     require(len(apps) == 1 and interrupt_parent(apps[0]) is gic, "expected one apps_rsc on the same GIC")
     require(len(pcie0) == 1, "expected one enabled PCIe0")
     resources = rpmh_resources(apps[0], adsp, pcie0[0], resolve)
+    if a17_spi_word:
+        resources["spi_word"] = shared_spi_word(root, segments, pdc, gic, resolve, interrupt_parent)
 
     slave = resolve(irqs["fatal"][0])
     controller(slave, 2)
@@ -228,17 +322,19 @@ def route(root):
             "smem": smp.cells("qcom,smem"), "slave_bits": BITS.copy(), "stop_bit": stop[1]}
 
 
-def check(stream):
+def check(stream, *, a17_spi_word=False):
     wiring = None
     count = 0
     for tree in base_trees(stream):
         count += 1
         try:
-            current = route(tree)
+            current = route(tree, a17_spi_word=a17_spi_word)
             require(wiring is None or current == wiring, "base DTBs disagree")
             wiring = current
         except (ValueError, Error) as exc:
             raise ValueError(f"DTB {count}: {exc}") from exc
+    if a17_spi_word:
+        require(count == 7, "expected seven A17 base DTBs")
     return {"base_dtbs": count, "wiring": wiring, "overlays_applied": False, "runtime_checked": False}
 
 
@@ -247,11 +343,14 @@ def main(args):
         print(__doc__)
         return 0
     try:
+        a17_spi_word = args[:1] == ["--a17-spi-word"]
+        if a17_spi_word:
+            args = args[1:]
         require(len(args) == 1, "expected path to vendor_boot.img")
         path = ROM["local_path"](args[0])
         require(path.name == "vendor_boot.img" and ROM["checked"](path), "expected local vendor_boot.img")
         with path.open("rb") as stream:
-            report = check(stream)
+            report = check(stream, a17_spi_word=a17_spi_word)
     except (Error, UnicodeError, OSError, RecursionError, struct.error):
         print("Invalid or inaccessible vendor_boot device tree.", file=sys.stderr)
         return 2

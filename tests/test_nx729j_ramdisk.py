@@ -118,6 +118,20 @@ class VendorModules(unittest.TestCase):
                                           "vbat_uv_per_code": 49827, "threshold_major": 4})
         self.assertIn("qcom-pdc", report["matched_modules"])
         self.assertEqual(report["pdc_rising"], {"gic_type": 1, "pin_type": 6})
+        self.assertEqual(report["pdc_spi"], {
+            "resource": 1, "intid_bias": 32, "word_bits": 32, "edge_bit": 0, "level_bit": 1,
+            "locked_rmw": True, "reset_value": None, "hardware_verified": False})
+        # Exercise the profile itself so that digest checks do not hide
+        # insufficient constraints on lock or MMIO call relocations.
+        for offset in (0x1618, 0x1704, 0x1710, 0x1740, 0x20c4, 0x20ec, 0x20f0, 0x2104, 0x2110,
+                       0x2118, 0x211c, 0x212c, 0x2154, 0x2160, 0x2164, 0x2168, 0x2174, 0x2178,
+                       0x2194, 0x219c, 0x21d0, 0x21e0, 0x2248, 0x224c, 0x22d4, 0x22d8,
+                       0x3c28 + 12, 0x50e0 + 16, 0x5110 + 12, 0x5158 + 16, 0x51a0 + 16,
+                       0x5248 + 16, 0x5260 + 12, 0x7ccf, 0x7d67):
+            bad = bytearray(files["qcom-pdc"])
+            bad[offset] ^= 1
+            with self.subTest(offset=offset), self.assertRaisesRegex(ValueError, "qcom-pdc"):
+                ram["pdc_spi_profile"](bad)
         self.assertIn("socinfo", report["matched_modules"])
         self.assertEqual(report["rpc"], {"message_bytes":40, "metadata_tail":484, "sensor_pd":2,
                                          "arg_align":128, "reply_bytes":[16,24], "final_flags":[0,3]})

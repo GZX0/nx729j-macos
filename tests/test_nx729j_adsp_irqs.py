@@ -23,7 +23,7 @@ def cells(*values):
     return struct.pack(f">{len(values)}I", *values)
 
 
-def tree(*changes):
+def tree(*changes, a17=False):
     # Local phandles differ from the ROM. Include a nonzero PDC range base
     # and an inherited interrupt parent to exercise both translations.
     nodes = {
@@ -70,6 +70,21 @@ def tree(*changes):
         "/adsp/glink-edge": {"qcom,remote-pid": 2, "interrupt-parent": 3,
                               "interrupts": (3, 0, 1), "mboxes": (3, 3, 0)},
     }
+    if a17:
+        nodes["/pdc"]["qcom,pdc-ranges"] = (0, 480, 94, 94, 609, 31, 125, 63, 1, 126, 716, 12, 138, 251, 5)
+        nodes["/adsp"]["reg"] = (0x3000000, 0x10000)
+        nodes["/eud"] = {"compatible": "qcom,msm-eud", "reg": (0x88e0000, 0x2000),
+                         "interrupt-parent": 2, "interrupts": (11, 4), "interrupt-names": "eud_irq"}
+        nodes["/usb"] = {"compatible": "qcom,dwc-usb3-msm", "reg": (0xa600000, 0x100000),
+                         "interrupts-extended": (1, 0, 130, 4, 2, 14, 1, 2, 15, 1, 2, 17, 4),
+                         "interrupt-names": "pwr_event_irq\0dp_hs_phy_irq\0dm_hs_phy_irq\0ss_phy_irq"}
+        for pin, addr in ((1, 0xc42d000), (3, 0xc432000)):
+            nodes[f"/spmi{pin}"] = {"compatible": "qcom,spmi-pmic-arb", "reg": (addr, 0x4000),
+                                    "interrupts-extended": (2, pin, 4), "interrupt-names": "periph_irq"}
+        for i in range(3):
+            nodes[f"/tsens{i}"] = {"compatible": "qcom,tsens-v2", "reg": (0xc271000 + 4096*i, 0x1ff),
+                                   "interrupts": (0, 506 + i, 4, 0, 640 + i, 4),
+                                   "interrupt-names": "uplow\0critical"}
     for path, key, value in changes:
         nodes[path][key] = value
     names = bytearray()
@@ -107,6 +122,47 @@ def image(*trees):
 
 
 class AdspIrqs(unittest.TestCase):
+    def test_a17_spi_word(self):
+        good = tree(a17=True)
+        report = CHECK(io.BytesIO(image(*([good]*7))), a17_spi_word=True)
+        self.assertFalse(report["runtime_checked"])
+        self.assertEqual(report["wiring"]["spi_word"], {
+            "first_spi": 480, "last_spi": 511, "first_pin": 0, "last_pin": 31,
+            "offset": 0x3c, "address": 0x1740012c, "pdc_rising": 0xc040,
+            "pdc_high": 0x2080a, "direct_gic_high": 0x1c000000})
+        self.assertNotIn("spi_word", CHECK(io.BytesIO(image(tree())))["wiring"])
+        for count in (6, 8):
+            with self.assertRaisesRegex(ValueError, "seven A17"):
+                CHECK(io.BytesIO(image(*([good]*count))), a17_spi_word=True)
+
+    def test_a17_spi_word_rejects_last_tree_aliases_and_drift(self):
+        good = tree(a17=True)
+        for change in (
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 31)),
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 31, 31, 512, 1)),
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 32, 31, 600, 1)),
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 32, 45, 511, 2)),
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 32, 53, 670, 0xffffffff)),
+            ("/pdc", "qcom,pdc-ranges", (0, 480, 94, 94, 609, 31, 125, 63, 1, 126, 715, 12, 138, 251, 5)),
+            ("/usb", "status", "disabled"),
+            ("/usb", "reg", (0xa610000, 0x10000)),
+            ("/usb", "interrupts-extended", (1, 0, 130, 4, 2, 14, 4, 2, 15, 1, 2, 17, 4)),
+            ("/usb", "interrupts-extended", (1, 0, 130, 4, 2, 15, 1, 2, 14, 1, 2, 17, 4)),
+            ("/usb", "interrupts-extended", (1, 0, 130, 4, 2, 14, 1, 2, 15, 1, 2, 17)),
+            ("/usb", "interrupts", (0, 130, 4)),
+            ("/spmi3", "interrupts-extended", (2, 1, 4)),
+            ("/eud", "interrupts", (11, 1)),
+            ("/tsens0", "interrupts", (0, 506, 1, 0, 640, 4)),
+            ("/tsens1", "interrupts", (0, 507, 4, 0, 496, 4)),
+            ("/tsens2", "interrupts-extended", (2, 28, 4)),
+            ("/pcie", "interrupts", (0, 486, 1)),
+            ("/pcie", "interrupts-extended", (2, 6, 1)),
+            ("/pcie", "interrupt-map", (2, 6, 1)),
+            ("/pcie", "interrupts-extended", ()),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "DTB 7:"):
+                CHECK(io.BytesIO(image(*([good]*6), tree(change, a17=True))), a17_spi_word=True)
+
     def test_multiple_base_trees_and_named_irqs(self):
         result = CHECK(io.BytesIO(image(tree(), tree(("", "compatible", "qcom,kalamap")))))
         self.assertEqual(result["base_dtbs"], 2)
