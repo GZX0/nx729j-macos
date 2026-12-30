@@ -89,6 +89,9 @@ int qcom_qmp_send(QcomQmp *q, const char *text)
     for (unsigned i = 0; i < QCOM_QMP_MESSAGE / 4; ++i) r[q->box / 4 + 1 + i] = words[i];
     barrier();
     r[q->box / 4] = QCOM_QMP_MESSAGE;
+    /* As in qcom_aoss, drain the posted write through message RAM
+     * before ringing IPCC. Only qcom_qmp_step decides completion. */
+    (void)r[q->box / 4];
     kick(q);
     return q->state = QcomQmpSending;
 }

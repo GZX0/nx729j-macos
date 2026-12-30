@@ -1,5 +1,11 @@
 # NX729J 的 USB-C 角色识别
 
+## e495789 电脑直连实测
+
+2026-12-30，手机已正常启动并自动联网。[ADSP 启动前检查](nx729j-pdc-next.md)在 INTID261 挂起时终止。没有发出 GLINK 或 UCSI 请求。五次读取均为 `cc=cc2 power=sink vbus=present data=unknown dp=inactive`。其中一次 eUSB 中继器读取出现 `spmi=00000009 apid=633 ppid=7fd reg=e8`，其后恢复为 `eusb=unforced`。没有证据将这次短暂的读错与 ADSP 的退出关联。
+
+当前镜像为 `usb=0`。已确认的功能限于检测外部供电与插头方向。本轮未测试 Hub 或显示器。后续先验证 READY、GLINK 和新一代 UCSI 端口回复，再分别验证 PHY、DWC3、受限 DMA 和 xHCI 枚举。DP 还需要验证替代模式协商、信号切换与显示链路。
+
 ## f66edbc 与 7ecc54f 的分阶段验证
 
 2026-12-30，电脑直连手机。f66edbc 的 [PDC6 使能读回成功](nx729j-pdc-next.md)，ADSP 在申请供电资源时退出。7ecc54f 已通过供电申请、DTB 认证和固件装载，停在主 DSP 复位前检查。手机仍为 `cc=cc2 power=sink vbus=present in11=1 cc_match=1`。GLINK 尚未协商，`ucsi=offline gen=0`，数据角色未知。两版都没有打开 xHCI 或 DP。

@@ -76,6 +76,7 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t, uint32_t *, uint64_t *);
 extern "C" int armcpu_nx_adsp_reserve(uint32_t, void (*)(void *));
 extern "C" int armcpu_nx_adsp_enable(uint32_t, void (*)(void *), uint32_t *);
 extern "C" int armcpu_nx_rsc_rearm(void (*)(void *), uint32_t);
+extern "C" int armcpu_nx_ipcc_service(void (*)(void *), int (*)(void *), void *);
 #endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -451,6 +452,7 @@ uint32_t nxBlockedSpi;
 enum NxIpccPhase : uint32_t { IpccLive, IpccCleanup, IpccPowerReturned, IpccRetired };
 enum NxIpccFault : uint32_t { IpccBefore = 1, IpccAfter, IpccUnknown };
 uint32_t nxIpccPhase, nxIpccAcks;
+uint32_t nxIpccAopAcks, nxIpccEmpty;
 uint64_t nxIpccFault;
 static_assert(__atomic_always_lock_free(sizeof(uint64_t), nullptr), "IPCC IRQ trace");
 // The worker publishes the expected shared IRQ pair before the trigger.
@@ -496,7 +498,12 @@ void ipccIrq(void *) {
         if (!nxIpccExplicit()) {nxBlockIpcc(IpccBefore); break;}
 #endif
         const uint32_t id = rd(gIpcc, QCOM_IPCC_RECV_ID);
-        if (id == QCOM_IPCC_NONE) break;
+        if (id == QCOM_IPCC_NONE) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+            if (!n) __atomic_fetch_add(&nxIpccEmpty, 1u, __ATOMIC_RELEASE);
+#endif
+            break;
+        }
 #if defined(NX729J_ADSP) && NX729J_ADSP
         if (!nxIpccExplicit()) {nxBlockIpcc(IpccAfter, id); break;}
 #endif
@@ -508,10 +515,12 @@ void ipccIrq(void *) {
 #endif
         wr(gIpcc, QCOM_IPCC_RECV_CLEAR, id);
 #if defined(NX729J_ADSP) && NX729J_ADSP
+        if (id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP))
+            __atomic_fetch_add(&nxIpccAopAcks, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&nxIpccAcks, 1u, __ATOMIC_RELEASE);
 #endif
     }
-    native_adsp_stats[2] = native_adsp_stats[2] + 1;
+    __atomic_fetch_add(&native_adsp_stats[2], 1, __ATOMIC_RELEASE);
     if (bits) wake(bits);
 }
 void rscIrq(void *) {
@@ -1480,7 +1489,96 @@ bool attachIrqs() {
     return true;
 }
 
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// QMP is shared with the AOP. Revalidate the descriptor before using a
+// cached offset, including on the way out after a rejected receipt.
+static bool nxQmpIdle() {
+    const auto &q = gQmp;
+    const auto r = q.ram;
+    if (!r || q.state != QcomQmpOpen || q.ram_bytes != 0x400 || (q.box & 3) ||
+        q.box < 0x3c || q.box >= q.ram_bytes || q.box_size < QCOM_QMP_MESSAGE + 4 ||
+        q.box_size > q.ram_bytes - q.box || r[0] != 0x4d41494c || r[1] != 1 ||
+        r[13] != q.box_size || r[14] != q.box) return false;
+    for (unsigned i = 3; i <= 6; ++i)
+        if (r[i] != 0xffff || r[i + 6] != 0xffff) return false;
+    return r[13] == q.box_size && r[14] == q.box && r[q.box / 4] == 0;
+}
+
+// One already completed load_state transaction. ID zero is the AOP
+// event; 0xffffffff means empty. Never infer the ID from GIC pending.
+// After transfer, ArmCpu excludes the ordinary ISR until the level has
+// deasserted. No lock, wait, allocation or GIC call inside service().
+struct NxAopReceipt {
+    uint32_t before, interrupts;
+    uint32_t id = QCOM_IPCC_NONE;
+    bool wrote = false;
+    bool owner() const {
+        return nxStagedBoot() && nxIpccPrimed() && gIrq && nxIpccAttached &&
+               nxWdogAttached && nxRscAttached && !nxVoteInFlight &&
+               nxCompleted == StLoaded && native_adsp_stats[0] == StLoaded &&
+               nxWatchdog.state() == nx_adsp::Watchdog::Attached && nx_touch_supply_ready() &&
+               __atomic_load_n(&nxIpccPhase, __ATOMIC_ACQUIRE) == IpccLive &&
+               __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE) == before &&
+               __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE) == before &&
+               uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)) == interrupts &&
+               nxIpccExplicit();
+    }
+    bool peek() {
+        if (wrote || !owner() || !nxQmpIdle() || !owner()) return false;
+        id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        return id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP) && owner();
+    }
+    static int service(void *opaque) {
+        auto &r = *static_cast<NxAopReceipt *>(opaque);
+        if (!r.peek() || !r.peek()) return -1;
+        r.wrote = true;
+        wr(gIpcc, QCOM_IPCC_RECV_CLEAR, r.id);
+        if (!r.owner() || !nxQmpIdle() || !r.owner()) return -2;
+        r.id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        if (r.id != QCOM_IPCC_NONE || !r.owner()) return -3;
+        __atomic_fetch_add(&nxIpccAopAcks, 1u, __ATOMIC_RELEASE);
+        __atomic_fetch_add(&nxIpccAcks, 1u, __ATOMIC_RELEASE);
+        return 0;
+    }
+};
+
+// This pass can authorize service of a known receipt, never PAS. A
+// separate normal double scan is mandatory even after a successful ACK.
+static int nxTryAopReceipt(NxAopReceipt &r) {
+    using S = nx_adsp::IrqSurvey;
+    if (!r.before || r.before == UINT32_MAX || !r.interrupts || !r.owner() ||
+        !nxQmpIdle() || !nxRscHandoff.version) return -10;
+    NxRscPeers peers{};
+    if (!nxRscAvailable() || !peers.check(nxRscHandoff.irqEnable, NxRscPeers::Idle)) return -11;
+    S a{}, b{};
+    if (!nxScanIrqs(a, nxAuditAwake) || a.flags[0] != 0x63 ||
+        a.flags[1] != 0x67 || a.flags[2] != 0x73) return -12;
+    NxPdcSample pdc{};
+    if (nxReadPdc6(pdc, false, nxAuditAwake) || pdc.version != nx_adsp::Pdc3::version ||
+        pdc.config != nx_adsp::Pdc3::rising || pdc.bank != nx_adsp::Pdc3::bit ||
+        !pdc.spiRead || pdc.spiWord != (UINT32_MAX ^ nx_adsp::Pdc6::spiMask)) return -13;
+    if (!nxScanIrqs(b, nxAuditAwake) || !a.same(b) ||
+        !peers.check(nxRscHandoff.irqEnable, NxRscPeers::Idle)) return -14;
+    // Do not read RECV_ID concurrently with the ISR. Only the masked
+    // callback may inspect it, after the distributor has drained.
+    if (!r.owner() || !nxQmpIdle()) return -15;
+    return armcpu_nx_ipcc_service(ipccIrq, NxAopReceipt::service, &r);
+}
+static bool nxServiceReceipt(uint32_t acks, uint32_t irqs) {
+    NxAopReceipt receipt{acks, irqs};
+    const int rc = nxTryAopReceipt(receipt);
+    IOLog("NXADSP receipt rc=%d irq=%u/%u empty=%u aop=%u id=%x wrote=%u\n", rc, irqs,
+          unsigned(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)),
+          __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE),
+          __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE), receipt.id, unsigned(receipt.wrote));
+    return !rc && receipt.wrote && receipt.id == QCOM_IPCC_NONE;
+}
+#endif
+
 int sendLoadState(bool enable = true) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (!nxQmpIdle()) return QcomQmpBusy;
+#endif
     const int sent = qcom_qmp_send(&gQmp, enable ? "{class: image, res: load_state, name: adsp, val: on}"
                                                 : "{class: image, res: load_state, name: adsp, val: off}");
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -1489,7 +1587,12 @@ int sendLoadState(bool enable = true) {
 #else
     (void)sent;
 #endif
-    if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) return 0;
+    if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (!nxQmpIdle()) return QcomQmpBadDescriptor;
+#endif
+        return 0;
+    }
 #if !defined(NX729J_ADSP) || !NX729J_ADSP
     qcom_qmp_abandon(&gQmp);
 #endif
@@ -1640,14 +1743,15 @@ bool nxCanLoad() {
 
 // Final check before PAS1. An AOP ACK can be visible in shared memory
 // before the IPCC handler has returned and the GIC has retired INTID261.
-// Only the ordinary ISR can acknowledge it. The worker never consumes
-// RECV_ID, changes masks, replays a vote or retries a PAS call here.
+// Prefer normal delivery. One persistent, inactive 261 may use the
+// narrowly scoped AOP receipt path. No vote or PAS call is retried.
 bool nxFinalIrqs() {
     NxIrqCheck first{};
     unsigned waits = 0;
     const uint32_t before = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
+    const uint32_t interrupts = uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE));
     uint32_t baseline = before;
-    bool pending = false;
+    bool pending = false, persistent = true, attempted = false;
     for (;;) {
         NxIrqCheck check{};
         const uint32_t prior = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
@@ -1660,16 +1764,22 @@ bool nxFinalIrqs() {
             check.busy = false;
             rc = -EBUSY;
         }
-        if (check.busy && nxStagedBoot() && waits < 3) {
+        persistent = persistent && check.busy && check.step == NxIrqCheck::Match && check.flags[1] == 0x67;
+        if (check.busy && nxStagedBoot() && waits < 6) {
             if (check.flags[1] & nx_adsp::IrqSurvey::Pending) {
                 pending = true;
                 baseline = prior;
             }
-            ++waits;
-            IOSleep(1);
+            IOSleep(1u << waits++);
             if (nxCanLoad()) continue;
             check.step = NxIrqCheck::Peer;
             rc = native_adsp_stats[1];
+        } else if (persistent && nxStagedBoot() && waits == 6 && !attempted) {
+            attempted = true;
+            if (nxServiceReceipt(before, interrupts)) {
+                if (!nxCanLoad()) return false;
+                continue;
+            }
         }
         // Pending requires an ACK since the last pending sample. Active
         // alone can be the tail of a previously acknowledged interrupt.

@@ -50,7 +50,7 @@
    write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
    return kIOReturnSuccess;
-@@ -1969,6 +1991,332 @@
+@@ -1969,6 +1991,435 @@
    return 0;
  }
 
@@ -301,6 +301,109 @@
 +  if (!expectedCount) { return -1; }
 +  uint32_t observed = 0;
 +  return nxAdspEnable (37, handler, &observed, expectedCount);
++}
++
++// One bounded AOP service before PAS1, in thread context. The callback
++// owns the mailbox protocol, including explicit-mode and source checks.
++// It must not sleep, take locks, call ArmCpu or consume an unknown message.
++// No GIC pending/active bits are written. Once masked, every failure is
++// terminal for startup, including a failed check after a mailbox store.
++extern "C" int armcpu_nx_ipcc_service (void (*handler) (void *), int (*action) (void *), void *context)
++{
++  if (!handler || !action || !context) { return -1; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock || !nxAdspRouteReady ()) { return -2; }
++  IOLockLock (lock);
++  constexpr uint32_t id = 261, word = 4 * (id / 32), bit = 1U << (id % 32);
++  const uintptr_t dist = gDist;
++  const uint64_t boot = gBootAffinity;
++  const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
++  // Sample IPCC last, as close as possible to each state transition.
++  const uint32_t ids[] = {37U, 518U, id};
++  NxAdspOwner owners[3] = {};
++  uint64_t counts[3] = {};
++  auto ready = [&]() {
++    return nxAdspRouteReady () && gDist == dist && gBootAffinity == boot &&
++           __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE) == lock &&
++           __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE) == used && used <= ARMCPU_SPI_SLOTS;
++  };
++  auto owned = [&](bool capture) {
++    if (!ready ()) { return false; }
++    for (unsigned i = 0; i < 3; ++i) {
++      const uint32_t n = ids[i];
++      const NxAdspOwner &owner = *nxAdspOwnerLocked (n);
++      const uint32_t route = owner.route;
++      if (!route || (route & (route - 1U)) || unsigned (__builtin_ctz (route)) >= used ||
++          __atomic_load_n (&gSpiRoutes[n], __ATOMIC_ACQUIRE) != route || !owner.handler ||
++          (n == id && owner.handler != handler) ||
++          (gSpiIpi && n >= kIpiSpiBase && n < kIpiSpiBase + ARMCPU_SMP_SLOTS)) { return false; }
++      const ArmCpuSpi &spi = gSpi[__builtin_ctz (route)];
++      const uint64_t count = __atomic_load_n (&spi.count, __ATOMIC_ACQUIRE);
++      if (spi.id != n || spi.handler != owner.handler || spi.context || spi.targetAffinity != boot ||
++          (n == 37 && (!gNxRscExpected || count != gNxRscExpected - 1U)) ||
++          (n == 518 && count)) { return false; }
++      if (capture) { owners[i] = owner; counts[i] = count; }
++      if (route != owners[i].route || owner.handler != owners[i].handler || count != counts[i]) { return false; }
++    }
++    return true;
++  };
++  auto check = [&](uint32_t ipcc) {
++    const uint32_t expected[] = {0x63U, 0x73U, ipcc};
++    for (unsigned pass = 0; pass < 2; ++pass) {
++      if (!owned (false)) { return false; }
++      for (unsigned i = 0; i < 3; ++i) {
++        uint32_t flags = 0;
++        uint64_t target = 0;
++        if (nxAdspReadLocked (ids[i], &flags, &target) || flags != expected[i] ||
++            target != boot || !ready () || read8 (dist, 0x400 + ids[i]) != 0xa0) { return false; }
++      }
++    }
++    return owned (false);
++  };
++  // GICD_CTLR.RWP includes propagated ICENABLER disables. An IAR
++  // already dispatched before the disable is visible as Active until
++  // EOIR, or as a changed dispatch count if it retired in the meantime.
++  auto mask = [&]() {
++    write32 (dist, 0x180 + word, bit);
++    nxAdspSync ();
++    for (unsigned pass = 0; pass < 64; ++pass) {
++      if (!ready ()) { return false; }
++      const uint32_t ctl = read32 (dist, 0);
++      if (ctl == 0xffffffffU || (ctl & 0x12U) != 0x12U) { return false; }
++      if (!(ctl & 0x80000000U)) { return !(read32 (dist, 0x100 + word) & bit); }
++    }
++    return false;
++  };
++  int rc = -2;
++  do {
++    if (!owned (true) || !check (0x67U)) { break; }
++    nxAdspSync ();
++    if (!mask ()) { rc = -3; break; }
++    // A level that vanishes on mask alone is ambiguous. Do not poll
++    // RECV_ID or acknowledge a source without the original pending bit.
++    if (!check (0x65U)) { rc = -4; break; }
++    nxAdspSync ();
++    const int result = action (context);
++    nxAdspSync ();
++    if (result) { rc = -5; break; }
++    rc = -6;
++    for (unsigned pass = 0; pass < 64; ++pass) {
++      if (!owned (false) || (read32 (dist, 0) & 0x80000012U) != 0x12U ||
++          (read32 (dist, 0x100 + word) & bit) || (read32 (dist, 0x300 + word) & bit)) { rc = -7; break; }
++      if (!(read32 (dist, 0x200 + word) & bit)) { rc = 0; break; }
++    }
++    if (rc) { break; }
++    if (!check (0x61U)) { rc = -7; break; }
++    nxAdspSync ();
++    write32 (dist, 0x100 + word, bit);
++    nxAdspSync ();
++    if (!check (0x63U)) {
++      if (dist == gDist) { (void)mask (); }
++      rc = -8;
++    }
++  } while (false);
++  IOLockUnlock (lock);
++  return rc;
 +}
 +
 +// The AP PDC word for SPI480..511 is shared by INTIDs 512..543.

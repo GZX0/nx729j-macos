@@ -2,7 +2,7 @@
 
 ## 2026-12-30 e495789 启动前中断检查
 
-[构建 52774944108](https://github.com/GZX0/nx729j-macos/actions/runs/52774944108) 使用 [e495789](https://github.com/GZX0/nx729j-macos/commit/e495789ba3933e2189ba374eb4a0b0339c766f0b) 和 macOS 26，单次构建内核耗时 15 分 12 秒。已下载、校验并在本机打包。**未刷机，未重启。手机仍为 7ecc54f。**
+[构建 52774944108](https://github.com/GZX0/nx729j-macos/actions/runs/52774944108) 使用 [e495789](https://github.com/GZX0/nx729j-macos/commit/e495789ba3933e2189ba374eb4a0b0339c766f0b) 和 macOS 26，单次构建内核耗时 15 分 12 秒。分阶段版只写入 boot_a 一次，发送和写入均为 OKAY，未回读手机分区。重启时 USB 断开，电脑未收到最终回执。用户确认已进桌面并自动联网，SSH 连接正常。
 
 | 本机目录 `ci-52774944108` | SHA-256 |
 | --- | --- |
@@ -13,7 +13,7 @@
 
 校验了 66 个强定义、9 个控制项、35 个接口名以及 TCS1 供电流程。与旧内核对照确认新增 `start → nxFinalIrqs`、中断复查、休眠、共享内存检查和 IPCC 所有权检查的调用。中断拒绝路径可以到达 GIC 屏蔽函数。三项新增状态和两条日志格式均已核对。记录见同目录 `verified-ipcc.json`、`verified-tcs1.json` 和 `SHA256SUMS.txt`。
 
-[中断时序修正](nx729j-pdc-next.md) 需真机验证。只有收到 SMP2P READY 后才可继续验证 GLINK 和 UCSI。[USB-C 验证步骤](nx729j-typec.md)区分供电、数据角色和实际枚举。
+[实机中断记录](nx729j-pdc-next.md)显示 IPCC 在主 DSP 复位前持续挂起，三次等待后未消退，已完成清理。后续的 AOP 回执处理尚未编入该镜像。只有收到 SMP2P READY 后才可继续验证 GLINK 和 UCSI。[USB-C 验证步骤](nx729j-typec.md)区分供电、数据角色和实际枚举。
 
 ## 2026-12-30 7ecc54f USB 通信前置修复
 

@@ -178,9 +178,10 @@ void unmap(Window &w) {
     (void)w;
 #endif
 }
-static char gateLog[192], ipccLog[192], exitLog[192];
+static char gateLog[192], ipccLog[192], exitLog[192], receiptLog[192];
 void IOLog(const char *fmt, ...) {
-    char *row = strstr(fmt, "NXADSP gate ") ? gateLog : strstr(fmt, "NXADSP ipcc ") ? ipccLog : exitLog;
+    char *row = strstr(fmt, "NXADSP gate ") ? gateLog : strstr(fmt, "NXADSP ipcc ") ? ipccLog :
+                strstr(fmt, "NXADSP receipt ") ? receiptLog : exitLog;
     va_list ap;
     va_start(ap, fmt);
     const int n = vsnprintf(row, sizeof gateLog, fmt, ap);
@@ -241,6 +242,26 @@ int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
 }
 static unsigned enableFail;
 static void (*callbacks[3])(void *);
+static unsigned transfers, transferFault;
+int armcpu_nx_ipcc_service(void (*cb)(void *), int (*action)(void *), void *ctx) {
+    assert(cb == callbacks[1] && installed == 7 && unmasked == 7 && waits == 6);
+    assert(routeErrorId == 261 && routeErrorBits == 4 && ++transfers == 1);
+    if (transferFault == 1) return -2;
+    unmasked &= ~2u;
+    if (transferFault == 2) ipccId = 0x40002;
+    if (transferFault == 3) ipccCfg |= 1;
+    if (transferFault == 4) mailbox[16] = QCOM_QMP_MESSAGE;
+    if (transferFault == 5) ++native_adsp_stats[2];
+    if (transferFault == 6) irqCallback(nullptr);
+    if (transferFault == 7) ++queued;
+    if (action(ctx)) return -5;
+    assert(ipccId == QCOM_IPCC_NONE);
+    if (transferFault == 8) return -6;
+    unmasked |= 2;
+    if (transferFault != 9) routeErrorBits = 0;
+    if (transferFault == 10) levelWord ^= 1;
+    return 0;
+}
 int armcpu_nx_rsc_rearm(void (*cb)(void *), uint32_t count) {
     assert(cb && cb==callbacks[0] && count==rearms+1 && count==clears);
     assert((installed&1) && !(unmasked&1) && !(rsc[irqStatus]&2));
@@ -286,7 +307,7 @@ auto armcpu_spi_attach = attach;
 constexpr int kIOReturnNotReady = -10, kMillisecondScale = 1000000;
 static void (*duringWait)();
 void IOSleep(unsigned ms) {
-    assert(ms == 1 && duringWait);
+    assert(waits < 6 && ms == (1u << waits) && duringWait);
     ++waits;
     duringWait();
 }
@@ -348,7 +369,7 @@ void reset() {
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     lateCallback = nullptr;
     duringWait = nullptr;
-    gateLog[0] = ipccLog[0] = exitLog[0] = 0;
+    gateLog[0] = ipccLog[0] = exitLog[0] = receiptLog[0] = 0;
     ipccId = QCOM_IPCC_NONE;
     ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
     cfgWrites = cfgFailure = 0;
@@ -393,6 +414,7 @@ void reset() {
     installed = routeErrorId = routeErrorBits = wdogError = 0;
     irqReads = changeAt = invalidAt = routeAt = 0;
     nxIpccPhase = nxIpccAcks = 0;
+    nxIpccAopAcks = nxIpccEmpty = transfers = transferFault = 0;
     nxIpccFault = 0;
     pdcMaps = pdcFail = pdcChange = 0;
     pdcVersion = 0x30200;
@@ -408,6 +430,12 @@ void reset() {
     qcom_qmp_init(&gQmp, mailbox, sizeof mailbox, [](void *) { ++kicks; }, nullptr);
     gQmp.box = 0x40;
     gQmp.state = QcomQmpOpen;
+    gQmp.box_size = 0x100;
+    mailbox[0] = 0x4d41494c;
+    mailbox[1] = 1;
+    for (unsigned i=3; i<=6; ++i) mailbox[i] = mailbox[i+6] = 0xffff;
+    mailbox[13] = gQmp.box_size;
+    mailbox[14] = gQmp.box;
 }
 #if NX729J_ADSP
 void ipccModes() {
@@ -563,8 +591,8 @@ void finalIrqs() {
     }
     prepare();
     duringWait = [] {};
-    assert(!nxFinalIrqs() && waits == 3 && !writes && !recvReads && !ipccClears);
-    assert(strstr(gateLog, "waits=3 last=2 id=0 flags=63/67/73"));
+    assert(!nxFinalIrqs() && waits == 6 && !writes && !recvReads && !ipccClears);
+    assert(strstr(gateLog, "waits=6 last=2 id=0 flags=63/67/73"));
     prepare();
     duringWait = [] { routeErrorBits = 0; };
     assert(!nxFinalIrqs() && waits == 1 && strstr(gateLog, "last=12 "));
@@ -638,6 +666,104 @@ void finalIrqs() {
     nxBlockSpi(kSpiRsc);
     ipccIrq(nullptr);
     assert(nxBlockedSpi == 37 && masked == 3 && !recvReads && !ipccClears);
+}
+void pendingAop() {
+    const auto prepare = [] {
+        reset();
+        pdcVersion = 0x30000;
+        pdcConfig = 6;
+        rsc[irqEnable] = 1;
+        rsc[irqStatus] = 0;
+        nxRscHandoff = {rsc[0],rsc[3],1,1,7};
+        nxIpccInherited = ipccCfg;
+        assert(attachIrqs());
+        nxStagedClaim = true;
+        nxIpccTrial = 2;
+        nxCompleted = native_adsp_stats[0] = StLoaded;
+        for (unsigned i=0; i<3; ++i) { ipccId=0; ipccIrq(nullptr); }
+        assert(nxIpccAopAcks==3 && nxIpccAcks==3 && native_adsp_stats[2]==3);
+        ipccId=0;
+        recvReads=ipccClears=0;
+        routeErrorId=261;
+        routeErrorBits=4;
+        duringWait=[] {};
+    };
+    prepare();
+    assert(nxFinalIrqs() && transfers==1 && ipccClears==1 && recvReads==3);
+    assert(!writes && !kicks && !shutdowns && !masked && unmasked==7);
+    assert(strstr(receiptLog,"rc=0 irq=3/3 empty=0 aop=4 id=ffffffff wrote=1"));
+    assert(strstr(gateLog,"first=2 id=0 flags=63/67/73 waits=6 last=0 id=0 flags=63/63/73 ack=3/4"));
+    // Give a delayed normal ISR priority, even on the last interval.
+    prepare();
+    duringWait=[] { if (waits==6) { ipccIrq(nullptr); routeErrorBits=0; } };
+    assert(nxFinalIrqs() && waits==6 && !transfers && !receiptLog[0] && ipccClears==1);
+    for (unsigned n=1; n<=10; ++n) {
+        prepare();
+        transferFault=n;
+        assert(!nxFinalIrqs() && transfers==1 && !writes && !kicks && !shutdowns);
+        assert(ipccClears==unsigned(n>=7));
+        if (n==2) assert(ipccId==0x40002);
+        if (n==3) assert(!recvReads && ipccId==0);
+        if (n==7) assert(ipccId==0 && nxIpccAcks==3);
+    }
+    // Masked IPCC cannot wake the worker. The independent TCS1 ISR
+    // still runs, and the QMP completion poll detects the reply.
+    constexpr unsigned maskedFaults[]={2,4,7,8};
+    for (unsigned n : maskedFaults) {
+        prepare();
+        transferFault=n;
+        ack=true;
+        assert(!nxFinalIrqs() && unmasked==5);
+        const auto id=ipccId, cleared=ipccClears;
+        nxStop();
+        assert(masked==7 && !unmasked && shutdowns==1 && stopped[0]==kPasDtb);
+        assert(clears==1 && !nxVoteInFlight && ipccId==id && ipccClears==cleared);
+        if (n==4) {
+            assert(!kicks && mailbox[16]==QCOM_QMP_MESSAGE && !mailbox[17]);
+            assert(strstr(exitLog,"cleanup=-6 "));
+        } else {
+            assert(kicks==1 && !mailbox[16] && strstr(exitLog,"cleanup=0 "));
+            assert(!strcmp(reinterpret_cast<char *>(mailbox + 17),
+                           "{class: image, res: load_state, name: adsp, val: off}"));
+        }
+    }
+    for (unsigned n=0; n<20; ++n) {
+        prepare();
+        if (n==0) ipccId=QCOM_IPCC_NONE;
+        if (n==1) ipccId=0x40002;
+        if (n==2) ipccId=0x30002;
+        if (n==3) mailbox[16]=1;
+        if (n==4) mailbox[4]=0;
+        if (n==5) gQmp.box=0xfffffffc;
+        if (n==6) gQmp.box_size=0xfffffff0;
+        if (n==7) gQmp.state=QcomQmpSending;
+        if (n==8) mailbox[14]^=4;
+        if (n==9) nxIpccAopAcks=2;
+        if (n==10) nxVoteInFlight=true;
+        if (n==11) rsc[control]=active;
+        if (n==12) rsc[touch]=0;
+        if (n==13) levelWord^=1;
+        if (n==14) duringWait=[] { ++native_adsp_stats[2]; };
+        if (n==15) nxIpccPhase=IpccCleanup;
+        if (n==16) nxCompleted=StDtb;
+        if (n==17) routeErrorBits=12;
+        if (n==18) nxIpccTrial=0;
+        if (n==19) duringWait=[] { if (waits==2) routeErrorBits=8; else routeErrorBits=4; };
+        assert(!nxFinalIrqs() && waits==6 && transfers==unsigned(n<3) && !writes && !ipccClears && !kicks);
+        assert(recvReads==unsigned(n<3));
+    }
+    // Never write load_state to an old, truncated or unacknowledged
+    // mailbox, even if the channel state cached by the AP is Open.
+    constexpr unsigned fields[]={0,1,3,4,5,6,9,10,11,12,13,14};
+    for (const auto i : fields) {
+        prepare();
+        mailbox[i]^=4;
+        assert(sendLoadState()==QcomQmpBusy && !kicks && !waits);
+        assert(!nxFinalIrqs() && !transfers && !recvReads && !ipccClears);
+        nxStop();
+        assert(shutdowns==1 && clears==1 && !kicks && !mailbox[16] && !mailbox[17]);
+        assert(strstr(exitLog,"cleanup=-6 "));
+    }
 }
 void onlineVotes() {
     auto seal = [](unsigned irq, unsigned a, unsigned b) {
@@ -1107,6 +1233,7 @@ int main() {
     ipccModes();
     onlineMailbox();
     finalIrqs();
+    pendingAop();
     reset();
     armcpu_spi_attach = nullptr;
     assert(attachIrqs() && gIrq && unmasked == 7); // NX uses the masked registration API

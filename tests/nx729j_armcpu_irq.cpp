@@ -38,8 +38,9 @@ static uint32_t control, typer, registers[0x1000 / 4];
 static uint64_t router;
 static uint8_t priority;
 static bool checkPeers;
-static uint64_t peerRouter[2];
-static uint8_t ipccPriority;
+static uint64_t peerRouter[3];
+static uint8_t peerPriority[3];
+static void (*serviceStore)(unsigned);
 static unsigned stores, lose, newPending, quiesceAt;
 static unsigned irqStore, groupRead, changedGroupRead;
 static unsigned delayedDisable, delayedEoi, delayedLevel, dispatchAt;
@@ -52,8 +53,8 @@ static uint32_t read32(uintptr_t base, unsigned off) {
     const bool flip = off == changeAt && ++flips == 2;
     if (!off) return control ^ (flip ? 1U << 31 : 0);
     if (off == 4) return typer ^ (flip ? 1U : 0);
-    if (checkPeers) for (unsigned i = 0; i < 2; ++i) {
-        const auto &p = lines[i];
+    if (checkPeers) for (const auto &p : lines) {
+        if (p.id == line.id) continue;
         if (off == 0x80 + p.word || off == 0x100 + p.word || off == 0x200 + p.word ||
             off == 0x300 + p.word || off == p.cfg) return registers[off / 4];
     }
@@ -63,7 +64,7 @@ static uint32_t read32(uintptr_t base, unsigned off) {
     return registers[off / 4] ^ (flip ? (off == line.cfg ? line.edge : line.bit) : 0);
 }
 static uint64_t read64(uintptr_t base, unsigned off) {
-    if (checkPeers) for (unsigned i = 0; i < 2; ++i) if (off == lines[i].router) {
+    if (checkPeers) for (unsigned i = 0; i < 3; ++i) if (off != line.router && off == lines[i].router) {
         assert(lock.held && base == 0x17100000);
         return peerRouter[i];
     }
@@ -82,9 +83,9 @@ static bool store() {
     return stores != lose;
 }
 static uint8_t read8(uintptr_t base, unsigned off) {
-    if (checkPeers && off == 0x400 + 261) {
+    if (checkPeers) for (unsigned i = 0; i < 3; ++i) if (line.id != lines[i].id && off == 0x400 + lines[i].id) {
         assert(lock.held && base == 0x17100000);
-        return ipccPriority;
+        return peerPriority[i];
     }
     assert(lock.held && base == 0x17100000 && off == 0x400 + line.id);
     return priority;
@@ -104,16 +105,20 @@ static void write32(uintptr_t base, unsigned off, uint32_t value) {
         irqStore = 0;
         return;
     }
-    if (off == line.cfg) {
+    if (serviceStore) {
+        assert(lock.held && line.id == 261 && value == 0x20 && stores < 3);
+        assert(off == (stores == 1 ? 0x120u : 0x1a0u));
+    } else if (off == line.cfg) {
         assert((value ^ registers[off / 4]) == line.edge);
         assert(bool(value & line.edge) == (line.id == 518));
         if (store()) registers[off / 4] = value;
         return;
     }
     assert(value == line.bit && (off == 0x100 + line.word || off == 0x180 + line.word));
-    assert(gSpiRoutes[line.id] && gSpiUsed == 2 && gSpi[1].id == line.id && gSpi[1].handler);
+    if (!serviceStore) assert(gSpiRoutes[line.id] && gSpiUsed == 2 && gSpi[1].id == line.id && gSpi[1].handler);
     auto &enabled = registers[(0x100 + line.word) / 4];
     if (store()) enabled = off == 0x100 + line.word ? enabled | line.bit : enabled & ~line.bit;
+    if (serviceStore) serviceStore(stores);
 }
 
 #include "Reader.inc"
@@ -422,7 +427,7 @@ struct PdcCall {
         case 23: gNxAdspOwners[1] = {}; break; // generic IPCC slot
         case 24: gNxAdspOwners[1].handler = handler; break;
         case 25: gSpi[2].count = 1; break;
-        case 26: ipccPriority = 0; break;
+        case 26: peerPriority[1] = 0; break;
         case 27: gSpi[2].context = &lock; break;
         case 28: gSpi[2].targetAffinity ^= 1; break;
         case 29: gSpiRoutes[261] |= 1; break;
@@ -467,7 +472,7 @@ static void pdc_guard() {
         }
         line = lines[1];
         assert(!armcpu_nx_adsp_reserve(261, wrong));
-        ipccPriority = priority;
+        peerPriority[1] = priority;
         line = lines[2];
         checkPeers = true;
         stores = groupRead = 0;
@@ -514,6 +519,167 @@ static void pdc_guard() {
     }
     checkPeers = false;
 }
+// IPCC is level-triggered. Only a successful mailbox operation models
+// deassertion. The fake distributor rejects any store except a single
+// INTID261 disable, a conditional enable and a possible rollback disable.
+struct IpccCall {
+    unsigned calls = 0, phase = 0, fault = 0, rwp = 0, linger = 0;
+    int result = 0;
+    static IpccCall *current;
+    static void afterStore(unsigned n) {
+        if (n == 1) delayedDisable = current->rwp;
+        if (n != 3) current->disturb(n == 1 ? 1 : 3);
+    }
+    static bool enabled() {return registers[0x120 / 4] & 0x20;}
+    static uint32_t &pending() {return registers[0x220 / 4];}
+    void setup() {
+        *this = {};
+        serviceStore = nullptr;
+        checkPeers = false;
+        kIpiSpiBase = 1004;
+        line = lines[1];
+        arrange(0x60);
+        assert(!armcpu_nx_adsp_reserve(261, handler));
+        for (unsigned i = 0; i <= 2; i += 2) {
+            line = lines[i];
+            registers[(0x80 + line.word) / 4] = line.bit;
+            registers[(0x100 + line.word) / 4] = registers[(0x200 + line.word) / 4] =
+                registers[(0x300 + line.word) / 4] = 0;
+            registers[line.cfg / 4] = i ? line.edge : 0;
+            assert(!armcpu_nx_adsp_reserve(line.id, wrong));
+            peerPriority[i] = priority;
+            peerRouter[i] = router;
+        }
+        line = lines[1];
+        for (const auto &l : lines) registers[(0x100 + l.word) / 4] |= l.bit;
+        pending() |= line.bit;
+        gSpi[1].count = 3;
+        gSpi[2].count = 1;
+        gNxRscExpected = 2; // RSC rearmed after its first delivery
+        checkPeers = true;
+        stores = 0;
+        current = this;
+        serviceStore = afterStore;
+    }
+    void disturb(unsigned at) const {
+        if (!fault || phase != at) return;
+        if (fault <= 15) {
+            const auto &p = lines[(fault - 1) / 5];
+            const unsigned offsets[] = {0x80 + p.word, 0x100 + p.word, 0x200 + p.word,
+                                        0x300 + p.word, p.cfg};
+            const unsigned field = (fault - 1) % 5;
+            registers[offsets[field] / 4] ^= field == 4 ? p.edge : p.bit;
+            return;
+        }
+        switch (fault) {
+        case 16: gSpi[1].count += 1ULL << 32; break; // full dispatch count, not just low bits
+        case 17: ++gSpi[2].count; ++gNxRscExpected; break;
+        case 18: ++gSpi[3].count; break;
+        case 19: gSpi[1].handler = wrong; break;
+        case 20: gSpi[1].context = &lock; break;
+        case 21: gSpi[1].targetAffinity ^= 1; break;
+        case 22: gSpiRoutes[261] |= 1; break;
+        case 23: gSpi[0].id = 261; break;
+        case 24: gNxAdspOwners[1].handler = wrong; break;
+        case 25: gNxAdspOwners[1].route = 1U << 31; break;
+        case 26: gNxAdspOwners[0] = {}; break;
+        case 27: gNxAdspOwners[2] = {}; break;
+        case 28: priority = 0; break;
+        case 29: case 30: peerPriority[2 * (fault - 29)] = 0; break;
+        case 31: router ^= 1; break;
+        case 32: case 33: peerRouter[2 * (fault - 32)] ^= 1; break;
+        case 34: kIpiSpiBase = 260; break;
+        case 35: quiescing = true; break;
+        case 36: gSpiUsed = ARMCPU_SPI_SLOTS + 1; break;
+        case 37: control |= 1U << 31; break;
+        case 38: typer = 15; break;
+        case 39: gNxRscExpected = 0; break;
+        case 40: gSpi[2].count += 1ULL << 32; break;
+        case 41: gSpi[3].handler = gNxAdspOwners[2].handler = handler; break;
+        case 42: gSpi[0] = gSpi[1]; gSpi[1].id = 240; gSpiRoutes[261] = gNxAdspOwners[1].route = 1; break;
+        default: abort();
+        }
+    }
+    static int invoke(void *context) {
+        auto &c = *static_cast<IpccCall *>(context);
+        assert(&c == current && !c.calls++ && lock.held && stores == 1);
+        assert(!enabled() && !delayedDisable && (pending() & line.bit));
+        assert(!(registers[0x320 / 4] & line.bit));
+        if (!c.result) {
+            pending() &= ~line.bit;
+            delayedLevel = c.linger;
+        }
+        c.disturb(2);
+        return c.result;
+    }
+    int run() {
+        disturb(0);
+        const int rc = armcpu_nx_ipcc_service(handler, invoke, this);
+        assert(!lock.held && calls <= 1);
+        assert((registers[0x120 / 4] & ~line.bit) == ~line.bit);
+        return rc;
+    }
+};
+IpccCall *IpccCall::current;
+static void ipcc_service() {
+    IpccCall c;
+    c.setup();
+    assert(armcpu_nx_ipcc_service(nullptr, IpccCall::invoke, &c) == -1);
+    assert(armcpu_nx_ipcc_service(handler, nullptr, &c) == -1);
+    assert(armcpu_nx_ipcc_service(handler, IpccCall::invoke, nullptr) == -1);
+    assert(armcpu_nx_ipcc_service(wrong, IpccCall::invoke, &c) == -2);
+    gSpiRegistrationLock = nullptr;
+    assert(c.run() == -2 && !c.calls && !stores);
+    gSpiRegistrationLock = &lock;
+    for (unsigned delay = 0; delay <= 64; delay += 1) {
+        c.setup();
+        c.rwp = c.linger = delay;
+        if (delay == 64) {
+            assert(c.run() == -3 && stores == 1 && !c.calls && !c.enabled());
+        } else {
+            assert(c.run() == 0 && stores == 2 && c.calls == 1 && c.enabled());
+            assert(!(c.pending() & line.bit) && !delayedDisable && !delayedLevel);
+            assert(gSpi[1].count == 3 && gSpi[2].count == 1 && !gSpi[3].count);
+        }
+    }
+    c.setup();
+    lose = 1;
+    assert(c.run() == -3 && stores == 1 && !c.calls && c.enabled());
+    c.setup();
+    lose = 2;
+    assert(c.run() == -8 && stores == 3 && c.calls == 1 && !c.enabled());
+    c.setup();
+    c.linger = 64;
+    assert(c.run() == -6 && stores == 1 && c.calls == 1 && !c.enabled());
+    for (int result = -1; result <= 1; result += 2) {
+        c.setup();
+        c.result = result; // rejected mailbox source, including nonzero positive status
+        assert(c.run() == -5 && stores == 1 && c.calls == 1 && !c.enabled() && (c.pending() & line.bit));
+        assert(c.run() == -2 && stores == 1 && c.calls == 1);
+    }
+    for (unsigned phase = 0; phase < 4; ++phase) {
+        for (unsigned fault = 1; fault <= 42; ++fault) {
+            // A stable initial count or internally consistent owner is valid.
+            if (!phase && (fault == 16 || fault == 17 || fault == 41 || fault == 42)) continue;
+            c.setup();
+            c.phase = phase;
+            c.fault = fault;
+            const int rc = c.run();
+            if (!phase) assert(rc == -2 && !stores && !c.calls);
+            if (phase == 1) {
+                assert((rc == -3 || rc == -4) && stores == 1 && !c.calls);
+                if (fault == 8) assert(rc == -4 && !c.enabled()); // 0x61, pending vanished while masking
+            }
+            if (phase == 2) assert((rc == -6 || rc == -7) && stores == 1 && c.calls == 1);
+            if (phase == 3) assert(rc == -8 && stores == 3 && c.calls == 1 && !c.enabled());
+            if (phase && fault != 7) assert(!c.enabled());
+        }
+    }
+    serviceStore = nullptr;
+    checkPeers = false;
+    IpccCall::current = nullptr;
+    kIpiSpiBase = 1004;
+}
 static void uart_observer() {
     line = {493, 0x3c, 0x2000, 0xc78, 0x08000000, 0x6f68};
     for (unsigned value = 0; value < 128; ++value) {
@@ -550,6 +716,7 @@ int main() {
     sharing();
 #endif
     pdc_guard();
+    ipcc_service();
     uart_observer();
     line = lines[2];
     arrange();
