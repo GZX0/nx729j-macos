@@ -734,6 +734,67 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](bad, "pdc-spi")
 
+    def test_usb_link_read_only_bookends(self):
+        query=live["HARDWARE_QUERIES"]["usb-link"]
+        self.assertNotIn("nxprobe",query)
+        self.assertNotIn("sysctl -w",query)
+        self.assertNotIn("sudo",query)
+        self.assertEqual(query.splitlines().count("snapshot"),2)
+        def stamp(ms,gen=1):
+            fields=[b"na"]*18
+            fields[1]=str(ms).encode() if ms is not None else b"na"
+            return b"cache=1 gen=%d age_ms="%gen + b"/".join(fields)
+        flags=[b"2",b"3",b"3",b"3"]
+        port=(b"typec st=2 attached=yes cc=cc2 power=sink vbus=present data=host dp=inactive "
+              b"ucsi=1/402b0000 model=5147 kind=02ae sink=02 sm=39 misc=ab peer=rp-3 src=00 "
+              b"in11=1 cc_match=1 ucsi_gen=6")
+        ready=b"ucsi=ready gen=6 version=0110 status=402b0000 age_ms=250 window_ms=2100"
+        reply=ready.replace(b"250",b"380")
+        nodes=[b"AppleUSBXHCI 0",b"IOUSBHostController 0",b"IOUSBHostDevice 0",b"IOUSBHostInterface 0"]
+        lines=flags+[stamp(5),ready,port]+nodes+flags+[stamp(135),reply]
+        one=b"\n".join(lines)
+        expected=("stages pdc=2 adsp=3 glink=3 ucsi=3\nconnector=ready gen=6 diagnostic=0\n"
+                  "typec_cache_ms=135 st=2 cached_cc=cc2 cached_power=sink cached_vbus=present\n"
+                  "matched_data_role=host\nregistered xhci=0 controllers=0 devices=0 interfaces=0")
+        self.check_cache("usb-link",query,one,expected)
+        report=lambda x:live["hardware_report"](x,"usb-link")
+        for change in (b"ucsi_gen=5",b"",b"ucsi_gen=6 vconn_oc=1"):
+            self.assertIn("matched_data_role=unknown",report(one.replace(b"ucsi_gen=6",change).replace(b" \n",b"\n")))
+        for f,t in [(b"in11=1",b"in11=0"),(b"power=sink",b"power=source"),(b"cc_match=1",b"cc_match=na"),
+                    (b"402b0000",b"402b8000"),(b"data=host",b"data=device"),(b"window_ms=2100",b"window_ms=500 diagnostic=1"),
+                    (b"402b0000",b"402c0000"),(b"kind=02ae",b"kind=0000"),
+                    (b"misc=ab",b"misc=af"),(b"misc=ab",b"misc=a9"),(b"misc=ab",b"misc=eb"),
+                    (b"misc=ab",b"misc=8b"),(b"misc=ab",b"misc=bb"),(b"misc=ab",b"misc=zz"),
+                    (b"sm=39",b"sm=00"),(b"sm=39",b"sm=c0"),(b"src=00",b"src=08"),
+                    (b"sink=02",b"sink=06"),(b" src=00",b"")]:
+            self.assertIn("matched_data_role=unknown",report(one.replace(f,t)))
+        self.assertIn("matched_data_role=host",report(one.replace(b"sm=39",b"sm=19")))
+        source=(one.replace(b"402b0000",b"40390000").replace(b"power=sink",b"power=source")
+                .replace(b"misc=ab",b"misc=6b").replace(b"sink=02",b"sink=00")
+                .replace(b"src=00",b"src=28").replace(b"peer=rp-3",b"peer=rd-open"))
+        self.assertIn("matched_data_role=host",report(source))
+        for f,t in [(b"sink=00",b"sink=80"),(b"src=28",b"src=02"),(b"src=28",b"src=0c"),
+                    (b"src=28",b"src=00"),(b"misc=6b",b"misc=2b")]:
+            self.assertIn("matched_data_role=unknown",report(source.replace(f,t)))
+        self.assertIn("matched_data_role=device",
+                      report(one.replace(b"402b0000",b"20290000").replace(b"data=host",b"data=device")))
+        older=one.replace(stamp(135),stamp(1350)).replace(stamp(5),stamp(1220))
+        self.assertIn("matched_data_role=unknown",report(older))
+        for idx,value in [(0,b"1"),(4,stamp(2,3)),(6,port+b" ucsi_gen=6"),(6,b"private"),
+                          (7,b"AppleUSBXHCI 0 private"),(8,b"IOUSBHostController -1"),(11,b"4"),
+                          (13,b"04"),(15,stamp(None)),(16,ready.replace(b"250",b"240")),
+                          (16,reply.replace(b"gen=6",b"gen=7")),(16,reply+b" diagnostic=1")]:
+            damaged=lines[:]
+            damaged[idx]=value
+            with self.assertRaises(ValueError):
+                report(b"\n".join(damaged))
+        failed=[b"2",b"4",b"4",b"4"]
+        offline=b"ucsi=offline gen=0 version=0000 err=0 window_ms=0"
+        book=failed+[stamp(None),offline]
+        missing=report(b"\n".join(book+[b""]+nodes+book))
+        self.assertIn("typec=unsampled",missing)
+        self.assertIn("matched_data_role=unknown",missing)
+
     def test_io_plan_legacy_and_detailed(self):
         header = (b"io=preview vrm=3b bcm=7f xo=1 mx=7 cx=5 mmcx=1/1/3/4 "
                   b"baseline=unknown applied=0")

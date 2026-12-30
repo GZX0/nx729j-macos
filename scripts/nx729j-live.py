@@ -77,6 +77,24 @@ HARDWARE_QUERIES = {
     "glink-start": "/usr/sbin/sysctl -n kern.nxglink_start",
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
+    # Two read-only bookends around one PMIC cache and four registry
+    # counts. The remote command never returns device names or serials.
+    "usb-link": r"""/bin/sh -c '
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
+snapshot() {
+    sysctl -n kern.nxpdc_enable kern.nxadsp_start kern.nxglink_start kern.nxucsi_start kern.nxcache kern.nxucsi
+}
+snapshot
+port=$(sysctl -n kern.nxtypec)
+printf "%s\n" "$port"
+for cls in AppleUSBXHCI IOUSBHostController IOUSBHostDevice IOUSBHostInterface; do
+    rows=$(ioreg -p IOService -r -c "$cls" -d 1 -w 0)
+    printf "%s " "$cls"
+    printf "%s\n" "$rows" | awk "/<class / {n++} /[^[:space:]]/ {seen=1} END {if (seen && !n) exit 1; print n+0}"
+done
+snapshot
+'""",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
@@ -1080,22 +1098,7 @@ def _parse_ages(data):
     return int(m[1]), ages
 
 
-def _cache_report(data):
-    """One SSH exchange. Entries can be sampled at different times."""
-    error = "Unexpected cache framing. Raw output withheld."
-    if len(data) > 16384 or not data.endswith(b"\n"):
-        raise ValueError(error)
-    lines = data[:-1].split(b"\n")
-    if len(lines) != len(_CACHE_KEYS):
-        raise ValueError(error)
-    values = []
-    for key, line in zip(_CACHE_KEYS, lines):
-        parts = line.split(b"|")
-        if (len(parts) != 3 or parts[0] != key.encode("ascii") or len(parts[2]) >= 512
-                or parts[1] not in (b"ok", b"na") or (parts[1] == b"na" and parts[2])):
-            raise ValueError(error)
-        values.append(None if parts[1] == b"na" else parts[2])
-    before, after = _parse_ages(values[0]), _parse_ages(values[-1])
+def _same_cache(before, after):
     changed = "Manual cache changed or was busy during read. Raw output withheld."
     if (before is None) != (after is None):
         raise ValueError(changed)
@@ -1112,6 +1115,25 @@ def _cache_report(data):
         # integer conversion may differ by a single millisecond.
         if deltas and (min(deltas)<0 or max(deltas)-min(deltas)>1):
             raise ValueError(changed)
+
+
+def _cache_report(data):
+    """One SSH exchange. Entries can be sampled at different times."""
+    error = "Unexpected cache framing. Raw output withheld."
+    if len(data) > 16384 or not data.endswith(b"\n"):
+        raise ValueError(error)
+    lines = data[:-1].split(b"\n")
+    if len(lines) != len(_CACHE_KEYS):
+        raise ValueError(error)
+    values = []
+    for key, line in zip(_CACHE_KEYS, lines):
+        parts = line.split(b"|")
+        if (len(parts) != 3 or parts[0] != key.encode("ascii") or len(parts[2]) >= 512
+                or parts[1] not in (b"ok", b"na") or (parts[1] == b"na" and parts[2])):
+            raise ValueError(error)
+        values.append(None if parts[1] == b"na" else parts[2])
+    before, after = _parse_ages(values[0]), _parse_ages(values[-1])
+    _same_cache(before, after)
     rows, missing, invalid = [], [], []
     for (mode, _, slot), value in zip(_CACHE_ROWS, values[1:-1]):
         # macOS sysctl -n may exit successfully with no output for an
@@ -1145,6 +1167,110 @@ def _cache_report(data):
     if invalid:
         rows.append("unrecognized=" + ",".join(invalid))
     return "\n".join([summary, *rows])
+
+
+def _usb_contact_agrees(fields, status):
+    """Mirror nx_qmp::Contact::matches for a cached connection, not a grant."""
+    raw = [fields.get(key, b"") for key in (b"misc", b"sm", b"sink", b"src")]
+    if any(not re.fullmatch(rb"[0-9a-f]{2}", value) for value in raw):
+        return False
+    misc, sm, sink, src = (int(value, 16) for value in raw)
+    # PM8550B MISC[7] is observed even on normal attached ports. Bit 2
+    # means VCONN_OC. Never require VSAFE5V for passive sink observations.
+    source = bool(status & (1 << 20))
+    if ((misc & 0x3d) != 0x29 or not sm or sm & 0xc0 or
+            bool(misc & 2) != (fields.get(b"cc") == b"cc2") or
+            bool(misc & 64) != source):
+        return False
+    if source:
+        return not sink and (src & ~0x20) in (4, 8)
+    mode = (status >> 16) & 7
+    return (not src and sink in (2, 4, 8) and (mode != 4 or sink == 4) and
+            (mode != 5 or sink == 2))
+
+
+def _usb_link(data):
+    """One passive SSH exchange. Never turn a stored status word into a grant."""
+    error = "Inconsistent USB observation. Raw output withheld."
+    if not data or len(data) > 2304:
+        raise ValueError(error)
+    lines = data.removesuffix(b"\n").split(b"\n")
+    if len(lines) != 17 or lines[:4] != lines[11:15] or any(
+            not re.fullmatch(rb"[0-4]", v) for v in lines[:4]):
+        raise ValueError(error)
+    pdc, adsp, glink, gate = map(int, lines[:4])
+    before, after = _parse_ages(lines[4]), _parse_ages(lines[15])
+    _same_cache(before, after)
+    age = after[1][1]  # NX_PORT_READ=2
+    if bool(lines[6]) != (age is not None):
+        raise ValueError(error)
+    rows = []
+    for name, line in zip(("AppleUSBXHCI", "IOUSBHostController", "IOUSBHostDevice", "IOUSBHostInterface"),
+                          lines[7:11]):
+        m = re.fullmatch(name.encode() + rb" (0|[1-9][0-9]{0,4})", line)
+        if not m:
+            raise ValueError(error)
+        rows.append(int(m[1]))
+
+    def reply(line):
+        m = re.fullmatch(rb"ucsi=(offline|idle|pending|running|ready|expired|failed) "
+                         rb"gen=(0|[1-9][0-9]{0,9}) version=(0000|0110|0120) "
+                         rb"(?:err=([0-7])|status=([0-9a-f]{8}) age_ms=(0|[1-9][0-9]{0,3})) "
+                         rb"window_ms=(0|[1-9][0-9]{0,3})( diagnostic=1)?", line)
+        if (not m or int(m[2]) > 0xffffffff or int(m[7]) > (1000 if m[8] else 5000) or
+                (m[1] == b"ready") != bool(m[5]) or
+                (m[5] and (m[3] == b"0000" or not int(m[2]) or int(m[6]) >= 4000))):
+            raise ValueError(error)
+        return m.groups()
+
+    a, b = reply(lines[5]), reply(lines[16])
+    if a[:5] != b[:5] or a[7] != b[7] or (b[5] and int(a[5]) > int(b[5])):
+        raise ValueError(error)
+    phase, gen, _, _, word, reply_age, _, diagnostic = b
+    result = [f"stages pdc={pdc} adsp={adsp} glink={glink} ucsi={gate}",
+              f"connector={phase.decode()} gen={int(gen)} diagnostic={int(bool(diagnostic))}"]
+    data_role = "unknown"
+    if age is None:
+        result.append("typec=unsampled")
+    else:
+        # Accept older headers too, but never join them by status word alone.
+        row = lines[6]
+        if len(row) >= 512 or not re.fullmatch(rb"typec st=(?:2|-[1-9])(?: [a-z0-9_]+=[a-z0-9_./+-]+)+", row):
+            raise ValueError(error)
+        parts = [x.split(b"=", 1) for x in row.split()[1:]]
+        fields = dict(parts)
+        if len(fields) != len(parts):
+            raise ValueError(error)
+        result.append(f"typec_cache_ms={age} st={int(fields[b'st'])}")
+        if fields[b"st"] == b"2":
+            for k, options in ((b"attached", (b"yes",b"no",b"unknown")),
+                               (b"cc", (b"cc1",b"cc2",b"none",b"unknown")),
+                               (b"power", (b"sink",b"source",b"none",b"unknown")),
+                               (b"vbus", (b"present",b"absent",b"error",b"unknown")),
+                               (b"data", (b"host",b"device",b"none",b"unknown")),
+                               (b"in11", (b"0",b"1",b"na")), (b"cc_match", (b"0",b"1",b"na"))):
+                if fields.get(k) not in options:
+                    raise ValueError(error)
+            result[-1] += " cached_cc=%s cached_power=%s cached_vbus=%s" % (
+                fields[b"cc"].decode(),fields[b"power"].decode(),fields[b"vbus"].decode())
+            if (pdc == 2 and (adsp,glink,gate) == (3,3,3) and word and not diagnostic and
+                    age < 1000 and age <= int(reply_age)+1 and fields.get(b"ucsi_gen") == gen and
+                    fields.get(b"ucsi") == b"1/"+word and fields[b"attached"] == b"yes" and
+                    fields[b"vbus"] == b"present" and fields[b"cc_match"] == b"1" and
+                    (fields[b"cc"],fields[b"in11"]) in ((b"cc1",b"0"),(b"cc2",b"1")) and
+                    b"vconn_oc" not in fields and fields.get(b"model") == b"5147" and fields.get(b"kind") == b"02ae"):
+                status = int(word, 16)
+                source, mode, partner = bool(status & (1 << 20)), (status >> 16) & 7, status >> 29
+                direction = b"source" if source else b"sink"
+                if (status & (1 << 19) and status & (1 << 21) and not status & 0xc980 and
+                        1 <= mode <= 5 and fields[b"power"] == direction and _usb_contact_agrees(fields, status)):
+                    if partner == 1 and (not source or mode == 3) and fields[b"data"] == b"device":
+                        data_role = "device"
+                    if partner in (2,4) and (source or mode == 3) and fields[b"data"] == b"host":
+                        data_role = "host"
+    result += [f"matched_data_role={data_role}",
+               "registered xhci=%d controllers=%d devices=%d interfaces=%d" % tuple(rows)]
+    return "\n".join(result)
 
 
 def _io_preview(data):
@@ -1203,6 +1329,8 @@ def hardware_report(data, mode):
         return _cache_report(data)
     if mode == "io-plan":
         return _io_preview(data)
+    if mode == "usb-link":
+        return _usb_link(data)
     if mode == "ipcc":
         if not re.fullmatch(rb"[0-3]\n?", data):
             raise ValueError("Unexpected IPCC claim state. Raw output withheld.")

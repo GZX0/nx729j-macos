@@ -196,12 +196,12 @@ fi
 # The ucsi= field echoes the cached word even when the PMIC disagrees.
 # Compare attachment and VBUS direction separately. A PD dock can supply
 # the phone while the phone remains the USB host, or vice versa.
-printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" '
+printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v gen="$generation" '
     function nibble(i) {return index("0123456789abcdef",substr(expected,i,1))-1}
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
-            if ($i~/^st=/) bad=1
-            if ($i~/^(attached|cc|power|vbus|data|ucsi|in11|cc_match)=/) {
+            if ($i~/^st=/ || $i~/^vconn_oc(=|$)/ || $i=="ucsi_gen") bad=1
+            if ($i~/^(attached|cc|power|vbus|data|ucsi|ucsi_gen|in11|cc_match)=/) {
                 if (split($i,p,"=")!=2 || p[1] in field) bad=1
                 field[p[1]]=p[2]
             }
@@ -209,6 +209,9 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" '
     }
     END {
         if (NR!=1 || bad || tolower(field["ucsi"])!=("1/" expected) || nibble(5)>=8) exit 1
+        # A new plug can produce the identical status word. On kernels
+        # which export it, require the generation captured around SPMI.
+        if ("ucsi_gen" in field && ("g" field["ucsi_gen"])!=("g" gen)) exit 1
         # Older kernels omit both fields. Never combine a cached DPSW
         # sample from a different command with this connector report.
         pin=("in11" in field) || ("cc_match" in field)

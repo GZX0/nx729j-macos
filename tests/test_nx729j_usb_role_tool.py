@@ -190,6 +190,15 @@ fake_sysctl() {
                 self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
                 self.assertNotIn("Snapshots agree", p.stdout)
 
+    def test_staged_port_cache_generation(self):
+        p, writes = self.staged(port=CURRENT+" ucsi_gen=6")
+        self.assertEqual((p.returncode, writes), (0,[STAGED,PROBE]), p.stderr)
+        for tail in ("ucsi_gen=5", "ucsi_gen=06", "ucsi_gen=7", "ucsi_gen=0", "ucsi_gen",
+                     "ucsi_gen=6 ucsi_gen=6", "ucsi_gen=6 vconn_oc=1"):
+            p, writes = self.staged(port=CURRENT+" "+tail)
+            self.assertEqual((p.returncode, writes), (1,[STAGED,PROBE]), p.stderr)
+            self.assertNotIn("Snapshots agree",p.stdout)
+
     def test_staged_require_same_generation_version_age_and_direction(self):
         for case in (dict(after_gate="4"), dict(port=PORT), dict(port=CURRENT.replace("in11=0", "in11=1")),
                      dict(after=NEW.replace("gen=6", "gen=7")), dict(after=NEW.replace("0120", "0110")),

@@ -100,6 +100,9 @@ void partners() {
         }, false);
         assert(sampled && role.ucsiValid == !fault && is(role.data, fault ? "unknown" : "host"));
         assert(role.contact().valid==!fault && role.contact().generation==(fault?0u:99u));
+        char report[512];
+        assert(nx_port_live::format(report,sizeof report,role,snprintf)>0);
+        assert(strstr(report,fault?" ucsi_gen=0":" ucsi_gen=99"));
         if (!fault) {
             const nx_qmp::Route route{nx_qmp::Mode::Usb3,nx_qmp::Data::Host,false,false,1,99,role.ucsi};
             assert(role.contact().matches(route));

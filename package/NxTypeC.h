@@ -366,9 +366,10 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
         const char *pin=s.pin11==0 ? "0" : s.pin11==1 ? "1" : "na";
         const char *match=s.pin11<0 || s.attach!=Status::Attached ? "na" :
                           s.directionMatches() ? "1" : "0";
-        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u%s in11=%s cc_match=%s",
+        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u%s in11=%s cc_match=%s ucsi_gen=%u",
                                 s.raw.sm & 0xe0u, (s.raw.misc >> 7) & 1u,
-                                (s.raw.misc & nx_usb::sense_detail::vconnOc) ? " vconn_oc=1" : "",pin,match);
+                                (s.raw.misc & nx_usb::sense_detail::vconnOc) ? " vconn_oc=1" : "",pin,match,
+                                s.ucsiValid ? s.generation : 0u);
         if (extra < 0 || unsigned(extra) >= room) {
             buf[0] = 0;
             return -1;
