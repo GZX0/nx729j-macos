@@ -57,7 +57,9 @@ struct QcomGlinkChannel {
     /* Our receive intents: count buffers of size bytes in storage (count * size). */
     uint8_t *storage;
     uint32_t intent_size, intent_count;
-    struct {uint32_t fill; uint8_t advertised, busy;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
+    /* done holds the unsent RX_DONE opcode. Do not reuse the buffer
+     * or deliver the packet again while the TX FIFO is backpressured. */
+    struct {uint32_t fill; uint8_t advertised, busy, done;} local[QCOM_GLINK_MAX_LOCAL_INTENTS];
     /* The remote's intents we may send into. */
     struct {uint32_t id, size; uint8_t valid, busy;} remote[QCOM_GLINK_MAX_REMOTE_INTENTS];
 };
