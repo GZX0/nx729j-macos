@@ -36,7 +36,7 @@ struct IOMemoryMap {
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
     void release() { assert(live); --live; }
 };
-static bool accessories;
+static bool accessories, fan;
 static bool buses;
 static IOMemoryMap regs[14];
 static constexpr uint64_t busPages[] = {
@@ -51,7 +51,7 @@ struct IODeviceMemory {
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
         assert(!refs && opened < (buses ? 14u : accessories ? 7u : 2u) && size == 0x100);
-        assert(pa == (buses ? busPages[opened] : accessories ? accessoryAddresses[opened] : (opened ? 0xf155000 : 0xf111000)));
+        assert(pa == (fan ? 0xf1ae000 : buses ? busPages[opened] : accessories ? accessoryAddresses[opened] : (opened ? 0xf155000 : 0xf111000)));
         mem.i = opened++;
         ++refs;
         return &mem;
@@ -79,6 +79,14 @@ static void IOSleep(unsigned ms) {
 #define NX_BEFORE_CLAIM_TEST 1
 #include "../package/NxTsens.h"
 static bool awakeBeforeClaim() { return granted && !asleep && !native_thermal_info[0]; }
+static unsigned fanReads;
+extern "C" int nx_fan_lpg_observe(nx_fan::Lpg *out,bool (*ready)()) {
+    assert(fan && ready() && out);
+    ++fanReads;
+    *out={nx_fan::Lpg::Mapping,0x101};
+    if (action==1) asleep=true;
+    return 0;
+}
 extern "C" int nx_adsp_before_claim(char *text, unsigned size, nx_before_claim::Reader reader) {
     ++attempts;
     if (!awakeBeforeClaim()) return -EBUSY;
@@ -89,7 +97,7 @@ extern "C" int nx_adsp_before_claim(char *text, unsigned size, nx_before_claim::
 
 static void reset() {
     assert(!refs && !live);
-    asleep = badProfile = accessories = buses = false;
+    asleep = badProfile = accessories = buses = fan = false;
     badBusArg=0;
     native_thermal_info[0] = opened = fail = shortMap = pauses = action = 0;
     memset(regs, 0, sizeof regs);
@@ -364,8 +372,26 @@ static void adcQuery() {
     reset();
 }
 
+static void fanQuery() {
+    for (unsigned i=0;i<4;++i) {
+        reset(); online=fan=true;badBusArg=3;
+        granted=i!=0; action=i==2;fanReads=0;
+        regs[0].words[0]=i==3 ? ~0u : 0x801;
+        char text[512];
+        const int n=nx_fan_status(text,sizeof text);
+        assert(!live && !refs && opened==1 && fanReads==unsigned(i==1 || i==2));
+        if (i==2) assert(n==-EBUSY && !*text);
+        else if (i==3) assert(n==-EIO && !*text);
+        else {
+            assert(n>0 && strstr(text,"FAN st=egpio") && strstr(text,"level=na") && strstr(text,"rpm=na"));
+            assert(bool(strstr(text,"lpg=-2 page=101"))==(i==1));
+        }
+    }
+    reset(); online=granted=false;
+}
 int main() {
     adcQuery();
+    fanQuery();
     accessoryQuery();
     busQuery();
     triggers();

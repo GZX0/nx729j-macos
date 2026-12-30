@@ -162,10 +162,13 @@ struct Snapshot {
 
 #ifdef KERNEL
 extern "C" void nx_fan_lpg(nx_fan::Lpg *) __attribute__((weak_import));
+extern "C" int nx_fan_lpg_observe(nx_fan::Lpg *,bool (*)(void)) __attribute__((weak_import));
 extern "C" int nx_adc_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 extern "C" int nx_bcl_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 extern "C" int nx_supply_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
 extern "C" int nx_alarm_observe(char *, unsigned, bool (*)(void)) __attribute__((weak_import));
+#elif defined(NX_BEFORE_CLAIM_TEST)
+extern "C" int nx_fan_lpg_observe(nx_fan::Lpg *,bool (*)(void));
 #endif
 // Only an explicit root request can observe GPIO174. Do not join the
 // periodic temperature reader, toggle pinmux or claim the shared TLMM IRQ.
@@ -174,6 +177,25 @@ extern "C" int nx_fan_status(char *text, unsigned size) {
     text[0] = 0;
     if (!nx_tsens::profile()) return -ENOTSUP;
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+#if defined(KERNEL) || defined(NX_BEFORE_CLAIM_TEST)
+    // A rejected lease leaves the usual GPIO-only observation available.
+    // On the staged profile the legacy nx_fan_lpg refuses all SPMI access.
+    const int leased=nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+#ifdef KERNEL
+        if (!nx_fan_lpg_observe) return -ENOTSUP;
+#endif
+        if (!ready()) return -EBUSY;
+        const auto pin=nx_fan::sample<nx_tsens::Region>();
+        if (!ready()) return -EBUSY;
+        if (pin.state==nx_fan::State::Invalid) return -EIO;
+        nx_fan::Lpg lpg{};
+        if (const int rc=nx_fan_lpg_observe(&lpg,ready)) return rc;
+        if (!ready()) return -EBUSY;
+        return pin.report(s,cap,{},lpg);
+    });
+    if (leased!=-ENOTSUP && leased!=-EBUSY) return leased;
+    if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+#endif
     const auto pin = nx_fan::sample<nx_tsens::Region>();
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     nx_fan::Lpg lpg{};

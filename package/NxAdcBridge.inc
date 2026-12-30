@@ -69,3 +69,33 @@ extern "C" int nx_scpq_before_claim(char *text,unsigned size,bool (*awake)(void)
         return nx_scpq::observe(arb,read,ready,nullptr);
     });
 }
+
+#if defined(NX729J_WCN) && NX729J_WCN
+// Same read allowlist as the standalone fan observer. Never change the
+// shared L16B request or configure the tachometer pin. A timeout must reach
+// the observer guard even if the lease is lost during the transaction.
+extern "C" int nx_fan_lpg_observe(nx_fan::Lpg *out,bool (*awake)(void)) {
+    if (!out || !awake) return -EINVAL;
+    using Lpg=nx_fan::Lpg;
+    *out={Lpg::Busy};
+    Lpg sample{};
+    const int rc=nx_monitor_call(awake,[&](const br_arbiter &arb,auto read,auto ready) {
+        bool lost=false;
+        auto guarded=[&](int apid,uint8_t reg,uint8_t *value) {
+            if (lost || !ready()) {lost=true; return 2;}
+            const int result=read(apid,reg,value);
+            if (!ready()) lost=true;
+            return result ? result : (lost ? 2 : 0);
+        };
+        if (!ready()) return -EBUSY;
+        sample=nx_fan::sampleLpg(arb,guarded);
+        if (lost || !ready()) return -EBUSY;
+        if (sample.state==Lpg::Ok) sample.route=nx_fan::sampleRoute(arb,guarded);
+        if (lost || !ready()) return -EBUSY;
+        if (sample.route.state==Lpg::Ok) sample.rail=nx_fan::sampleRail(arb,guarded);
+        return lost || !ready() ? -EBUSY : 0;
+    });
+    if (!rc) *out=sample;
+    return rc;
+}
+#endif

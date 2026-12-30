@@ -7,6 +7,8 @@
 #include "NxAdc.h"
 #include "NxBcl.h"
 #include "NxPmicAlarm.h"
+#define NX729J_WCN 1
+#include "NxFanSense.h"
 #include <errno.h>
 static unsigned profile=1, grants, maps, opened, drop, nxWcnStackStarted=1;
 static bool awake=true, dma=true, touch=true, grant=true;
@@ -58,8 +60,26 @@ static void release(Window &w) {
     if (w.map) {assert(maps && w.map==&regions[maps-1]); --maps;}
     w={};
 }
+static bool fan;
+static unsigned timeOut=0;
+static int fanRead(int id,uint8_t reg,uint8_t *out) {
+    // LPG3, PMGPIO9 and L16B in order, with independent identities.
+    constexpr uint8_t lpg[]={0x51,0x49,0x13,0x0c,0xa4,3,0x20,128,0,0xa4};
+    constexpr uint8_t cfg[]={0x51,0x49,0x10,0x12,1,0,5,0,0x82,1,0x80};
+    constexpr uint8_t rail[]={0x51,0x49,4,0x91,0x80,0x80,0xf0,0x0a,0x80,0x80};
+    constexpr uint8_t a[]={4,5,4,5,0x46,0x41,0x42,0x44,0x45,0x46};
+    constexpr uint8_t b[]={4,5,4,5,0x40,0x41,0x42,0x43,0x44,0x45,0x46};
+    constexpr uint8_t c[]={4,5,4,5,8,0x46,0x40,0x41,0x46,8};
+    const unsigned i=bus.calls++, j=i<20?i%10:i<42?(i-20)%11:(i-42)%10;
+    assert(awake && i<62 && id==(j<2?0:i<20?767:i<42?22:398));
+    assert(reg==(i<20?a:i<42?b:c)[j]);
+    *out=(i<20?lpg:i<42?cfg:rail)[j];
+    if (drop==bus.calls) awake=false;
+    return timeOut==bus.calls ? 1 : 0;
+}
 static int mockRead(volatile uint32_t *va,const br_arbiter *arb,int id,uint8_t reg,uint8_t *out) {
     assert(va==obs && arb->core==bus.core && arb->cnfg==bus.cfg && !arb->ee && maps==3);
+    if (fan) return fanRead(id,reg,out);
     assert(awake && bus.calls<total);
     const auto &r=pass[bus.calls++%count];
     assert(id==ids[r.page] && reg==r.reg);
@@ -103,4 +123,29 @@ int main() {
     profile=0;
     assert(sample()>0 && bus.calls==total && !grants && nxInputCache.value!=4001);
     assert(nx_charge_status(nullptr,sizeof line)==-EINVAL && !nxInputCache.value);
+    fan=true;
+    memset(bus.core+BR_APID_MAP/4,0,768*sizeof(uint32_t));
+    bus.core[BR_APID_MAP/4]=0x10100;
+    bus.core[BR_APID_MAP/4+767]=0x1eb00;
+    bus.core[BR_APID_MAP/4+22]=0x19000;
+    bus.core[BR_APID_MAP/4+398]=0x1d000;
+    using L=nx_fan::Lpg;
+    L result{};
+    assert(nx_fan_lpg_observe(nullptr,readyForLease)==-EINVAL);
+    assert(nx_fan_lpg_observe(&result,nullptr)==-EINVAL);
+    const auto readFan=[&](unsigned lose) {
+        awake=true; opened=bus.calls=0; drop=lose;
+        const int rc=nx_fan_lpg_observe(&result,readyForLease);
+        assert(!maps && opened==3 && !nxInputCache.value);
+        return rc;
+    };
+    assert(!readFan(0) && bus.calls==62 && result.state==L::Ok &&
+           result.route.state==L::Ok && result.rail.state==L::Ok && result.rail.requestMv==2800);
+    for (unsigned n=1;n<=62;++n) {
+        assert(readFan(n)==-EBUSY && bus.calls==n && result.state==L::Busy);
+        assert(result.rail.state==L::Absent && !result.rail.requestMv && !result.kind);
+    }
+    timeOut=12;
+    assert(readFan(12)==-EBUSY && bus.calls==12);
+    assert(!readFan(0) && !bus.calls && result.state==L::Busy);
 }
