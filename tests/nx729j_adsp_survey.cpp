@@ -209,15 +209,15 @@ void sheng_qrtr_start() { assert(online && gClientLock); ++routers; }
 void (*sheng_battery_probe)() = [] { assert(online && routers); };
 QcomRscLayout gLayout;
 QcomRpmhResource gLcx, gLmx;
-bool nxBlocked() { return false; }
+static bool blocked;
+bool nxBlocked() { return blocked; }
 bool nxDoorbellsAvailable() { return true; }
 void nxStop() { abort(); }
 struct Image;
 QcomSmp2p gP2p;
 QcomQmp gQmp;
 int gStopEntry;
-uint32_t gSlave;
-unsigned inject, copies, resets;
+unsigned inject, copies, resets, wakes, handovers, crashes;
 volatile uint32_t *remoteValue;
 bool PE_parse_boot_argn(const char *arg, char *, size_t) { assert(!strcmp(arg, "adsp-fw")); return false; }
 void note(const char *, const char *) { abort(); }
@@ -230,6 +230,12 @@ bool attachIrqs() {
 }
 int sendLoadState() { assert(inject); return 0; }
 int vote(uint32_t cx, uint32_t mx) {
+    if (!cx && !mx) {
+        assert(inject == 13 || inject == 14);
+        ++handovers;
+        if (inject==14) blocked=true;
+        return 0;
+    }
     assert(inject && cx == 2 && mx == 3);
     if (inject == 1) *remoteValue = kHandover;
     return 0;
@@ -251,19 +257,14 @@ bool scm(unsigned command, unsigned, unsigned pas, unsigned, unsigned) {
     return true;
 }
 bool scmOk(bool ok) { return ok; }
-template<class F> bool waitUntil(uint32_t ms, F done) {
-    assert(ms == 5000 && !done() && nxWatchdog.state() == nx_adsp::Watchdog::AwaitReady);
-    if (inject == 6) assert(nxWatchdog.edge() && done());
-    gSlave = kReady;
-    return done();
-}
-void absolutetime_to_nanoseconds(uint64_t in, uint64_t *out) { *out = in; }
-void readCrashReason() { abort(); }
+void absolutetime_to_nanoseconds(uint64_t in, uint64_t *out) { *out = inject >= 6 ? in*1000000 : in; }
+void readCrashReason() { ++crashes; }
+void nxBatteryInterrupted() {}
 bool startGlink() { abort(); }
 struct { unsigned pollMs() const { abort(); } } gNxBattery;
 bool pendingClients() { abort(); }
-unsigned waitEvents(unsigned) { abort(); }
-void service(unsigned) { abort(); }
+unsigned waitEvents(unsigned);
+void service(unsigned);
 bool allowAlloc, locked;
 bool lockSmem() { assert(allowAlloc && !locked); return locked = true; }
 void unlockSmem() { assert(locked); locked = false; }
@@ -323,6 +324,36 @@ int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
 }
 void sheng_fw_close(void *) { assert(mode == 2 ? opens > closes : opens == closes + 1); ++closes; }
 #include "NxSurvey.inc"
+
+// Actual startup loop and SMP2P parser. Only time and the inbound
+// doorbells are simulated. An unrelated AOP event is not a DSP IRQ.
+unsigned waitEvents(unsigned ms) {
+    assert(ms && inject>=6 && ++wakes<=4 && nxWatchdog.state()==nx_adsp::Watchdog::AwaitReady);
+    if (inject==6) { assert(nxWatchdog.edge()); return 32; }
+    if (inject==7 || inject==13 || inject==14) {
+        *remoteValue = kReady | (inject==7 ? 0 : kHandover);
+        return kEvSmp2p;
+    }
+    if (wakes==1 && inject!=9) return kEvSmp2p;
+    *remoteValue=kReady;
+    if (inject==10) remoteValue[-9]=0; // bad magic after the notice
+    if (inject==11) *remoteValue|=kFatal;
+    if (inject==12 && wakes==2) { assert(nxWatchdog.edge()); return 32; }
+    if (inject==15) {
+        remoteValue[-6]=0x20010;
+        for (unsigned i=0;i<5;++i) remoteValue[i+1]=remoteValue[int(i)-4];
+        remoteValue[-4]=0; // slave-kernel moved from slot 0 to 1
+    }
+    if (inject==16 && wakes==2) { remoteValue[-9]=0; return kEvSmp2p; }
+    if (inject==16) remoteValue[-9]=QCOM_SMP2P_MAGIC;
+    if (inject==17 && wakes==2) blocked=true;
+    now+=ms;
+    return 0;
+}
+void service(unsigned bits) {
+    if (nxBlocked()) { fail(StDoorbells,-16); return; }
+    assert(!nxClientEvents(bits));
+}
 
 constexpr unsigned toc = (kSmemSize - 4096) / 4;
 constexpr unsigned part = 4096 / 4;
@@ -617,14 +648,16 @@ void activeChecks() {
 void delayedDoorbells() {
     // Simulate READY/HANDOVER arriving while no event callback can run.
     // A stale gSlave==0 must never authorize the following PAS reset.
-    for (inject = 1; inject <= 7; ++inject) {
+    for (inject = 1; inject <= 17; ++inject) {
         checkFixture();
         activeDatabase();
         memset(native_adsp_stats, 0, sizeof native_adsp_stats);
         mode = 2;
         gP2p = {};
         gSlave = 0;
-        opens = closes = copies = resets = 0;
+        opens = closes = copies = resets = wakes = handovers = crashes = 0;
+        blocked = gHandedOver = nxSmp2pPaused = nxClientPending = false;
+        now=0;
         native_adsp_stats[3] = -1;
         remoteValue = &smem[part + 12 + 9];
         *remoteValue = 0;
@@ -632,8 +665,22 @@ void delayedDoorbells() {
         aoss[5] = aoss[10] = aoss[11] = aoss[12] = 0xffff;
         aoss[13] = 0x100; aoss[14] = 0x40;
         allowAlloc = true;
-        assert(start() == (inject == 7));
+        const bool ok=inject==7 || inject==8 || inject==13;
+        assert(start()==ok);
         allowAlloc = false;
+        if (inject>=8) {
+            assert(copies==2 && resets==2 && nxWatchdog.allowClients()==ok);
+            assert(handovers==unsigned(inject==13 || inject==14));
+            if (ok) assert(native_adsp_stats[0]==StReady && now<5000 && !crashes);
+            else if (inject==12) assert(native_adsp_stats[0]==-StDoorbells && nxWatchdog.tripped());
+            else if (inject==14 || inject==17) assert(native_adsp_stats[0]==-StDoorbells && native_adsp_stats[1]==-16);
+            else if (inject==11) assert(native_adsp_stats[0]==-StReady && native_adsp_stats[1]==-5 && crashes);
+            else assert(native_adsp_stats[0]==-StReady && native_adsp_stats[1]==-60 && now>=5000 && now<=5001);
+            if (inject==9) assert(wakes==1 && !gP2p.negotiated);
+            if (inject==16) assert(nxSmp2pPaused && !gSlave);
+            release(gDtbImage); release(gAdspImage);
+            continue;
+        }
         if (inject >= 4) {
             assert(copies == 2 && resets == (inject == 5 ? 1u : 2u));
             assert(nxWatchdog.tripped() == (inject == 4 || inject == 6));
@@ -649,6 +696,7 @@ void delayedDoorbells() {
         release(gDtbImage); release(gAdspImage);
     }
     inject = 0;
+    blocked = nxSmp2pPaused = false;
     gSlave = 0;
     // Absence is distinct from a malformed or truncated inherited item.
     for (unsigned fault = 0; fault < 11; ++fault) {

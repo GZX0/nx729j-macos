@@ -1027,15 +1027,58 @@ void service(uint32_t bits) {
     serviceGlink();
 }
 // Runs events until done() holds or ms pass; returns done().
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// A notification may be serviced before READY is visible in the
+// already negotiated slave-kernel slot. Only follow up that notification.
+// Do not negotiate a new peer or resume a suspended session on a timer.
+bool nxAwaitingSignal() {
+    return native_adsp_stats[0] == StStarted && !nxSmp2pPaused && !nxBlocked() &&
+           nxWatchdog.state() == nx_adsp::Watchdog::AwaitReady && nxAuditAwake() &&
+           gP2p.in && gP2p.negotiated && gP2p.seen_entries && !(gSlave & (kReady | kFatal));
+}
+void nxRecheckReady() {
+    uint32_t prior = 0;
+    for (unsigned pass=0; pass<2; ++pass) {
+        if (!nxAwaitingSignal() ||
+            reinterpret_cast<volatile uint32_t *>(item(kItemIn, nullptr)) != gP2p.in ||
+            qcom_smp2p_check_in(gP2p.in, 0, kRemotePid)) return;
+        const int index = qcom_smp2p_find_in(&gP2p, "slave-kernel");
+        if (index < 0 || gP2p.seen_entries != (1u << index)) return;
+        const uint32_t value = qcom_smp2p_in_value(&gP2p, index);
+        if (!(value & (kReady | kFatal)) || (pass && value != prior)) return;
+        prior = value;
+    }
+    if (nxAwaitingSignal()) serviceSmp2p();
+}
+#endif
 template <typename F> bool waitUntil(uint32_t ms, F done) {
     uint64_t deadline;
     clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    bool followUp = false, used = false;
+#endif
     while (!done()) {
         const uint64_t now = mach_absolute_time();
         if (now >= deadline) return done();
         uint64_t left = 0;
         absolutetime_to_nanoseconds(deadline - now, &left);
-        service(waitEvents((uint32_t)(left / 1000000) + 1));
+        uint32_t interval = (uint32_t)(left / 1000000) + 1;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        // One short wait within the existing 5 s window. A second
+        // real notification takes precedence over a delayed read.
+        if (followUp && interval > 5) interval = 5;
+        const uint32_t bits = waitEvents(interval);
+        service(bits);
+        if (followUp) {
+            followUp = false;
+            if (!(bits & (kEvSmp2p | kEvGlink)) && !done() && mach_absolute_time() < deadline)
+                nxRecheckReady();
+        } else if (!used && (bits & kEvSmp2p) && nxAwaitingSignal()) {
+            used = followUp = true;
+        }
+#else
+        service(waitEvents(interval));
+#endif
     }
     return true;
 }
@@ -1435,7 +1478,7 @@ bool start() {
     // Otherwise rollback could drop the rails beneath a running image.
     if (!nxWatchdog.started()) {fail(StStarted, -EIO); return false;}
     const bool ready = waitUntil(5000, [] {
-        return nxWatchdog.tripped() || (gSlave & (kReady | kFatal)) != 0 || native_adsp_stats[0] < 0;
+        return nxWatchdog.tripped() || nxBlocked() || (gSlave & (kReady | kFatal)) != 0 || native_adsp_stats[0] < 0;
     });
 #else
     const bool ready = waitUntil(5000, [] {return (gSlave & (kReady | kFatal)) != 0;});
@@ -1445,6 +1488,7 @@ bool start() {
     native_adsp_stats[8] = (int32_t)(ns / 1000000);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (native_adsp_stats[0] < 0 || !nxWatchdogOK()) return false;
+    if (nxBlocked()) {fail(StDoorbells, -16); return false;}
 #endif
     if (!ready || (gSlave & kFatal)) {
         readCrashReason();
@@ -1462,6 +1506,7 @@ bool start() {
 bool startGlink() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (!nxWatchdogOK() || !nxWatchdog.allowClients()) return false;
+    if (nxBlocked()) {fail(StDoorbells, -16); return false;}
     volatile uint8_t *desc = nullptr, *txf = nullptr;
     uint32_t size = 0;
     int rc = nxOutputItem(kItemGlinkDesc, 32, desc);

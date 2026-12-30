@@ -91,6 +91,8 @@ class Adsp(unittest.TestCase):
                 block("// ---- NX729J watchdog route", "\n#endif"), encoding="utf-8")
             parts = (block("uint64_t nxBatteryClock() {", "void nxBatteryStopped()"),
                      block("int allocItem(", "void readCrashReason("),
+                     block("// ---- events ----", "void applyClients();"),
+                     block("// Runs events until", "// ---- client glue"),
                      block("int survey()", "void service(uint32_t bits);"),
                      block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
                      block("struct Image {", "// init_image with the metadata"),
