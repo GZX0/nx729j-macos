@@ -400,9 +400,12 @@ struct Integration : Registry {
         assert(!qcom_glink_send(&remote, pmic, packet, sizeof packet));
         if (drain) pump();
     }
-    void complete() {
+    void replyRound() {
         property(4, 5099); property(0, 1, true); property(0, 3);
         property(7, 3980000); property(9, -120000); property(12, 2325);
+    }
+    void complete() {
+        replyRound();
         assert(live.report.phase == Sample::Complete);
         auto r = Reading::capture(live.report);
         assert(r.publishable() && r.usb && !r.charging() && r.percent == 51);
@@ -1449,7 +1452,7 @@ static void inputs() {
 static void revokedWindow() {
     mode=3;
     nxBatteryLock=&guard;
-    for (unsigned kind=0;kind<3;++kind) {
+    for (unsigned kind=0;kind<3;++kind) for (unsigned pan=0;pan<2;++pan) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPowerView={};
@@ -1468,7 +1471,8 @@ static void revokedWindow() {
         };
         assert(!request());
         const uint8_t msg[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
-        assert(!qcom_glink_send(&s.remote,s.pmic,msg,sizeof msg));
+        const uint8_t detach[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff};
+        assert(!qcom_glink_send(&s.remote,s.pmic,pan ? detach : msg,pan ? sizeof detach : sizeof msg));
         pump();
         assert(!nxBatteryReading.publishable() && !nxPortWindow(tick));
         assert(!s.connectorPackets && !s.inputs && !s.powerReads && !guard.held);
@@ -1493,7 +1497,12 @@ static void insertions() {
         nxBatteryReading={};
         nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
         nxPanPending=nxPortPending=nxInputPending=false;
-        auto pump=[&]() { s.pump(); nxPortService(); s.pump(); };
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
         auto remote=[&](const uint8_t *data,unsigned n) {
             assert(!qcom_glink_send(&s.remote,s.pmic,data,n));
             pump();
@@ -1551,6 +1560,8 @@ static void insertions() {
             const uint32_t bits[]={1u<<19,1u<<14,1u<<11,1u<<8,1u<<7,1u<<15};
             query(host^bits[fault-9]);
             assert(nx_ucsi_connection(&gen,&value) && value==(host^bits[fault-9]));
+            // A CAM-only change is not evidence of a supply transition.
+            assert(Reading::capture(s.live.report).publishable()==(fault==12));
         } else if (fault==15) {
             assert(!nx_ucsi_submit());
             assert(!nx_ucsi_connection(&gen,&value) && !gen && !value);
@@ -1577,6 +1588,10 @@ static void insertions() {
                nxAltReading.orientation==2 && !nxAltReading.mux && !nxAltReading.pin &&
                !nxAltReading.hpd && !nxAltReading.irq && !nxAltReading.svid);
         assert(s.acks==1 && nxPanView.confirmed==1 && nxPanView.notices==1);
+        if (fault!=12) {
+            assert(!nxBatteryReading.publishable() && nx_ucsi_submit()==-EAGAIN);
+            tick=Sample::refreshMs; pump(); s.complete(); pump();
+        }
         query(host); // a new GET alone cannot revive an old HPD
         check("alt=invalid");
         dp[13]=0; remote(dp,32);
@@ -1588,8 +1603,8 @@ static void insertions() {
             assert(s.acks==2 && nxAltReading.events==2);
             check("aux_target=normal gate=hpd");
         }
-        tick=Sample::refreshMs; pump(); s.complete(); pump();
-        assert(s.gets==12 && s.enables==1 && !s.inputs && !guard.held);
+        tick=nxBatteryReading.sampledMs+Sample::refreshMs; pump(); s.complete(); pump();
+        assert(s.gets==(fault==12 ? 12u : 18u) && s.enables==1 && !s.inputs && !guard.held);
     }
     nxBatteryLock=nullptr; fixture=nullptr; mode=0;
     nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
@@ -1686,10 +1701,13 @@ static void subscriptions() {
         remote(dp,sizeof dp);
         assert(s.acks==3 && !s.inputs && !s.connectorPackets);
         remote(ack,16);
-        s.complete();
+        s.replyRound(); // NO_CONN arrived after the capacity request.
         pump();
+        assert(s.live.report.phase==Sample::Waiting && !Reading::capture(s.live.report).publishable());
         assert(s.gets==12 && s.enables==1 && s.acks==3);
         check("pan=listening wait=0 notices=3 confirmed=3 err=0");
+        tick+=Sample::refreshMs; pump(); s.complete(); pump();
+        assert(s.gets==18 && s.enables==1 && s.acks==3);
     }
     mode=0; nxBatteryLock=nullptr; fixture=nullptr;
     nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
@@ -1886,26 +1904,45 @@ void withdrawn(const Integration &s) {
 void supplyTransitionTests() {
     constexpr uint8_t ids[]={4,0,0,7,9,12};
     constexpr int values[]={5100,1,2,8840000,-188000,2350};
-    for (unsigned event=0;event<5;++event) for (unsigned slot=0;slot<=7;++slot) {
+    enum Event : unsigned { Usb, ShortUsb, Ucsi, ShortUcsi, BatteryOnly,
+                            Detach, ShortPan, BadMux, OtherPort, Hpd, Flip, Reattach, Count };
+    for (unsigned event=0;event<Count;++event) for (unsigned slot=0;slot<=7;++slot) {
         Integration s(2);
+        uint8_t pan[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff,0,1,3};
+        pan[20]=0x44;
+        if (event==Reattach || event==Hpd || event==Flip) {
+            // Establish the previous port state before the first GET.
+            if (event==Reattach) pan[14]=0;
+            assert(!qcom_glink_send(&s.remote,s.pmic,pan,sizeof pan));
+            s.pump();
+            assert(s.live.altMode().events==1);
+            pan[14]=3;
+        }
         s.notify(initialUp);
         s.complete();
-        tick=Sample::refreshMs;
+        tick+=Sample::refreshMs;
         s.pump();
         auto changed=[&]() {
             uint8_t msg[24]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
             unsigned n=16;
-            if (event==1) n=12;
-            if (event==2 || event==3) {
-                msg[0]=0x0b; msg[8]=0x13; n=event==2 ? 24 : 23;
+            if (event==ShortUsb) n=12;
+            if (event==Ucsi || event==ShortUcsi) {
+                msg[0]=0x0b; msg[8]=0x13; n=event==Ucsi ? 24 : 23;
             }
-            if (event==4) msg[12]=0x30; // battery-only update, no USB transition
-            assert(!qcom_glink_send(&s.remote,s.pmic,msg,n));
+            if (event==BatteryOnly) msg[12]=0x30;
+            if (event>=Detach) {
+                if (event==Detach || event==OtherPort) pan[14]=0;
+                if (event==OtherPort) pan[12]=1;
+                if (event==BadMux) pan[14]=5;
+                if (event==Hpd) pan[20]=0xc4;
+                if (event==Flip) pan[13]=0;
+                assert(!qcom_glink_send(&s.remote,s.pmic,pan,event==ShortPan ? 31 : 32));
+            } else assert(!qcom_glink_send(&s.remote,s.pmic,msg,n));
             s.pump();
         };
         auto check=[&]() {
             const auto r=Reading::capture(s.live.report);
-            if (event==4) { assert(r.publishable()); return; }
+            if (event==BatteryOnly || event==OtherPort || event==Hpd) { assert(r.publishable()); return; }
             assert(!r.publishable() && r.percent==-1 && r.usb==-1 && r.status==-1);
             assert(r.uv==INT32_MIN && r.ua==INT32_MIN && r.deciC==INT32_MIN);
         };

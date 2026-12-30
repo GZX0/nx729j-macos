@@ -89,7 +89,8 @@ class Adsp(unittest.TestCase):
             # synthetic mappings and the production SMEM/SMP2P parsers.
             (Path(folder) / "NxWatchdogRoute.inc").write_text(
                 block("// ---- NX729J watchdog route", "\n#endif"), encoding="utf-8")
-            parts = (block("int allocItem(", "void readCrashReason("),
+            parts = (block("uint64_t nxBatteryClock() {", "void nxBatteryStopped()"),
+                     block("int allocItem(", "void readCrashReason("),
                      block("int survey()", "void service(uint32_t bits);"),
                      block("bool readCmdDb(", "QcomRpmhResource gLcx,"),
                      block("struct Image {", "// init_image with the metadata"),

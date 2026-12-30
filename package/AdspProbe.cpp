@@ -186,8 +186,10 @@ void nxStoreBattery(const nx_battery::Reading &value) {
     IOLockUnlock(lock);
 }
 uint64_t nxBatteryClock() {
+    // A synchronized PMIC reading and its USB/SSC deadlines age while
+    // suspended too. Use one time base for the worker and all readers.
     uint64_t ns = 0;
-    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    absolutetime_to_nanoseconds(mach_continuous_time(), &ns);
     return ns / 1000000;
 }
 void nxBatteryStopped() { nxStoreBattery({nx_battery::Sample::Stopped}); }

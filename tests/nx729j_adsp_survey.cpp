@@ -11,6 +11,7 @@
 #include "NxAdspRequests.h"
 #include "NxIoPlan.h"
 #include "NxAdspAudit.h"
+#include "NxBatteryState.h"
 #include "NxSocInfo.h"
 #include "NxPdc3.h"
 #include "NxWcnRails.h"
@@ -274,6 +275,8 @@ uint64_t now, delayOnRead;
 bool noMemory, missingDtb, failHash;
 constexpr int kMillisecondScale = 1000000;
 uint64_t mach_absolute_time() { return now; }
+uint64_t sleptNs;
+uint64_t mach_continuous_time() { return now + sleptNs; }
 void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = now + ms; }
 void IOSleep(unsigned ms) {
     assert(mode == 3 || (mode == 2 && ms == 100));
@@ -1116,6 +1119,15 @@ static void onlineProfile() {
 }
 
 int main() {
+    // The absolute clock can pause across sleep. A stale pre-suspend
+    // PMIC reading must expire even if the worker did not run.
+    using Battery=nx_battery::Reading;
+    const Battery reading{6,51,1,2,8840000,-188000,235,nxBatteryClock()};
+    sleptNs=(Battery::maxAgeMs-1)*1000000;
+    assert(reading.fresh(nxBatteryClock(),Battery::maxAgeMs).publishable());
+    sleptNs+=1000000;
+    assert(!reading.fresh(nxBatteryClock(),Battery::maxAgeMs).publishable() && !mach_absolute_time());
+    sleptNs=0;
     fixture();
     activeProfile();
     onlineProfile();

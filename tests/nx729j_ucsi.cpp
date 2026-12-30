@@ -62,17 +62,32 @@ struct Fixture {
 };
 }
 int main() {
+    // An unplug conflicts with an online PMIC reading. A stable empty
+    // connector or a phone supplying its own hub is not a contradiction.
+    View port{};
+    port.phase=View::Ready;
+    assert(port.invalidatesSupply(1) && !port.invalidatesSupply(0));
+    for (unsigned i=0;i<16;++i) {
+        port.status=(1u<<19)|(1u<<i);
+        const bool affectsPower=i==1 || i==2 || i==6 || i==7 || i==9 ||
+                                i==11 || i==12 || i==14 || i==15;
+        assert(port.invalidatesSupply(1)==affectsPower && port.invalidatesSupply(0)==affectsPower);
+    }
+    port.status=(1u<<19)|(1u<<20);
+    assert(!port.invalidatesSupply(0));
     for(auto version=0x110u;version<=0x120u;version+=0x10) {
         unsigned size=version==0x110 ? 9 : 11;
         Fixture s(version);
         s.get();
         s.read(1u<<28); s.tick(0); s.now+=50; s.tick(1);
         s.read(complete | (size<<8)); s.verify();
-        assert(!s.q.view.fresh(s.now));
+        assert(!s.q.view.fresh(s.now) && !s.q.view.invalidatesSupply(1));
         s.read(ack);
+        assert(s.q.view.invalidatesSupply(1) && !s.q.view.invalidatesSupply(0));
         assert(s.q.view.status==0x40000000 && s.q.view.fresh(s.now) &&
                !s.q.view.fresh(s.now-21) && !s.q.view.fresh(s.now+View::validMs));
         s.notify(); assert(s.q.view.phase==View::Expired && !s.q.view.status);
+        assert(!s.q.view.invalidatesSupply(1));
         assert(s.q.start(s.now) && s.q.view.generation==2);
         for(unsigned i=0;i<=16;++i) {
             if (i==size) continue;

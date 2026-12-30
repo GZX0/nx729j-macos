@@ -147,8 +147,12 @@ private:
             Notice bell{};
             if (self.connector.receive(data, length, now, &bell)) {
                 const auto &port = self.connector.view;
-                if (bell==Notice::External || bell==Notice::Malformed) self.changed=true;
-                if (bell!=Notice::None) {
+                // A GET can confirm a disconnect without a separate
+                // notification. Only use the final, ACK-verified status.
+                const bool stale=bell==Notice::External || bell==Notice::Malformed ||
+                                 port.invalidatesSupply(self.online);
+                if (stale) self.changed=true;
+                if (stale || bell!=Notice::None) {
                     self.input.invalidate();
                     self.power.invalidate();
                 }
@@ -180,8 +184,18 @@ private:
                 self.input.invalidate();
                 self.power.invalidate();
                 self.connector.cableChanged();
-                if (self.alt.observe(data, length, now)) self.pan.observed(now);
-                else {
+                const auto previous=self.alt;
+                if (self.alt.observe(data, length, now)) {
+                    // A port-0 PAN can be the first or only indication of
+                    // a detach. HPD and DP lane changes alone say nothing
+                    // about the power source. Do not disturb the ACK debt.
+                    if (!self.alt.mux || self.alt.problem!=Alt::None ||
+                        (previous.events && previous.problem==Alt::None &&
+                         (!previous.mux || previous.orientation!=self.alt.orientation)))
+                        self.changed=true;
+                    self.pan.observed(now);
+                } else {
+                    self.changed=true;
                     self.alt.withdraw(Alt::Frame);
                     self.pan.malformed();
                 }

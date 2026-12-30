@@ -25,6 +25,14 @@ struct View {
         return (word & (1u<<19)) && !(word & changed);
     }
     bool sameAttachment() const { return sameAttachment(status); }
+    // UCSI 1.x GET_CONNECTOR_STATUS (Linux 6.18 ucsi.h). A partner
+    // can be attached without supplying us. Only withdraw an old PMIC
+    // sample, never synthesize USB_ONLINE from the UCSI data role.
+    bool invalidatesSupply(int online) const {
+        constexpr uint32_t changes=(1u<<1)|(1u<<2)|(1u<<6)|(1u<<7)|(1u<<9)|
+                                   (1u<<11)|(1u<<12)|(1u<<14)|(1u<<15);
+        return phase==Ready && ((status & changes) || (online==1 && !(status & (1u<<19))));
+    }
     const char *name(uint64_t now) const {
         switch (phase) {
             case Idle: return "idle";
