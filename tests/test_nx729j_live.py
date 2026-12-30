@@ -655,7 +655,7 @@ class HardwareReports(unittest.TestCase):
 
     def test_ipcc_standalone_cache_only(self):
         self.assertNotIn("nxipcc_claim", live["HARDWARE_QUERIES"]["snapshot"])
-        for state, name in enumerate(("idle", "claiming", "reserved_masked", "failed_masked")):
+        for state, name in enumerate(("idle", "claiming", "reserved_masked", "quarantined")):
             self.check_cache("ipcc", "/usr/sbin/sysctl -n kern.nxipcc_claim", str(state).encode(),
                              f"ipcc_claim={state} state={name}")
         for bad in (b"", b"4", b"-1", b"01", b" 2", b"2 ", b"2\r\n", b"2\n\n", b"2\nprivate",

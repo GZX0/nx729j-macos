@@ -1136,11 +1136,12 @@ static void standaloneMailbox() {
         if (fault==10) mailboxChange=12;
         assert(nx_ipcc_claim(1)<0 && !nxAuditBusy && !nxIpccPrimed());
         assert(configWrites==unsigned(fault>=9));
-        if (fault<7) {
+        if (fault<6) {
             assert(!gIpcc.va && !nxIpccAttached && !nx_ipcc_claim(0) && nx_battery_request(0)==1);
             assert(maps==releases+unsigned(failAt!=0));
         } else {
-            assert(gIpcc.va && nxIpccAttached && nx_ipcc_claim(0)==3 && nx_battery_request(0)==4);
+            assert(bool(gIpcc.va)==(fault!=6) && nxIpccAttached==(fault!=6));
+            assert(maps==releases+unsigned(fault!=6) && nx_ipcc_claim(0)==3 && nx_battery_request(0)==4);
             assert(nx_ipcc_claim(1)==-EBUSY && nx_battery_request(1)==-EALREADY);
         }
     }

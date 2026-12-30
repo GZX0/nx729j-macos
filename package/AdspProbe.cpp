@@ -2069,8 +2069,9 @@ static unsigned nxOnlineState;
 // A separate administrator action can prepare the APSS mailbox with DSP
 // off, even if PDC6 is not yet usable. Do not enable the GIC line, access
 // RECV_ID, change RX masks, ring a peer or take the Wi-Fi power handoff.
-// After registration, keep the mapping and the exclusive reservation even
-// on failure. A failed postcondition is terminal until reboot.
+// Once reservation starts, GIC configuration may already have changed.
+// A failed registration or postcondition is terminal until reboot. Retain
+// the mapping for the callback only if registration actually succeeded.
 extern "C" int nx_ipcc_claim(int request) {
     if (!request) return int(__atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE));
     if (request != 1) return -EINVAL;
@@ -2084,8 +2085,9 @@ extern "C" int nx_ipcc_claim(int request) {
     if (!__atomic_compare_exchange_n(&nxOnlineState, &armed, 2u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
         return -EBUSY;
     __atomic_store_n(&nxIpccTrial, 1u, __ATOMIC_RELEASE);
-    auto finish = [](int rc) {
-        const bool quarantine = rc && nxIpccAttached;
+    bool attempted = false;
+    auto finish = [&](int rc) {
+        const bool quarantine = rc && attempted;
         if (rc && !nxIpccAttached) unmap(gIpcc);
         __atomic_store_n(&nxIpccTrial, rc ? (quarantine ? 3u : 0u) : 2u, __ATOMIC_RELEASE);
         __atomic_store_n(&nxOnlineState, quarantine ? 4u : 1u, __ATOMIC_RELEASE);
@@ -2102,6 +2104,7 @@ extern "C" int nx_ipcc_claim(int request) {
     uint32_t mode;
     if (!ready() || !nxIpccStable(mode) || mode != cfg ||
         !nxScanIrqs(check, ready) || !before.same(check)) return finish(-EBUSY);
+    attempted = true;
     if (const int rc = armcpu_nx_adsp_reserve(32 + kSpiIpcc, ipccIrq)) return finish(rc);
     nxIpccAttached = true;
     auto held = [&](uint32_t expected) {

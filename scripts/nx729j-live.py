@@ -1148,7 +1148,7 @@ def hardware_report(data, mode):
         if not re.fullmatch(rb"[0-3]\n?", data):
             raise ValueError("Unexpected IPCC claim state. Raw output withheld.")
         state = int(data)
-        names = ("idle", "claiming", "reserved_masked", "failed_masked")
+        names = ("idle", "claiming", "reserved_masked", "quarantined")
         return f"ipcc_claim={state} state={names[state]}"
     if mode == "pdc-parent":
         if not re.fullmatch(rb"[0-4]\n?", data):
