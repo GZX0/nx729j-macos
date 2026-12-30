@@ -60,6 +60,7 @@ struct Query {
         since = last = next = now;
         step = Check;
         priorCci = 0;
+        noticeCc = unknownCc;
         changed = false;
         return true;
     }
@@ -122,13 +123,11 @@ struct Query {
         if (notice) *notice = Notice::None;
         if (!p || n < 4 || word(p) != owner) return false;
         if (n >= 12 && word(p+8) == 0x13) {
-            // ucsi_glink.c: ucsi_notify_ind_msg, UC_NOTIFY_RECEIVER_UCSI.
-            // A queued GET or ACK can ring before the WRITE_BUF response.
-            // Only accept those bells with a subsequent CCI read still
-            // to come. The last in-flight read may predate a new notice.
-            const bool valid = n==24 && word(p+4)==2 && !word(p+16);
-            const bool ours = active(now) && valid && (step==WaitGet || step==Read ||
-                              step==WaitRead || step==WaitAck || step==Verify);
+            // A17 ucsi_glink.ko, ucsi_callback and cc_orientation_show:
+            // offset 12 is CCI, 16 is Nubia's 0/CC1/CC2, not a receiver ID.
+            // Only READ_BUF supplies the status and verifies our ACK.
+            const bool valid = n==24 && word(p+4)==2 && word(p+16)<=2;
+            const bool ours = active(now) && valid && commandNotice(word(p+12),word(p+16));
             if (notice) *notice = !valid ? Notice::Malformed : ours ? Notice::Command : Notice::External;
             if (!ours) cableChanged();
             return true;
@@ -146,9 +145,7 @@ struct Query {
         const uint32_t version = word(p+12) & 0xffffu, cci = word(p+16);
         if ((version != 0x110 && version != 0x120) ||
             (step != WaitCheck && version != view.version)) { stop(Version); return true; }
-        constexpr uint32_t ack = 1u<<29, complete = 1u<<31;
-        // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
-        const unsigned bytes = version == 0x120 ? 11 : 9;
+        const unsigned bytes = statusBytes(version);
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
@@ -188,8 +185,31 @@ private:
     Step step = Check;
     uint64_t since = 0, last = 0, next = 0;
     uint32_t priorCci = 0;
+    static constexpr uint32_t ack = 1u<<29, complete = 1u<<31;
+    static constexpr uint8_t unknownCc = 0xff;
+    uint8_t noticeCc = unknownCc;
     uint8_t candidate[11]{};
     bool changed = false;
+    static constexpr unsigned statusBytes(unsigned version) {
+        // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
+        return version == 0x120 ? 11 : 9;
+    }
+    bool commandNotice(uint32_t cci, uint32_t cc) {
+        // A bell can beat WRITE_BUF. The last in-flight verification read
+        // can predate a new notice, so never consume a bell in WaitVerify.
+        const bool get = step==WaitGet || step==Read || step==WaitRead;
+        const bool confirm = step==WaitAck || step==Verify;
+        if (!get && !confirm) return false;
+        // Keep legacy empty doorbells. A17 reports completion bits and may
+        // include the GET length. Any simultaneous connector indication,
+        // error, or wrong command phase invalidates the cable snapshot.
+        if (!cci) return !cc;
+        if (get ? (cci!=complete && cci!=(complete | (statusBytes(view.version)<<8))) : cci!=ack)
+            return false;
+        if (noticeCc!=unknownCc && noticeCc!=cc) return false;
+        noticeCc=uint8_t(cc);
+        return true;
+    }
     static uint32_t word(const uint8_t *p) {
         return uint32_t(p[0]) | uint32_t(p[1])<<8 | uint32_t(p[2])<<16 | uint32_t(p[3])<<24;
     }

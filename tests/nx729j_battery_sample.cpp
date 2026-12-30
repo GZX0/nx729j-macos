@@ -1503,7 +1503,7 @@ static void revokedWindow() {
 static void insertions() {
     mode=3;
     nxBatteryLock=&guard;
-    for (unsigned fault=0;fault<19;++fault) {
+    for (unsigned fault=0;fault<24;++fault) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={};
@@ -1528,16 +1528,33 @@ static void insertions() {
             const unsigned before=s.connectorPackets;
             uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
             uint8_t sent[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+            // A17 command notifications carry CCI in word 3 and the
+            // cable orientation in word 4. Exercise both sides and none.
+            auto ring=[&](uint32_t cci,unsigned cc) {
+                uint8_t msg[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
+                for (unsigned i=0;i<4;++i) msg[12+i]=uint8_t(cci>>(8*i));
+                msg[16]=uint8_t(cc);
+                remote(msg,24);
+            };
+            const unsigned cc=fault%3;
+            constexpr uint32_t done=0x80000900, confirmed=0x20000000;
             assert(!nx_ucsi_submit()); pump();
             remote(read,64);
-            remote(bell,24); remote(sent,16);
+            if (disturb==4) ring(done|2,cc); // completion plus connector 1
+            else if (disturb==5) ring(confirmed,cc); // ACK in GET phase
+            else if (disturb==8) ring(done,3);
+            else ring(done,cc);
+            remote(sent,16);
             if (disturb==1) remote(usb,16);
             if (disturb==2) remote(bell,23);
             tick+=20; pump();
             read[17]=9; read[19]=0x80;
             for(unsigned i=0;i<4;++i) read[28+i]=uint8_t(status>>(8*i));
             remote(read,64);
-            remote(sent,16); remote(bell,24);
+            remote(sent,16);
+            if (disturb==6) ring(done,cc); // GET in ACK phase
+            else if (disturb==7) ring(confirmed,cc==1 ? 2 : 1);
+            else ring(confirmed,cc);
             tick+=20; pump();
             if (disturb==3) remote(bell,24);
             read[17]=0; read[19]=0x20;
@@ -1554,6 +1571,7 @@ static void insertions() {
         remote(ack,12); remote(dp,32); remote(ack,12);
         constexpr uint32_t host=0x406b0000;
         query(host);
+        assert(nxBatteryReading.publishable());
         check("aux_target=reverse gate=hpd");
         check("qmp_plan=usb3-dp2 usb_data=host qmp_gen=1");
         uint32_t gen=0, value=0;
@@ -1565,7 +1583,7 @@ static void insertions() {
         if (fault==1) remote(bell,24);
         if (fault==2) remote(dp,31);
         if (fault==3) { dp[4]=1; remote(dp,32); dp[4]=2; }
-        if (fault==4) { bell[16]=1; remote(bell,24); bell[16]=0; }
+        if (fault==4) { bell[16]=3; remote(bell,24); bell[16]=0; }
         if (fault==5) remote(usb,12);
         if (fault>=6 && fault<=8) query(host,fault-5);
         if (fault>=9 && fault<=14) {
@@ -1591,10 +1609,14 @@ static void insertions() {
         } else {
             if (fault==17) remote(dp,9);
             if (fault==18) { bell[4]=1; remote(bell,24); bell[4]=2; }
+            if (fault>=19) {
+                query(host,fault-15);
+                assert(!nxBatteryReading.publishable() && nxPortView.phase!=nx_ucsi::View::Ready);
+            }
             assert(!nx_ucsi_connection(&gen,&value) && !gen && !value);
         }
         const bool broken=fault==2 || fault==3 || fault==17;
-        check(broken || fault==4 || fault==5 || fault==7 || fault==18 ? "reason=frame" : "reason=change");
+        check(broken || fault==4 || fault==5 || fault==7 || fault==18 || fault==23 ? "reason=frame" : "reason=change");
         assert(!strstr(buf,"qmp_plan=") && !strstr(buf,"aux_target="));
         assert(nxAltReading.events==1 && nxAltReading.received==0 &&
                nxAltReading.orientation==2 && !nxAltReading.mux && !nxAltReading.pin &&

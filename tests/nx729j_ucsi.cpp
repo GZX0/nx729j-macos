@@ -43,9 +43,15 @@ struct Fixture {
         const uint8_t p[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
         assert(q.receive(p,sizeof p,now));
     }
-    void notify() {
-        const uint8_t p[24]={0x0b,0x80,0,0,2,0,0,0,0x13};
-        assert(q.receive(p,sizeof p,now));
+    Query::Notice notify(uint32_t cci=0, uint32_t cc=0, unsigned bytes=24, uint8_t type=2) {
+        uint8_t p[24]={0x0b,0x80,0,0,type,0,0,0,0x13};
+        for (unsigned i=0;i<4;++i) {
+            p[12+i]=uint8_t(cci>>(8*i));
+            p[16+i]=uint8_t(cc>>(8*i));
+        }
+        Query::Notice notice{};
+        assert(q.receive(p,bytes,now,&notice));
+        return notice;
     }
     void get() {
         tick(1); tick(0); read(0); tick(2); done();
@@ -60,6 +66,81 @@ struct Fixture {
         tick(0);
     }
 };
+// NX729J's UCSI notification carries a CCI and Nubia's cable orientation.
+// Neither field supplies MESSAGE_IN or pays any part of the ACK debt.
+void nubiaNotices(unsigned version, unsigned size) {
+    using Notice=Query::Notice;
+    const uint32_t done=complete|(size<<8);
+    for (unsigned cc=0;cc<=2;++cc) {
+        Fixture f(version);
+        f.tick(1); f.read(0); f.tick(2);
+        assert(f.notify(done,cc)==Notice::Command);
+        f.tick(0); f.done();
+        assert(f.notify(complete,cc)==Notice::Command);
+        f.now+=20; f.tick(1);
+        assert(f.notify(done,cc)==Notice::Command);
+        assert(f.q.running() && !f.q.view.status);
+        f.read(done); f.tick(3);
+        assert(f.notify(ack,cc)==Notice::Command);
+        f.tick(0); f.done();
+        assert(f.notify(ack,cc)==Notice::Command);
+        f.now+=20; f.tick(1);
+        assert(!f.q.view.status && f.q.running());
+        f.read(ack);
+        assert(f.q.view.fresh(f.now) && f.q.view.status==0x40000000 && f.sent==5);
+        assert(f.notify(done,cc)==Notice::External && f.q.view.phase==View::Expired);
+    }
+    // A notice matching the GET never authorizes an invalid READ_BUF.
+    Fixture shortReply(version);
+    shortReply.get();
+    assert(shortReply.notify(done,1)==Notice::Command);
+    shortReply.read(done-0x100); shortReply.failed(Query::Rejected);
+    Fixture badAck(version);
+    badAck.get(); badAck.read(done); badAck.tick(3);
+    assert(badAck.notify(ack,2)==Notice::Command);
+    badAck.done(); badAck.now+=20; badAck.tick(1);
+    badAck.read(ack|2u); badAck.failed(Query::Rejected);
+
+    // Even with clean subsequent reads, a change, wrong completion,
+    // orientation swap, or malformed indication vetoes publication.
+    struct Case { uint32_t cci,cc; unsigned len; uint8_t type; Notice expected; };
+    const Case cases[]={
+        {2,1,24,2,Notice::External}, {done|2,1,24,2,Notice::External},
+        {done|ack,1,24,2,Notice::External}, {done|(1u<<30),1,24,2,Notice::External},
+        {done-0x100,1,24,2,Notice::External}, {1u<<28,1,24,2,Notice::External},
+        {0,1,24,2,Notice::External}, {done,3,24,2,Notice::Malformed},
+        {done,0x100,24,2,Notice::Malformed}, {done,UINT32_MAX,24,2,Notice::Malformed},
+        {done,1,23,2,Notice::Malformed}, {done,1,24,1,Notice::Malformed}
+    };
+    for (auto row : cases) {
+        Fixture f(version);
+        f.get();
+        assert(f.notify(row.cci,row.cc,row.len,row.type)==row.expected);
+        f.read(done); f.verify(); f.read(ack);
+        assert(f.q.view.phase==View::Expired && !f.q.view.status && f.sent==5);
+    }
+    for (unsigned fault=0;fault<7;++fault) {
+        Fixture f(version);
+        f.get();
+        const unsigned first=fault==4 ? 0 : 1;
+        assert(f.notify(done,first)==Notice::Command);
+        if (fault==0) assert(f.notify(ack,1)==Notice::External); // ACK during GET
+        f.read(done); f.tick(3);
+        if (fault==1) assert(f.notify(done,1)==Notice::External); // GET during ACK
+        if (fault==2) assert(f.notify(ack|2,1)==Notice::External);
+        if (fault==3) assert(f.notify(ack,2)==Notice::External);
+        if (fault==4) assert(f.notify(ack,1)==Notice::External);
+        if (fault==5) assert(f.notify(ack,0)==Notice::External);
+        f.done(); f.now+=20; f.tick(1);
+        if (fault==6) assert(f.notify(ack,1)==Notice::External); // after final read was queued
+        f.read(ack);
+        assert(f.q.view.phase==View::Expired && !f.q.view.status && f.sent==5);
+        assert(f.q.start(f.now));
+        f.get(); assert(f.notify(done,2)==Notice::Command);
+        f.read(done); f.verify(); f.read(ack);
+        assert(f.q.view.fresh(f.now));
+    }
+}
 }
 int main() {
     // An unplug conflicts with an online PMIC reading. A stable empty
@@ -77,6 +158,7 @@ int main() {
     assert(!port.invalidatesSupply(0));
     for(auto version=0x110u;version<=0x120u;version+=0x10) {
         unsigned size=version==0x110 ? 9 : 11;
+        nubiaNotices(version,size);
         Fixture s(version);
         s.get();
         s.read(1u<<28); s.tick(0); s.now+=50; s.tick(1);
