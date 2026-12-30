@@ -162,6 +162,45 @@ static void test_smem(void)
     w32(0x10000 + 16, 0x10000 - 64 - 0x2000);
     CHECK(qcom_smem_find(&smem, &p, 480, &at, &size) == QcomSmemOk && at == top - 0x2000 && size == 0x2000);
     CHECK(qcom_smem_alloc(&smem, &p, 480, 8) == QcomSmemExists);
+    /* A cached list may end at the item data or the next free header. */
+    const uint32_t hi = top - 0x2000 - p.offset;
+    w32(p.offset + 16, hi - 64);
+    CHECK(qcom_smem_find(&smem, &p, 601, &at, &size) == QcomSmemMissing);
+    w32(p.offset + 16, hi);
+    /* Never append an AP item to a directory being rebuilt by the DSP.
+     * Failure must leave even the unpublished tail unchanged. */
+    const uint32_t broken[][2] = {
+        {top, 0}, {top + 4, 0x2004}, {top + 8, 0x2000},
+        {top, 0xa5a5u | 478u << 16}, {p.offset + 16, hi + 4},
+        {p.offset + 16, hi - 4}, {p.offset + 16, p.size + 4},
+        {p.offset + 16, 32}, {p.offset + 12, 31}, {p.offset + 12, 35},
+        {p.offset + 4, 5}, {p.offset + 8, p.size - 4},
+        {p.offset + 40, 32}, {p.offset + 36, 33}
+    };
+    static uint32_t backup[SMEM_BYTES / 4];
+    for (unsigned i = 0; i < sizeof broken / sizeof broken[0]; ++i) {
+        const uint32_t pos = broken[i][0], saved = smem_words[pos / 4];
+        w32(pos, broken[i][1]);
+        memcpy(backup, smem_words, sizeof backup);
+        at = size = UINT32_MAX;
+        const uint16_t request = pos == top && broken[i][1] ? 478 : 601;
+        CHECK(qcom_smem_alloc(&smem, &p, request, 8) == QcomSmemCorrupt);
+        CHECK(!memcmp(backup, smem_words, sizeof backup));
+        CHECK(qcom_smem_find(&smem, &p, 478, &at, &size) == QcomSmemCorrupt);
+        CHECK(at == UINT32_MAX && size == UINT32_MAX);
+        w32(pos, saved);
+    }
+    CHECK(qcom_smem_alloc(&smem, &p, 601, 0xfffffff8u) == QcomSmemNoSpace);
+    CHECK(qcom_smem_alloc(&smem, &p, 601, 0) == QcomSmemNoSpace);
+    /* The native SMP2P layout is 340 bytes. Do not require 8-byte
+     * alignment of a foreign item when all MMIO accesses are words. */
+    w32(p.offset + 12, 32 + 16 + 340);
+    w32(p.offset + 32, 0xa5a5u | 443u << 16);
+    w32(p.offset + 36, 340);
+    CHECK(qcom_smem_find(&smem, &p, 443, &at, &size) == QcomSmemOk && size == 340);
+    w32(p.offset + 12, 32 + 48 + 16 + 0x4000 + 16 + 344);
+    w32(p.offset + 32, 0xa5a5u | 478u << 16);
+    w32(p.offset + 36, 32);
     /* No room once the uncached list would run into the cached one. */
     CHECK(qcom_smem_alloc(&smem, &p, 600, 0x10000) == QcomSmemNoSpace);
     /* A broken canary is reported, not walked past. */
