@@ -124,7 +124,7 @@ printf '%s\n' "$port" | awk -v expected="$status_word" '
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
             if ($i~/^st=/) bad=1
-            if ($i~/^(attached|cc|power|vbus|data|ucsi)=/) {
+            if ($i~/^(attached|cc|power|vbus|data|ucsi|in11|cc_match)=/) {
                 if (split($i,p,"=")!=2 || p[1] in field) bad=1
                 field[p[1]]=p[2]
             }
@@ -132,7 +132,12 @@ printf '%s\n' "$port" | awk -v expected="$status_word" '
     }
     END {
         if (NR!=1 || bad || tolower(field["ucsi"])!=("1/" expected) || nibble(5)>=8) exit 1
+        # Older kernels omit both fields. Never combine a cached DPSW
+        # sample from a different command with this connector report.
+        pin=("in11" in field) || ("cc_match" in field)
+        if (pin && (field["in11"]!~/^(0|1|na)$/ || field["cc_match"]!~/^(0|1|na)$/)) exit 1
         if (nibble(4)<8) {
+            if (pin && field["cc_match"]!="na") exit 1
             exit !(field["attached"]=="no" && field["cc"]=="none" && field["power"]=="none" &&
                    field["vbus"]=="absent" && field["data"]=="none")
         }
@@ -142,6 +147,7 @@ printf '%s\n' "$port" | awk -v expected="$status_word" '
         source=nibble(3)%2
         if (field["attached"]!="yes" || field["cc"]!~/^cc[12]$/ || field["vbus"]!="present" ||
             field["power"]!=(source ? "source" : "sink")) exit 1
+        if (pin && (field["cc_match"]!="1" || field["in11"]!=(field["cc"]=="cc2" ? "1" : "0"))) exit 1
         # USB capability and partner type describe data, not VBUS.
         partner=int(nibble(1)/2)
         mode=nibble(4)%8

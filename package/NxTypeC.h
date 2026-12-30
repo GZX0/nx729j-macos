@@ -35,8 +35,12 @@ struct Status {
     bool ucsiValid = false;
     uint32_t ucsi = 0;
     uint32_t generation = 0;
+    int pin11=-1;
+    bool directionMatches() const {
+        return state==2 && attach==Attached && pin11==int((raw.misc>>1)&1u);
+    }
     nx_qmp::Contact contact() const {
-        if (!ucsiValid || !generation || state!=2 || attach!=Attached ||
+        if (!ucsiValid || !generation || !directionMatches() ||
             raw.model!=nx_usb::sense_detail::model || raw.kind!=nx_usb::sense_detail::typeC ||
             raw.misc>255 || raw.sink>255 || raw.sm>255) return {};
         return {generation,ucsi,uint8_t(raw.misc),uint8_t(raw.sink),src,uint8_t(raw.sm),true};
@@ -213,15 +217,22 @@ inline Status sample(const br_arbiter &arb, Read read) {
 
 // EE0 interactive observer only. Use the validated channel's saved PPID
 // and the exact status from br_wait_status. Neither needs a second access.
-inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer) {
+template<class Ready>
+inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
+    if (!ready()) return {};
     int failedApid = -1;
     uint8_t failedReg = 0;
     uint32_t failure = 0;
+    bool stopped = false;
     auto s = sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
+        // A lost readiness check is not a timed-out hardware transaction.
+        // Stop issuing commands, including during the optional repeater read.
+        if (!ready()) { stopped = true; return 2; }
         const int rc = br_read8_status(observer, &arb, apid, reg, out, &failure);
         if (rc) { failedApid = apid; failedReg = reg; }
         return rc;
     });
+    if (stopped || !ready()) return {};
     s.failedApid = failedApid;
     s.failedReg = failedReg;
     s.failedStatus = failure;
@@ -257,6 +268,16 @@ inline void link(Status &r, bool valid, uint32_t ucsi, bool dpActive) {
     if ((partner == 2 || partner == 4) && (source || mode == 3)) r.data = "host"; // UFP or cable + UFP
 }
 
+// GPIO11 has no attachment flag. Bracket one PMIC observation with live
+// reads, keeping incomplete or conflicting directions out of USB routing.
+template<class Read, class Sample>
+inline Status withDirection(Read read, Sample take) {
+    const int first=nx_dp_switch::orientation(read);
+    Status r=take();
+    r.pin11=first>=0 && r.state==2 && nx_dp_switch::orientation(read)==first ? first : -1;
+    return r;
+}
+
 // Bracket the SPMI observation with two snapshots. Never combine an old
 // connector status with a new insertion, even at identical power and CC.
 template<class Connection, class Sample>
@@ -267,6 +288,7 @@ inline Status connectedSample(Connection connection, Sample take, bool dpActive)
     const bool valid = before && gen && connection(&gen2, &state2) && gen == gen2 && state == state2;
     link(r, valid, state, dpActive);
     if (valid) r.generation=gen;
+    if (r.attach==Status::Attached && !r.directionMatches()) r.data="unknown";
     return r;
 }
 
@@ -341,9 +363,12 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
     // on this board. Expose its raw value, never a moisture diagnosis.
     if (s.state == 2) {
         const unsigned room = capacity - unsigned(n);
-        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u%s",
+        const char *pin=s.pin11==0 ? "0" : s.pin11==1 ? "1" : "na";
+        const char *match=s.pin11<0 || s.attach!=Status::Attached ? "na" :
+                          s.directionMatches() ? "1" : "0";
+        const int extra = print(buf + n, room, " sm_e0=%02x misc_bit7_raw=%u%s in11=%s cc_match=%s",
                                 s.raw.sm & 0xe0u, (s.raw.misc >> 7) & 1u,
-                                (s.raw.misc & nx_usb::sense_detail::vconnOc) ? " vconn_oc=1" : "");
+                                (s.raw.misc & nx_usb::sense_detail::vconnOc) ? " vconn_oc=1" : "",pin,match);
         if (extra < 0 || unsigned(extra) >= room) {
             buf[0] = 0;
             return -1;

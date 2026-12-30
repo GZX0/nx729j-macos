@@ -112,6 +112,22 @@ fake_sysctl() {
                 self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
                 self.assertIn("Snapshots agree", p.stdout)
 
+    def test_same_sample_orientation(self):
+        for cc, pin in (("cc1", "0"), ("cc2", "1")):
+            p, writes = self.run_tool("sample", port=PORT.replace("cc1", cc) + f" in11={pin} cc_match=1")
+            self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
+        for fields in ("in11=1 cc_match=1", "in11=0 cc_match=0", "in11=na cc_match=na",
+                       "in11=0", "cc_match=1", "in11=00 cc_match=1", "in11=0 cc_match=1 in11=1"):
+            with self.subTest(fields=fields):
+                p, writes = self.run_tool("sample", port=PORT + " " + fields)
+                self.assertEqual((p.returncode, writes), (1, [QUERY, PROBE]), p.stderr)
+                self.assertNotIn("Snapshots agree", p.stdout)
+        unplugged = READY.replace("402b004d", "00000000")
+        port = "typec st=2 attached=no cc=none power=none vbus=absent data=none ucsi=1/00000000 in11=0"
+        for match, rc in (("na", 0), ("1", 1)):
+            p, writes = self.run_tool("sample", first=unplugged, after=unplugged, port=port + " cc_match=" + match)
+            self.assertEqual((p.returncode, writes), (rc, [QUERY, PROBE]), p.stderr)
+
     def test_reject_echo_without_matching_role(self):
         for old, new in (("attached=yes", "attached=no"), ("cc1", "unknown"), ("present", "absent"),
                          ("sink", "source"), ("host", "device"), ("host", "unknown"),

@@ -61,6 +61,8 @@ void notifications() {
 
 struct Bus {
     uint32_t cfg[2]={0x200,0x1a03}, val[2]={2,0};
+    uint32_t in11=1, cfg11=1;
+    unsigned orientations=0, flipAt=0;
     unsigned seen=0, revoke=0, writes=0, failed=0, dropped=0, garbled=0, reads=0;
     unsigned log[1024]{};
     bool revoked=false;
@@ -70,8 +72,13 @@ struct Bus {
         return !revoked;
     }
     uint32_t read(unsigned pin,unsigned offset) {
-        assert(!revoked && (pin==90 || pin==91) && (offset==0 || offset==4));
+        assert(!revoked && (pin==11 || pin==90 || pin==91) && (offset==0 || offset==4));
         if(++reads==garbled) return ~0u;
+        if(pin==11) {
+            if(!offset) return cfg11;
+            if(++orientations==flipAt) in11^=1;
+            return in11;
+        }
         return offset ? val[pin-90] : cfg[pin-90];
     }
     bool write(unsigned pin,unsigned offset,uint32_t value) {
@@ -88,14 +95,18 @@ void switches() {
     Target a=Cable().get(), b=Cable(1,4).get(), off{};
     Bus io{};
     Switch sw{};
+    io.in11=0;
     assert(sw.set(io,off,live)==Switch::Unavailable && !io.seen && !io.writes);
     assert(sw.set(io,a,live)==Switch::Ready && io.writes==1 && io.log[0]==900);
     assert(sw.set(io,a,live)==Switch::Ready && io.writes==1);
+    io.in11=1;
     assert(sw.set(io,b,live)==Switch::Ready && io.writes==4);
     assert(io.log[1]==901 && io.log[2]==911 && io.log[3]==900);
     assert(sw.set(io,off,live)==Switch::Disconnected && io.writes==5 && io.log[4]==901 && io.val[1]==2);
     for(unsigned i=0;i<100;++i) {
+        io.in11=0;
         assert(sw.set(io,a,live)==Switch::Ready && sw.applied==Path::Normal);
+        io.in11=1;
         assert(sw.set(io,b,live)==Switch::Ready && sw.applied==Path::Reverse);
         assert(sw.set(io,off,live)==Switch::Disconnected && sw.applied==Path::Isolated);
     }
@@ -110,6 +121,21 @@ void switches() {
     Bus ref{}; Switch route{};
     unsigned steps=0;
     assert(route.set(ref,b,[&](const Target &){++steps;return true;})==Switch::Ready);
+    assert(ref.orientations==8);
+    for(unsigned i=1;i<=ref.orientations;++i) {
+        Switch s{}; Bus x{}; x.flipAt=i;
+        assert(s.set(x,b,live)==Switch::Stale && x.val[0]==2 && s.applied==Path::Isolated);
+        if(i<=2) assert(!x.writes);
+        if(i<=4) assert(x.writes<=1);
+    }
+    {
+        Switch s{}; Bus x{}; x.cfg11=0x201;
+        assert(s.set(x,b,live)==Switch::Stale && !x.writes && !x.orientations);
+        x.cfg11=1;
+        assert(s.set(x,b,live)==Switch::Ready);
+        x.in11=0;
+        assert(s.set(x,b,live)==Switch::Stale && x.val[0]==2 && s.applied==Path::Isolated);
+    }
     for(unsigned i=1;i<=steps;++i) {
         Switch s{}; Bus x{}; unsigned k=0;
         assert(s.set(x,b,[&](const Target &){return ++k!=i;})==Switch::Stale && x.val[0]==2);

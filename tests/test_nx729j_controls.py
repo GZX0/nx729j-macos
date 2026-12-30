@@ -58,6 +58,14 @@ class DesktopControls(unittest.TestCase):
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")
 
+    def test_port_bridge(self):
+        src = (ROOT / "package" / "WifiProbe.cpp").read_text(encoding="utf-8")
+        start = src.index('extern "C" int nx_port_status(')
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            (Path(folder) / "nx_port_impl.inc").write_text(
+                src[start:src.index("\n}", start)+2], encoding="utf-8")
+            self.compile_run("nx729j_port_bridge.cpp", extra=("-I", folder))
+
     def test_eusb2(self):
         self.compile_run("nx729j_eusb2.cpp")
 

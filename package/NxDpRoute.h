@@ -26,6 +26,18 @@ constexpr bool gpio(uint32_t cfg, bool output) {
     return (cfg & ~(ownership | strong | 0x1c3u)) == (output ? 0x200u : 0u);
 }
 
+// Both orientations of the same powered dock on NX729J, with GPIO11
+// still in its inherited input configuration (pull-down, function 0).
+// A high level tracked CC2. A low level alone can also mean no cable.
+// Compare only with a separate attachment, never infer a role here.
+template<class Read>
+inline int orientation(Read read) {
+    if (read(0)!=1u) return -1;
+    const uint32_t first=read(4);
+    if ((first&~3u) || read(0)!=1u || read(4)!=first || read(0)!=1u) return -1;
+    return int(first&1u);
+}
+
 // Only a matching, acknowledged Alt Mode notification and a *later*
 // complete connector query may nominate a new route. This never
 // acquires pins or supplies. HPD low keeps the mux but disallows AUX I/O.
@@ -61,8 +73,8 @@ struct Target {
 };
 
 // Single worker, exclusive board lease. No code changes a pin mux,
-// direction, pull or ownership bit. Bus provides just two TLMM pages,
-// pin 90 (EN_N) and 91 (MODE). It must serialize with sleep and teardown,
+// direction, pull or ownership bit. Bus provides read-only pin 11 and
+// outputs 90 (EN_N) and 91 (MODE). It must serialize with sleep and teardown,
 // and enforce a write barrier before a readback. Never write GPIO11.
 struct Switch {
     enum Result : uint8_t { Ready, Disconnected, Unavailable, Contended, Stale, Failed };
@@ -133,16 +145,24 @@ struct Switch {
             return Disconnected;
         }
         const unsigned reverse=target.path==Path::Reverse;
+        auto aligned=[&]() {
+            if (!current(target)) return false;
+            const int pin=orientation([&](unsigned offset) -> uint32_t {
+                lease=lease && bus.owned();
+                return lease ? bus.read(11,offset) : UINT32_MAX;
+            });
+            return lease && pin==int(reverse) && current(target);
+        };
         if (target.path!=was) {
             if (!isolate()) return fail();
-            if (!current(target)) return Stale;
+            if (!aligned()) return lease ? Stale : lost();
             if (mode!=reverse && (latch(90)!=1 || !drive(91,reverse))) return fail();
-            if (!current(target)) return Stale;
+            if (!aligned()) return lease ? Stale : lost();
             if (latch(90)!=1 || latch(91)!=reverse || !drive(90,0)) return fail();
         }
-        if (!current(target)) return cancel();
+        if (!aligned()) return lease ? cancel() : lost();
         if (latch(90)!=0 || latch(91)!=reverse) return fail();
-        if (!current(target)) return cancel();
+        if (!aligned()) return lease ? cancel() : lost();
         applied=target.path;
         return Ready;
     }

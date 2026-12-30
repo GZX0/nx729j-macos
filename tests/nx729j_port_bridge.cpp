@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Production port observer with synthetic mappings, SPMI and UCSI.
+#include "NxUsbSense.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+using IOOptionBits=unsigned;
+constexpr unsigned kIOMapInhibitCache=1, kIOMapReadOnly=2;
+constexpr unsigned kSpmiCore=1, kSpmiCnfg=2, kSpmiObs=3, kTlmm=0xf100000;
+enum Fault { Ok, Reversed, Unmapped, Short, Misaligned, Asleep, NoPowerHook, SleepDuring, DmaLoss,
+             FlipDuring, DpInUse, Offline, NoTouch, FailedCore, FailedConfig, FailedObs };
+static Fault fault;
+static unsigned stopAt;
+static unsigned nxWcnStackStarted=1, mapped, samples, requested;
+static uint32_t pin[2], core[0x3000/4], config[0x4000/4], observer[0x6000/4];
+static bool awake;
+static bool (*nx_ac_awake)();
+static auto nx_ac_profile=+[](){return true;};
+static bool nx_touch_supply_ready(){return fault!=NoTouch;}
+namespace nx_online { bool selected(){return false;} bool allowed(){return false;} }
+namespace nx_wcn_dma { bool ready(){return fault!=DmaLoss || samples<stopAt;} }
+static bool PE_parse_boot_argn(const char *key,unsigned *v,unsigned size) {
+    assert(size==sizeof *v && (!strcmp(key,"wifi") || !strcmp(key,"usb")));
+    *v=!strcmp(key,"wifi") ? 5u : 0u;
+    return true;
+}
+static bool PE_parse_boot_arg_str(const char *key,char *v,unsigned size) {
+    assert(!strcmp(key,"dp") && size>=2);
+    *v=fault==DpInUse ? '1' : '0';
+    v[1]=0;
+    return true;
+}
+static auto nx_ucsi_connection=+[](uint32_t *gen,uint32_t *status) {
+    *gen=42; *status=0x406b0000; // synthetic PD sink / USB host
+    return fault!=Offline;
+};
+static bool (*qcom_ucsi_connection)(uint32_t *,uint32_t *);
+static bool (*sheng_dp_is_active)();
+
+struct Map {
+    unsigned getLength() const {return fault==Short ? 0xff : 0x100;}
+} maps[4];
+struct Window {Map *map; volatile uint32_t *va;};
+static bool mapWindow(Window &w,uint64_t base,uint64_t size,IOOptionBits mode) {
+    constexpr unsigned bases[]={kSpmiCore,kSpmiCnfg,kSpmiObs,0xf10b000};
+    constexpr unsigned sizes[]={0x3000,0x4000,0x6000,0x100};
+    const unsigned i=requested++;
+    assert(i<4 && base==bases[i] && size==sizes[i]);
+    assert(mode==(kIOMapInhibitCache | (i==2 ? 0u : kIOMapReadOnly)));
+    assert(i!=3 || (awake && fault!=NoTouch && fault!=DpInUse));
+    // IOKit may return a map with no VA. The caller must release it too.
+    w.map=&maps[mapped++];
+    if ((i<3 && int(fault)==FailedCore+int(i)) || (i==3 && fault==Unmapped)) return false;
+    uint32_t *pages[]={core,config,observer,pin};
+    w.va=reinterpret_cast<uint32_t *>(uintptr_t(pages[i])+(i==3 && fault==Misaligned));
+    return true;
+}
+static void release(Window &w) {
+    if (w.map) {assert(mapped && w.map==&maps[mapped-1]); --mapped;}
+    w={};
+}
+// Only replace the byte transaction. Keep the real SPMI channel validation,
+// guard, power checks and both passes through the PMIC status registers.
+static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
+                uint8_t *value,uint32_t *failure) {
+    constexpr uint8_t regs[]={4,5,4,5,11,6,10,11};
+    constexpr uint8_t bytes[]={0x51,0x47,2,0xae,0xab,8,0x19,0xab};
+    assert(obs==observer && mapped>=3 && samples<16 && awake && nx_wcn_dma::ready());
+    const unsigned i=samples++%8;
+    assert(apid==(i<2 ? 0 : 767) && reg==regs[i]);
+    *value=bytes[i];
+    *failure=0;
+    if (fault==SleepDuring && samples==stopAt) awake=false;
+    if (fault==FlipDuring) pin[1]=0;
+    return 0;
+}
+#define br_read8_status dock
+#include "NxTypeC.h"
+#undef br_read8_status
+uint32_t nx_usb::ObserverGuard::state=0;
+#include "nx_port_impl.inc"
+
+int main() {
+    core[0]=0x70000001;
+    core[BR_FEATURES/4]=768;
+    core[BR_APID_MAP/4]=0x170100;
+    core[BR_APID_MAP/4+767]=0x1072b00;
+    for(int f=Ok;f<=FailedObs;++f)
+    for(stopAt=1;stopAt<=((f==SleepDuring || f==DmaLoss) ? 16u : 1u);++stopAt) {
+        fault=Fault(f);
+        nx_ac_awake=fault==NoPowerHook ? nullptr : +[](){return awake;};
+        awake=fault!=Asleep;
+        requested=samples=0;
+        pin[0]=1; pin[1]=fault!=Reversed;
+        char line[512]={};
+        const int rc=nx_port_status(line,sizeof line);
+        assert(!mapped && pin[0]==1 && pin[1]==unsigned(fault!=Reversed && fault!=FlipDuring));
+        assert(!strstr(line,"data=host") || fault==Ok);
+        if (fault>=FailedCore) {assert(!samples && requested==unsigned(f-FailedCore+1)); continue;}
+        if (fault==Asleep || fault==NoPowerHook) {assert(!requested && !samples && !rc); continue;}
+        if (fault==SleepDuring || fault==DmaLoss) {
+            assert(samples==stopAt && !rc && !strstr(line,"power=sink"));
+            continue;
+        }
+        if (fault==NoTouch || fault==DpInUse) assert(requested<=3);
+        else assert(requested==4);
+        assert(samples==16 && rc>0 && strstr(line,"power=sink vbus=present"));
+        assert(strstr(line,fault==Ok ? "data=host" : "data=unknown"));
+        assert(strstr(line,(fault==Ok || fault==Offline) ? "in11=1 cc_match=1" :
+                           fault==Reversed ? "in11=0 cc_match=0" : "in11=na cc_match=na"));
+    }
+}

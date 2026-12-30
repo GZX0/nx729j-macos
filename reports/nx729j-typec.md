@@ -10,7 +10,7 @@ HyperOS4 Release 重新核对结果为 7 份基础树、29 份覆盖层，唯一
 
 ## USB 输入与 OTG 升压
 
-新源码的 [PM8550B 读取](../package/NxScpq.h) 可在 ADSP 和音频关闭时独立工作。手动 `sudo sh scripts/nx729j-hardware.sh supply` 提交一次 `kern.nxprobe=17`。普通 SSH 的 `--hardware supply` 和 `sysctl -n kern.nxusbsupply` 仅读上次快照，插拔后需要重新采集。当前手机尚未加载此版。
+手机运行的 `9def95e` 已能在 ADSP 和音频关闭时独立[读取 PM8550B](../package/NxScpq.h)。手动 `sudo sh scripts/nx729j-hardware.sh supply` 提交一次 `kern.nxprobe=17`。普通 SSH 的 `--hardware supply` 和 `sysctl -n kern.nxusbsupply` 仅读上次快照，插拔后需要重新采集。
 
 读取顺序依据 [Kohala 寄存器表](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_driver.c#L111-L165)、[DCDC 状态](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_dcdc.c#L90-L171)和 [USB 检测](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/drivers/scpq/src/pm_scpq_usb.c#L259-L323)。只读取两轮实时状态。所有权、芯片身份和供电路径必须稳定。多项在同组前后复读。不会启动 APSD、修改限流、切换角色或开启升压。
 
@@ -35,7 +35,32 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 
 ## Hub 和外接屏
 
-2026-12-29 13:35 UTC 的接线经机主确认是电脑直连。CC2 受电，`sink=02 sm=19 misc=ab src=00`，此前同样接线记录过 `sm=39`。两次都观察到 Rp 3 A 和 VBUS。SCPQ 同次为 `chgr=87 en=00 ibat=05 dcdc=e2 usb=11`，USB 输入有效，充电阶段为 disabled，零电流位为 1，强制置零位为 0。实际电流还需要电量计，无法从这组标志判定充电分离、PD 合同、主机角色或 USB 速率。未接带外部供电的 Hub。MISC[7] 在空口和电脑直连时均出现，仅保留原始位。
+### 2026-12-30 带电 Hub 翻转实测
+
+手机运行 `9def95e`。先直连电脑，再接入已从 PD IN 供电的同一台 Hub，最后只翻转手机端插头。Hub 未接 HDMI、电脑或下游外设。每个方向分别在读取供电和引脚状态前后核对一次 Type-C，前后结果一致。以下代次为手动缓存 `kern.nxcache` 的编号，不代表 UCSI 协商次数。
+
+| 接线 | CC 与 GPIO11 | PMIC sink / sm / misc | 对端 Rp | APSD 状态 / 结果 | 四项输入限流 |
+| --- | --- | --- | --- | --- | --- |
+| 电脑直连 | CC2 / 1 | 02 / 39 / ab | 3 A | 01 / 04，CDP | 均为 3000 mA |
+| 带电 Hub，缓存 37 | CC2 / 1 | 08 / 19 / ab | 默认 | 21 / 10，float | 均为 1500 mA |
+| 同一 Hub 翻转后，缓存 42 | CC1 / 0 | 08 / 39 / a9 | 默认 | 21 / 10，float | 均为 1500 mA |
+
+- 三组均为 `power=sink vbus=present path=usb otg=disabled`。Hub 两面均能供电。APSD 的 `float` 是检测分类，不能据此否定 VBUS。四项限流来自控制器设置，实际输入电流、PD 合同和电池电流仍未知。
+- SCPQ 三组均为 `phase=disabled chgr=87 en=00 ibat=05 dcdc=e2 usb=11`。电池服务未发布。中继均为 `unforced rep=0b0e/80/80/00/00 tune=08/03/05 profile=linux`。未启动充电、OTG 或切换中继。
+- 两个方向均为 `ucsi=offline gen=0 version=0000`、`data=unknown`、`alt=offline port=0 events=0`。IORegistry 内 AppleUSBXHCI、IOUSBHostDevice 和 IOUSBHostInterface 数量均为 0。翻转前后 Wi-Fi 和 SSH 可用。尚未枚举 Hub，也未验证 DP 或 HDMI 输出。
+- 两次 `DPSW st=partial`，GPIO11、90、91 配置均为 1。GPIO11 随 CC2 → CC1 从 1 变成 0。GPIO90、91 未配置为输出，故 `en_latch=na mode_latch=na aux_latch=unknown applied=0`。方向对应关系只在本次接线中得到验证。
+
+### 下版的方向核对
+
+[端口采样](../package/WifiProbe.cpp)在读 PMIC 前后各核对一次 [GPIO11](../package/NxDpRoute.h)。只读取实测配置为 1 的输入，检查配置及电平复读是否一致。手动端口结果增加 `in11` 和 `cc_match`，后者的 1、0 和 na 分别表示相符、冲突和无法核对。空口的低电平不能说明连接在 CC1。引脚无效或与 CC 冲突时，保留可信的供电观测，数据角色保持未知，不提供 QMP 接线依据。若休眠或 Wi-Fi DMA 不再就绪，停止提交后续 SPMI 读取并丢弃该次结果。
+
+[SSH 检查脚本](../scripts/nx729j-usb-role.sh)在存在新字段时要求两项齐全，按 CC 方向重新核对电平。仍接受同时缺少两个字段的旧内核报告。不会从另一次 dpsw 查询补值。[DP 开关主机模型](../tests/nx729j_dp_route.cpp)在换向、使能和回读时复查 GPIO11，方向变化时停止接通或在仍持有引脚时隔离。手机未启用开关写入。
+
+[端口入口测试](../tests/nx729j_port_bridge.cpp)从源码提取 `nx_port_status`，保留实际通道检查，用模拟映射、UCSI 和底层字节交易覆盖 46 种情形，包含 16 个读取位置分别失去唤醒状态和 DMA 就绪状态。[Type-C](../tests/nx729j_typec.cpp) 和 [SCPQ](../tests/nx729j_scpq.cpp) 模型已加入两面的实测样本。测试中的 PD 数据主机状态为人为构造。以上改动尚未加载到手机。
+
+### 早期对照和板级连线
+
+2026-12-29 13:35 UTC 的接线经机主确认是电脑直连。CC2 受电，`sink=02 sm=19 misc=ab src=00`，此前同样接线记录过 `sm=39`。两次都观察到 Rp 3 A 和 VBUS。SCPQ 同次为 `chgr=87 en=00 ibat=05 dcdc=e2 usb=11`，USB 输入有效，充电阶段为 disabled，零电流位为 1，强制置零位为 0。实际电流还需要电量计，无法从这组标志判定充电分离、PD 合同、主机角色或 USB 速率。当时未接带外部供电的 Hub。MISC[7] 在空口和电脑直连时均出现，仅保留原始位。
 
 新一轮 SSH 对照仍为电脑直连 CC2 受电，`ucsi=offline`、`alt=offline port=0 events=0`。IORegistry 未发现 AppleUSBXHCI 和 IOUSBHostDevice。此前接无外部供电 Hub 未获得稳定的 CC 结果。尚未确认手机对外供电，也未验证 USB 外设枚举或 DP 图像。
 
@@ -51,7 +76,7 @@ USB 供电通知、非命令产生的 UCSI 门铃、断开、PD 复位、活动�
 | 反插，方向 1 | 0 | 1 | reverse |
 | 断开 | 1 | 保持 | isolated |
 
-待编译的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。仅当方向和归属符合要求时读 GPIO11 输入和 GPIO90/91 输出锁存位。GPIO11 复用为 PHY 等功能时显示 na，仍可单独判断开关。插拔期间读数有变化时丢弃整组。电脑端使用 [SSH 读取工具](../scripts/nx729j-live.py) 的 `--hardware dpsw` 从缓存复算 `aux_latch`，核对低电平有效的使能位和方向，不接管引脚。
+手机上的 [dpsw](../package/NxDpSwitch.h) 由 `sudo sh scripts/nx729j-hardware.sh dpsw` 触发，普通用户可读 `kern.nxdpsw`。对 GPIO11、90、91 正反向复读。仅当方向和归属符合要求时读 GPIO11 输入和 GPIO90/91 输出锁存位。GPIO11 复用为 PHY 等功能时显示 na，仍可单独判断开关。插拔期间读数有变化时丢弃整组。电脑端使用 [SSH 读取工具](../scripts/nx729j-live.py) 的 `--hardware dpsw` 从缓存复算 `aux_latch`，核对低电平有效的使能位和方向，不接管引脚。
 
 [开关时序](../package/NxDpRoute.h)在同一把锁下取得通知和角色样本。`kern.nxalt` 的 `aux_target` 仅给出目标方向。需已确认端口通知、未过期的 UCSI、DP Alt Mode 伙伴和 PD 模式一致。允许从供电 Hub 受电。没有 USB 数据功能的纯 DP 适配器可以单独判断。HPD 低时不能读显示器。切换过程先隔离、后换向、再接通，每步复查归属与回读，失去归属立即停止。预先由固件接通的开关不能直接接管。此时序只做了主机模拟，当前没有给它分配可写引脚。`applied=0` 表示本驱动没有执行切换。缓存分次采集，切勿仅凭数值相同判断本次插入成功。
 

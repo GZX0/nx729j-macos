@@ -94,7 +94,10 @@ void partners() {
             *g = 99 + (fault == 1 && sampled);
             *v = usb | (3u << 16) | (2u << 29) | (fault == 2 && sampled);
             return !(fault == 3 && !sampled) && !(fault == 4 && sampled);
-        }, [&] { sampled = true; return decode(pc); }, false);
+        }, [&] {
+            sampled = true;
+            return withDirection([](unsigned off){return off ? 0u : 1u;},[](){return decode(pc);});
+        }, false);
         assert(sampled && role.ucsiValid == !fault && is(role.data, fault ? "unknown" : "host"));
         assert(role.contact().valid==!fault && role.contact().generation==(fault?0u:99u));
         if (!fault) {
@@ -105,6 +108,39 @@ void partners() {
             assert(!old.contact().valid);
         }
     }
+}
+
+void poweredDock() {
+    // Captured on 9def95e: PMIC sink bytes and TLMM input before
+    // and after reversing the same powered dock. UCSI was offline.
+    constexpr nx_usb::Sense hub[]={{2,0x5147,0x02ae,2,8,0x39,0xa9},
+                                   {2,0x5147,0x02ae,2,8,0x19,0xab}};
+    for(unsigned flip=0;flip<2;++flip) for(unsigned active=0;active<2;++active)
+    for(unsigned fault=0;fault<=12;++fault) {
+        unsigned reads=0;
+        auto pin=[&](unsigned off)->uint32_t {
+            assert(reads<10 && off==((reads%5)%2)*4);
+            if(++reads==fault) return UINT32_MAX;
+            if(!off) return 1;
+            return flip ^ unsigned(fault==11 || (fault==12 && reads>5));
+        };
+        auto role=connectedSample([&](uint32_t *g,uint32_t *v){
+            // Synthetic future PD hub, never derive this from Rp.
+            *g=12; *v=0x406b0000;
+            return bool(active);
+        },[&](){return withDirection(pin,[&](){return decode(hub[flip]);});},false);
+        assert(is(role.cc,flip ? "cc2" : "cc1") && is(role.power,"sink") &&
+               is(role.vbus,"present") && is(role.peer,"rp-default"));
+        assert(role.directionMatches()==!fault && role.ucsiValid==bool(active));
+        assert(role.contact().valid==(active && !fault));
+        assert(is(role.data,active && !fault ? "host" : "unknown"));
+        char line[512]{};
+        assert(nx_port_live::format(line,sizeof line,role,snprintf)>0);
+        assert(strstr(line,!fault ? "cc_match=1" : fault==11 ? "cc_match=0" : "in11=na cc_match=na"));
+    }
+    auto empty=withDirection([](unsigned off){return off ? 0u : 1u;},
+                             [](){return decode({2,0x5147,0x02ae,2,0,0xc0,0});});
+    assert(empty.pin11==0 && !empty.directionMatches() && empty.attach==Status::Detached);
 }
 
 void ccEvidence() {
@@ -197,7 +233,7 @@ void invalid() {
 }
 
 void output() {
-    char text[256]{};
+    char text[512]{};
     const auto s = decode(pc);
     const int n = nx_port_live::format(text, sizeof text, s, snprintf);
     assert(n > 0 && unsigned(n) == strlen(text));
@@ -471,6 +507,17 @@ void observerFailure() {
     core[BR_APID_MAP / 4 + 767] = 0x1072b00;
     auto *ch = obs + 23 * BR_OBS_APID_STRIDE / 4;
     char text[512]{};
+    // Stop before a transaction or after it completes. Never turn a
+    // cancelled observation into a bus timeout or poison the next one.
+    ch[BR_STATUS / 4] = BR_STATUS_DONE;
+    ch[BR_RDATA0 / 4] = 0x51;
+    for (unsigned stop = 1; stop <= 3; ++stop) {
+        ch[BR_CMD / 4] = 0;
+        unsigned checks = 0;
+        const auto s = sampleMapped(a, obs, [&](){ return ++checks != stop; });
+        assert(s.state == -9 && s.failedApid == -1 && s.attach == Status::Unknown);
+        assert(ch[BR_CMD / 4] == (stop <= 2 ? 0u : br_cmd(BR_OP_EXT_READL, 4, 0)));
+    }
     // FAILED, DENIED and DROPPED all return 2. Preserve all the bits,
     // including any upper bits. An error leaves the byte unchanged.
     for (unsigned flags = 2; flags <= 14; flags += 2) {
@@ -479,7 +526,7 @@ void observerFailure() {
         uint8_t byte = 0xaa;
         assert(br_read8(obs, &a, 23, 4, &byte) == 2 && byte == 0xaa);
         ch[BR_CMD / 4] = 0;
-        const auto s = sampleMapped(a, obs);
+        const auto s = sampleMapped(a, obs, [](){ return true; });
         assert(ch[BR_CMD / 4] == br_cmd(BR_OP_EXT_READL, 4, 0));
         assert(s.state == -4 && s.attach == Status::Unknown && s.failedApid == 23 &&
                s.failedPpid == 0x701 && s.failedReg == 4 && s.failedStatus == status);
@@ -537,6 +584,7 @@ void live() {
 int main() {
     unplugAndReplug();
     partners();
+    poweredDock();
     ccEvidence();
     invalid();
     output();

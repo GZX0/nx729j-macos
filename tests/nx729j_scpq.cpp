@@ -324,6 +324,15 @@ void acSync() {
     // unplug event. ICL and APSD do not establish the power source.
     usb.result=4;
     for (auto &limit:usb.icl) limit=60;
+    // Same USB input after swapping from the PC to an externally
+    // powered dock. Both plug orientations had these exact fields.
+    auto dock=usb;
+    dock.apsd=0x21; dock.result=0x10;
+    for (auto &limit:dock.icl) limit=30;
+    char line[256];
+    assert(Sync::path(dock)==1 && is(dock.source.phase(),"disabled"));
+    assert(dock.format(line,sizeof line,snprintf)>0 &&
+           strstr(line,"apsd=21 result=10 icl=1e1e1e1e otg=disabled apsd_port=float icl_ma=1500/1500/1500/1500"));
     auto battery=usb;
     battery.source.chgr=7; battery.source.dcdc=1; battery.source.usb=4;
     assert(Sync::path(usb)==1 && Sync::path(battery)==0);
@@ -347,9 +356,11 @@ void acSync() {
     assert(!step(2000) && state.cached(5999)==1 && state.cached(6000)==-1);
     assert(!step(6000) && state.cached(6000)==-1 && n==1);
     assert(!step(7000) && state.cached(7000)==1 && n==1);
+    input=dock;
+    assert(!step(7750) && state.cached(7750)==1 && n==1);
     input=battery;
-    assert(!step(8000) && state.cached(8000)==-1 && n==1);
-    input=usb; assert(!step(9000) && state.cached(9000)==-1 && n==1);
+    assert(!step(8500) && state.cached(8500)==-1 && n==1);
+    input=usb; assert(!step(9250) && state.cached(9250)==-1 && n==1);
     input=battery; assert(!step(10000) && n==1);
     readError=-EBUSY;
     assert(step(11000)==-EBUSY && state.cached(11000)==-1 && n==1);

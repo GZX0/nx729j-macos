@@ -2460,31 +2460,54 @@ void nxWcnThread(void *, wait_result_t) {
 }  // namespace
 
 #if defined(NX729J_WCN) && NX729J_WCN
+extern "C" bool nx_ac_profile(void) __attribute__((weak_import));
+extern "C" bool nx_ac_awake(void) __attribute__((weak_import));
 // Explicit desktop command only. Keep the USB/SMMU exclusion in the WLAN
 // attach path. Power detection requires neither a data-role switch nor a
 // DWC3 mapping. In particular, this must not call the boot USB sampler.
 extern "C" int nx_port_status(char *text, unsigned capacity) {
     unsigned value = 0;
+    bool available = true;
+    const auto ready = [&]() {
+        available = available && nx_ac_awake && nx_ac_awake() && nx_wcn_dma::ready();
+        return available;
+    };
     if (!PE_parse_boot_argn("wifi", &value, sizeof value) || value != 5 ||
         !PE_parse_boot_argn("usb", &value, sizeof value) || value ||
-        !__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_wcn_dma::ready())
+        !__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !ready())
         return 0;
-    Window core{}, config{}, observer{};
+    Window core{}, config{}, observer{}, direction{};
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     nx_port_live::Status port{};
     if (mapWindow(core, kSpmiCore, 0x3000, ro) && mapWindow(config, kSpmiCnfg, 0x4000, ro) &&
         mapWindow(observer, kSpmiObs, 0x6000, kIOMapInhibitCache)) {
         const br_arbiter arb{core.va, config.va, 0};
+        // Same input and 0x100-byte read-only range as the board DP
+        // observer. Never use an earlier DPSW snapshot for this cable.
+        char dp[3]={};
+        const bool check=ready() && nx_touch_supply_ready() &&
+            ((nx_ac_profile && nx_ac_profile()) || (nx_online::selected() && nx_online::allowed())) &&
+            (!PE_parse_boot_arg_str("dp",dp,sizeof dp) || (dp[0]=='0' && !dp[1])) &&
+            mapWindow(direction,kTlmm+11*0x1000,0x100,ro) && direction.map->getLength()>=0x100 &&
+            !(reinterpret_cast<uintptr_t>(direction.va)&3u);
+        const auto pin=[&](unsigned off) -> uint32_t {
+            if (!check || (off && off!=4) || !ready() || !nx_touch_supply_ready()) return UINT32_MAX;
+            return direction.va[off/4];
+        };
         port = nx_port_live::connectedSample([](uint32_t *generation, uint32_t *status) {
             if (nx_ucsi_connection) return nx_ucsi_connection(generation, status);
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
-            return nx_port_live::sampleMapped(arb, observer.va);
+            return nx_port_live::withDirection(pin,[&]() {
+                return nx_port_live::sampleMapped(arb, observer.va, ready);
+            });
         }, sheng_dp_is_active && sheng_dp_is_active());
     }
+    release(direction);
     release(observer);
     release(config);
     release(core);
+    if (!ready()) return 0;
     return nx_port_live::format(text, capacity, port, snprintf);
 }
 
@@ -2572,8 +2595,6 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
 
 #include "NxAdcBridge.inc"
 
-extern "C" bool nx_ac_profile(void) __attribute__((weak_import));
-extern "C" bool nx_ac_awake(void) __attribute__((weak_import));
 extern "C" int nx_battery_request(int) __attribute__((weak_import));
 extern "C" int nx_ac_notify(int) __attribute__((weak_import));
 static nx_ac::Sync nxAc{};
