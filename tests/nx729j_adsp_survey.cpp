@@ -57,6 +57,7 @@ static bool requestDuringRead;
 static uint32_t auditRsc[0x2000 / 4];
 static uint32_t pdcVer, pdcCfg, pdcBank;
 static uint32_t irqParam, otherSpi;
+static uint32_t mixedA, mixedB;
 static unsigned pinWrites, pinFault;
 static bool pinMap;
 static uint32_t spiCfg, spiReads, spiChange;
@@ -128,6 +129,7 @@ uint32_t rd(const Window &w, uint64_t at) {
     if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
         if (at!=0x3c) {
             assert(nxWdogAttached && (at==4 || at==0x1c || at==0x40 || at==0x44 || at==0x4c || at==0x58));
+            if (mixedA) return at==mixedA || at==mixedB ? UINT32_MAX : 0u;
             return at==4 ? otherSpi : UINT32_MAX;
         }
         assert(at==0x3c && pdcVer==0x30000);
@@ -1165,6 +1167,7 @@ static void standaloneMailbox() {
         nxPinPrevious={};
         irqParam=0x602f;
         otherSpi=UINT32_MAX;
+        mixedA=mixedB=0;
         nxWdogAttached=false;
         failAt=irqConflict=mailboxChange=mailboxReads=configWrites=reservations=0;
         maps=releases=0;
@@ -1291,6 +1294,28 @@ static void standaloneMailbox() {
         assert(!claims && !threads && !routers && !tcsReads && maps==releases+1);
         if (!i) assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"type_bits=6"));
     }
+    // The real phone reports three all-ones words, including SPI486.
+    // No individual neighbor was recorded. Cover all 15 possible pairs.
+    constexpr unsigned neighbors[]={4,0x1c,0x40,0x44,0x4c,0x58};
+    for (auto a : neighbors) for (auto b : neighbors) if (a<b) {
+        masked();
+        smem[part+3]=32; // No slave-kernel slot or activity counters.
+        mixedA=a;
+        mixedB=b;
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(!strcmp(report,"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                             "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 applied=0"));
+        now+=1000000000;
+        assert(!nx_pdc_pin(1) && nx_pdc_pin(0)==2 && pinWrites==1);
+        for (unsigned i=0;i<2;++i) {
+            now+=i ? 96000000000ull : 1000000000ull;
+            assert(nx_pdc_status(report,sizeof report)>0);
+            assert(!strcmp(report,"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                                 "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 applied=0"));
+        }
+        assert(!pdcBank && spiCfg==UINT32_MAX && !claims && !threads && !routers && !tcsReads);
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+    }
     for (unsigned i=0;i<20;++i) {
         masked();
         if (i==0) irqParam=0;
@@ -1338,6 +1363,23 @@ static void standaloneMailbox() {
     assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
     now+=1000000000;
     assert(nx_pdc_pin(1)==-ENOTSUP && !pinWrites);
+    assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"veto=1"));
+    // A dropped reservation or failed mapping must not be forgotten
+    // when a second request arrives after the line looks quiet again.
+    for (unsigned i=0;i<4;++i) {
+        masked();
+        assert(nx_pdc_status(report,sizeof report)>0);
+        now+=1000000000;
+        if (i&1) failAt=maps+2;
+        else pendingOnReserve=true;
+        if (i<2) assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+        else assert(nx_pdc_pin(1)==-EBUSY);
+        pendingOnReserve=false;
+        failAt=0;
+        assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"veto=1"));
+        now+=1000000000;
+        assert(nx_pdc_pin(1)==-ENOTSUP && !pinWrites && !nx_pdc_pin(0));
+    }
     // A torn sample, unexpected type, or a peer restart cannot be
     // forgotten by reading a later, apparently idle snapshot.
     for (unsigned i=0;i<4;++i) {

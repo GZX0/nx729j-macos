@@ -708,7 +708,11 @@ class HardwareReports(unittest.TestCase):
                 live["hardware_report"](data, "pdc-pin")
         sample = (b"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 direct=1 "
                   b"spi_ones=7/7 smem=5 change=0 slave=zero veto=0 applied=0")
+        # 8efec2c on NX729J, before and after the sole masked type write.
+        phone = (b"PDC6 masked=1 type_bits=4 enable_bit=0 wdog=71 spis=47 gpios=96 direct=1 "
+                 b"spi_ones=3/7 smem=0 change=0 slave=absent veto=0 applied=0")
         for row in (sample, sample.replace(b"type_bits=4", b"type_bits=6"),
+                    phone, phone.replace(b"type_bits=4", b"type_bits=6"),
                     sample.replace(b"change=0", b"change=4").replace(b"veto=0", b"veto=1"),
                     sample.replace(b"spis=47 gpios=96 direct=1", b"spis=255 gpios=255 direct=0")):
             self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", row, row.decode())

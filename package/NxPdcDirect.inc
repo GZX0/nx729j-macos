@@ -43,6 +43,15 @@ static_assert(NxDirectSample::offsets[2]==NxDirectPin::spiOffset,"SPI486");
 static NxDirectSample nxPinPrevious;
 static bool nxPinVeto;
 
+// Only under NxAuditLease. Opening a mapping includes checking the
+// retained IRQ routes. A failure can mean lost ownership, so a later
+// quiet sample must not make a write eligible again in this boot.
+static int nxDirectReject(int error=-EBUSY) {
+    nxPinVeto=true;
+    nxPinPrevious={};
+    return error;
+}
+
 // Called only with NxAuditLease held. Require the exact masked routes
 // retained after the parent trial, not just a handler on the right IRQ.
 static bool nxDirectReady() {
@@ -114,15 +123,7 @@ static int nxDirectStatus(char *text, unsigned size) {
     if (!guard.acquired || !nxDirectReady() || !nx_online::allowed()) return -EBUSY;
     NxDirectMap mapping{};
     NxDirectSample x{};
-    if (!mapping.open(false)) {
-        nxPinPrevious={};
-        return -EBUSY;
-    }
-    if (!mapping.sample(x)) {
-        nxPinVeto=true;
-        nxPinPrevious={};
-        return -EBUSY;
-    }
+    if (!mapping.open(false) || !mapping.sample(x)) return nxDirectReject();
     const auto &old=nxPinPrevious;
     const int delta=!old.activity.valid ? 0 : !old.sameRoute(x) ? -1 :
                     nx_adsp_activity_compare(&old.activity,&x.activity);
@@ -133,7 +134,7 @@ static int nxDirectStatus(char *text, unsigned size) {
         "spi_ones=%u/7 smem=%u change=%d slave=%s veto=%u applied=0",
         x.cfg,x.spis(),x.gpios(),unsigned(x.direct()),x.ones(),x.activity.present,
         delta<0 ? -1 : delta,!x.input ? "absent" : x.slave ? "busy" : "zero",unsigned(nxPinVeto));
-    if (n<=0 || unsigned(n)>=size) {nxPinPrevious={}; return -EOVERFLOW;}
+    if (n<=0 || unsigned(n)>=size) return nxDirectReject(-EOVERFLOW);
     nxPinPrevious=x;
     return n;
 }
@@ -155,20 +156,19 @@ extern "C" int nx_pdc_pin(int request) {
     };
     if (!recent()) return -EAGAIN;
     NxDirectMap mapping{};
-    if (!mapping.open(true)) return -EBUSY;
+    if (!mapping.open(true)) return nxDirectReject();
     auto stable=[&](uint32_t cfg) {
         NxDirectSample x{};
         return mapping.sample(x) && x.cfg==cfg && !x.slave && x.sameRoute(old) &&
                !nx_adsp_activity_compare(&old.activity,&x.activity) && nxDirectHeld();
     };
-    if (!stable(4)) {nxPinVeto=true; return -EBUSY;}
-    if (!recent() || !nxDirectHeld()) return -EBUSY;
+    if (!stable(4) || !recent() || !nxDirectHeld()) return nxDirectReject();
     const Window &w=mapping.main.w;
     if (!nxDirectReady() || rd(w,NxDirectPin::versionOffset)!=nx_adsp::Pdc3::version ||
         !nxDirectReady() || rd(w,nxIrqParam)!=old.param ||
         !nxDirectReady() || rd(w,NxDirectPin::bankOffset)!=nxParentBank ||
         !nxDirectReady() || rd(w,NxDirectPin::configOffset)!=nx_adsp::Pdc3::high ||
-        !nxDirectReady()) {nxPinVeto=true; return -EBUSY;}
+        !nxDirectReady()) return nxDirectReject();
     __atomic_store_n(&nxPinTrial,1u,__ATOMIC_RELEASE);
     // Only 0x0b220128, exactly 4 -> 6. Never clear a possibly real edge,
     // retry a failed store, or rewrite a shared enable or SPI word.
