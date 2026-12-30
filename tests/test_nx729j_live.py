@@ -725,6 +725,47 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](sample.replace(old, new), "pdc")
 
+    def test_masked_spi_trial(self):
+        self.assertNotIn("nxpdc_spi", live["HARDWARE_QUERIES"]["snapshot"])
+        for i, label in enumerate(("idle", "active", "verified_masked", "uncertain", "refused")):
+            self.check_cache("pdc-spi", "/usr/sbin/sysctl -n kern.nxpdc_spi", str(i).encode(),
+                             f"pdc_spi={i} result={label}")
+        for bad in (b"", b"-1", b"5", b"02", b" 2", b"1\n1", b"2\n\n", b"2 trailing"):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](bad, "pdc-spi")
+
+    def test_masked_spi_sample(self):
+        sample = (b"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 direct=1 "
+                  b"spi_ones=3/7 smem=0 change=0 slave=absent veto=0 "
+                  b"spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none applied=0")
+        edge = sample.replace(b"spi486=ones", b"spi486=edge").replace(b"3/7", b"2/7")
+        blocked = sample.replace(b"veto=0", b"veto=1").replace(b"guard=1", b"guard=0")
+        mismatch = sample.replace(b"layout=1", b"layout=0").replace(b"missing=0 block=none", b"missing=3 block=layout")
+        for row in (sample, edge, mismatch,
+                    blocked.replace(b"none", b"bank").replace(b"bank_idle=1", b"bank_idle=0"),
+                    *(blocked.replace(b"none", r) for r in
+                      (b"route", b"changed", b"veto", b"group", b"enabled", b"pending", b"active"))):
+            self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", row)
+        for base, valid in ((sample, (3,)), (edge, (2,)), (mismatch, range(1, 7))):
+            for i in range(9):
+                row = base.replace(b"2/7" if base == edge else b"3/7", f"{i}/7".encode())
+                if i in valid:
+                    self.assertEqual(live["hardware_report"](row, "pdc"), row.decode())
+                else:
+                    with self.assertRaises(ValueError):
+                        live["hardware_report"](row, "pdc")
+        for bad in (edge.replace(b"type_bits=6", b"type_bits=4"),
+                    blocked, sample.replace(b"missing=0", b"missing=01"), sample.replace(b"missing=0", b"missing=1"),
+                    mismatch.replace(b"missing=3", b"missing=112"), blocked.replace(b"none",b"unknown"),
+                    sample.replace(b"block=none", b"block=active"),
+                    sample.replace(b"spi486=ones", b"spi486=level"),
+                    sample.replace(b" layout=1", b""), sample.replace(b" guard=1", b""),
+                    sample.replace(b"layout=1", b"layout=2"), sample.replace(b"bank_idle=1", b"bank_idle=01"),
+                    sample.replace(b"guard=1", b"guard=-1"), sample.replace(b"guard=1", b"guard=1 guard=0"),
+                    sample.replace(b"slave=absent", b"slave=busy"), sample + b"\ntrailing"):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](bad, "pdc")
+
     def test_adsp_ipcc_config_is_not_a_received_id(self):
         for mode in (b"explicit", b"read", b"na"):
             row = self.irq + self.drv2.replace(b" applied", b" ipcc_ack=" + mode + b" applied")

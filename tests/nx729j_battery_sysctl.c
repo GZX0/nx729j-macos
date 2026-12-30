@@ -74,6 +74,7 @@ static int (*nx_battery_request)(int);
 static int (*nx_ipcc_claim)(int);
 static int (*nx_pdc_parent)(int);
 static int (*nx_pdc_pin)(int);
+static int (*nx_pdc_spi)(int);
 static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -264,6 +265,47 @@ static void test_parent(void) {
     assert(!run(&nxpdc_pin,&write) && ipcc.requests==previous+2 && command.starts==starts);
 }
 
+static void test_spi(void) {
+    const int previous = ipcc.requests, starts = command.starts, queries = command.queries;
+    int value = 1;
+    struct sysctl_req read = {0}, write = {.newptr = &value, .newlen = sizeof value};
+    assert(nxpdc_spi.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxpdc_spi.format, "I"));
+    assert(run(&nxpdc_spi, &read) == ENOTSUP && run(&nxpdc_spi, &write) == ENOTSUP);
+    nx_pdc_pin = NULL;
+    nx_pdc_spi = claim;
+    uid = 501;
+    for (ipcc.state = 0; ipcc.state <= 4; ++ipcc.state) {
+        assert(!run(&nxpdc_spi, &read) && read.old_value == ipcc.state);
+        assert(run(&nxpdc_spi, &write) == EPERM);
+    }
+    uid = 0;
+    assert(run(&nxpdc_spi, &read) == EIO && run(&nxpdc_spi, &write) == EIO);
+    ipcc.state = -1;
+    assert(run(&nxpdc_spi, &read) == EIO && run(&nxpdc_spi, &write) == EIO);
+    ipcc.state = 0;
+    write.newlen = sizeof value - 1;
+    assert(run(&nxpdc_spi, &write) == EINVAL);
+    write.newlen = sizeof value;
+    value = 0;
+    assert(run(&nxpdc_spi, &write) == EINVAL);
+    value = 2;
+    assert(run(&nxpdc_spi, &write) == EINVAL);
+    value = 1;
+    write.copy_error = EFAULT;
+    assert(run(&nxpdc_spi, &write) == EFAULT);
+    write.copy_error = 0;
+    write.copyin_error = EFAULT;
+    assert(run(&nxpdc_spi, &write) == EFAULT && ipcc.requests == previous);
+    write.copyin_error = 0;
+    ipcc.result = -EBUSY;
+    assert(run(&nxpdc_spi, &write) == EBUSY && ipcc.requests == previous + 1);
+    ipcc.result = 0;
+    assert(!run(&nxpdc_spi, &write) && write.old_value == 0);
+    assert(!run(&nxpdc_spi, &read) && read.old_value == 2 && ipcc.requests == previous + 2);
+    assert(command.starts == starts && command.queries == queries);
+}
+
 static unsigned source_reads, source_writes;
 static int publish(int action) {
     if (action == -1) { ++source_reads; return 1; }
@@ -340,6 +382,7 @@ int main(void) {
     test_start();
     test_ipcc();
     test_parent();
+    test_spi();
     test_publish();
     test_previous();
     return 0;

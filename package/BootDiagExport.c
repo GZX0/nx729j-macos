@@ -1021,6 +1021,7 @@ extern int nx_battery_request(int) __attribute__((weak_import));
 extern int nx_ipcc_claim(int) __attribute__((weak_import));
 extern int nx_pdc_parent(int) __attribute__((weak_import));
 extern int nx_pdc_pin(int) __attribute__((weak_import));
+extern int nx_pdc_spi(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
@@ -1066,6 +1067,14 @@ static int nx_pin_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   return nx_irq_trial(oidp, req, nx_pdc_pin, 3);
 }
+static int nx_spi_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_pdc_spi, 4);
+}
+static const char d_nx_spi[] BDE_DC =
+    "NX729J masked SPI486 trial (write 1, 0 idle, 1 active, 2 verified masked, 3 uncertain, 4 refused, DSP stays blocked)";
+SYSCTL_PROC(_kern, OID_AUTO, nxpdc_spi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_spi_action, "I", d_nx_spi);
 static const char d_nx_pin[] BDE_DC =
     "NX729J masked PDC6 type trial after parent (write 1, 0 idle, 1 active, 2 verified, 3 uncertain, DSP stays blocked)";
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc_pin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

@@ -58,6 +58,9 @@ static uint32_t auditRsc[0x2000 / 4];
 static uint32_t pdcVer, pdcCfg, pdcBank;
 static uint32_t irqParam, otherSpi;
 static uint32_t mixedA, mixedB;
+static bool spiMapped, spiGuarded, useShape;
+static unsigned spiWrites, spiFault;
+extern uint64_t now;
 static unsigned pinWrites, pinFault;
 static bool pinMap;
 static uint32_t spiCfg, spiReads, spiChange;
@@ -73,6 +76,7 @@ static bool requestDuringAudit;
 static bool mockAttached;
 extern "C" int nx_battery_request(int);
 extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
+    assert(!spiGuarded); // The registration lock is non-recursive.
     assert(id == 37 || id == 261 || id == 518);
     observeAccess();
     ++auditCalls;
@@ -90,11 +94,16 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route)
 bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIOMapInhibitCache) {
     const bool claim = &w == &gIpcc && base == kIpcc && size == 0x1000;
     const bool pin=base==0xb220000 && size==0x2000 && flags==kIOMapInhibitCache;
+    const bool spi=base==0x174000f0 && size==0x64 && flags==kIOMapInhibitCache;
+    if (spi) {
+        assert(nxWdogAttached && nxIpccAttached && pdcCfg==6 && !pdcBank && nx_battery_request(0)==4);
+        spiMapped=true;
+    }
     if (pin) {
         assert(nxWdogAttached && nxIpccAttached && nx_battery_request(0)==4);
         pinMap=true;
     }
-    assert(flags == (claim || pin ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
+    assert(flags == (claim || pin || spi ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
     if (++maps == failAt) return false;
     if (claim) w.va = reinterpret_cast<uint8_t *>(&ipccConfig);
     else if (&w == &gSmemW && base == 0x81d00000 && size == sizeof smem) w.va = reinterpret_cast<uint8_t *>(smem);
@@ -130,6 +139,13 @@ uint32_t rd(const Window &w, uint64_t at) {
         if (at!=0x3c) {
             assert(nxWdogAttached && (at==4 || at==0x1c || at==0x40 || at==0x44 || at==0x4c || at==0x58));
             if (mixedA) return at==mixedA || at==mixedB ? UINT32_MAX : 0u;
+            if (useShape) {
+                if (at==4) return otherSpi;
+                if (at==0x1c) return 0xf8000000u;
+                if (at==0x44) return 0x3fffffffu;
+                if (at==0x58) return 0x00fff000u;
+                return UINT32_MAX;
+            }
             return at==4 ? otherSpi : UINT32_MAX;
         }
         assert(at==0x3c && pdcVer==0x30000);
@@ -247,7 +263,24 @@ bool nxBlocked() { return blocked; }
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
 extern "C" int nx_pdc_pin(int);
+extern "C" int nx_pdc_spi(int);
 void nxWatchdogIrq(void *) { abort(); }
+extern "C" int armcpu_nx_pdc_guard(void (*handler)(void *), int (*fn)(void *), void *context) {
+    assert(handler==nxWatchdogIrq && fn && context && nxWdogAttached && !spiGuarded);
+    if (spiFault==1) return -2;
+    if (spiFault>=101 && spiFault<=104) return -int(spiFault);
+    if (spiFault==2) pdcBank=0x10000;
+    if (spiFault==3) spiCfg^=0x80000000;
+    if (spiFault==4) ipccConfig^=2;
+    if (spiFault==5) otherSpi^=1;
+    if (spiFault==6) pdcCfg=4;
+    if (spiMapped && spiFault==15) smem[4096/4+12+9]=kReady;
+    if (spiMapped && spiFault==16) now+=30000000000ull;
+    spiGuarded=true;
+    const int rc=fn(context);
+    spiGuarded=false;
+    return spiFault==7 && spiWrites ? -2 : rc;
+}
 void ipccIrq(void *) { abort(); }
 int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
     if (id==518) {
@@ -276,6 +309,20 @@ int armcpu_nx_adsp_reserve(uint32_t id, void (*handler)(void *)) {
     return refuseReserve ? -EBUSY : 0;
 }
 void wr(const Window &w, uint64_t off, uint32_t value) {
+    if (w.va==reinterpret_cast<uint8_t *>(&spiCfg)) {
+        assert(spiMapped && spiGuarded && ++spiWrites==1 && nx_pdc_spi(0)==1);
+        assert(nx_pdc_spi(1)==-EBUSY && nx_battery_request(1)==-EALREADY);
+        assert(off==0x3c && value==0xffffffbf && spiCfg==UINT32_MAX);
+        assert(!pdcBank && pdcCfg==6 && pinWrites==1 && nx_battery_request(0)==4);
+        if (spiFault!=8) spiCfg=value;
+        if (spiFault==9) spiCfg^=1;
+        if (spiFault==10) awake=false;
+        if (spiFault==11) pdcBank|=64;
+        if (spiFault==12) pendingOnReserve=true;
+        if (spiFault==13) otherSpi^=2;
+        if (spiFault==14) smem[4096/4+12+9]=kReady;
+        return;
+    }
     if (w.va==reinterpret_cast<uint8_t *>(&pdcVer)) {
         assert(pinMap && ++pinWrites==1 && off==0x128 && value==6 && pdcCfg==4);
         assert(nx_pdc_pin(0)==1 && nx_pdc_pin(1)==-EBUSY);
@@ -1164,6 +1211,8 @@ static void standaloneMailbox() {
         parentFault=parentRequests=nxParentTrial=spiChange=0;
         pinMap=nxPinVeto=false;
         pinWrites=nxPinTrial=pinFault=0;
+        spiWrites=nxSpiTrial=spiFault=0;
+        spiMapped=spiGuarded=useShape=false;
         nxPinPrevious={};
         irqParam=0x602f;
         otherSpi=UINT32_MAX;
@@ -1310,11 +1359,79 @@ static void standaloneMailbox() {
         for (unsigned i=0;i<2;++i) {
             now+=i ? 96000000000ull : 1000000000ull;
             assert(nx_pdc_status(report,sizeof report)>0);
-            assert(!strcmp(report,"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 "
-                                 "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 applied=0"));
+            assert(strstr(report,"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 "
+                                 "direct=1 spi_ones=3/7 smem=0 change=0 slave=absent veto=0 "
+                                 "spi486=ones layout=0 bank_idle=1 guard=1 missing=")==report);
+            assert(strstr(report," block=layout applied=0") && !strstr(report," missing=0 "));
         }
+        now+=1000000000;
+        assert(nx_pdc_spi(1)==-ENOTSUP && !spiMapped && !spiWrites);
         assert(!pdcBank && spiCfg==UINT32_MAX && !claims && !threads && !routers && !tcsReads);
         assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+    }
+    // A synthetic layout covering all mapped inputs. The aggregate 3/7
+    // captured on hardware does not specify these individual values.
+    const auto prepared=[&]() {
+        masked();
+        useShape=true;
+        otherSpi=0x80000000;
+        assert(nx_pdc_spi(2)==-EINVAL && nx_pdc_spi(1)==-ENOTSUP);
+        assert(nx_pdc_status(report,sizeof report)>0);
+        now+=1000000000;
+        assert(!nx_pdc_pin(1) && nx_pdc_pin(0)==2);
+        assert(nx_pdc_spi(1)==-ENOTSUP && !spiMapped);
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(strstr(report,"spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none applied=0"));
+        assert(nx_pdc_spi(1)==-EAGAIN && !spiMapped);
+        now+=1000000000;
+    };
+    const char *causes[]={"block=group","block=enabled","block=pending","block=active"};
+    for (unsigned i=0;i<4;++i) {
+        prepared();
+        spiFault=101+i;
+        assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,causes[i]));
+        spiFault=0;
+        assert(nx_pdc_spi(1)==-ENOTSUP && !spiMapped && !spiWrites);
+    }
+    for (unsigned i=0;i<=16;++i) {
+        prepared();
+        spiFault=i;
+        const int rc=nx_pdc_spi(1);
+        awake=true;
+        const bool refused=(i && i<=6) || i>=15;
+        assert(rc==(i==0 ? 0 : refused ? -EBUSY : -EIO));
+        assert(nx_pdc_spi(0)==(i==0 ? 2 : refused ? 4 : 3));
+        assert(spiWrites==unsigned(!refused) && nx_pdc_spi(1)==-EALREADY);
+        assert(!spiGuarded && !claims && !threads && !routers && !tcsReads && !nxAuditBusy);
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+        assert(maps==releases+1);
+        if (!i) {
+            assert(nx_pdc_status(report,sizeof report)>0);
+            assert(strstr(report,"spi_ones=2/7") && strstr(report,"veto=0 spi486=edge layout=1 bank_idle=1 guard=1"));
+            assert(!pdcBank && spiCfg==0xffffffbf && spiWrites==1);
+            spiCfg^=0x80000000;
+            assert(nx_pdc_status(report,sizeof report)==-EBUSY && !*report);
+        }
+    }
+    for (unsigned i=0;i<10;++i) {
+        prepared();
+        if (i==0) now+=30000000000ull;
+        if (i==1) failAt=maps+2;
+        if (i==2) smem[part+12+9]=kReady;
+        if (i==3) parentFault=3;
+        if (i==4) spiChange=spiReads+4;
+        if (i==5) pendingOnReserve=true;
+        if (i==6) irqParam=0x612e;
+        if (i==7) otherSpi^=1;
+        if (i==8) spiFault=1;
+        if (i==9) pdcBank=0x200;
+        if (i==8) {
+            assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"veto=1") && strstr(report,"guard=0"));
+            spiFault=0;
+        }
+        assert(nx_pdc_spi(1)<0 && !spiWrites && !nxAuditBusy);
+        assert(nx_pdc_spi(0)==(i==0 || i==8 ? 0 : 4));
+        assert(nx_battery_request(0)==4 && !claims && !threads && !routers && !tcsReads);
     }
     for (unsigned i=0;i<20;++i) {
         masked();
