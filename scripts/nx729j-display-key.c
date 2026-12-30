@@ -24,6 +24,10 @@ static int read_press(const char *node, uint32_t *seq) {
     return size == sizeof *seq ? 0 : EINVAL;
 }
 
+static int interrupted_read(int error) {
+    return error == EINTR || error == EAGAIN || error == EBUSY || error == ENOMEM;
+}
+
 static int console_owner(uid_t uid) {
     struct stat st;
     return stat("/dev/console", &st) == 0 && S_ISCHR(st.st_mode) && st.st_uid == uid;
@@ -78,13 +82,21 @@ int main(int argc, char **argv) {
     uint32_t last = 0, last_hold = 0;
     pid_t child = 0;
     uint64_t previous = 0;
-    int armed = 0;
+    int armed = 0, hold_gap = 0;
     for (;;) {
         uint32_t seq;
         const int error = read_press(NODE, &seq);
         if (error == ENOENT || error == ENOTSUP) {
             if (check) puts(NODE "=unsupported");
             return 0;
+        }
+        // A transient read error is a discontinuity, not a press. This is
+        // a RunAtLoad-only job: exiting would disable taps until next login.
+        // Baseline both counters on the first successful sample afterwards.
+        if (error && !check && interrupted_read(error)) {
+            armed = 0;
+            if (delay_ms(150)) return 1;
+            continue;
         }
         if (error) return 1;
         if (check) {
@@ -99,11 +111,15 @@ int main(int argc, char **argv) {
             if (rc == child || (rc < 0 && errno == ECHILD)) child = 0;
         }
         uint32_t hold = 0;
-        if (menu && read_press(HOLD, &hold)) menu = 0; // Older kernel, keep taps.
+        const int hold_error = menu ? read_press(HOLD, &hold) : 0;
+        if (hold_error && !interrupted_read(hold_error)) menu = 0; // Older kernel, keep taps.
         const int owner = console_owner(uid);
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
         const int fresh = consume(&last, seq);
-        const int released = menu && consume(&last_hold, hold);
+        // A missed hold must not mask a good tap, permanently disable the
+        // menu, or replay a release that happened during the gap.
+        const int released = menu && !hold_error && consume(&last_hold, hold) && !hold_gap;
+        hold_gap = hold_error != 0;
         const int pending = released && !seq && !child;
         const int act = (fresh || pending) && armed && owner && now - previous <= 375 * MS;
         previous = now;

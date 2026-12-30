@@ -18,6 +18,7 @@
 struct stat { unsigned st_uid, st_mode; };
 enum { Other = 1, Late = 2, Missing = 4, BadSize = 8, Denied = 16, FailSpawn = 32 };
 enum { Hold1 = 64, Hold2 = 128, Old = 256, Revoke = 512, Busy = 1024, BadScript = 2048 };
+enum { TapGap = 4096, HoldGap = 8192, BothMissing = 16384 };
 struct sample { uint32_t seq; int flags; };
 static const struct sample *samples;
 static unsigned count, index_read, uid = 501, effective = 501, actions, waits;
@@ -33,6 +34,7 @@ static int sysctlbyname(const char *name, void *data, size_t *len, void *newp, s
         assert(*len == 4 && !newp && !n);
         ++reads;
         if (flags & Old) { errno = ENOENT; return -1; }
+        if (flags & HoldGap) { errno = EAGAIN; return -1; }
         uint32_t value = (flags & (Hold1 | Hold2)) / Hold1;
         if (confirms++ && (flags & Revoke)) value = 0;
         memcpy(data, &value, 4);
@@ -45,6 +47,8 @@ static int sysctlbyname(const char *name, void *data, size_t *len, void *newp, s
     flags = s.flags;
     if (flags & Missing) { errno = ENOTSUP; return -1; }
     if (flags & Denied) { errno = EACCES; return -1; }
+    if (flags & TapGap) { errno = EINTR; return -1; }
+    if (flags & BothMissing) { errno = ENOMEM; return -1; }
     if (flags & Late) now += 700000000ull;
     if (flags & BadSize) *len = 1;
     memcpy(data, &s.seq, *len);
@@ -160,6 +164,15 @@ int main(void) {
     assert(!RUN(S(0), S(1), {1, FailSpawn}, S(1), S(1)) && actions == 1 && !waits);
     assert(!RUN(S(0), {0, Hold1}) && !dialogs && !reads);
     assert(!MENU({0, Old}, S(1), S(1)) && reads == 1 && !dialogs && actions == 1);
+    assert(!RUN(S(0), {0, TapGap}, S(1), S(1), S(2), S(2)) && actions == 1);
+    assert(!RUN(S(0), S(1), {0, TapGap}, S(1), S(1)) && !actions);
+    assert(!MENU(S(0), {0, HoldGap}, {0, Hold1}, {0, Hold1}, S(0), {0, Hold2})
+           && dialogs == 1 && !actions);
+    assert(!MENU(S(0), {1, HoldGap}, S(1), S(0), {0, Hold2}) && actions == 1 && dialogs == 1);
+    assert(!MENU(S(0), {0, BothMissing}, {0, Hold1}, {0, Hold1}, {0, Hold2})
+           && dialogs == 1 && !actions);
+    assert(interrupted_read(EBUSY) && !interrupted_read(ENOENT) && !interrupted_read(ENOTSUP)
+           && !interrupted_read(EINVAL) && !interrupted_read(EACCES));
     assert(!MENU({0, Hold1}, {0, Hold1}, S(0), {0, Hold1}) && !dialogs);
     assert(!MENU(S(0), {0, Hold1}, {0, Hold1}, S(0), {0, Hold2}) && dialogs == 2 && !actions);
     assert(!MENU(S(0), {0, Hold1 | Revoke}, {0, Hold1}) && !dialogs);
