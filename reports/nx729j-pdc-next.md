@@ -1,5 +1,34 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
+## 本地待合并的 SPI486 试验
+
+2026-12-30。手机仍运行 `8efec2c`，新代码尚未编入内核。该版本本轮重新采集的第 7 项为 `type_bits=6 enable_bit=0 wdog=71 spi_ones=3/7 veto=0`。开机约 38 分钟时 SSH 仍在线，`wifi st=17 err=0`，`nxbat_start=4`，`ucsi=offline gen=0`。本次未写 SPI486、启用共享使能位或启动 DSP。
+
+### 依据与限制
+
+- `e4ed8af` 给[基础设备树检查](../scripts/nx729j-adsp-irqs.py)增加 `--a17-spi-word`。实包 7 份基础树均通过，覆盖树未应用。已核对 143 个输入的映射、同字 7 条 PDC 引用和 3 条直接 GIC 引用。温度控制器的 506、507、508 要求高电平，三者直接指向 GIC，不能据此断言它们经由 PDC。
+- [模块检查](../scripts/nx729j_ramdisk.py)在指纹匹配后核对 A17 的第 2 段 MMIO 资源、锁、调用目标、位选择和读写屏障。与[同平台公开的驱动](https://github.com/OnePlusOSS/android_kernel_oneplus_sm8550/blob/c462ef8ffab7a58e035ee04705b16cdfced494b1/drivers/irqchip/qcom-pdc.c#L114-L165)一致，选择边沿时只清目标位。驱动没有对全 1 单独报错，仍不清楚这是有效的上电状态还是访问受限。
+- `2c144ff` 的 [ArmCpu 补丁](../patches/nx729j-armcpu.patch)禁止通用接口解除三条已预留中断的屏蔽。新接口持注册锁，回调前后复核 RSC 37、IPCC 261、看门狗 518 和 INTID 512–543 整组。锁只约束本机的注册操作，无法排除外部固件写入。
+- `2053650` 的 [SPI486 测试](../package/NxPdcDirect.inc)只接受单独的管理员请求。不会在开机、查询缓存、保留父线或设置主窗后自动写入。仅测试第二窗中的一位，不写 PDC 使能字、清 pending、改变供电、交接 Wi-Fi 或解除中断屏蔽。
+
+### 下次合并后如何判读
+
+1. 验收内核新增 `armcpu_nx_pdc_guard`、`nx_pdc_spi` 和 `kern.nxpdc_spi` 的注册与处理函数。按下文 `8efec2c` 的三步分别采样和读回。任何异常、掉线或不确定结果都停止，不能把写命令的旧值回显当成新状态。
+2. 主窗试验返回 2 后，重新采集第 7 项。先只看 `kern.nxpdc6`。要求 `type_bits=6 enable_bit=0 wdog=71 direct=1 change=0 veto=0 spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none`。其中 `missing` 统计除目标位外的映射位中有多少为低。要求 47 条直接 SPI、96 个 GPIO、此前测得的 3 个全 1 字和全部已映射位为高。这是一组保守的试验条件，尚未在手机上确认。即便通过，也不能证明独占访问。
+3. 严格区分已测到的 `3/7` 和模拟的具体位分布。未核实共享字的访问条件前保留只读结果。若安排独立试验，新样本有效期为 0.5–30 秒。管理员接口 `kern.nxpdc_spi` 只接受请求 1。先以只读映射检查，随后重做完整检查，锁内复核 SMEM、IPCC、主窗和第二窗。仅允许在地址 `0x1740012c` 尝试一次 `0xffffffff → 0xffffffbf`。任一写后检查失败都不重试或回写旧值。
+4. 通过[电脑侧只读命令](../scripts/nx729j-live.py)的 `--hardware pdc-spi` 读取结果。0 尚未执行，1 进行中，2 屏蔽下写入及读回一致，3 写后不确定，4 写前拒绝。返回 2 时须重新采集第 7 项，预期 `spi486=edge spi_ones=2/7`。即使成功仍保持 `nxbat_start=4`，真实中断、ADSP、UCSI、Hub 和 DP 需另行验证。
+
+| `block` | 停止原因 |
+| --- | --- |
+| `layout` | 七个配置字或直接输入数与试验条件不符。记录 `missing` 和 `spi_ones` |
+| `bank`、`group` | 共享使能字非空，或同组中断有不可确认的归属 |
+| `enabled`、`pending`、`active` | 同组中断已启用、待处理或正在服务 |
+| `route`、`changed`、`veto` | 中断保留条件不成立、读回变化，或之前已否决 |
+
+### 回归结果
+
+本机 113 项测试通过，涵盖 ArmCpu 补丁正反应用、GIC 注册与故障注入、ADSP 资源和观察、启动控制、在线诊断及 A17 模块。手机通过 SSH 在临时目录使用 Apple Clang 21 和 UBSan 运行 sysctl、ArmCpu GIC、PDC 三组 ARM64 用户态模拟，均通过。使用模拟的寄存器和中断，未加载内核驱动。模拟覆盖只读映射失败、锁等待期间对端出现或样本过期、写入丢失、其他位变化、写后丢失屏蔽以及再次申请。
+
 ## 8efec2c 真机验证结果
 
 2026-12-30，手机启动 [8efec2c 在线版](nx729j-build.md)，通过 SSH 在同一次启动中完成了三个独立动作。**PDC6 主窗在屏蔽状态下能改为上升沿并保持。** SPI486 所在的第二窗配置字始终返回全 1，实际中断送达仍待验证。保留本机记录 `ci-52696630792/device-trials.json`。
