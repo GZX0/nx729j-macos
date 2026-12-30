@@ -1,14 +1,30 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
-## 8efec2c 的独立测试
+## 8efec2c 真机验证结果
 
-2026-12-30，`ab2de2b` 已编入 [8efec2c 两份镜像](nx729j-build.md)，新增接口的实际注册已在内核文件中确认。手机仍运行 `70fd20c`，没有 `kern.nxpdc_pin`。再次通过 SSH 查询得到 `nxipcc_claim=2 nxpdc_parent=2 nxbat_start=4`、`ucsi=offline gen=0` 和 `wifi st=17 err=0`。保持电脑直连即可。现阶段接 Hub 无法验证主机角色。
+2026-12-30，手机启动 [8efec2c 在线版](nx729j-build.md)，通过 SSH 在同一次启动中完成了三个独立动作。**PDC6 主窗在屏蔽状态下能改为上升沿并保持。** SPI486 所在的第二窗配置字始终返回全 1，实际中断送达仍待验证。保留本机记录 `ci-52696630792/device-trials.json`。
+
+| 时点 | 新采样或状态回读 | 结论 |
+| --- | --- | --- |
+| 初始，缓存 4 | `claim/parent/pin=0/0/0 start=1`，三条线路均为 `60`，`ipcc_ack=read type_bits=4 enable_bit=0 spi_error=ones` | 启动未自动执行试验 |
+| IPCC，缓存 6 | `claim=2 ipcc=61 conflict=2 unknown=0 ipcc_ack=explicit ipcc_held=1`，PDC6 不变 | AP 预留并屏蔽了 INTID 261 |
+| GIC518 | `parent=2 pin=0 start=4 masked=1 wdog=71 type_bits=4 enable_bit=0` | 父线已切边沿，主窗仍为高电平 |
+| 独立配置 PDC6，缓存 8 和 9 | `pin=2 type_bits=6 enable_bit=0 wdog=71`，相隔约 96 秒再次采样一致 | 本次仅写主窗引脚类型一次，未改共享使能位和第二窗 |
+| 复查，缓存 11 | `claim/parent/pin=2/2/2 start=4 publish=0`，`ucsi=offline gen=0`，`wifi st=17 err=0` | 本次启动仍禁止开启 DSP。电脑直连，CC2 受电，无温度报警 |
+
+主窗实测 `spis=47 gpios=96 direct=1`。变更前后均为 `spi_ones=3/7 smem=0 change=0 slave=absent veto=0`。没有对端活动计数和 slave-kernel 槽，无法证明 DSP 已停机。七个字中四个有非全 1 读数，因此整窗统一返回全 1 的解释不成立。目标字始终全 1，其余两个全 1 的位置未导出，不能借此推断目标字可写。
+
+### 下一步核对 SPI486
+
+复查用户提供的 HyperOS 4 `vendor_boot.img` 七份基础树，未应用 overlay。按 `qcom,pdc-ranges` 将已启用节点的中断映射到 SPI 480–511 后，七份结果一致。偏移 `+0x3c` 中，ADSP 的 486 和 USB 的 494、495 均要求上升沿，对应掩码 `0x0000c040`。SPMI 的 481、483，EUD 的 491 和 USB 的 497 要求高电平，对应 `0x0002080a`。这些掩码只描述静态需求，不能用来写寄存器。
+
+下一步应在同机已绑定 ADSP 和 USB 的环境中核对实际触发配置及对应位的可读性。若能得到有效参考值，再评估 AP 的访问权限、共享字所有权和真实中断投递。主窗改型成功不能代替上述证据。当前 macOS 不再请求 DSP 启动，暂不进行 Hub 或显示器插拔测试。
 
 ### 为什么可以单独测这一条线路
 
-[SM8550 的 OS DRV 窗口](https://github.com/torvalds/linux/commit/02f185df7dec9603)从 `0x0b220000` 开始，长 64 KiB。[主线 PDC 驱动](https://github.com/torvalds/linux/blob/d793f5346645/drivers/irqchip/qcom-pdc.c)用 `IRQ_PARAM` 的低 8 位判断哪些引脚是直接 SPI。3.0 版该寄存器位于 `+0x100c`，下一字节给出 GPIO 数。红魔设备树有 143 个映射，USB 用到 17，SM8550 的 GPIO 唤醒表最小编号是 47。47 和 96 是模拟输入，尚未从手机读到。主线没有写第二窗，早期[驱动讨论](https://lore.kernel.org/linux-arm-msm/1573756521-27373-1-git-send-email-ilina@codeaurora.org/)提到固件预配置。不能据此推定本机固件已设置为边沿。
+[SM8550 的 OS DRV 窗口](https://github.com/torvalds/linux/commit/02f185df7dec9603)从 `0x0b220000` 开始，长 64 KiB。[主线 PDC 驱动](https://github.com/torvalds/linux/blob/d793f5346645/drivers/irqchip/qcom-pdc.c)用 `IRQ_PARAM` 的低 8 位判断哪些引脚是直接 SPI。3.0 版该寄存器位于 `+0x100c`，下一字节给出 GPIO 数。红魔设备树有 143 个映射，USB 用到 17，SM8550 的 GPIO 唤醒表最小编号是 47。手机实际读到 47 条直接 SPI 和 96 条 GPIO，与模拟输入一致。主线没有写第二窗，早期[驱动讨论](https://lore.kernel.org/linux-arm-msm/1573756521-27373-1-git-send-email-ilina@codeaurora.org/)提到固件预配置。不能据此推定本机固件已设置为边沿。
 
-### 下一轮同一次启动可完成的操作
+### 已执行的测试流程和停止条件
 
 1. 在新版在线配置下确认 IPCC 和 GIC518 手动试验的结果都为 2。若为其他值就停下。只有这个组合允许在 `nxbat_start=4` 时刷新第 7 项。两个旧的动作仍各自独立，读取状态不会触发它们。
 2. 管理员采集 `kern.nxprobe=7` 后读 `kern.nxpdc6`。新格式带 `masked=1 wdog=71`。检查直接 SPI 数、GPIO 数，以及第二窗七个已映射字中返回全 1 的个数。只读范围为 `+04 +1c +3c +40 +44 +4c +58`。不输出其他线路的配置位，也不能从某个邻字可读推断 SPI486 可写。
@@ -18,7 +34,9 @@
 
 ### 验证范围
 
-在工作区运行的 177 项驱动和工具回归、3 项 ramdisk 检查、27 项接线及硬件工具测试均通过。另有 4244 条 ADSP 核心 C 断言。SSH 在手机临时目录用 Apple Clang 和 UBSan 复跑 11 组用户态测试，含 226 条 QRTR 检查和 58 个独立 SMEM 读取扰动。已完成内核构建，尚未在手机加载。这些测试不操作实际 PDC、UCSI、电源或 USB 控制器。
+构建前的 177 项驱动和工具回归、3 项 ramdisk 检查、27 项接线及硬件工具测试均通过。另有 4244 条 ADSP 核心 C 断言。SSH 在手机临时目录用 Apple Clang 和 UBSan 复跑 11 组用户态测试，含 226 条 QRTR 检查和 58 个独立 SMEM 读取扰动。上面的实机表格单独记录刷入后的硬件验证。
+
+刷机后仅在本地源码中修正 [PDC6 试验](../package/NxPdcDirect.inc) 在映射或最后一次线路核验失败后可能重新获得写入资格的问题。旧版在三种启动配置的故障模拟中均复现了该问题，本次实机没有发生采样失败。[回归](../tests/nx729j_adsp_survey.cpp) 覆盖另外两字全 1 的 15 种组合和映射、线路异常后的再次请求。16 项 ADSP、82 项在线诊断工具、6 项电池测试均通过。该修正未编入手机当前的 8efec2c。
 
 ## 70fd20c 真机结论
 

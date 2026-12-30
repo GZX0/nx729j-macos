@@ -1,6 +1,10 @@
 # NX729J 的 USB-C 角色识别
 
-## 待上机的红魔协议修正
+## 8efec2c 的电脑直连结果
+
+2026-12-30，手机进桌面后自动联网。通过 SSH 在 [PDC6 引脚试验](nx729j-pdc-next.md) 前后均采到 `cc=cc2 power=sink vbus=present in11=1 cc_match=1`。USB 数据角色为 `unknown`，DP 为 `inactive`。试验后仍为 `nxbat_start=4 nxbat_publish=0 ucsi=offline gen=0 version=0000`。未请求 UCSI GET、USB 主机切换或 DP 输出。当前不需要插拔 Hub。下表的协议修正已经随内核启动，尚待 ADSP 就绪后的真实消息验证。
+
+## 已部署的红魔协议修正
 
 2026-12-30，使用用户提供的 HyperOS 4 移植包 `vendor_boot.img` 核对。[模块检查器](../scripts/nx729j_ramdisk.py)现验证 17 个模块的指纹，包括本轮新增的 `ucsi_glink`、`qrtr` 和 `sysmon_subsystem_stats`。这三项的关键字段另有 23 个单独的修改拒绝测试。未在手机加载 Android 模块。
 

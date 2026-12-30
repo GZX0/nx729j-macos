@@ -2,11 +2,13 @@
 
 ## 2026-12-30 红魔 UCSI 通知与 PDC6 测试版 8efec2c
 
-[构建 52696630792](https://github.com/GZX0/nx729j-macos/actions/runs/52696630792) 使用 [源码 8efec2c](https://github.com/GZX0/nx729j-macos/commit/8efec2cc2d7a0bea5987e15aa5d0bcbdbbe8e13b)，macOS 26 运行机用时 12 分 41 秒。只构建一次内核，启用 `screen_settings`，沿用原有 192 GiB Data 的配对。**已打包并从电脑磁盘回读，未刷机，手机仍为 70fd20c。**
+[构建 52696630792](https://github.com/GZX0/nx729j-macos/actions/runs/52696630792) 使用 [源码 8efec2c](https://github.com/GZX0/nx729j-macos/commit/8efec2cc2d7a0bea5987e15aa5d0bcbdbbe8e13b)，macOS 26 运行机用时 12 分 41 秒。只构建一次内核，启用 `screen_settings`，沿用原有 192 GiB Data 的配对。**在线版已写入 boot_a，用户确认进桌面并自动联网，SSH 可用。**
+
+与三份本机备份核对设备身份后，确认槽位 a、分区 96 MiB 和文件摘要。fastboot 预读 super 返回不支持，未写入 super。发送和写入 boot_a 以及重启均返回 OKAY，未做分区回读。macOS 27.3 报告新增的 `kern.nxpdc_pin`，初值为 0，独立试验后为 2。详见 [真机结果和剩余限制](nx729j-pdc-next.md)。
 
 | 本机 ci-52696630792 中的 boot_a 镜像 | 用途 | SHA-256 |
 | --- | --- | --- |
-| nx729j-8efec2c-adsp-online.img | 下轮 SSH 验证。ADSP 不自动启动，手动测试 PDC6 后本次开机仍禁止启动 DSP | `383ca0d1aaa63de7814ae7270bbd65108f471ce9178767ba66d899fcff5bd914` |
+| nx729j-8efec2c-adsp-online.img | 已刷入。ADSP 不自动启动，手动测试 PDC6 后本次开机仍禁止启动 DSP | `383ca0d1aaa63de7814ae7270bbd65108f471ce9178767ba66d899fcff5bd914` |
 | nx729j-8efec2c-control-center.img | 同一内核的日常配置，关闭 ADSP | `c56fc56cf3141078826ef1083f8fa3c98410b10ddaa8b68bb558a0f804062ef2` |
 
 - 两份各 71,503,872 字节，低于 96 MiB。两项菜单及 995 字节启动参数分别与 70fd20c 一致。保留原生横屏 2×、触摸、亮度、按键、KeyStore、Wi-Fi 和 SSH。系统和 Data 卷未重建，首次启动时系统仍可能更新钥匙串文件。
