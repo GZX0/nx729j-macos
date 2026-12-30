@@ -72,6 +72,10 @@ HARDWARE_QUERIES = {
     "pdc-parent": "/usr/sbin/sysctl -n kern.nxpdc_parent",
     "pdc-pin": "/usr/sbin/sysctl -n kern.nxpdc_pin",
     "pdc-spi": "/usr/sbin/sysctl -n kern.nxpdc_spi",
+    "pdc-enable": "/usr/sbin/sysctl -n kern.nxpdc_enable",
+    "adsp-start": "/usr/sbin/sysctl -n kern.nxadsp_start",
+    "glink-start": "/usr/sbin/sysctl -n kern.nxglink_start",
+    "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "game": "/usr/sbin/sysctl -n kern.nxgame",
     "accessory": "/usr/sbin/sysctl -n kern.nxaccessory",
     "buses": "/usr/sbin/sysctl -n kern.nxbuses",
@@ -1170,6 +1174,17 @@ def hardware_report(data, mode):
         state = int(data)
         names = ("idle", "active", "verified_masked", "uncertain", "refused")
         return f"pdc_spi={state} result={names[state]}"
+    if mode in ("pdc-enable", "adsp-start", "glink-start", "ucsi-start"):
+        if not re.fullmatch(rb"[0-4]\n?", data):
+            raise ValueError("Unexpected staged ADSP state. Raw output withheld.")
+        state = int(data)
+        labels = {
+            "pdc-enable": ("idle", "busy", "enabled_gic_masked", "uncertain", "refused"),
+            "adsp-start": ("unavailable", "armed", "starting", "smp2p_ready", "failed"),
+            "glink-start": ("unavailable", "armed", "negotiating", "connector_window_seen", "failed"),
+            "ucsi-start": ("unavailable", "armed", "querying", "reply_received", "failed"),
+        }
+        return f"{mode.replace('-', '_')}={state} result={labels[mode][state]}"
     if mode == "sensor-routes":
         error = "Unexpected ADSP FastRPC route report. Raw output withheld."
         if data in (b"rpc=uncertain applied=0", b"rpc=uncertain applied=0\n"):
@@ -1231,7 +1246,7 @@ def hardware_report(data, mode):
         if data.startswith(b"PDC6 masked="):
             error = "Unexpected masked PDC6 sample. Raw output withheld."
             masked = len(data) <= 240 and re.fullmatch(
-                rb"PDC6 masked=1 type_bits=([46]) enable_bit=0 wdog=71 "
+                rb"PDC6 masked=1 type_bits=([46]) enable_bit=[01] wdog=71 "
                 rb"spis=(0|[1-9][0-9]{0,2}) gpios=(0|[1-9][0-9]{0,2}) direct=([01]) "
                 rb"spi_ones=([0-7])/7 smem=([0-7]) change=(-1|[0-7]) slave=(absent|zero|busy) "
                 rb"veto=([01])(?: spi486=(ones|edge) layout=([01]) bank_idle=([01]) guard=([01]) "
@@ -1241,10 +1256,12 @@ def hardware_report(data, mode):
                 raise ValueError(error)
             trigger, spis, gpios, direct, ones, smem, change = map(int, masked.groups()[:7])
             slave, veto, spi, layout, bank, guard, missing, block = masked.groups()[7:]
+            enabled = b" enable_bit=1 " in data
             # Legacy masked snapshots required the target word to be all ones.
             if (max(spis, gpios) > 255 or bool(direct) != (17 < spis <= 47 and spis + gpios == 143)
                     or (change > 0 and change & ~smem)
                     or (veto == b"0" and (change or slave == b"busy"))
+                    or (enabled and (spi != b"edge" or bank != b"0" or block == b"bank"))
                     or (spi == b"edge" and (trigger != 6 or ones == 7))
                     or (spi != b"edge" and not ones)):
                 raise ValueError(error)
@@ -1255,7 +1272,7 @@ def hardware_report(data, mode):
                         or (guard == b"1") != (block in (b"none", b"layout"))
                         or (guard == b"1") != (veto == b"0")
                         or (block == b"none") != (guard == layout == b"1")
-                        or (block != b"veto" and (bank == b"0") != (block == b"bank"))
+                        or (not enabled and block != b"veto" and (bank == b"0") != (block == b"bank"))
                         or (trigger != 6 and block != b"veto")):
                     raise ValueError(error)
             return data.removesuffix(b"\n").decode("ascii")

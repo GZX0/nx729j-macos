@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NX729J only. The ADSP worker owns the wire. An explicit requester can
+// release one stage or queue one connector read, never poll GLINK itself.
+namespace {
+enum NxLinkState : unsigned { NxWaiting, NxAvailable, NxActive, NxComplete, NxFailed };
+static unsigned nxGlinkState, nxUcsiState;
+static uint32_t nxExpectedPort; // protected by nxBatteryLock
+static unsigned nxLinkRead(const unsigned &word) {
+    return __atomic_load_n(&word, __ATOMIC_ACQUIRE);
+}
+static void nxLinkSet(unsigned &word, NxLinkState next) {
+    __atomic_store_n(&word, unsigned(next), __ATOMIC_RELEASE);
+}
+static bool nxLinkLive() {
+    return nxStagedBoot() && nxWatchdog.allowClients() && !nxBlocked() &&
+           nxAuditAwake() && nx_touch_supply_ready();
+}
+// The worker is the only writer of the negotiated session and SMP2P state.
+// No sysctl caller may race a read of those fields with a receive callback.
+static bool nxStagedPeer() {
+    return native_adsp_stats[0] >= StReady && nxWatchdogOK() && nxLinkLive() &&
+           !nxSmp2pPaused && (gSlave & (kReady | kFatal)) == kReady;
+}
+static void nxStagedAbort() {
+    nxStagedResult(false);
+    nxLinkSet(nxGlinkState, NxFailed);
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (lock) IOLockLock(lock);
+    nxLinkSet(nxUcsiState, NxFailed);
+    nxPortPending = false;
+    if (lock) IOLockUnlock(lock);
+}
+// Called under nxBatteryLock after nxPortService. Readiness includes a
+// real PMIC/charger_pd round or the existing verified connector-only
+// fallback. A GLINK version agreement alone cannot authorize a query.
+static bool nxCanReadPort(uint64_t now) {
+    return nxPortView.phase != nx_ucsi::View::Offline &&
+           nxPortView.phase != nx_ucsi::View::Failed &&
+           nxPortView.generation != UINT32_MAX && !nxManualBusy(true) && nxConnectorWindow(now);
+}
+static void nxStagedProgress(uint64_t now) {
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    const auto state = nxLinkRead(nxUcsiState);
+    if (state == NxActive) {
+        if (!nxPortPending && nxPortView.phase != nx_ucsi::View::Running) {
+            const bool valid = nxPortView.generation == nxExpectedPort && nxPortView.fresh(now);
+            nxLinkSet(nxUcsiState, valid ? NxComplete : NxFailed);
+        }
+    } else if (state == NxWaiting || state == NxAvailable) {
+        const bool ready = gGlink.version_agreed && nxCanReadPort(now);
+        if (ready) nxLinkSet(nxGlinkState, NxComplete);
+        nxLinkSet(nxUcsiState, ready ? NxAvailable : NxWaiting);
+    }
+    IOLockUnlock(lock);
+}
+static void nxStagedWorker() {
+    if (!nxStagedPeer()) {fail(StReady, -EIO); return;}
+    nxStagedResult(true);
+    nxLinkSet(nxGlinkState, NxAvailable);
+    // Process handover, fatal and watchdog interrupts while waiting.
+    // Do not allocate any FIFO or open a channel on an early doorbell.
+    while (nxLinkRead(nxGlinkState) == NxAvailable) {
+        service(waitEvents(1000));
+        if (!nxStagedPeer()) {
+            if (native_adsp_stats[0] >= 0) fail(StReady, -EIO);
+            return;
+        }
+    }
+    if (nxLinkRead(nxGlinkState) != NxActive) return;
+    serviceSmp2p();
+    if (!nxStagedPeer()) {
+        if (native_adsp_stats[0] >= 0) fail(StReady, -EIO);
+        return;
+    }
+    const uint64_t began = nxBatteryClock();
+    if (!startGlink()) return;
+    for (;;) {
+        if (!nxStagedPeer() || gGlink.broken || !gNxBattery.pollMs()) {
+            if (native_adsp_stats[0] >= 0) fail(StGlink, -EIO);
+            return;
+        }
+        const uint64_t now = nxBatteryClock();
+        // Leave time for service discovery, all six property reads and
+        // one refresh after a cable change. No automatic second attempt.
+        if (nxLinkRead(nxGlinkState) == NxActive &&
+            (now < began || now - began >= 40000)) {fail(StGlink, -ETIMEDOUT); return;}
+        nxStagedProgress(now);
+        service(waitEvents(gNxBattery.pollMs()) | kEvSend);
+    }
+}
+} // namespace
+
+extern "C" int nx_glink_start(int request) {
+    if (!request) return int(nxLinkRead(nxGlinkState));
+    if (request != 1) return -EINVAL;
+    if (!nxLinkLive()) return -ENOTSUP;
+    unsigned expected = NxAvailable;
+    if (!__atomic_compare_exchange_n(&nxGlinkState, &expected, unsigned(NxActive), false,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return expected == NxWaiting ? -EAGAIN : -EALREADY;
+    wake(kEvSend);
+    return 0;
+}
+extern "C" int nx_ucsi_start(int request) {
+    if (!request) return int(nxLinkRead(nxUcsiState));
+    if (request != 1) return -EINVAL;
+    if (!nxLinkLive()) return -ENOTSUP;
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) return -EAGAIN;
+    IOLockLock(lock);
+    const auto state = nxLinkRead(nxUcsiState);
+    const auto now = nxBatteryClock();
+    int rc = 0;
+    if (state == NxFailed) rc = -EIO;
+    else if (state == NxActive) rc = -EBUSY;
+    else if (nxLinkRead(nxGlinkState) != NxComplete ||
+             (state != NxAvailable && state != NxComplete) || !nxCanReadPort(now)) rc = -EAGAIN;
+    else {
+        // Matching the next generation prevents reuse of a prior status
+        // when a queued command is withdrawn before it goes on the wire.
+        nxExpectedPort = nxPortView.generation + 1;
+        nxPortRequestedAt = now;
+        nxPortPending = true;
+        nxLinkSet(nxUcsiState, NxActive);
+    }
+    IOLockUnlock(lock);
+    if (!rc) wake(kEvSend);
+    return rc;
+}

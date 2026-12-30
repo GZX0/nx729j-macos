@@ -19,9 +19,16 @@ constexpr unsigned cmd0 = 0xfe0 / 4, cmd1 = 0xff8 / 4, complete = 1u << 16;
 struct Window {} gRsc, gIpcc, gSmemW, gAoss, gMutex;
 #if NX729J_ADSP
 constexpr unsigned kIOMapInhibitCache = 1, kIOMapReadOnly = 2;
-static const Window *pdc;
+static const Window *pdc, *spiWindow;
+static uint32_t levelWord;
+bool nx_touch_supply_ready() { return true; }
 static unsigned pdcVersion, pdcConfig, pdcMaps, pdcFail, pdcChange;
 bool mapWindow(Window &w, uint64_t base, uint64_t size, unsigned flags) {
+    if (base==0x174000f0) {
+        assert(!spiWindow && pdc && pdcVersion==0x30000 && size==0x64 && flags==3);
+        spiWindow=&w;
+        return true;
+    }
     assert(!pdc && base == 0xb220000 && size == 0x2000 && flags == 3);
     if (++pdcMaps == pdcFail) return false;
     if (pdcMaps == pdcChange) pdcConfig ^= 8;
@@ -62,6 +69,7 @@ static bool slotWrite(unsigned reg) {
 
 uint32_t rd(const Window &w, uint64_t at) {
 #if NX729J_ADSP
+    if (&w==spiWindow) {assert(at==0x3c); return levelWord;}
     if (&w == pdc) {
         assert(at == 0x1000 || at == 0x128 || (pdcVersion < 0x30200 && at == 0x10));
         return at == 0x1000 ? pdcVersion : at == 0x128 ? pdcConfig : 64;
@@ -153,6 +161,7 @@ void release(int &) { ++releases; }
 void unmap(Window &w) {
 #if NX729J_ADSP
     if (&w == pdc) pdc = nullptr;
+    if (&w == spiWindow) spiWindow = nullptr;
 #else
     (void)w;
 #endif
@@ -201,7 +210,8 @@ static unsigned slot(uint32_t spi) {
 int armcpu_nx_adsp_reserve(uint32_t spi, void (*callback)(void *)) {
     ++attaches;
     const auto i = slot(spi);
-    assert(callback && !unmasked && installed == (i == 1 ? 0u : i == 0 ? 2u : 3u));
+    assert(callback && !unmasked && (installed == (i == 1 ? 0u : i == 0 ? 2u : 3u) ||
+                                     (i==0 && installed==6 && callbacks[2]==irqCallback)));
     const unsigned err = i == 0 ? rscError : i == 1 ? ipccError : wdogError;
     if (err) return int(err);
     callbacks[i] = callback;
@@ -293,6 +303,10 @@ void reset() {
     nxRscHandoff = {};
     nxIpccOwned = nxIpccExpected = 0;
     nxIpccTrial = 0;
+    nxStagedState=0;
+    nxStagedClaim=false;
+    assert(!spiWindow);
+    levelWord=0xffffffbf;
     nxIpccTrialMode = UINT32_MAX;
     nxIpccInherited = UINT32_MAX;
     nxRscIrqPair=peerFault=peerAt=peerReads=peerChange=0;
@@ -363,6 +377,30 @@ void onlineMailbox() {
     };
     const uint32_t event=qcom_ipcc_id(QCOM_IPCC_CLIENT_LPASS,QCOM_IPCC_SIGNAL_SMP2P);
     const unsigned modes[]={0,1,0x21,0x20,0x80000101};
+    // Only RSC must be registered when the staged worker inherits the
+    // two masked handlers. Neither stale mailbox data nor an edge on a
+    // sibling bit may pass the handoff.
+    for (unsigned fault=0;fault<8;++fault) {
+        prepare(0x20);
+        installed=6;
+        callbacks[1]=ipccIrq;
+        callbacks[2]=irqCallback=nxWatchdogIrq;
+        nxIpccAttached=nxWdogAttached=nxStagedClaim=true;
+        nxIpccTrialMode=0x20;
+        nxIpccTrial=2;
+        pdcVersion=0x30000;
+        pdcConfig=6;
+        if (fault==1) nxWdogAttached=false;
+        if (fault==2) {routeErrorId=518; routeErrorBits=4;}
+        if (fault==3) levelWord^=1;
+        if (fault==4) ipccId=event;
+        if (fault==5) nxRscAttached=true;
+        if (fault==6) nxIpccTrial=0;
+        if (fault==7) nxRscHandoff={};
+        assert(attachIrqs()==!fault && !cfgWrites && !ipccClears);
+        if (fault) assert(!unmasked && !enables && !nxIpccOwned);
+        else assert(attaches==1 && enables==3 && unmasked==7 && nxIpccOwned && recvReads==1);
+    }
     for (unsigned fault=0;fault<6;++fault) {
         prepare(0x20);
         installed=2;

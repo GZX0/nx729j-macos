@@ -48,6 +48,10 @@ extern "C" int nx_battery_request(int);
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
 extern "C" int nx_pdc_pin(int);
+extern "C" int nx_pdc_enable(int);
+extern "C" int nx_adsp_start(int);
+extern "C" int nx_glink_start(int);
+extern "C" int nx_ucsi_start(int);
 #endif
 extern "C" {
 #include "QcomGlink.h"
@@ -162,6 +166,8 @@ nx_alt::Sample nxAltReading{};
 uint64_t nxBatteryClock();
 int nxSensorSendNow(const uint8_t *, uint32_t);
 void wake(uint32_t);
+bool nxStagedBoot();
+void nxStagedResult(bool success);
 } // namespace
 // The BSD controls and the port sampler resolve these C exports.
 #include "NxUcsiBridge.inc"
@@ -244,8 +250,22 @@ void wake(uint32_t bits) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // ---- NX729J watchdog route, thread context only ----
 // Never reprogram a PDC trigger or clear a pending edge to pass admission.
-// The independent, masked pin experiment cannot return to this start path.
+// Only a separately verified PDC enable can transfer both masked owners
+// to the staged worker. The original nxbat_start interface cannot do so.
 // Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
+static unsigned nxStagedState;
+static bool nxStagedClaim;
+bool nxStagedBoot() { return __atomic_load_n(&nxStagedClaim, __ATOMIC_ACQUIRE); }
+void nxStagedResult(bool success) {
+    if (!nxStagedBoot()) return;
+    if (!success) {
+        __atomic_store_n(&nxStagedState, 4u, __ATOMIC_RELEASE);
+        return;
+    }
+    unsigned pending = 2;
+    (void)__atomic_compare_exchange_n(&nxStagedState, &pending, 3u, false,
+                                      __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 struct NxPdcSample {
     nx_adsp::Pdc6 pin{};
     uint32_t version = 0, config = UINT32_MAX;
@@ -349,13 +369,19 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
 uint32_t nxIpccTrial, nxIpccTrialMode = UINT32_MAX;
 bool nxIpccPrimed() {return __atomic_load_n(&nxIpccTrial, __ATOMIC_ACQUIRE) == 2;}
 int nxCheckIrqs(unsigned attached, nx_adsp::Pdc6 *result = nullptr, unsigned masked = 0) {
-    if (!attached && nxIpccPrimed()) {attached = 2; masked = 2;}
+    if (!attached && nxStagedBoot()) {
+        if (!nxIpccPrimed()) return -EBUSY;
+        attached = masked = 6;
+    } else if (!attached && nxIpccPrimed()) {attached = 2; masked = 2;}
     nx_adsp::IrqSurvey first{}, last{};
     if (!nxScanIrqs(first, nxAuditAwake) || !first.matches(attached, masked)) return -EBUSY;
     NxPdcSample route{};
     if (const int rc = nxReadPdc6(route, false, nxAuditAwake)) return rc;
     if (!nxScanIrqs(last, nxAuditAwake) || !first.same(last)) return -EBUSY;
     if (route.pin.trigger != 6 || route.pin.enabled != 1) return -ENOTSUP;
+    if (nxStagedBoot() && (route.version != nx_adsp::Pdc3::version ||
+        route.bank != nx_adsp::Pdc3::bit || !route.spiRead ||
+        route.spiWord != (UINT32_MAX ^ nx_adsp::Pdc6::spiMask))) return -EBUSY;
     if (route.version == nx_adsp::Pdc3::version &&
         (route.level != 0 || route.config != nx_adsp::Pdc3::rising)) return -ENOTSUP;
     if (result) *result = route.pin;
@@ -1071,6 +1097,7 @@ void service(uint32_t bits) {
     if (native_adsp_stats[0] < 0) return;
     if (nxBlocked()) {fail(StDoorbells, -16); return;}
     if (!nxClientEvents(bits)) return;
+    if (nxStagedBoot() && (!(gSlave & kReady) || !nxAuditAwake() || !nx_touch_supply_ready())) return;
 #else
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (!(bits & (kEvGlink | kEvSend))) return;
@@ -1278,6 +1305,13 @@ bool attachIrqs() {
                           {Pin::intid,4,nxWatchdogIrq,&nxWdogAttached}};
     unsigned held = nxIpccPrimed() ? 2u : 0u;
     if (held && (!nxIpccAttached || !nxRscHandoff.version)) {fail(StDoorbells,-EBUSY); return false;}
+    if (nxStagedBoot()) {
+        if (!held || !nxWdogAttached || nxRscAttached || !nxWatchdogOK()) {
+            fail(StDoorbells,-EBUSY);
+            return false;
+        }
+        held |= 4u; // Reuse the exact masked watchdog reservation. Only RSC is new.
+    }
     for (const auto &line : lines) {
         if (line.bit & held) continue;
         if (!nxDoorbellsAvailable()) return false;
@@ -1697,9 +1731,10 @@ bool startGlink() {
         const bool registered = gNxBattery.start(gGlink, sheng_qrtr_handle(), nxBatteryClock, adsp, battery);
         nxStoreBattery(registered ? nx_battery::Reading::capture(gNxBattery.report)
                                   : nx_battery::Reading{nx_battery::Sample::Stopped});
-        if (registered && battery == 2) nx_battery_channel_registered();
+        if (nxStagedBoot() && (!registered || battery != 2)) {fail(StGlink, -EIO); return false;}
+        if (registered && battery == 2 && !nxStagedBoot()) nx_battery_channel_registered();
         IOLog("NXBAT registered=%u\n", unsigned(registered));
-    }
+    } else if (nxStagedBoot()) {fail(StGlink, -EINVAL); return false;}
 #endif
     gGlinkStarted = true;
     applyClients();
@@ -1708,6 +1743,9 @@ bool startGlink() {
 }
 
 #if defined(NX729J_ADSP) && NX729J_ADSP
+} // namespace
+#include "NxStagedLink.inc"
+namespace {
 // The modem: reader pins one FAT volume (modem_a, else modem_b), checks
 // every declared piece size and provides the joined image. No VFS fallback.
 // The time budget limits retries and new reads. An outstanding synchronous
@@ -1900,6 +1938,7 @@ void adspThread(void *, wait_result_t) {
     unsigned mode = 0;
     PE_parse_boot_argn("adsp", &mode, sizeof mode);
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxStagedBoot() && mode != 2) {nxStagedAbort(); return;}
     if (mode == 3) {
         __atomic_store_n(&nx_adsp_preflight[0], 1, __ATOMIC_RELEASE);
         nxSurvey();
@@ -1908,10 +1947,19 @@ void adspThread(void *, wait_result_t) {
     }
     if (mode == 1) {nxSurvey(); return;}
     if (mode != 2) return;
-    if (!nxWaitForTouch()) {fail(StDoorbells, -60); return;}
+    if (!nxWaitForTouch()) {
+        fail(StDoorbells, -60);
+        if (nxStagedBoot()) nxStagedAbort();
+        return;
+    }
     // Every subsequent exit is a failure, including GLINK setup, an
     // asynchronous fatal notification, or a failed proxy handover.
-    struct StopOnExit { ~StopOnExit() {nxStop();} } stopOnExit;
+    struct StopOnExit {
+        ~StopOnExit() {
+            if (nxStagedBoot()) nxStagedAbort();
+            nxStop();
+        }
+    } stopOnExit;
 #endif
     if (!mapWindow(gSmemW, kSmem, kSmemSize) || !mapWindow(gMutex, kMutex, 0x1000) ||
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -1932,7 +1980,11 @@ void adspThread(void *, wait_result_t) {
     survey();
 #endif
     stage(StSurveyed);
-    if (mode < 2 || !start() || !startGlink()) return;
+    if (mode < 2 || !start()) return;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxStagedBoot()) {nxStagedWorker(); return;}
+#endif
+    if (!startGlink()) return;
     // A new manual request wakes the worker. Only outstanding transactions
     // need a short backstop when an intent or doorbell is delayed.
     for (;;) {
@@ -2256,6 +2308,7 @@ extern "C" int nx_pdc_parent(int request) {
 
 #include "NxPdcDirect.inc"
 
+static int nxClaimAndLaunch(bool staged);
 extern "C" int nx_battery_request(int start) {
     if (!start) return int(__atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE));
     if (start != 1) return -EINVAL;
@@ -2267,6 +2320,40 @@ extern "C" int nx_battery_request(int start) {
         __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
         return -EBUSY;
     }
+    return nxClaimAndLaunch(false);
+}
+
+// Only a new explicit administrator request may cross the diagnostic
+// boundary. State 4 alone includes failed trials and is never sufficient.
+extern "C" int nx_adsp_start(int request) {
+    const unsigned state = __atomic_load_n(&nxStagedState, __ATOMIC_ACQUIRE);
+    if (!request) {
+        if (state) return int(state);
+        return nx_pdc_enable(0)==2 && __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)==4 ? 1 : 0;
+    }
+    if (request!=1) return -EINVAL;
+    if (state) return -EALREADY;
+    NxAuditLease guard;
+    if (!guard.acquired) return -EBUSY;
+    if (__atomic_load_n(&nxStagedState, __ATOMIC_ACQUIRE)) return -EALREADY;
+    if (nx_pdc_enable(0)!=2 || !nxAuditStillReady(4) || !nx_online::allowed() ||
+        !nxIpccPrimed() || !nxIpccAttached || !nxWdogAttached || nxRscAttached ||
+        !gIpcc.va || nxRscHandoff.version || nxWatchdog.state()!=nx_adsp::Watchdog::Unchecked ||
+        !nxEnabledRouteReady()) return -EBUSY;
+    unsigned held = 4;
+    if (!__atomic_compare_exchange_n(&nxOnlineState, &held, 2u, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -EBUSY;
+    __atomic_store_n(&nxStagedState, 2u, __ATOMIC_RELEASE);
+    __atomic_store_n(&nxStagedClaim, true, __ATOMIC_RELEASE);
+    const int rc = nxClaimAndLaunch(true);
+    if (rc) nxStagedResult(false);
+    return rc;
+}
+
+// Both callers own NxAuditLease and state 2. The legacy profile can retry
+// a transient preflight error. A staged handoff is terminal on any error.
+static int nxClaimAndLaunch(bool staged) {
+    const unsigned refused = staged ? 4u : 1u;
     if (!nx_online::allowed() || native_adsp_stats[0]) {
         __atomic_store_n(&nxOnlineState, 4u, __ATOMIC_RELEASE);
         return -EINVAL;
@@ -2274,7 +2361,7 @@ extern "C" int nx_battery_request(int start) {
     NxAdspInventory resources{};
     const int check = nxAuditAwake() && nx_touch_supply_ready() ? nxAdspResources(resources, true) : -EAGAIN;
     if (check) {
-        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
         return check;
     }
     if (const int error = resources.admissionError()) {
@@ -2285,7 +2372,7 @@ extern "C" int nx_battery_request(int start) {
     // Discard a previous diagnostic snapshot. Refuse a busy or hidden
     // line before sealing the other clients' power requests.
     if (const int irq = nxCheckIrqs(0)) {
-        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
         return irq;
     }
     // Pin the complete current configuration before sealing WLAN. A
@@ -2295,11 +2382,11 @@ extern "C" int nx_battery_request(int start) {
         return nxAuditAwake() && nx_touch_supply_ready() && !native_adsp_stats[0];
     }, &inherited);
     if (mailbox || (nxIpccPrimed() && inherited != nxIpccTrialMode)) {
-        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
         return mailbox ? mailbox : -EBUSY;
     }
     if (!nxAuditAwake() || !nx_touch_supply_ready()) {
-        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
         return -EBUSY;
     }
     // Detect a nonzero or malformed peer before consuming WLAN's one
@@ -2309,17 +2396,20 @@ extern "C" int nx_battery_request(int start) {
         if (!mapWindow(memory.w,kSmem,kSmemSize,kIOMapInhibitCache|kIOMapReadOnly) ||
             !memory.w.map || memory.w.map->getLength()!=kSmemSize || !nxAuditStillReady(2) ||
             !nxLoadBaseline({memory.w.va,uint32_t(kSmemSize)}) || nxLoadPeer.slave) {
-            __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
             return -EBUSY;
         }
     }
-    if (!nxAuditStillReady(2)) {
-        __atomic_store_n(&nxOnlineState, 1u, __ATOMIC_RELEASE);
+    if (!nxAuditStillReady(2) || (staged &&
+        (!nxSamePartition(nxLoadPartition, nxPinPrevious.part) || !nxLoadPeer.same(nxPinPrevious) ||
+         nx_adsp_activity_compare(&nxPinPrevious.activity, &nxBeforeLoad) ||
+         nxBlocked() || nxWatchdog.tripped() || nxCheckIrqs(0)))) {
+        __atomic_store_n(&nxOnlineState, refused, __ATOMIC_RELEASE);
         return -EBUSY;
     }
     const int claim = nx_wifi_adsp_claim(&nxRscHandoff);
     if (claim) {
-        __atomic_store_n(&nxOnlineState, claim == -EALREADY ? 4u : 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&nxOnlineState, claim == -EALREADY ? 4u : refused, __ATOMIC_RELEASE);
         return claim;
     }
     if (!nxRscHandoff.version) {

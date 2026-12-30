@@ -60,6 +60,7 @@ static uint32_t irqParam, otherSpi;
 static uint32_t mixedA, mixedB, fullNeighbor;
 static bool spiMapped, spiGuarded;
 static unsigned spiWrites, spiFault;
+static unsigned bankGuards, bankFault, bankMaps, bankWrites;
 extern uint64_t now;
 static unsigned pinWrites, pinFault;
 static bool pinMap;
@@ -70,11 +71,12 @@ static uint32_t ipccConfig;
 static unsigned mailboxReads, mailboxChange;
 static bool nxIpccAttached, pendingOnReserve, refuseReserve, staleConfig;
 static unsigned configWrites, reservations;
-static bool nxWdogAttached;
+static bool nxWdogAttached, nxRscAttached;
 static unsigned parentFault, parentRequests;
 static bool requestDuringAudit;
 static bool mockAttached;
 extern "C" int nx_battery_request(int);
+extern "C" int nx_pdc_enable(int);
 extern "C" int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
     assert(!spiGuarded); // The registration lock is non-recursive.
     assert(id == 37 || id == 261 || id == 518);
@@ -96,12 +98,16 @@ bool mapWindow(Window &w, uint64_t base, uint64_t size, IOOptionBits flags = kIO
     const bool pin=base==0xb220000 && size==0x2000 && flags==kIOMapInhibitCache;
     const bool spi=base==0x174000f0 && size==0x64 && flags==kIOMapInhibitCache;
     if (spi) {
+        assert(!nx_pdc_enable(0));
         assert(nxWdogAttached && nxIpccAttached && pdcCfg==6 && !pdcBank && nx_battery_request(0)==4);
         spiMapped=true;
     }
     if (pin) {
         assert(nxWdogAttached && nxIpccAttached && nx_battery_request(0)==4);
-        pinMap=true;
+        if (nx_pdc_enable(0)) {
+            assert(nx_pdc_enable(0)==1 && ++bankMaps==1 && bankGuards==1);
+            assert(!pdcBank && pdcCfg==6 && spiWrites==1 && spiCfg==0xffffffbf);
+        } else pinMap=true;
     }
     assert(flags == (claim || pin || spi ? kIOMapInhibitCache : kIOMapInhibitCache | kIOMapReadOnly));
     if (++maps == failAt) return false;
@@ -269,6 +275,20 @@ extern "C" int nx_pdc_spi(int);
 void nxWatchdogIrq(void *) { abort(); }
 extern "C" int armcpu_nx_pdc_guard(void (*handler)(void *), int (*fn)(void *), void *context) {
     assert(handler==nxWatchdogIrq && fn && context && nxWdogAttached && !spiGuarded);
+    // Third guard is the only possible enable store. Inject faults after
+    // all outer observations, right as the GIC lock would be acquired.
+    const bool enabling=nx_pdc_enable(0)==1;
+    if (enabling && ++bankGuards==3) {
+        if (bankFault==1) return -103;
+        if (bankFault==2) now+=30000000000ull;
+        if (bankFault==3) pdcBank=1;
+        if (bankFault==4) spiCfg^=0x40;
+        if (bankFault==5) ipccConfig^=2;
+        if (bankFault==6) otherSpi^=4;
+        if (bankFault==7) smem[4096/4+12+9]=kReady;
+        if (bankFault==8) pdcCfg=4;
+    }
+    if (enabling && bankGuards==4 && bankFault==17) return -104;
     if (spiFault==1) return -2;
     if (spiFault>=101 && spiFault<=104) return -int(spiFault);
     if (spiFault==2) pdcBank=0x10000;
@@ -281,6 +301,7 @@ extern "C" int armcpu_nx_pdc_guard(void (*handler)(void *), int (*fn)(void *), v
     spiGuarded=true;
     const int rc=fn(context);
     spiGuarded=false;
+    if (enabling && bankGuards==3 && bankFault==9) return -2;
     return spiFault==7 && spiWrites ? -2 : rc;
 }
 void ipccIrq(void *) { abort(); }
@@ -326,6 +347,21 @@ void wr(const Window &w, uint64_t off, uint32_t value) {
         return;
     }
     if (w.va==reinterpret_cast<uint8_t *>(&pdcVer)) {
+        if (off==0x10) {
+            assert(spiGuarded && bankGuards==3 && bankMaps==1 && ++bankWrites==1);
+            assert(!pdcBank && value==0x40 && pdcCfg==6 && spiCfg==0xffffffbf);
+            assert(pinWrites==1 && spiWrites==1 && nx_pdc_pin(0)==2 && nx_pdc_spi(0)==2);
+            assert(nx_pdc_enable(0)==1 && nx_pdc_enable(1)==-EBUSY);
+            assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+            if (bankFault!=10) pdcBank=value;
+            if (bankFault==11) pdcBank|=0x80000000;
+            if (bankFault==12) parentFault=3;
+            if (bankFault==13) spiCfg^=1;
+            if (bankFault==14) touchSeen=false;
+            if (bankFault==15) smem[4096/4+12+9]=kReady;
+            if (bankFault==16) ipccConfig^=2;
+            return;
+        }
         assert(pinMap && ++pinWrites==1 && off==0x128 && value==6 && pdcCfg==4);
         assert(nx_pdc_pin(0)==1 && nx_pdc_pin(1)==-EBUSY);
         assert(awake && touchSeen && !pdcBank && spiCfg==UINT32_MAX && nx_battery_request(0)==4);
@@ -457,6 +493,8 @@ int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
     return 0;
 }
 void sheng_fw_close(void *) { assert(mode == 2 ? opens > closes : opens == closes + 1); ++closes; }
+void nxStagedWorker() { abort(); }
+void nxStagedAbort() { nxStagedResult(false); }
 #include "NxSurvey.inc"
 
 // Actual startup loop and SMP2P parser. Only time and the inbound
@@ -1214,6 +1252,9 @@ static void standaloneMailbox() {
         pinMap=nxPinVeto=false;
         pinWrites=nxPinTrial=pinFault=0;
         spiWrites=nxSpiTrial=spiFault=0;
+        nxEnableTrial=bankGuards=bankFault=bankMaps=bankWrites=0;
+        nxStagedState=0;
+        nxStagedClaim=false;
         spiMapped=spiGuarded=false;
         fullNeighbor=0;
         nxPinPrevious={};
@@ -1401,6 +1442,15 @@ static void standaloneMailbox() {
         assert(!pdcBank && pinWrites==1 && spiWrites==1 && spiCfg==0xffffffbf);
         assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
         assert(!claims && !threads && !routers && !tcsReads && maps==releases+1);
+        // Simulated next step for each possible observed layout with
+        // the peer absent, distinct from the captured SPI readbacks.
+        now+=1000000000;
+        assert(!nx_pdc_enable(1) && nx_pdc_enable(0)==2 && pdcBank==64);
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(!strcmp(report,"PDC6 masked=1 type_bits=6 enable_bit=1 wdog=71 spis=47 gpios=96 "
+                             "direct=1 spi_ones=2/7 smem=0 change=0 slave=absent veto=0 "
+                             "spi486=edge layout=1 bank_idle=0 guard=1 missing=0 block=none applied=0"));
+        assert(bankWrites==1 && nx_battery_request(0)==4 && maps==releases+1);
     }
     const auto prepared=[&]() {
         masked();
@@ -1463,6 +1513,122 @@ static void standaloneMailbox() {
         assert(nx_pdc_spi(1)<0 && !spiWrites && !nxAuditBusy);
         assert(nx_pdc_spi(0)==(i==0 || i==8 ? 0 : 4));
         assert(nx_battery_request(0)==4 && !claims && !threads && !routers && !tcsReads);
+    }
+    const auto canHandoff=[]() {
+        NxAuditLease lease;
+        assert(lease.acquired);
+        return nxEnabledRouteReady();
+    };
+    const auto beforeEnable=[&]() {
+        prepared();
+        assert(!nx_pdc_enable(0) && nx_pdc_enable(2)==-EINVAL && nx_pdc_enable(1)==-ENOTSUP);
+        assert(!nx_pdc_spi(1) && nx_pdc_spi(0)==2);
+        assert(nx_pdc_enable(1)==-ENOTSUP && !bankMaps && !canHandoff());
+        assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"spi486=edge layout=1 bank_idle=1 guard=1"));
+        assert(nx_pdc_enable(1)==-EAGAIN && !bankMaps && !bankWrites);
+        now+=1000000000;
+    };
+    const auto enabledFixture=[&]() {
+        beforeEnable();
+        assert(!nx_pdc_enable(1) && nx_pdc_enable(0)==2 && bankGuards==4);
+        assert(!canHandoff() && bankMaps==1 && bankWrites==1 && pdcBank==0x40);
+        assert(nx_pdc_status(report,sizeof report)>0);
+        assert(strstr(report,"masked=1 type_bits=6 enable_bit=1 wdog=71") &&
+               strstr(report,"spi486=edge layout=1 bank_idle=0 guard=1 missing=0 block=none"));
+        assert(!canHandoff());
+        now+=1000000000;
+    };
+    for (unsigned i=1;i<=17;++i) {
+        beforeEnable();
+        bankFault=i;
+        const bool wrote=i>=9;
+        assert(nx_pdc_enable(1)==(wrote ? -EIO : -EBUSY));
+        touchSeen=true;
+        assert(nx_pdc_enable(0)==(wrote ? 3 : 4) && nx_pdc_enable(1)==-EALREADY);
+        assert(bankWrites==unsigned(wrote) && bankMaps==1 && nxPinVeto && !canHandoff());
+        assert(!spiGuarded && !nxAuditBusy && !claims && !threads && !routers && !tcsReads);
+        assert(nx_battery_request(0)==4 && nx_battery_request(1)==-EALREADY);
+        assert(maps==releases+1);
+    }
+    // Every stage has separate SMEM/SPI/PDC views. Losing a read-only
+    // remap after the store cannot grant another attempt.
+    for (unsigned i=1;i<=9;++i) {
+        beforeEnable();
+        failAt=maps+i;
+        assert(nx_pdc_enable(1)==(i>6 ? -EIO : -EBUSY));
+        assert(nx_pdc_enable(0)==(i>6 ? 3 : 4) && !canHandoff());
+        assert(bankWrites==unsigned(i>6) && nx_pdc_enable(1)==-EALREADY);
+        assert(maps==releases+2 && !nxAuditBusy);
+    }
+    for (unsigned i=0;i<11;++i) {
+        beforeEnable();
+        if (i==0) now+=30000000000ull;
+        if (i==1) pdcBank=64;
+        if (i==2) pdcBank=1;
+        if (i==3) spiCfg=UINT32_MAX;
+        if (i==4) ipccConfig^=1;
+        if (i==5) parentFault=3;
+        if (i==6) pendingOnReserve=true;
+        if (i==7) smem[part+12+9]=kReady;
+        if (i==8) irqParam^=1;
+        if (i==9) spiFault=101;
+        if (i==10) otherSpi^=1;
+        assert(nx_pdc_enable(1)<0 && !bankWrites && !bankMaps && !canHandoff());
+        assert(nx_pdc_enable(0)==(i ? 4 : 0));
+    }
+    for (unsigned i=0;i<9;++i) {
+        enabledFixture();
+        assert(!nxEnabledRouteReady() && canHandoff() && nx_pdc_enable(1)==-EALREADY);
+        if (i==0) now+=30000000000ull;
+        if (i==1) pdcBank=0;
+        if (i==2) pdcBank|=1;
+        if (i==3) spiCfg^=1;
+        if (i==4) parentFault=3;
+        if (i==5) pendingOnReserve=true;
+        if (i==6) smem[part+12+9]=kReady;
+        if (i==7) spiFault=103;
+        if (i==8) failAt=maps+2;
+        assert(!canHandoff() && bankMaps==1 && bankWrites==1 && !nxAuditBusy);
+        assert(nxPinVeto==bool(i) && nx_battery_request(0)==4);
+    }
+    // Staged ADSP handoff cases.
+    for (unsigned fault=0;fault<10;++fault) {
+        enabledFixture();
+        onlineDatabase(true);
+        assert(nx_adsp_start(0)==1 && nx_adsp_start(2)==-EINVAL);
+        assert(nx_battery_request(1)==-EALREADY);
+        if (fault==1) now+=30000000000ull;
+        if (fault==2) pendingOnReserve=true;
+        if (fault==3) pdcBank|=2;
+        if (fault==4) spiCfg^=0x100;
+        if (fault==5) smem[part+12+9]=kReady;
+        if (fault==6) nxRscAttached=true;
+        if (fault==7) claimResult=-EBUSY;
+        if (fault==8) rejectThread=true;
+        if (fault==9) noMemory=true;
+        const int rc=nx_adsp_start(1);
+        assert(!nxAuditBusy && !tcsReads && bankWrites==1 && spiWrites==1);
+        if (!fault) {
+            assert(!rc && claims==1 && routers==1 && threads==1 && nxStagedBoot());
+            assert(nx_adsp_start(0)==2 && nx_battery_request(0)==3);
+            nxStagedResult(true);
+            assert(nx_adsp_start(0)==3);
+            nxStagedResult(false);
+            nxStagedResult(true);
+            assert(nx_adsp_start(0)==4 && nx_adsp_start(1)==-EALREADY);
+        } else {
+            assert(rc<0 && nx_battery_request(0)==4);
+            assert(claims==unsigned(fault==7 || fault==8) && threads==unsigned(fault==8));
+            if (fault>=7) assert(nx_adsp_start(0)==4 && nx_adsp_start(1)==-EALREADY);
+        }
+        assert(nx_battery_request(1)==-EALREADY);
+        gClientLock=nullptr;
+        claimResult=0;
+        noMemory=rejectThread=nxRscAttached=false;
+        claims=threads=routers=0;
+        nxRscHandoff={};
+        nxIpccInherited=UINT32_MAX;
+        native_adsp_stats[0]=native_adsp_stats[1]=0;
     }
     for (unsigned i=0;i<20;++i) {
         masked();

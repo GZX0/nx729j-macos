@@ -1022,6 +1022,10 @@ extern int nx_ipcc_claim(int) __attribute__((weak_import));
 extern int nx_pdc_parent(int) __attribute__((weak_import));
 extern int nx_pdc_pin(int) __attribute__((weak_import));
 extern int nx_pdc_spi(int) __attribute__((weak_import));
+extern int nx_pdc_enable(int) __attribute__((weak_import));
+extern int nx_adsp_start(int) __attribute__((weak_import));
+extern int nx_glink_start(int) __attribute__((weak_import));
+extern int nx_ucsi_start(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
@@ -1071,6 +1075,38 @@ static int nx_spi_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   return nx_irq_trial(oidp, req, nx_pdc_spi, 4);
 }
+static int nx_enable_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_pdc_enable, 4);
+}
+static const char d_nxpdc_enable[] BDE_DC =
+    "NX729J manual PDC6 bank enable, GIC masked (0 idle, 1 busy, 2 verified, 3 uncertain, 4 refused)";
+SYSCTL_PROC(_kern, OID_AUTO, nxpdc_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_enable_action, "I", d_nxpdc_enable);
+static int nx_adsp_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_adsp_start, 4);
+}
+static const char d_nxadsp_start[] BDE_DC =
+    "NX729J manual ADSP to SMP2P READY (0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
+SYSCTL_PROC(_kern, OID_AUTO, nxadsp_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_adsp_action, "I", d_nxadsp_start);
+static int nx_glink_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_glink_start, 4);
+}
+static const char d_nxglink_start[] BDE_DC =
+    "NX729J manual GLINK to PMIC service (0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
+SYSCTL_PROC(_kern, OID_AUTO, nxglink_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_glink_action, "I", d_nxglink_start);
+static int nx_ucsi_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  return nx_irq_trial(oidp, req, nx_ucsi_start, 4);
+}
+static const char d_nxucsi_start[] BDE_DC =
+    "NX729J manual UCSI connector status (0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
+SYSCTL_PROC(_kern, OID_AUTO, nxucsi_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_ucsi_action, "I", d_nxucsi_start);
 static const char d_nx_spi[] BDE_DC =
     "NX729J masked SPI486 trial (write 1, 0 idle, 1 active, 2 verified masked, 3 uncertain, 4 refused, DSP stays blocked)";
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc_spi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
@@ -1080,7 +1116,7 @@ static const char d_nx_pin[] BDE_DC =
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc_pin, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_pin_action, "I", d_nx_pin);
 static const char d_nx_parent[] BDE_DC =
-    "NX729J masked GIC518 trial after IPCC (write 1, 0 idle, 1 active, 2 SPI all ones, 3 SPI486 changed, 4 failed; 2-4 block DSP until reboot)";
+    "NX729J masked GIC518 trial after IPCC (write 1, 0 idle, 1 active, 2 SPI all ones, 3 SPI486 changed, 4 failed; 2-4 block legacy start)";
 SYSCTL_PROC(_kern, OID_AUTO, nxpdc_parent, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_parent_action, "I", d_nx_parent);
 static const char d_nx_ipcc[] BDE_DC =

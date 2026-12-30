@@ -75,6 +75,10 @@ static int (*nx_ipcc_claim)(int);
 static int (*nx_pdc_parent)(int);
 static int (*nx_pdc_pin)(int);
 static int (*nx_pdc_spi)(int);
+static int (*nx_pdc_enable)(int);
+static int (*nx_adsp_start)(int);
+static int (*nx_glink_start)(int);
+static int (*nx_ucsi_start)(int);
 static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
@@ -378,11 +382,50 @@ static void test_previous(void) {
     check_previous(20, EFAULT, EFAULT);
 }
 
+static void test_stages(void) {
+    const struct registration *regs[] = {&nxpdc_enable, &nxadsp_start, &nxglink_start, &nxucsi_start};
+    int (**hooks[])(int) = {&nx_pdc_enable, &nx_adsp_start, &nx_glink_start, &nx_ucsi_start};
+    const int starts = command.starts;
+    for (size_t i = 0; i < sizeof regs / sizeof regs[0]; ++i) {
+        const struct registration *reg = regs[i];
+        int value = 1;
+        struct sysctl_req read = {0}, write = {.newptr=&value, .newlen=sizeof value};
+        assert(reg->flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+        assert(!strcmp(reg->format, "I") && run(reg, &read)==ENOTSUP);
+        assert(run(reg, &write)==ENOTSUP);
+        *hooks[i] = claim;
+        const int before = ipcc.requests;
+        uid = 501;
+        for (ipcc.state=0; ipcc.state<=4; ++ipcc.state) {
+            assert(!run(reg, &read) && read.old_value==ipcc.state);
+            assert(run(reg, &write)==EPERM);
+        }
+        uid = 0;
+        assert(run(reg, &write)==EIO);
+        ipcc.state = 0;
+        value = 2;
+        assert(run(reg, &write)==EINVAL);
+        value = 1;
+        write.newlen--;
+        assert(run(reg, &write)==EINVAL);
+        write.newlen++;
+        write.copyin_error = EFAULT;
+        assert(run(reg, &write)==EFAULT && ipcc.requests==before);
+        write.copyin_error = 0;
+        ipcc.result = -EBUSY;
+        assert(run(reg, &write)==EBUSY && ipcc.requests==before+1);
+        ipcc.result = 0;
+        assert(!run(reg, &write) && ipcc.requests==before+2 && command.starts==starts);
+        *hooks[i] = NULL;
+    }
+}
+
 int main(void) {
     test_start();
     test_ipcc();
     test_parent();
     test_spi();
+    test_stages();
     test_publish();
     test_previous();
     return 0;

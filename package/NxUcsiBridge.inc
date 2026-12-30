@@ -101,6 +101,11 @@ static bool nxManualBusy(bool sensors) {
            nxInputView.phase == NxInputView::Running || nxSensorsView.phase == NxSensors::Running;
 }
 static int nxManualSubmit(NxManual kind, unsigned request=0) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // The staged profile has a single independent GET_CONNECTOR_STATUS
+    // queue. No side door through the normal PAN, sensor or USB controls.
+    if (nxStagedBoot()) return -ENOTSUP;
+#endif
     if (nx_battery_request(0) != 3) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
@@ -282,8 +287,10 @@ extern "C" int nx_pan_text(char *buf, size_t size) {
 static void nxPortService() {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
-    const auto now = nxBatteryClock();
     IOLockLock(lock);
+    // A concurrent submit can timestamp a new request while we wait
+    // for this lock. Sample the clock with that same queue snapshot.
+    const auto now = nxBatteryClock();
     // A cable event can withdraw the battery sample between enqueue
     // and this worker pass. Existing wire transactions still drain.
     const bool timely = nxBatteryReading.phase == nx_battery::Sample::Complete &&

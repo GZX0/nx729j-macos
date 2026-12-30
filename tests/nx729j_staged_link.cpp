@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// All endpoints and time are simulated. Only the worker can touch the
+// GLINK pair. Requests and status reads must never transmit on their own.
+#define NX729J_ADSP 1
+static bool staged;
+static bool nxStagedBoot() { return staged; }
+#include "StagedFixture.inc"
+
+namespace {
+namespace bridge {
+constexpr unsigned kReady=2, kFatal=1;
+constexpr int StReady=11, StGlink=12;
+int native_adsp_stats[16];
+unsigned gSlave, opens, pass, testCase, adsp;
+bool awake, touch, blocked;
+bool nxAuditAwake() {return awake;}
+bool nx_touch_supply_ready() {return touch;}
+bool nxBlocked() {return blocked;}
+void nxStagedResult(bool success) {adsp=success ? 3 : 4;}
+void fail(int step, int error) {native_adsp_stats[0]=-step; native_adsp_stats[1]=error;}
+void serviceSmp2p() {if (testCase==2) nxSmp2pPaused=true;}
+unsigned waitEvents(unsigned);
+void service(unsigned);
+bool startGlink() {
+    assert(!guard.held && !opens && !gGlinkStarted);
+    ++opens;
+    if (testCase==3) return false;
+    nxBatteryLock=&guard;
+    gGlinkStarted=true;
+    return true;
+}
+
+#define gNxBattery (fixture->live)
+#define gGlink (fixture->apps)
+#include "../package/NxStagedLink.inc"
+#undef gGlink
+#undef gNxBattery
+
+void reset(Integration &s) {
+    fixture=&s;
+    staged=true;
+    mode=3;
+    awake=touch=true;
+    blocked=nxSmp2pPaused=gGlinkStarted=false;
+    gSlave=kReady;
+    native_adsp_stats[0]=StReady;
+    adsp=2;
+    nxBatteryLock=nullptr;
+    nxBatteryReading={};
+    nxPortView={}; nxInputView={}; nxPowerView={}; nxSensorsView={};
+    nxPanView={}; nxTrialView={};
+    nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
+    nxTrialPending=nxPowerPending=nxExpectedPort=0;
+    opens=pass=wakes=nxGlinkState=nxUcsiState=0;
+    nxPortRequestedAt=nxPortVerifiedAt=0;
+    assert(!guard.held && !s.connectorPackets);
+}
+
+static void pump(Integration &s) {
+    s.pump();
+    nxBatteryReading=Reading::capture(s.live.report);
+    nxPortService();
+    s.pump();
+    nxStagedProgress(tick);
+}
+
+unsigned waitEvents(unsigned ms) {
+    assert(ms && !guard.held && ++pass<=6 && adsp==3);
+    if (pass<3) {
+        assert(nx_glink_start(0)==1 && !nx_ucsi_start(0) && !opens && !wakes);
+        assert(nx_ucsi_start(1)==-EAGAIN);
+        if (pass==2) {
+            assert(!nx_glink_start(1) && wakes==1 && !opens);
+            assert(nx_glink_start(0)==2 && nx_glink_start(1)==-EALREADY);
+        }
+        return pass==1 ? 2 : kEvSend;
+    }
+    assert(opens==1 && gGlinkStarted && !fixture->connectorPackets);
+    if (pass==3) {
+        assert(nx_glink_start(0)==2 && !nx_ucsi_start(0));
+        if (testCase==4) tick+=40000;
+        else if (testCase==5) fixture->apps.broken=1;
+        else {fixture->notify(initialUp); fixture->complete();}
+    } else {
+        assert(nx_glink_start(0)==3 && nx_ucsi_start(0)==1);
+        gSlave=kFatal;
+    }
+    return kEvSend;
+}
+void service(unsigned) {
+    if (pass==2 && testCase==1) gSlave=0;
+    if (opens && !fixture->apps.broken && testCase!=4 && gSlave==kReady) pump(*fixture);
+}
+static void boundaries() {
+    for (testCase=0;testCase<7;++testCase) {
+        Integration s(2);
+        reset(s);
+        assert(!nx_glink_start(0) && !nx_ucsi_start(0));
+        assert(nx_glink_start(1)==-EAGAIN && nx_ucsi_start(1)==-EAGAIN);
+        if (testCase==6) blocked=true;
+        nxStagedWorker();
+        assert(opens==unsigned(testCase==0 || (testCase>=3 && testCase<6)));
+        nxStagedAbort();
+        assert(adsp==4 && nx_glink_start(0)==4 && nx_ucsi_start(0)==4);
+        assert(nx_glink_start(1)<0 && nx_ucsi_start(1)<0 && !s.connectorPackets);
+    }
+}
+
+static void connector() {
+    for (unsigned fault=0;fault<5;++fault) {
+        Integration s(2);
+        reset(s);
+        staged=false;
+        assert(nx_glink_start(1)==-ENOTSUP && nx_ucsi_start(1)==-ENOTSUP);
+        staged=true;
+        assert(nx_glink_start(2)==-EINVAL && nx_ucsi_start(-1)==-EINVAL);
+        nxGlinkState=NxActive;
+        nxBatteryLock=&guard;
+        s.notify(initialUp);
+        if (fault==4) tick+=Sample::requestMs;
+        else s.complete();
+        pump(s);
+        assert(nx_glink_start(0)==3 && nx_ucsi_start(0)==1 && !s.connectorPackets);
+        assert(nxPortView.phase==nx_ucsi::View::Idle && nxCanReadPort(tick));
+        assert(nxPortDiagnostic==(fault==4));
+        assert(nx_ucsi_submit()==-ENOTSUP && nx_pan_submit()==-ENOTSUP &&
+               nx_usb_input_submit()==-ENOTSUP && nx_sensors_submit()==-ENOTSUP);
+        awake=false;
+        assert(nx_ucsi_start(1)<0 && !nxPortPending);
+        awake=true;
+        assert(!nx_ucsi_start(1) && nx_ucsi_start(0)==2 && nx_ucsi_start(1)==-EBUSY);
+        assert(!s.connectorPackets && nxPortPending && wakes==1);
+        if (fault==1) tick+=1000;
+        if (fault==2) nxStagedAbort();
+        pump(s);
+        if (fault==1 || fault==2) {
+            assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && !s.connectorPackets);
+            continue;
+        }
+        assert(nx_ucsi_start(0)==2 && s.connectorPackets==1 && s.connectorBytes==12);
+        if (fault==3) {
+            tick+=nx_ucsi::Query::budgetMs;
+            pump(s);
+            assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==1);
+            continue;
+        }
+        auto remote=[&](const uint8_t *frame,unsigned size) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,frame,size)); pump(s);
+        };
+        uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
+        uint8_t ack[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+        remote(read,sizeof read);
+        assert(s.connectorBytes==64 && s.connectorPacket[20]==0x12 && s.connectorPacket[22]==1);
+        remote(ack,sizeof ack); tick+=20; pump(s);
+        read[17]=9; read[19]=0x80; read[30]=0x2b; read[31]=0x40;
+        remote(read,sizeof read);
+        assert(s.connectorBytes==64 && s.connectorPacket[20]==4 && s.connectorPacket[22]==2);
+        remote(ack,sizeof ack); tick+=20; pump(s);
+        assert(nx_ucsi_start(0)==2);
+        read[17]=0; read[19]=0x20;
+        remote(read,sizeof read);
+        assert(nx_ucsi_start(0)==3 && nxPortView.generation==1 && nxPortView.status==0x402b0000);
+        assert(s.connectorPackets==5 && !s.inputs && !s.powerReads && !s.enables && !s.sensorsOpened);
+        assert(!nx_ucsi_start(1) && nx_ucsi_start(0)==2);
+        tick+=1000;
+        pump(s);
+        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==5);
+    }
+}
+} // namespace bridge
+} // namespace
+
+int main() {
+    batteryBasics();
+    bridge::boundaries();
+    bridge::connector();
+}

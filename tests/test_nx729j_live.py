@@ -734,11 +734,27 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](bad, "pdc-spi")
 
+    def test_online_stage_queries(self):
+        for name, good in (("pdc-enable", "uncertain"), ("adsp-start", "smp2p_ready"),
+                           ("glink-start", "connector_window_seen"), ("ucsi-start", "reply_received")):
+            key = name.replace("-", "_")
+            self.check_cache(name, "/usr/sbin/sysctl -n kern.nx" + key, b"3", f"{key}=3 result={good}")
+            for bad in (b"", b"5", b"01", b"2\n1", b"-1", b"2 ", b"3\n\n"):
+                with self.assertRaises(ValueError):
+                    live["hardware_report"](bad, name)
+
     def test_masked_spi_sample(self):
         sample = (b"PDC6 masked=1 type_bits=6 enable_bit=0 wdog=71 spis=47 gpios=96 direct=1 "
                   b"spi_ones=3/7 smem=0 change=0 slave=absent veto=0 "
                   b"spi486=ones layout=1 bank_idle=1 guard=1 missing=0 block=none applied=0")
         edge = sample.replace(b"spi486=ones", b"spi486=edge").replace(b"3/7", b"2/7")
+        active = edge.replace(b"enable_bit=0", b"enable_bit=1").replace(b"bank_idle=1", b"bank_idle=0")
+        self.check_cache("pdc", "/usr/sbin/sysctl -n kern.nxpdc6", active)
+        for invalid in (active.replace(b"bank_idle=0", b"bank_idle=1"),
+                        active.replace(b"edge", b"ones").replace(b"2/7", b"3/7"),
+                        active.replace(b"enable_bit=1", b"enable_bit=0")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](invalid, "pdc")
         blocked = sample.replace(b"veto=0", b"veto=1").replace(b"guard=1", b"guard=0")
         mismatch = sample.replace(b"layout=1", b"layout=0").replace(b"missing=0 block=none", b"missing=3 block=layout")
         for row in (sample, edge, mismatch,
