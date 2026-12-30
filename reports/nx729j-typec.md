@@ -1,5 +1,25 @@
 # NX729J 的 USB-C 角色识别
 
+## f66edbc 与 7ecc54f 的分阶段验证
+
+2026-12-30，电脑直连手机。f66edbc 的 [PDC6 使能读回成功](nx729j-pdc-next.md)，ADSP 在申请供电资源时退出。手机的 `cc=cc2 power=sink vbus=present in11=1 cc_match=1` 仍然成立。由于没有进入 GLINK 协商，`ucsi=offline gen=0` 没有产生过真实的 USB 数据角色。7ecc54f 的改动集中在这里之前的 RSC 中断、命令完成和失败读数。两版都没有打开 xHCI 或 DP。
+
+### 在线验证顺序
+
+| 前提 | 动作 | 通过条件 |
+| --- | --- | --- |
+| ADSP 启动请求已接受 | 等待工作线程 | `nxadsp_start=3`、`nxglink_start=1`、`adsp st=11 err=0` 且 slave READY 置位、fatal 清零 |
+| 已就绪 | 单独请求 GLINK | `nxglink_start=3` 且 `nxucsi_start=1`。只观察到 GLINK 版本协商还不够 |
+| 电脑直连 | 在 SSH 管理会话运行工作区 [nx729j-usb-role.sh](../scripts/nx729j-usb-role.sh) 的 `staged-sample` | 只发送一次 GET 请求，同一代次收到 ACK 后读到新状态，UCSI 回包为 1.1 或 1.2，年龄小于 4 秒 |
+| 非诊断模式 | 工具自动做一次独立的 Type-C 读取 | 读取前后版本、代次、状态字一致，GPIO11 与 CC 方向吻合，VBUS、受电方向与角色无矛盾。诊断模式只验证通信 |
+| 电脑直连一轮通过 | 接带 PD 供电的空 Hub，待端口稳定后再显式采一次 | 使用新的代次。即便两次都是受电，也应区分电脑对应的 device 和 Hub 可能对应的 host |
+
+该脚本由电脑发送到手机的 shell，更新脚本无需构建内核或安装系统服务。默认 `status` 只读缓存。旧 `sample` 使用 `kern.nxucsi_query`，分阶段内核只接受 `kern.nxucsi_start`。脚本不会自动从一类接口转试另一类，不会开启 ADSP、GLINK、VBUS 或改变数据角色。首次采样后可以显式请求下一个代次。发生超时、协议错误或代次变化时停止。结果中 `nxbat_publish=1` 只表明已有可发布的电池读数，无需发布即可核对端口。
+
+### 当前能验证的范围
+
+UCSI 的 host 回报仅说明数据角色。实际识别 Hub 还需要手机专用的 PHY 供电与方向管理、DWC3 主机模式、SID 0x40 的受限 DMA 映射以及 xHCI 枚举。接入带 PD 供电的 Hub 时优先保持手机受电。先验证外设描述符，再验证键鼠。DP 另需模式通知、通道分配、HPD 和链路训练。不能以插头方向或 VBUS 存在推断枚举成功。
+
 ## 8efec2c 的电脑直连结果
 
 2026-12-30，手机进桌面后自动联网。通过 SSH 在 [PDC6 引脚试验](nx729j-pdc-next.md) 前后均采到 `cc=cc2 power=sink vbus=present in11=1 cc_match=1`。USB 数据角色为 `unknown`，DP 为 `inactive`。试验后仍为 `nxbat_start=4 nxbat_publish=0 ucsi=offline gen=0 version=0000`。未请求 UCSI GET、USB 主机切换或 DP 输出。当前不需要插拔 Hub。下表的协议修正已经随内核启动，尚待 ADSP 就绪后的真实消息验证。

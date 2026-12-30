@@ -1,5 +1,44 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
+## f66edbc 使能和首次启动实测
+
+2026-12-30，红魔 8 Pro 进入 macOS 27.3 后自动连接 Wi-Fi。通过 SSH 分步执行。开机没有自动申请启动，初始 `type_bits=4 enable_bit=0`。电脑 USB 直连，未接 Hub。
+
+| 本轮操作 | 独立读回 | 判断 |
+| --- | --- | --- |
+| 接管 IPCC | `ipcc=61 ipcc_ack=explicit ipcc_held=1` | 保留显式确认 |
+| 预留 GIC518、配置 PDC6 | `masked=1 wdog=71 type_bits=6 enable_bit=0` | 父线保持屏蔽 |
+| 设置 SPI486 边沿 | `spi486=edge spi_ones=2/7 bank_idle=1` | 共享配置符合预期 |
+| 使能 PDC6 | 两次读到 `enable_bit=1 masked=1 type_bits=6 guard=1 veto=0` | 使能位验证通过。未主动制造看门狗事件 |
+| 单次请求 ADSP | `fw st=2 err=0 dtb_kib=12 dsp_kib=66048 lcx=7 lmx=4` | 预检通过，尚未执行 DSP 的 PAS 认证和复位 |
+| 内核退出 | `NXADSP exit stage=-7 err=-5 last=6 cleanup=-7 spi=0 watchdog=6 mask=0` | 完成 AOSS load_state，TCS1 申请没有完成全部确认。看门狗进入 Retired |
+| 后续阶段 | `nxadsp_start=4 nxglink_start=4 nxucsi_start=4 nxbat_start=3 nxbat_publish=0` | ADSP 未就绪。后两项由退出路径关闭，无 GLINK 或 UCSI 请求 |
+
+`last=6` 与 `cleanup=-7` 一起将错误定位到 [vote()](../package/AdspProbe.cpp) 已设置 `nxVoteInFlight` 之后。不能据此认定电源已开、未开或已释放。没有复用 TCS1，也没有再次请求 ADSP。出口记录里的 `spi=0` 表示没有记录到被拦截的 SPI。旧版 `kern.rm8` 的 `tcs=1` 来自启动前，`rails` 行属于 WLAN。未采到本次命令状态或中断次数。
+
+最后一次 SSH 复测仍为 `wifi st=17 err=0`，CPU 47.1°C、GPU 40.8°C，41 个测温点有效，无告警。直连电脑时仍为 CC2 受电，VBUS 存在，USB 数据角色未知，DP 未激活。未切换任何角色。原始试验记录只保留在本机 `ci-52717551011`。
+
+## 7ecc54f 供电路径修正
+
+对照 [Linux 6.18.66 rpmh-rsc.c](https://github.com/gregkh/linux/blob/v6.18.66/drivers/soc/qcom/rpmh-rsc.c) 的活动 TCS 和有限读回等待，以及同布局的 [Pakala DRV2 寄存器定义](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/SocPkg/Pakala/Library/RpmhTargetLib/hal/Pakala/uefi/rsc_hal_hwio.h#L2453-L2477)。后者只作字段对照，SM8550 的实际返回值有待实测。
+
+- 在中断中屏蔽已预留的 GIC37，保留 RSC 的 TCS1 使能至两条命令已完成、槽位已退出、仅自己的待处理位已确认并读回。恢复时核对独占注册、目标 CPU、处理函数、投递计数、挂起和活动位。不会清除 GIC pending。
+- 接受完成状态 `0x10101`，仍要求本次中断和两条独立的 COMPLETED。旧完成字、未完成、重复中断、未知位或其他槽变化均不能授权清理。CONTROL 写后仅在仍为预期旧值时最多等 32 次，每次 1 微秒，不重发触发命令。未改变 LCX/LMX 档位或控制电压。
+- `kern.rm8` 在首次失败时附加一行 `tcs1`，按顺序区分继承状态、编程、准备、使能、触发、等待、完成检查、退出、确认、恢复使能字、恢复 GIC。保留最后观察到的状态和写后读数，`ffffffff` 可表示未采集或无效读数。SSH 查询不会再次访问供电寄存器。
+
+### 对照实验
+
+以下是相同输入的内存模拟。初始 IRQ 为 1/0，等待字为 1/0/7，申请档位 7/4。两种现象都能复现实机的两个错误码，实际触发条件尚未确定。
+
+| 屏蔽后隐藏回执 | 两条命令的状态 | f66edbc 申请与清理 | 7ecc54f 申请与释放 |
+| --- | --- | --- | --- |
+| 否 | 0x10100 | 通过 | 通过 |
+| 是 | 0x10100 | −5 / −7 | 通过 |
+| 否 | 0x10101 | −5 / −7 | 通过 |
+| 是 | 0x10101 | −5 / −7 | 通过 |
+
+Windows 本地回归 181 项通过，手机上以普通用户在临时目录运行状态导出、GIC 分发和供电流程的 ARM64 UBSan 模拟，三组均通过。手机未加载这些新内核逻辑。下次正常更新后可先从上一轮日志仅提取匹配该错误的 `votes` 数值，再用新内核单次启动。只有收到非 fatal 的 SMP2P READY 才继续 GLINK 和 UCSI。
+
 ## 3b03ab7 真机验证结果
 
 2026-12-30，启动 [3b03ab7 在线版](nx729j-build.md)。**在 PDC6 使能关闭、GIC518 屏蔽的条件下，SPI486 通过一次写入和三次独立读回。** 原先全 1 的配置字可以改变目标位。该结论仅限这台 NX729J 本次启动。未触发看门狗，也没有验证中断投递、跨重启保持或共享窗口的独占权。

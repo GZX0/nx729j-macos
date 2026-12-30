@@ -12,6 +12,10 @@ SOURCE = (ROOT / "scripts/nx729j-usb-role.sh").read_text(encoding="utf8")
 READY = "ucsi=ready gen=6 version=0120 status=402b004d age_ms=1"
 PORT = "typec st=2 attached=yes cc=cc1 power=sink vbus=present data=host ucsi=1/402b004d"
 QUERY = "-w kern.nxucsi_query=1"
+STAGED = "-w kern.nxucsi_start=1"
+IDLE = "ucsi=idle gen=5 version=0000 err=0 window_ms=4000"
+NEW = READY + " window_ms=3000"
+CURRENT = PORT + " in11=0 cc_match=1"
 PROBE = "-w kern.nxprobe=2"
 
 
@@ -33,6 +37,9 @@ fake_sysctl() {
     [ "$#" = 2 ] || exit 93
     case "$*" in
         '-n kern.nxucsi')
+            if [ "$stage" = initial ] && [ -n "${gate-}" ] && [ -n "$recheck" ]; then
+                echo "$recheck"; return 0
+            fi
             case "$stage" in
                 initial) [ "$initial" != absent ] || return 1; echo "$initial" ;;
                 window) echo "$next_window" ;;
@@ -45,7 +52,21 @@ fake_sysctl() {
         '-n kern.nxalt') echo alt=offline ;;
         '-n kern.nxpan') echo pan=offline ;;
         '-n kern.nxdpsw') echo DPSW st=partial aux_latch=isolated applied=0 ;;
+        '-n kern.nxadsp_start'|'-n kern.nxglink_start'|'-n kern.nxucsi_start')
+            [ "$deny" != "$2" ] || return 1
+            case "$2" in
+                kern.nxadsp_start) echo "$adsp" ;;
+                kern.nxglink_start) echo "$glink" ;;
+                kern.nxucsi_start)
+                    case "$stage" in
+                        initial|window) echo "$before_gate" ;;
+                        first) echo "$first_gate" ;;
+                        second|third) echo "$last_gate" ;;
+                        after) echo "$after_gate" ;;
+                    esac ;;
+            esac ;;
         '-n kern.nxucsi_query'|'-n kern.nxprobe') [ "$deny" != "$2" ] || return 1; echo 0 ;;
+        '-w kern.nxucsi_start=1') echo "$*" >&2; stage=first; [ "$deny" != staged ] ;;
         '-w kern.nxucsi_query=1') echo "$*" >&2; stage=first; [ "$deny" != query ] ;;
         '-w kern.nxprobe=2') echo "$*" >&2; stage=after; [ "$deny" != probe ] ;;
         *) echo unexpected >&2; exit 94 ;;
@@ -53,7 +74,9 @@ fake_sysctl() {
 }
 """
         fixture = dict(platform_name="Darwin", uid_answer="0", initial="ucsi=idle gen=5",
-                       first=READY, second=READY, third=READY, after=READY, port=PORT, deny="")
+                       first=READY, second=READY, third=READY, after=READY, port=PORT, deny="",
+                       adsp="3", glink="3", before_gate="1", first_gate="3", last_gate="3",
+                       after_gate="3", recheck="")
         fixture["next_window"] = "ucsi=idle gen=5 window_ms=4000"
         fixture.update(changes)
         # Avoid the Windows Git shell launcher's command-line length limit.
@@ -64,11 +87,16 @@ fake_sysctl() {
         writes = [s for s in proc.stderr.splitlines() if s.startswith("-w ")]
         return proc, writes
 
-    def test_default_cache_and_only_two_allowed_commands(self):
+    def staged(self, **changes):
+        case = dict(initial=IDLE, first=NEW, second=NEW, third=NEW, after=NEW, port=CURRENT)
+        case.update(changes)
+        return self.run_tool("staged-sample", **case)
+
+    def test_default_cache_and_explicit_allowed_commands(self):
         subprocess.run([SHELL, "-n"], input=SOURCE, text=True, check=True)
         writes = [line.split("sysctl ", 1)[1].split(" >", 1)[0] for line in SOURCE.splitlines()
                   if "sysctl -w" in line]
-        self.assertEqual(writes, [QUERY, PROBE])
+        self.assertEqual(writes, [STAGED, QUERY, PROBE])
         for args in ((), ("status",)):
             p, writes = self.run_tool(*args, initial="absent", uid_answer="501")
             self.assertEqual((p.returncode, writes), (0, []))
@@ -80,6 +108,88 @@ fake_sysctl() {
         for args in (("sample", "again"), ("",), ("start",)):
             p, writes = self.run_tool(*args)
             self.assertEqual((p.returncode, writes), (2, []))
+
+    def test_staged_first_and_later_samples(self):
+        pending = IDLE.replace("idle", "pending")
+        running = pending.replace("pending", "running").replace("gen=5", "gen=6")
+        v11 = NEW.replace("0120", "0110")
+        for case in (dict(deny="kern.nxucsi_query"), dict(before_gate="3", initial=NEW.replace("gen=6", "gen=5")),
+                     dict(first=v11, after=v11), dict(first_gate="2", first=pending),
+                     dict(first_gate="2", first=running), dict(first_gate="2", first=NEW),
+                     dict(initial=IDLE.replace("4000", "100"), next_window=IDLE),
+                     dict(after=NEW.replace("age_ms=1", "age_ms=3999"))):
+            with self.subTest(case=case):
+                p, writes = self.staged(**case)
+                self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+                self.assertIn("Snapshots agree on UCSI gen=6 status=402b004d", p.stdout)
+        p, writes = self.run_tool("sample", deny="kern.nxucsi_start")
+        self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
+
+    def test_staged_pc_then_powered_hub(self):
+        # A PC and a PD hub can both supply the phone with opposite data roles.
+        # Each explicit request must consume a different connector generation.
+        for previous, gate, word, role, cc, pin in ((0, "1", "20290000", "device", "cc2", 1),
+                                                   (1, "3", "402b0000", "host", "cc1", 0),
+                                                   (4294967294, "3", "402b0000", "host", "cc2", 1)):
+            sample = NEW.replace("gen=6", f"gen={previous+1}").replace("402b004d", word)
+            port = PORT.replace("402b004d", word).replace("host", role).replace("cc1", cc)
+            p, writes = self.staged(initial=IDLE.replace("gen=5", f"gen={previous}"), before_gate=gate,
+                                    first=sample, after=sample, port=port + f" in11={pin} cc_match=1")
+            self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+            self.assertIn(f"Snapshots agree on UCSI gen={previous+1}", p.stdout)
+
+    def test_staged_gates_and_window_fail_before_write(self):
+        bad = [dict(initial="ucsi=idle gen=5"), dict(uid_answer="501"), dict(platform_name="Linux"),
+               dict(initial=IDLE.replace("0000", "0100")), dict(initial=IDLE.replace("5 ", "4294967295 ")),
+               dict(recheck=IDLE.replace("4000", "499")), dict(recheck=IDLE.replace("gen=5", "gen=6")),
+               dict(recheck=IDLE.replace("idle", "running")), dict(deny="kern.nxprobe")]
+        for oid in ("nxadsp_start", "nxglink_start", "nxucsi_start"):
+            bad.append(dict(deny="kern." + oid))
+        for state in ("0", "1", "2", "4", "03", "3\n3"):
+            bad += [dict(adsp=state), dict(glink=state)]
+            if state != "1":
+                bad.append(dict(before_gate=state))
+        for case in bad:
+            with self.subTest(case=case):
+                p, writes = self.staged(**case)
+                self.assertEqual((p.returncode, writes), (1, []), p.stderr)
+
+    def test_staged_diagnostic_is_protocol_only(self):
+        marker = " diagnostic=1"
+        idle = IDLE.replace("4000", "990") + marker
+        ready = NEW.replace("3000", "810") + marker
+        p, writes = self.staged(initial=idle, first=ready, deny="kern.nxprobe")
+        self.assertEqual((p.returncode, writes), (0, [STAGED]), p.stderr)
+        self.assertIn("USB role and enumeration remain unverified", p.stdout)
+        self.assertNotIn("Snapshots agree", p.stdout)
+        for first in (NEW, ready.replace("810", "1001"), ready.replace("810", "0")):
+            p, writes = self.staged(initial=idle, first=first)
+            self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
+
+    def test_staged_no_retry_after_submission(self):
+        bad = [dict(deny="staged"), dict(first_gate="2", last_gate="2"),
+               dict(first_gate="2", first=IDLE.replace("idle", "pending").replace("gen=5", "gen=7")),
+               dict(first=IDLE.replace("idle", "running")), dict(first=NEW+" version=0120"),
+               dict(first=NEW+" age_ms=1"), dict(first=NEW+" diagnostic=1"), dict(first=READY)]
+        bad += [dict(first_gate=g) for g in ("0", "1", "4", "03", "3\n3")]
+        bad += [dict(first=NEW.replace("0120", s)) for s in ("0000", "0200", "01200")]
+        bad += [dict(first=NEW.replace("gen=6", "gen="+s)) for s in ("5", "7", "06")]
+        bad += [dict(first=NEW.replace("age_ms=1", "age_ms="+s)) for s in ("-1", "01", "4000")]
+        for case in bad:
+            with self.subTest(case=case):
+                p, writes = self.staged(**case)
+                self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
+                self.assertNotIn("Snapshots agree", p.stdout)
+
+    def test_staged_require_same_generation_version_age_and_direction(self):
+        for case in (dict(after_gate="4"), dict(port=PORT), dict(port=CURRENT.replace("in11=0", "in11=1")),
+                     dict(after=NEW.replace("gen=6", "gen=7")), dict(after=NEW.replace("0120", "0110")),
+                     dict(after=NEW.replace("age_ms=1", "age_ms=0")), dict(after=NEW.replace("age_ms=1", "age_ms=4000")),
+                     dict(after=NEW.replace("004d", "004f")), dict(after=IDLE.replace("idle", "expired"))):
+            with self.subTest(case=case):
+                p, writes = self.staged(**case)
+                self.assertEqual((p.returncode, writes), (1, [STAGED, PROBE]), p.stderr)
+                self.assertNotIn("Snapshots agree", p.stdout)
 
     def test_refuse_unsafe_initial_state(self):
         invalid = ["absent", "ucsi=unknown gen=5", "ucsi=idle gen=-1", "ucsi=ready gen=5", "ucsi=idle gen=4294967295",

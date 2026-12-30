@@ -1,5 +1,16 @@
 # NX729J 构建与诊断
 
+## 2026-12-30 f66edbc 分阶段版
+
+[构建 52717551011](https://github.com/GZX0/nx729j-macos/actions/runs/52717551011) 对应 [f66edbc](https://github.com/GZX0/nx729j-macos/commit/f66edbc4bb6e9289ff62df2658e2b574f113b647)。macOS 26 运行机用时 13 分 11 秒。只刷入在线版 boot_a。用户确认桌面和自动联网，SSH 通过本地热点和 Tailscale 验证。保留原有系统、Data 及两项菜单。fastboot 发送、写入和重启成功，独立回读针对电脑镜像，未回读手机分区。
+
+| 文件 | SHA-256 |
+| --- | --- |
+| `nx729j-f66edbc-adsp-online.img` | `28db39252a25cec0435738ea9498c94c3ab2df95b21341932e9d47d05297ca95` |
+| `nx729j-f66edbc-control-center.img` | `dc9293446ab85bad81057325ddc7efda78a1613abea80650f0eb03494797d317` |
+
+两份均为 71,507,968 字节。验证了 66 个强函数定义、9 个整数控制项以及 4 个分阶段入口的直接调用。[真机结果](nx729j-pdc-next.md)为 PDC6 使能成功，ADSP 在 TCS1 阶段失败，GLINK 和 UCSI 未执行。[USB 后续检查](nx729j-typec.md)使用带代次核对的单次命令。
+
 ## 2026-12-30 SPI486 屏蔽测试版 3b03ab7
 
 [构建 52707442961](https://github.com/GZX0/nx729j-macos/actions/runs/52707442961) 对应 [3b03ab7](https://github.com/GZX0/nx729j-macos/commit/3b03ab78297be8086c8b9dd9688b4b6ed306069b)，包含自 8efec2c 起的 7 个提交。macOS 26 运行机用时 12 分 57 秒。使用 `target=kernel` 和 `screen_settings=true`，仅编译一次。**在线版已写入 boot_a，用户确认进桌面和自动联网。SSH 已完成 [SPI486 屏蔽下的写入及三次采样](nx729j-pdc-next.md)。**
