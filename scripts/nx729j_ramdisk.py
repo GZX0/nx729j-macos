@@ -14,6 +14,9 @@ MODULES = {
     "qti_battery_charger": "af3dc1324c1732569b4a8d7f3dcd39b7481af4778d3d4176f5fe8d93df9e31bd",
     "bcl_pmic5": "02b3326d68a7b3fe1d30406cb99aa4fc655842ae56cde64cc67c3be2306b4064",
     "qcom-pdc": "720c185c8be0114a9aa2d422e0dd9e45902bc7db14723d1910463b7159d62a75",
+    "ucsi_glink": "04959d6367072b548bc7cc22373713ba12797da90077206546843ac0054a24e1",
+    "qrtr": "8f85ead79f29837a6d10940a81d20c10b9d06fbdb114a8aaa9cd3ae689784d58",
+    "sysmon_subsystem_stats": "fec13918c02e36ef1cfcabc328fb3c7719a7c6d258a07a09e8252b1a7155a1af",
     "socinfo": "28beb4209cddb932d9b521190ffead5da6f8b9f2920f855bf14f379a667d41d2",
     "qcom-spmi-adc5-gen3": "4676dd425e62a965f633d27dfdd47758604896dd62ab53d3b89eca7efd57e19d",
     "qcom-vadc-common": "7c01e23c7404e9e133d5a6cabf7383b33156227b4c1aa822942582105f1d4c8e",
@@ -192,6 +195,35 @@ def voltage_profile(controller, scale):
             "max_code": 0x7fff, "pack_voltage_verified": False}
 
 
+def link_profile(files):
+    # File offsets in the three fingerprinted A17 ELF modules. Do not
+    # assume that another board or a new release has Nubia's extension.
+    def check(name, offsets):
+        raw = files[name]
+        require(all(at + 4 <= len(raw) and struct.unpack_from("<I", raw, at)[0] == expected
+                    for at, expected in offsets), "review A17 " + name + " protocol")
+
+    # ucsi_callback reads CCI and orientation as a pair, then checks
+    # completion/ACK and connector fields independently. cc_orientation_show
+    # distinguishes 2 and 1. The upstream receiver word is board specific.
+    check("ucsi_glink", ((0x18bc, 0x71004d1f), (0x18c4, 0xf100605f), (0x19b4, 0x294192b6),
+                         (0x19d8, 0xb9000104), (0x1b04, 0x52b40008), (0x1b28, 0x53011ec1),
+                         (0x1da4, 0x7100091f), (0x1dac, 0x7100051f)))
+    require(b"nubia_global_cc_orientation\0" in files["ucsi_glink"], "review A17 orientation")
+    # RESUME_TX copies the received destination (node,port) to body +4,+8.
+    check("qrtr", ((0x4e74, 0x29452680), (0x4e78, 0x29462e8a), (0x4ed8, 0x528000e8),
+                   (0x4ef8, 0xb9403288), (0x4f00, 0xb9000408), (0x4f04, 0xb9403688),
+                   (0x4f08, 0xb9000808)))
+    # sysmon_smem_init_adsp selects host 2 at each call. The parser
+    # extracts a 12-bit length at bit 16 and a 4-bit tag at bit 28.
+    check("sysmon_subsystem_stats", ((0x1614, 0x52800040), (0x1618, 0x52804bc1),
+                                     (0x163c, 0x52800040), (0x1640, 0x52804ca1),
+                                     (0x1668, 0x52800040), (0x166c, 0x52804f41),
+                                     (0x1c5c, 0xd3506d1b), (0x1ca8, 0x531c7d02)))
+    return {"ucsi_notice_bytes": 24, "cci_offset": 12, "orientation_offset": 16,
+            "resume_body": "destination", "smem_host": 2, "smem_items": [606, 613, 634]}
+
+
 def verify(files):
     require(set(files) == set(MODULES), "unexpected module set")
     for name, expected in MODULES.items():
@@ -260,6 +292,7 @@ def verify(files):
             "fan": fan_profile(files["soc_fan"]),
             "bcl": {"ibat_ua_per_code": ibat, "vbat_uv_per_code": vbat, "threshold_major": 4},
             "pdc_rising": {"gic_type": gic_pdc[0], "pin_type": gic_pdc[8]},
+            "adsp_link": link_profile(files),
             "rpc": {"message_bytes": message, "metadata_tail": reserve, "sensor_pd": pd,
                     "arg_align": 128, "reply_bytes": [16, 24], "final_flags": [0, 3]},
             "die_adc": {"table_sha256": DIE_HASH, "reference_uv": reference_uv,

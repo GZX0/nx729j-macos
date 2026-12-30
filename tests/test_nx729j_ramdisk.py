@@ -88,7 +88,20 @@ class VendorModules(unittest.TestCase):
             bad[where] ^= 1
             with self.assertRaises(ValueError):
                 ram["voltage_profile"](controller, bad)
-        self.assertEqual(len(report["matched_modules"]), 14)
+        self.assertEqual(len(report["matched_modules"]), 17)
+        self.assertEqual(report["adsp_link"], {"ucsi_notice_bytes": 24, "cci_offset": 12,
+                         "orientation_offset": 16, "resume_body": "destination",
+                         "smem_host": 2, "smem_items": [606, 613, 634]})
+        for name, offsets in (("ucsi_glink", (0x18bc, 0x18c4, 0x19b4, 0x19d8, 0x1b04,
+                                              0x1b28, 0x1da4, 0x1dac)),
+                              ("qrtr", (0x4e74, 0x4e78, 0x4ed8, 0x4ef8, 0x4f00, 0x4f04, 0x4f08)),
+                              ("sysmon_subsystem_stats", (0x1614, 0x1618, 0x163c, 0x1640,
+                                                          0x1668, 0x166c, 0x1c5c, 0x1ca8))):
+            for offset in offsets:
+                bad = bytearray(files[name])
+                bad[offset] ^= 1
+                with self.assertRaisesRegex(ValueError, name):
+                    ram["link_profile"]({**files, name: bad})
         self.assertEqual(report["alarms"], {"gen2_stages":[0,1,1,2,2,3,3,3],
                                             "dac_max_mc":[119375,159375,159375], "lite_hw_trips":2})
         self.assertEqual(report["fan"], {"period_ns":40000,"duty_step_ns":8000,"gate_ns":500000000,
