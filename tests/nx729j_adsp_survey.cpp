@@ -881,6 +881,16 @@ static void auditTests() {
     assert(nxCheckIrqs(0)==-ENOTSUP && spiReads==spiBefore);
     pdcCfg=6; pdcBank=64;
     assert(nxCheckIrqs(0)==0);
+    // A different 3.0 stepping cannot silently skip the SPI word
+    // required on this board, even if the main window appears ready.
+    spiCfg=UINT32_MAX;
+    for (unsigned rev=1;rev<=255;++rev) {
+        pdcVer=0x30000+rev;
+        assert(nxCheckIrqs(0)==-ENOTSUP && spiReads==spiBefore+2 && maps==releases);
+    }
+    assert(nx_pdc_status(report,sizeof report)>0 && strstr(report,"version=300ff") &&
+           !strstr(report,"spi_level=") && strstr(report,"v30_reset=0 applied=0"));
+    pdcVer=0x30000;
     spiCfg=64;
     assert(nxCheckIrqs(0)==-ENOTSUP);
     spiCfg=0;

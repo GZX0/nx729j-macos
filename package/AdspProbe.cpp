@@ -282,6 +282,11 @@ int nxReadPdc6(NxPdcSample &out, bool audit, Ready ready) {
         return -EIO;
     }
     if (ver >> 16 != 3) return -ENOTSUP;
+    // The board's second SPI window was verified on 3.0.0 only.
+    // Keep unverified 3.0 revisions observable but never treat them
+    // as a different controller that needs no SPI path check.
+    if (!audit && (ver & ~0xffu)==nx_adsp::Pdc3::version && ver!=nx_adsp::Pdc3::version)
+        return -ENOTSUP;
     const bool legacy = ver < Pin::perPinEnable;
     if (!read(pdc.w, Pin::configOffset, cfg) ||
         (legacy && !read(pdc.w, Pin::bankOffset, bank))) return -EBUSY;
