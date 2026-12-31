@@ -5,23 +5,27 @@
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
 # Never called by the passive observer, battery service or an HPD callback.
+# Only explicit -ports options may operate protected external hub sockets.
+# Disconnect storage and non-input devices before using those options.
 set -efu
 unset CDPATH ENV BASH_ENV
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|refresh-pan|check-aux|probe-aux' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
+outlets=0
+case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
 refresh=0
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
     check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
-    test-pin-c|keep-pin-c) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
-    test-usb2|keep-usb2) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
+    test-pin-c|keep-pin-c|keep-pin-c-ports) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
+    test-usb2|keep-usb2|keep-usb2-ports) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -119,7 +123,7 @@ read_one() {
     NR==1 && NF && length($0)<512 && $0~/^[a-z0-9=_ -]+$/ && $0!~/^ |  | $/ {line=$0; next}
     NR==2 && $0=="#" {done=1; next}
     {exit 1}
-    END {if (!done || NR!=2 || !line) exit 1; print line}'
+    END {if (!done || NR!=2 || !length(line)) exit 1; print line}'
 }
 
 # Re-request the existing port-0 subscription only. Never send a second
@@ -248,6 +252,10 @@ set -- $second
 [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
     [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||
     stop 'Preflight no longer covers this generation.'
+if [ "$outlets" = 1 ]; then
+    [ "$(read_one kern.nxhid_outlets)" = 0 ] || stop 'External outlet control unavailable.'
+    start=nxhid_outlets
+fi
 if [ "$keep" = 1 ]; then
     watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
 fi

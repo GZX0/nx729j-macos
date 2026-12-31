@@ -41,6 +41,9 @@ class Transport {
     unsigned perPort, directSpeed=0;
     unsigned forkSlot=0,forkRoute=0,forkPorts=0,forkBits=0,forkConfig=0;
     bool forkSelected=false;
+    bool outlets=false;
+    uint32_t switched=0;
+    unsigned powerSlot=0,powerPort=0,powerOp=0;
     bool selected=false;
     bool invalid=false, releasing=false;
     unsigned lastCode=0, lastPort=0;
@@ -172,6 +175,9 @@ class Transport {
                (req==1 && (val==1 || val==16 || val==17 || val==20)));
     }
     bool allowed(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned idx,unsigned bytes) {
+        if (type==0x23 && val==8)
+            return outlets && !directSpeed && !bytes && powerSlot && slot==powerSlot &&
+                   idx==powerPort && req==powerOp;
         if (slot==1 && !directSpeed) {
             if (type==0) return releasing && req==9 && !val && !idx && !bytes;
             if (type==0x80) return !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1));
@@ -220,7 +226,8 @@ class Transport {
         return false;
     }
 public:
-    Transport(Bus &b,Area m,Caps c,unsigned limit=500):bus(b),mem(m),caps(c),ctx(m,c),perPort(limit) {}
+    Transport(Bus &b,Area m,Caps c,unsigned limit=500,bool portsGranted=false):
+        bus(b),mem(m),caps(c),ctx(m,c),perPort(limit),outlets(portsGranted && limit==500) {}
     Transport(const Transport &)=delete;
     Transport &operator=(const Transport &)=delete;
     unsigned completion() const {return lastCode;}
@@ -276,6 +283,23 @@ public:
         bus.fence();
         for(unsigned j=0;j<bytes;++j)data[j]=mem.p[addr+j];
         return healthy();
+    }
+    // Only the HID class worker can open the request grammar, for one
+    // port on a confirmed external hub. No root PORTSC or TCPC changes.
+    bool outlet(unsigned slot,unsigned port,bool enable) {
+        const bool below=forkSlot && slot==forkSlot;
+        if (!outlets || directSpeed || releasing || powerSlot || !port || port>15 ||
+            (!below && slot!=1) || port>(below?forkPorts:ports) ||
+            (below && !ctx.branchConfigured()) || !ctx.hubConfigured(root,ports,tt) || !healthy())
+            return fail();
+        const uint32_t bit=1u<<(port+(below?16:0));
+        if (bool(switched&bit)==enable) return fail();
+        powerSlot=slot; powerPort=port; powerOp=enable?3:1;
+        const bool ok=control(slot,0x23,powerOp,8,port,nullptr,0);
+        powerSlot=powerPort=powerOp=0;
+        if (!ok) return false;
+        switched^=bit;
+        return true;
     }
     unsigned address(unsigned hubSlot,unsigned rootPort,unsigned port,unsigned speed,unsigned ttBits) {
         const bool below=forkSlot && hubSlot==forkSlot;
@@ -388,7 +412,7 @@ public:
         bus.fence();
     }
     bool finish() {
-        if (!healthy() || releasing || (directSpeed ? (!selected || total!=100) : total!=0))
+        if (switched || !healthy() || releasing || (directSpeed ? (!selected || total!=100) : total!=0))
             return fail();
         for(unsigned id=2;id<=5;++id) if(find(id) || !freeSlot(id)) return fail();
         releasing=true;

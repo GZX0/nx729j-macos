@@ -53,6 +53,7 @@ class HostStart(unittest.TestCase):
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
+                         "hid-outlets", "dpair-outlets", "pin-c-outlets",
                          "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",
                          "dpair", "dpair-pd", "dpair-event", "dpair-old", "dpair-flip", "dpair-after",
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",

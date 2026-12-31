@@ -333,12 +333,13 @@ struct Handset : InputHub {
         if (!permitPower) assert(pa==0xa600000+op && !value);
         return store32(unsigned(pa-0xa600000),value);
     }
-    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false,bool quiet=false) {
+    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false,bool quiet=false,bool outlets=false) {
         Worker worker{*this};
         worker.baseMs=clockBase;
         worker.longRun=duration!=0;
         BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,link,wiring);
         if (duration) board.onInput(pulse);
+        if (outlets) board.externalOutlets();
         auto result=quiet?board.runDataHid(worker):screen?board.runScreenHid(worker):
             normal?board.run():board.runHid(worker,source);
         assert(!locked && !running && writes==15);
@@ -382,6 +383,36 @@ static void streamedInput() {
             assert(r.result==Result::Changed && !r.linkMbps && b.elapsed<6000000);
             if (mode==3) assert(b.cut && b.nwrite==b.cut+1);
         }
+    }
+}
+static void switched() {
+    for (unsigned flip=0;flip<=1;++flip) for (unsigned mode=0;mode<=5;++mode) {
+        const bool screen=mode==1 || mode==2;
+        const bool quiet=mode==2;
+        const bool source=mode==3;
+        Handset b(source,flip,screen,screen);
+        if (quiet) {
+            b.before.alt.received=b.before.port.sampled-30000;
+            b.after=b.before;
+        }
+        b.children.inserted[2]=b.children.changes[2]=0;
+        if (mode==4) b.children.latchFault=1;
+        reports.clear();
+        const auto r=b.trial(source,Wiring::UtmiOnly,Link::Usb2,false,screen,quiet,mode!=5);
+        if (mode<3) {
+            assert(r.result==Result::Hub && r.halted && r.inputs==2 && r.mouseReports==1);
+            assert(b.children.enabledOutlets==4 && b.children.restoredOutlets==4);
+            assert(r.trace.issued==4 && !r.trace.raised && !r.configurationUnresolved);
+        } else if (source) {
+            assert(r.result==Result::Refused && !r.touched && !b.sets && !b.children.enabledOutlets);
+        } else if (mode==4) {
+            assert(r.result==Result::Changed && r.halted && !r.inputs && r.configurationUnresolved);
+            assert(r.trace.raised==4 && !b.children.restoredOutlets && !b.releases);
+        } else {
+            assert(r.result==Result::Hub && r.inputs==1 && !r.mouseReports);
+            assert(!b.children.enabledOutlets && !r.trace.issued);
+        }
+        assert(liveObjects==1);
     }
 }
 static void quietDock() {
@@ -781,6 +812,7 @@ int main() {
     boards();
     fourLaneDock();
     quietDock();
+    switched();
     streamedInput();
     directRootTests();
     return 0;

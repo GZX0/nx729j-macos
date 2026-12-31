@@ -30,6 +30,7 @@ struct Transport {
     unsigned address(unsigned,unsigned,unsigned,unsigned,unsigned);
     bool packet(unsigned,unsigned);
     bool branch(unsigned,const nx_usb::xhci::HubConfig &);
+    bool outlet(unsigned,unsigned,bool);
     bool translator(unsigned,const nx_usb::xhci::HubDetails &);
     bool configure(unsigned,const Endpoint *,unsigned,unsigned);
     int interrupt(unsigned,const Endpoint &,uint8_t *,unsigned);

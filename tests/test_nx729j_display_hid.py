@@ -18,10 +18,12 @@ fake_sleep() { exit 89; }
 fake_sysctl() {
     n=8
     token=4
-    case "$arg" in keep-usb2|test-usb2) token=3 ;; esac
+    case "$arg" in keep-usb2|test-usb2|keep-usb2-ports) token=3 ;; esac
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$*" in
+        "-n kern.nxhid_outlets") [ "$fault" != unavailable ] || return 1; echo 0 ;;
+        "-w kern.nxhid_outlets=10") echo ports >> calls; : > started ;;
         "-w kern.nxaux_check=9") echo aux-check >> calls ;;
         "-w kern.nxaux_probe=10") echo aux-read >> calls; : > started ;;
         "-n kern.nxaux")
@@ -159,6 +161,14 @@ class DisplayHid(unittest.TestCase):
             self.simulate("voltage",1,pre,arg=arg)
             for fault in ("serial","extra"):
                 self.simulate(fault,1,f"{pre} arm {start} cancel",arg=arg)
+
+    def test_external_outlets(self):
+        for arg,check in (("keep-usb2-ports","pair-check"),("keep-pin-c-ports","preflight")):
+            pre=f"measure {check} measure"
+            self.simulate("ok",0,f"{pre} arm ports",arg=arg)
+            self.simulate("unavailable",1,pre,arg=arg)
+            self.simulate("voltage",1,pre,arg=arg)
+        self.simulate("ok",2,"",arg="probe-aux-ports")
 
     def test_explicit(self):
         self.simulate("ok",2,"",arg="audit-display")

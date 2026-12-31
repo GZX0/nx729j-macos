@@ -42,6 +42,7 @@ struct InputTrace {
     unsigned portsc=0,code=0,ports=0,powered=0,connected=0,enabled=0,changed=0;
     unsigned controllerMa=0,budgetMa=0,powerGoodMs=0;
     unsigned secondary=0,behind=0,wheels=0;
+    uint32_t issued=0,raised=0;
 };
 struct Report {
     Result result=Result::Refused;
@@ -95,7 +96,7 @@ class Probe {
     // explicitly checks warm COM, PCS, PIPE and the physical orientation.
     bool inheritedPipe=false;
     unsigned maxUsb3Mbps=10000;
-    bool privateVm=false, directAllowed=false;
+    bool privateVm=false, directAllowed=false,switches=false;
     using Query=Area::Query;
 
     bool fail(Result why) { r.result=why; return false; }
@@ -428,7 +429,7 @@ class Probe {
     }
     // Hand the same DMA window and cursors to the HID worker. Do not
     // reinitialise a running controller, recycle slots across insertions or
-    // issue any class PORT_POWER requests. Every doorbell checks the owner.
+    // infer an outlet grant from a powered dock. Every doorbell checks the owner.
     template<class Owner> struct InputBus {
         Probe &p;
         Owner &owner;
@@ -469,6 +470,7 @@ class Probe {
         // Dual-powered products can report bus power in the default state.
         // A change after configuration is never a grant to draw more.
         cfg.selfPowered=bool(supply);
+        if (switches && !cfg.selfPowered) return fail(Result::Power);
         if (!owner.permit(id,500,cfg.selfPowered) || !live()) return fail(Result::Power);
         const unsigned addr=mem.get(outCtx+12)&255;
         if (!mem.interrupt(caps,root,speed,cfg)) return fail(Result::Configuration);
@@ -504,7 +506,7 @@ class Probe {
         }
         r.step=Step::HubContext;
         InputBus<Owner> bus{*this,owner,id,base,cfg.selfPowered};
-        hid::Transport<InputBus<Owner>> tx(bus,mem,caps,cfg.selfPowered?500:100);
+        hid::Transport<InputBus<Owner>> tx(bus,mem,caps,cfg.selfPowered?500:100,switches);
         if (!tx.begin(plan.generation,1,root,details.ttBits,cmd,next,(cursor-control)/16,details.ports)) {
             r.trace.code=tx.completion();
             return fail(Result::Configuration);
@@ -514,7 +516,7 @@ class Probe {
     template<class Owner,class Transfer>
     bool pollInput(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct) {
         r.step=Step::Input;
-        hid::Session<Transfer,decltype(owner.sink)> session(tx,owner.sink);
+        hid::Session<Transfer,decltype(owner.sink)> session(tx,owner.sink,switches);
         bool ok=direct ? session.startRoot(plan.generation,speed,[&](uint32_t id) {
             if (!id || bus.id || !live()) return false;
             bus.id=id;
@@ -550,6 +552,8 @@ class Probe {
         r.trace.portsc=tx.portStatus();
         r.trace.secondary=session.secondaryPorts(); r.trace.behind=session.secondaryInputs();
         r.trace.wheels=session.wheels();
+        r.trace.issued=session.switchesIssued(); r.trace.raised=session.switchesPending();
+        if (r.trace.raised || session.failure()!=hid::Failure::None) ok=false;
         r.keyboardReports=session.keyboardReports();
         r.mouseReports=session.mouseReports();
         r.inputError=unsigned(session.failure());
@@ -605,6 +609,7 @@ class Probe {
         if (!mem.addressed(caps,root,speed)) return fail(Result::Address);
         if (!delay(2000)) return false;
         if (speed==hid::Full || speed==hid::Low) {
+            if (switches) return fail(Result::Power);
             if (!directAllowed || !inputRun || !highSpeed) return fail(Result::Speed);
             if (!inputRun(*this,inputOwner,{},0)) return false;
             if (!r.inputs || !r.directConfig || r.configurationUnresolved) return fail(Result::Configuration);
@@ -732,6 +737,7 @@ class BoardHost {
     bool watching=false;
     using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
     Pulse pulse=nullptr;
+    bool switches=false;
     static int heartbeat(BoardHost &s,unsigned count,unsigned keys,unsigned mouse) {
         if (!s.independent || s.kind!=Link::Usb2 || s.wiring!=Wiring::UtmiOnly ||
             !s.pulse || !s.live()) return -1;
@@ -899,6 +905,9 @@ public:
     void onInput(Pulse check) {
         if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) pulse=check;
     }
+    void externalOutlets() {
+        if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) switches=true;
+    }
     BoardHost(const BoardHost &)=delete;
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
@@ -939,6 +948,10 @@ private:
             probe.maxUsb3Mbps=(params&3)==1?5000:10000;
         }
         if (independent && pulse) probe.keepInput=heartbeat;
+        if (switches) {
+            if (!independent || sourceInput || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};
+            probe.switches=true;
+        }
         probe.directAllowed=independent && sourceInput && !screenInput &&
                             kind==Link::Usb2 && wiring==Wiring::UtmiOnly;
         auto r=check(probe);

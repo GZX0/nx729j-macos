@@ -33,6 +33,7 @@ struct Bus {
         return child[id].slot=id+1;
     }
     bool branch(unsigned,const HubConfig &) { assert(false);return false; }
+    bool outlet(unsigned,unsigned,bool) { assert(false);return false; }
     bool translator(unsigned,const HubDetails &) { assert(false);return false; }
     bool packet(unsigned slot,unsigned mps) {
         auto &d=child[slot-1];

@@ -109,7 +109,7 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super, auxOnly, auxDrive;
+    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super, auxOnly, auxDrive, outlets;
     nx_dp_aux::Report auxReport{};
     bool parked=false;
     bool monitoring=false;
@@ -477,11 +477,12 @@ public:
         if (watching) return !cancelled;
         return now>=hostSince && now-hostSince<800 && now>=since && now-since<1500;
     }
-    Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display)
+    Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display,
+            bool allowOutlets=false)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          pinC((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),
-         auxOnly(display>=4),auxDrive(display==5),previous(prior) {}
+         auxOnly(display>=4),auxDrive(display==5),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. No writable USB aperture exists during either display pass.
@@ -642,6 +643,7 @@ public:
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
                               super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
         if (hidTrial) probe.onInput(heartbeat);
+        if (outlets) probe.externalOutlets();
         hostSince=nowMs();
         const auto r=dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
@@ -719,7 +721,12 @@ public:
 // USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
 // 4 DPTX0 preflight, 5 DPTX0 AUX only. Both exclude xHC and USB DMA.
 // Only the separate AUX wrapper can touch a quiescent display mux.
+// Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
+// authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
+    const bool outlets=display&16;
+    display&=~16u;
+    if (outlets && (audit || !hid || display>2)) return -EINVAL;
     const bool auxOnly=display==4 || display==5,auxDrive=display==5;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
     if (display>5 || (dataOnly && !hid) || (super && hid) || (auxOnly && (!audit || hid))) return -EINVAL;
@@ -762,6 +769,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         if (!dataOnly) reverse=e.alt.orientation;
     }
     const bool source=(audit || hid) && word==nx_otg::sourceWord;
+    if (outlets && source) return -EINVAL;
     if (!take()) return -EBUSY;
     const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation) {
@@ -804,7 +812,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display),&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets),&thread)!=KERN_SUCCESS) {
         requested=old;
         auditing=displayBusy=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
@@ -817,6 +825,20 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
 }
 
 extern "C" int nx_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true); }
+extern "C" int nx_hid_outlet_submit(unsigned gen) {
+    using namespace nx_usb::powered;
+    if (gen<2 || !nx_online::allowed()) return -EINVAL;
+    if (!take()) return -EBUSY;
+    const bool plain=auditPassed && !auditHistory.display;
+    const bool candidate=auditHistory.generation==gen-1 && !auditHistory.otg &&
+        (plain || auditHistory.checked || auditHistory.dedicated);
+    const unsigned mode=auditHistory.dedicated ? 18u : auditHistory.checked ? 17u : 16u;
+    drop();
+    // The queue repeats all generation and evidence checks after taking
+    // the lock again. This wrapper does not store a reusable grant.
+    if (!candidate) return -EAGAIN;
+    return nxHostQueue(gen,false,true,mode);
+}
 extern "C" int nx_host_submit(unsigned gen) { return nxHostQueue(gen,false); }
 extern "C" int nx_hid_diag_text(char *out,size_t n) {
     using namespace nx_usb::powered;
@@ -832,10 +854,14 @@ extern "C" int nx_hid_diag_text(char *out,size_t n) {
         "powered=%08x connected=%08x enabled=%08x changed=%08x hub_ma=%u config_ma=%u power_good_ms=%u",
         r.generation,r.elapsed,t.portsc,t.code,t.ports,t.powered,t.connected,t.enabled,t.changed,
         t.controllerMa,t.budgetMa,t.powerGoodMs);
-    if (size<0 || size_t(size)>=n || !(t.secondary || t.behind || t.wheels)) return size;
+    if (size<0 || size_t(size)>=n || !(t.secondary || t.behind || t.wheels || t.issued)) return size;
     const int extra=snprintf(out+size,n-size_t(size)," sub_ports=%u sub_inputs=%u wheels=%u",
         t.secondary,t.behind,t.wheels);
-    return extra<0?extra:size+extra;
+    if (extra<0) return extra;
+    const int at=size+extra;
+    if (size_t(at)>=n || !t.issued) return at;
+    const int switches=snprintf(out+at,n-size_t(at)," switched=%08x unconfirmed=%08x",t.issued,t.raised);
+    return switches<0?switches:at+switches;
 }
 extern "C" int nx_dpair_check_submit(unsigned gen) { return nxHostQueue(gen,true,true,2); }
 extern "C" int nx_dpair_submit(unsigned gen) { return nxHostQueue(gen,false,true,2); }

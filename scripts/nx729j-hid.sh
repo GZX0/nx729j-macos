@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: MIT
 # Manual, one-shot NX729J USB2 HID test. Run immediately after the matching
 # successful audit in the same root shell. Keep the phone awake, connection
-# unchanged and HDMI disconnected. No power, role, reset or automatic retry.
+# unchanged and HDMI disconnected. No Type-C supply, role or automatic retry.
+# Only keep-hub-ports may enable individual protected outlets on a
+# self-powered hub. Disconnect storage and non-input devices first.
 # test-otg accepts a bus-powered hub or one direct LS/FS boot HID
 # function rated up to 100 mA. test-hub requires a 5 V powered dock.
 # An idle pin C or D assignment can coexist with D+/D-. No AUX, PIPE,
@@ -13,13 +15,15 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|keep-otg|keep-hub' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
+outlets=0
+case "$1" in keep-hub-ports) outlets=1 ;; esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     test-otg|keep-otg) watch_mode=2; otg=1; helper=./nx729j-otg.sh; action=source-sense ;;
-    test-hub|keep-hub) watch_mode=1; otg=0; helper=./nx729j-host.sh; action=sample-input ;;
+    test-hub|keep-hub|keep-hub-ports) watch_mode=1; otg=0; helper=./nx729j-host.sh; action=sample-input ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -233,10 +237,18 @@ final=$(snapshot 2 "$before" "$sample") || stop 'Contact or power changed. No HI
 [ -n "$final" ] || stop 'Missing final contact. No HID request.'
 set -- $sample
 [ "$#" = 7 ] || stop 'Missing sample.'
+if [ "$outlets" = 1 ]; then
+    [ "$otg" = 0 ] && [ "$(/usr/sbin/sysctl -n kern.nxhid_outlets)" = 0 ] ||
+        stop 'No external outlet provider.'
+fi
 if [ "$keep" = 1 ]; then
     watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
 fi
-/usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
+if [ "$outlets" = 1 ]; then
+    /usr/sbin/sysctl -w "kern.nxhid_outlets=$1" >/dev/null || stop 'Outlet HID rejected. No retry sent.'
+else
+    /usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
+fi
 
 if [ "$keep" = 1 ]; then
     watch_observe "$1" "$2" "$watch_mode" && exit 0

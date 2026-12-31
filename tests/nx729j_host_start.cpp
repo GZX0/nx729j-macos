@@ -506,6 +506,9 @@ int main(int argc,char **argv) {
     setup();
     assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
     assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
+    assert(nx_hid_outlet_submit(1)==-EINVAL && nx_hid_outlet_submit(2)==-EAGAIN);
+    assert(nxHostQueue(2,false,false,16)==-EINVAL && nxHostQueue(2,true,true,17)==-EINVAL);
+    assert(nxHostQueue(2,false,true,19)==-EINVAL && nxHostQueue(2,true,false,20)==-EINVAL);
     bootOk=false; assert(nx_host_submit(2)==-EINVAL); bootOk=true;
     assert(nx_host_submit(8)==-EAGAIN);
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
@@ -516,7 +519,8 @@ int main(int argc,char **argv) {
     if (!strncmp(argv[1],"hid-",4)) {
         assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=idle"));
         const bool flip=!strcmp(argv[1],"hid-flip");
-        const bool source=strcmp(argv[1],"hid-pd")!=0;
+        const bool outlets=!strcmp(argv[1],"hid-outlets");
+        const bool source=!outlets && strcmp(argv[1],"hid-pd")!=0;
         if (source) {
             negotiated=0x403d0000; bytes[1][6]=0; bytes[1][8]=8;
             bytes[1][0xa]=0xb9; bytes[1][0xb]=0xc9;
@@ -531,7 +535,8 @@ int main(int argc,char **argv) {
         ++pairId;
         if (flip) {bytes[1][0xb]=0xcb;word(0xf10b004)=1;}
         reenter=true;
-        assert(!nx_hid_submit(generation));
+        if (source) assert(nx_hid_outlet_submit(generation)==-EAGAIN && !pending);
+        assert(!(outlets?nx_hid_outlet_submit(generation):nx_hid_submit(generation)));
         assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=busy"));
         run();
         assert(nx_hid_diag_text(line,sizeof line)>8 && strstr(line,"hid=done gen=3 ") &&
@@ -570,7 +575,8 @@ int main(int argc,char **argv) {
             return 0;
         }
         passive=false;
-        assert(!nx_dpair_submit(generation));
+        const bool outlets=!strcmp(argv[1],"dpair-outlets");
+        assert(!(outlets?nx_hid_outlet_submit(generation):nx_dpair_submit(generation)));
         if (!strcmp(argv[1],"dpair-edge")) smCase=1;
         if (!strcmp(argv[1],"dpair-repeat")) smCase=2;
         if (!strcmp(argv[1],"dpair-vsafe0")) smCase=3;
@@ -582,7 +588,7 @@ int main(int argc,char **argv) {
         if (smCase>1) assert(smReads==(smCase==4?2u:4u));
         if (smCase==1) assert(smReads>10);
         assert(railTransfers>=70*3 && !(railTransfers%70));
-        if (!strcmp(argv[1],"dpair") || smCase==1) {
+        if (outlets || !strcmp(argv[1],"dpair") || smCase==1) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
@@ -622,12 +628,13 @@ int main(int argc,char **argv) {
             assert(auditResult("audit=checked") && !writes && !M::writes);
             return 0;
         }
-        assert(!nx_screen_hid_submit(generation));
+        const bool outlets=!strcmp(argv[1],"pin-c-outlets");
+        assert(!(outlets?nx_hid_outlet_submit(generation):nx_screen_hid_submit(generation)));
         if (!strcmp(argv[1],"pin-c-hpd")) hpd=false;
         if (!strcmp(argv[1],"pin-c-after")) changePan=true;
         reenter=true;
         run();
-        if (!strcmp(argv[1],"pin-c")) {
+        if (outlets || !strcmp(argv[1],"pin-c")) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
             assert(reports(" hid=1") && reports("result=1 "));
         } else {

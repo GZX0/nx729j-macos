@@ -141,7 +141,8 @@ fake_sysctl() {
                 [ "$stage" = 3 ] || exit 94
                 echo "watch=input root=16 input=5 mode=$watch_mode port=19 pair=8 rounds=3 stop=0 reason=0 inputs=1 kbd_reports=3 mouse_reports=0"
             fi ;;
-        '-w kern.nxhid_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
+        '-n kern.nxhid_outlets') echo 0 ;;
+        '-w kern.nxhid_outlets=16'|'-w kern.nxhid_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
         '-n kern.nxhost')
             [ "$stage" = 3 ] || exit 90
             if [ "$ticks" -ge "$delay" ]; then echo "$result"
@@ -155,7 +156,7 @@ fake_sysctl() {
 @unittest.skipUnless(SH,"requires POSIX sh")
 class HidTool(unittest.TestCase):
     def check(self,n,rc=1,args=("test-otg",),sample=None,helper_exit=0,missing=False,dp=False,chain=False,**opts):
-        pd=args in (("test-hub",),("keep-hub",))
+        pd=args in (("test-hub",),("keep-hub",),("keep-hub-ports",))
         helper,action=("nx729j-host.sh","sample-input") if pd else ("nx729j-otg.sh","source-sense")
         env=dict(keys=KEYS,platform="Darwin",uid="0",dir_mode="0:755",test_mode="0:0644",helper_mode="0:600",
                  gate="0",host=IDLE,audit=OTG,pan=PAN,event=EVENT,bat=BAT,port=PORT,input=INPUT,cc=CC,
@@ -211,7 +212,8 @@ exit {helper_exit}
                              env=dict(os.environ,**env),timeout=25)
         self.assertNotIn("unexpected",p.stderr)
         expect=[CC_READ,action,CC_READ,TRIAL][:n]
-        if n==4 and args in (("keep-hub",),("keep-otg",)): expect.insert(3,"-w kern.nxhid_keep=16")
+        if n==4 and args==("keep-hub-ports",): expect[3]="-w kern.nxhid_outlets=16"
+        if n==4 and args in (("keep-hub",),("keep-otg",),("keep-hub-ports",)): expect.insert(3,"-w kern.nxhid_keep=16")
         if chain:expect[2:2]=["-w kern.nxucsi_start=1","-w kern.nxusbinput_query=1"]
         calls=[s for s in p.stderr.splitlines() if s.startswith("-w ") or s in ("source-sense","sample-input")]
         self.assertEqual((p.returncode,calls),(rc,expect),p.stderr)
@@ -219,7 +221,8 @@ exit {helper_exit}
         return p.stdout
 
     def test_short_usb2_trial(self):
-        for cmd in ("keep-otg","keep-hub"):
+        self.check(0,2,args=("keep-otg-ports",))
+        for cmd in ("keep-otg","keep-hub","keep-hub-ports"):
             self.assertIn("rounds=3",self.check(4,0,args=(cmd,)))
         self.assertEqual(SOURCE.count("nxhid_start="),1)
         self.assertNotIn("nxhost_start",SOURCE)

@@ -53,6 +53,8 @@ struct Model {
     unsigned downGood=5,downTt=24,parkedHubs=0,markedDown=0,bridgeSlot=0;
     bool shortHub=false,badChildAddress=false,badTranslator=false;
     unsigned torn[6]{},ntorn=0;
+    uint32_t enabledOutlets=0,restoredOutlets=0;
+    unsigned latchFault=0;
     void secondHub(unsigned at,unsigned count,bool multi=false) {
         assert(at && at<=nports && count && count<=15);
         bridge=at;downPorts=count;downSelected=0;
@@ -259,6 +261,24 @@ struct Model {
             assert(!req && !feature && len==4);
             mem.put(out,status|(change<<16));return;
         }
+        if (feature==8) {
+            assert(type==0x23 && !len && (req==1 || req==3));
+            const uint32_t bit=1u<<(id+(below?8:0));
+            if (req==3) {
+                assert(!(enabledOutlets&bit) && !status && !change);
+                enabledOutlets|=bit;
+                if (latchFault==1) return;
+                status=0x100;
+                if (device[id].bootCount || id==bridge) { status|=1; change=1; }
+                if (latchFault==2) status|=8;
+            } else {
+                assert((enabledOutlets&bit) && !(restoredOutlets&bit) && (status&0x100));
+                assert(!device[id].slot);
+                restoredOutlets|=bit;
+                if (latchFault!=3) { status=0;change=1; }
+            }
+            return;
+        }
         assert(type==0x23 && !len && feature!=8);
         if (req==3) {
             assert(feature==4 && (status&0x101)==0x101);
@@ -392,8 +412,8 @@ struct Setup {
     Sink sink{};
     Transport<Model> tx;
     Session<Transport<Model>,Sink> s;
-    Setup(unsigned stride=64,unsigned c=0,unsigned e=0,unsigned t=0)
-        :hw(stride,c,e,t),tx(hw,hw.mem,hw.caps),s(tx,sink) {}
+    Setup(unsigned stride=64,unsigned c=0,unsigned e=0,unsigned t=0,bool outlets=false)
+        :hw(stride,c,e,t),tx(hw,hw.mem,hw.caps,500,outlets),s(tx,sink,outlets) {}
     bool start() {
         return tx.begin(Model::generation,1,1,8,hw.command.position,hw.produced,
                         hw.slot[1].ep0.position,hw.nports);
@@ -678,6 +698,70 @@ static void badHubs() {
         assert(f.sink.reports==1 && !f.s.mouseReports() && !f.s.count() && !f.sink.mouse[0]);
     }
 }
+static void outlets() {
+    using C=HubDetails::Control;
+    for (unsigned mode=0;mode<=13;++mode) {
+        const bool grant=mode!=1;
+        Setup f(64,2,2,3,grant);
+        f.hw.attach(1,Keyboard,Low);
+        f.hw.inserted[1]=f.hw.changes[1]=0;
+        f.hw.inserted[2]=0x100;
+        auto h=hub(2);
+        switch(mode) {
+        case 2:h.power=C::Ganged;break;
+        case 3:h.protection=C::Ganged;break;
+        case 4:h.protection=C::Absent;break;
+        case 5:f.hw.changes[2]=8;break;
+        case 6:f.hw.inserted[1]=1;break;
+        case 7:case 8:case 9:f.hw.latchFault=mode-6;break;
+        case 10:f.hw.changes[1]=1;break;
+        default:break;
+        }
+        assert(f.start() && f.s.start(Model::generation,1,1,config(),h));
+        bool valid=true;
+        for (unsigned t=0;t<=410 && valid;t+=10) {
+            valid=f.s.poll(t);
+            if (t<100) assert(!f.hw.resets);
+            if (mode==11 && t==0) f.hw.held=false;
+        }
+        if (mode==0 || mode==9 || mode==12 || mode==13) {
+            assert(valid && f.s.count()==1 && f.hw.enabledOutlets==2 && !f.hw.restoredOutlets);
+            assert(f.s.switchesIssued()==2 && f.s.switchesPending()==2);
+            if (mode==12) f.hw.changes[1]=1;
+            if (mode==13) f.hw.deviceStatus=0;
+            f.s.stop();
+            assert(f.hw.restoredOutlets==(mode>=12?0u:2u) && f.s.switchesPending()==(mode==0?0u:2u));
+            assert((f.s.failure()==Failure::None)==(mode==0));
+        } else if (mode<5) {
+            assert(valid && !f.s.count() && !f.hw.enabledOutlets && !f.s.switchesIssued());
+            f.s.stop();
+        } else {
+            assert(!valid && !f.s.count() && !f.hw.restoredOutlets);
+            assert(f.s.switchesPending()==((mode==7 || mode==8 || mode==11)?2u:0u));
+        }
+        f.s.stop();
+    }
+    {
+        Setup f(32,0,0,0,true);
+        f.hw.secondHub(1,2);
+        f.hw.attach(9,Mouse,Full);
+        f.hw.inserted[2]=0x100;
+        const unsigned empty[]={1,9,10};
+        for (unsigned id:empty) f.hw.inserted[id]=f.hw.changes[id]=0;
+        assert(f.launch());
+        for (unsigned t=230;t<=750;t+=10) assert(f.s.poll(t));
+        assert(f.s.count()==1 && f.sink.open[17][Mouse] && f.hw.enabledOutlets==0x60002);
+        f.s.stop();
+        assert(f.s.failure()==Failure::None && f.hw.enabledOutlets==f.hw.restoredOutlets);
+        assert(!f.s.switchesPending() && f.s.switchesIssued()==0x60002);
+    }
+    {
+        Setup f(32,0,0,0,true);
+        assert(f.start());
+        const auto before=f.hw.writes;
+        assert(!f.tx.control(1,0x23,3,8,1,nullptr,0) && f.hw.writes==before);
+    }
+}
 static void reportBoundaries() {
     for (unsigned i=0;i<6;++i) {
         Setup f;
@@ -701,6 +785,6 @@ static void reportBoundaries() {
 int main() {
     subordinate(32,1,false);subordinate(64,7,true);subordinate(64,15,false);badHubs();
     transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
-    mixedReceiver(32);mixedReceiver(64);invalidReceiver();reportBoundaries();
+    mixedReceiver(32);mixedReceiver(64);invalidReceiver();reportBoundaries();outlets();
     return 0;
 }

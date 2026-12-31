@@ -116,7 +116,8 @@ enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Inpu
 // SET_CONFIGURATION. interrupt() never blocks: pending=0, failure<0, else
 // returns a completed report length. close() must retire pending transfers and
 // release the budget, even after revocation; never reuse unconfirmed DMA.
-// No request here switches VBUS, a supply role or a hub's PORT_POWER.
+// No phone VBUS or role changes. Only an explicit switched-hub grant
+// permits class PORT_POWER on a self-powered, per-port protected hub.
 template<class Transport,class Sink>
 class Session {
     enum class State : uint8_t { Empty, Debounce, Resetting, Recovery, Addressed, Online, Hub, Ignored };
@@ -148,6 +149,12 @@ class Session {
     Port ports[tier+maxPorts]{};
     HubDetails hub{};
     unsigned forkSeen=0,forkInputs=0,extraMice=0;
+    struct Outlets {
+        uint64_t stamp=0;
+        bool considered=false,waiting=false,timing=false;
+    } primarySwitch{},secondarySwitch{};
+    bool switches=false,closing=false;
+    uint32_t issued=0,raised=0;
     static unsigned socket(unsigned id) { return id>tier?id-tier:id; }
     unsigned through(unsigned id) const { return id>tier?fork.slot:parent; }
     bool reserve(Port &p,unsigned slot) {
@@ -218,8 +225,11 @@ class Session {
     }
     void retire(unsigned id) {
         if (id==fork.upstream) {
+            // Lost upstream identity. Never send CLEAR_FEATURE to a
+            // replacement hub or reapply an old grant after reconnection.
+            if (raised&0xfffe0000u) fail(Failure::Power);
             for (unsigned j=1;j<=fork.hub.ports;++j) discard(tier+j);
-            fork={};
+            fork={}; secondarySwitch={};
         }
         discard(id);
     }
@@ -230,6 +240,69 @@ class Session {
         unsigned bits,change;
         return (fork.slot && status(fork.upstream,bits,change) && !change && usable(bits) &&
             speed(bits)==High) || fail(Failure::Hub);
+    }
+    bool stableHub(unsigned base) {
+        return (!base || bridgeHeld()) && boundary(base+1) && health(base+1);
+    }
+    // No silent request for power. The grant applies to this insertion
+    // only. Neither an always-on hub nor a gang switch qualifies. Check
+    // every socket for a fault before affecting any socket on that hub.
+    bool prepareOutlets(Outlets &s,unsigned base,HubDetails &h,uint64_t now) {
+        if (!switches || !selfPowered || direct || h.power!=HubDetails::Control::Individual ||
+            h.protection!=HubDetails::Control::Individual) return true;
+        if (!s.considered) {
+            s.considered=true;
+            if (!stableHub(base)) return false;
+            uint32_t off=0;
+            for (unsigned j=1;j<=h.ports;++j) {
+                unsigned b,c;
+                if (!status(base+j,b,c)) return false;
+                if (b&0x100) continue;
+                if (b || c) return fail(Failure::Power);
+                off|=1u<<(base+j);
+            }
+            for (unsigned j=1;j<=h.ports;++j) {
+                const auto id=base+j,bit=1u<<id;
+                if (!(off&bit)) continue;
+                unsigned b,c;
+                if ((issued&bit) || !stableHub(base) || !status(id,b,c) || b || c || !live())
+                    return fail(Failure::Power);
+                // An ambiguous completion is not permission to retry.
+                issued|=bit; raised|=bit;
+                if (!bus.outlet(through(id),j,true) || !live()) return fail(Failure::Transfer);
+                s.waiting=true;
+            }
+            return true;
+        }
+        if (!s.waiting) return true;
+        // Start the timer after the last SET_FEATURE completion. The
+        // caller continues checking the upstream lease while we wait.
+        if (!s.timing) { s.stamp=now; s.timing=true; return true; }
+        if (now-s.stamp<(h.powerGoodMs<20?20:h.powerGoodMs)) return true;
+        if (!stableHub(base)) return false;
+        for (unsigned j=1;j<=h.ports;++j) {
+            unsigned b,c;
+            if (!status(base+j,b,c) || !(b&0x100)) return fail(Failure::Power);
+        }
+        s.waiting=false;
+        return true;
+    }
+    bool restoreOutlets(unsigned base,const HubDetails &h) {
+        const uint32_t mask=base?0xfffe0000u:0xfffeu;
+        if (!(raised&mask)) return true;
+        auto &s=base?secondarySwitch:primarySwitch;
+        if (s.waiting) return fail(Failure::Power);
+        for (unsigned j=h.ports;j;--j) {
+            const auto id=base+j,bit=1u<<id;
+            if (!(raised&bit)) continue;
+            unsigned b,c;
+            if (!stableHub(base) || !status(id,b,c) || c || !(b&0x100) || (b&0x1c) || !live())
+                return fail(Failure::Power);
+            if (!bus.outlet(through(id),j,false) || !live() || !status(id,b,c) || (b&0x100))
+                return fail(Failure::Power);
+            raised&=~bit;
+        }
+        return !(raised&mask) || fail(Failure::Power);
     }
     bool isolate(unsigned id) {
         if (direct) return fail(Failure::Unsupported);
@@ -244,7 +317,7 @@ class Session {
     }
     // Only a self-powered HS hub on an independently self-powered HS
     // dock may become the second tier. Its alternate remains at zero.
-    // Do not enable a port switch or change the Type-C power policy.
+    // Never change Type-C policy. Outlet authorization is independent.
     bool addBranch(unsigned id,unsigned protocol,const uint8_t (&cfg)[9]) {
         auto &p=ports[id-1];
         const auto slot=p.slot;
@@ -435,12 +508,13 @@ class Session {
         return true;
     }
 public:
-    Session(Transport &transport,Sink &input):bus(transport),sink(input) {}
+    Session(Transport &transport,Sink &input,bool allow=false):bus(transport),sink(input),switches(allow) {}
     Session(const Session &)=delete;
     Session &operator=(const Session &)=delete;
     bool start(uint64_t generation,unsigned hubSlot,unsigned rootPort,
                const HubConfig &cfg,const HubDetails &details) {
         if (started || !generation || !hubSlot || hubSlot>255 || !rootPort || rootPort>255 ||
+            (switches && !cfg.selfPowered) ||
             !details.ports || details.ports>maxPorts || !details.ttBits || details.ttBits>32 ||
             details.ttBits%8 || !cfg.number || cfg.number>255 || cfg.protocol<1 || cfg.protocol>2 ||
             cfg.payload<1u+details.ports/8 || cfg.payload>cfg.packet) return false;
@@ -454,7 +528,7 @@ public:
     // never used as a downstream port. The transport checks the real
     // PORTSC before and after every transfer and every delivered report.
     template<class Bind> bool startRoot(uint64_t generation,unsigned speed,Bind bind) {
-        if (started || !generation || (speed!=Low && speed!=Full)) return false;
+        if (started || switches || !generation || (speed!=Low && speed!=Full)) return false;
         epoch=generation;
         started=active=direct=true;
         if (!reserve(ports[0],1)) { stop(); return false; }
@@ -465,7 +539,7 @@ public:
     unsigned configuration() const { return selection; }
     unsigned rootMa() const { return direct && ports[0].node?ports[0].node->device.maxMa:0; }
     bool poll(uint64_t nowMs) {
-        if (!active) return false;
+        if (!active || closing) return false;
         if (nowMs<last) fail(Failure::Clock);
         if (error!=Failure::None || !live()) { stop(); return false; }
         last=nowMs;
@@ -486,7 +560,7 @@ public:
         }
         // Avoid continuous EP0 traffic while idle. Transfers still consult
         // the per-port change latch before any report reaches the sink.
-        unsigned interval=100;
+        unsigned interval=primarySwitch.waiting || secondarySwitch.waiting ? 10 : 100;
         for (const auto &p:ports) {
             auto state=p.state;
             if (state!=State::Empty && state!=State::Online && state!=State::Ignored &&
@@ -495,13 +569,18 @@ public:
         if (fork.slot && nowMs-fork.since<=fork.hub.powerGoodMs+100u) interval=10;
         if (!scanned || nowMs-scan>=interval) {
             scanned=true; scan=nowMs;
-            if (!health()) { stop(); return false; }
+            if (!health() || !prepareOutlets(primarySwitch,0,hub,nowMs)) { stop(); return false; }
+            if (primarySwitch.waiting) return true;
             for (unsigned id=1;id<=hub.ports;++id)
-                if (!inspect(id,nowMs)) { stop(); return false; }
+                if (!inspect(id,nowMs) || error!=Failure::None) { stop(); return false; }
             if (fork.slot && nowMs-fork.since>=fork.hub.powerGoodMs) {
-                if (!bridgeHeld() || !boundary(tier+1) || !health(tier+1)) { stop(); return false; }
-                for (unsigned j=1;j<=fork.hub.ports;++j)
-                    if (!inspect(tier+j,nowMs)) { stop(); return false; }
+                if (!stableHub(tier) || !prepareOutlets(secondarySwitch,tier,fork.hub,nowMs)) {
+                    stop(); return false;
+                }
+                if (!secondarySwitch.waiting) {
+                    for (unsigned j=1;j<=fork.hub.ports;++j)
+                        if (!inspect(tier+j,nowMs)) { stop(); return false; }
+                }
             }
         }
         for (unsigned id=1;id<=tier+maxPorts;++id)
@@ -510,13 +589,24 @@ public:
         return true;
     }
     void stop() {
-        if (!active) return;
-        active=false;
+        if (!active || closing) return;
+        closing=true;
         if (direct) retire(1);
-        else for (unsigned id=1;id<=hub.ports;++id) retire(id);
+        else {
+            if (fork.slot) {
+                for (unsigned j=1;j<=fork.hub.ports;++j) discard(tier+j);
+                if (error==Failure::None) (void)restoreOutlets(tier,fork.hub);
+                fork={};
+            }
+            for (unsigned id=1;id<=hub.ports;++id) retire(id);
+            if (error==Failure::None) (void)restoreOutlets(0,hub);
+        }
+        active=false;
     }
-    bool running() const { return active; }
+    bool running() const { return active && !closing; }
     unsigned count() const { return total; }
+    uint32_t switchesIssued() const { return issued; }
+    uint32_t switchesPending() const { return raised; }
     unsigned secondaryPorts() const { return forkSeen; }
     unsigned secondaryInputs() const { return forkInputs; }
     unsigned wheels() const { return extraMice; }
