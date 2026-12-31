@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J red switch. An explicit query observes two existing GPIO inputs.
-// No pin, interrupt, power, HID or performance changes.
+// NX729J red switch. Read two existing GPIO inputs. No pin, interrupt,
+// power or performance changes. The manual reader never emits an event.
 #pragma once
 #include <stdint.h>
 #ifdef KERNEL
@@ -66,38 +66,68 @@ constexpr bool input(uint32_t cfg) {
            (!(cfg & strong) || (cfg & 3u) == 3u);
 }
 
+template<class Window>
+Snapshot contacts(Window &a,Window &b,const Snapshot *prior=nullptr) {
+    const uint32_t ca=a.read(0), cb=b.read(0);
+    if (ca==~0u || cb==~0u) return {State::Invalid,ca,cb};
+    if (prior && (ca!=prior->cfg17 || cb!=prior->cfg85)) return {State::Changed,ca,cb};
+    if (!input(ca) || !input(cb)) return {State::Config,ca,cb};
+    const uint32_t x=a.read(4), y=b.read(4);
+    // Bit 1 is the output latch. The input level occupies bit 0.
+    if ((x|y)&~3u) return {State::Invalid,ca,cb};
+    const uint32_t midB=b.read(0), midA=a.read(0);
+    if (midA==~0u || midB==~0u) return {State::Invalid,midA,midB};
+    if (ca!=midA || cb!=midB) return {State::Changed,midA,midB};
+    // The contacts sit in separate TLMM windows. Bracket the two
+    // observations and read in reverse order to catch a torn pair.
+    const uint32_t y2=b.read(4), x2=a.read(4);
+    if ((x2|y2)&~3u) return {State::Invalid,ca,cb};
+    const uint32_t endA=a.read(0), endB=b.read(0);
+    if (endA==~0u || endB==~0u) return {State::Invalid,endA,endB};
+    if (ca!=endA || cb!=endB || ((x^x2)&1u) || ((y^y2)&1u) ||
+        (prior && ((x&1u)!=prior->bit17 || (y&1u)!=prior->bit85)))
+        return {State::Changed,endA,endB};
+    return {((x^y)&1u)?State::Ok:State::Equal,ca,cb,x&1u,y&1u};
+}
+
 template<class Window, class Pause>
 Snapshot sample(Pause pause) {
-    Window a, b;
+    Window a,b;
     if (!a.open(address17) || !b.open(address85)) return {};
     Snapshot s;
-    for (unsigned i = 0; i <= intervals; ++i) {
+    for (unsigned i=0;i<=intervals;++i) {
         if (i && !pause(intervalMs)) return {State::Busy};
-        const uint32_t ca = a.read(0), cb = b.read(0);
-        if (ca == ~0u || cb == ~0u) return {State::Invalid, ca, cb};
-        if (i && (ca != s.cfg17 || cb != s.cfg85)) return {State::Changed, ca, cb};
-        if (!input(ca) || !input(cb)) return {State::Config, ca, cb};
-        const uint32_t x = a.read(4), y = b.read(4);
-        // Bit 1 is the output latch. The input level occupies bit 0.
-        if ((x | y) & ~3u) return {State::Invalid, ca, cb};
-        const uint32_t midB = b.read(0), midA = a.read(0);
-        if (midA == ~0u || midB == ~0u) return {State::Invalid, midA, midB};
-        if (ca != midA || cb != midB) return {State::Changed, midA, midB};
-        // The contacts sit in separate TLMM windows. Bracket the two
-        // observations and read in reverse order to catch a torn pair,
-        // including an edge partway through the final debounce sample.
-        const uint32_t y2 = b.read(4), x2 = a.read(4);
-        if ((x2 | y2) & ~3u) return {State::Invalid, ca, cb};
-        const uint32_t endA = a.read(0), endB = b.read(0);
-        if (endA == ~0u || endB == ~0u) return {State::Invalid, endA, endB};
-        if (ca != endA || cb != endB || ((x ^ x2) & 1u) || ((y ^ y2) & 1u) ||
-            (i && ((x & 1u) != s.bit17 || (y & 1u) != s.bit85)))
-            return {State::Changed, endA, endB};
-        s = {State::Equal, ca, cb, x & 1u, y & 1u};
+        s=contacts(a,b,i?&s:nullptr);
+        if (s.state!=State::Ok && s.state!=State::Equal) break;
     }
-    if (s.bit17 != s.bit85) s.state = State::Ok;
     return s;
 }
+
+// The side-key thread contributes one observation per pass. Never
+// sleep on that thread. Suppress boot, wake and discontinuity edges.
+struct Edges {
+    enum Position : unsigned { Unknown, Up, Down };
+    Position stable=Unknown, candidate=Unknown;
+    uint64_t last=0, since=0, lastPair=0;
+    unsigned count=0;
+    Position next(const Snapshot &s,uint64_t now) {
+        if (now<=last || now-last>40 || now-lastPair>250) *this={};
+        last=now;
+        if (s.state!=State::Ok || s.bit17>1 || s.bit85>1 || s.bit17==s.bit85) {
+            candidate=Unknown; count=0;
+            if (s.state!=State::Changed && s.state!=State::Equal) stable=Unknown;
+            return Unknown;
+        }
+        lastPair=now;
+        const Position value=s.bit17?Down:Up;
+        if (candidate!=value) {candidate=value; since=now; count=1;return Unknown;}
+        if (count<=intervals) ++count;
+        if (count<=intervals || now-since<intervals*intervalMs || stable==value) return Unknown;
+        const auto old=stable;
+        stable=value;
+        return old==Unknown?Unknown:value;
+    }
+};
 
 // DTBO 14 fragments 62, 64, 75 and 76. Match a complete route, not
 // just an address: both motors use 0x5a and the right bus also has TFA.

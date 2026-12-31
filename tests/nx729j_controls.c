@@ -55,6 +55,14 @@ static int (*nx_tsens_status)(char *, unsigned);
 static int (*nx_fan_status)(char *, unsigned);
 static int (*nx_adsp_status)(char *, unsigned);
 static int (*nx_game_status)(char *, unsigned);
+static int (*nx_game_keys)(int);
+static unsigned gameCalls;
+static int gameKeys(int value) {
+    if (value==-1) return 0;
+    assert(!uid && (value==0 || value==1));
+    ++gameCalls;
+    return value ? -EBUSY : 0;
+}
 static int (*nx_pdc_status)(char *, unsigned);
 static int (*nx_charge_status)(char *, unsigned);
 static int (*nx_ac_sync)(int);
@@ -328,6 +336,23 @@ int main(void) {
     assert(run(nxhost_start,&write)==EAGAIN && hostCalls==1);
     assert(!run(nxhost,&read) && hostCalls==1);
     checkHostAudit();
+    {
+        int v=1;
+        struct sysctl_req rd={0},wr={&v,sizeof v,0};
+        assert(run(nxgamekeys,&rd)==ENOTSUP && run(nxgamekeys,&wr)==ENOTSUP);
+        nx_game_keys=gameKeys;
+        uid=501;
+        assert(!run(nxgamekeys,&rd) && run(nxgamekeys,&wr)==EPERM);
+        uid=0; wr.newlen=1;
+        assert(run(nxgamekeys,&wr)==EINVAL);
+        wr.newlen=sizeof v;wr.copy_error=EFAULT;
+        assert(run(nxgamekeys,&wr)==EFAULT);
+        wr.copy_error=0;v=-1;
+        assert(run(nxgamekeys,&wr)==EINVAL);
+        v=2;assert(run(nxgamekeys,&wr)==EINVAL && !gameCalls);
+        v=1;assert(run(nxgamekeys,&wr)==EBUSY && gameCalls==1);
+        v=0;assert(!run(nxgamekeys,&wr) && gameCalls==2);
+    }
     assert(!run(nxhid_start,&read) && run(nxhid_start,&write)==ENOTSUP);
     assert(run(nxhid_diag,&read)==ENOTSUP && run(nxhid_diag,&write)==EPERM);
     nx_hid_diag_text=auditText;

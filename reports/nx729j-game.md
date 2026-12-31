@@ -8,11 +8,26 @@
 
 旧版真机已读到上、下、上，对应 GPIO17/85 的 0/1、1/0、0/1。旧版会将扩展引脚的所有高位一律报为 `config`，同一轮两次读数之间拨动也可能拼出错误的接点组合。
 
-[改动](../package/NxGameSwitch.h)保留 50 毫秒的六轮采样。每轮先读 GPIO17、85，再逆序读 GPIO85、17，前、中、后均核对完整引脚配置。任何一项变化均放弃判定。两脚相同只能返回未知。暂不绑定操作，不修改性能策略或抢占中断。
+[改动](../package/NxGameSwitch.h)保留 50 毫秒的六轮采样。每轮先读 GPIO17、85，再逆序读 GPIO85、17，前、中、后均核对完整引脚配置。任何一项变化均放弃判定。两脚相同只能返回未知。不修改性能策略或抢占中断。
 
 按照 [SM8550 引脚定义](https://github.com/torvalds/linux/blob/v6.18/drivers/pinctrl/qcom/pinctrl-sm8550.c#L34-L48) 和 [TLMM 所有权切换](https://github.com/torvalds/linux/blob/v6.18/drivers/pinctrl/qcom/pinctrl-msm.c#L217-L225)，每个引脚须独立通过检查。位 11、12 都为 0 或都为 1 才可读 GPIO。强上拉位 13 只允许与上拉值 3 同时出现。其余未知位、复用功能及输出模式均不读电平。主机端仍接受旧版的 `config`，不会据此猜测位置。
 
-使用 `sudo sh scripts/nx729j-hardware.sh game` 主动采一次。随后普通账户可通过 SSH 读取 `sysctl -n kern.nxgame`。这个值是最近一次缓存，拨动后须重新采样。没有轮询服务，也没有增加登录项。
+使用 `sudo sh scripts/nx729j-hardware.sh game` 主动采一次。随后普通账户可通过 SSH 读取 `sysctl -n kern.nxgame`。这个值是最近一次手动采样的缓存，不触发按键。
+
+## 可选的物理拨键输入
+
+新内核亮屏后，管理员可用 `sudo sysctl -w kern.nxgamekeys=1` 开启本次开机的映射。
+默认关闭。用 `sysctl -n kern.nxgamekeys` 检查，用 `sudo sysctl -w kern.nxgamekeys=0`
+停用并释放映射。切到上档发送 F18，下档发送 F19，各按下并松开一次，便于在 macOS
+键盘快捷键里自行指定操作。未指定系统动作和性能档位，没有新增登录项。
+
+沿用侧键线程的 10 毫秒周期，只读两个 GPIO。启动、唤醒和调度中断后先建立基准，
+稳定至少 50 毫秒且至少六个有效样本才认可新位置。熄屏、与其他侧键重叠、两脚
+相同和抖动不发键。配置或归属变化会停用。沿用现有 IOHID 命令门和释放重试，
+发送失败仅允许补松开，不重放按下。读显示状态和原有电源键、组合键路径保留。
+
+已在模拟 TLMM 和 IOHID 测试中分别验证去抖、开关、休眠、失败清理和两种键码。
+fbbecf0 仅有手动采样功能，新按键仍待实机验证。
 
 ## 同机硬件核对
 

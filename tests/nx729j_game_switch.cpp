@@ -407,7 +407,67 @@ static void fanQuery() {
     }
     reset(); online=granted=false;
 }
+static unsigned emitted;
+static bool badHid;
+static int sendEdge(unsigned edge) {
+    assert(edge==1 || edge==2);
+    // Reentrant disable cannot unmap a pad in the middle of an edge.
+    assert(nx_game_enable(0)==-EBUSY);
+    emitted=10*emitted+edge;
+    return badHid ? -EIO : 0;
+}
+static void gameBinding() {
+    reset();
+    assert(!nx_game_enable(-1) && nx_game_enable(2)==-EINVAL);
+    nx_game_tick(100,true,sendEdge);
+    assert(!opened && !emitted);
+    for (unsigned i=1;i<=2;++i) {
+        reset();fail=i;
+        assert(nx_game_enable(1)==-EIO && !live && !refs);
+        reset();shortMap=i;
+        assert(nx_game_enable(1)==-EIO && !live && !refs);
+    }
+    reset();badProfile=true;
+    assert(nx_game_enable(1)==-ENOTSUP && !opened);
+    reset();asleep=true;
+    assert(nx_game_enable(1)==-EBUSY && !opened);
+    reset();regs[1].words[1]=0;
+    assert(nx_game_enable(1)==-EBUSY && !live);
+    reset();regs[0].words[0]=0x801;
+    assert(nx_game_enable(1)==-EBUSY && !live);
+    reset();
+    assert(!nx_game_enable(1) && !nx_game_enable(1) && live==2 && opened==2);
+    assert(nx_game_enable(-1)==1 && !emitted);
+    uint64_t ms=0;
+    auto hold=[&](unsigned dir,unsigned n,bool allowed=true) {
+        regs[0].words[1]=dir==2;
+        regs[1].words[1]=dir==1;
+        for (unsigned i=0;i<n;++i) nx_game_tick(ms+=10,allowed,sendEdge);
+    };
+    hold(1,100);hold(2,5);hold(1,1);hold(0,2);hold(2,5);
+    assert(!emitted && !pauses && live==2);
+    hold(2,1);assert(emitted==2);
+    hold(2,100);hold(0,4);hold(1,10);hold(1,50);assert(emitted==21);
+    hold(2,4);hold(2,1,false);hold(2,8);assert(emitted==21);
+    asleep=true;hold(1,15);asleep=false;hold(1,10);assert(emitted==21);
+    ms+=100;hold(2,6);ms=10;hold(1,10);assert(emitted==21);
+    hold(0,26);hold(2,6);assert(emitted==21);
+    hold(1,6);assert(emitted==211);
+    regs[1].words[0]=0x43;
+    hold(1,1);
+    assert(!nx_game_enable(-1) && !live && !refs);
+    reset();
+    assert(!nx_game_enable(1));
+    badHid=true;
+    hold(1,10);hold(2,20);hold(1,12);
+    assert(!nx_game_enable(-1) && !live && emitted==2112);
+    badHid=false;
+    reset();assert(!nx_game_enable(1));hold(2,9);
+    assert(!nx_game_enable(0) && !live && !refs);
+    hold(1,40);assert(emitted==2112);
+}
 int main() {
+    gameBinding();
     adcQuery();
     fanQuery();
     accessoryQuery();

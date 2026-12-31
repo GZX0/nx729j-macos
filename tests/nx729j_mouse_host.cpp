@@ -60,6 +60,19 @@ extern "C" void native_hid_input_observed(unsigned event, int) { assert(event ==
 extern "C" void nx_buttons_begin(void) { ++starts; }
 static bool panelDark;
 extern "C" bool nx_display_active(void) { return !panelDark; }
+static int gameMode;
+static unsigned edge;
+extern "C" int nx_game_enable(int v) {
+    if (v==-1) return gameMode;
+    assert(v==0 || v==1);
+    gameMode=v;
+    return 0;
+}
+extern "C" void nx_game_tick(uint64_t ms,bool allowed,int (*deliver)(unsigned)) {
+    assert(ms>0);
+    if (edge && allowed && gameMode && deliver(edge)) gameMode=0;
+    edge=0;
+}
 static bool landscape;
 extern "C" bool nx_legacy_landscape(void) { return landscape; }
 #define IOHIDDevice FaultHid
@@ -482,6 +495,7 @@ static void testKeys(bool failKeyboard) {
         };
         hold(0, 10); hold(12, 12); hold(0, 5);
         assert(reports.empty()); // screen not bound yet
+        assert(nx_game_keys(1)==-EBUSY && !nx_game_keys(-1));
         IOService child;
         child.attach(screen);
         assert(IONotifier::current->publish(&child) && nx_screen_stage() == 11);
@@ -560,6 +574,25 @@ static void testKeys(bool failKeyboard) {
         timer->fire();
         expect({12,0,62,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0}); expect({0,0,0,0,0,0,0,0});
         assert(!timer->armed && reports.empty());
+        hold(0,10);
+        edge=1;hold(0,1);
+        assert(reports.empty());
+        panelDark=true;assert(nx_game_keys(1)==-EBUSY);panelDark=false;
+        assert(!nx_game_keys(1) && nx_game_keys(-1));
+        edge=1;hold(0,1);
+        expect({0,0,109,0,0,0,0,0});expect({0,0,0,0,0,0,0,0});
+        edge=2;hold(0,1);
+        expect({0,0,110,0,0,0,0,0});expect({0,0,0,0,0,0,0,0});
+        panelDark=true;edge=2;hold(0,1);panelDark=false;
+        edge=1;hold(0,1,false);
+        time+=60;edge=2;hold(0,1);
+        edge=1;hold(12,1);hold(0,8);
+        assert(reports.empty());
+        failReport=2;edge=2;hold(0,1);
+        assert(!nx_game_keys(-1) && timer->armed);
+        timer->fire();
+        expect({0,0,110,0,0,0,0,0});expect({0,0,0,0,0,0,0,0});expect({0,0,0,0,0,0,0,0});
+        assert(reports.empty() && !timer->armed && !nx_game_keys(0));
         assert(nxkeys::accessibility->terminate() && nxkeys::consumer->terminate());
         OSSafeReleaseNULL(nxkeys::accessibility);
         OSSafeReleaseNULL(nxkeys::consumer);

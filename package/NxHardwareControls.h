@@ -12,6 +12,25 @@ enum { NX_PANEL_READ = 1, NX_PORT_READ = 2, NX_TSENS_READ = 3, NX_FAN_READ = 4,
        NX_DBV_STEP, NX_DBV_DELTA, NX_REPORT_SIZE = 512 };
 static char nx_hw_report[NX_LAST_READ][NX_REPORT_SIZE];
 static unsigned nx_hw_busy;
+// Bind only the physical two-contact switch. Reading the flag does not
+// touch TLMM. Enabling never supplies a direction or a synthetic key.
+static int nx_game_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  if (!nx_game_keys) return ENOTSUP;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof(int)) return EINVAL;
+  int value=nx_game_keys(-1);
+  if (value<0) return -value;
+  const int error=sysctl_handle_int(oidp,&value,0,req);
+  if (error || !req->newptr) return error;
+  if (value!=0 && value!=1) return EINVAL;
+  const int rc=nx_game_keys(value);
+  return rc<0?-rc:rc;
+}
+static const char d_nx_game_keys[] BDE_DC = "NX729J physical switch F18 up / F19 down, opt in for this boot";
+SYSCTL_PROC(_kern, OID_AUTO, nxgamekeys, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_game_action, "I", d_nx_game_keys);
 // One generation for the synchronous manual cache. A failed attempt
 // invalidates its old slot and must also advance the generation. The
 // asynchronous Bluetooth audit has an independent snapshot and no age.

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Included once by ThermalProbe.cpp. Only the explicit root probe reaches
-// these windows. Status queries use the cached text in NxHardwareControls.h.
+// Included once by ThermalProbe.cpp. Only an explicit root request opens
+// windows. The optional game binding retains two read-only pad mappings.
 #pragma once
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
@@ -213,6 +213,81 @@ extern "C" int nx_game_status(char *text, unsigned size) {
     });
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return pins.report(text, size);
+}
+
+// No timer, polling thread, IRQ or PMIC transaction of our own. The
+// existing key poller visits the mapped pads only on opt-in. The short
+// try-lock also protects against teardown during IOHID delivery. Never
+// wait for the control thread while processing the physical power key.
+namespace nx_tsens {
+struct GameBinding {
+    struct Pad {
+        IOMemoryMap *map=nullptr;
+        const volatile uint32_t *base=nullptr;
+        uint32_t read(unsigned off) const {return base[off/4];}
+        bool bind(uint64_t pa) {
+            Region r;
+            if (!r.open(pa)) return false;
+            map=r.mapping; base=r.base; r.mapping=nullptr;
+            return true;
+        }
+        void close() {
+            if (map) map->release();
+            *this={};
+        }
+    } a{},b{};
+    unsigned busy=0, enabled=0;
+    nx_game::Snapshot original{};
+    nx_game::Edges edges{};
+    bool take() {return !__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE);}
+    void drop() {__atomic_store_n(&busy,0u,__ATOMIC_RELEASE);}
+    bool active() const {return __atomic_load_n(&enabled,__ATOMIC_ACQUIRE)!=0;}
+    void stop() {
+        __atomic_store_n(&enabled,0u,__ATOMIC_RELEASE);
+        a.close(); b.close(); original={}; edges={};
+    }
+    int start() {
+        using namespace nx_game;
+        if (!profile()) return -ENOTSUP;
+        if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+        if (!a.bind(address17) || !b.bind(address85)) return -EIO;
+        if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+        original=contacts(a,b);
+        if (original.state!=State::Ok || native_thermal_info[0] || readSleeping()) return -EBUSY;
+        __atomic_store_n(&enabled,1u,__ATOMIC_RELEASE);
+        return 0;
+    }
+    void tick(uint64_t now,bool allowed,int (*send)(unsigned)) {
+        if (!allowed || !send || native_thermal_info[0] || readSleeping()) {edges={};return;}
+        const auto p=nx_game::contacts(a,b);
+        if (p.cfg17!=original.cfg17 || p.cfg85!=original.cfg85 ||
+            p.state==nx_game::State::Invalid || p.state==nx_game::State::Config) {
+            stop(); return;
+        }
+        if (native_thermal_info[0] || readSleeping()) {edges={};return;}
+        const unsigned edge=edges.next(p,now);
+        // Never repeat a failed key-down. Release recovery is owned by IOHID.
+        if (edge && send(edge)) stop();
+    }
+};
+static GameBinding game{};
+}
+extern "C" int nx_game_enable(int value) {
+    auto &g=nx_tsens::game;
+    if (value==-1) return g.active();
+    if (value!=0 && value!=1) return -EINVAL;
+    if (!g.take()) return -EBUSY;
+    int rc=0;
+    if (!value) g.stop();
+    else if (!g.active() && (rc=g.start())!=0) g.stop();
+    g.drop();
+    return rc;
+}
+extern "C" void nx_game_tick(uint64_t now,bool allowed,int (*send)(unsigned)) {
+    auto &g=nx_tsens::game;
+    if (!g.active() || !g.take()) return;
+    if (g.active()) g.tick(now,allowed,send);
+    g.drop();
 }
 
 // Separate manual snapshot. A game switch or temperature query cannot

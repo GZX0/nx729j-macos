@@ -1009,6 +1009,7 @@ extern int nx_tsens_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_fan_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_adsp_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_game_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_game_keys(int) __attribute__((weak_import));
 extern int nx_pdc_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_charge_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_ac_sync(int) __attribute__((weak_import));
