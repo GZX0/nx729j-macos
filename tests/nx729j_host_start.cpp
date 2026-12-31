@@ -285,6 +285,7 @@ extern "C" uint32_t nx_screen_hid_input(uint32_t g) {
 }
 extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
 extern "C" uint32_t nx_ss_input(uint32_t g) {return superFixture ? nx_host_input(g) : 0;}
+extern "C" uint32_t nx_ss_hid_input(uint32_t g) {return nx_ss_input(g);}
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {

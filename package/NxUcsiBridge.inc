@@ -787,7 +787,7 @@ extern "C" uint32_t nx_hid_input(uint32_t generation) {
 }
 // Plain powered dock, no display assignment. This token does not imply
 // running QMP hardware. The owner must independently establish it.
-extern "C" uint32_t nx_ss_input(uint32_t generation) {
+static uint32_t nxPipeGeneration(uint32_t generation,bool companion) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock || !generation) return 0;
     IOLockLock(lock);
@@ -796,7 +796,14 @@ extern "C" uint32_t nx_ss_input(uint32_t generation) {
     const auto &i=nxInputView;
     const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
     const bool ready=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
-        !nxHidQueued && !nxHidWatch.running() && nxHidWatch.phase!=nx_hid_watch::Armed &&
+        !nxHidQueued && !nxHidWatch.running() &&
+        (nxHidWatch.phase!=nx_hid_watch::Armed ||
+         (companion && nxHidWatch.mode==nx_hid_watch::Dock && nxHidWatch.root==generation &&
+          !nxHidWatch.notices && !nxPanView.notices && nxHidWatch.first==i.generation &&
+          now>=nxHidWatch.since && now-nxHidWatch.since<nxHidWatch.armMs &&
+          p.sampled==nxHidWatch.port.sampled && nxHidWatch.sameEvents(p) &&
+          i.sampled==nxHidWatch.input.sampled && nxHidWatch.input.uv==i.uv &&
+          nxHidWatch.input.ua==i.ua && nxHidWatch.route(nxAltReading,nxPanView,p,now))) &&
         p.generation==generation && nx_pipe::port(nxAltReading,nxPanView,p,now) &&
         b.publishable() && b.usb==1 && b.completedMs && b.completedMs<=p.sampled &&
         p.sampled-b.completedMs<5000 && b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
@@ -806,6 +813,8 @@ extern "C" uint32_t nx_ss_input(uint32_t generation) {
     IOLockUnlock(lock);
     return result;
 }
+extern "C" uint32_t nx_ss_input(uint32_t generation) {return nxPipeGeneration(generation,false);}
+extern "C" uint32_t nx_ss_hid_input(uint32_t generation) {return nxPipeGeneration(generation,true);}
 // Passive audit only. A powered dock measured at 8502000 uV may be
 // inspected, but remains ineligible for the live host operation.
 extern "C" uint32_t nx_host_audit_input(uint32_t generation) {

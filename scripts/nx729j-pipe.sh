@@ -1,17 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Powered, plain USB 3 dock only. Leave it empty for audit/probe.
-# Only hid may configure the USB2 companion and its keyboard/mouse.
+# Only hid or keep-hid may configure the USB2 companion and its keyboard/mouse.
 # No QMP writes, DP, VBUS requests, outlet switching or fallback.
 set -efu
 unset CDPATH ENV BASH_ENV
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|audit|probe|hid'
+[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|audit|probe|hid|keep-hid'
 case "$1" in
     status) /usr/sbin/sysctl -n kern.nxhost_audit kern.nxhost; exit 0 ;;
-    audit|probe|hid) action=$1 ;;
+    audit|probe|hid|keep-hid) action=$1 ;;
     *) stop 'Unknown operation.' ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -31,6 +31,14 @@ esac
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh || stop 'Need a trusted host helper.'
 [ "$(/usr/sbin/sysctl -n kern.nxss_check)" = 0 ] &&
     [ "$(/usr/sbin/sysctl -n kern.nxss_start)" = 0 ] || stop 'No PIPE interface.'
+keep=0
+if [ "$action" = keep-hid ]; then
+    [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
+        stop 'Need a trusted HID watch helper.'
+    . ./nx729j-hid-watch.inc
+    action=hid
+    keep=1
+fi
 if [ "$action" = hid ]; then
     [ "$(/usr/sbin/sysctl -n kern.nxss_hid)" = 0 ] || stop 'No companion HID interface.'
 fi
@@ -91,7 +99,18 @@ set -- $pair
 gen=$1; input=$2
 key=nxss_start
 if [ "$action" = hid ]; then key=nxss_hid; fi
-/usr/sbin/sysctl -w "kern.$key=$gen" >/dev/null || stop 'SuperSpeed launch refused.'
+if [ "$keep" = 1 ]; then
+    watch_arm "$gen" "$input" 1 || stop 'No renewal grant on this powered dock.'
+fi
+if ! /usr/sbin/sysctl -w "kern.$key=$gen" >/dev/null; then
+    if [ "$keep" = 1 ]; then /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :; fi
+    stop 'SuperSpeed launch refused.'
+fi
+if [ "$keep" = 1 ]; then
+    watch_observe "$gen" "$input" 1 && exit 0
+    /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
+    stop 'No confirmed sustained keyboard or mouse. Inspect nxhid_watch and nxhost.'
+fi
 wait_for nxhost || stop 'Stop not confirmed. Read status.'
 if [ "$action" = hid ]; then
     printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '

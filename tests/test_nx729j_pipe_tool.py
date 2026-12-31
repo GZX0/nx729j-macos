@@ -26,7 +26,13 @@ test_sysctl() {
         "-n kern.nxhost") cat result ;;
         "-w kern.nxss_check=9") echo check >> actions ;;
         "-w kern.nxss_start=10") echo start >> actions ;;
-        "-w kern.nxss_hid=10") echo paired >> actions ;;
+        "-w kern.nxhid_keep=10") echo arm >> actions ;;
+        "-w kern.nxhid_keep=0") echo end >> actions ;;
+        "-n kern.nxhid_watch")
+            if [ -f launched ]; then cat result
+            else echo "watch=armed root=10 input=6 mode=1 port=10 pair=6 rounds=0 stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+            fi ;;
+        "-w kern.nxss_hid=10") echo paired >> actions; : > launched ;;
         *) echo unexpected >> actions; exit 83 ;;
     esac
 }
@@ -46,16 +52,20 @@ class Pipe(unittest.TestCase):
                  trust="0:755", calls=4, success=False):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as td:
             src = (ROOT / "scripts" / NAME).read_text(encoding="ascii")
+            watch = (ROOT / "scripts/nx729j-hid-watch.inc").read_text(encoding="ascii")
             for binary in ("/usr/bin/uname", "/usr/bin/id", "/usr/bin/stat", "/usr/sbin/sysctl", "/bin/sleep", "/bin/sh"):
                 src = src.replace(binary, "test_"+Path(binary).name)
-            for n, s in [(NAME, STUB+src), ("nx729j-host.sh", "exit 76"), ("first", first), ("second", second),
+                watch = watch.replace(binary, "test_"+Path(binary).name)
+            for n, s in [("nx729j-hid-watch.inc",watch), (NAME, STUB+src), ("nx729j-host.sh", "exit 76"), ("first", first), ("second", second),
                          ("audit", audit), ("result", result)]:
                 (Path(td) / n).write_bytes((s+"\n").encode())
             (Path(td) / "actions").touch()
             p = subprocess.run([SH, NAME, action], text=True, capture_output=True, timeout=25,
                                cwd=td, env=dict(os.environ, trust=trust))
-            self.assertEqual((Path(td)/"actions").read_text().splitlines(),
-                             ["measure", "check", "measure", "paired" if action=="hid" else "start"][:calls], p.stderr)
+            expected=["measure", "check", "measure", "paired" if action=="hid" else "start"]
+            if action=="keep-hid":
+                expected[3:]=["arm","paired","end"]
+            self.assertEqual((Path(td)/"actions").read_text().splitlines(), expected[:calls], p.stderr)
             self.assertNotIn("private", p.stdout+p.stderr)
             self.assertEqual(p.returncode==0, success, p.stderr)
             if success:
@@ -65,6 +75,14 @@ class Pipe(unittest.TestCase):
         self.simulate(action="audit", calls=2, success=True)
         for speed in ("5000", "10000"):
             self.simulate(success=True, result=RESULT.replace("5000", speed))
+
+    def test_continuous_companion(self):
+        row=("watch=live root=10 input=6 mode=1 port=12 pair=8 rounds=2 stop=0 reason=0 "
+             "inputs=2 kbd_reports=123 mouse_reports=458")
+        self.simulate(action="keep-hid", result=row, calls=5, success=True)
+        self.simulate(action="keep-hid", result=row.replace("mode=1", "mode=2"), calls=6)
+        self.simulate(action="keep-hid", result=row.replace("pair=8", "pair=7"), calls=6)
+        self.simulate(action="keep-hid", result=row.replace("stop=0", "stop=1"), calls=6)
 
     def test_companion_hid(self):
         dual = (RESULT.replace("step=hub", "step=paired").replace("xhc=12", "xhc=25")

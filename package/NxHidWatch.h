@@ -12,7 +12,7 @@ using Input=nx_battery::UsbInput::View;
 using Battery=nx_battery::Reading;
 using Alt=nx_alt::Sample;
 using Pan=nx_alt::Subscription;
-enum Mode : unsigned { Dock=1, Source, Quiet, PinC };
+enum Mode : unsigned { Dock=1, Source, Quiet, PinC, Companion };
 enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
 enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host };
 enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
@@ -23,7 +23,7 @@ struct Watch {
     unsigned mode=0;
     Phase phase=Off;
     Reason reason=Ok;
-    bool ending=false;
+    bool ending=false, paired=false;
     uint64_t since=0, worker=0, client=0, last=0;
     Port port{};
     Input input{};
@@ -71,7 +71,9 @@ struct Watch {
             p.contract.bc!=port.contract.bc || p.contract.bc>3) return false;
         switch(mode) {
             case Source: return nx_otg::settled(p,now) && nx_otg::quiet(a,pan);
-            case Dock: return nx_qmp::idlePoweredUsb2(a,pan,p,now);
+            case Dock:
+                return nx_qmp::idlePoweredUsb2(a,pan,p,now) &&
+                       (!paired || (!pan.notices && nx_pipe::port(a,pan,p,now)));
             case Quiet: return nx_display_usb::quietData(a,pan,p,now);
             case PinC: return nx_display_usb::pinC(a,pan,p,now);
             default: return false;
@@ -110,7 +112,12 @@ struct Watch {
     }
     bool begin(uint32_t gen,uint32_t pair,unsigned which,const Port &p,const Input &i,
                const Battery &b,const Alt &a,const Pan::View &pan,uint64_t now) {
-        if (phase!=Armed || gen!=root || pair!=first || which!=mode) return false;
+        // Both halves of a plain powered dock share one consent. A
+        // companion client must obey the stricter SS checks on *each*
+        // renewal. It cannot renew an alternate-mode PHY assignment.
+        const bool both=which==Companion && mode==Dock && !notices;
+        if (phase!=Armed || gen!=root || pair!=first || (which!=mode && !both)) return false;
+        paired=both;
         if (now<since || now-since>=armMs || now<port.sampled || now-port.sampled>=2400 ||
             !route(a,pan,p,now) || !measured(p,i,b,now) || p.generation!=root ||
             i.generation!=first || i.sampled!=input.sampled || port.sampled!=p.sampled ||

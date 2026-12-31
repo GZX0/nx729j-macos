@@ -432,13 +432,15 @@ struct Dual : Handset {
         if (issue==Unplug && handoff && children.interrupts) reg(port2)=0x200;
         return ok;
     }
-    void exercise(unsigned id) {
-        Worker worker{*this}; worker.baseMs=clockBase;
+    void exercise(unsigned id,unsigned hold=0) {
+        duration=hold;
+        Worker worker{*this}; worker.baseMs=clockBase; worker.longRun=hold!=0;
         BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,
                         Link::Usb3,Wiring::InheritedPipe);
         reports.clear();
         assert(!board.runHid(worker,false).touched);
-        const auto r=board.runCompanionHid(worker);
+        auto renew=[](Dual &b,unsigned n,unsigned k,unsigned m){return Handset::pulse(b,n,k,m);};
+        const auto r=board.runCompanionHid(worker,hold?+renew:nullptr);
         assert(!running && !locked && !board.runCompanionHid(worker).touched);
         if (issue==Obsolete) {
             assert(!r.touched && !nwrite && !checks3);
@@ -459,12 +461,14 @@ struct Dual : Handset {
                !r.configurationUnresolved && r.inputs==2 && !r.inputError && r.config.number==3);
         assert(qualified && ssCalls==9 && sets==1 && releases==1 && resets==1 && handoff && disabled);
         assert(r.completions==22 && unsigned(r.step)==25);
+        if (hold) assert(heartbeatCount>800 && elapsed>=hold*1000);
         assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
         assert(children.consumed==children.produced && children.closes==2);
         order.finish(children.consumed);
     }
 };
 static void dualDock() {
+    for (unsigned speed:{4u,5u}) Dual(speed,0).exercise(speed,8500);
     for (unsigned speed:{4u,5u}) for (unsigned flip:{0u,1u})
         for (unsigned issue=0;issue<=Dual::LostClock;++issue)
             Dual(speed,flip,Dual::Fault(issue)).exercise(speed);

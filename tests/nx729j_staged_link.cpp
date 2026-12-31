@@ -411,7 +411,9 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned fault=0;fault<76;++fault) {
+    for (unsigned scenario=0;scenario<90;++scenario) {
+        const bool paired=scenario>=76;
+        const unsigned fault=paired?scenario-76+17:scenario;
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -740,7 +742,11 @@ static void registerConnector() {
                    !nx_hid_watch_begin(3,1,2) && !nx_hid_watch_live(3));
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=armed root=3"));
             assert(!nx_hid_watch_submit(0) && !nx_hid_watch_submit(3));
-            assert(nx_hid_watch_begin(3,1,1) && nx_hid_watch_live(3)==1);
+            assert(nx_ss_hid_input(3)==1 && !nx_ss_hid_input(2) && !nx_ss_input(3));
+            ++nxInputView.ua;
+            assert(!nx_ss_hid_input(3)); --nxInputView.ua;
+            assert(nx_hid_watch_begin(3,1,paired?5:1) && nx_hid_watch_live(3)==1);
+            assert(nxHidWatch.paired==paired && !nx_ss_hid_input(3));
             assert(!nx_hid_watch_live(4) && nx_power_sensor_submit(1)==-EBUSY &&
                    nx_usb_input_submit()==-EBUSY && nx_ucsi_start(1)==-EBUSY);
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=live"));

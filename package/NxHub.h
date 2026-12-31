@@ -597,7 +597,7 @@ class Probe {
         return HubConfig::parse(header,body,bytes,speed,protocol,config) || fail(Result::Descriptor);
     }
     bool companion(const HubConfig &ss) {
-        if (!pipeGrant || link!=Link::Usb3 || !inputRun || switches || keepInput ||
+        if (!pipeGrant || link!=Link::Usb3 || !inputRun || switches ||
             root!=caps.usb3 || !caps.usb2 || caps.usb2==root || retainedSpeed ||
             (speed!=4 && speed!=5) || ss.protocol!=3 || !ss.selfPowered ||
             cursor!=Area::setup(5) || cmd!=3 || granted || r.configurationUnresolved)
@@ -657,7 +657,7 @@ class Probe {
         if (!identify([&](unsigned reg,uint32_t &v){return get(reg,v);},caps)) return false;
         root=link==Link::Usb3?caps.usb3:caps.usb2;
         if (!root || (inputRun && link==Link::Usb3 && (!pipeGrant || !caps.usb2 ||
-            switches || keepInput || (!inheritedPipe && route.mode!=nx_qmp::Mode::Usb3)))) return false;
+            switches || (!inheritedPipe && route.mode!=nx_qmp::Mode::Usb3)))) return false;
         if (inputRun) {
             uint32_t slots=0;
             if (caps.pads>17 || !get(4,slots) || (slots&255)<5) return fail(Result::Geometry);
@@ -802,8 +802,10 @@ class BoardHost {
     Pulse pulse=nullptr;
     bool switches=false;
     static int heartbeat(BoardHost &s,unsigned count,unsigned keys,unsigned mouse) {
-        if (!s.independent || s.kind!=Link::Usb2 || s.wiring!=Wiring::UtmiOnly ||
-            !s.pulse || !s.live()) return -1;
+        const bool usb2=s.independent && s.kind==Link::Usb2 && s.wiring==Wiring::UtmiOnly;
+        const bool paired=!s.independent && s.kind==Link::Usb3 && s.wiring==Wiring::InheritedPipe &&
+                          !s.insertion.pan.notices && !s.switches;
+        if ((!usb2 && !paired) || !s.pulse || !s.live()) return -1;
         const int rc=s.pulse(s.hw,count,keys,mouse);
         const auto now=s.hw.nowMs();
         if (now<s.last || (s.watching && now-s.pulsed>=500) ||
@@ -934,9 +936,12 @@ class BoardHost {
             // Retain the immutable ring identity. The platform validates
             // the actual newer port and voltage serials on every access.
             last=now;
-            return independent && pulse && kind==Link::Usb2 && wiring==Wiring::UtmiOnly &&
-                now>=pulsed && now-pulsed<500 && retained() &&
-                hw.pdSinkHeld(cfg.generation,insertion,cc);
+            if (!pulse || now<pulsed || now-pulsed>=500 || !retained() ||
+                !hw.pdSinkHeld(cfg.generation,insertion,cc)) return false;
+            if (independent) return kind==Link::Usb2 && wiring==Wiring::UtmiOnly;
+            return kind==Link::Usb3 && wiring==Wiring::InheritedPipe &&
+                !switches && !insertion.pan.notices && lanes==nx_qmp::Route{} &&
+                hw.qmpHeld(cfg.generation,lanes,kind);
         }
         if (now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
@@ -976,10 +981,16 @@ public:
     [[nodiscard]] Report run() {
         return execute([](Probe<BoardHost> &probe){return probe.run();});
     }
-    template<class Owner> [[nodiscard]] Report runCompanionHid(Owner &owner) {
+    template<class Owner> [[nodiscard]] Report runCompanionHid(Owner &owner,Pulse check=nullptr) {
         if (used || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe ||
             pulse || switches || sourceInput || dataInput || screenInput) return {};
-        return execute([&](Probe<BoardHost> &probe){return probe.runHid(owner);});
+        return execute([&](Probe<BoardHost> &probe){
+            if (check && !insertion.pan.notices && probe.pipeGrant && probe.inheritedPipe) {
+                pulse=check;
+                probe.keepInput=heartbeat;
+            }
+            return probe.runHid(owner);
+        });
     }
     template<class Owner> [[nodiscard]] Report runDataHid(Owner &owner) {
         if (used || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};

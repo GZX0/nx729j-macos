@@ -27,6 +27,7 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,n
 extern "C" bool nx_ucsi_connection(uint32_t *,uint32_t *);
 extern "C" uint32_t nx_host_input(uint32_t);
 extern "C" uint32_t nx_ss_input(uint32_t);
+extern "C" uint32_t nx_ss_hid_input(uint32_t);
 extern "C" uint32_t nx_hid_input(uint32_t);
 extern "C" uint32_t nx_host_audit_input(uint32_t);
 extern "C" uint32_t nx_screen_audit_input(uint32_t);
@@ -181,7 +182,7 @@ class Machine final {
             !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active()) ||
             (watching ? !nx_hid_watch_live(gen) :
-            (super ? nx_ss_input(gen) : dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
+            (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
              hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
             invalid=true;
@@ -452,7 +453,7 @@ public:
     static int heartbeat(Machine &s,unsigned count,unsigned keys,unsigned mouse) {
         if (!s.hidTrial || s.auditOnly || !s.host || !s.active()) return -1;
         if (!s.watching) {
-            const auto kind=s.dataOnly ? nx_hid_watch::Quiet : s.pinC ? nx_hid_watch::PinC :
+            const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.pinC ? nx_hid_watch::PinC :
                             s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
             if (!count || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
             s.watching=true;
@@ -657,7 +658,7 @@ public:
         if (hidTrial && !super) probe.onInput(heartbeat);
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
-        const auto r=super && hidTrial ? probe.runCompanionHid(*this) :
+        const auto r=super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
             dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
         if (hidTrial) sink.revoke(gen);
@@ -758,7 +759,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     // non-writing Pin C preflight. Only screen+hid (without audit) may
     // consume that result and a new measurement to begin a short trial.
     if ((audit && hid && !screen) || (screen && !audit && !hid)) return -EINVAL;
-    const unsigned token=super ? nx_ss_input(gen) : dataOnly ? nx_dpair_input(gen) :
+    const unsigned token=super ? (hid?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
         screen && (hid || auxOnly) ? nx_screen_hid_input(gen) :
         screen ? nx_screen_audit_input(gen) :
         audit ? nx_host_audit_input(gen) : hid ? nx_hid_input(gen) : nx_host_input(gen);
