@@ -7,7 +7,8 @@
 # sample-input pairs one connector GET with one USB input measurement
 # and stops before the host request, including on an older 2aaa477 boot.
 # sample-pc-input does the same for a direct PC connection with no PAN
-# notices. The BC reading 002a0000 does not identify a USB data role.
+# notices. 27867a2 saw BC with a DFP (202a0000). BC without a reported
+# partner (002a0000) still does not identify a USB data role.
 # No ADSP start, notification setup, VBUS request, role change or retry.
 set -efu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
@@ -105,7 +106,7 @@ snapshot() {
             (!seen && (last || raw!~/^00000000$/)) || (seen && !last)) exit 1
         # An expired GET alone cannot identify a PC. Require a previously
         # acknowledged matching connector event, without its error bit.
-        if (pc && (!seen || raw!~/^(002a|202b)[0-7][0-9a-f][0-9a-f][0-9a-f]$/)) exit 1
+        if (pc && (!seen || raw!~/^(002a|202a|202b)[0-7][0-9a-f][0-9a-f][0-9a-f]$/)) exit 1
         caps=NF==16 ? word(15,"features",4) "-" uint(16,"am_count",255) : "-"
         if (phase!="before" && (caps!=b[5] || seen<b[6] || seen>b[6]+1 || ((dp || pc) && seen!=b[6]) ||
             (seen==b[6] ? last!=b[7] || raw!=b[8] : last!=gen || reads<5 || substr(raw,5,1)~/[89a-f]/))) exit 1
@@ -136,7 +137,7 @@ snapshot() {
         if ($1=="ucsi=ready") {
             if (NF!=6) exit 1
             status=word(4,"status",8); age=uint(5,"age_ms",3999)
-            if (pc && (status!~/^(002a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
+            if (pc && (status!~/^(002a|202a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
@@ -166,9 +167,12 @@ snapshot() {
             else printf "%.0f %.0f\n",gen,pair
             exit
         }
+        # Darwin awk rejects bare conditionals in the printf argument list.
+        baseGen=(phase=="get" ? gen-1 : gen)
+        portWord=(status!="" ? status : "-")
+        side=(dp ? direction : "-")
         printf "%.0f %.0f %.0f %s %s %.0f %.0f %s %s %u %.0f %s %u\n", \
-            phase=="get" ? gen-1 : gen,host,pair,version,caps,seen,last,raw,status ? status : "-",age, \
-            notices,dp ? direction : "-",stamp
+            baseGen,host,pair,version,caps,seen,last,raw,portWord,age,notices,side,stamp
     }'
 }
 
