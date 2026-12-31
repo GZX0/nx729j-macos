@@ -176,9 +176,13 @@ class Adsp(unittest.TestCase):
             (Path(folder) / "NxPower.inc").write_text("\n".join(parts), encoding="utf-8")
             (Path(folder) / "NxSurveyConstants.inc").write_text(block("enum Stage {", "struct Window"), encoding="utf-8")
             run = self.compile_host(folder, ("QcomRpmh", "QcomQmp", "QcomSmp2p"))
+            gic = runpy.run_path(str(ROOT / "tests/test_nx729j_armcpu_irq.py"))
+            (Path(folder) / "Reader.inc").write_bytes(
+                b"".join(c for c in gic["insertions"]() if c.startswith(b"// NX729J ")))
             for board in (0, 1):
                 with self.subTest(nx729j=board):
-                    run("nx729j_adsp_power", board, extra=("-Wno-unused-const-variable",))
+                    options = ("-Wno-unused-const-variable",) + (("-DNX_IPCC_PAIR",) if board else ())
+                    run("nx729j_adsp_power", board, extra=options)
 
     def test_carveouts_and_sources(self):
         source = (PACKAGE / "AdspProbe.cpp").read_text(encoding="utf-8")

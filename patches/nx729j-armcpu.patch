@@ -50,7 +50,7 @@
    write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
    return kIOReturnSuccess;
-@@ -1969,6 +1991,435 @@
+@@ -1969,6 +1991,467 @@
    return 0;
  }
 
@@ -308,9 +308,15 @@
 +// It must not sleep, take locks, call ArmCpu or consume an unknown message.
 +// No GIC pending/active bits are written. Once masked, every failure is
 +// terminal for startup, including a failed check after a mailbox store.
-+extern "C" int armcpu_nx_ipcc_service (void (*handler) (void *), int (*action) (void *), void *context)
++// stage, rejection reason, INTID, last flags, stable masked sample.
++// Use a distinct entry point so an old single-call client cannot ACK
++// during the new, strictly read-only first pass.
++extern "C" int armcpu_nx_ipcc_receipt (void (*handler) (void *), int (*action) (void *, bool),
++                                      void *context, uint32_t (*detail)[5])
 +{
-+  if (!handler || !action || !context) { return -1; }
++  if (!handler || !action || !context || !detail) { return -1; }
++  auto &trace = *detail;
++  for (auto &v : trace) { v = 0; }
 +  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
 +  if (!lock || !nxAdspRouteReady ()) { return -2; }
 +  IOLockLock (lock);
@@ -347,18 +353,34 @@
 +    }
 +    return true;
 +  };
-+  auto check = [&](uint32_t ipcc) {
-+    const uint32_t expected[] = {0x63U, 0x73U, ipcc};
++  enum Phase : unsigned { Live = 1, Masked, Confirm, Retired, Restored };
++  enum Reason : unsigned { Valid, Owner, Unstable, Flags, Route, Power, Priority, Source, Timeout };
++  auto check = [&](Phase phase, uint32_t ipcc) {
++    trace[0] = phase;
++    uint32_t expected[] = {0x63U, 0x73U, ipcc};
 +    for (unsigned pass = 0; pass < 2; ++pass) {
++      trace[1] = Owner; trace[2] = trace[3] = 0;
 +      if (!owned (false)) { return false; }
 +      for (unsigned i = 0; i < 3; ++i) {
 +        uint32_t flags = 0;
 +        uint64_t target = 0;
-+        if (nxAdspReadLocked (ids[i], &flags, &target) || flags != expected[i] ||
-+            target != boot || !ready () || read8 (dist, 0x400 + ids[i]) != 0xa0) { return false; }
++        trace[2] = ids[i]; trace[3] = 0;
++        if (nxAdspReadLocked (ids[i], &flags, &target)) { trace[1] = Unstable; return false; }
++        trace[3] = flags;
++        // A disabled level SPI may no longer expose the pending bit.
++        // Accept only two identical masked observations. Neither value
++        // proves an AOP message; its source must be verified separately.
++        if (phase == Masked && !pass && ids[i] == id && flags == 0x61U) { expected[i] = flags; }
++        if (flags != expected[i]) { trace[1] = Flags; return false; }
++        if (target != boot) { trace[1] = Route; return false; }
++        if (!ready ()) { trace[1] = Power; return false; }
++        if (read8 (dist, 0x400 + ids[i]) != 0xa0) { trace[1] = Priority; return false; }
 +      }
 +    }
-+    return owned (false);
++    if (!owned (false)) { trace[1] = Owner; trace[2] = trace[3] = 0; return false; }
++    if (phase == Masked) { trace[4] = expected[2]; }
++    trace[1] = Valid;
++    return true;
 +  };
 +  // GICD_CTLR.RWP includes propagated ICENABLER disables. An IAR
 +  // already dispatched before the disable is visible as Active until
@@ -376,28 +398,38 @@
 +  };
 +  int rc = -2;
 +  do {
-+    if (!owned (true) || !check (0x67U)) { break; }
++    trace[0] = Live; trace[1] = Owner;
++    if (!owned (true) || !check (Live, 0x67U)) { break; }
 +    nxAdspSync ();
-+    if (!mask ()) { rc = -3; break; }
-+    // A level that vanishes on mask alone is ambiguous. Do not poll
-+    // RECV_ID or acknowledge a source without the original pending bit.
-+    if (!check (0x65U)) { rc = -4; break; }
++    if (!mask ()) { trace[0] = Masked; trace[1] = Timeout; trace[3] = 0; rc = -3; break; }
++    if (!check (Masked, 0x65U)) { rc = -4; break; }
++    const uint32_t captured = trace[4];
++    // Non-consuming peek. Recheck every route, count and masked flag
++    // across the first lookup before allowing a second lookup and ACK.
 +    nxAdspSync ();
-+    const int result = action (context);
++    if (action (context, false)) { trace[1] = Source; rc = -5; break; }
 +    nxAdspSync ();
-+    if (result) { rc = -5; break; }
++    if (trace[4] != captured || !check (Confirm, captured)) { rc = -4; break; }
++    nxAdspSync ();
++    const int result = action (context, true);
++    nxAdspSync ();
++    if (result) { trace[1] = Source; rc = -5; break; }
++    trace[0] = Retired; trace[1] = Timeout;
 +    rc = -6;
 +    for (unsigned pass = 0; pass < 64; ++pass) {
-+      if (!owned (false) || (read32 (dist, 0) & 0x80000012U) != 0x12U ||
-+          (read32 (dist, 0x100 + word) & bit) || (read32 (dist, 0x300 + word) & bit)) { rc = -7; break; }
++      if (!owned (false)) { trace[1] = Owner; rc = -7; break; }
++      if ((read32 (dist, 0) & 0x80000012U) != 0x12U) { trace[1] = Power; rc = -7; break; }
++      if ((read32 (dist, 0x100 + word) & bit) || (read32 (dist, 0x300 + word) & bit)) {
++        trace[1] = Flags; rc = -7; break;
++      }
 +      if (!(read32 (dist, 0x200 + word) & bit)) { rc = 0; break; }
 +    }
 +    if (rc) { break; }
-+    if (!check (0x61U)) { rc = -7; break; }
++    if (!check (Retired, 0x61U)) { rc = -7; break; }
 +    nxAdspSync ();
 +    write32 (dist, 0x100 + word, bit);
 +    nxAdspSync ();
-+    if (!check (0x63U)) {
++    if (!check (Restored, 0x63U)) {
 +      if (dist == gDist) { (void)mask (); }
 +      rc = -8;
 +    }

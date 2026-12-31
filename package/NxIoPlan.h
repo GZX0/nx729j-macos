@@ -28,14 +28,34 @@ struct Traffic {
 enum class RailCheck : unsigned char {
     Ok, Missing, Table, Route, Duplicate, Alias, Short, Kind
 };
+// The first record that blocked L15B. Never keep pointers into the
+// transient cmd-db copy or print an untrusted resource name verbatim.
+struct RailPeer {
+    unsigned offset=0;
+    char name[7]{};
+    bool cross=false;
+    void capture(const uint8_t *key,unsigned slave,uint32_t address) {
+        *this={};
+        offset=address&15u;
+        cross=slave!=nx_wcn::Vrm || address>>16!=nx_wcn::Vrm;
+        const bool regulator=(key[0]=='l' && key[1]=='d' && key[2]=='o') ||
+                             (key[0]=='s' && key[1]=='m' && key[2]=='p') ||
+                             (key[0]=='b' && key[1]=='o' && key[2]=='b');
+        if (cross || !regulator || key[3]<'a' || key[3]>'z' || key[4]<'1' || key[4]>'9' ||
+            (key[5] && (key[5]<'0' || key[5]>'9')) || key[6] || key[7]) return;
+        for (unsigned i=0;i<6;++i) name[i]=char(key[i]);
+    }
+    const char *label() const { return cross ? "cross" : name[0] ? name : "other"; }
+};
 struct Record {
     const uint8_t *data=nullptr;
     unsigned size=0;
     // Verify the complete table and every possible alias. VRM voltage,
     // enable and mode share one 16-byte group. ARC and BCM use full words.
     static bool find(const uint8_t *db,size_t bytes,const char *name,unsigned type,Record &out,
-                     RailCheck *why=nullptr) {
+                     RailCheck *why=nullptr,RailPeer *peer=nullptr) {
         out={};
+        if (peer) *peer={};
         const auto reject=[&](RailCheck cause) {
             if (why) *why=cause;
             return false;
@@ -65,7 +85,10 @@ struct Record {
                     if (e[k]!=uint8_t(name[k])) {same=false;break;}
                 }
                 if (!same && ((addr^r.address)&mask)) continue;
-                if (!same) return reject(RailCheck::Alias);
+                if (!same) {
+                    if (peer && type==nx_wcn::Vrm) peer->capture(e,word(slave),addr);
+                    return reject(RailCheck::Alias);
+                }
                 if (one.data || addr!=r.address) return reject(RailCheck::Duplicate);
                 if (word(slave)!=type) return reject(RailCheck::Route);
                 const unsigned pos=144u+word(slave+4)+word(e+22), length=word(e+20);
@@ -99,6 +122,8 @@ struct Record {
 struct Plan {
     unsigned vrm=0,bcm=0;
     RailCheck check[railCount]{};
+    static constexpr unsigned l15b=2;
+    RailPeer l15bFirst{};
     bool xo=false;
     int mx=-1,cx=-1,mmcx[4]={-1,-1,-1,-1};
     nx_wcn::BcmData info[Count]{};
@@ -107,7 +132,7 @@ struct Plan {
         *this={};
         Record r{};
         for (unsigned i=0;i<railCount;++i) {
-            if (!Record::find(db,bytes,rails[i],nx_wcn::Vrm,r,&check[i])) continue;
+            if (!Record::find(db,bytes,rails[i],nx_wcn::Vrm,r,&check[i],i==l15b?&l15bFirst:nullptr)) continue;
             if (r.size<4) check[i]=RailCheck::Short;
             else if ((r.data[0]&15u)!=1) check[i]=RailCheck::Kind;
             else vrm|=1u<<i;

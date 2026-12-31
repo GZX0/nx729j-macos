@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,17 @@ class UsbWorker(unittest.TestCase):
             for mode in ("login", "switch", "uid", "memory", "publish", "fault", "halted"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], check=True, cwd=folder, timeout=10)
+            # Windows may keep the last executable mapped briefly after exit.
+            # Only retry cleanup. Never retry or ignore a failed worker run.
+            if os.name == "nt":
+                for attempt in range(10):
+                    try:
+                        exe.unlink()
+                        break
+                    except PermissionError:
+                        if attempt == 9:
+                            raise
+                        time.sleep(0.1)
 
 
 if __name__ == "__main__":

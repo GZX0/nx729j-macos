@@ -548,6 +548,17 @@ def _bcl_report(data):
     error = "Unexpected BCL report. Raw output withheld."
     if len(data) > 128:
         raise ValueError(error)
+    # 0c35cef first recorded 0902. Later kernels can qualify that exact
+    # board identity with version bytes, never voltage/current readings.
+    board = re.fullmatch(
+        rb"BCL st=-5 page=747 reg=04 observed=0902 rev=([0-9a-f]{2})/([0-9a-f]{2}) "
+        rb"param=(na|[0-9a-f]{2}/[0-9a-f]{2}) applied=0\n?", data)
+    if board:
+        major, minor = int(board[1], 16), int(board[2], 16)
+        if (not major or 255 in (major, minor) or (major < 4) != (board[3] == b"na")
+                or b"ff" in board[3]):
+            raise ValueError(error)
+        return data.removesuffix(b"\n").decode("ascii")
     mismatch = re.fullmatch(
         rb"BCL st=-5 page=747 reg=(04|05) observed=([0-9a-f]{2})([0-9a-f]{2}) applied=0\n?", data)
     if mismatch:
@@ -566,10 +577,10 @@ def _bcl_report(data):
         elif state == 5:
             ok = page != 0 and reg in (4, 5)
         elif state == 6:
-            ok = page == 0x747 and reg in (0, 1, 0xe, 0x46, 0x72)
+            ok = page == 0x747 and reg in (0, 1, 0xe, 0xf, 0x46, 0x72)
         else:
             ok = ((page == 0x701 and (reg in (4, 5) or (state == 7 and reg == 0))) or
-                  (page == 0x747 and reg in (0, 1, 4, 5, 0xe, 0x46, 0x72, 0x76, 0x86)))
+                  (page == 0x747 and reg in (0, 1, 4, 5, 0xe, 0xf, 0x46, 0x72, 0x76, 0x86)))
         if not ok:
             raise ValueError(error)
         return data.removesuffix(b"\n").decode("ascii")
@@ -1285,7 +1296,8 @@ def _io_preview(data):
     header = re.fullmatch(
         rb"io=preview vrm=([0-3][0-9a-f]) bcm=([0-7][0-9a-f]) xo=([01]) mx=" + corner +
         rb" cx=" + corner + rb" mmcx=" + b"/".join([corner]*4) +
-        rb" baseline=unknown applied=0(?: vrm_check=([0-7]{6}))?", lines[0])
+        rb" baseline=unknown applied=0(?: vrm_check=([0-7]{6})"
+        rb"(?: l15b_first=((?:ldo|smp|bob)[a-z][1-9][0-9]?|cross|other)@([0-9a-f]))?)?", lines[0])
     if not header:
         raise ValueError(error)
     vrm, bcm = (int(header[i], 16) for i in (1, 2))
@@ -1293,6 +1305,11 @@ def _io_preview(data):
     if any(a == -1 or a > b for a, b in zip(levels, levels[1:]) if b != -1):
         raise ValueError(error)
     checks = header[10]
+    if header[11]:
+        rail_ids = (b"ldoe1", b"ldoe3", b"ldob15", b"ldob5", b"ldof3", b"ldob16")
+        if (checks[2] != ord("5") or header[11] == b"ldob15" or
+                (header[11] in rail_ids and checks[rail_ids.index(header[11])] == ord("0"))):
+            raise ValueError(error)
     labels = ("ok", "missing", "table", "route", "duplicate", "alias", "short", "kind")
     failures = []
     for i, rail in enumerate(("L1E", "L3E", "L15B", "L5B", "L3F", "L16B")):

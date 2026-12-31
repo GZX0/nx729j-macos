@@ -76,7 +76,7 @@ extern "C" int armcpu_nx_adsp_irq(uint32_t, uint32_t *, uint64_t *);
 extern "C" int armcpu_nx_adsp_reserve(uint32_t, void (*)(void *));
 extern "C" int armcpu_nx_adsp_enable(uint32_t, void (*)(void *), uint32_t *);
 extern "C" int armcpu_nx_rsc_rearm(void (*)(void *), uint32_t);
-extern "C" int armcpu_nx_ipcc_service(void (*)(void *), int (*)(void *), void *);
+extern "C" int armcpu_nx_ipcc_receipt(void (*)(void *), int (*)(void *, bool), void *, uint32_t (*)[5]);
 #endif
 // [0] stage (see Stage; negative: the step that failed), [1] last error, [2] IPCC interrupts, [3] the DSP's slave-kernel bits (-1 no
 // item), [4] items (bit 0 SMP2P in 443, 1 out 429, 2 GLINK 478, 3 479, 4 480, 8 our partition, 9 global partition), [5] QMP state | AOSS
@@ -1512,6 +1512,8 @@ struct NxAopReceipt {
     uint32_t before, interrupts;
     uint32_t id = QCOM_IPCC_NONE;
     bool wrote = false;
+    unsigned reads = 0;
+    uint32_t route[5]{}; // ArmCpu check phase, reason, INTID, flags and stable masked value
     bool owner() const {
         return nxStagedBoot() && nxIpccPrimed() && gIrq && nxIpccAttached &&
                nxWdogAttached && nxRscAttached && !nxVoteInFlight &&
@@ -1526,15 +1528,23 @@ struct NxAopReceipt {
     bool peek() {
         if (wrote || !owner() || !nxQmpIdle() || !owner()) return false;
         id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        ++reads;
         return id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP) && owner();
     }
-    static int service(void *opaque) {
+    static int service(void *opaque, bool commit) {
         auto &r = *static_cast<NxAopReceipt *>(opaque);
-        if (!r.peek() || !r.peek()) return -1;
+        // If masking hid Pending, require a clean one-to-one history of
+        // AOP deliveries. Never treat a disappearing interrupt as an ACK.
+        if (r.route[4] != 0x65u && (r.route[4] != 0x61u || r.interrupts != r.before ||
+            __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE))) return -1;
+        if (!commit) return !r.reads && r.peek() ? 0 : -1;
+        if (r.reads != 1 || r.id != qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP) ||
+            !r.peek() || !r.owner() || !nxQmpIdle() || !r.owner()) return -1;
         r.wrote = true;
         wr(gIpcc, QCOM_IPCC_RECV_CLEAR, r.id);
         if (!r.owner() || !nxQmpIdle() || !r.owner()) return -2;
         r.id = rd(gIpcc, QCOM_IPCC_RECV_ID);
+        ++r.reads;
         if (r.id != QCOM_IPCC_NONE || !r.owner()) return -3;
         __atomic_fetch_add(&nxIpccAopAcks, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&nxIpccAcks, 1u, __ATOMIC_RELEASE);
@@ -1562,16 +1572,20 @@ static int nxTryAopReceipt(NxAopReceipt &r) {
     // Do not read RECV_ID concurrently with the ISR. Only the masked
     // callback may inspect it, after the distributor has drained.
     if (!r.owner() || !nxQmpIdle()) return -15;
-    return armcpu_nx_ipcc_service(ipccIrq, NxAopReceipt::service, &r);
+    return armcpu_nx_ipcc_receipt(ipccIrq, NxAopReceipt::service, &r, &r.route);
 }
 static bool nxServiceReceipt(uint32_t acks, uint32_t irqs) {
     NxAopReceipt receipt{acks, irqs};
     const int rc = nxTryAopReceipt(receipt);
+    const auto &route = receipt.route;
+    IOLog("NXADSP route phase=%u why=%u line=%u flags=%x masked=%x reads=%u\n",
+          route[0], route[1], route[2], route[3], route[4], receipt.reads);
     IOLog("NXADSP receipt rc=%d irq=%u/%u empty=%u aop=%u id=%x wrote=%u\n", rc, irqs,
           unsigned(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)),
           __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE),
           __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE), receipt.id, unsigned(receipt.wrote));
-    return !rc && receipt.wrote && receipt.id == QCOM_IPCC_NONE;
+    return !rc && receipt.reads == 3 && receipt.wrote && receipt.id == QCOM_IPCC_NONE &&
+           route[0] == 5 && !route[1] && route[2] == 261 && route[3] == 0x63;
 }
 #endif
 
@@ -2384,8 +2398,13 @@ extern "C" int nx_io_plan_text(char *buf, size_t bytes) {
                          "baseline=unknown applied=0 vrm_check=%s",p.vrm,p.bcm,unsigned(p.xo),p.mx,p.cx,
                          p.mmcx[0],p.mmcx[1],p.mmcx[2],p.mmcx[3],checks);
     if (n<=0 || size_t(n)>=bytes) {buf[0]=0;return -EOVERFLOW;}
-    if (!hs.valid || !ss.valid) return n;
     size_t pos=size_t(n);
+    if (p.check[nx_io::Plan::l15b]==nx_io::RailCheck::Alias) {
+        const int m=snprintf(buf+pos,bytes-pos," l15b_first=%s@%x",p.l15bFirst.label(),p.l15bFirst.offset);
+        if (m<=0 || size_t(m)>=bytes-pos) {buf[0]=0;return -EOVERFLOW;}
+        pos+=size_t(m);
+    }
+    if (!hs.valid || !ss.valid) return int(pos);
     for (unsigned i=0;i<nx_io::Count;++i) {
         const int m=snprintf(buf+pos,bytes-pos,"%s%s@%u=%u/%u,%u/%u",i ? " " : "\n",
                              nx_io::links[i],unsigned(p.info[i].vcd),unsigned(hs.row[i].x),

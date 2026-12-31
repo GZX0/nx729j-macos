@@ -818,6 +818,23 @@ class HardwareReports(unittest.TestCase):
         limited = header.replace(b"7f",b"38").replace(b"3b",b"3f")+b" vrm_check=000000"
         self.assertIn("all-checked", live["hardware_report"](limited,"io-plan"))
 
+    def test_io_plan_l15b_peer_stays_blocked(self):
+        prefix = (b"io=preview vrm=3b bcm=38 xo=1 mx=7 cx=5 mmcx=1/1/3/4 "
+                  b"baseline=unknown applied=0 vrm_check=005000 l15b_first=")
+        for peer in (b"smpg6@4", b"bobb1@8", b"ldob10@0", b"other@c", b"cross@f"):
+            raw = prefix + peer
+            self.assertEqual(live["hardware_report"](raw+b"\n","io-plan"), raw.decode() +
+                             "\nrail_checks L15B=alias (metadata only, power unknown)")
+        both = prefix.replace(b"3b",b"1b").replace(b"005000",b"005003") + b"ldob16@8"
+        self.assertIn("L15B=alias L16B=route",live["hardware_report"](both,"io-plan"))
+        for value in [prefix+p for p in (b"ldob16@8", b"ldob15@0", b"ldo1@4", b"other@10",
+                                         b"ldob01@0", b"ldob123@0", b"OTHER@0", b"private@1",
+                                         b"other@0 extra", b"smpg6@0\nprivate", b"ldoX1@0")] + [
+                prefix.replace(b"005000",b"006000")+b"other@0",
+                prefix.replace(b" vrm_check=005000",b"")+b"other@4"]:
+            with self.assertRaisesRegex(ValueError, "withheld"):
+                live["hardware_report"](value,"io-plan")
+
     def test_online_stage_queries(self):
         for name, good in (("pdc-enable", "uncertain"), ("adsp-start", "smp2p_ready"),
                            ("glink-start", "connector_window_seen"), ("ucsi-start", "reply_received")):
@@ -1232,6 +1249,22 @@ class HardwareReports(unittest.TestCase):
                     *(row.replace(b"ab12", v) for v in (b"0d13", b"AB12", b"00ab", b"ffab", b"ab00", b"abff"))):
             with self.assertRaisesRegex(ValueError, "Unexpected BCL"):
                 live["hardware_report"](bad, "bcl")
+
+    def test_bcl_board_revision_is_still_an_identity_rejection(self):
+        old = b"BCL st=-5 page=747 reg=04 observed=0902 applied=0"
+        row = old.replace(b" applied", b" rev=04/01 param=05/00 applied")
+        early = row.replace(b"04/01 param=05/00", b"03/00 param=na")
+        for data in (old, row, early, b"BCL st=-6 page=747 reg=0f applied=0",
+                     b"BCL st=-3 page=747 reg=0f applied=0"):
+            self.assertEqual(live["hardware_report"](data+b"\n", "bcl"), data.decode())
+        for before, after in ((b"0902", b"0908"), (b"0902", b"0d12"), (b"747", b"147"),
+                              (b"reg=04", b"reg=05"), (b"st=-5", b"st=2"),
+                              (b"04/01", b"00/01"), (b"04/01", b"ff/01"),
+                              (b"04/01", b"03/00"), (b"04/01", b"04/ff"),
+                              (b"05/00", b"na"), (b"05/00", b"ff/00"), (b"05/00", b"00/ff"),
+                              (b" applied", b" mon_ma=0 applied"), (b"applied=0", b"applied=1")):
+            with self.assertRaisesRegex(ValueError, "Unexpected BCL"):
+                live["hardware_report"](row.replace(before, after), "bcl")
 
     def test_uart14_clock_snapshot(self):
         prefix = b"bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched "

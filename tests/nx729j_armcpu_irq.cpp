@@ -523,11 +523,14 @@ static void pdc_guard() {
 // deassertion. The fake distributor rejects any store except a single
 // INTID261 disable, a conditional enable and a possible rollback disable.
 struct IpccCall {
-    unsigned calls = 0, phase = 0, fault = 0, rwp = 0, linger = 0;
+    unsigned peeks = 0, calls = 0, phase = 0, fault = 0, rwp = 0, linger = 0;
+    uint32_t detail[5]{};
+    bool hide = false, reject = false;
     int result = 0;
     static IpccCall *current;
     static void afterStore(unsigned n) {
         if (n == 1) delayedDisable = current->rwp;
+        if (n == 1 && current->hide) pending() &= ~line.bit;
         if (n != 3) current->disturb(n == 1 ? 1 : 3);
     }
     static bool enabled() {return registers[0x120 / 4] & 0x20;}
@@ -600,11 +603,19 @@ struct IpccCall {
         default: abort();
         }
     }
-    static int invoke(void *context) {
+    static int invoke(void *context, bool commit) {
         auto &c = *static_cast<IpccCall *>(context);
-        assert(&c == current && !c.calls++ && lock.held && stores == 1);
-        assert(!enabled() && !delayedDisable && (pending() & line.bit));
+        assert(&c == current && !c.calls && lock.held && stores == 1);
+        assert(!enabled() && !delayedDisable);
+        assert(c.detail[4] == ((pending() & line.bit) ? 0x65u : 0x61u));
         assert(!(registers[0x320 / 4] & line.bit));
+        if (!commit) {
+            assert(!c.peeks++ && c.detail[0] == 2);
+            c.disturb(4);
+            return c.reject ? -1 : 0;
+        }
+        assert(c.peeks == 1 && c.detail[0] == 3);
+        ++c.calls;
         if (!c.result) {
             pending() &= ~line.bit;
             delayedLevel = c.linger;
@@ -614,8 +625,9 @@ struct IpccCall {
     }
     int run() {
         disturb(0);
-        const int rc = armcpu_nx_ipcc_service(handler, invoke, this);
-        assert(!lock.held && calls <= 1);
+        const int rc = armcpu_nx_ipcc_receipt(handler, invoke, this, &detail);
+        assert(!lock.held && calls <= peeks && peeks <= 1);
+        if (!rc) assert(detail[0] == 5 && !detail[1] && detail[2] == 261 && detail[3] == 0x63);
         assert((registers[0x120 / 4] & ~line.bit) == ~line.bit);
         return rc;
     }
@@ -624,10 +636,11 @@ IpccCall *IpccCall::current;
 static void ipcc_service() {
     IpccCall c;
     c.setup();
-    assert(armcpu_nx_ipcc_service(nullptr, IpccCall::invoke, &c) == -1);
-    assert(armcpu_nx_ipcc_service(handler, nullptr, &c) == -1);
-    assert(armcpu_nx_ipcc_service(handler, IpccCall::invoke, nullptr) == -1);
-    assert(armcpu_nx_ipcc_service(wrong, IpccCall::invoke, &c) == -2);
+    assert(armcpu_nx_ipcc_receipt(nullptr, IpccCall::invoke, &c, &c.detail) == -1);
+    assert(armcpu_nx_ipcc_receipt(handler, nullptr, &c, &c.detail) == -1);
+    assert(armcpu_nx_ipcc_receipt(handler, IpccCall::invoke, nullptr, &c.detail) == -1);
+    assert(armcpu_nx_ipcc_receipt(handler, IpccCall::invoke, &c, nullptr) == -1);
+    assert(armcpu_nx_ipcc_receipt(wrong, IpccCall::invoke, &c, &c.detail) == -2);
     gSpiRegistrationLock = nullptr;
     assert(c.run() == -2 && !c.calls && !stores);
     gSpiRegistrationLock = &lock;
@@ -657,6 +670,28 @@ static void ipcc_service() {
         assert(c.run() == -5 && stores == 1 && c.calls == 1 && !c.enabled() && (c.pending() & line.bit));
         assert(c.run() == -2 && stores == 1 && c.calls == 1);
     }
+    for (int hidden = 0; hidden <= 1; ++hidden) {
+        c.setup();
+        c.hide = hidden;
+        c.reject = true; // a missing/deasserted source is never sufficient
+        assert(c.run() == -5 && c.peeks == 1 && !c.calls && !c.enabled() && stores == 1);
+        assert(c.detail[0] == 2 && c.detail[1] == 7 && c.detail[4] == (hidden ? 0x61u : 0x65u));
+        c.setup();
+        c.hide = hidden;
+        c.rwp = 63;
+        assert(!c.run() && c.peeks == 1 && c.calls == 1 && c.enabled() && stores == 2);
+        assert(c.detail[4] == (hidden ? 0x61u : 0x65u));
+        for (unsigned fault = 1; fault <= 42; ++fault) {
+            c.setup();
+            c.hide = hidden;
+            c.phase = 4; // any movement after first peek vetoes the ACK
+            c.fault = fault;
+            assert(c.run() == -4 && c.peeks == 1 && !c.calls && stores == 1);
+            assert(c.detail[0] == 3 && c.detail[1] != 0);
+            if (fault == 8) assert(c.detail[1] == 3 && c.detail[2] == 261 &&
+                                  c.detail[3] == (hidden ? 0x65u : 0x61u));
+        }
+    }
     for (unsigned phase = 0; phase < 4; ++phase) {
         for (unsigned fault = 1; fault <= 42; ++fault) {
             // A stable initial count or internally consistent owner is valid.
@@ -667,8 +702,12 @@ static void ipcc_service() {
             const int rc = c.run();
             if (!phase) assert(rc == -2 && !stores && !c.calls);
             if (phase == 1) {
-                assert((rc == -3 || rc == -4) && stores == 1 && !c.calls);
-                if (fault == 8) assert(rc == -4 && !c.enabled()); // 0x61, pending vanished while masking
+                if (fault == 8) {
+                    assert(!rc && c.enabled() && stores == 2 && c.peeks == 1 && c.calls == 1);
+                    assert(c.detail[4] == 0x61);
+                    continue;
+                }
+                assert((rc == -3 || rc == -4) && stores == 1 && !c.calls && !c.peeks);
             }
             if (phase == 2) assert((rc == -6 || rc == -7) && stores == 1 && c.calls == 1);
             if (phase == 3) assert(rc == -8 && stores == 3 && c.calls == 1 && !c.enabled());
@@ -781,4 +820,5 @@ int main() {
     sleepFlag = nullptr; // weak import absent
     gBootAffinity = 0;
     arrange(64); check(64); // route matches numerically, no Group 1 evidence
+    return 0;
 }

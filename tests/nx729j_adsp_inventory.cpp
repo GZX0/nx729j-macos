@@ -340,6 +340,17 @@ static void boardIo() {
         if (cause==7) db[base+16*key]=2;
         check.inspect(db,sizeof db);
         assert(unsigned(check.check[key])==cause && bool(check.vrm&(1u<<key))==!cause);
+        if (cause==5) {
+            assert(!strcmp(check.l15bFirst.label(),"ldob16") && check.l15bFirst.offset==8);
+            reads=0;
+            assert(!nxAdspResources(inv,true) && reads==kCmdDbSize/4);
+            assert(!nxio_plan(&req) && strstr(req.text,"vrm_check=005003 l15b_first=ldob16@8\n"));
+            const size_t at=size_t(strstr(req.text," l15b_first")-req.text);
+            assert(nx_io_plan_text(req.text,at+10)==-EOVERFLOW && !req.text[0]);
+            assert(reads==kCmdDbSize/4);
+        } else {
+            assert(!check.l15bFirst.name[0] && !check.l15bFirst.cross && !check.l15bFirst.offset);
+        }
         assert((check.vrm&dpRails)==dpRails && check.bcm==127);
         if (cause && cause!=4 && cause!=5) assert(check.vrm==0x3b);
         memcpy(db+entry(key),rails[key],6);
@@ -350,6 +361,35 @@ static void boardIo() {
         put32(entry(5)+16,0x40050);
         db[base+16*key]=1;
     }
+    // Exercise the full name field including missing padding. A rejected
+    // rail cannot become usable because a peer is recognized or redacted.
+    const char *keys[]={"smpg6","bobb1","ldob10","ldob0","LDOB10","ldob15x","abcd","ldob1\n","ldob1111"};
+    for (unsigned n=0;n<sizeof keys/sizeof *keys;++n) {
+        memset(db+entry(5),0,8);
+        memcpy(db+entry(5),keys[n],strlen(keys[n]));
+        for (unsigned delta=0;delta<16;++delta) {
+            put32(entry(5)+16,0x40020+delta);
+            check.inspect(db,sizeof db);
+            assert(check.check[key]==RailCheck::Alias && !(check.vrm&(1u<<key)));
+            assert(!strcmp(check.l15bFirst.label(),n<3?keys[n]:"other") && check.l15bFirst.offset==delta);
+        }
+    }
+    memset(db+entry(5),0,8); memcpy(db+entry(5),rails[5],6);
+    db[entry(5)+7]=1; put32(entry(5)+16,0x40024);
+    check.inspect(db,sizeof db);
+    assert(!strcmp(check.l15bFirst.label(),"other"));
+    db[entry(5)+7]=0; put32(entry(5)+16,0x140024);
+    check.inspect(db,sizeof db);
+    assert(check.check[key]==RailCheck::Alias && !strcmp(check.l15bFirst.label(),"cross"));
+    put32(entry(5)+16,0x40050);
+    put32(entry(10)+16,0x4002c); // conflicting address from the BCM table
+    reads=0;
+    assert(!nxAdspResources(inv,true) && !nxio_plan(&req));
+    assert(strstr(req.text,"vrm_check=005000 l15b_first=cross@c") && !strchr(req.text,'\n'));
+    assert(nx_io_plan_text(req.text,strlen(req.text))==-EOVERFLOW && !req.text[0]);
+    put32(entry(10)+16,0x500a0);
+    reads=0;
+    assert(!nxAdspResources(inv,true) && !nxio_plan(&req) && !strstr(req.text,"l15b_first"));
     put32(entry(5)+16,0x40004); check.inspect(db,sizeof db);
     assert((check.vrm&0x21)==0);
     put32(entry(5)+16,0x40050); db[base+5*16]=2; check.inspect(db,sizeof db);

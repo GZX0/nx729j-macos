@@ -15,6 +15,16 @@
 #include "QcomSmp2p.h"
 #include "NxSurveyConstants.inc"
 
+#ifdef NX_IPCC_PAIR
+// Exercise both production halves in the same process. The fake
+// distributor and the fake IPCC registers stay independent.
+namespace GicModel {
+#include "nx729j_armcpu_irq.cpp"
+}
+#undef sheng_system_sleeping
+static GicModel::IpccCall *dist;
+#endif
+
 constexpr unsigned irqEnable = 0xd00 / 4, irqStatus = 0xd04 / 4, irqClear = 0xd08 / 4;
 constexpr unsigned slotWait = 0xfc0 / 4, control = 0xfc4 / 4, status = 0xfc8 / 4, enable = 0xfcc / 4;
 constexpr unsigned cmd0 = 0xfe0 / 4, cmd1 = 0xff8 / 4, complete = 1u << 16;
@@ -178,10 +188,10 @@ void unmap(Window &w) {
     (void)w;
 #endif
 }
-static char gateLog[192], ipccLog[192], exitLog[192], receiptLog[192];
+static char gateLog[192], ipccLog[192], exitLog[192], receiptLog[192], routeLog[192];
 void IOLog(const char *fmt, ...) {
     char *row = strstr(fmt, "NXADSP gate ") ? gateLog : strstr(fmt, "NXADSP ipcc ") ? ipccLog :
-                strstr(fmt, "NXADSP receipt ") ? receiptLog : exitLog;
+                strstr(fmt, "NXADSP receipt ") ? receiptLog : strstr(fmt, "NXADSP route ") ? routeLog : exitLog;
     va_list ap;
     va_start(ap, fmt);
     const int n = vsnprintf(row, sizeof gateLog, fmt, ap);
@@ -242,24 +252,70 @@ int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
 }
 static unsigned enableFail;
 static void (*callbacks[3])(void *);
-static unsigned transfers, transferFault;
-int armcpu_nx_ipcc_service(void (*cb)(void *), int (*action)(void *), void *ctx) {
+static unsigned transfers, transferFault, maskedFlags;
+int armcpu_nx_ipcc_receipt(void (*cb)(void *), int (*action)(void *, bool), void *ctx, uint32_t (*detail)[5]) {
     assert(cb == callbacks[1] && installed == 7 && unmasked == 7 && waits == 6);
     assert(routeErrorId == 261 && routeErrorBits == 4 && ++transfers == 1);
+#ifdef NX_IPCC_PAIR
+    if (dist) {
+        using GicModel::IpccCall;
+        struct Bridge {
+            int (*service)(void *, bool);
+            void *context;
+            static int invoke(void *opaque, bool commit) {
+                auto &b=*static_cast<Bridge *>(opaque);
+                assert(GicModel::lock.held && !IpccCall::enabled() && !ipccClears);
+                const int rc=b.service(b.context,commit);
+                if (!commit) {
+                    assert(!ipccClears);
+                    dist->disturb(4);
+                    if (transferFault==12) ipccId=0x30002;
+                } else if (!rc) {
+                    assert(ipccClears==1 && ipccId==QCOM_IPCC_NONE);
+                    IpccCall::pending() &= ~0x20u;
+                    dist->disturb(2);
+                }
+                return rc;
+            }
+        } bridge{action,ctx};
+        GicModel::gSpi[1].handler=GicModel::gNxAdspOwners[1].handler=cb;
+        const int rc=GicModel::armcpu_nx_ipcc_receipt(cb,Bridge::invoke,&bridge,detail);
+        assert(!GicModel::lock.held);
+        if (!IpccCall::enabled()) unmasked &= ~2u;
+        if (!(IpccCall::pending() & 0x20)) routeErrorBits=0;
+        return rc;
+    }
+#endif
     if (transferFault == 1) return -2;
     unmasked &= ~2u;
+    auto &trace = *detail;
+    trace[0] = 2; trace[1] = 0; trace[2] = 261; trace[3] = trace[4] = maskedFlags;
+    if (transferFault == 11) { trace[1] = 2; trace[3] = trace[4] = 0; return -4; }
     if (transferFault == 2) ipccId = 0x40002;
     if (transferFault == 3) ipccCfg |= 1;
     if (transferFault == 4) mailbox[16] = QCOM_QMP_MESSAGE;
     if (transferFault == 5) ++native_adsp_stats[2];
     if (transferFault == 6) irqCallback(nullptr);
     if (transferFault == 7) ++queued;
-    if (action(ctx)) return -5;
+    if (transferFault == 16) return action(ctx, true) ? -5 : 0;
+    if (action(ctx, false)) { trace[1] = 7; return -5; }
+    assert(recvReads == 1 && !ipccClears);
+    trace[0] = 3;
+    if (transferFault == 12) ipccId = 0x30002;
+    if (transferFault == 13) ipccId = QCOM_IPCC_NONE;
+    if (transferFault == 14) ipccCfg |= 1;
+    if (transferFault == 15) mailbox[16] = QCOM_QMP_MESSAGE;
+    if (transferFault == 17) { trace[1] = 3; return -4; }
+    if (transferFault == 18) return action(ctx, false) ? -5 : 0;
+    if (transferFault == 19) ++native_adsp_stats[2];
+    if (action(ctx, true)) { trace[1] = 7; return -5; }
     assert(ipccId == QCOM_IPCC_NONE);
     if (transferFault == 8) return -6;
     unmasked |= 2;
     if (transferFault != 9) routeErrorBits = 0;
     if (transferFault == 10) levelWord ^= 1;
+    trace[0] = 5;
+    trace[3] = 0x63;
     return 0;
 }
 int armcpu_nx_rsc_rearm(void (*cb)(void *), uint32_t count) {
@@ -369,7 +425,7 @@ void reset() {
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     lateCallback = nullptr;
     duringWait = nullptr;
-    gateLog[0] = ipccLog[0] = exitLog[0] = receiptLog[0] = 0;
+    gateLog[0] = ipccLog[0] = exitLog[0] = receiptLog[0] = routeLog[0] = 0;
     ipccId = QCOM_IPCC_NONE;
     ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
     cfgWrites = cfgFailure = 0;
@@ -415,6 +471,7 @@ void reset() {
     irqReads = changeAt = invalidAt = routeAt = 0;
     nxIpccPhase = nxIpccAcks = 0;
     nxIpccAopAcks = nxIpccEmpty = transfers = transferFault = 0;
+    maskedFlags = 0x65;
     nxIpccFault = 0;
     pdcMaps = pdcFail = pdcChange = 0;
     pdcVersion = 0x30200;
@@ -692,7 +749,78 @@ void pendingAop() {
     assert(nxFinalIrqs() && transfers==1 && ipccClears==1 && recvReads==3);
     assert(!writes && !kicks && !shutdowns && !masked && unmasked==7);
     assert(strstr(receiptLog,"rc=0 irq=3/3 empty=0 aop=4 id=ffffffff wrote=1"));
+    assert(strstr(routeLog,"phase=5 why=0 line=261 flags=63 masked=65 reads=3"));
     assert(strstr(gateLog,"first=2 id=0 flags=63/67/73 waits=6 last=0 id=0 flags=63/63/73 ack=3/4"));
+    prepare();
+    maskedFlags=0x61;
+    assert(nxFinalIrqs() && transfers==1 && ipccClears==1 && recvReads==3);
+    assert(strstr(routeLog,"phase=5 why=0 line=261 flags=63 masked=61 reads=3"));
+    assert(nxIpccAcks==4 && nxIpccAopAcks==4 && unmasked==7 && !writes && !kicks && !shutdowns);
+    // A stable deasserted sample has no authority without the same
+    // known ID on both sides of the ArmCpu recheck.
+    for (unsigned n=0; n<6; ++n) {
+        prepare();
+        maskedFlags=0x61;
+        if (n==0) ipccId=QCOM_IPCC_NONE;
+        if (n==1) ipccId=0x30000;
+        if (n==2) ipccId=0x30002;
+        if (n==3) ipccId=0x40002;
+        if (n==4) nxIpccEmpty=1;
+        if (n==5) ++native_adsp_stats[2];
+        assert(!nxFinalIrqs() && recvReads==unsigned(n<4) && !ipccClears && nxIpccAcks==3);
+        assert(unmasked==5 && !writes && !kicks && !shutdowns);
+        if (!n) assert(strstr(routeLog,"masked=61 reads=1"));
+    }
+    constexpr unsigned samples[]={0x61u, 0x65u};
+#ifdef NX_IPCC_PAIR
+    // Pre-mask 63/67/73, three AOP deliveries, inactive 261. Model both
+    // possible disabled levels. A stable level alone cannot pass the gate.
+    for (unsigned route : samples) {
+        GicModel::IpccCall gic;
+        for (unsigned n=0; n<=9; ++n) {
+            prepare();
+            gic.setup();
+            dist=&gic;
+            gic.hide=(route==0x61);
+            gic.rwp=5;
+            if (n==1) ipccId=QCOM_IPCC_NONE;
+            if (n==2) ipccId=0x30000;
+            if (n==3) transferFault=12;
+            if (n==4) { gic.phase=1; gic.fault=9; } // active after mask
+            if (n==5) { gic.phase=4; gic.fault=8; } // pending bit changed
+            if (n==6) { gic.phase=4; gic.fault=16; } // racing dispatch
+            if (n==7) { gic.phase=2; gic.fault=8; } // stuck after ACK
+            if (n==8) { gic.phase=3; gic.fault=8; } // reasserted after enable
+            if (n==9) ++queued;
+            assert(nxFinalIrqs()==(n==0) && transfers==1 && waits==6);
+            assert(ipccClears==unsigned(!n || n>=7) && !writes && !kicks && !shutdowns);
+            assert(nxIpccAcks==3+unsigned(!n || n==7 || n==8));
+            assert(unmasked==(n ? 5u : 7u));
+            assert(strstr(routeLog,n==4 ? "masked=0 reads=0" : (gic.hide ? "masked=61 " : "masked=65 ")));
+            if (n==4) assert(strstr(receiptLog,"rc=-4 irq=3/3 empty=0 aop=3 id=ffffffff wrote=0"));
+            if (n==1) assert(strstr(routeLog,"reads=1") && strstr(receiptLog,"id=ffffffff wrote=0"));
+            if (n==3) assert(strstr(routeLog,"reads=2") && strstr(receiptLog,"id=30002 wrote=0"));
+            if (!n) assert(strstr(gateLog,"flags=63/63/73 ack=3/4"));
+            dist=nullptr;
+        }
+    }
+    GicModel::IpccCall::current=nullptr;
+    GicModel::serviceStore=nullptr;
+#endif
+    for (unsigned route : samples) {
+        for (unsigned n=11; n<=19; ++n) {
+            prepare();
+            maskedFlags=route;
+            transferFault=n;
+            assert(!nxFinalIrqs() && transfers==1 && !ipccClears && unmasked==5);
+            assert(!writes && !kicks && !shutdowns && nxIpccAcks==3 && nxIpccAopAcks==3);
+            assert(recvReads==((n==11 || n==16) ? 0u : (n==12 || n==13) ? 2u : 1u));
+            if (n==11) {
+                assert(strstr(receiptLog,"rc=-4 irq=3/3 empty=0 aop=3 id=ffffffff wrote=0"));
+                assert(strstr(routeLog,"phase=2 why=2 line=261 flags=0 masked=0 reads=0"));
+            }
+        }
+    }
     // Give a delayed normal ISR priority, even on the last interval.
     prepare();
     duringWait=[] { if (waits==6) { ipccIrq(nullptr); routeErrorBits=0; } };
