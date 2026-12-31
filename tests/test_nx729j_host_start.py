@@ -54,6 +54,7 @@ class HostStart(unittest.TestCase):
             # subsequent failure paths. Use a fresh process for each.
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
                          "hid-outlets", "dpair-outlets", "pin-c-outlets",
+                         "hid-heat", "hid-sensor",
                          "dpair-utmi", "dpair-utmi-xo", "pin-c-utmi", "pin-c-utmi-xo",
                          "dpair-utmi-running", "dpair-utmi-running-xo", "dpair-utmi-change",
                          "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",

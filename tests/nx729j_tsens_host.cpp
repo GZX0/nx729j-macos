@@ -192,7 +192,42 @@ static void zones() {
     assert(nx_tsens_status(text,sizeof text)==-EIO && !*text && mapped==7 && !refs && !live);
 }
 
+static void portThermals() {
+    setup();
+    asleep=true;
+    assert(nx_usb_thermals()==-EBUSY && !mapped);
+    asleep=false;
+    overrideKey="thermal"; overrideValue="1";
+    assert(nx_usb_thermals()==-ENOTSUP && !mapped);
+    overrideKey=nullptr;
+    assert(!nx_usb_thermals() && mapped==63 && !refs && !live);
+    for (unsigned i=0;i<6;++i) {
+        setup(); fail=1u<<i;
+        assert(nx_usb_thermals()==-EIO && !refs && !live);
+        fail=0; shortMap=1u<<i;
+        assert(nx_usb_thermals()==-EIO && !refs && !live);
+    }
+    for (unsigned c=0;c<3;++c) for (unsigned n=0;n<nx_tsens::slots[c];++n) {
+        setup();
+        auto &slot=regs[c+3].words[40+n];
+        slot=word(849);
+        assert(!nx_usb_thermals());
+        slot=word(850);
+        assert(nx_usb_thermals()==1);
+        for (unsigned shift=18;shift<=20;++shift) {
+            slot=word(550)|(1u<<shift); assert(nx_usb_thermals()==1);
+        }
+        slot=~0u;
+        assert(nx_usb_thermals()==-EIO && !live && !refs);
+        slot=0;
+        assert(nx_usb_thermals()==-EIO);
+    }
+    setup();
+    regs[4].words[40]=word(900); fail=1;
+    assert(nx_usb_thermals()==1 && !live && !refs);
+}
 int main() {
+    portThermals();
     dpSwitch();
     zones();
     char text[512];

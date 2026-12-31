@@ -14,8 +14,33 @@ using Alt=nx_alt::Sample;
 using Pan=nx_alt::Subscription;
 enum Mode : unsigned { Dock=1, Source, Quiet, PinC, Companion };
 enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
-enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host };
+enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host, Heat, Sensor };
 enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
+
+// USB worker only, never under the SMMU, SPMI or battery locks. A
+// sampling failure stops polling for input but leaves ownership intact
+// for release reports, deconfiguration, slot removal and controller halt.
+struct Thermal {
+    uint64_t sampled=0;
+    bool valid=false;
+    Reason reason=Ok;
+    template<class ClockFn,class Read>
+    Reason check(ClockFn clock,Read read) {
+        if (reason!=Ok) return reason;
+        const uint64_t start=clock();
+        if (valid) {
+            if (start<sampled || start-sampled>=1500) return reason=Sensor;
+            if (start-sampled<1000) return Ok;
+        }
+        const int rc=read();
+        const uint64_t end=clock();
+        if (rc>0) return reason=Heat;
+        if (rc<0 || end<start || end-start>=100) return reason=Sensor;
+        sampled=start;
+        valid=true;
+        return Ok;
+    }
+};
 
 struct Watch {
     uint32_t root=0, first=0, rounds=0;

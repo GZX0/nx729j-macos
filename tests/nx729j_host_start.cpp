@@ -12,7 +12,10 @@ using M=HostWire;
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned) { return false; }
 extern "C" int nx_hid_watch_live(unsigned) { assert(false); return 0; }
 extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned) { assert(false); }
-extern "C" void nx_hid_watch_end(unsigned,bool) { assert(false); }
+extern "C" void nx_hid_watch_end(unsigned,bool,unsigned) { assert(false); }
+static int thermalResult;
+static unsigned trips;
+extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
@@ -640,7 +643,32 @@ static void monitorProbe(const char *arg) {
     assert(nx_aux_check_submit(generation)<0 && !pending);
 }
 
+static void guardTimes() {
+    using namespace nx_hid_watch;
+    for (unsigned test=0;test<7;++test) {
+        Thermal t;
+        uint64_t now=0;
+        unsigned calls=0;
+        auto clock=[&](){return now;};
+        auto sample=[&](){
+            if (++calls==1) return 0;
+            if (test==2) now+=100;
+            if (test==3) --now;
+            if (test==4) now+=99;
+            return test==0?1:test==1?-1:0;
+        };
+        assert(t.check(clock,sample)==Ok && calls==1);
+        now=999; assert(t.check(clock,sample)==Ok && calls==1);
+        now=test==5?1500:1000;
+        const auto expected=test==0?Heat:test==4 || test==6?Ok:Sensor;
+        assert(t.check(clock,sample)==expected && calls==(test==5?1u:2u));
+        if (test==6) { now=999; assert(t.check(clock,sample)==Sensor); }
+        else { now+=3000; assert(t.check(clock,sample)==(test==0?Heat:Sensor)); }
+        assert(calls==(test==5?1u:2u));
+    }
+}
 int main(int argc,char **argv) {
+    guardTimes();
     assert(argc==2);
     setup();
     assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
@@ -666,7 +694,9 @@ int main(int argc,char **argv) {
         }
         passive=true;
         assert(!nx_host_audit_submit(generation)); run();
-        assert(auditResult("audit=pass") && !M::writes);
+        assert(auditResult("audit=pass") && !M::writes && !trips);
+        if (!strcmp(argv[1],"hid-sensor")) thermalResult=-EIO;
+        if (!strcmp(argv[1],"hid-heat")) thermalResult=1;
         passive=false;
         assert(nx_hid_submit(generation)==-EALREADY);
         ++generation;
@@ -681,6 +711,12 @@ int main(int argc,char **argv) {
         assert(nx_hid_diag_text(line,sizeof line)>8 && strstr(line,"hid=done gen=3 ") &&
                strstr(line,"ports=0 powered=00000000 connected=00000000"));
         assert(reports(" hid=1 inputs=0 input_err=0 unresolved=0"));
+        assert(trips==1);
+        if (thermalResult) {
+            assert(!writes && !M::writes && !revoked && reports("host=retry") &&
+                   reports(thermalResult>0?"step=heat":"step=tsens") && reports("dma=0 pinned=0"));
+            return 0;
+        }
         if (flip) {
             assert(!writes && !M::writes && !revoked && reports("step=dock"));
         } else {

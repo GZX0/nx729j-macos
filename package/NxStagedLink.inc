@@ -268,13 +268,15 @@ extern "C" int nx_hid_watch_live(unsigned gen) {
     IOLockUnlock(lock);
     return result;
 }
-extern "C" void nx_hid_watch_end(unsigned gen,bool clean) {
+extern "C" void nx_hid_watch_end(unsigned gen,bool clean,unsigned reason) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
     if (nxHidWatch.root==gen && (nxHidWatch.running() || nxHidWatch.phase==nx_hid_watch::Armed)) {
         nxHidWatch.phase=nx_hid_watch::Closed;
-        nxHidWatch.reason=clean ? nx_hid_watch::Cancel : nx_hid_watch::Host;
+        const bool known=reason==nx_hid_watch::Cancel || reason==nx_hid_watch::Idle ||
+            reason==nx_hid_watch::Heat || reason==nx_hid_watch::Sensor;
+        nxHidWatch.reason=clean && known ? nx_hid_watch::Reason(reason) : nx_hid_watch::Host;
     }
     IOLockUnlock(lock);
 }

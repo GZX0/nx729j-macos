@@ -20,7 +20,8 @@
 #include "NxDpProbe.h"
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
 extern "C" int nx_hid_watch_live(unsigned);
-extern "C" void nx_hid_watch_end(unsigned,bool);
+extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
+extern "C" int nx_usb_thermals(void);
 extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned);
 
 extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,nx_ucsi::View *,uint64_t *);
@@ -146,6 +147,11 @@ class Machine final {
     nx_pipe::Failure pipeFault{};
     uint64_t hostSince=0, verified=0, vacant=0;
     bool watching=false, cancelled=false;
+    nx_hid_watch::Thermal thermal{};
+    nx_hid_watch::Reason stopReason=nx_hid_watch::Cancel;
+    nx_hid_watch::Reason temperature() {
+        return thermal.check([this]() {return nowMs();},nx_usb_thermals);
+    }
     unsigned previous=Idle;
     static constexpr uint64_t core=0xa600000;
     static bool held(void *p) {
@@ -501,7 +507,13 @@ public:
         else if (!s.vacant) s.vacant=now;
         const int rc=nx_hid_watch_live(s.gen);
         if (!rc) { s.invalid=true; return -1; }
-        if (rc==2 || (s.vacant && now-s.vacant>=30000)) { s.cancelled=true; return 2; }
+        const auto heat=s.temperature();
+        const bool empty=s.vacant && now-s.vacant>=30000;
+        if (heat!=nx_hid_watch::Ok || rc==2 || empty) {
+            s.stopReason=heat!=nx_hid_watch::Ok ? heat : rc==2 ? nx_hid_watch::Cancel : nx_hid_watch::Idle;
+            s.cancelled=true;
+            return 2;
+        }
         return 1;
     }
     bool more() {
@@ -644,6 +656,13 @@ public:
         report.step="maps";
         if (!open()) return false;
         owner=true;
+        if (!auditOnly || auxDrive) {
+            const auto heat=temperature();
+            if (heat!=nx_hid_watch::Ok) {
+                report.step=heat==nx_hid_watch::Heat?"heat":"tsens";
+                return false;
+            }
+        }
         report.step="rails";
         if (((auditOnly || super) && !active()) || !rails()) return false;
         powered=true;
@@ -745,7 +764,7 @@ public:
         const bool pass=s.auditOnly && s.inspect();
         const unsigned done=s.auxReport.dirty ? unsigned(Retained) :
                             s.auditOnly ? s.previous : unsigned(s.run());
-        if (s.watching) nx_hid_watch_end(s.gen,s.cancelled && s.report.halted && done==Enumerated);
+        if (s.watching) nx_hid_watch_end(s.gen,s.cancelled && s.report.halted && done==Enumerated,s.stopReason);
         if ((s.auditOnly && !s.auxReport.dirty) || done==Retryable) {
             s.owner=false;
             for (auto &w:s.pages) w.close();

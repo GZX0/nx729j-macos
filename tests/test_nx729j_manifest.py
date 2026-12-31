@@ -43,6 +43,7 @@ class Manifest(unittest.TestCase):
                        "nxsample_query", "nxsample", "_nx_trial_submit", "_nx_trial_text",
                        "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
+                       "_nx_usb_thermals",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",
                        "_nx_aux_check_submit", "_nx_aux_submit", "_nx_aux_text",
                        "nxdp_train", "nxdp_link", "_nx_rbr_submit", "_nx_rbr_text",

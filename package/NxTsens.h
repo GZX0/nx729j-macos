@@ -405,3 +405,22 @@ extern "C" int nx_tsens_status(char *text, unsigned size) {
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return snap.report(text, size);
 }
+
+// A bounded, private snapshot for the port worker. No polling outside
+// an explicit owner, no sysctl/cache mutation, no trip or cooling writes.
+// Return positive for an actual trip, negative for unavailable evidence.
+extern "C" int nx_usb_thermals() {
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    nx_tsens::Snapshot snap;
+    bool incomplete=false,trip=false;
+    for (unsigned c=0;c<THERMAL_CONTROLLERS;++c) {
+        if (!nx_ac_awake()) return -EBUSY;
+        snap.sample<nx_tsens::Region>(c);
+        if (!nx_ac_awake()) return -EBUSY;
+        if (snap.valid[c]!=nx_tsens::wanted[c]) incomplete=true;
+        if (snap.alarm[c]) trip=true;
+        for (unsigned i=0;i<nx_tsens::slots[c];++i)
+            if ((snap.valid[c]&(1u<<i)) && snap.zone[c][i]>=850) trip=true;
+    }
+    return trip ? 1 : incomplete ? -EIO : 0;
+}

@@ -814,7 +814,18 @@ static void registerConnector() {
                     pump(s);
                     assert(!nxHidQueued && !nxPortPending && nx_hid_watch_live(3)==2 &&
                            nx_ucsi_start(0)==3 && s.connectorPackets==sent0);
-                    nx_hid_watch_end(3,true);
+                    const auto active=nxHidWatch;
+                    for (unsigned reason=0;reason<14;++reason) {
+                        nxHidWatch=active;
+                        nx_hid_watch_end(4,true,reason);
+                        assert(nxHidWatch.running());
+                        nx_hid_watch_end(3,true,reason);
+                        const auto expect=reason==1 || reason==9 || reason==11 || reason==12 ? reason : 10;
+                        assert(nxHidWatch.phase==nx_hid_watch::Closed && nxHidWatch.reason==expect);
+                        nxHidWatch=active;
+                        nx_hid_watch_end(3,false,reason);
+                        assert(nxHidWatch.reason==nx_hid_watch::Host);
+                    }
                     break;
                 }
                 pump(s);
@@ -852,7 +863,7 @@ static void registerConnector() {
             }
             if (fault==17) {
                 assert(tick>200000 && s.gets>200 && !nx_hid_watch_submit(0) && nx_hid_watch_live(3)==2);
-                nx_hid_watch_end(3,true);
+                nx_hid_watch_end(3,true,nx_hid_watch::Cancel);
                 assert(!nx_hid_watch_live(3) && nx_hid_watch_text(line,sizeof line)>0 &&
                        strstr(line,"watch=closed") && strstr(line,"rounds=128"));
                 assert(!nx_ucsi_start(1));

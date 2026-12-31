@@ -63,6 +63,7 @@ bool check(HostDma &s, void *owner, bool (*held)(void *), bool (*halted)(void *)
             raw = obj.read_bytes()
             for marker in (b"_nx_host_submit\x00", b"_nx_host_text\x00", b"_nx_host_input\x00",
                            b"_nx_hid_watch_begin\x00", b"_nx_hid_watch_live\x00", b"_nx_hid_watch_end\x00",
+                           b"_nx_usb_thermals\x00",
                            b"_nx_ss_input\x00", b"_nx_ss_submit\x00", b"_nx_ss_check_submit\x00",
                            b"_nx_hid_watch_report\x00", b"_nx_dpair_input\x00", b"_nx_dpair_submit\x00", b"_nx_dpair_check_submit\x00",
                            b"_nx_screen_hid_submit\x00", b"_nx_screen_check_submit\x00",
