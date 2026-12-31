@@ -259,6 +259,9 @@ void wake(uint32_t bits) {
 // Linux qcom-pdc.c warns that changing the type can itself create an IRQ.
 static unsigned nxStagedState;
 static bool nxStagedClaim;
+// Latched by the single successful administrator claim, before launch.
+// Never inferred from boot arguments, the battery path or a cached read.
+static bool nxAdaptiveClaim;
 bool nxStagedBoot() { return __atomic_load_n(&nxStagedClaim, __ATOMIC_ACQUIRE); }
 void nxStagedResult(bool success) {
     if (!nxStagedBoot()) return;
@@ -1504,6 +1507,10 @@ static bool nxQmpIdle() {
     return r[13] == q.box_size && r[14] == q.box && r[q.box / 4] == 0;
 }
 
+// The worker records an AOP delivery watermark only for a completed 'on'
+// transaction. A retained Open channel alone does not qualify.
+static uint32_t nxLoadAopBase = UINT32_MAX;
+
 // One already completed load_state transaction. ID zero is the AOP
 // event; 0xffffffff means empty. Never infer the ID from GIC pending.
 // After transfer, ArmCpu excludes the ordinary ISR until the level has
@@ -1514,22 +1521,39 @@ struct NxAopReceipt {
     bool wrote = false;
     unsigned reads = 0;
     uint32_t route[5]{}; // ArmCpu check phase, reason, INTID, flags and stable masked value
+    int result = 1; // not attempted
+    unsigned aop = 0, empty = 0, post = 0;
+    bool counted = false;
+    bool sameHistory() const {
+        return __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE) == before &&
+               __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE) == before &&
+               uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)) == interrupts;
+    }
     bool owner() const {
         return nxStagedBoot() && nxIpccPrimed() && gIrq && nxIpccAttached &&
                nxWdogAttached && nxRscAttached && !nxVoteInFlight &&
                nxCompleted == StLoaded && native_adsp_stats[0] == StLoaded &&
                nxWatchdog.state() == nx_adsp::Watchdog::Attached && nx_touch_supply_ready() &&
                __atomic_load_n(&nxIpccPhase, __ATOMIC_ACQUIRE) == IpccLive &&
-               __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE) == before &&
-               __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE) == before &&
-               uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)) == interrupts &&
-               nxIpccExplicit();
+               sameHistory() && nxIpccExplicit();
+    }
+    bool stillDrained() const {
+        // In mode 2 an AOP can consume the posted QMP message without
+        // another interrupt. Require positive readback before the kick
+        // and a completed transaction (Sending -> Open, length zero).
+        // A masked pending bit alone never establishes either condition.
+        const bool polled = before == nxLoadAopBase && nxAdaptiveClaim &&
+                            gQmp.posted_bytes == QCOM_QMP_MESSAGE;
+        return (before > nxLoadAopBase || polled) && before == interrupts &&
+               !__atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE) &&
+               owner() && nxQmpIdle() && owner() &&
+               !__atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE) && sameHistory() && !nxBlocked();
     }
     bool peek() {
         if (wrote || !owner() || !nxQmpIdle() || !owner()) return false;
         id = rd(gIpcc, QCOM_IPCC_RECV_ID);
         ++reads;
-        return id == qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP) && owner();
+        return owner();
     }
     static int service(void *opaque, bool commit) {
         auto &r = *static_cast<NxAopReceipt *>(opaque);
@@ -1537,9 +1561,21 @@ struct NxAopReceipt {
         // AOP deliveries. Never treat a disappearing interrupt as an ACK.
         if (r.route[4] != 0x65u && (r.route[4] != 0x61u || r.interrupts != r.before ||
             __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE))) return -1;
-        if (!commit) return !r.reads && r.peek() ? 0 : -1;
-        if (r.reads != 1 || r.id != qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP) ||
-            !r.peek() || !r.owner() || !nxQmpIdle() || !r.owner()) return -1;
+        const uint32_t aop = qcom_ipcc_id(QCOM_IPCC_CLIENT_AOP, QCOM_IPCC_SIGNAL_GLINK_QMP);
+        if (!commit) {
+            if (r.reads || !r.peek()) return -1;
+            if (r.id == aop) return 0;
+            return r.route[4] == 0x61u && r.id == QCOM_IPCC_NONE && r.stillDrained() ? 0 : -1;
+        }
+        // A level can disappear on mask after the ISR has already
+        // drained the mailbox. Never turn NONE into a synthetic ACK.
+        // The next observation must agree across the full route check.
+        if (r.reads != 1) return -1;
+        if (r.id == QCOM_IPCC_NONE) {
+            return r.route[4] == 0x61u && r.stillDrained() && r.peek() &&
+                   r.id == QCOM_IPCC_NONE && r.stillDrained() ? 0 : -1;
+        }
+        if (r.id != aop || !r.peek() || r.id != aop || !nxQmpIdle() || !r.owner()) return -1;
         r.wrote = true;
         wr(gIpcc, QCOM_IPCC_RECV_CLEAR, r.id);
         if (!r.owner() || !nxQmpIdle() || !r.owner()) return -2;
@@ -1548,6 +1584,7 @@ struct NxAopReceipt {
         if (r.id != QCOM_IPCC_NONE || !r.owner()) return -3;
         __atomic_fetch_add(&nxIpccAopAcks, 1u, __ATOMIC_RELEASE);
         __atomic_fetch_add(&nxIpccAcks, 1u, __ATOMIC_RELEASE);
+        r.counted = true;
         return 0;
     }
 };
@@ -1572,26 +1609,95 @@ static int nxTryAopReceipt(NxAopReceipt &r) {
     // Do not read RECV_ID concurrently with the ISR. Only the masked
     // callback may inspect it, after the distributor has drained.
     if (!r.owner() || !nxQmpIdle()) return -15;
-    return armcpu_nx_ipcc_receipt(ipccIrq, NxAopReceipt::service, &r, &r.route);
+    const int rc = armcpu_nx_ipcc_receipt(ipccIrq, NxAopReceipt::service, &r, &r.route);
+    // Distinguish an absent load_state completion from a quiet poll
+    // with no later AOP delivery. Neither permits an empty receipt.
+    if (rc == -5 && r.route[4] == 0x61u && r.reads == 1 && !r.wrote && r.id == QCOM_IPCC_NONE) {
+        if (nxLoadAopBase == UINT32_MAX) return -17;
+        if (r.before == nxLoadAopBase && nxAdaptiveClaim && gQmp.posted_bytes != QCOM_QMP_MESSAGE) return -18;
+        if (r.before < nxLoadAopBase || (r.before == nxLoadAopBase && !nxAdaptiveClaim)) return -16;
+    }
+    return rc;
 }
-static bool nxServiceReceipt(uint32_t acks, uint32_t irqs) {
-    NxAopReceipt receipt{acks, irqs};
-    const int rc = nxTryAopReceipt(receipt);
+// The kernel ring can wrap before SSH reconnects. Keep the pre-transfer
+// counters distinct from changes observed through the final rescan. Only
+// the reader formats text, never the locked callback or the PAS path.
+static unsigned nxReceiptPublished;
+static struct {
+    NxAopReceipt receipt;
+    uint32_t base;
+    unsigned mode, posted, delta;
+    bool passed;
+} nxReceiptCache{};
+static bool nxFinishReceipt(const NxAopReceipt &r, bool passed) {
+    if (r.result > 0) return passed;
+    unsigned idle = 0;
+    if (!__atomic_compare_exchange_n(&nxReceiptPublished, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        if (passed) fail(StDoorbells, -EBUSY);
+        return false;
+    }
+    const unsigned delta =
+        (uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)) != r.interrupts ? 1u : 0u) |
+        (__atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE) != r.aop + unsigned(r.counted) ? 2u : 0u) |
+        (__atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE) != r.empty ? 4u : 0u);
+    if (passed && !r.wrote && delta) {
+        fail(StDoorbells, -EBUSY);
+        passed = false;
+    }
+    nxReceiptCache = {r, nxLoadAopBase, nxAdaptiveClaim ? 2u : 1u,
+                      unsigned(gQmp.posted_bytes == QCOM_QMP_MESSAGE), delta, passed};
+    __atomic_store_n(&nxReceiptPublished, 2u, __ATOMIC_RELEASE);
+    return passed;
+}
+static int nxLoadSummary(char *buf, size_t bytes) {
+    if (!buf || !bytes) return -EINVAL;
+    buf[0] = 0;
+    const unsigned state = __atomic_load_n(&nxReceiptPublished, __ATOMIC_ACQUIRE);
+    if (state == 1) return -EBUSY;
+    const auto &c = nxReceiptCache;
+    const auto &r = c.receipt;
+    const auto &route = r.route;
+    const int n = state == 2 ? snprintf(buf, bytes,
+        "load v=2 mode=%u receipt=%d phase=%u why=%u line=%u flags=%x masked=%x reads=%u wrote=%u"
+        " base=%u posted=%u irq=%u aop=%u empty=%u gate=%s post=%x delta=%x",
+        c.mode, r.result, route[0], route[1], route[2], route[3], route[4], r.reads, unsigned(r.wrote),
+        c.base, c.posted, r.interrupts, r.aop, r.empty, c.passed ? "pass" : "stop", r.post, c.delta) :
+        snprintf(buf, bytes, "load v=2 mode=%u receipt=none",
+                 nxStagedBoot() ? (nxAdaptiveClaim ? 2u : 1u) : 0u);
+    if (n <= 0 || size_t(n) >= bytes) {buf[0] = 0; return -EOVERFLOW;}
+    return n;
+}
+static bool nxServiceReceipt(NxAopReceipt &receipt, bool &drained) {
+    drained = false;
+    receipt.aop = __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE);
+    receipt.empty = __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE);
+    const int rc = receipt.result = nxTryAopReceipt(receipt);
     const auto &route = receipt.route;
+    IOLog("NXADSP load mode=%u base=%u posted=%u completed=%u\n",
+          nxAdaptiveClaim ? 2u : 1u, nxLoadAopBase, unsigned(gQmp.posted_bytes == QCOM_QMP_MESSAGE),
+          unsigned(nxLoadAopBase != UINT32_MAX));
     IOLog("NXADSP route phase=%u why=%u line=%u flags=%x masked=%x reads=%u\n",
           route[0], route[1], route[2], route[3], route[4], receipt.reads);
-    IOLog("NXADSP receipt rc=%d irq=%u/%u empty=%u aop=%u id=%x wrote=%u\n", rc, irqs,
+    IOLog("NXADSP receipt rc=%d irq=%u/%u empty=%u aop=%u id=%x wrote=%u\n", rc, receipt.interrupts,
           unsigned(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE)),
           __atomic_load_n(&nxIpccEmpty, __ATOMIC_ACQUIRE),
           __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE), receipt.id, unsigned(receipt.wrote));
-    return !rc && receipt.reads == 3 && receipt.wrote && receipt.id == QCOM_IPCC_NONE &&
-           route[0] == 5 && !route[1] && route[2] == 261 && route[3] == 0x63;
+    if (rc || receipt.id != QCOM_IPCC_NONE || route[0] != 5 || route[1] ||
+        route[2] != 261 || route[3] != 0x63) return false;
+    if (receipt.wrote) return receipt.reads == 3;
+    drained = receipt.reads == 2 && route[4] == 0x61u && receipt.stillDrained();
+    return drained;
+}
+static bool nxRecheckDrained(uint32_t acks, uint32_t irqs) {
+    return NxAopReceipt{acks, irqs}.stillDrained();
 }
 #endif
 
 int sendLoadState(bool enable = true) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    nxLoadAopBase = UINT32_MAX;
     if (!nxQmpIdle()) return QcomQmpBusy;
+    const uint32_t aopBase = __atomic_load_n(&nxIpccAopAcks, __ATOMIC_ACQUIRE);
 #endif
     const int sent = qcom_qmp_send(&gQmp, enable ? "{class: image, res: load_state, name: adsp, val: on}"
                                                 : "{class: image, res: load_state, name: adsp, val: off}");
@@ -1604,6 +1710,7 @@ int sendLoadState(bool enable = true) {
     if (waitUntil(1000, [] {return qcom_qmp_step(&gQmp) == QcomQmpOpen;})) {
 #if defined(NX729J_ADSP) && NX729J_ADSP
         if (!nxQmpIdle()) return QcomQmpBadDescriptor;
+        if (enable) nxLoadAopBase = aopBase;
 #endif
         return 0;
     }
@@ -1759,17 +1866,17 @@ bool nxCanLoad() {
 // before the IPCC handler has returned and the GIC has retired INTID261.
 // Prefer normal delivery. One persistent, inactive 261 may use the
 // narrowly scoped AOP receipt path. No vote or PAS call is retried.
-bool nxFinalIrqs() {
+static bool nxCheckFinalIrqs(NxAopReceipt &receipt) {
     NxIrqCheck first{};
     unsigned waits = 0;
-    const uint32_t before = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
-    const uint32_t interrupts = uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE));
+    const uint32_t before = receipt.before, interrupts = receipt.interrupts;
     uint32_t baseline = before;
-    bool pending = false, persistent = true, attempted = false;
+    bool pending = false, persistent = true, attempted = false, drained = false;
     for (;;) {
         NxIrqCheck check{};
         const uint32_t prior = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
         int rc = nxCheckIrqs(7, nullptr, 0, &check);
+        if (attempted) receipt.post = check.flags[1];
         if (!waits) first = check;
         if ((!rc || check.busy) && (!nxIpccExplicit() ||
             nxWatchdog.state() != nx_adsp::Watchdog::Attached ||
@@ -1790,17 +1897,30 @@ bool nxFinalIrqs() {
             rc = native_adsp_stats[1];
         } else if (persistent && nxStagedBoot() && waits == 6 && !attempted) {
             attempted = true;
-            if (nxServiceReceipt(before, interrupts)) {
+            if (nxServiceReceipt(receipt, drained)) {
                 if (!nxCanLoad()) return false;
+                // Allow any late dispatch to surface outside ArmCpu's
+                // registration lock. The loop still rescans all routes.
+                if (drained && nxAdaptiveClaim) {
+                    IOSleep(2);
+                    if (!nxCanLoad()) return false;
+                }
                 continue;
             }
         }
-        // Pending requires an ACK since the last pending sample. Active
-        // alone can be the tail of a previously acknowledged interrupt.
+        // Only the single rescan after two masked NONE samples may
+        // retire a stale level without another ACK. No counter may move
+        // on that path. A reasserted level still fails nxCheckIrqs.
         const uint32_t after = __atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE);
-        if (!rc && waits && (!after || (pending && after == baseline))) {
-            check.step = NxIrqCheck::NoAck;
-            rc = -EBUSY;
+        if (!rc && waits) {
+            bool settled = !pending || after != baseline;
+            if (drained)
+                settled = pending && prior == before && baseline == before && after == before &&
+                          nxRecheckDrained(before, interrupts);
+            if (!after || !settled) {
+                check.step = NxIrqCheck::NoAck;
+                rc = -EBUSY;
+            }
         }
         if (rc || waits)
             IOLog("NXADSP gate rc=%d first=%u id=%u flags=%x/%x/%x waits=%u last=%u id=%u flags=%x/%x/%x ack=%u/%u\n",
@@ -1810,9 +1930,18 @@ bool nxFinalIrqs() {
         if (rc) {fail(StDoorbells, rc); return false;}
         // Check SMEM again after the PDC mappings, even on the fast path.
         if (!nxCanLoad()) return false;
-        if (!nxIpccExplicit()) {fail(StDoorbells, -EBUSY); return false;}
+        if (!nxIpccExplicit() || (drained && !nxRecheckDrained(before, interrupts))) {
+            fail(StDoorbells, -EBUSY); return false;
+        }
         return true;
     }
+}
+
+bool nxFinalIrqs() {
+    NxAopReceipt receipt{__atomic_load_n(&nxIpccAcks, __ATOMIC_ACQUIRE),
+                         uint32_t(__atomic_load_n(&native_adsp_stats[2], __ATOMIC_ACQUIRE))};
+    const bool passed = nxCheckFinalIrqs(receipt);
+    return nxFinishReceipt(receipt, passed);
 }
 
 // Stop only authenticated images, in reverse order. Do not drop power
@@ -2337,6 +2466,9 @@ extern "C" int sheng_adsp_send(ShengAdspChannel *c, const void *data, uint32_t l
 extern "C" void sheng_battery_probe(void) __attribute__((weak_import));
 
 #if defined(NX729J_ADSP) && NX729J_ADSP
+extern "C" int nx_load_text(char *buf, size_t bytes) {
+    return nxLoadSummary(buf, bytes);
+}
 extern "C" uint64_t nx_battery_copy(nx_battery::Reading *out) {
     IOLock *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) { *out = {}; return nxBatteryClock(); }
@@ -2400,7 +2532,7 @@ extern "C" int nx_io_plan_text(char *buf, size_t bytes) {
     if (n<=0 || size_t(n)>=bytes) {buf[0]=0;return -EOVERFLOW;}
     size_t pos=size_t(n);
     if (p.check[nx_io::Plan::l15b]==nx_io::RailCheck::Alias) {
-        const int m=snprintf(buf+pos,bytes-pos," l15b_first=%s@%x",p.l15bFirst.label(),p.l15bFirst.offset);
+        const int m=p.l15bFirst.describe(buf+pos,bytes-pos,snprintf);
         if (m<=0 || size_t(m)>=bytes-pos) {buf[0]=0;return -EOVERFLOW;}
         pos+=size_t(m);
     }
@@ -2636,7 +2768,7 @@ extern "C" int nx_adsp_start(int request) {
         if (state) return int(state);
         return nx_pdc_enable(0)==2 && __atomic_load_n(&nxOnlineState, __ATOMIC_ACQUIRE)==4 ? 1 : 0;
     }
-    if (request!=1) return -EINVAL;
+    if (request!=1 && request!=2) return -EINVAL;
     if (state) return -EALREADY;
     NxAuditLease guard;
     if (!guard.acquired) return -EBUSY;
@@ -2649,6 +2781,7 @@ extern "C" int nx_adsp_start(int request) {
     if (!__atomic_compare_exchange_n(&nxOnlineState, &held, 2u, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return -EBUSY;
     __atomic_store_n(&nxStagedState, 2u, __ATOMIC_RELEASE);
+    nxAdaptiveClaim = request == 2;
     __atomic_store_n(&nxStagedClaim, true, __ATOMIC_RELEASE);
     const int rc = nxClaimAndLaunch(true);
     if (rc) nxStagedResult(false);

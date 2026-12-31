@@ -12,9 +12,9 @@ constexpr unsigned revision=nx_usb::sense_detail::revision, page=0x747;
 // BOOT.MXF.2.5.1@c60ac2f1 hw_module_type.h: FG=13, FG_BCL=18.
 // Only this legacy identity is eligible for monitor data.
 constexpr unsigned kind=0x0d12, enable=0x46, voltage=0x76, current=0x86;
-// NX729J 0c35cef, PM8550B 51/47, PPID 747. The DT identifies a BCL v5
-// here but the peripheral does not match FG_BCL. Limit this exact pair
-// to the static bcl_version_init fields. Never read control or samples.
+// PM8550B 51/47, PPID 747. The DT identifies a BCL v5 here but the
+// peripheral does not match FG_BCL. Only the full 7736e9d board signature
+// can qualify for reading MONITOR_EN. Never read samples on this path.
 constexpr unsigned boardMetadata=0x0902;
 constexpr int currentMa(uint8_t major,uint8_t code) {
     // Neither BCL node overrides the gain, uses CCM or selects QG 5A.
@@ -33,6 +33,11 @@ struct Snapshot {
     uint8_t v[2]={}, i[2]={};
     // Kept separate so diagnostics never imply a usable monitor.
     uint8_t idMajor=0, idMinor=0, param1=0, param2=0;
+    int8_t monitorEn=-1;
+    bool boardSignature() const {
+        return state==Identity && at==page && reg==4 && observed==boardMetadata &&
+               idMajor==4 && idMinor==2 && param1==0x47 && param2==0;
+    }
     bool hasVoltage() const { return major>=4 ? (cap&1u)!=0 : cap!=0; }
     bool validV() const {
         return state==On && hasVoltage() && v[0] && v[0]<0x7f && v[0]==v[1];
@@ -58,8 +63,11 @@ struct Snapshot {
         } else if (state==Identity && at==page && observed==boardMetadata && idMajor) {
             char params[6]="na";
             if (idMajor>=4) print(params,sizeof params,"%02x/%02x",unsigned(param1),unsigned(param2));
-            n=print(text,size,"BCL st=-5 page=%03x reg=04 observed=%04x rev=%02x/%02x param=%s applied=0",
-                    at,observed,unsigned(idMajor),unsigned(idMinor),params);
+            const char *monitor="";
+            if (boardSignature() && (monitorEn==0 || monitorEn==1))
+                monitor=monitorEn ? " monitor_en=1" : " monitor_en=0";
+            n=print(text,size,"BCL st=-5 page=%03x reg=04 observed=%04x rev=%02x/%02x param=%s%s applied=0",
+                    at,observed,unsigned(idMajor),unsigned(idMinor),params,monitor);
         } else if (state==Identity && at==page && observed) {
             n=print(text,size,"BCL st=-5 page=%03x reg=%02x observed=%04x applied=0",at,reg,observed);
         } else {
@@ -142,10 +150,26 @@ Snapshot sample(const br_arbiter &arb,Read read,Available available) {
             if (!stable(1,meta.idMajor,true) || !stable(0,meta.idMinor,true)) return error;
             const bool params=meta.idMajor>=4;
             if (params && (!stable(0x0e,meta.param1,true) || !stable(0x0f,meta.param2,true))) return error;
+            auto confirm=[&]() -> S {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                if (params && (!stable(0x0f,meta.param2,false) || !stable(0x0e,meta.param1,false))) return error;
+                if (!stable(0,meta.idMinor,false) || !stable(1,meta.idMajor,false) ||
+                    !get(1,4,again) || again!=type || !get(1,5,again) || again!=subtype ||
+                    !identity(0)) return error;
+                return finish(meta);
+            };
+            const S checked=confirm();
+            if (!checked.boardSignature()) return checked;
+            // Require the complete PMIC and peripheral signature around
+            // both reads and recheck APID uniqueness between them too.
+            uint8_t control=0;
+            if (!stable(enable,control,true)) return error;
+            const S between=finish(meta);
+            if (!between.boardSignature()) return between;
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            if (params && (!stable(0x0f,meta.param2,false) || !stable(0x0e,meta.param1,false))) return error;
-            if (!stable(0,meta.idMinor,false) || !stable(1,meta.idMajor,false) ||
-                !get(1,4,again) || again!=type || !get(1,5,again) || again!=subtype) return error;
+            if (!stable(enable,control,false)) return error;
+            meta.monitorEn=int8_t(control>>7);
+            return confirm();
         }
         if (!identity(0)) return error;
         return finish(meta);

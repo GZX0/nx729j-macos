@@ -74,6 +74,7 @@ HARDWARE_QUERIES = {
     "pdc-spi": "/usr/sbin/sysctl -n kern.nxpdc_spi",
     "pdc-enable": "/usr/sbin/sysctl -n kern.nxpdc_enable",
     "adsp-start": "/usr/sbin/sysctl -n kern.nxadsp_start",
+    "adsp-load": "/usr/sbin/sysctl -n kern.nxload",
     "glink-start": "/usr/sbin/sysctl -n kern.nxglink_start",
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
@@ -552,11 +553,12 @@ def _bcl_report(data):
     # board identity with version bytes, never voltage/current readings.
     board = re.fullmatch(
         rb"BCL st=-5 page=747 reg=04 observed=0902 rev=([0-9a-f]{2})/([0-9a-f]{2}) "
-        rb"param=(na|[0-9a-f]{2}/[0-9a-f]{2}) applied=0\n?", data)
+        rb"param=(na|[0-9a-f]{2}/[0-9a-f]{2})(?: monitor_en=([01]))? applied=0\n?", data)
     if board:
         major, minor = int(board[1], 16), int(board[2], 16)
         if (not major or 255 in (major, minor) or (major < 4) != (board[3] == b"na")
-                or b"ff" in board[3]):
+                or b"ff" in board[3]
+                or (board[4] is not None and (major, minor, board[3]) != (4, 2, b"47/00"))):
             raise ValueError(error)
         return data.removesuffix(b"\n").decode("ascii")
     mismatch = re.fullmatch(
@@ -1297,7 +1299,8 @@ def _io_preview(data):
         rb"io=preview vrm=([0-3][0-9a-f]) bcm=([0-7][0-9a-f]) xo=([01]) mx=" + corner +
         rb" cx=" + corner + rb" mmcx=" + b"/".join([corner]*4) +
         rb" baseline=unknown applied=0(?: vrm_check=([0-7]{6})"
-        rb"(?: l15b_first=((?:ldo|smp|bob)[a-z][1-9][0-9]?|cross|other)@([0-9a-f]))?)?", lines[0])
+        rb"(?: l15b_first=((?:ldo|smp|bob)[a-z][1-9][0-9]?|clka[1-46-8]|cross|other)@([0-9a-f])"
+        rb"(?: l15b_aux=(na|[0-9a-f:/-]{7,16}/(?:opaque|shared|equal|diff)))?)?)?", lines[0])
     if not header:
         raise ValueError(error)
     vrm, bcm = (int(header[i], 16) for i in (1, 2))
@@ -1310,6 +1313,33 @@ def _io_preview(data):
         if (checks[2] != ord("5") or header[11] == b"ldob15" or
                 (header[11] in rail_ids and checks[rail_ids.index(header[11])] == ord("0"))):
             raise ValueError(error)
+    aux = header[13]
+    if aux:
+        if header[11] == b"cross" or header[12] != b"0":
+            raise ValueError(error)
+        if aux != b"na":
+            entry = rb"(0|[1-9][0-9]{0,4}):([0-9a-f-])"
+            meta = re.fullmatch(entry + b"/" + entry + rb"/(opaque|shared|equal|diff)", aux)
+            if not meta:
+                raise ValueError(error)
+            a, b = int(meta[1]), int(meta[3])
+            if any(length > 65535 or (length < 4) != (kind == b"-")
+                   for length, kind in ((a, meta[2]), (b, meta[4]))):
+                raise ValueError(error)
+            # Only compare entire records up to eight bytes. Identical
+            # offsets in the same table do not need a byte comparison.
+            if min(a, b) < 4:
+                allowed = (b"opaque",)
+            elif a != b:
+                allowed = (b"diff",)
+            elif a > 8:
+                allowed = (b"opaque", b"shared") if meta[2] == meta[4] else (b"opaque",)
+            elif meta[2] != meta[4]:
+                allowed = (b"diff",)
+            else:
+                allowed = (b"diff", b"shared", b"equal")
+            if meta[5] not in allowed:
+                raise ValueError(error)
     labels = ("ok", "missing", "table", "route", "duplicate", "alias", "short", "kind")
     failures = []
     for i, rail in enumerate(("L1E", "L3E", "L15B", "L5B", "L3F", "L16B")):
@@ -1342,6 +1372,41 @@ def _io_preview(data):
     return b"\n".join(lines).decode("ascii") + "\nrail_checks " + suffix
 
 
+def _load_report(data):
+    """Validate the one-shot receipt cache. A receipt never implies DSP READY."""
+    error = "Unexpected ADSP load report. Raw output withheld."
+    if len(data) > 192:
+        raise ValueError(error)
+    if re.fullmatch(rb"load v=2 mode=[012] receipt=none\n?", data):
+        return data.removesuffix(b"\n").decode("ascii")
+    m = re.fullmatch(
+        rb"load v=2 mode=([12]) receipt=(0|-[1-9]|-1[0-8]) phase=([0-5]) why=([0-8])"
+        rb" line=(0|37|261|518) flags=([0-9a-f]|[1-7][0-9a-f]) masked=(0|61|65)"
+        rb" reads=([0-3]) wrote=([01]) base=([0-9]{1,10}) posted=([01])"
+        rb" irq=([0-9]{1,10}) aop=([0-9]{1,10}) empty=([0-9]{1,10})"
+        rb" gate=(pass|stop) post=([0-9a-f]|[1-7][0-9a-f]) delta=([0-7])\n?", data)
+    if not m:
+        raise ValueError(error)
+    mode, rc, phase, why, line, flags, masked, reads, wrote, base, posted, irq, aop, empty = (
+        int(v, 16 if i in (5, 6) else 10) for i, v in enumerate(m.groups()[:14]))
+    if m[15] == b"pass" and (rc or m[16] != b"63" or (not wrote and m[17] != b"0")):
+        raise ValueError(error)
+    if max(base, irq, aop, empty) > 0xffffffff or (wrote and reads < 2):
+        raise ValueError(error)
+    if rc == 0:
+        if (phase, why, line, flags) != (5, 0, 261, 0x63) or masked not in (0x61, 0x65) or not aop or not irq:
+            raise ValueError(error)
+        if masked == 0x61 and (irq != aop or empty):
+            raise ValueError(error)
+        if wrote:
+            if reads != 3:
+                raise ValueError(error)
+        elif (reads != 2 or masked != 0x61 or base > aop or
+              (base == aop and not (mode == 2 and posted))):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "snapshot":
@@ -1350,6 +1415,8 @@ def hardware_report(data, mode):
         return _io_preview(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "adsp-load":
+        return _load_report(data)
     if mode == "ipcc":
         if not re.fullmatch(rb"[0-3]\n?", data):
             raise ValueError("Unexpected IPCC claim state. Raw output withheld.")

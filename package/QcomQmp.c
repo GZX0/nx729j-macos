@@ -28,7 +28,7 @@ static void kick(QcomQmp *q) {barrier(); if (q->kick) q->kick(q->context);}
 
 void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void (*k)(void *), void *context)
 {
-    *q = (QcomQmp){ram, ram_bytes, 0, 0, QcomQmpIdle, k, context};
+    *q = (QcomQmp){ram, ram_bytes, 0, 0, QcomQmpIdle, k, context, 0};
 }
 
 int qcom_qmp_step(QcomQmp *q)
@@ -91,7 +91,7 @@ int qcom_qmp_send(QcomQmp *q, const char *text)
     r[q->box / 4] = QCOM_QMP_MESSAGE;
     /* As in qcom_aoss, drain the posted write through message RAM
      * before ringing IPCC. Only qcom_qmp_step decides completion. */
-    (void)r[q->box / 4];
+    q->posted_bytes = r[q->box / 4];
     kick(q);
     return q->state = QcomQmpSending;
 }

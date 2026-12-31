@@ -447,11 +447,13 @@ static void test_qmp(void)
     ram[12] = 0xffff;  /* our channel acked */
     CHECK(qcom_qmp_step(&q) == QcomQmpOpen);
     CHECK(qcom_qmp_send(&q, "{class: image, res: load_state, name: adsp, val: on}") == QcomQmpSending);
+    CHECK(q.posted_bytes == QCOM_QMP_MESSAGE);
     CHECK(ram[0x100 / 4] == QCOM_QMP_MESSAGE && !memcmp(&ram[0x104 / 4], "{class: image", 13) && qmp_kicks == 4);
     CHECK(qcom_qmp_send(&q, "again") == QcomQmpBusy);
     CHECK(qcom_qmp_step(&q) == QcomQmpSending);
     ram[0x100 / 4] = 0;  /* taken */
     CHECK(qcom_qmp_step(&q) == QcomQmpOpen);
+    CHECK(q.posted_bytes == QCOM_QMP_MESSAGE);
     char longer[200];
     memset(longer, 'a', sizeof longer - 1);
     longer[sizeof longer - 1] = 0;
@@ -462,6 +464,7 @@ static void test_qmp(void)
     /* Opened by an earlier boot stage: used as it is, no kick. */
     const unsigned before = qmp_kicks;
     qcom_qmp_init(&q, ram, sizeof ram, qmp_kick, 0);
+    CHECK(q.posted_bytes == 0);
     CHECK(qcom_qmp_step(&q) == QcomQmpOpen && qmp_kicks == before);
     /* A mailbox outside the RAM is refused. */
     ram[14] = 0x3f0;
