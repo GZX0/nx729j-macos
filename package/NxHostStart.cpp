@@ -56,6 +56,7 @@ struct Summary {
     nx_display_usb::Link link;
     bool super, qualified;
     nx_pipe::Signature ss;
+    detail::DisplayClock displayClock;
 };
 Summary history{};
 // Share the one worker and generation barrier. A completed audit consumes
@@ -263,7 +264,7 @@ class Machine final {
     bool clocks() {
         Report r{};
         auto fetch=[&](uint64_t pa,uint32_t &v){return readPhysical(pa,v);};
-        return detail::clocks(fetch,r)==0;
+        return detail::clocks(fetch,r,nullptr,report.displayClock.independent()?&report.displayClock:nullptr)==0;
     }
     bool dock() {
         nx_host_path::Evidence a{},b{};
@@ -392,7 +393,7 @@ public:
                 if (!clocks()) return false;
             } else if (!line()) return false;
         } else if (!(phyRegister(pa) || pa==core+0xc110 || pa==core+0xc200 ||
-                    (!super && pa==core+0xf8808) || (pa==core+0xf8810 && !word)) || !line()) return false;
+                    (!super && !report.displayClock.independent() && pa==core+0xf8808) || (pa==core+0xf8810 && !word)) || !line()) return false;
         *p=word;
         fence();
         return true;
@@ -418,7 +419,7 @@ public:
     bool phyHeld(uint64_t ticket) { return ticket==gen && domain.ready() && active(); }
     bool powerHeld(uint64_t ticket) { return ticket==gen && warm(); }
     bool hostHeld(dma::Window w,const dma::Config &c,dma::Reservation r) {
-        return host && domain.owns(w,c,r);
+        return host && (!report.displayClock.independent() || clocks()) && domain.owns(w,c,r);
     }
     bool lockStream() { return domain.lockStream(); }
     void unlockStream() { domain.unlockStream(); }
@@ -608,10 +609,15 @@ public:
         if (auxOnly) return displayProbe();
         report.step="handoff";
         hostphy::Transition<Machine> transition(*this,gen);
-        const auto pre=super ? transition.pipe(true) : transition.audit(sourcePort,screen);
+        const auto pre=super ? transition.pipe(true) : transition.audit(sourcePort,screen,screen);
+        report.displayClock=pre.display;
         report.phy=pre.stage; report.error=pre.error;
         report.reg=unsigned(pre.pa); report.last=pre.value;
         if (pre.error || pre.stage!=hostphy::Clocks || pre.touched || !halted(this) || !line()) return false;
+        if (!auditOnly && screen && !report.displayClock.agrees(auditHistory.displayClock)) {
+            report.step="clock-change";
+            return false;
+        }
         if (!super) return true;
         report.step="pipe";
         if (!pipeHeld()) return false;
@@ -632,8 +638,8 @@ public:
         if (!dock() || !rails() || !clocks()) return Stopped;
         report.step="phy";
         const auto phy=super ? hostphy::Transition<Machine>(*this,gen).pipe(false) :
-            dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid() :
-            pinC ? hostphy::Transition<Machine>(*this,gen).runScreenHid() :
+            dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid(report.displayClock) :
+            pinC ? hostphy::Transition<Machine>(*this,gen).runScreenHid(report.displayClock) :
             sourcePort && hidTrial ?
             hostphy::Transition<Machine>(*this,gen).runSourceHid() : hostphy::prepare(*this,gen);
         report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);

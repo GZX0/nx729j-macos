@@ -585,6 +585,13 @@ int main(int argc,char **argv) {
         }
         return 0;
     }
+    const bool utmi=strstr(argv[1],"-utmi")!=nullptr;
+    const bool changeRoute=utmi && strstr(argv[1],"change");
+    if (utmi) {
+        word(0x139068)=strstr(argv[1],"running")?1:0x80000000;
+        word(0x13906c)=strstr(argv[1],"xo")?2:0;
+        word(0xa6f8808)=13;
+    }
     if (!strncmp(argv[1],"dpair",5)) {
         generation=10; epoch=4150000;
         passive=idleDock=screenFixture=screenMode=true;
@@ -611,6 +618,7 @@ int main(int argc,char **argv) {
         passive=false;
         const bool outlets=!strcmp(argv[1],"dpair-outlets");
         assert(!(outlets?nx_hid_outlet_submit(generation):nx_dpair_submit(generation)));
+        if (changeRoute) word(0x13906c)=2;
         if (!strcmp(argv[1],"dpair-edge")) smCase=1;
         if (!strcmp(argv[1],"dpair-repeat")) smCase=2;
         if (!strcmp(argv[1],"dpair-vsafe0")) smCase=3;
@@ -622,7 +630,8 @@ int main(int argc,char **argv) {
         if (smCase>1) assert(smReads==(smCase==4?2u:4u));
         if (smCase==1) assert(smReads>10);
         assert(railTransfers>=70*3 && !(railTransfers%70));
-        if (outlets || !strcmp(argv[1],"dpair") || smCase==1) {
+        if (utmi) assert(word(0xa6f8808)==13);
+        if (outlets || !strcmp(argv[1],"dpair") || smCase==1 || (utmi && !changeRoute)) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
@@ -668,7 +677,7 @@ int main(int argc,char **argv) {
         if (!strcmp(argv[1],"pin-c-after")) changePan=true;
         reenter=true;
         run();
-        if (outlets || !strcmp(argv[1],"pin-c")) {
+        if (outlets || !strcmp(argv[1],"pin-c") || utmi) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
             assert(reports(" hid=1") && reports("result=1 "));
         } else {

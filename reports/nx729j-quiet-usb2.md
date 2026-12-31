@@ -15,6 +15,16 @@
 
 第二次电压低于 4.75 V。不能按 RDO 推算实测供电，不能依据手机输入电流推算下游键鼠耗电。当前系统的 `IOUSBHostDevice` 和 USB HID 数量仍为零。
 
+## 已继承的独立时钟
+
+SM8550 的 GCC 0x3906c 有两个合法的 PIPE 时钟来源。之前即使启动程序已将
+QSCRATCH_GENERAL_CFG 设为 0x0d，USB2 检查仍会要求来自组合 PHY 的 PIPE 运行，并重新切换时钟。
+现有一线通审计可辨认这种 USB2 状态。仅在 QSCRATCH 原本就是 0x0d、供电域和复位正常、
+PHY AUX 和 COM AUX 及其他所需分支就绪、两路参考时钟存在、19.2 MHz MOCK_UTMI 根及后分频均符合时接管。
+允许 PIPE 已关或选择 bi_tcxo 的状态，不申请 USB3 速率、不改变 PIPE 选择，也不重复切换 QSCRATCH。
+两轮交接、DMA 准备、PHY 初始化及控制器读写期间均核对已选择的路径。普通串口、USB3、DP 训练入口不复用此例外。
+缺失时钟且 QSCRATCH 仍为 0x04 时保持拒绝。当前手机没有这一版代码，尚未在真机取得这项交接证据。
+
 ## 独立线对
 
 USB-C 的 USB 2.0 D+、D− 与 DP 高速线对分开。主机可以在不获取 AUX、QMP 或 PIPE 的条件下使用独立 UTMI 时钟。与 Linux 的 `drivers/usb/dwc3/dwc3-qcom.c` 和 `drivers/soc/qcom/pmic_glink_altmode.c` 对照，显示通知不是持续的在线心跳。原先等待新 HPD 的方式可能使接好很久的显示器无法测试 USB 键鼠。

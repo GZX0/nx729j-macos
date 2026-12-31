@@ -20,6 +20,7 @@ struct Report {
     uint64_t pa=0;
     uint32_t value=0, writes=0;
     int repeater=0;
+    detail::DisplayClock display{};
     bool ready() const { return stage==Ready && !error; }
 };
 
@@ -36,7 +37,7 @@ class Transition {
     static constexpr uint64_t phy=0x088e3000, gcc=0x100000, bcr=gcc+0x12000;
     Bus &hw;
     bool auditOnly=false,sourceHid=false,screenHid=false,dataHid=false;
-    bool inheritedPipe=false;
+    bool inheritedPipe=false, allowIndependent=false;
     uint64_t generation, since=0, last=0;
     Report out{};
     nx_ucsi::View insertion{};
@@ -123,7 +124,7 @@ class Transition {
         // collapse, forced branch, vote or core BCR on a warm handoff.
         nx_usb::Report r{};
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
-        if (nx_usb::detail::clocks(load,r)) return fail(Power);
+        if (nx_usb::detail::clocks(load,r,nullptr,out.display.independent()?&out.display:nullptr)) return fail(Power);
         uint32_t m,u,div;
         if (!expect(gcc+0x3902c,1,0) || !read(gcc+0x39030,m)) return false;
         // gcc-sm8550.c, ftbl_gcc_usb30_prim_master_clk_src: GPLL0
@@ -149,8 +150,8 @@ class Transition {
     bool handoff() {
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
         nx_usb::detail::ClockFault first{};
-        const auto r=nx_usb::sample(load,auditOnly ? &first : nullptr);
-        if (auditOnly && r.state==nx_usb::ClocksUnavailable && first.pa) {
+        const auto r=nx_usb::sample(load,auditOnly ? &first : nullptr,allowIndependent?&out.display:nullptr);
+        if (auditOnly && (r.state==nx_usb::ClocksUnavailable || r.state==nx_usb::Unstable) && first.pa) {
             out.pa=first.pa; out.value=first.value;
             return fail(Power);
         }
@@ -160,7 +161,7 @@ class Transition {
         uint32_t hs;
         if (!expect(dwc+0x118,0xf3,0) || !expect(dwc+0x40c,UINT32_MAX,0) ||
             !expect(dwc+0x200,(1u<<31)|(1u<<17)|(1u<<4),0) ||
-            !expect(qs+8,UINT32_MAX,4) || !expect(qs+0x30,UINT32_MAX,0) ||
+            !expect(qs+8,UINT32_MAX,out.display.independent()?13:4) || !expect(qs+0x30,UINT32_MAX,0) ||
             !read(qs+0x10,hs) || (hs&~(1u<<28)) || !read(dwc+0x1a0,version))
             return fail(Busy);
         if (inheritedPipe && (((r.cap&3)!=1 && (r.cap&3)!=2) || !expect(dwc+0x2c0,0x80020000,0))) return fail(Busy);
@@ -210,8 +211,12 @@ class Transition {
         return expect(phy+0x54,0x7f,0x4b) && expect(phy+0x64,0x1d,0x14);
     }
     bool role() {
-        if (!expect(qs+8,UINT32_MAX,4)) return false;
-        if (inheritedPipe) {
+        if (!expect(qs+8,UINT32_MAX,out.display.independent()?13:4)) return false;
+        if (out.display.independent()) {
+            // The independent clock is already selected. Never gate
+            // that only live source or touch a DP-owned companion.
+            if (inheritedPipe || !allowIndependent || !clocks(false)) return false;
+        } else if (inheritedPipe) {
             // Retain the original PIPE. Never use UTMI fallback on loss of SS.
             if (!expect(dwc+0x2c0,0x80020000,0)) return false;
         } else {
@@ -271,8 +276,10 @@ public:
     Transition &operator=(const Transition &)=delete;
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
-    Report audit(bool sourceAudit=false,bool displayAudit=false) {
+    Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false) {
         if (out.stage!=Initial) { fail(Busy); return out; }
+        if (independent && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
+        allowIndependent=independent;
         auditOnly=true;
         since=last=hw.nowMs();
         out.stage=Connection;
@@ -289,14 +296,18 @@ public:
         inheritedPipe=true;
         return passive ? audit() : run();
     }
-    Report runScreenHid() {
+    Report runScreenHid(detail::DisplayClock prior={}) {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
         screenHid=true;
+        allowIndependent=prior.choice!=detail::DisplayClock::unknown;
+        out.display=prior;
         return run();
     }
-    Report runDataHid() {
+    Report runDataHid(detail::DisplayClock prior={}) {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
         dataHid=true;
+        allowIndependent=prior.choice!=detail::DisplayClock::unknown;
+        out.display=prior;
         return run();
     }
     Report runSourceHid() {

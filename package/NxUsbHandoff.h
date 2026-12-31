@@ -24,12 +24,28 @@ struct ClockFault {
         if (!pa) { pa=address; value=word; }
     }
 };
+// SM8550 GCC parent map 13 has exactly two valid PIPE parents, the
+// wrapper (0) and bi_tcxo (2). Linux dwc3-qcom selects the separate
+// UTMI path with QSCRATCH_GENERAL_CFG bits 0 and 3 set, bit 8 clear.
+// Do not select it here. This exception requires an *existing* UTMI
+// handoff, not just a powered dock or a four-lane DP notification.
+struct DisplayClock {
+    static constexpr uint64_t scratch=0x0a6f8808;
+    static constexpr uint32_t unknown=UINT32_MAX;
+    uint32_t choice=unknown;
+    bool independent() const {return choice!=unknown && choice!=0;}
+    bool agrees(const DisplayClock &prior) const {return choice!=unknown && choice==prior.choice;}
+    static bool eligible(const Report &r) {
+        return !r.reset && ((r.off==0xa80 && (r.pipe==3 || r.pipe==0x203)) ||
+                            (r.off==0xa00 && r.pipe==0x207));
+    }
+};
 // GCC offsets from gcc-sm8550.c and the pinned QcomDwc3. The first five
 // CLK_OFF bits use the same order as NxWcnSnapshot.h. Bits 5..7 are PHY
 // AUX, PHY COM AUX and PIPE. Bits 9:8 and 11:10 retain the two CFG_GDSCR
 // completion fields (USB30 and PHY). Only 2 means fully powered up.
 template<class Read>
-inline int32_t clocks(Read &read, Report &r, ClockFault *fault=nullptr) {
+inline int32_t clocks(Read &read, Report &r, ClockFault *fault=nullptr,DisplayClock *display=nullptr) {
     constexpr uint64_t gcc = 0x100000;
     constexpr uint32_t branches[] = {0x39018, 0x39088, 0x3908c, 0x39028, 0x39024,
                                      0x39060, 0x39064, 0x39068};
@@ -44,16 +60,22 @@ inline int32_t clocks(Read &read, Report &r, ClockFault *fault=nullptr) {
         r.reset |= (word & 1u) << i;
         if (fault && (word&1)) fault->note(gcc+resets[i],word);
     }
+    uint32_t pipeCb=0;
     for (unsigned i = 0; i < 8; ++i) {
         if (!read(gcc + branches[i], word)) return ReadFailed;
         r.off |= (word >> 31) << i;
         if (i >= 5) r.pipe |= (word & 1u) << (i - 5);
-        if (fault && ((word>>31) || (i>=5 && !(word&1)))) fault->note(gcc+branches[i],word);
+        if (i==7) pipeCb=word;
+        if (i!=7 && fault && ((word>>31) || (i>=5 && !(word&1)))) fault->note(gcc+branches[i],word);
     }
     if (!read(gcc + 0x3906c, word)) return ReadFailed;
     r.pipe |= (word & 3u) << 8; // [9:8] PIPE mux, [2:0] PHY branch enables
-    if (fault && (word&3)) fault->note(gcc+0x3906c,word);
-    if (r.off != 0xa00 || r.reset || r.pipe != 7) return ClocksUnavailable;
+    const bool special=display && DisplayClock::eligible(r);
+    if (!special) {
+        if (fault && ((pipeCb>>31) || !(pipeCb&1))) fault->note(gcc+0x39068,pipeCb);
+        if (fault && (word&3)) fault->note(gcc+0x3906c,word);
+        if (r.off != 0xa00 || r.reset || r.pipe != 7) return ClocksUnavailable;
+    }
     if (!read(0x1fd5108, word)) return ReadFailed;
     if (fault && (!(word&1) || word==UINT32_MAX)) fault->note(0x1fd5108,word);
     if (word == UINT32_MAX) return ClocksUnavailable;
@@ -62,6 +84,36 @@ inline int32_t clocks(Read &read, Report &r, ClockFault *fault=nullptr) {
     if (fault && (!(word&1) || word==UINT32_MAX)) fault->note(0x1fd5118,word);
     r.ref |= (word & 1u) << 1;
     if (word == UINT32_MAX || r.ref != 3) return ClocksUnavailable;
+    if (display) {
+        // All non-PIPE branches, resets, AUX, PHY, refs and power
+        // domains were verified before reading the accessible glue.
+        if (!read(DisplayClock::scratch,word)) return ReadFailed;
+        if (word!=13 && (special || word!=4)) {
+            if (fault) fault->note(DisplayClock::scratch,word);
+            return ClocksUnavailable;
+        }
+        const uint32_t route=word==13 ? r.pipe : 0;
+        if (route) {
+            // Require the Linux 19.2 MHz MOCK_UTMI reference and its
+            // pass-through postdivider before any DWC access. Reject a
+            // pending root update even on an otherwise halted device.
+            auto expect=[&](uint64_t pa,uint32_t mask,uint32_t bits) {
+                uint32_t v=UINT32_MAX;
+                if (read(pa,v) && v!=UINT32_MAX && (v&mask)==bits) return true;
+                if (fault) fault->note(pa,v);
+                return false;
+            };
+            if (!expect(gcc+0x39044,1,0) || !expect(gcc+0x3905c,15,0) ||
+                !expect(gcc+0x39048,0x371e,0) || !expect(gcc+0x39044,1,0) ||
+                !expect(gcc+0x3905c,15,0) || !expect(DisplayClock::scratch,UINT32_MAX,13))
+                return ClocksUnavailable;
+        }
+        if (display->choice!=DisplayClock::unknown && display->choice!=route) {
+            if (fault) fault->note(DisplayClock::scratch,word);
+            return Unstable;
+        }
+        display->choice=route;
+    }
     return 0;
 }
 
@@ -90,11 +142,11 @@ inline int32_t core(Read &read, Report &r) {
 // Require two complete clock checks before touching the controller, then
 // recheck around the second sample. No retries after a failed access.
 template<class Read>
-Report sample(Read read, detail::ClockFault *fault=nullptr) {
+Report sample(Read read, detail::ClockFault *fault=nullptr, detail::DisplayClock *display=nullptr) {
     Report r{};
     for (unsigned pass = 0; pass < 4; ++pass) {
         Report next{};
-        next.state = detail::clocks(read, next, fault);
+        next.state = detail::clocks(read, next, fault, display);
         if (next.state) return next;
         if (pass == 0 || pass == 3) continue;
         next.state = detail::core(read, next);
