@@ -396,6 +396,35 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdpair_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
             nx_dpair_check_action, "I", d_nx_dpair_check);
 SYSCTL_PROC(_kern, OID_AUTO, nxdpair_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
             nx_dpair_action, "I", d_nx_dpair);
+// Warm SuperSpeed only. No fallback to the separate USB2 path.
+static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2 || (arg2!=0 && arg2!=1)) return EINVAL;
+  if (!nx_ss_check_submit || !nx_ss_submit || !nx_host_audit_text ||
+      !nx_host_text) return ENOTSUP;
+  const int rc=arg2==0 ? nx_ss_check_submit((unsigned)value) : nx_ss_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static int nx_ss_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,0,req);
+}
+static int nx_ss_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,1,req);
+}
+static const char d_nx_ss_check[] BDE_DC = "NX729J check an inherited USB-only PIPE on a powered dock";
+static const char d_nx_ss[] BDE_DC = "NX729J one SuperSpeed hub descriptor probe after the PIPE check";
+SYSCTL_PROC(_kern, OID_AUTO, nxss_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_ss_check_action, "I", d_nx_ss_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxss_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_ss_action, "I", d_nx_ss);
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

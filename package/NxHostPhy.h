@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J warm USB2-only handoff. See SM8550 gcc, tcsrcc and sm8550.dtsi,
+// NX729J warm USB handoff. USB2 unless explicitly given a live PIPE. See SM8550 gcc, tcsrcc and sm8550.dtsi,
 // phy-snps-eusb2.c, dwc3 core.c (__dwc3_set_mode), dwc3-qcom.c and
 // UniXNU QcomDwc3.cpp. No VBUS, QMP, retimer, port power or DMA writes.
 #pragma once
 #include "NxUsbHandoff.h"
 #include "NxHostPath.h"
+#include "NxPipe.h"
 #include "NxOtgContact.h"
 #include "NxDisplayUsb.h"
 
@@ -35,6 +36,7 @@ class Transition {
     static constexpr uint64_t phy=0x088e3000, gcc=0x100000, bcr=gcc+0x12000;
     Bus &hw;
     bool auditOnly=false,sourceHid=false,screenHid=false,dataHid=false;
+    bool inheritedPipe=false;
     uint64_t generation, since=0, last=0;
     Report out{};
     nx_ucsi::View insertion{};
@@ -65,7 +67,10 @@ class Transition {
         // A dock may retain its pin D assignment with HDMI unplugged.
         // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if (dataHid) {
+        if (inheritedPipe) {
+            if (sourceHid || screenHid || dataHid || sourceAudit || displayAudit ||
+                !nx_pipe::contact(a,cc,b,last)) return fail(Stale);
+        } else if (dataHid) {
             if (auditOnly || sourceHid || screenHid || sourceAudit || displayAudit ||
                 !nx_display_usb::dataContact(a,cc,b,last)) return fail(Stale);
         } else if (screenHid) {
@@ -158,6 +163,7 @@ class Transition {
             !expect(qs+8,UINT32_MAX,4) || !expect(qs+0x30,UINT32_MAX,0) ||
             !read(qs+0x10,hs) || (hs&~(1u<<28)) || !read(dwc+0x1a0,version))
             return fail(Busy);
+        if (inheritedPipe && (((r.cap&3)!=1 && (r.cap&3)!=2) || !expect(dwc+0x2c0,0x80020000,0))) return fail(Busy);
         // DWC_usb31 revisions listed by Linux drivers/usb/dwc3/core.h.
         switch (version) {
             case 0x3131302a: case 0x3132302a: case 0x3136302a: case 0x3137302a:
@@ -204,14 +210,18 @@ class Transition {
         return expect(phy+0x54,0x7f,0x4b) && expect(phy+0x64,0x1d,0x14);
     }
     bool role() {
-        // High-speed only. The select-utmi handshake only changes the
-        // USB controller's local clock input, not QMP or its lane mux.
-        if (!expect(qs+8,UINT32_MAX,4) || !write(qs+8,0x100,0x100)) return false;
-        hw.delayUs(1000);
-        if (!write(qs+8,9,9)) return false;
-        hw.delayUs(1000);
-        if (!write(qs+8,0x100,0) || !write(qs+0x10,1u<<28,0) ||
-            !expect(qs+0x10,UINT32_MAX,0) || !contact()) return false;
+        if (!expect(qs+8,UINT32_MAX,4)) return false;
+        if (inheritedPipe) {
+            // Retain the original PIPE. Never use UTMI fallback on loss of SS.
+            if (!expect(dwc+0x2c0,0x80020000,0)) return false;
+        } else {
+            if (!write(qs+8,0x100,0x100)) return false;
+            hw.delayUs(1000);
+            if (!write(qs+8,9,9)) return false;
+            hw.delayUs(1000);
+            if (!write(qs+8,0x100,0)) return false;
+        }
+        if (!write(qs+0x10,1u<<28,0) || !expect(qs+0x10,UINT32_MAX,0) || !contact()) return false;
         out.stage=Role;
         if (!expect(dwc+0x110,0x3800,0x2000) || !expect(dwc+0x118,0xf3,0) ||
             !expect(dwc+0x704,0xc0000000,0) || !expect(dwc+0x70c,0x23c20000,0xc20000))
@@ -237,7 +247,8 @@ class Transition {
         return expect(dwc+0x200,0x140,0);
     }
     bool halted() {
-        if (!clocks(false) || !expect(qs+8,UINT32_MAX,13) ||
+        if (!clocks(false) || !expect(qs+8,UINT32_MAX,inheritedPipe?4:13) ||
+            (inheritedPipe && !expect(dwc+0x2c0,0x80020000,0)) ||
             !expect(qs+0x10,UINT32_MAX,0) || !expect(qs+0x30,UINT32_MAX,0) ||
             !expect(dwc+0x110,0x3800,0x1000) || !expect(dwc+0x118,0x33,1) ||
             !expect(dwc+0x200,0x80020150,0)) return false;
@@ -272,8 +283,12 @@ public:
         if (!clocks(true) || !contact(sourceAudit,displayAudit)) return out;
         return out;
     }
-    // Only a dedicated USB2 input owner can select this path. Its
-    // independent live power and DMA grants are checked on each access.
+    // The board provider continuously checks the warm, unmodified PHY.
+    Report pipe(bool passive) {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        inheritedPipe=true;
+        return passive ? audit() : run();
+    }
     Report runScreenHid() {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
         screenHid=true;

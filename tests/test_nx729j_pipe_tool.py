@@ -1,0 +1,86 @@
+"""Synthetic plain-dock records only. No hardware or actual sysctl."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SH = shutil.which("sh") or shutil.which("sh", path="C:/Program Files/Git/bin")
+NAME = "nx729j-pipe.sh"
+STUB = """
+test_uname() { echo Darwin; }
+test_id() { echo 0; }
+test_stat() { echo "$trust"; }
+test_sleep() { echo unexpected >> actions; exit 82; }
+test_sh() {
+    [ "$*" = "./nx729j-host.sh sample-input" ] || { echo unexpected >> actions; exit 82; }
+    echo measure >> actions
+    if [ -f measured ]; then cat second; else : > measured; cat first; fi
+}
+test_sysctl() {
+    case "$*" in
+        "-n kern.nxss_check"|"-n kern.nxss_start") echo 0 ;;
+        "-n kern.nxhost_audit") cat audit ;;
+        "-n kern.nxhost") cat result ;;
+        "-w kern.nxss_check=9") echo check >> actions ;;
+        "-w kern.nxss_start=10") echo start >> actions ;;
+        *) echo unexpected >> actions; exit 83 ;;
+    esac
+}
+"""
+FIRST = ("sample gen=9 input=5 status=402b0000 uv=4802000 ua=1044000 port_ms=90 input_ms=35 host_request=0\n"
+         "pd_cache=ready gen=9 rdo=1304b12c bc=2")
+SECOND = FIRST.replace("gen=9", "gen=10").replace("input=5", "input=6")
+AUDIT = ("audit=pipe gen=9 input=5 step=pipe rail=2 page=000 phy=3 err=0 reg=0a60c2c0 value=00000000 "
+         "writes=0 dma=0")
+RESULT = ("host=hub gen=10 step=hub input=6 rail=2 page=000 dma=2 pinned=1 phy=10 err=0 reg=0a600044 "
+          "value=00000001 writes=31 repeater=0 xhc=12 result=15 completions=7 halted=1 mbps=5000 config=3")
+
+
+@unittest.skipUnless(SH, "requires sh")
+class Pipe(unittest.TestCase):
+    def simulate(self, action="probe", first=FIRST, second=SECOND, audit=AUDIT, result=RESULT,
+                 trust="0:755", calls=4, success=False):
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as td:
+            src = (ROOT / "scripts" / NAME).read_text(encoding="ascii")
+            for binary in ("/usr/bin/uname", "/usr/bin/id", "/usr/bin/stat", "/usr/sbin/sysctl", "/bin/sleep", "/bin/sh"):
+                src = src.replace(binary, "test_"+Path(binary).name)
+            for n, s in [(NAME, STUB+src), ("nx729j-host.sh", "exit 76"), ("first", first), ("second", second),
+                         ("audit", audit), ("result", result)]:
+                (Path(td) / n).write_bytes((s+"\n").encode())
+            (Path(td) / "actions").touch()
+            p = subprocess.run([SH, NAME, action], text=True, capture_output=True, timeout=25,
+                               cwd=td, env=dict(os.environ, trust=trust))
+            self.assertEqual((Path(td)/"actions").read_text().splitlines(),
+                             ["measure", "check", "measure", "start"][:calls], p.stderr)
+            self.assertNotIn("private", p.stdout+p.stderr)
+            self.assertEqual(p.returncode==0, success, p.stderr)
+            if success:
+                self.assertEqual(p.stdout.splitlines(), [audit] if calls==2 else [audit, result])
+
+    def test_audit_and_probe(self):
+        self.simulate(action="audit", calls=2, success=True)
+        for speed in ("5000", "10000"):
+            self.simulate(success=True, result=RESULT.replace("5000", speed))
+
+    def test_untrusted_and_bad_source(self):
+        self.simulate(trust="0:775", calls=0)
+        self.simulate(action="force", calls=0)
+        for wrong in (FIRST.replace("402b", "406b"), FIRST.replace("4802000", "4749999"),
+                      FIRST.replace("4802000", "5250001"), FIRST.replace("ua=1", "ua=-1"),
+                      FIRST+"\nprivate", FIRST.replace("gen=9 rdo", "gen=8 rdo")):
+            self.simulate(first=wrong, calls=1)
+
+    def test_binding(self):
+        for wrong in ("pass", "blocked", "checked", "dpair"):
+            self.simulate(audit=AUDIT.replace("audit=pipe", "audit="+wrong), calls=2)
+        for wrong in (SECOND.replace("gen=10", "gen=11"), SECOND.replace("input=6", "input=5"),
+                      SECOND.replace("1304b12c", "1304b12d"), SECOND.replace("bc=2", "bc=0")):
+            self.simulate(second=wrong, calls=3)
+
+    def test_report(self):
+        for wrong in (RESULT.replace("mbps=5000", "mbps=480"), RESULT.replace("halted=1", "halted=0"),
+                      RESULT.replace("completions=7", "completions=5"), RESULT+" private"):
+            self.simulate(result=wrong)

@@ -7,12 +7,13 @@
 #pragma once
 #include "NxXhci.h"
 #include "NxHostPath.h"
+#include "NxPipe.h"
 #include "NxHidTransfer.h"
 #include "NxOtgContact.h"
 #include "NxDisplayUsb.h"
 
 namespace nx_usb::xhci {
-enum class Wiring { Routed, UtmiOnly };
+enum class Wiring { Routed, UtmiOnly, InheritedPipe };
 template<class Platform, class Mapper, class Mapping=dma::Stream<Mapper>> class BoardHost;
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
@@ -89,6 +90,10 @@ class Probe {
     // to it on a lost QMP lease, no configuration of the external hub.
     bool (*highSpeed)(Bus &)=nullptr;
     int (*keepInput)(Bus &,unsigned,unsigned,unsigned)=nullptr;
+    // No synthetic PAN for an ordinary USB-only connector. The board
+    // explicitly checks warm COM, PCS, PIPE and the physical orientation.
+    bool inheritedPipe=false;
+    unsigned maxUsb3Mbps=10000;
     bool privateVm=false, directAllowed=false;
     using Query=Area::Query;
 
@@ -208,7 +213,8 @@ class Probe {
             // reached U0. Never issue the USB2 PR or a USB3 warm reset.
             if ((s&0x1f2)!=2 || (s&((1u<<31)|(1u<<19)|prc))) return fail(Result::Port);
             speed=(s>>10)&15;
-            if (!(caps.speeds&(1u<<speed))) return fail(Result::Speed);
+            if (!(caps.speeds&(1u<<speed)) || !mbps(speed) || mbps(speed)>maxUsb3Mbps)
+                return fail(Result::Speed);
             ready=true;
             if ((s&csc) && !set(reg,(s&keep)|csc)) return false;
             return delay(10000) && health() && port(s);
@@ -563,6 +569,10 @@ class Probe {
         // merely a matching SID or the presence of plausible tables.
         if (highSpeed) {
             if (link!=Link::Usb2 || grant.check || route.mode!=nx_qmp::Mode::None) return false;
+        } else if (inheritedPipe) {
+            if (link!=Link::Usb3 || grant.check || inputRun || route.mode!=nx_qmp::Mode::None ||
+                !contact.valid || contact.generation!=plan.generation ||
+                (contact.status!=0x402b0000 && contact.status!=0x802b0000)) return false;
         } else if (!contact.matches(route) || route.data!=nx_qmp::Data::Host ||
                    (link==Link::Usb3 && !route.usb3())) return false;
         const bool translation=privateVm ?
@@ -793,7 +803,11 @@ class BoardHost {
         const auto status=b.port.status;
         // Never switch VBUS. Only the explicit input path can consume
         // independently verified, firmware-managed source power.
-        if (dataInput) {
+        const bool inherited=wiring==Wiring::InheritedPipe;
+        if (inherited) {
+            if (sourceInput || screenInput || dataInput || kind!=Link::Usb3 ||
+                !nx_pipe::contact(a,port,b,end)) return false;
+        } else if (dataInput) {
             if (sourceInput || screenInput || wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
                 !nx_display_usb::dataContact(a,port,b,end)) return false;
         } else if (screenInput) {
@@ -808,7 +822,7 @@ class BoardHost {
         const bool plain=!b.pan.notices;
         const auto route=dataInput ? nx_qmp::Route{} :
             nx_qmp::Route::select(b.alt,b.pan,b.port,b.pending,end);
-        if (!dataInput && (plain ? (kind!=Link::Usb2 || result.usb3 || route.consistent()) :
+        if (!dataInput && (plain ? ((!inherited && kind!=Link::Usb2) || result.usb3 || route.consistent()) :
             (!route.consistent() || route.source || route.data!=nx_qmp::Data::Host))) return false;
         // Opt in only under a board owner that keeps the UTMI clock
         // selected, locks the live connector and never touches QMP.
@@ -819,10 +833,12 @@ class BoardHost {
             began=start;
             insertion=b;
             lanes=route;
-            independent=plain || dedicated;
+            independent=(plain && !inherited) || dedicated;
             cc=port.contact();
             tune=port.repeater.tune;
-        } else if ((plain || dedicated)!=independent || !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
+        } else if (((plain && !inherited) || dedicated)!=independent ||
+                   (inherited && !nx_pipe::Signature::from(b).same(nx_pipe::Signature::from(insertion))) ||
+                   !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
                    port.raw.misc!=cc.misc || port.raw.sink!=cc.sink || port.src!=cc.src ||
                    !nx_display_usb::sameSm(port.raw.sm,cc.sm,screenInput || dataInput) ||
                    !(tune==port.repeater.tune) ||
@@ -852,6 +868,8 @@ class BoardHost {
         }
         if (now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
+        if (wiring==Wiring::InheritedPipe && !nx_pipe::port(insertion.alt,insertion.pan,insertion.port,now))
+            return false;
         if (sourceInput && (!nx_otg::settled(insertion.port,now) ||
             !nx_otg::quiet(insertion.alt,insertion.pan))) return false;
         if (screenInput && !nx_display_usb::pinC(insertion.alt,insertion.pan,insertion.port,now))
@@ -910,6 +928,13 @@ private:
         Probe<BoardHost> probe(*this,area,cfg,grant,cc,kind);
         probe.privateVm=bool(cfg.cbar&255u);
         if (independent) probe.highSpeed=usb2Held;
+        if (wiring==Wiring::InheritedPipe) {
+            uint32_t params=0;
+            if (!live() || !hw.readPhysical(core+0xc14c,params) || !live() ||
+                ((params&3)!=1 && (params&3)!=2)) return {};
+            probe.inheritedPipe=!insertion.pan.notices;
+            probe.maxUsb3Mbps=(params&3)==1?5000:10000;
+        }
         if (independent && pulse) probe.keepInput=heartbeat;
         probe.directAllowed=independent && sourceInput && !screenInput &&
                             kind==Link::Usb2 && wiring==Wiring::UtmiOnly;

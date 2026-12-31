@@ -25,6 +25,7 @@ extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned);
 extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,nx_ucsi::View *,uint64_t *);
 extern "C" bool nx_ucsi_connection(uint32_t *,uint32_t *);
 extern "C" uint32_t nx_host_input(uint32_t);
+extern "C" uint32_t nx_ss_input(uint32_t);
 extern "C" uint32_t nx_hid_input(uint32_t);
 extern "C" uint32_t nx_host_audit_input(uint32_t);
 extern "C" uint32_t nx_screen_audit_input(uint32_t);
@@ -52,6 +53,8 @@ struct Summary {
     unsigned elapsed, directKbps;
     bool hid, unresolved, observed, checked, dedicated;
     nx_display_usb::Link link;
+    bool super, qualified;
+    nx_pipe::Signature ss;
 };
 Summary history{};
 // Share the one worker and generation barrier. A completed audit consumes
@@ -85,7 +88,7 @@ struct Region {
 };
 
 class Machine final {
-    enum Index { Arb, Config, Obs, Pin, Gcc, Power, Reset, Ref, Core, Global, Scratch, Phy, Tx, Count };
+    enum Index { Arb, Config, Obs, Pin, Gcc, Power, Reset, Ref, Core, Global, Scratch, Phy, Tx, Combo, Count };
     Region pages[Count]{};
     br_arbiter arb{};
     sense_detail::Channel rep{}, cc{};
@@ -95,7 +98,10 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly;
+    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super;
+    bool monitoring=false;
+    unsigned maxMbps=0;
+    nx_pipe::Failure pipeFault{};
     uint64_t hostSince=0, verified=0, vacant=0;
     bool watching=false, cancelled=false;
     unsigned previous=Idle;
@@ -141,6 +147,7 @@ class Machine final {
             pages[Reset].open(0x110000,0x4000,!auditOnly) && pages[Ref].open(0x1fd4000,0x4000,false) &&
             (auditOnly || pages[Core].open(core,0x8000,true)) && pages[Global].open(core+0xc000,0x4000,!auditOnly) &&
             pages[Scratch].open(core+0xf8000,0x4000,!auditOnly) && (auditOnly || pages[Phy].open(0x88e0000,0x4000,true));
+        if (mapped && super) mapped=pages[Combo].open(nx_pipe::base,0x4000,false);
         return mapped;
     }
     bool paths() {
@@ -152,7 +159,7 @@ class Machine final {
             !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active()) ||
             (watching ? !nx_hid_watch_live(gen) :
-            (dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
+            (super ? nx_ss_input(gen) : dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
              hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
             invalid=true;
@@ -166,17 +173,37 @@ class Machine final {
     bool rails() {
         ObserverGuard guard;
         if (!guard.ready() || !paths()) return false;
-        const auto r=hostrails::inspect<true>(arb,[&](int apid,uint8_t reg,unsigned width,uint32_t *v) {
+        const auto read=[&](int apid,uint8_t reg,unsigned width,uint32_t *v) {
             if (invalid || !paths() || !guard.ready()) return 2;
             // The same EE0 extended-read primitive used by the PMIC clock.
             // No access to timekeeping cells or to the write channels.
             const int rc=bc_read(pages[Obs].va,&arb,apid,reg,width,v);
             if (!transaction(guard,rc)) return rc?rc:2;
             return 0;
-        });
+        };
+        const auto r=super?hostrails::inspect<true,true>(arb,read):hostrails::inspect<true>(arb,read);
         report.rails=r.state; report.page=r.page;
         if (!r.ready() || !paths() || invalid) { invalid=true; return false; }
         checked=nowMs();
+        return true;
+    }
+    // The QMP page is read-only even during a live SuperSpeed run.
+    // Check its clocks outside the SMMU lock and bracket every PHY
+    // operation. No fallback to UTMI after a failed grant.
+    bool pipeHeld() {
+        if (!super || invalid || !connector.valid || !held(this)) return false;
+        const int reverse=(connector.misc>>1)&1;
+        const auto read=[&](uint32_t pa,uint32_t &v) {
+            if (pa>=nx_pipe::base && pa<nx_pipe::base+0x2000 && !(pa&3)) {
+                v=pages[Combo].va[(pa-nx_pipe::base)/4]; return true;
+            }
+            return readPhysical(pa,v);
+        };
+        if (pin11()!=reverse || !nx_pipe::warm(read,bool(reverse),pipeFault) || pin11()!=reverse) {
+            invalid=true;
+            if (pipeFault.pa) {report.reg=pipeFault.pa;report.last=pipeFault.value;}
+            return false;
+        }
         return true;
     }
     bool warm() {
@@ -185,7 +212,7 @@ class Machine final {
         // Bound the inter-sample interval even if the thread slept during
         // a reset or while waiting for a port status change. Never vote or
         // retry a failed read. The final read must still cover all rails.
-        return now-checked<10 || (rails() && active());
+        return (now-checked<10 || (rails() && active())) && (!monitoring || pipeHeld());
     }
     int pin11() {
         return nx_dp_switch::orientation([&](unsigned off) -> uint32_t {
@@ -216,7 +243,14 @@ class Machine final {
         nx_port_live::Status port{};
         uint64_t t=0,u=0;
         if (!evidence(a,t) || !contact(port) || !evidence(b,u) || u<t || u-t>=500) return false;
-        if (screen) {
+        if (super) {
+            if (!nx_pipe::contact(a,port,b,u)) return false;
+            const auto sig=nx_pipe::Signature::from(b);
+            if ((connector.valid && (!sig.same(report.ss) || sig.sampled!=report.ss.sampled)) ||
+                (!auditOnly && (!sig.follows(auditHistory.ss,u) || auditHistory.misc!=port.raw.misc)))
+                return false;
+            report.ss=sig;
+        } else if (screen) {
             if (pinC || dataOnly) {
                 if (!(dataOnly ? nx_display_usb::dataContact(a,port,b,u) :
                                  nx_display_usb::inputContact(a,port,b,u))) return false;
@@ -283,6 +317,7 @@ public:
     bool evidence(nx_host_path::Evidence &v,uint64_t &now) {
         if (!active() || !nx_port_evidence(&v.alt,&v.pan,&v.port,&now) ||
             v.port.generation!=gen) return false;
+        if (super) return nx_pipe::port(v.alt,v.pan,v.port,now);
         if (dataOnly) return nx_display_usb::quietData(v.alt,v.pan,v.port,now);
         if (pinC) return nx_display_usb::pinC(v.alt,v.pan,v.port,now);
         if (screen) return auditOnly && nx_display_usb::port(v.alt,v.pan,v.port,now);
@@ -304,7 +339,7 @@ public:
             });
         },false);
         if (!active() || s.generation!=gen || !s.directionMatches()) return false;
-        if ((sourcePort || pinC || dataOnly) && connector.valid) {
+        if ((sourcePort || pinC || dataOnly || super) && connector.valid) {
             const auto c=s.contact();
             if (!c.valid || c.misc!=connector.misc || !nx_display_usb::sameSm(c.sm,connector.sm,screen) ||
                 c.src!=connector.src || c.sink!=connector.sink || c.status!=connector.status)
@@ -330,7 +365,7 @@ public:
                 if (!clocks()) return false;
             } else if (!line()) return false;
         } else if (!(phyRegister(pa) || pa==core+0xc110 || pa==core+0xc200 ||
-                    pa==core+0xf8808 || (pa==core+0xf8810 && !word)) || !line()) return false;
+                    (!super && pa==core+0xf8808) || (pa==core+0xf8810 && !word)) || !line()) return false;
         *p=word;
         fence();
         return true;
@@ -367,8 +402,15 @@ public:
                c.status==connector.status &&
                warm() && pin11()==int((c.misc>>1)&1);
     }
-    // No ownership of the shared USB3/DP lanes in this USB2 operation.
-    bool qmpHeld(uint64_t,const nx_qmp::Route &,xhci::Link) { return false; }
+    bool qmpHeld(uint64_t ticket,const nx_qmp::Route &r,xhci::Link link) {
+        if (!super || !monitoring || !host || ticket!=gen || link!=xhci::Link::Usb3 ||
+            !domain.ready() || !connector.valid || report.ss.gen!=gen) return false;
+        if (report.ss.notices) {
+            if (r.mode!=nx_qmp::Mode::Usb3 || r.data!=nx_qmp::Data::Host || r.source ||
+                r.event!=report.ss.serial || !connector.matches(r)) return false;
+        } else if (!(r==nx_qmp::Route{})) return false;
+        return warm();
+    }
     nx_usb_hid::Sink sink{};
     bool permit(uint32_t id,unsigned ma,bool selfPowered) {
         // Budget in USB2 units. Do not infer it from USBIN current.
@@ -410,10 +452,11 @@ public:
     }
     Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
-         hidTrial(hid && !passive),screen(display!=0),pinC(display==1 && hid),
-         dataOnly(display==2 && hid),previous(prior) {}
+         hidTrial(hid && !passive),screen(display==1 || display==2),pinC(display==1 && hid),
+         dataOnly(display==2 && hid),super(display==3),previous(prior) {}
     bool inspect() {
         report.generation=gen;
+        report.super=super;
         report.hid=hidTrial;
         report.pair=pair;
         if (sourcePort) report.otg="unknown";
@@ -426,15 +469,24 @@ public:
         if (!open()) return false;
         owner=true;
         report.step="rails";
-        if ((auditOnly && !active()) || !rails()) return false;
+        if (((auditOnly || super) && !active()) || !rails()) return false;
         powered=true;
         report.step="dock";
         if (!dock()) return false;
         report.step="handoff";
-        const auto pre=hostphy::Transition<Machine>(*this,gen).audit(sourcePort,screen);
+        hostphy::Transition<Machine> transition(*this,gen);
+        const auto pre=super ? transition.pipe(true) : transition.audit(sourcePort,screen);
         report.phy=pre.stage; report.error=pre.error;
         report.reg=unsigned(pre.pa); report.last=pre.value;
-        return !pre.error && pre.stage==hostphy::Clocks && !pre.touched && halted(this) && line();
+        if (pre.error || pre.stage!=hostphy::Clocks || pre.touched || !halted(this) || !line()) return false;
+        if (!super) return true;
+        report.step="pipe";
+        if (!pipeHeld()) return false;
+        uint32_t caps=0;
+        if (!readPhysical(core+0xc14c,caps) || ((caps&3)!=1 && (caps&3)!=2)) return false;
+        maxMbps=(caps&3)==2 ? 10000 : 5000;
+        monitoring=true;
+        return line() && pipeHeld();
     }
     State run() {
         if (auditOnly || (screen && !pinC && !dataOnly) || !inspect()) return Retryable;
@@ -446,12 +498,14 @@ public:
         report.step="power";
         if (!dock() || !rails() || !clocks()) return Stopped;
         report.step="phy";
-        const auto phy=dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid() :
+        const auto phy=super ? hostphy::Transition<Machine>(*this,gen).pipe(false) :
+            dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid() :
             pinC ? hostphy::Transition<Machine>(*this,gen).runScreenHid() :
             sourcePort && hidTrial ?
             hostphy::Transition<Machine>(*this,gen).runSourceHid() : hostphy::prepare(*this,gen);
         report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);
         report.last=phy.value; report.writes=phy.writes; report.repeater=phy.repeater;
+        if (pipeFault.pa) {report.reg=pipeFault.pa;report.last=pipeFault.value;}
         if (!phy.ready()) return phy.touched?Retained:Stopped;
         host=true;
         op=pages[Core].va[0]&255;
@@ -459,8 +513,8 @@ public:
         if (!halted(this) || !rails() || !dock()) return Retained;
         report.step="hub";
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
-                              domain.window(),domain.config(),xhci::Link::Usb2,
-                              xhci::Wiring::UtmiOnly);
+                              domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
+                              super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
         if (hidTrial) probe.onInput(heartbeat);
         hostSince=nowMs();
         const auto r=dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
@@ -486,7 +540,9 @@ public:
             report.config=r.directConfig;
             return Enumerated;
         }
-        if (r.result!=xhci::Result::Hub || r.linkMbps!=480 || !r.config.number) return Stopped;
+        if (r.result!=xhci::Result::Hub || !r.config.number ||
+            (super ? ((r.linkMbps!=5000 && r.linkMbps!=10000) || r.linkMbps>maxMbps || !pipeHeld()) :
+                     r.linkMbps!=480)) return Stopped;
         report.mbps=r.linkMbps;
         report.config=r.config.number;
         return Enumerated;
@@ -508,7 +564,8 @@ public:
             s.report.observed=pass && s.screen && !s.pinC && !s.dataOnly;
             s.report.checked=pass && s.pinC;
             auditHistory=s.report;
-            auditPassed=pass && !s.screen;
+            auditHistory.qualified=pass && s.super;
+            auditPassed=pass && !s.screen && !s.super;
             auditing=0;
         } else history=s.report;
         __atomic_store_n(&state,done,__ATOMIC_RELEASE);
@@ -520,23 +577,32 @@ public:
 } // namespace nx_usb::powered
 
 // 0 normal dock/OTG, 1 passive display or live Pin C, 2 independent
-// USB2 pair on an otherwise quiet display. Only named wrappers select.
+// USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
+// Only named wrappers select. A successful probe never changes the mux.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
-    const bool screen=display!=0,dataOnly=display==2;
-    if (display>2 || (dataOnly && !hid)) return -EINVAL;
+    const bool screen=display==1 || display==2,dataOnly=display==2,super=display==3;
+    if (display>3 || (dataOnly && !hid) || (super && hid)) return -EINVAL;
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
     // non-writing Pin C preflight. Only screen+hid (without audit) may
     // consume that result and a new measurement to begin a short trial.
     if ((audit && hid && !screen) || (screen && !audit && !hid)) return -EINVAL;
-    const unsigned token=dataOnly ? nx_dpair_input(gen) :
+    const unsigned token=super ? nx_ss_input(gen) : dataOnly ? nx_dpair_input(gen) :
         screen && hid ? nx_screen_hid_input(gen) :
         screen ? nx_screen_audit_input(gen) :
         audit ? nx_host_audit_input(gen) : hid ? nx_hid_input(gen) : nx_host_input(gen);
     if (!token) return -EAGAIN;
     uint32_t observed=0,word=0;
-    if ((audit || hid) && (!nx_ucsi_connection(&observed,&word) || observed!=gen)) return -EAGAIN;
+    if ((audit || hid || super) && (!nx_ucsi_connection(&observed,&word) || observed!=gen)) return -EAGAIN;
+    nx_pipe::Signature pipe{};
+    uint64_t pipeAt=0;
+    if (super) {
+        nx_host_path::Evidence e{};
+        if (!nx_port_evidence(&e.alt,&e.pan,&e.port,&pipeAt) || e.port.generation!=gen ||
+            e.port.status!=word || !nx_pipe::port(e.alt,e.pan,e.port,pipeAt)) return -EAGAIN;
+        pipe=nx_pipe::Signature::from(e);
+    }
     if (screen && word!=nx_display_usb::partner) return -EAGAIN;
     // Never spend the single HID launch on a pair that expired while
     // waiting for the next battery cycle. Obtain this immutable copy
@@ -560,6 +626,11 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation) {
         drop();
         return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
+    }
+    if (super && !audit && (!auditHistory.qualified || requested || !token ||
+        token-1!=auditHistory.pair || !pipe.follows(auditHistory.ss,pipeAt))) {
+        drop();
+        return -EAGAIN;
     }
     const bool qualifiedDisplay=dataOnly ? auditHistory.dedicated : auditHistory.checked;
     if (trial && (!qualifiedDisplay || !link.follows(auditHistory.link,at) ||
@@ -615,6 +686,8 @@ extern "C" int nx_dpair_submit(unsigned gen) { return nxHostQueue(gen,false,true
 extern "C" int nx_screen_audit_submit(unsigned gen) { return nxHostQueue(gen,true,false,1); }
 extern "C" int nx_screen_check_submit(unsigned gen) { return nxHostQueue(gen,true,true,1); }
 extern "C" int nx_screen_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true,1); }
+extern "C" int nx_ss_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,3);}
+extern "C" int nx_ss_submit(unsigned gen) {return nxHostQueue(gen,false,false,3);}
 extern "C" int nx_host_audit_submit(unsigned gen) { return nxHostQueue(gen,true); }
 extern "C" int nx_host_audit_text(char *out,size_t n) {
     using namespace nx_usb::powered;
@@ -627,7 +700,7 @@ extern "C" int nx_host_audit_text(char *out,size_t n) {
     if (active) return snprintf(out,n,"audit=running gen=%u",active);
     if (!r.generation) return snprintf(out,n,"audit=idle");
     return snprintf(out,n,"audit=%s gen=%u input=%u step=%s rail=%d page=%03x phy=%u err=%u "
-        "reg=%08x value=%08x writes=%u dma=%d%s%s",r.dedicated?"dpair":r.checked?"checked":r.observed?"observed":pass?"pass":"blocked",r.generation,r.pair,
+        "reg=%08x value=%08x writes=%u dma=%d%s%s",r.qualified?"pipe":r.dedicated?"dpair":r.checked?"checked":r.observed?"observed":pass?"pass":"blocked",r.generation,r.pair,
         r.step,r.rails,r.page,r.phy,r.error,r.reg,r.last,r.writes,r.dma,
         r.display?" display=":r.otg?" otg=":"",r.display?r.display:r.otg?r.otg:"");
 }

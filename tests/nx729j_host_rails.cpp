@@ -227,6 +227,54 @@ void limits() {
         else f.reject(Report::Type, ppid[4], 50);
     }
 }
+void comboRails() {
+    using namespace nx_usb::hostrails;
+    static_assert(pages[L3F]==0x5c3 && ComboCount==6 && Count==5);
+    Fixture f;
+    unsigned calls=0, fault=~0u, value=912, type=0xad, ready=0x80, enable=0x80;
+    auto check=[&]() {
+        calls=0;
+        return inspect<true,true>(f.arb,[&](int id,uint8_t off,unsigned n,uint32_t *v) {
+            ++calls;
+            if (calls==fault) return 2;
+            if (id==79) {
+                assert(calls>=36 && calls<=49);
+                if (off==4 && n==2) *v=4|(type<<8);
+                else if (off==8 && n==1) *v=ready;
+                else if (off==0x46 && n==1) *v=enable;
+                else if (off==0x40 && n==4) *v=value|(value<<16);
+                else assert(false);
+            } else {
+                unsigned i=0;
+                while (i<5 && f.apid[i]!=id) ++i;
+                assert(i<5 && off+n<=sizeof f.regs[i]);
+                *v=0;
+                for (unsigned k=0;k<n;++k) *v|=uint32_t(f.regs[i][off+k])<<(8*k);
+            }
+            return 0;
+        });
+    };
+    auto absent=check();
+    assert(absent.state==Report::Channel && absent.page==0x5c3 && !calls && f.run().ready());
+    f.map(79)=0x1000000|(0x5c3u<<8); f.cnfg[79]=0;
+    auto result=check();
+    assert(result.ready() && calls==84 && result.rail[L3F].applied==912 && f.run().ready());
+    for (fault=1;fault<=84;++fault) {
+        auto r=check();
+        assert(r.state==Report::ReadError && r.page && calls==fault);
+        if (fault>=36 && fault<=49) assert(r.page==0x5c3);
+    }
+    for (value=850;value<930;++value)
+        assert(check().ready()==(value>=880 && value<=912 && !(value&7)));
+    value=896;
+    type=0xae; assert(check().state==Report::Type);
+    type=0xad; ready=0xa0; assert(check().state==Report::NotReady);
+    ready=0x80; enable=0; assert(check().state==Report::NotReady);
+    assert(f.run().ready());
+    enable=0x80;
+    f.map(99)=f.map(79); f.cnfg[99]=0;
+    assert(check().state==Report::Channel && !calls && f.run().ready());
+}
 } // namespace
 
-int main() { routing(); integrity(); grouped(); limits(); }
+int main() { routing(); integrity(); grouped(); limits(); comboRails(); }

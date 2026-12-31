@@ -1203,7 +1203,7 @@ if MACOS:
                          'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
-    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h',
+    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h',
                                         'NxHostRails.h', 'BoardClock.h', 'BootResetCore.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',
                                         'NxHubHid.h', 'NxHidContexts.h', 'NxHidTransfer.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',

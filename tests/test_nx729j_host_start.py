@@ -49,6 +49,8 @@ class HostStart(unittest.TestCase):
                          "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",
                          "dpair", "dpair-pd", "dpair-event", "dpair-old", "dpair-flip", "dpair-after",
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",
+                         "ss-refuse", "ss-5", "ss-10", "ss-reverse", "ss-drop", "ss-mismatch",
+                         "ss-descriptor", "ss-speed", "ss-cap",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)

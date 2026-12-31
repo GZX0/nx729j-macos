@@ -728,6 +728,27 @@ extern "C" uint32_t nx_hid_input(uint32_t generation) {
     IOLockUnlock(lock);
     return result;
 }
+// Plain powered dock, no display assignment. This token does not imply
+// running QMP hardware. The owner must independently establish it.
+extern "C" uint32_t nx_ss_input(uint32_t generation) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool ready=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        !nxHidQueued && !nxHidWatch.running() && nxHidWatch.phase!=nx_hid_watch::Armed &&
+        p.generation==generation && nx_pipe::port(nxAltReading,nxPanView,p,now) &&
+        b.publishable() && b.usb==1 && b.completedMs && b.completedMs<=p.sampled &&
+        p.sampled-b.completedMs<5000 && b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+        i.fresh(now) && !i.error && i.sampled>p.sampled && i.ua>=0 && i.ua<INT32_MAX &&
+        i.uv>=4750000 && i.uv<=5250000;
+    const uint32_t result=ready?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
+}
 // Passive audit only. A powered dock measured at 8502000 uV may be
 // inspected, but remains ineligible for the live host operation.
 extern "C" uint32_t nx_host_audit_input(uint32_t generation) {

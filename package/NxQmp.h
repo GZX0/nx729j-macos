@@ -213,3 +213,29 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     return out;
 }
 } // namespace nx_qmp
+
+// Admission to the read-only PIPE check. This is not a hardware grant.
+namespace nx_pipe {
+using Pan=nx_alt::Subscription;
+inline bool port(const nx_alt::Sample &a,const Pan::View &pan,
+                 const nx_ucsi::View &p,uint64_t now) {
+    const auto &e=p.events;
+    const auto &d=p.contract;
+    if (!p.fresh(now) || !p.sampled || p.version!=0x110 || p.error ||
+        (p.status!=0x402b0000 && p.status!=0x802b0000) ||
+        p.trace.cci!=0x20000000 || !e.basic || !e.enabled || e.connectors!=1 ||
+        !e.capGen || e.capGen>=p.generation || e.lastGen>=p.generation ||
+        e.indications!=e.confirmed || e.indications==UINT32_MAX ||
+        (e.indications && (!e.lastGen || (e.lastStatus&0xffff8000u)!=p.status)) ||
+        (!e.indications && (e.lastGen || e.lastStatus)) ||
+        d.generation!=p.generation || !((d.rdo>>28)&7) || d.rdo==UINT32_MAX || d.bc>3 ||
+        pan.state!=Pan::Listening || pan.waiting || pan.error ||
+        pan.notices!=pan.confirmed || pan.notices==UINT32_MAX) return false;
+    if (!pan.notices) return a.listening && !a.events && !a.received && !a.irqChain && !a.irqSince &&
+        a.problem==nx_alt::Sample::None && a.orientation==2 && !a.mux && !a.svid && !a.pin && !a.hpd && !a.irq;
+    const auto r=nx_qmp::Route::select(a,pan,p,false,now);
+    return r.mode==nx_qmp::Mode::Usb3 && r.data==nx_qmp::Data::Host &&
+           !r.source && !a.irqChain && !a.irqSince;
+}
+
+} // namespace nx_pipe

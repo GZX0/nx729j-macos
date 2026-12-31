@@ -605,8 +605,31 @@ static void registerConnector() {
             s.property(1,4802000,true); pump(s);
             s.property(3,1044000,true); pump(s);
             const auto sent0=s.connectorPackets;
+            assert(nx_ss_input(3)==1 && !nx_ss_input(2) && !nx_ss_input(0));
+            const auto inserted=nxPortView;
+            const auto pair=nxInputView;
+            const auto alt=nxAltReading;
+            const auto pan=nxPanView;
+            auto denyPipe=[&]() {
+                assert(!nx_ss_input(3) && !guard.held && s.connectorPackets==sent0);
+                nxPortView=inserted; nxInputView=pair; nxAltReading=alt; nxPanView=pan;
+            };
+            nxPortView.events.indications++; denyPipe();
+            nxPortView.contract.rdo=0; denyPipe();
+            nxPortView.status=0x406b0000; denyPipe();
+            nxPortView.events.lastGen=3; denyPipe();
+            nxPortView.contract.generation=2; denyPipe();
+            nxInputView.uv=4749999; denyPipe();
+            nxInputView.uv=5250001; denyPipe();
+            nxInputView.ua=-1; denyPipe();
+            nxInputView.sampled=nxPortView.sampled; denyPipe();
+            nxAltReading.orientation=0; denyPipe();
+            nxPanView.notices=nxPanView.confirmed=1; denyPipe();
+            nxPanView.waiting=true; denyPipe();
+            nxPortView.trace.cci|=2; denyPipe();
+            nxAltReading.problem=nx_alt::Sample::Change; denyPipe();
             assert(nx_hid_watch_submit(1)==-EINVAL && nx_hid_watch_submit(4)<0);
-            assert(!nx_hid_watch_submit(3) && nx_hid_watch_submit(3)<0);
+            assert(!nx_hid_watch_submit(3) && nx_hid_watch_submit(3)<0 && !nx_ss_input(3));
             assert(!nx_hid_watch_begin(2,1,1) && !nx_hid_watch_begin(3,2,1) &&
                    !nx_hid_watch_begin(3,1,2) && !nx_hid_watch_live(3));
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=armed root=3"));

@@ -24,7 +24,7 @@ extern "C" int nx_screen_check_submit(unsigned);
 extern "C" int nx_screen_hid_submit(unsigned);
 static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
 extern "C" int nx_host_audit_text(char *,size_t);
-static bool passive, highVoltage;
+static bool passive, highVoltage, superFixture, losePipe;
 static unsigned flipAfter;
 static bool auditResult(const char *s) {
     char out[256];
@@ -96,13 +96,13 @@ struct IOMemoryMap {
     unsigned getLength() { return length; }
     void release() { assert(owned && !M::locked && !M::writes); owned=false; ++closed; }
 };
-static uint32_t regions[13][0x8000/4];
+static uint32_t regions[14][0x8000/4];
 static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
-    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000};
+    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000};
 static constexpr unsigned sizes[]={0x4000,0x8000,0x8000,0x4000,0x4000,0x4000,0x4000,
-                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000};
+                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000,0x4000};
 static uint32_t &word(unsigned pa) {
-    for (unsigned i=0;i<13;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
+    for (unsigned i=0;i<14;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
     assert(false); return regions[0][0];
 }
 struct IODeviceMemory {
@@ -116,15 +116,16 @@ struct IODeviceMemory {
             assert(nx_host_submit(generation)==(highVoltage?-EAGAIN:-EBUSY) &&
                    reports(passive?"host=busy":"host=running"));
         }
-        for (unsigned i=0;i<13;++i) if (base==bases[i]) {
+        for (unsigned i=0;i<14;++i) if (base==bases[i]) {
             assert(n==sizes[i]); dev.index=i; return &dev;
         }
         assert(false); return nullptr;
     }
     IOMemoryMap *map(unsigned mode) {
-        static IOMemoryMap pages[13];
+        static IOMemoryMap pages[14];
         assert(!passive || (index!=4 && index!=9 && index!=12));
-        const bool ro=passive ? index!=2 : index==0 || index==1 || index==3 || index==5 || index==6 || index==8;
+        const bool ro=passive ? index!=2 : index==0 || index==1 || index==3 || index==5 || index==6 || index==8 || index==13;
+        assert(index!=13 || superFixture);
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
         pages[index]={regions[index],sizes[index],true};
@@ -134,7 +135,7 @@ struct IODeviceMemory {
     void release() {}
 };
 
-static uint8_t bytes[8][256];
+static uint8_t bytes[9][256];
 static unsigned smCase,smReads,railTransfers;
 static void railCmd(volatile uint32_t *channel,uint32_t cmd) {
     assert(!M::locked && (cmd>>27)==BR_OP_EXT_READL);
@@ -143,7 +144,7 @@ static void railCmd(volatile uint32_t *channel,uint32_t cmd) {
     const auto apid=offset/(BR_OBS_APID_STRIDE/4);
     const uint8_t reg=(cmd>>4)&255;
     const unsigned width=(cmd&7)+1;
-    assert(apid>=3 && apid<8 && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
+    assert(apid>=3 && apid<(superFixture?9:8) && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
     assert((reg==4 && width==2) || (reg==0x40 && width==4) ||
            ((reg==8 || reg==0x46) && width==1));
     uint32_t value=0;
@@ -210,6 +211,7 @@ static void xhcWrite(uint64_t pa,uint32_t v) {
     memcpy(regions[9],controller->regs,sizeof controller->regs);
     // The link changes after the final descriptor, before revalidation.
     if (raiseHpd && controller->bells==7) hpd=true;
+    if (losePipe && controller->bells==3) word(0x88e9c14)=64;
 }
 
 uint32_t nx_usb::ObserverGuard::state=0;
@@ -238,6 +240,12 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         port->events.capGen=2;
         port->contract={generation,0x1304b12c+unsigned(changeContract),2};
         if (screenMode) port->events.lastGen=7;
+    }
+    if (superFixture) {
+        port->trace.cci=0x20000000;
+        port->events={true,true,1,2,2,0x402b0a44,3};
+        port->events.capGen=2;
+        port->contract={generation,0x1304b12c+unsigned(changeContract),2};
     }
     if (negotiated==nx_otg::sourceWord) {
         port->events={true,true,1,9,9,0x403d5804,generation-1};
@@ -271,6 +279,7 @@ extern "C" uint32_t nx_screen_hid_input(uint32_t g) {
     return screenFixture && !withdrawn && hpd && !missingAck ? nx_host_input(g) : 0;
 }
 extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
+extern "C" uint32_t nx_ss_input(uint32_t g) {return superFixture ? nx_host_input(g) : 0;}
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {
@@ -280,10 +289,10 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t
 static void setup() {
     M::reset();
     regions[0][0]=0x70000001; regions[0][1]=768;
-    const unsigned ppid[]={0x701,0x72b,0x7fd,0x6aa,0x1cf,0x4c1,0x4c3,0x1c5};
-    const unsigned type[]={0x5147,0x02ae,0x0b0e,0x1c11,0x04ae,0x04ad,0x04ad,0x04b3};
-    const unsigned mv[]={0,0,0,1856,1800,896,1200,3104};
-    for (unsigned i=0;i<8;++i) {
+    const unsigned ppid[]={0x701,0x72b,0x7fd,0x6aa,0x1cf,0x4c1,0x4c3,0x1c5,0x5c3};
+    const unsigned type[]={0x5147,0x02ae,0x0b0e,0x1c11,0x04ae,0x04ad,0x04ad,0x04b3,0x04ad};
+    const unsigned mv[]={0,0,0,1856,1800,896,1200,3104,912};
+    for (unsigned i=0;i<9;++i) {
         regions[0][BR_APID_MAP/4+i]=0x1000000|(ppid[i]<<8);
         auto &r=bytes[i];
         r[4]=uint8_t(type[i]>>8); r[5]=uint8_t(type[i]);
@@ -343,6 +352,91 @@ static void hub(bool changed) {
     ++generation;
     assert(nx_host_submit(generation)==-EALREADY && !pending && !closed);
 }
+static void superSpeed(const char *mode) {
+    superFixture=true;
+    generation=4; pairId=8;
+    passive=true;
+    const bool reverse=!strcmp(mode,"ss-reverse");
+    const bool gen2=!strcmp(mode,"ss-10");
+    const bool loss=!strcmp(mode,"ss-drop");
+    const bool refused=!strcmp(mode,"ss-refuse");
+    const bool mismatch=!strcmp(mode,"ss-mismatch");
+    const bool badConfig=!strcmp(mode,"ss-descriptor");
+    const bool wrongSpeed=!strcmp(mode,"ss-speed");
+    const bool capped=!strcmp(mode,"ss-cap");
+    word(0x88e8000)=1; word(0x88e8008)=1; word(0x88e8010)=reverse?3:2;
+    word(0x88e801c)=3; word(0x88e9c40)=1; word(0x88e9c44)=3;
+    if (reverse) { word(0xf10b004)=1; bytes[1][0xb]=0xab; }
+    if (capped) word(0xa60c14c)=0x10420085;
+    assert(nx_ss_submit(generation)==-EAGAIN && !pending);
+    auto audit=[&](bool success) {
+        reenter=true;
+        assert(!nx_ss_check_submit(generation) && pending);
+        run();
+        assert(auditResult(success?"audit=pipe":"audit=blocked") && auditResult("writes=0 dma=0"));
+        assert(!M::writes && !M::locks && !writes && !fences && mapped==closed && !pending);
+        assert(nx_ss_submit(generation)<0);
+        ++generation; ++pairId; epoch+=500;
+    };
+    if (refused) {
+        // A legacy USB 2 preflight is never authority to consume PIPE.
+        assert(!nx_host_audit_submit(generation)); run();
+        assert(auditResult("audit=pass"));
+        ++generation; ++pairId; epoch+=500;
+        assert(nx_ss_submit(generation)==-EAGAIN);
+        const unsigned cases[][2]={{0x88e8000,2},{0x88e8000,3},{0x88e8004,1},{0x88e8008,0},
+            {0x88e800c,1},{0x88e8010,3},{0x88e8010,0},{0x88e801c,1},{0x88e801c,12},
+            {0x88e9c00,1},{0x88e9c14,64},{0x88e9c14,~0u},{0x88e9c40,0},{0x88e9c44,1},
+            {0x139068,0},{0x13906c,2},{0x15001c,0},{0xa60c2c0,1u<<17},
+            {0xa60c2c0,1u<<31},{0xa60c14c,0x10420084},{0xa60c14c,0x10420087}};
+        for (const auto &c:cases) {
+            auto &r=word(c[0]); const auto old=r;
+            r=c[1]; audit(false); r=old;
+            assert(nx_ss_submit(generation)==-EAGAIN);
+        }
+        bytes[8][0x46]=0; audit(false);
+        assert(auditResult("step=rails") && auditResult("page=5c3"));
+        bytes[8][0x46]=0x80;
+        idleDock=true; negotiated=0x406b0000;
+        assert(nx_ss_check_submit(generation)<0 && !pending);
+        idleDock=false; negotiated=0x402b0000;
+        audit(true); assert(auditResult("step=pipe") && nx_hid_submit(generation)==-EAGAIN);
+        epoch+=30000; assert(nx_ss_submit(generation)==-EAGAIN && !pending);
+        return;
+    }
+    audit(true);
+    assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (mismatch) {
+        changeContract=true; assert(nx_ss_submit(generation)==-EAGAIN && !pending); changeContract=false;
+        ++pairId; assert(nx_ss_submit(generation)==-EAGAIN && !pending); --pairId;
+        word(0xf10b004)=1; bytes[1][0xb]=0xab; word(0x88e8010)=3;
+        passive=false; reenter=true;
+        assert(!nx_ss_submit(generation)); run();
+        assert(reports("host=retry") && reports("step=dock") && !M::writes && !writes && mapped==closed);
+        return;
+    }
+    unsigned saved[0x4000/4]; memcpy(saved,regions[13],sizeof saved);
+    worker_xhc::Bus bus(badConfig?worker_xhc::changedConfig:wrongSpeed?worker_xhc::wrongSpeed:worker_xhc::ok,
+                        gen2||capped?5:4);
+    controller=&bus; losePipe=loss;
+    memcpy(regions[9],bus.regs,sizeof bus.regs);
+    passive=false; reenter=true;
+    assert(!nx_ss_submit(generation) && pending);
+    run(); controller=nullptr;
+    // A trained SuperSpeed port must never receive a USB2 reset.
+    assert(M::writes==16 && writes==2 && !bus.resets && !bus.running && word(0xa6f8808)==4 &&
+           reports("pinned=1") && reports("halted=1") && mapped-closed==14 && !M::frees);
+    if (loss || badConfig || wrongSpeed || capped) {
+        assert(reports("host=stopped") && reports("mbps=0 config=0"));
+        if (loss) assert(bus.bells==3);
+        if (capped || wrongSpeed) assert(!bus.bells && reports("result=9 "));
+    } else {
+        assert(bus.bells==7 && !bus.active && reports("host=hub") && reports("result=15 completions=7") &&
+               reports(gen2?"mbps=10000 config=3":"mbps=5000 config=3"));
+    }
+    if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
+    assert(!revoked && !pending);
+}
 int main(int argc,char **argv) {
     assert(argc==2);
     setup();
@@ -353,6 +447,7 @@ int main(int argc,char **argv) {
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (!strncmp(argv[1],"ss-",3)) { superSpeed(argv[1]);return 0; }
     if (!strncmp(argv[1],"hid-",4)) {
         assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=idle"));
         const bool flip=!strcmp(argv[1],"hid-flip");
