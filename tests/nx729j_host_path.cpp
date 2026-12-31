@@ -42,6 +42,11 @@ struct Fixture {
                 [&] { return nx_port_live::decode(raw, src ? 8 : 0); });
         }, false);
     }
+    void noNotifications() {
+        e.pan.notices=e.pan.confirmed=0;
+        e.alt={};
+        e.alt.listening=true;
+    }
     Result get(uint64_t at=now) const { return assess(e, cc, e, at); }
 };
 
@@ -57,15 +62,20 @@ void roles() {
     for (unsigned data=0; data<=1; ++data) {
         Fixture f(peer,mode,src,flip,1,0,data);
         const auto r=f.get();
+        f.noNotifications();
+        const auto hs=f.get();
         const bool device=peer==1 && (!src || mode==3);
         const bool host=(peer==2 || peer==4) && (src || mode==3);
         if (!data || mode<1 || mode>5 || !(device || host)) {
             reject(r);
+            reject(hs);
             continue;
         }
         assert(!strcmp(r.path,device?"device":src?"source-host":"pd-host"));
         assert(!strcmp(f.cc.data,device?"device":"host"));
         assert(!strcmp(r.reason,"ok") && r.usb2 && r.usb3);
+        assert(!strcmp(hs.path,r.path) && !strcmp(hs.reason,"usb2-only") && hs.usb2 && !hs.usb3);
+        assert(!nx_qmp::Route::select(f.e.alt,f.e.pan,f.e.port,false,now).consistent());
     }
     reject(Fixture(3).get(),"partner");
     reject(Fixture(2,5).get(),"power"); // sink with no PD contract
@@ -81,6 +91,72 @@ void roles() {
     }
     reject(Fixture(2,3,false,0,0).get(),"mux");
     reject(Fixture(2,3,false,0,4).get(),"mux");
+}
+
+void quietPort() {
+    Fixture f;
+    f.noNotifications();
+    assert(f.e.port.status==0x402b0000 && f.get().usb2);
+    f.e.port.version=0x120;
+    assert(f.get(f.e.port.sampled+3999).usb2);
+    reject(f.get(f.e.port.sampled+4000),"ucsi");
+    // Even flags outside stableForRouting are disqualifying without PAN.
+    for (unsigned bit=0;bit<16;++bit) {
+        auto t=f;
+        t.e.port.status|=1u<<bit;
+        t.cc.ucsi=t.e.port.status;
+        reject(t.get(),"changed");
+    }
+    for (unsigned peer=1;peer<=2;++peer) {
+        Fixture t(peer);
+        t.noNotifications();
+        t.e.port.status|=0x5a44; // observed PC and powered dock
+        t.cc.ucsi=t.e.port.status;
+        reject(t.get(),"changed");
+    }
+    auto check=[&](Evidence bad) {
+        reject(assess(bad,f.cc,f.e,now));
+        reject(assess(f.e,f.cc,bad,now));
+        reject(assess(bad,f.cc,bad,now));
+    };
+    const auto &e=f.e;
+    auto b=e; b.pending=true; check(b);
+    b=e; b.port.generation++; check(b);
+    b=e; b.pan.state=Pan::Off; check(b);
+    b=e; b.pan.state=Pan::Enabling; check(b);
+    b=e; b.pan.state=Pan::Failed; check(b);
+    b=e; b.pan.error=Pan::Reply; check(b);
+    b=e; b.pan.waiting=true; check(b);
+    b=e; b.pan.notices=1; check(b);
+    b=e; b.pan.confirmed=1; check(b);
+    b=e; b.pan.notices=b.pan.confirmed=1; check(b);
+    b=e; b.alt.listening=false; check(b);
+    b=e; b.alt.events=1; check(b);
+    b=e; b.alt.received=now-1; check(b);
+    b=e; b.alt.problem=nx_alt::Sample::Change; check(b);
+    b=e; b.alt.orientation=0; check(b);
+    b=e; b.alt.mux=1; check(b);
+    b=e; b.alt.svid=0xff01; check(b);
+    b=e; b.alt.pin=4; check(b);
+    b=e; b.alt.hpd=1; check(b);
+    b=e; b.alt.irq=1; check(b);
+    auto t=f; t.e.port.status|=dp; t.cc.ucsi=t.e.port.status; reject(t.get(),"mux");
+    t=f; t.cc.dp="active"; reject(t.get(),"mux");
+    t=f; t.cc.dp="unknown"; reject(t.get(),"mux");
+    t=f; t.cc.vbus="absent"; reject(t.get(),"cc");
+    t=f; t.cc.cc="cc2"; reject(t.get(),"cc");
+    t=f; t.cc.power="source"; reject(t.get(),"cc");
+    t=f; t.cc.data="device"; reject(t.get(),"cc");
+    t=f; t.cc.raw.state=-1; reject(t.get(),"pmic");
+    t=f; t.cc.failedPpid=1; reject(t.get(),"pmic");
+    t=f; t.cc.ucsiValid=false; reject(t.get(),"changed");
+    t=f; t.cc.ucsi^=source; reject(t.get(),"changed");
+    t=f; t.cc.pin11^=1; reject(t.get(),"direction");
+    t=f; t.cc.raw.misc|=4; reject(t.get(),"cc");
+    t=f; t.cc.raw.misc|=64; reject(t.get(),"cc");
+    t=f; t.cc.raw.sink=6; reject(t.get(),"cc");
+    t=f; t.cc.raw.sm=0xc0; reject(t.get(),"cc");
+    t=f; t.cc.raw.kind=0; reject(t.get(),"cc");
 }
 
 void stale() {
@@ -167,6 +243,7 @@ void physical() {
 
 int main() {
     roles();
+    quietPort();
     stale();
     physical();
     return 0;

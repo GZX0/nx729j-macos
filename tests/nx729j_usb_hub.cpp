@@ -270,7 +270,11 @@ struct ObservedDock : Bus {
     bool current(const nx_qmp::Route &r,Link link) {
         if (!Bus::current(r,link)) return false;
         if (changeAtDoorbell && bells) after.alt.events=2;
-        const auto candidate=nx_host_path::assess(before,port,after,100+elapsed/1000);
+        const auto now=100+elapsed/1000;
+        // A USB2 diagnostic can outlive a lane grant. Revalidate the
+        // original route separately even on the D+/D- companion port.
+        if (!(nx_qmp::Route::select(after.alt,after.pan,after.port,after.pending,now)==r)) return false;
+        const auto candidate=nx_host_path::assess(before,port,after,now);
         return link==Link::Usb2 ? candidate.usb2 : candidate.usb3;
     }
     Report check() {
@@ -280,6 +284,23 @@ struct ObservedDock : Bus {
 };
 
 static void observedPaths() {
+    for (unsigned id=3;id<=5;++id) for (unsigned flip=0;flip<2;++flip) {
+        ObservedDock b(id,flip,1);
+        b.before.alt={};
+        b.before.alt.listening=true;
+        b.before.pan.notices=b.before.pan.confirmed=0;
+        b.after=b.before;
+        const auto hs=nx_host_path::assess(b.before,b.port,b.after,100);
+        assert(hs.usb2 && !hs.usb3);
+        // Neither a previously selected route nor an empty new one can
+        // turn this diagnostic into permission to access the controller.
+        auto r=b.check();
+        assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite);
+        b.path=nx_qmp::Route::select(b.after.alt,b.after.pan,b.after.port,false,100);
+        assert(!b.path.consistent() && !b.cc.matches(b.path));
+        r=b.check();
+        assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite);
+    }
     for (unsigned flip=0;flip<2;++flip) for (unsigned mux=1;mux<=3;++mux)
     for (unsigned id=3;id<=5;++id) for (unsigned fault=0;fault<6;++fault) {
         ObservedDock b(id,flip,mux);

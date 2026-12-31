@@ -270,18 +270,27 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         return src==0 && (sink==2 || sink==4 || sink==8) && \
                (mode!=4 || sink==4) && (mode!=5 || sink==2)
     }
+    function same_sample() {
+        return timed && pin && ("ucsi_gen" in field) && \
+               field["model"]~/^5147$/ && field["kind"]=="02ae"
+    }
     function path_ok(    path,why,hs,ss,want) {
-        if (!timed || !pin || !("ucsi_gen" in field) ||
-            field["model"]!~/^5147$/ || field["kind"]!="02ae") return 0
+        if (!same_sample()) return 0
         path=field["path"]; why=field["gate"]; hs=field["usb2"]; ss=field["usb3"]
         if (field["attached"]=="yes" && !contact_ok()) return 0
         if (path=="blocked")
             return hs~/^0$/ && ss~/^0$/ && \
                    why~/^(pending|ucsi|changed|no-usb|partner|power|pan|pan-ack|alt|order|mux|pmic|direction|cc)$/
-        if (field["attached"]!="yes" || why!="ok" || hs!~/^1$/ || ss!~/^[01]$/) return 0
+        if (field["attached"]!="yes" || hs!~/^1$/ || ss!~/^[01]$/) return 0
         want=(field["data"]=="device" ? "device" : source ? "source-host" : "pd-host")
         # NxHostPath also vetoes power-direction and operating-mode changes.
         if (path!=want || nibble(5)%2 || int(nibble(8)/4)%2) return 0
+        # Without a mux event the only candidate is the independent USB2
+        # pair. Require a quiescent connector and no local or partner ALT.
+        if (why=="usb2-only")
+            return !fault && ss~/^0$/ && field["dp"]=="inactive" && \
+                   int(nibble(3)/4)%2==0 && substr(expected,5)~/^0000$/
+        if (why!="ok") return 0
         # Four-lane DP occupies all high-speed pairs, leaving USB2.
         return ss=="1" || (field["data"]=="host" && mode==3 && int(nibble(3)/4)%2)
     }
@@ -298,8 +307,9 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
             if ($i~/^st=/ || $i~/^vconn_oc(=|$)/ || $i=="ucsi_gen") bad=1
+            if ($i~/^(spmi|apid|ppid|reg|mismatch|untrusted)(=|$)/) fault=1
             if ($i~/^(path|gate|usb2|usb3)(=|$)/) has_path=1
-            if ($i~/^(attached|cc|power|vbus|data|ucsi|ucsi_gen|in11|cc_match|path|gate|usb2|usb3|model|kind|misc|sm|sink|src)(=|$)/) {
+            if ($i~/^(attached|cc|power|vbus|data|dp|ucsi|ucsi_gen|in11|cc_match|path|gate|usb2|usb3|model|kind|misc|sm|sink|src)(=|$)/) {
                 if (split($i,p,"=")!=2 || p[1] in field) bad=1
                 field[p[1]]=p[2]
             }
@@ -320,9 +330,6 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
             matched(field["attached"]=="no" && field["cc"]=="none" && field["power"]=="none" &&
                     field["vbus"]=="absent" && field["data"]=="none")
         }
-        # Reject a port-change indication even on earlier kernels that
-        # still label this sample as host. Match View::sameAttachment.
-        if (nibble(5)>=4 || nibble(6)>=8 || nibble(6)%2 || nibble(7)>=8) exit 1
         source=nibble(3)%2
         if (field["attached"]!="yes" || field["cc"]!~/^cc[12]$/ || field["vbus"]!="present" ||
             field["power"]!=(source ? "source" : "sink")) exit 1
@@ -331,9 +338,22 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         partner=int(nibble(1)/2)
         mode=nibble(4)%8
         if (!(int(nibble(3)/2)%2) || !mode || mode>5) exit 1
+        # A reported partner with latched change flags is diagnostic only.
+        # Use fixed exit codes and never echo an untrusted driver string.
+        if (nibble(5)>=4 || nibble(6)>=8 || nibble(6)%2 || nibble(7)>=8) {
+            if (expected~/^[24]02b5a44$/ && !fault && field["data"]=="unknown" &&
+                field["dp"]=="inactive" && field["path"]=="blocked" && path_ok())
+                exit (partner==1 ? 41 : 42)
+            exit 1
+        }
         if (partner==1) matched(field["data"]=="device" && (!source || mode==3))
         if (partner==2 || partner==4) matched(field["data"]=="host" && (source || mode==3))
         exit 1
-    }' ||
-    fail 'Cannot cross-check. Type-C and UCSI disagree or the USB data role is unresolved.'
+    }' || {
+    case "$?" in
+        41) fail 'Cannot cross-check. UCSI reports a DFP partner. Connector status change flags are still set.' ;;
+        42) fail 'Cannot cross-check. UCSI reports a UFP partner. Connector status change flags are still set.' ;;
+        *) fail 'Cannot cross-check. Type-C and UCSI disagree or the USB data role is unresolved.' ;;
+    esac
+}
 printf 'Snapshots agree on UCSI gen=%s status=%s. USB enumeration remains unverified.\n' "$generation" "$status_word"

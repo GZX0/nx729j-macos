@@ -1295,16 +1295,27 @@ def _usb_link(data):
                     fields.get(b"ucsi") == b"1/"+word and fields[b"attached"] == b"yes" and
                     fields[b"vbus"] == b"present" and fields[b"cc_match"] == b"1" and
                     (fields[b"cc"],fields[b"in11"]) in ((b"cc1",b"0"),(b"cc2",b"1")) and
-                    b"vconn_oc" not in fields and fields.get(b"model") == b"5147" and fields.get(b"kind") == b"02ae"):
+                    not fields.keys() & {b"vconn_oc", b"spmi", b"apid", b"ppid", b"reg", b"mismatch", b"untrusted"}
+                    and fields.get(b"model") == b"5147" and fields.get(b"kind") == b"02ae"):
                 status = int(word, 16)
                 source, mode, partner = bool(status & (1 << 20)), (status >> 16) & 7, status >> 29
                 direction = b"source" if source else b"sink"
-                if (status & (1 << 19) and status & (1 << 21) and not status & 0xc980 and
+                if (status & (1 << 19) and status & (1 << 21) and
                         1 <= mode <= 5 and fields[b"power"] == direction and _usb_contact_agrees(fields, status)):
-                    if partner == 1 and (not source or mode == 3) and fields[b"data"] == b"device":
-                        data_role = "device"
-                    if partner in (2,4) and (source or mode == 3) and fields[b"data"] == b"host":
-                        data_role = "host"
+                    # The NX729J PPM can retain change bits across independent
+                    # completed GETs. Expose the *reported partner* separately.
+                    # No status bits are cleared and no role is synthesized.
+                    changes = status & 0xffff
+                    if (changes == 0x5a44 and status >> 16 in (0x202b, 0x402b) and
+                            fields[b"data"] == b"unknown" and fields.get(b"dp") == b"inactive" and
+                            fields.get(b"path") == b"blocked"):
+                        peer = "dfp" if partner == 1 else "ufp"
+                        result.append(f"reported_partner={peer} changes={changes:04x} routing=blocked")
+                    if not changes & 0xc980:
+                        if partner == 1 and (not source or mode == 3) and fields[b"data"] == b"device":
+                            data_role = "device"
+                        if partner in (2,4) and (source or mode == 3) and fields[b"data"] == b"host":
+                            data_role = "host"
             names = (b"path", b"gate", b"usb2", b"usb3")
             if any(name in fields for name in names):
                 path, why, hs, ss = (fields.get(name) for name in names)
@@ -1314,15 +1325,23 @@ def _usb_link(data):
                             or hs != b"0" or ss != b"0"):
                         raise ValueError(error)
                     result.append("cached_path=blocked gate=" + why.decode())
-                elif (path not in (b"device", b"pd-host", b"source-host") or why != b"ok" or
+                elif (path not in (b"device", b"pd-host", b"source-host") or why not in (b"ok", b"usb2-only") or
                       hs != b"1" or ss not in (b"0", b"1")):
+                    raise ValueError(error)
+                elif why == b"usb2-only" and (ss != b"0" or fields.get(b"dp") != b"inactive"):
                     raise ValueError(error)
                 elif data_role == "unknown":
                     result.append("path_candidate=unverified")
                 else:
                     expected = b"device" if data_role == "device" else b"source-host" if source else b"pd-host"
-                    if path != expected or status & 0x1004 or (ss == b"0" and
-                            (data_role != "host" or mode != 3 or not status & (1 << 22))):
+                    if path != expected or status & 0x1004:
+                        raise ValueError(error)
+                    if why == b"usb2-only":
+                        # No alternate-mode event. Only the D+/D- candidate
+                        # exists. Never infer a QMP or DP lane assignment.
+                        if status & ((1 << 22) | 0xffff):
+                            raise ValueError(error)
+                    elif ss == b"0" and (data_role != "host" or mode != 3 or not status & (1 << 22)):
                         raise ValueError(error)
                     result.append(f"path_candidate={path.decode()} usb2=1 usb3={int(ss)}")
     result += [f"matched_data_role={data_role}",

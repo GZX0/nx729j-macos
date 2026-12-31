@@ -756,6 +756,55 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 live["hardware_report"](bad, "pdc-spi")
 
+    def test_usb_link_sticky_changes_and_independent_usb2(self):
+        # Follow the physical cable transitions observed on 2c4d9ee.
+        # Even consecutive, matching 5a44 values do not clear those bits.
+        def snapshot(word, generation, suffix, role=b"unknown", reverse=False):
+            cc, pin, misc = (b"cc2", b"1", b"ab") if reverse else (b"cc1", b"0", b"29")
+            data=(b"typec st=2 attached=yes cc="+cc+b" power=sink vbus=present data="+role+
+                  b" dp=inactive ucsi=1/"+word+b" model=5147 kind=02ae sink=02 sm=19 misc="+misc+
+                  b" src=00 in11="+pin+b" cc_match=1 ucsi_gen="+generation+b" "+suffix)
+            def book(age, elapsed):
+                cache=b"cache=1 gen=9 age_ms=na/"+age+b"/na"*16
+                row=(b"ucsi=ready gen="+generation+b" version=0110 status="+word+
+                     b" age_ms="+elapsed+b" window_ms=0")
+                return [b"2",b"3",b"3",b"3",cache,row]
+            return b"\n".join(book(b"101",b"1310")+[data,b"AppleUSBXHCI 0",b"IOUSBHostController 0",
+                b"IOUSBHostDevice 0",b"IOUSBHostInterface 0"]+book(b"424",b"1633"))
+
+        report=lambda data:live["hardware_report"](data,"usb-link")
+        blocked=b"path=blocked gate=pending usb2=0 usb3=0"
+        for g in (b"1", b"2", b"3"):
+            pc=g==b"1"
+            row=snapshot(b"202b5a44" if pc else b"402b5a44",g,blocked,reverse=pc)
+            out=report(row)
+            peer="dfp" if pc else "ufp"
+            self.assertIn(f"reported_partner={peer} changes=5a44 routing=blocked",out)
+            self.assertIn("matched_data_role=unknown",out)
+            self.assertNotIn("path_candidate=",out)
+            for field,other in ((b"cc_match=1",b"cc_match=0"),(b"sm=19",b"sm=00"),
+                                (b"ucsi_gen="+g,b"ucsi_gen=7"),(b"5a44",b"da44"),
+                                (b"5a44",b"5ac4"),(b"2b5a44",b"6b5a44"),
+                                (b"src=00",b"src=00 spmi=00000000 apid=4"),
+                                (b"age_ms=na/424",b"age_ms=na/1001"),
+                                (b"window_ms=0",b"window_ms=0 diagnostic=1")):
+                self.assertNotIn("reported_partner=",report(row.replace(field,other)))
+        hs=b"path=pd-host gate=usb2-only usb2=1 usb3=0"
+        hub=snapshot(b"402b0000",b"4",hs,b"host")
+        pc=snapshot(b"202b0000",b"5",hs.replace(b"pd-host",b"device"),b"device",True)
+        source=(hub.replace(b"402b0000",b"40390000").replace(b"power=sink",b"power=source")
+                .replace(b"misc=29",b"misc=69").replace(b"sink=02",b"sink=00")
+                .replace(b"src=00",b"src=08").replace(b"pd-host",b"source-host"))
+        for data,kind in ((hub,"pd-host"),(pc,"device"),(source,"source-host")):
+            self.assertIn(f"path_candidate={kind} usb2=1 usb3=0",report(data))
+            self.assertIn("path_candidate=unverified",report(data.replace(b"cc_match=1",b"cc_match=0")))
+            self.assertIn("path_candidate=unverified",report(data.replace(b"src=",b"untrusted=1 src=")))
+        for old,new in ((b"usb3=0",b"usb3=1"),(b"usb2=1",b"usb2=0"),(b"pd-host",b"device"),
+                        (b"dp=inactive",b"dp=active"),(b" dp=inactive",b""),
+                        (b"402b0000",b"402b0002"),(b"402b0000",b"406b0000")):
+            with self.assertRaises(ValueError):
+                report(hub.replace(old,new))
+
     def test_usb_link_read_only_bookends(self):
         query=live["HARDWARE_QUERIES"]["usb-link"]
         self.assertNotIn("nxprobe",query)
