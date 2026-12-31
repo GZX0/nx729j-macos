@@ -28,6 +28,8 @@ PATH_PORT = (CURRENT.replace("402b004d", "402b0000") +
              " ucsi_gen=6 model=5147 kind=02ae misc=a9 sm=39 sink=02 src=00")
 PATH_OK = " path=pd-host gate=ok usb2=1 usb3=1"
 PATH_BLOCKED = " path=blocked gate=pan-ack usb2=0 usb3=0"
+USB2_ONLY = " path=pd-host gate=usb2-only usb2=1 usb3=0"
+USB2_PORT = PATH_PORT + " dp=inactive" + USB2_ONLY
 
 
 @unittest.skipUnless(SHELL, "requires POSIX sh")
@@ -271,6 +273,79 @@ fake_sysctl() {
             with self.subTest(path=path):
                 p, writes = self.staged(first=PATH_READY, after=PATH_READY, port=PATH_PORT+path)
                 self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+
+    def test_usb2_only_is_an_independent_candidate(self):
+        source = USB2_PORT.replace("power=sink", "power=source").replace(
+            "misc=a9", "misc=69").replace("sink=02 src=00", "sink=00 src=28")
+        for word, port, path in (
+                ("402b0000", USB2_PORT, "pd-host"),
+                ("802b0000", USB2_PORT.replace("cc1", "cc2").replace("in11=0", "in11=1").replace(
+                    "misc=a9", "misc=2b"), "pd-host"),
+                ("202b0000", USB2_PORT.replace("data=host", "data=device"), "device"),
+                ("203b0000", source.replace("data=host", "data=device"), "device"),
+                ("40390000", source, "source-host")):
+            ready = PATH_READY.replace("402b0000", word)
+            port = port.replace("402b0000", word).replace("pd-host", path)
+            with self.subTest(word=word):
+                p, writes = self.staged(first=ready, after=ready, port=port)
+                self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+                self.assertIn(USB2_ONLY.replace("pd-host", path)+"\n", p.stdout)
+                self.assertIn("protocol candidates only", p.stdout)
+                self.assertIn("enumeration remains unverified", p.stdout)
+
+    def test_usb2_only_requires_inactive_dp_clean_status_and_matching_cc(self):
+        bad = [(" dp=inactive", ""), ("dp=inactive", "dp=active"), ("dp=inactive", "dp=unknown"),
+               ("dp=inactive", "dp=inactive dp=inactive"), ("usb2=1", "usb2=0"), ("usb3=0", "usb3=1"),
+               ("usb3=0", "usb3=00"), ("usb2-only", "ok"), ("usb2-only", "usb2-only gate=ok"),
+               ("pd-host", "device"), ("pd-host", "source-host"), ("pd-host", "blocked"),
+               ("data=host", "data=unknown"), (" ucsi_gen=6", ""), ("ucsi_gen=6", "ucsi_gen=5"),
+               ("cc_match=1", "cc_match=0"), ("in11=0", "in11=1"), ("misc=a9", "misc=ab"),
+               ("misc=a9", "misc=ad"), ("sm=39", "sm=c0"), ("sink=02", "sink=00"),
+               (" src=00", ""), ("model=5147", "model=5148"), ("kind=02ae", "kind=02af"),
+               ("src=00", "src=00 spmi=00000000 apid=4"), ("402b0000", "406b0000")]
+        bad.extend(("402b0000", f"402b{1 << bit:04x}") for bit in range(16))
+        for old, new in bad:
+            ready = PATH_READY.replace(old, new)
+            with self.subTest(old=old, new=new):
+                p, writes = self.staged(first=ready, after=ready, port=USB2_PORT.replace(old, new))
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+
+    def test_latched_change_reports_only_the_ucsi_partner(self):
+        # Two actual 1.1 observations. A dock and a PC both supplied VBUS.
+        # The physical samples agree, but neither status can establish a role.
+        for gen, word, cc, misc, pin, partner in ((1, "202b5a44", "cc2", "ab", 1, "DFP"),
+                                                 (2, "402b5a44", "cc1", "29", 0, "UFP")):
+            ready = f"ucsi=ready gen={gen} version=0110 status={word} age_ms=1100 window_ms=0"
+            port = (f"typec st=2 attached=yes cc={cc} power=sink vbus=present data=unknown dp=inactive "
+                    f"ucsi=1/{word} model=5147 kind=02ae sink=02 sm=39 misc={misc} peer=rp-3 src=00 "
+                    f"eusb=unforced in11={pin} cc_match=1 ucsi_gen={gen}"
+                    " path=blocked gate=pending usb2=0 usb3=0")
+            opts = dict(initial=IDLE.replace("gen=5", f"gen={gen-1}"), before_gate="1" if gen == 1 else "3",
+                        first=ready, after=ready.replace("1100", "1500"), port=port)
+            with self.subTest(partner=partner):
+                p, writes = (self.notify if gen == 1 else self.staged)(**opts)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY if gen == 1 else STAGED, PROBE], ""))
+                self.assertIn(f"UCSI reports a {partner} partner", p.stderr)
+                self.assertIn("change flags are still set", p.stderr)
+                for key in ("data=", "path=", "usb2=", "usb3=", "Snapshots agree", "succeeded"):
+                    self.assertNotIn(key, p.stderr)
+
+    def test_latched_change_diagnostic_requires_paired_raw_evidence(self):
+        ready = PATH_READY.replace("402b0000", "402b5a44")
+        observed = PATH_PORT.replace("402b0000", "402b5a44").replace("data=host", "data=unknown")
+        observed += " dp=inactive" + PATH_BLOCKED.replace("pan-ack", "changed")
+        for old, new in ((" ucsi_gen=6", ""), ("ucsi_gen=6", "ucsi_gen=5"), ("cc_match=1", "cc_match=0"),
+                         ("in11=0", "in11=1"), ("cc1", "cc2"), ("misc=a9", "misc=ab"), ("sm=39", "sm=c1"),
+                         ("power=sink", "power=source"), ("present", "absent"), ("kind=02ae", "kind=02af"),
+                         ("sink=02", "sink=00"), (" src=00", ""), ("src=00", "src=00 vconn_oc=1"),
+                         ("src=00", "src=00 apid=2"), ("usb3=0", "usb3=1"), ("changed", "UNVERIFIED"),
+                         ("data=unknown", "data=host"), ("dp=inactive", "dp=active"), (" path=blocked", ""),
+                         ("age_ms=1", "age_ms=0"), ("version=0120", "version=0110")):
+            with self.subTest(old=old, new=new):
+                p, writes = self.staged(first=ready, after=ready.replace(old, new), port=observed.replace(old, new))
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+                self.assertNotIn("UCSI reports", p.stderr)
                 self.assertNotIn("UNVERIFIED", p.stderr)
 
     def test_path_rejects_mixed_generations_or_contact(self):

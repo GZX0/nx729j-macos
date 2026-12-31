@@ -73,7 +73,8 @@ static bool nxStagedPanReady(bool dequeue) {
 // the receive callback. Restore only the previous completed transaction
 // number. No role survives, and no manual request can pass the ACK debt.
 static bool nxStagedYieldToPan(const NxPan::View &pan) {
-    if (nxPortPending!=1 || nxPortDiagnostic || nxLinkRead(nxUcsiState)!=NxActive ||
+    if ((nxPortPending!=1 && nxPortPending!=nx_ucsi::Query::registerRequest) ||
+        nxPortDiagnostic || nxLinkRead(nxUcsiState)!=NxActive ||
         nxLinkRead(nxGlinkState)!=NxComplete || !nxLinkLive() || !gGlink.version_agreed ||
         gGlink.broken || nxSmp2pPaused || (gSlave & (kReady | kFatal))!=kReady ||
         !nxExpectedPort || !nxPortView.generation || nxPortView.generation!=nxExpectedPort-1 ||
@@ -168,7 +169,8 @@ extern "C" int nx_glink_start(int request) {
 extern "C" int nx_ucsi_start(int request) {
     if (!request) return int(nxLinkRead(nxUcsiState));
     const bool notify = request == int(nx_ucsi::Query::notifyRequest);
-    if (request != 1 && !notify) return -EINVAL;
+    const bool registration = request == int(nx_ucsi::Query::registerRequest);
+    if (request != 1 && !notify && !registration) return -EINVAL;
     if (!nxLinkLive()) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -EAGAIN;
@@ -183,6 +185,10 @@ extern "C" int nx_ucsi_start(int request) {
     else if (notify && (state != NxAvailable || nxPortDiagnostic || nxPortView.generation ||
                         nxPortView.phase != nx_ucsi::View::Idle || nxPortView.version ||
                         nxPortView.error || !nxPortWindow(now))) rc = -ENOTSUP;
+    else if (registration && (state!=NxComplete || !nxPortView.events.basic ||
+        nxPortView.events.enabled || !nxPortView.generation || !nxStagedPmicReady(false) ||
+        nxPanView.state!=NxPan::Listening || !nxBatteryReading.publishable() ||
+        !nxAltReading.listening || nxPortWindow(now)<1500)) rc=-ENOTSUP;
     else {
         // Matching the next generation prevents reuse of a prior status
         // when a queued command is withdrawn before it goes on the wire.

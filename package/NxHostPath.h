@@ -26,6 +26,14 @@ struct Result {
 
 inline Result blocked(const char *reason) { return {"blocked", reason, false, false}; }
 
+// A plain USB partner may generate no Alt Mode notifications. Require
+// the untouched sample on a live channel, never an expired or withdrawn
+// event, even if a counter has been reset.
+inline bool noAltEvent(const nx_alt::Sample &a) {
+    return a.listening && !a.events && !a.received && a.problem == nx_alt::Sample::None &&
+           a.orientation == 2 && !a.mux && !a.svid && !a.pin && !a.hpd && !a.irq;
+}
+
 inline Result assess(const Evidence &before, const nx_port_live::Status &cc,
                      const Evidence &after, uint64_t now) {
     if (before.pending || after.pending) return blocked("pending");
@@ -49,25 +57,47 @@ inline Result assess(const Evidence &before, const nx_port_live::Status &cc,
     const auto &pan = after.pan;
     if (before.pan.state != Pan::Listening || pan.state != Pan::Listening ||
         before.pan.error != Pan::None || pan.error != Pan::None) return blocked("pan");
-    if (before.pan.waiting || pan.waiting || !pan.notices || pan.notices != pan.confirmed ||
+    if (before.pan.waiting || pan.waiting || pan.notices != pan.confirmed ||
         before.pan.notices != before.pan.confirmed) return blocked("pan-ack");
     const auto &a = after.alt;
     const auto &b = before.alt;
-    if (!a.fresh(now) || !b.fresh(now)) return blocked("alt");
-    // Some port notifications can precede subscription. Compare the PAN
-    // counters and event serials separately, never assume equal origins.
-    if (before.pan.notices != pan.notices || a.events != b.events || a.received != b.received ||
-        a.orientation != b.orientation || a.mux != b.mux || a.svid != b.svid ||
-        a.pin != b.pin || a.hpd != b.hpd || a.irq != b.irq) return blocked("changed");
-    if (p.sampled <= a.received) return blocked("order");
-    const auto route = nx_qmp::Route::select(a, pan, p, false, now);
-    if (!route.consistent() || route.data == nx_qmp::Data::None) return blocked("mux");
+    if (before.pan.notices != pan.notices) return blocked("changed");
+    if (!pan.notices && (!noAltEvent(a) || !noAltEvent(b))) return blocked("pan-ack");
 
     if (cc.state != 2 || cc.raw.state != 2 || cc.attach != nx_port_live::Status::Attached ||
         cc.failedApid >= 0 || cc.failedPpid || cc.failedStatus) return blocked("pmic");
     if (!cc.ucsiValid || cc.generation != p.generation || cc.ucsi != p.status)
         return blocked("changed");
-    if (!cc.directionMatches() || cc.pin11 != int(route.reverse)) return blocked("direction");
+    if (!cc.directionMatches()) return blocked("direction");
+
+    if (!pan.notices) {
+        // UCSI identifies the USB partner independently of a lane mux.
+        // All change flags must be clear, including cumulative flags on
+        // this firmware. Do not synthesize a PAN event or a QMP Route.
+        if (p.status & 0xffffu) return blocked("changed");
+        const auto same = [](const char *value, const char *expected) {
+            if (!value) return false;
+            while (*expected && *value == *expected) { ++value; ++expected; }
+            return *value == *expected;
+        };
+        if ((p.status & (1u << 22)) || !same(cc.dp, "inactive")) return blocked("mux");
+        if (!same(cc.vbus, "present") || !same(cc.cc, cc.pin11 ? "cc2" : "cc1") ||
+            !same(cc.power, source ? "source" : "sink") || !same(cc.data, peer == 1 ? "device" : "host") ||
+            !cc.contact().matchesAttachment(p.generation, p.status, cc.pin11 == 1))
+            return blocked("cc");
+        return {peer == 1 ? "device" : source ? "source-host" : "pd-host", "usb2-only", true, false};
+    }
+
+    if (!a.fresh(now) || !b.fresh(now)) return blocked("alt");
+    // Some port notifications can precede subscription. Compare the PAN
+    // counters and event serials separately, never assume equal origins.
+    if (a.events != b.events || a.received != b.received ||
+        a.orientation != b.orientation || a.mux != b.mux || a.svid != b.svid ||
+        a.pin != b.pin || a.hpd != b.hpd || a.irq != b.irq) return blocked("changed");
+    if (p.sampled <= a.received) return blocked("order");
+    const auto route = nx_qmp::Route::select(a, pan, p, false, now);
+    if (!route.consistent() || route.data == nx_qmp::Data::None) return blocked("mux");
+    if (cc.pin11 != int(route.reverse)) return blocked("direction");
     if (!cc.contact().matches(route)) return blocked("cc");
 
     // DP assignments C/E occupy the high-speed lanes, leaving USB2 D+/D-.

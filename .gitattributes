@@ -1,1 +1,3 @@
 scripts/nx729j-adsp-online.sh text eol=lf
+scripts/nx729j-ucsi-register.sh text eol=lf
+scripts/nx729j-host.sh text eol=lf

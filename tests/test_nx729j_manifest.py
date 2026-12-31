@@ -30,7 +30,15 @@ class Manifest(unittest.TestCase):
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h"} <= sources)
-        self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxWcnPower.h", "NxBtFifo.h",
+        self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
+                         "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h"} <= sources)
+        self.assertIn("'NxUsbNode', 'NxHostStart'", SCRIPT.read_text(encoding="utf-8"))
+        self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
+        self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
+        stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
+        for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text"):
+            self.assertIn("b'" + symbol + "\\0'", stage)
+        self.assertTrue({"NxWcnPower.h", "NxBtFifo.h",
                          "NxAccessoryBus.h", "NxAdcConvert.h", "NxFanFeedback.h",
                          "NxSensorFiles.h", "NxSensorRpc.h"} <= host)
         self.assertTrue(any(isinstance(n, ast.keyword) and n.arg == "nx729j_host_headers_sha256"

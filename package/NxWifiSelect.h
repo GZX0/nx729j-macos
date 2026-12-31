@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J Apps SMMU, early UFS handoff only. No writes or ATOS reads.
+// NX729J Apps SMMU. Wi-Fi uses this during the early UFS handoff only.
+// A separate, quiescent USB owner can make the same read-only survey
+// using its own mapping and the same shared lock. No writes or ATOS reads.
 // The caller holds the shared lock across selection, activation and all
 // publication checks. A survey cannot detect firmware-locked TLB entries.
 #pragma once
@@ -66,8 +68,9 @@ struct Tags {
 // still have a VMID. On the measured part VMID16S and VMID16EN are clear,
 // so it is CBAR[7:0]. Global entries may match across ASIDs in one VMID.
 // Do not infer nG from another bank's ASID or dereference its page tables.
-template<class Read>
+template<unsigned Sid=dmaSid, class Read>
 Selection scan(Read &read, const Selection *owner, unsigned phase, Report *report = nullptr) {
+    static_assert(Sid==dmaSid || Sid==0x40, "only WCN7850 or DWC3");
     auto get = [&](uint32_t off, uint32_t &v) {
         v = UINT32_MAX;
         return read(off, v) && v != UINT32_MAX;
@@ -98,14 +101,14 @@ Selection scan(Read &read, const Selection *owner, unsigned phase, Report *repor
         if (!get(0x800 + 4*i, smr) || !get(0xc00 + 4*i, s2cr)) return error(-2);
         if (rpc) rpc->route(i,smr,s2cr);
         if (owner && i == owner->slot) {
-            const uint32_t expected = phase == 2 ? 0x80000000u | dmaSid : 0u;
+            const uint32_t expected = phase == 2 ? 0x80000000u | Sid : 0u;
             if (phase ? (smr != expected || s2cr != owner->bank) : !empty(smr, s2cr))
                 return error(-10);
             continue;
         }
         const bool valid = smr & 0x80000000u;
-        if (valid && !((smr ^ dmaSid) & 0x7fffu & ~(smr >> 16))) {
-            if (report) report->mismatch(0x800 + 4*i, smr ^ (0x80000000u | dmaSid));
+        if (valid && !((smr ^ Sid) & 0x7fffu & ~(smr >> 16))) {
+            if (report) report->mismatch(0x800 + 4*i, smr ^ (0x80000000u | Sid));
             return error(-4);
         }
         if (empty(smr, s2cr)) {

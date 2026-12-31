@@ -840,10 +840,10 @@ if MACOS:
     acm_headers = USB_OUT / 'acm'
     acm_tool = DEVICE / 'scripts/nx729j-acm.py'
     runpy.run_path(str(acm_tool))['build_headers'](acm_headers, os.environ.get('NX729J_ACM_SOURCE'))
-    for stem in ('NxUsbStart', 'NxUsbNode'):
-        obj = USB_OUT / (stem + '.o')
-        compile_cpp(KITS / (stem + '.cpp'), obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
-        input_objects.append(obj)
+    for stem in ('NxUsbStart', 'NxUsbNode', 'NxHostStart'):
+        usb_obj = USB_OUT / (stem + '.o')
+        compile_cpp(KITS / (stem + '.cpp'), usb_obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
+        input_objects.append(usb_obj)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
 usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
@@ -1195,11 +1195,13 @@ nx_host_headers = []
 if MACOS:
     # Keep the provenance of host-tested candidates separate. Hashing these
     # headers does not imply they are linked into the kernel or enabled.
-    nx_host_headers = [KITS / name for name in ('NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxBtFifo.h',
+    nx_host_headers = [KITS / name for name in ('NxBtFifo.h',
                          'NxAccessoryBus.h', 'NxAdcConvert.h', 'NxFanFeedback.h', 'NxSensorFiles.h', 'NxSensorRpc.h',
                          'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h']
+    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h',
+                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h', 'NxUsbSharedRails.h',
                                         'NxTypeC.h', 'NxHostPath.h', 'NxScpq.h', 'NxAcSync.h', 'NxAdc.h', 'NxBcl.h', 'NxPmicAlarm.h', 'NxAdcBridge.inc',

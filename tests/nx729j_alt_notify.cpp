@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <assert.h>
+#include <stdio.h>
 #include <string.h>
 #include "../package/NxAltNotify.h"
 
@@ -16,7 +17,40 @@ struct Sender {
         return result;
     }
 };
+static void reception() {
+    using Rx=nx_alt::PanRx;
+    uint8_t dp[33]={0x0c,0x80,0,0, 2,0,0,0, 0x16,0,1,0xff, 0,1,3};
+    dp[20]=0xc4;
+    char buf[512]{};
+    Rx rx{};
+    assert(!rx.format(nullptr,sizeof buf,5,snprintf));
+    assert(rx.format(buf,sizeof buf,5,snprintf)>0 && strstr(buf,"last=none age_ms=4294967295"));
+    for (unsigned n=4;n<=33;++n) {
+        const auto kind=rx.indication(dp,n,5,false);
+        assert(kind==(n==32 ? Rx::Port0 : Rx::Invalid));
+        assert(rx.format(buf,sizeof buf,6,snprintf)>0);
+        assert(strstr(buf,n==32 ? "svid=ff01 pin=4 hpd=1 irq=1" : "svid=0000 pin=-1 hpd=-1 irq=-1"));
+    }
+    assert(rx.invalid==29 && rx.accepted==1 && rx.early==1);
+    dp[12]=1;
+    assert(rx.indication(dp,32,7,true)==Rx::Foreign && rx.foreign==1 && rx.port==1 && rx.dpam<0);
+    dp[12]=0; dp[8]=0x13;
+    assert(rx.indication(dp,24,8,true)==Rx::Legacy && rx.legacy==1 && rx.mux<0);
+    dp[8]=0x17;
+    assert(rx.indication(dp,32,8,true)==Rx::Unknown && rx.other==1 && rx.port<0);
+    dp[8]=0x16; dp[10]=dp[11]=0;
+    assert(rx.indication(dp,32,9,true)==Rx::Port0 && rx.dpam<0 && rx.early==1);
+    dp[10]=1; dp[11]=255;
+    rx.accepted=UINT32_MAX;
+    assert(rx.indication(dp,32,15,true)==Rx::Port0 && rx.accepted==UINT32_MAX);
+    const int n=rx.format(buf,sizeof buf,25,snprintf);
+    assert(n>0 && size_t(n)==strlen(buf) && strstr(buf,"last=port0 age_ms=10 op=22 type=2 bytes=32 port=0") &&
+           strstr(buf,"orientation=1 mux=3 svid=ff01 pin=4 hpd=1 irq=1"));
+    assert(rx.format(buf,n+1,25,snprintf)==n && !rx.format(buf,n,25,snprintf) && !buf[0]);
+    assert(rx.format(buf,sizeof buf,14,snprintf)>0 && strstr(buf,"age_ms=4294967295"));
+}
 int main() {
+    reception();
     Pan passive;
     passive.observed(1);
     passive.tick(1,unsent);

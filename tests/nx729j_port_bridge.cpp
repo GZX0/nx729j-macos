@@ -11,6 +11,11 @@ constexpr unsigned kSpmiCore=1, kSpmiCnfg=2, kSpmiObs=3, kTlmm=0xf100000;
 enum Fault { Ok, Reversed, Unmapped, Short, Misaligned, Asleep, NoPowerHook, SleepDuring, DmaLoss,
              FlipDuring, DpInUse, Offline, NoTouch, FailedCore, FailedConfig, FailedObs };
 static Fault fault;
+enum Plug { Computer, PoweredHub, Source };
+static Plug plug=Computer;
+static uint32_t connectorWord=0x406b0000;
+static bool noPanEvents;
+static unsigned sampleCount() {return plug==Source ? 18u : 16u;}
 static unsigned stopAt;
 static unsigned nxWcnStackStarted=1, mapped, samples, requested;
 static uint32_t pin[2], core[0x3000/4], config[0x4000/4], observer[0x6000/4];
@@ -32,7 +37,7 @@ static bool PE_parse_boot_arg_str(const char *key,char *v,unsigned size) {
     return true;
 }
 static auto nx_ucsi_connection=+[](uint32_t *gen,uint32_t *status) {
-    *gen=42; *status=0x406b0000; // synthetic PD sink / USB host
+    *gen=42; *status=connectorWord;
     return fault!=Offline;
 };
 static bool (*qcom_ucsi_connection)(uint32_t *,uint32_t *);
@@ -75,11 +80,17 @@ static void release(Window &w) {
 static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
                 uint8_t *value,uint32_t *failure) {
     constexpr uint8_t regs[]={4,5,4,5,11,6,10,11};
-    constexpr uint8_t bytes[]={0x51,0x47,2,0xae,0xab,8,0x19,0xab};
-    assert(obs==observer && mapped>=3 && samples<16 && awake && nx_wcn_dma::ready());
-    const unsigned i=samples++%8;
-    assert(apid==(i<2 ? 0 : 767) && reg==regs[i]);
-    *value=bytes[i];
+    // Source mode also reads SRC_STATUS (Rd) before each SM_STATUS.
+    constexpr uint8_t sourceRegs[]={4,5,4,5,11,6,8,10,11};
+    constexpr uint8_t bytes[][9]={
+        {0x51,0x47,2,0xae,0xab,8,0x19,0xab},
+        {0x51,0x47,2,0xae,0x29,2,0x39,0x29},
+        {0x51,0x47,2,0xae,0x69,0,8,0x19,0x69}
+    };
+    assert(obs==observer && mapped>=3 && samples<sampleCount() && awake && nx_wcn_dma::ready());
+    const unsigned i=samples++%(sampleCount()/2);
+    assert(apid==(i<2 ? 0 : 767) && reg==(plug==Source ? sourceRegs[i] : regs[i]));
+    *value=bytes[plug][i];
     *failure=0;
     if (fault==SleepDuring && samples==stopAt) awake=false;
     if (fault==FlipDuring) pin[1]=0;
@@ -92,16 +103,20 @@ static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
 static unsigned evidenceStep, evidenceFault;
 static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View *pan,
                                   nx_ucsi::View *port,uint64_t *at) {
-    const bool second=samples==16;
+    const bool second=samples==sampleCount();
     if (evidenceFault) {
         assert(samples==0 || second);
         assert(evidenceStep++==unsigned(second));
     }
     *at=second?300:290;
-    alt->received=100; alt->listening=true; alt->events=1;
-    alt->mux=1; alt->orientation=1;
-    pan->state=nx_alt::Subscription::Listening; pan->notices=pan->confirmed=1;
-    *port={nx_ucsi::View::Ready,42,0x406b0000,0x110,0,200};
+    alt->listening=true;
+    pan->state=nx_alt::Subscription::Listening;
+    if (!noPanEvents) {
+        alt->received=100; alt->events=1;
+        alt->mux=1; alt->orientation=1;
+        pan->notices=pan->confirmed=1;
+    }
+    *port={nx_ucsi::View::Ready,42,connectorWord,0x110,0,200};
     if (second && evidenceFault==1) ++alt->events;
     if (second && evidenceFault==2) ++port->generation;
     if (second && evidenceFault==3) *at=289;
@@ -110,6 +125,55 @@ static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View 
 };
 uint32_t nx_usb::ObserverGuard::state=0;
 #include "nx_port_impl.inc"
+
+static void noEventBridge() {
+    // A quiet subscription can supply no SuperSpeed or DP evidence.
+    // Exercise the production formatter and the same two-pass observer.
+    noPanEvents=true;
+    const struct {Plug plug; uint32_t status; const char *path;} cases[]={
+        {Computer,0x202b0000," path=device gate=usb2-only usb2=1 usb3=0"},
+        {PoweredHub,0x402b0000," path=pd-host gate=usb2-only usb2=1 usb3=0"},
+        {Source,0x40390000," path=source-host gate=usb2-only usb2=1 usb3=0"}
+    };
+    for (const auto &c:cases) {
+        plug=c.plug;
+        pin[1]=plug==Computer;
+        connectorWord=c.status;
+        for (evidenceFault=0;evidenceFault<=5;++evidenceFault) {
+            requested=samples=evidenceStep=0;
+            char line[512]={};
+            const int n=nx_port_status(line,sizeof line);
+            assert(n>0 && unsigned(n)==strlen(line) && !mapped && requested==4 && samples==sampleCount());
+            assert(strstr(line,"dp=inactive") && strstr(line,"cc_match=1 ucsi_gen=42"));
+            if (!evidenceFault) {
+                assert(strstr(line,c.path) && strlen(strstr(line,c.path))==strlen(c.path));
+                assert(strstr(line,plug==Computer ? "data=device" : "data=host"));
+            }
+            else assert(evidenceStep==2 && strstr(line," path=blocked gate=") && strstr(line," usb2=0 usb3=0"));
+            requested=samples=evidenceStep=0;
+            assert(nx_port_status(line,unsigned(n))<0 && !line[0] && !mapped);
+        }
+        evidenceFault=0;
+        // In particular, 202b5a44 and 402b5a44 still carry changes.
+        constexpr uint32_t flags[]={0x5a44,1,1u<<22};
+        for (const auto flag:flags) {
+            connectorWord=c.status|flag;
+            requested=samples=0;
+            char line[512]={};
+            assert(nx_port_status(line,sizeof line)>0 && !mapped && samples==sampleCount());
+            assert(strstr(line," path=blocked gate=") && strstr(line," usb2=0 usb3=0"));
+            if (flag==0x5a44) assert(strstr(line,"data=unknown"));
+        }
+        sheng_dp_is_active=+[](){return true;};
+        connectorWord=c.status;
+        requested=samples=0;
+        char line[512]={};
+        assert(nx_port_status(line,sizeof line)>0 && !mapped && samples==sampleCount());
+        assert(strstr(line,"dp=active") && strstr(line," path=blocked gate=") && strstr(line," usb2=0 usb3=0"));
+        sheng_dp_is_active=nullptr;
+    }
+    plug=Computer; pin[1]=1; connectorWord=0x406b0000; noPanEvents=false;
+}
 
 int main() {
     core[0]=0x70000001;
@@ -162,6 +226,7 @@ int main() {
         requested=samples=evidenceStep=0;
         assert(nx_port_status(line,unsigned(n))<0 && !line[0] && !mapped);
     }
+    noEventBridge();
     nx_port_evidence=nullptr;
     requested=samples=0;
     char legacy[512]{};

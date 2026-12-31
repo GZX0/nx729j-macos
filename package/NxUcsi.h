@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Connector 1 on NX729J. UCSI 1.1/1.2 over PMIC_RTR_ADSP_APPS.
 // Layout: Linux drivers/usb/typec/ucsi/ucsi_glink.c, UniXNU QcomDwc3
-// 7c13943 QcomUcsi.h. A first, explicit staged request may enable just
-// command/error notifications. No PPM or port reset, role, mux, VBUS,
-// controller commands or automatic requests.
+// 7c13943 QcomUcsi.h. Basic notifications and registration of port 1
+// are separate manual operations. No port reset, role or VBUS commands.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -21,6 +20,13 @@ struct View {
         uint32_t getRx = 0, ackRx = 0, reads = 0, notify = 0;
         uint32_t bellType = 0, bellCci = 0;
     } trace{};
+    struct Events {
+        bool basic = false, enabled = false;
+        uint8_t connectors = 0;
+        uint32_t indications = 0, confirmed = 0, lastStatus = 0, lastGen = 0;
+        uint16_t features = 0;
+        uint8_t altModes = 0;
+    } events{};
     static constexpr uint64_t validMs = 4000;
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
@@ -63,21 +69,29 @@ struct View {
 struct Query {
     static constexpr unsigned owner = 32779, maxBytes = 64;
     static constexpr unsigned notifyRequest = 5; // distinct from every cached gate state
+    static constexpr unsigned registerRequest = 6;
     static constexpr uint64_t budgetMs = 4000;
     enum Error : unsigned { Link = 1, Timeout, Protocol, Version, Occupied, Rejected, Send };
-    enum class Notice { None, Command, External, Malformed };
+    enum class Notice { None, Command, External, Malformed, Connector };
     View view{};
     bool running() const { return view.phase == View::Running; }
-    bool start(uint64_t now, bool enableNotifications=false) {
+    bool start(uint64_t now, bool enableNotifications=false, bool registerPort=false) {
         if (running() || view.phase == View::Failed || view.generation == UINT32_MAX ||
-            (enableNotifications && view.generation)) return false;
+            (enableNotifications && view.generation) ||
+            (registerPort && (!view.events.basic || view.events.enabled || !view.generation ||
+             (view.phase!=View::Ready && view.phase!=View::Expired) || view.error ||
+             (view.version!=0x110 && view.version!=0x120)))) return false;
+        const auto session = view.events;
+        lockedVersion = (registerPort || session.enabled) ? view.version : 0;
         view = {View::Running, view.generation + 1};
+        view.events = session;
         since = last = next = now;
         step = Check;
         priorCci = 0;
         noticeCc = unknownCc;
-        configuring = enableNotifications;
-        bell = enableNotifications ? Bell::AwaitComplete : Bell::Disabled;
+        leg = registerPort ? Capability : enableNotifications ? Basic : Status;
+        portHint = eventSeen = ackEvent = false;
+        bell = enableNotifications || registerPort || session.enabled ? Bell::AwaitComplete : Bell::Disabled;
         changed = false;
         return true;
     }
@@ -85,7 +99,7 @@ struct Query {
         if (view.phase == View::Failed) return;
         if (running()) {
             // 11..18 mirror 3..10 during SET_NOTIFICATION_ENABLE.
-            view.trace.step = unsigned(step) + (configuring && step >= Get ? 8u : 0u);
+            view.trace.step = unsigned(step) + (configuring() && step >= Get ? 8u : 0u);
             // A link abort has no clock argument. Keep the last observed
             // monotonic timestamp, never sample a clock from a callback.
             const uint64_t elapsed = last - since;
@@ -107,7 +121,10 @@ struct Query {
     // response or a completion ACK and cannot safely restart.
     bool expireUnsent() {
         if (view.phase == View::Failed || (running() && step != Check && step != Get)) return false;
+        const auto session = view.events;
         view = {View::Expired, view.generation};
+        view.events = session;
+        view.version = lockedVersion;
         return true;
     }
     // An external USB/Alt Mode event is not a UCSI command-complete
@@ -116,6 +133,7 @@ struct Query {
     void cableChanged() {
         invalidate();
         if (!running()) return;
+        if (step==Ack) ackEvent=false;
         if (step == Check || step == Get) view.phase = View::Expired;
         else if (step == Verify && bell == Bell::Recheck) stop(Rejected);
         else changed = true;
@@ -131,14 +149,23 @@ struct Query {
         switch (step) {
             case Check: waiting = WaitCheck; break;
             case Get: case Ack:
-                // SET_NOTIFICATION_ENABLE (0x80010005) precedes the GET
-                // only on a fresh manual request. Both commands require
-                // their own ACK. Never clear connector-change events.
+                // Linux v6.18 ucsi.h:148-170 and A17. Only a completed
+                // GET for an indicated connector can earn a combined ACK.
                 bytes = maxBytes;
                 packet[8] = 0x12;
-                packet[20] = step == Ack ? 0x04 : configuring ? 0x05 : 0x12;
-                packet[22] = step == Get ? 1 : 2;
-                if (step == Get && configuring) packet[23] = 0x80;
+                if (step==Ack) {
+                    packet[20]=4;
+                    packet[22]=ackEvent ? 3 : 2;
+                } else if (leg==Capability) {
+                    packet[20]=6;
+                } else if (leg==Basic || leg==Register) {
+                    packet[20]=5;
+                    packet[22]=leg==Basic ? 1 : 0xe7;
+                    packet[23]=leg==Basic ? 0x80 : 0xdb;
+                } else {
+                    packet[20]=0x12;
+                    packet[22]=1;
+                }
                 waiting = step == Get ? WaitGet : WaitAck;
                 break;
             case Read: waiting = WaitRead; break;
@@ -167,8 +194,21 @@ struct Query {
                 view.trace.bellCci = word(p+12);
                 if (valid && view.trace.notify != UINT32_MAX) ++view.trace.notify;
             }
-            const bool ours = live && valid && commandNotice(word(p+12),word(p+16));
-            if (notice) *notice = !valid ? Notice::Malformed : ours ? Notice::Command : Notice::External;
+            const uint32_t raw = valid ? word(p+12) : 0;
+            const bool portBell=live && valid && tracking() && (raw & 0xfe)==2 &&
+                                !(raw & (1u<<28)) && leg!=Confirm;
+            // A doorbell invalidates old observations. It never earns
+            // ACK_CONNECTOR_CHANGE by itself. Require the actual READ_BUF.
+            const bool ours = live && valid && (portBell && raw==2 ? true :
+                              commandNotice(portBell ? raw & ~2u : raw,word(p+16)));
+            if (notice) *notice = !valid ? Notice::Malformed : !ours ? Notice::External :
+                                  portBell ? Notice::Connector : Notice::Command;
+            if (ours && portBell) {
+                // The GET payload has already been sampled. A new bell
+                // cannot authorize an ACK for it or revive that sample.
+                if (leg==Status && step>=Ack && !ackEvent) cableChanged();
+                else if (!eventSeen) portHint=true;
+            }
             if (!ours) cableChanged();
             return true;
         }
@@ -186,12 +226,27 @@ struct Query {
             next = now + 20;
             return true;
         }
-        const uint32_t version = word(p+12) & 0xffffu, cci = word(p+16);
+        const uint32_t version = word(p+12) & 0xffffu, raw = word(p+16);
         if ((version != 0x110 && version != 0x120) ||
+            (lockedVersion && version != lockedVersion) ||
             (step != WaitCheck && version != view.version)) { stop(Version); return true; }
-        view.trace.cci = cci;
+        view.trace.cci = raw;
         if (view.trace.reads != UINT32_MAX) ++view.trace.reads;
-        const unsigned bytes = configuring ? 0 : statusBytes(version);
+        const unsigned bytes = length(version);
+        const bool indication = tracking() && (raw & 0xfe)==2 && !(raw & (1u<<28));
+        const uint32_t cci = indication ? raw & ~2u : raw;
+        if (indication) {
+            portHint=false;
+            if (notice) *notice=Notice::Connector;
+            if (ackEvent && step==WaitVerify && cci==ack) {
+                stop(Rejected);
+                return true;
+            }
+            if (leg==Confirm || (leg==Status && step==WaitVerify && !ackEvent))
+                changed=true; // arrived too late for the status just read
+            if (!eventSeen && view.events.indications!=UINT32_MAX) ++view.events.indications;
+            eventSeen=true;
+        }
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
@@ -220,26 +275,43 @@ struct Query {
             step = step == WaitRead ? Read : Verify;
             next = now + 50;
         } else if (step == WaitRead) {
-            // Reject change indications, error flags, and short responses.
+            // Reject other ports, error flags and short responses.
             if (cci != (complete | (bytes<<8))) stop(Rejected);
             else {
                 priorCci = cci;
                 for (unsigned i=0; i<bytes; ++i) candidate[i] = p[28+i];
-                if (!configuring) view.sampled = now;
+                if (!configuring()) view.sampled = now;
+                ackEvent=leg==Status && view.events.enabled && eventSeen && !changed &&
+                         !(word(candidate) & (1u<<15));
                 step = Ack;
             }
         } else if (cci != ack) stop(Rejected);
-        else if (configuring) {
-            // No second deadline, generation or grant. A cable event
-            // drains this ACK but cancels GET even if the new CC matches.
-            if (changed) view.phase = View::Expired;
+        else if (changed || (leg==Status && portHint)) view.phase=View::Expired;
+        else if (leg==Capability) {
+            // A single physical connector is wired on this board. Never
+            // enable a wider notification mask on an unknown layout.
+            view.events.connectors=candidate[4];
+            if (candidate[4]!=1) stop(Rejected);
             else {
-                configuring = false;
-                bell = Bell::AwaitComplete;
-                view.trace.getRx = view.trace.ackRx = 0;
-                priorCci = cci;
-                step = Get;
+                // Linux ucsi.h: packed GET_CAPABILITY, offsets 5 and 8.
+                // PPM support only. No attached partner or HPD implied.
+                view.events.features=uint16_t(candidate[5] | (candidate[6]<<8));
+                view.events.altModes=candidate[8];
+                beginLeg(Register);
             }
+        } else if (leg==Basic || leg==Register) {
+            if (leg==Basic) view.events.basic=true;
+            else view.events.enabled=true;
+            beginLeg(Status);
+        } else if (ackEvent) {
+            if (view.events.confirmed!=UINT32_MAX) ++view.events.confirmed;
+            view.events.lastStatus=word(candidate);
+            view.events.lastGen=view.generation;
+            // Discard the change-bearing sample. The same bounded request
+            // must receive a separate post-ACK GET and its own ACK.
+            eventSeen=false;
+            beginLeg(Confirm);
+            next=now+100;
         }
         else {
             view.phase = changed ? View::Expired : View::Ready;
@@ -257,9 +329,26 @@ private:
     static constexpr uint32_t ack = 1u<<29, complete = 1u<<31;
     static constexpr uint8_t unknownCc = 0xff;
     uint8_t noticeCc = unknownCc;
-    uint8_t candidate[11]{};
-    bool changed = false, configuring = false;
-    // Only the explicit first-query handshake can qualify a crossed ACK.
+    uint8_t candidate[16]{};
+    enum Leg : uint8_t { Basic, Capability, Register, Status, Confirm };
+    Leg leg=Status;
+    uint32_t lockedVersion=0;
+    bool changed=false, eventSeen=false, ackEvent=false, portHint=false;
+    bool tracking() const { return leg==Register || view.events.enabled; }
+    bool configuring() const { return leg!=Status && leg!=Confirm; }
+    unsigned length(unsigned version) const {
+        return leg==Capability ? 16 : configuring() ? 0 : statusBytes(version);
+    }
+    void beginLeg(Leg nextLeg) {
+        leg=nextLeg;
+        ackEvent=false;
+        view.sampled=0;
+        bell=Bell::AwaitComplete;
+        view.trace.getRx=view.trace.ackRx=0;
+        priorCci=ack;
+        step=Get;
+    }
+    // Only an explicit notification handshake can qualify a crossed ACK.
     // Each leg needs its own unambiguous, oriented command-complete bell.
     enum class Bell : uint8_t { Disabled, AwaitComplete, Oriented, Closed, Crossed, Recheck };
     Bell bell = Bell::Disabled;
@@ -284,7 +373,7 @@ private:
             if (bell != Bell::Disabled) bell = Bell::Closed;
             return !cc;
         }
-        if (get ? (cci!=complete && (configuring || cci!=(complete | (statusBytes(view.version)<<8)))) : cci!=ack)
+        if (get ? (cci!=complete && cci!=(complete | (length(view.version)<<8))) : cci!=ack)
             return false;
         if (noticeCc!=unknownCc && noticeCc!=cc) return false;
         if (bell != Bell::Disabled)

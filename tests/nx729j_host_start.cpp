@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Run the production submit/worker/status entry points. The simulated
+// boundaries are XNU, mapped hardware, SPMI, the GLINK snapshots and time.
+#include <assert.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include "nx729j_host_wire.h"
+#include "BootResetCore.h"
+
+using M=HostWire;
+extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
+extern "C" int nx_host_submit(unsigned);
+extern "C" int nx_host_text(char *,size_t);
+static unsigned generation=2, pairId=33, negotiated=0x402b0000;
+static bool bootOk=true, createFails=false, reenter=true, unplug=false, rejectRepeater=false;
+static unsigned created, exits, released, mapped, closed, failMap, calls, writes, fences;
+static unsigned elapsed;
+static unsigned epoch=5000;
+static bool power=true;
+static char line[512];
+static bool reports(const char *expected) {
+    const int n=nx_host_text(line,sizeof line);
+    assert(n>0 && unsigned(n)==strlen(line) && unsigned(n)<sizeof line);
+    return strstr(line,expected);
+}
+
+// The real profile parser is used. Only the values it reads are synthetic.
+static bool PE_parse_boot_argn(const char *name,unsigned *out,unsigned len) {
+    assert(len==4);
+    if (!bootOk) return false;
+    const char *const absent[]={"nx-batt-ps","adsp-fw","nx-lfw","nx-kiwi","nx-rails",
+        "nx-acm","nx-acm-preflight","bluetooth","nx-rsc-owner","fingerprint","keyboard",
+        "backlight","dp","data-reset","autoreset","native-ufs-probe"};
+    for (const auto *s:absent) if (!strcmp(name,s)) return false;
+    const char *const one[]={"nx-co","nx-dma","nx-wcn-power","ethernet","native-ufs-root",
+                             "gpu-addon","log","log-audio"};
+    const char *const two[]={"adsp","battery","data-persist","nx-touch","buttons"};
+    *out=!strcmp(name,"nx-panel")?4:!strcmp(name,"wifi")?5:0;
+    for (const auto *s:one) if (!strcmp(name,s)) *out=1;
+    for (const auto *s:two) if (!strcmp(name,s)) *out=2;
+    return true;
+}
+static bool PE_parse_boot_arg_str(const char *name,char *dst,unsigned len) {
+    unsigned n;
+    if (len<2 || !PE_parse_boot_argn(name,&n,4)) return false;
+    dst[0]=char('0'+n); dst[1]=0; return true;
+}
+using wait_result_t=int;
+using thread_t=void *;
+using Entry=void (*)(void *,wait_result_t);
+static Entry pending;
+static thread_t context;
+constexpr int KERN_SUCCESS=0;
+static int kernel_thread_start(Entry entry,void *p,thread_t *thread) {
+    assert(!pending && reports("host=busy"));
+    if (createFails) return 1;
+    ++created; pending=entry; context=*thread=p; return KERN_SUCCESS;
+}
+static void thread_deallocate(thread_t t) { assert(t==context); ++released; }
+static thread_t current_thread() { return context; }
+static void thread_set_thread_name(thread_t t,const char *n) {
+    assert(t==context && !strcmp(n,"nx_host") && reports("host=running"));
+}
+static void thread_terminate(thread_t t) { assert(t==context); ++exits; }
+static void IODelay(unsigned us) { elapsed+=us; }
+static void IOSleep(unsigned ms) { elapsed+=1000*ms; }
+static uint64_t mach_continuous_time() { return epoch+elapsed/1000; }
+static void absolutetime_to_nanoseconds(uint64_t now,uint64_t *ns) { *ns=now*1000000; }
+enum { kIOMapAnywhere=1, kIOMapInhibitCache=2, kIOMapReadOnly=4 };
+struct IOMemoryMap {
+    uint32_t *regs;
+    unsigned length;
+    bool owned;
+    uintptr_t getVirtualAddress() { return uintptr_t(regs); }
+    unsigned getLength() { return length; }
+    void release() { assert(owned && !M::locked && !M::writes); owned=false; ++closed; }
+};
+static uint32_t regions[13][0x8000/4];
+static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
+    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000};
+static constexpr unsigned sizes[]={0x4000,0x8000,0x8000,0x4000,0x4000,0x4000,0x4000,
+                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000};
+static uint32_t &word(unsigned pa) {
+    for (unsigned i=0;i<13;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
+    assert(false); return regions[0][0];
+}
+struct IODeviceMemory {
+    unsigned index;
+    static IODeviceMemory *withRange(uint64_t base,unsigned n) {
+        static IODeviceMemory dev;
+        assert(!M::locked);
+        if (reenter) {
+            reenter=false;
+            assert(nx_host_submit(generation)==-EBUSY && reports("host=running"));
+        }
+        for (unsigned i=0;i<13;++i) if (base==bases[i]) {
+            assert(n==sizes[i]); dev.index=i; return &dev;
+        }
+        assert(false); return nullptr;
+    }
+    IOMemoryMap *map(unsigned mode) {
+        static IOMemoryMap pages[13];
+        const bool ro=index==0 || index==1 || index==3 || index==5 || index==6 || index==8;
+        assert(mode==unsigned(ro?7:3) && !pages[index].owned);
+        if (++calls==failMap) return nullptr;
+        pages[index]={regions[index],sizes[index],true};
+        ++mapped;
+        return &pages[index];
+    }
+    void release() {}
+};
+
+static uint8_t bytes[8][256];
+static int observation(volatile uint32_t *obs,const br_arbiter *arb,int apid,uint8_t reg,
+                       uint8_t *out,uint32_t *status=nullptr) {
+    assert(!M::locked && obs==regions[2] && arb->core==regions[0] && arb->ee==0);
+    assert(apid>=0 && apid<8);
+    if (status) *status=0;
+    *out=bytes[apid][reg]; return 0;
+}
+static int repeater(volatile uint32_t *window,int id,uint8_t addr,uint8_t v) {
+    assert(!M::locked && M::writes==16 && window==regions[4] && id==2);
+    assert(v==0x40 && (addr==0xe8 || addr==0xed));
+    ++writes;
+    if (rejectRepeater) return 2;
+    bytes[id][addr]=v; return 0;
+}
+static void barrier() {
+    ++fences;
+    assert(!M::locked && M::writes==16 && !unplug);
+    if ((word(0xa60c110)&0x3800)==0x1000) word(0xa60c118)=0x7e800001;
+}
+static auto sheng_dp_is_active=+[](){return false;};
+#define br_read8_status observation
+#define br_read8 observation
+#define br_write8 repeater
+#include "entry.cpp"
+
+uint32_t nx_usb::ObserverGuard::state=0;
+extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *pan,
+                                  nx_ucsi::View *port,uint64_t *ms) {
+    assert(!M::locked);
+    *a={}; a->listening=true;
+    *pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,0,0,false};
+    *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
+    *ms=mach_continuous_time(); return true;
+}
+extern "C" bool nx_ucsi_connection(uint32_t *g,uint32_t *s) {
+    assert(!M::locked); *g=generation; *s=negotiated; return true;
+}
+extern "C" uint32_t nx_host_input(uint32_t g) {
+    assert(!M::locked);
+    return (g==generation && !(unplug && M::writes))?pairId:0;
+}
+extern "C" bool nx_ac_awake() { return power; }
+extern "C" bool nx_touch_supply_ready() { return true; }
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {
+    assert(!M::locked && M::writes==16 && p==&word(0x112000) && (clear|set)==1);
+    *p=(*p&~clear)|set; return true;
+}
+static void setup() {
+    M::reset();
+    regions[0][0]=0x70000001; regions[0][1]=768;
+    const unsigned ppid[]={0x701,0x72b,0x7fd,0x6aa,0x1cf,0x4c1,0x4c3,0x1c5};
+    const unsigned type[]={0x5147,0x02ae,0x0b0e,0x1c11,0x04ae,0x04ad,0x04ad,0x04b3};
+    const unsigned mv[]={0,0,0,1856,1800,896,1200,3104};
+    for (unsigned i=0;i<8;++i) {
+        regions[0][BR_APID_MAP/4+i]=0x1000000|(ppid[i]<<8);
+        auto &r=bytes[i];
+        r[4]=uint8_t(type[i]>>8); r[5]=uint8_t(type[i]);
+        r[8]=i==3?0x87:0x80; r[0x46]=0x80;
+        r[0x40]=r[0x42]=uint8_t(mv[i]); r[0x41]=r[0x43]=uint8_t(mv[i]>>8);
+    }
+    bytes[1][6]=2; bytes[1][0xa]=0x39; bytes[1][0xb]=0xa9;
+    bytes[2][0x51]=8; bytes[2][0x54]=3; bytes[2][0x57]=5;
+    word(0xf10b000)=1;
+    word(0x139008)=word(0x15001c)=0x10000;
+    word(0x139060)=word(0x139064)=word(0x139068)=1;
+    word(0x1fd5108)=word(0x1fd5118)=1;
+    word(0x139030)=0x105;
+    word(0xa60c120)=0x33313130; word(0xa60c110)=0x102001; word(0xa60c140)=0x4020400a;
+    word(0xa60c704)=0xf00000; word(0xa60c70c)=0xd24a74; word(0xa60c118)=0x7e800000;
+    word(0xa60c14c)=0x10420086; word(0xa60c1a0)=0x3138302a; word(0xa60c200)=0x140;
+    word(0xa6f8808)=4; word(0xa6f8810)=0x10000000;
+    word(0xa600000)=0x01100040; word(0xa600044)=1;
+}
+static void queue() {
+    reenter=true;
+    assert(nx_host_submit(generation)==0 && reports("host=running"));
+    assert(pending && nx_host_submit(generation)==-EBUSY && created==released);
+}
+static void run() {
+    assert(pending);
+    const auto f=pending; pending=nullptr; f(context,0);
+    assert(!reenter && !M::locked && exits==created);
+}
+static void retry(const char *step) {
+    queue(); run();
+    assert(reports("host=retry") && reports(step) && reports("pinned=0"));
+    assert(mapped==closed && !M::writes && nx_host_submit(generation)==-EALREADY);
+    ++generation;
+}
+int main(int argc,char **argv) {
+    assert(argc==2);
+    setup();
+    assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
+    assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
+    bootOk=false; assert(nx_host_submit(2)==-EINVAL); bootOk=true;
+    assert(nx_host_submit(8)==-EAGAIN);
+    createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
+    createFails=false; assert(!created && !mapped && !pending);
+    if (!strcmp(argv[1],"retry")) {
+        for (unsigned i=1;i<=13;++i) { failMap=calls+i; retry("step=maps"); }
+        queue(); ++pairId; run();
+        assert(reports("host=retry") && reports("step=dock") && mapped==closed);
+        ++generation;
+        createFails=true; assert(nx_host_submit(generation)==-ENOMEM && reports("host=retry"));
+        createFails=false;
+        negotiated=0x402b5a44; retry("step=dock"); negotiated=0x402b0000;
+        power=false; retry("step=dock"); power=true;
+        bytes[4][0x46]=0; retry("step=rails"); bytes[4][0x46]=0x80;
+        word(0xa60c40c)=4; retry("step=handoff"); word(0xa60c40c)=0;
+        M::busy=true; retry("step=dma"); assert(reports("dma=-22") && M::frees==1);
+        M::busy=false;
+        M::reg(0x804)=0x80000040; retry("step=dma");
+        assert(reports("dma=-4") && M::frees==2 && !fences && !writes);
+        return 0;
+    }
+    const bool refused=!strcmp(argv[1],"store");
+    if (refused) M::failStore=15;
+    unplug=!strcmp(argv[1],"unplug");
+    rejectRepeater=!strcmp(argv[1],"phy");
+    queue(); run();
+    assert(reports("pinned=1") && !reports("host=hub") && !M::frees && mapped==13 && !closed);
+    if (refused) {
+        assert(reports("host=retained") && reports("step=dma") && reports("dma=-18") &&
+               M::writes==15 && !writes && !fences);
+    } else if (unplug) {
+        assert(reports("host=stopped") && reports("step=power") && !writes && !fences);
+    } else if (rejectRepeater) {
+        assert(reports("host=retained") && reports("step=phy") && writes==1 && !fences);
+    } else {
+        // Deliberately invalid xHC capability data. Endpoint operations
+        // have their own model. Check we reached the real BoardHost gate.
+        assert(!strcmp(argv[1],"geometry") && reports("host=stopped") &&
+               reports("step=hub") && reports("result=1 ") && reports("completions=0") &&
+               reports("mbps=0") && M::locks==2 && writes==2 && fences);
+    }
+    ++generation; unplug=false;
+    assert(nx_host_submit(generation)==-EALREADY && !pending && !closed);
+}

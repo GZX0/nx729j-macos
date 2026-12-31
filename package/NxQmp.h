@@ -68,15 +68,19 @@ struct Contact {
     uint32_t generation=0, status=0;
     uint8_t misc=0, sink=0, src=0, sm=0;
     bool valid=false;
-    bool matches(const Route &r) const {
-        if (!valid || !r.consistent() || generation!=r.generation || status!=r.status ||
+    // D+/D- diagnostics use the same physical checks without inventing a
+    // lane assignment. A hardware grant still needs a consistent Route.
+    bool matchesAttachment(uint32_t gen, uint32_t word, bool reverse) const {
+        if (!valid || !gen || generation!=gen || status!=word ||
             (misc&0x3du)!=0x29 || !sm || (sm&0xc0) ||
-            bool(misc&2)!=r.reverse || bool(misc&64)!=r.source ||
-            bool(status&(1u<<20))!=r.source) return false;
+            bool(misc&2)!=reverse || bool(misc&64)!=bool(status&(1u<<20))) return false;
         const unsigned rd=src&~0x20u, supply=(status>>16)&7;
-        if (r.source) return !sink && (rd==4 || rd==8);
+        if (status&(1u<<20)) return !sink && (rd==4 || rd==8);
         if (src || (sink!=2 && sink!=4 && sink!=8)) return false;
         return (supply!=4 || sink==4) && (supply!=5 || sink==2);
+    }
+    bool matches(const Route &r) const {
+        return r.consistent() && matchesAttachment(r.generation,r.status,r.reverse);
     }
 };
 
