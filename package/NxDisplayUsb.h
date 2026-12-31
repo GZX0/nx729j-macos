@@ -78,12 +78,6 @@ inline bool pinC(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
            route.data==nx_qmp::Data::Host && !route.source;
 }
 
-template<class Evidence,class Status>
-inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now,bool aux=false) {
-    return contact(a,cc,b,now,aux) && pinC(a.alt,a.pan,a.port,now,aux) &&
-           pinC(b.alt,b.pan,b.port,now,aux) && int(b.alt.orientation)==cc.pin11;
-}
-
 // USB Type-C dedicates D+/D- independently of DP pin assignment. On a
 // quiet monitor GET_CONNECTOR_STATUS does not retrigger HPD. For this
 // separate entry use two fresh, confirmed UCSI snapshots and real CC/PMIC
@@ -97,6 +91,25 @@ inline bool dataPartner(const nx_alt::Sample &a,const nx_alt::Subscription::View
         p.contract.rdo!=UINT32_MAX && ((p.contract.rdo>>28)&7u) &&
         !(p.contract.rdo&0x80000000u) && (p.contract.rdo&(1u<<25)) &&
         p.generation!=UINT32_MAX && pan.notices!=UINT32_MAX;
+}
+// A two-lane DP dock (Pin D) also retains D+/D-. Never hand the shared
+// pair of high-speed lanes to the USB controller here. AUX, training
+// and video still require a four-lane assignment and their own owner.
+inline bool assigned(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                     const nx_ucsi::View &p,uint64_t now,bool aux=false) {
+    if (aux) return pinC(a,pan,p,now,true);
+    if (!dataPartner(a,pan,p,now)) return false;
+    if (a.mux==2) return pinC(a,pan,p,now);
+    if (a.mux!=3 || a.pin!=4 || a.hpd!=1 || a.svid!=0xff01) return false;
+    const auto route=nx_qmp::Route::select(a,pan,p,false,now);
+    return route.consistent() && route.mode==nx_qmp::Mode::Usb3Dp2 &&
+           route.data==nx_qmp::Data::Host && !route.source;
+}
+
+template<class Evidence,class Status>
+inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now,bool aux=false) {
+    return contact(a,cc,b,now,aux) && assigned(a.alt,a.pan,a.port,now,aux) &&
+           assigned(b.alt,b.pan,b.port,now,aux) && int(b.alt.orientation)==cc.pin11;
 }
 inline bool quietData(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
                       const nx_ucsi::View &p,uint64_t now) {
@@ -120,11 +133,13 @@ struct Link {
     uint32_t event=0, notices=0, rdo=0, lastGen=0, lastStatus=0, capGen=0;
     unsigned bc=0, irq=0;
     uint64_t irqSince=0;
+    unsigned mux=0,pin=0,orientation=0,hpd=0;
     template<class Evidence> static Link from(const Evidence &v) {
         const auto &p=v.port;
         return {v.alt.received,p.sampled,v.alt.events,v.pan.notices,p.contract.rdo,
                 p.events.lastGen,p.events.lastStatus,p.events.capGen,p.contract.bc,
-                unsigned(v.alt.irq)|(unsigned(v.alt.irqChain)<<1),v.alt.irqSince};
+                unsigned(v.alt.irq)|(unsigned(v.alt.irqChain)<<1),v.alt.irqSince,
+                v.alt.mux,v.alt.pin,v.alt.orientation,v.alt.hpd};
     }
     // Identity alone is not a time-limited grant. Only compare it
     // across operations that each perform their own two fresh GETs.
@@ -132,7 +147,8 @@ struct Link {
         return prior.received && prior.received==received &&
             event==prior.event && notices==prior.notices && rdo==prior.rdo &&
             lastGen==prior.lastGen && lastStatus==prior.lastStatus &&
-            capGen==prior.capGen && bc==prior.bc && irq==prior.irq && irqSince==prior.irqSince;
+            capGen==prior.capGen && bc==prior.bc && irq==prior.irq && irqSince==prior.irqSince &&
+            mux==prior.mux && pin==prior.pin && orientation==prior.orientation && hpd==prior.hpd;
     }
     bool follows(const Link &prior,uint64_t now) const {
         return prior.sampled<sampled && now>=sampled && now-prior.sampled<nx_ucsi::View::validMs &&

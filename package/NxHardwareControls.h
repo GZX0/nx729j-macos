@@ -430,7 +430,7 @@ static int nx_screen_audit_action SYSCTL_HANDLER_ARGS {
   const int rc=nx_screen_audit_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
-// Pin C is not an idle display. Neither the generic HID path nor a
+// An assigned screen is not an idle dock. Neither the generic HID path nor a
 // telemetry request may ever enter this path. Require the complete pair
 // of providers and both result readers, even for the non-writing check.
 static inline __attribute__((always_inline)) int nx_screen_request SYSCTL_HANDLER_ARGS {
@@ -458,8 +458,8 @@ static int nx_screen_check_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_screen_request(oidp,arg1,0,req);
 }
-static const char d_nx_screen_check[] BDE_DC = "NX729J powered Pin C HID preflight without controller writes";
-static const char d_nx_screen_hid[] BDE_DC = "NX729J bounded Pin C USB2 HID after a matching preflight";
+static const char d_nx_screen_check[] BDE_DC = "NX729J powered Pin C or D HID preflight without controller writes";
+static const char d_nx_screen_hid[] BDE_DC = "NX729J bounded Pin C or D USB2 HID after a matching preflight";
 SYSCTL_PROC(_kern, OID_AUTO, nxscreen_hid_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_screen_check_action, "I", d_nx_screen_check);
 SYSCTL_PROC(_kern, OID_AUTO, nxscreen_hid_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,

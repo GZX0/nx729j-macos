@@ -297,9 +297,10 @@ struct Handset : InputHub {
     }
     void unlockStream() { assert(locked);locked=false; }
     uint64_t nowMs() const { return clockBase+elapsed/1000; }
+    bool changeWhileChecking=false;
     bool evidence(nx_host_path::Evidence &out,uint64_t &stamp) {
         assert(!locked && !running);
-        out=reads++<2?before:after;
+        out=reads++<(changeWhileChecking?1u:2u)?before:after;
         stamp=nowMs();return true;
     }
     bool varySinkSm=false;
@@ -585,6 +586,30 @@ static void quietDock() {
 }
 static void fourLaneDock() {
     for (unsigned flip=0;flip<2;++flip) {
+        for (unsigned fault=0;fault<8;++fault) {
+            Handset b(false,flip,true,true);
+            b.before.alt.mux=3;b.before.alt.pin=4;
+            if (fault==1) b.before.alt.orientation^=1;
+            if (fault==2) b.before.alt.irq=1;
+            if (fault==3) b.before.port.contract.rdo^=1u<<25;
+            if (fault==4) b.before.alt.pin=3;
+            b.changeWhileChecking=fault==7;
+            if (fault!=5 && fault!=7) b.after=b.before;
+            reports.clear();
+            const auto r=b.trial(false,Wiring::UtmiOnly,fault==6?Link::Usb3:Link::Usb2,false,true);
+            if (fault==5) {
+                // The assignment changed after halt, before final re-read.
+                assert(r.result==Result::Changed && r.touched && r.halted && !r.linkMbps && !r.config.number);
+                continue;
+            }
+            if (fault) {
+                assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite);
+                continue;
+            }
+            assert(r.result==Result::Hub && r.halted && r.inputs==2 && r.linkMbps==480);
+            assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+            assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+        }
         {
             Handset b(false,flip,true);
             reports.clear();

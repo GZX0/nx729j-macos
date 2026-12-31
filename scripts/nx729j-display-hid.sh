@@ -15,20 +15,22 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux|train-link|test-pattern' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux|probe-aux|train-link|test-pattern' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
 case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
 refresh=0
+pin_d=0
+case "$1" in test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;; esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
     test-pattern) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_pattern ;;
     train-link) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_train ;;
     check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
-    test-pin-c|keep-pin-c|keep-pin-c-ports) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
+    test-pin-c|keep-pin-c|keep-pin-c-ports|test-pin-d|keep-pin-d|keep-pin-d-ports) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
     test-usb2|keep-usb2|keep-usb2-ports) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
     *) usage ;;
 esac
@@ -59,13 +61,13 @@ if [ "$keep" = 1 ]; then
     . ./nx729j-hid-watch.inc
 fi
 
-# Require a current Pin C assignment before the first GET. Only kernel
+# Require the selected current assignment before the first GET. Only kernel
 # state is authoritative. The generation and power checks are repeated
 # under lock, at the PMIC contact, during handoff and throughout input.
 signal() {
     rows=$(/usr/sbin/sysctl -n "kern.$preflight" "kern.$start" kern.nxpan \
         kern.nxalt kern.nxpan kern.nxhost && printf '#') || return 1
-    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" -v independent="$independent" -v service="$aux" '
+    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" -v independent="$independent" -v service="$aux" -v split_lanes="$pin_d" '
     NR==7 && $0=="#" {done=1; next}
     NR>6 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
     NR<3 {if ($0!="0") exit 1; next}
@@ -85,11 +87,12 @@ signal() {
         if (NF!=18 || $1!="alt=dp" || $2!="port=0" || $3!~/^events=[1-9][0-9]*$/ ||
             $4!~/^age_ms=[0-9]+$/ || substr($4,8)+0>=27000 ||
             $5!~/^orientation=(normal|reverse)$/ || $6!="svid=ff01" ||
-            $7!="mux=2" || $8!="pin=3" || $9!="hpd=1" ||
+            $7!=(split_lanes?"mux=3":"mux=2") || $8!=(split_lanes?"pin=4":"pin=3") || $9!="hpd=1" ||
             ($10!="irq_event=0" && (service=="0" || $10!="irq_event=1")) ||
-            $11!="dp_mux_lanes=4" || $18!="applied=0") exit 1
+            $11!=(split_lanes?"dp_mux_lanes=2":"dp_mux_lanes=4") || $18!="applied=0") exit 1
         if (gen && ($12!="aux_target=" substr($5,13) || $13!="gate=hpd" ||
-            $14!="gen=" gen || $15!="qmp_plan=dp4" || $16!="usb_data=host" || $17!="qmp_gen=" gen)) exit 1
+            $14!="gen=" gen || $15!=(split_lanes?"qmp_plan=usb3-dp2":"qmp_plan=dp4") ||
+            $16!="usb_data=host" || $17!="qmp_gen=" gen)) exit 1
         side=($5=="orientation=normal"?"cc1":"cc2")
         tag=side " " $3 " " $10 " " pan; next
     }

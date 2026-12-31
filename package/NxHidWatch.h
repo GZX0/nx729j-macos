@@ -12,7 +12,7 @@ using Input=nx_battery::UsbInput::View;
 using Battery=nx_battery::Reading;
 using Alt=nx_alt::Sample;
 using Pan=nx_alt::Subscription;
-enum Mode : unsigned { Dock=1, Source, Quiet, PinC, Companion };
+enum Mode : unsigned { Dock=1, Source, Quiet, Screen, Companion };
 enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
 enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host, Heat, Sensor };
 enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
@@ -100,8 +100,8 @@ struct Watch {
                 return nx_qmp::idlePoweredUsb2(a,pan,p,now) &&
                        (!paired || (!pan.notices && nx_pipe::port(a,pan,p,now)));
             case Quiet: return nx_display_usb::quietData(a,pan,p,now);
-            case PinC:
-                if (a.recent(now)) return nx_display_usb::pinC(a,pan,p,now);
+            case Screen:
+                if (a.recent(now)) return nx_display_usb::assigned(a,pan,p,now);
                 // PAN is edge-triggered. Its absence after 30 s must
                 // neither renew a DP grant nor tear down an unrelated
                 // UTMI transfer. Only keep an already running D+/D-
@@ -137,7 +137,7 @@ struct Watch {
         Watch next{};
         next.mode=p.status==nx_otg::sourceWord ? Source :
             nx_display_usb::quietData(a,pan,p,now) ? Quiet :
-            nx_display_usb::pinC(a,pan,p,now) ? PinC : Dock;
+            nx_display_usb::assigned(a,pan,p,now) ? Screen : Dock;
         next.port=p; next.input=i; next.alt=a; next.notices=pan.notices;
         if (!next.route(a,pan,p,now) || !next.measured(p,i,b,now)) return false;
         next.phase=Armed; next.root=gen; next.first=i.generation;

@@ -139,7 +139,7 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super, auxOnly, auxDrive, training, chart, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, auxOnly, auxDrive, training, chart, outlets;
     nx_dp_aux::Report auxReport{};
     bool parked=false;
     bool monitoring=false;
@@ -216,7 +216,7 @@ class Machine final {
             (sheng_dp_is_active && sheng_dp_is_active()) ||
             (watching ? !nx_hid_watch_live(gen) :
             (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
-             auxOnly ? nx_aux_input(gen) : pinC ? nx_screen_hid_input(gen) :
+             auxOnly ? nx_aux_input(gen) : assigned ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
              hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
             invalid=true;
@@ -316,7 +316,7 @@ class Machine final {
                 return false;
             report.ss=sig;
         } else if (screen) {
-            if (pinC || dataOnly) {
+            if (assigned || dataOnly) {
                 if (!(dataOnly ? nx_display_usb::dataContact(a,port,b,u) :
                                  nx_display_usb::inputContact(a,port,b,u,auxOnly))) return false;
                 report.link=nx_display_usb::Link::from(b);
@@ -384,7 +384,7 @@ public:
             v.port.generation!=gen) return false;
         if (super) return nx_pipe::port(v.alt,v.pan,v.port,now);
         if (dataOnly) return nx_display_usb::quietData(v.alt,v.pan,v.port,now);
-        if (pinC) return nx_display_usb::pinC(v.alt,v.pan,v.port,now,auxOnly);
+        if (assigned) return nx_display_usb::assigned(v.alt,v.pan,v.port,now,auxOnly);
         if (screen) return auditOnly && nx_display_usb::port(v.alt,v.pan,v.port,now);
         if (sourcePort)
             return (auditOnly || hidTrial) && nx_otg::settled(v.port,now) && nx_otg::quiet(v.alt,v.pan);
@@ -404,7 +404,7 @@ public:
             });
         },false);
         if (!active() || s.generation!=gen || !s.directionMatches()) return false;
-        if ((sourcePort || pinC || dataOnly || super) && connector.valid) {
+        if ((sourcePort || assigned || dataOnly || super) && connector.valid) {
             const auto c=s.contact();
             if (!c.valid || c.misc!=connector.misc || !nx_display_usb::sameSm(c.sm,connector.sm,screen) ||
                 c.src!=connector.src || c.sink!=connector.sink || c.status!=connector.status)
@@ -489,7 +489,7 @@ public:
     static int heartbeat(Machine &s,unsigned count,unsigned keys,unsigned mouse) {
         if (!s.hidTrial || s.auditOnly || !s.host || !s.active()) return -1;
         if (!s.watching) {
-            const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.pinC ? nx_hid_watch::PinC :
+            const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.assigned ? nx_hid_watch::Screen :
                             s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
             if ((!count && s.sourcePort) || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
             s.watching=true;
@@ -525,7 +525,7 @@ public:
             bool allowOutlets=false)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
-         pinC((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),
+         assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),
          auxOnly(display>=4),auxDrive(display>=5),training(display==6 || display==7),chart(display==7),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
@@ -600,7 +600,7 @@ public:
     bool displayProbe() {
         report.step="dp-handoff";
         uint32_t reset=0;
-        if (!auditOnly || !pinC || !screen || sourcePort || hidTrial || super ||
+        if (!auditOnly || !assigned || !screen || sourcePort || hidTrial || super ||
             !readPhysical(0x139000,reset)) return false;
         parked=(reset&1)!=0;
         // A core held in reset must never be dereferenced. A live core
@@ -650,7 +650,7 @@ public:
         if (sourcePort) report.otg="unknown";
         if (screen) {
             report.display="unknown";
-            if (sourcePort || (!auditOnly && !((pinC || dataOnly) && hidTrial))) return false;
+            if (sourcePort || (!auditOnly && !((assigned || dataOnly) && hidTrial))) return false;
         }
         since=nowMs();
         report.step="maps";
@@ -690,7 +690,7 @@ public:
         return line() && pipeHeld();
     }
     State run() {
-        if (auditOnly || (screen && !pinC && !dataOnly) || !inspect()) return Retryable;
+        if (auditOnly || (screen && !assigned && !dataOnly) || !inspect()) return Retryable;
         report.step="dma";
         const bool mappedDma=domain.prepare(gen,this,held,halted);
         report.pinned=domain.retained();
@@ -701,7 +701,7 @@ public:
         report.step="phy";
         const auto phy=super ? hostphy::Transition<Machine>(*this,gen).pipe(false) :
             dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid(report.displayClock) :
-            pinC ? hostphy::Transition<Machine>(*this,gen).runScreenHid(report.displayClock) :
+            assigned ? hostphy::Transition<Machine>(*this,gen).runScreenHid(report.displayClock) :
             sourcePort && hidTrial ?
             hostphy::Transition<Machine>(*this,gen).runSourceHid() : hostphy::prepare(*this,gen);
         report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);
@@ -720,7 +720,7 @@ public:
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
         const auto r=super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
-            dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
+            dataOnly ? probe.runDataHid(*this) : assigned ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
         if (hidTrial) sink.revoke(gen);
         report.trace=r.trace;
@@ -772,8 +772,8 @@ public:
         while (!take()) IOSleep(1);
         if (s.auditOnly) {
             s.report.dedicated=pass && s.dataOnly;
-            s.report.observed=pass && s.screen && !s.pinC && !s.dataOnly;
-            s.report.checked=pass && s.pinC && !s.auxOnly;
+            s.report.observed=pass && s.screen && !s.assigned && !s.dataOnly;
+            s.report.checked=pass && s.assigned && !s.auxOnly;
             if (s.auxOnly) {
                 s.auxReport.generation=s.gen;
                 s.auxReport.input=s.pair;
@@ -799,7 +799,7 @@ public:
 } // namespace
 } // namespace nx_usb::powered
 
-// 0 normal dock/OTG, 1 passive display or live Pin C, 2 independent
+// 0 normal dock/OTG, 1 passive display or live Pin C/D, 2 independent
 // USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
 // 4 DPTX0 preflight, 5 DPTX0 AUX only. Both exclude xHC and USB DMA.
 // Only the separate display wrappers may touch a quiescent display
@@ -817,7 +817,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
-    // non-writing Pin C preflight. Only screen+hid (without audit) may
+    // non-writing Pin C/D preflight. Only screen+hid (without audit) may
     // consume that result and a new measurement to begin a short trial.
     if ((audit && hid && !screen) || (screen && !audit && !hid)) return -EINVAL;
     const unsigned token=super ? (hid?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
@@ -847,7 +847,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         nx_host_path::Evidence e{};
         if (!nx_port_evidence(&e.alt,&e.pan,&e.port,&at) || e.port.generation!=gen ||
             !(dataOnly ? nx_display_usb::quietData(e.alt,e.pan,e.port,at) :
-                         nx_display_usb::pinC(e.alt,e.pan,e.port,at,auxOnly))) return -EAGAIN;
+                         nx_display_usb::assigned(e.alt,e.pan,e.port,at,auxOnly))) return -EAGAIN;
         link=nx_display_usb::Link::from(e);
         indications=e.port.events.indications;
         if (!dataOnly) reverse=e.alt.orientation;

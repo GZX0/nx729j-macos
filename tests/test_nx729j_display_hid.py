@@ -74,6 +74,10 @@ fake_sysctl() {
             if [ "$fault" = changed ] && [ "$n" = 10 ]; then x=6; fi
             pan="pan=listening wait=0 notices=$x confirmed=$x err=0"
             alt="alt=dp port=0 events=7 age_ms=410 orientation=normal svid=ff01 mux=2 pin=3 hpd=1 irq_event=0 dp_mux_lanes=4 aux_target=normal gate=hpd gen=$n qmp_plan=dp4 usb_data=host qmp_gen=$n applied=0"
+            if [ "$fault" = split ] || [ "$fault" = split-plan ] || { [ "$fault" = reassign ] && [ "$n" = 10 ]; }; then
+                alt=$(printf '%s' "$alt" | sed 's/mux=2 pin=3/mux=3 pin=4/;s/dp_mux_lanes=4/dp_mux_lanes=2/')
+                if [ "$fault" != split-plan ]; then alt=$(printf '%s' "$alt" | sed 's/qmp_plan=dp4/qmp_plan=usb3-dp2/'); fi
+            fi
             if [ "$fault" = pulse ] || { [ "$fault" = late-pulse ] && [ "$n" = 10 ]; }; then
                 alt=$(printf '%s' "$alt" | sed 's/irq_event=0/irq_event=1/')
             fi
@@ -200,6 +204,16 @@ class DisplayHid(unittest.TestCase):
             self.simulate(fault,1,"measure measure",arg="refresh-pan")
         for fault in ("duplicate","broken"):
             self.simulate(fault,1,"measure measure refresh",arg="refresh-pan")
+
+    def test_split_dock(self):
+        self.simulate("split",0,"measure preflight measure trial",arg="test-pin-d")
+        self.simulate("split",0,"measure preflight measure arm trial",arg="keep-pin-d")
+        self.simulate("split",0,"measure preflight measure arm ports",arg="keep-pin-d-ports")
+        self.simulate("split",1,"",arg="check-aux")
+        self.simulate("split",1,"",arg="test-pin-c")
+        self.simulate("ok",1,"",arg="test-pin-d")
+        self.simulate("split-plan",1,"measure",arg="test-pin-d")
+        self.simulate("reassign",1,"measure preflight measure",arg="test-pin-c")
 
     def test_renewal(self):
         for arg,check,start in (("keep-usb2","pair-check","pair-trial"),("keep-pin-c","preflight","trial")):

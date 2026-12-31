@@ -26,6 +26,7 @@ extern "C" int nx_dpair_submit(unsigned);
 extern "C" int nx_screen_check_submit(unsigned);
 extern "C" int nx_screen_hid_submit(unsigned);
 static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
+static bool splitLanes;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage, superFixture, losePipe;
 static unsigned flipAfter;
@@ -238,7 +239,7 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
     }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
     if (screenFixture) {
-        a->mux=2; a->pin=3; a->orientation=unsigned(word(0xf10b004)&1);
+        a->mux=splitLanes?3:2; a->pin=splitLanes?4:3; a->orientation=unsigned(word(0xf10b004)&1);
         if (screenMode) {
             a->received=4900;
             a->irq=attention;
@@ -777,7 +778,8 @@ int main(int argc,char **argv) {
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
     }
-    if (!strncmp(argv[1],"pin-c",5)) {
+    if (!strncmp(argv[1],"pin-c",5) || !strncmp(argv[1],"pin-d",5)) {
+        splitLanes=argv[1][4]=='d';
         generation=8;
         passive=idleDock=hpd=screenFixture=screenMode=true;
         bytes[1][0xa]=0x19;
@@ -800,6 +802,11 @@ int main(int argc,char **argv) {
         ++pairId;
         assert(nx_hid_submit(generation)==-EAGAIN && !pending);
         epoch+=!strcmp(argv[1],"pin-c-old")?4000:100;
+        if (!strcmp(argv[1],"pin-d-changed")) {
+            splitLanes=false;
+            assert(nx_screen_hid_submit(generation)==-EAGAIN && !pending && !writes && !M::writes);
+            return 0;
+        }
         if (!strcmp(argv[1],"pin-c-flip")) {bytes[1][0xb]=0xab; word(0xf10b004)=1;}
         changeContract=!strcmp(argv[1],"pin-c-pd");
         changePan=!strcmp(argv[1],"pin-c-event");
@@ -818,7 +825,7 @@ int main(int argc,char **argv) {
         if (!strcmp(argv[1],"pin-c-after")) changePan=true;
         reenter=true;
         run();
-        if (outlets || !strcmp(argv[1],"pin-c") || utmi) {
+        if (outlets || !strcmp(argv[1],"pin-c") || splitLanes || utmi) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
             assert(reports(" hid=1") && reports("result=1 "));
         } else {

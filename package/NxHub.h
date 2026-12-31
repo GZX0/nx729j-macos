@@ -949,7 +949,7 @@ class BoardHost {
             return false;
         if (sourceInput && (!nx_otg::settled(insertion.port,now) ||
             !nx_otg::quiet(insertion.alt,insertion.pan))) return false;
-        if (screenInput && !nx_display_usb::pinC(insertion.alt,insertion.pan,insertion.port,now))
+        if (screenInput && !nx_display_usb::assigned(insertion.alt,insertion.pan,insertion.port,now))
             return false;
         if (dataInput && !nx_display_usb::quietData(insertion.alt,insertion.pan,insertion.port,now))
             return false;
