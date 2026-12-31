@@ -10,7 +10,49 @@ struct AuxWire {
     unsigned n=0, caps=0, reads=0, writes=0, addr=0, clear=0, segment=0, commands=0;
     unsigned attempt=0;
     bool extended=false;
-    uint8_t tx[5]{}, rx[16]{}, image[512]{};
+    uint8_t tx[20]{}, rx[16]{}, image[512]{};
+    enum Channel { Clean, NoRecovery, NoAlignment, DropClock, Weak, FailedExit, ChangedPeer, Concurrent, Reserved };
+    Channel channel=Clean;
+    bool allowLink=false;
+    unsigned linkReads=0, linkWrites=0, cr=0, eq=0, after=0, nackAt=0, changeAt=0;
+    uint8_t version=0x14, types=3, interval=0, power=1, mst=0, lanes=4, laneCtrl[9]{}, assr=0;
+    void native(unsigned a,bool reading) {
+        assert(allowLink);
+        if (reading) ++linkReads; else ++linkWrites;
+        if (a==0x600 && reading && n==1) {rx[0]=power;return;}
+        if (a==0x111 && reading && n==1) {rx[0]=mst;return;}
+        if (a==0x100 && reading && n==9) {
+            if (channel==Concurrent && linkWrites>=4) laneCtrl[6]=1;
+            memcpy(rx,laneCtrl,9);
+            return;
+        }
+        if (a==0x202 && reading && n==6) {
+            assert(laneCtrl[0]==6 && (laneCtrl[1]&127)==4 && laneCtrl[7]==0 && laneCtrl[8]==1);
+            if (laneCtrl[2]==0x21) {
+                ++cr;
+                if (channel==NoRecovery) return;
+                if (channel==Weak && cr==1) {rx[5]=0x50;return;}
+                rx[0]=rx[1]=0x11;
+            } else {
+                if (laneCtrl[2]) {
+                    assert(laneCtrl[2]==0x22 || laneCtrl[2]==0x23 || laneCtrl[2]==7);
+                    ++eq;
+                    if (channel==DropClock) {rx[1]=0x11;return;}
+                    if (channel==NoAlignment || (channel==Weak && eq==1)) {
+                        rx[0]=rx[1]=0x11;rx[4]=6;return;
+                    }
+                } else {
+                    ++after;
+                    if (channel==FailedExit) return;
+                }
+                rx[0]=rx[1]=0x77;rx[2]=channel==ChangedPeer ? 0x41 : 1;
+            }
+            return;
+        }
+        assert(!reading && ((a==0x100 && n==2) || (a==0x102 && n==1) ||
+                           (a==0x103 && n==4) || (a==0x107 && n==2)));
+        memcpy(laneCtrl+(a-0x100),tx+4,n);
+    }
     static void checksum(uint8_t *v) {
         v[127]=0;
         for (unsigned i=0;i<127;++i) v[127]=uint8_t(v[127]-v[i]);
@@ -34,18 +76,19 @@ struct AuxWire {
         const unsigned a=(unsigned(tx[0]&15)<<16)|(unsigned(tx[1])<<8)|tx[2];
         const bool reading=(tx[0]&0x10)!=0;
         n=tx[3]+1;
-        assert(n<=16 && queued==(reading?4u:5u));
+        assert(n<=16 && queued==(reading?4u:4u+n));
         memset(rx,0,sizeof rx);
         if (flags==0x200) {
-            assert(reading);
             if (a==0 || a==0x2200) {
+                assert(reading);
                 assert(n==15 && (!a || extended));
                 ++caps;
-                rx[0]=0x14;rx[1]=30;rx[2]=0xc4;rx[3]=0x80;
+                rx[0]=version;rx[1]=30;rx[2]=uint8_t(lanes|128|((types&1)<<6));rx[3]=uint8_t((types&2)<<6);
+                rx[13]=assr;rx[14]=interval;
                 if (extended && !a) rx[14]=128;
                 if (fault==InvalidCaps) rx[2]=0x83;
                 if (fault==Changed && caps>=2) rx[1]=20;
-            } else assert(false);
+            } else native(a,reading);
         } else if (flags==0xb00) {
             assert(!reading && n==1 && (a==0x30 || a==0x50));
             if (a==0x30) {assert(tx[4]==1);segment=1;}
@@ -60,6 +103,8 @@ struct AuxWire {
         }
         queued=0;
         status=SHENG_DP_INTR_AUX_DONE;
+        if (commands==nackAt) status=SHENG_DP_INTR_NACK_DEFER;
+        if (commands==changeAt) stopAt=calls+1;
         if (commands==1) switch (fault) {
             case Timeout: status=0;break;
             case Nack: status|=SHENG_DP_INTR_NACK_DEFER;break;
@@ -98,7 +143,7 @@ struct AuxWire {
             case irq: assert(value==(status<<1)); status=0; ++irqs; return true;
             case fifo:
                 if (value==0x80000001u) {rxPos=0;return true;}
-                assert(queued<5 && (value&~0xff00u)==(queued?0u:0x80000000u));
+                assert(queued<sizeof tx && (value&~0xff00u)==(queued?0u:0x80000000u));
                 tx[queued++]=uint8_t(value>>8); return true;
             case trans:
                 if (value) submit(value);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // SM8550 DPTX0 AUX. Linux 6.18.66 drivers/gpu/drm/msm/dp/{dp_aux.c,dp_reg.h}.
-// No user payload, DPCD writes, address scans, HDCP, lane training or DMA.
+// Discovery has no DPCD writes. A distinct, explicitly requested training
+// session can use fixed link commands. No arbitrary payload or DMA.
 #pragma once
 #include "NxDpMode.h"
 
@@ -29,6 +30,7 @@ struct Scratch {
     uint8_t raw[512]{}, caps[16]{};
     void erase() { memset(this,0,sizeof(*this)); }
 };
+template<class IO,class Source> class Training;
 template<class IO>
 struct Transfer {
     IO &io;
@@ -38,7 +40,7 @@ struct Transfer {
         if (!result.error) result.error=e;
         return -4;
     }
-    // The only writes to a remote device are one-byte E-DDC offset and
+    // Discovery only sends writes for the one-byte E-DDC offset and
     // segment selects from eddc(). No remote addresses from sysctls.
     static bool access(bool native,bool read,unsigned address,const uint8_t *data,
                        unsigned n,bool more) {
@@ -52,6 +54,12 @@ struct Transfer {
     int send(bool native,bool read,unsigned address,uint8_t *data,unsigned n,bool more) {
         if (result.error) return -4;
         if (!access(native,read,address,data,n,more)) return fail(Sink::Address);
+        return packet(native,read,address,data,n,more);
+    }
+private:
+    template<class,class> friend class Training;
+    int packet(bool native,bool read,unsigned address,uint8_t *data,unsigned n,bool more) {
+        if (result.error || !data || !n || n>16 || address>0xfffff) return fail(Sink::Address);
         if (result.frames>=240) return fail(Sink::Limit);
         if (read) memset(data,0,n);
         unsigned status=0, value=0;
@@ -100,7 +108,12 @@ struct Transfer {
         ++result.returned;
         return int(n);
     }
+public:
     bool discover() {
+        return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;});
+    }
+    template<class Accept>
+    bool discover(Accept accept) {
         result={};
         scratch.erase();
         auto current=[&]() {return !result.error && io.attached();};
@@ -122,6 +135,7 @@ struct Transfer {
             result.lanes=s.dpcd.max_lanes; result.modes=s.edid.mode_count;
             result.count=s.sink_count; result.converter=s.dpcd.downstream_present!=0;
             result.width=selection.h_active; result.height=selection.v_active; result.hz=selection.refresh_hz;
+            if (!accept(s,scratch.caps)) {result.clearResult();ok=false;}
         }
         scratch.erase();
         return ok;
