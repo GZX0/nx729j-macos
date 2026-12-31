@@ -362,7 +362,9 @@ static void superSpeed(const char *mode) {
     generation=4; pairId=8;
     passive=true;
     const bool reverse=!strcmp(mode,"ss-reverse");
-    const bool gen2=!strcmp(mode,"ss-10");
+    const bool badPrefix=!strcmp(mode,"ss-bos-prefix"), missingRate=!strcmp(mode,"ss-bos-rate");
+    const bool shortRead=!strcmp(mode,"ss-bos-short"), bosChanged=!strcmp(mode,"ss-bos-change");
+    const bool gen2=!strcmp(mode,"ss-10") || missingRate || shortRead;
     const bool loss=!strcmp(mode,"ss-drop");
     const bool refused=!strcmp(mode,"ss-refuse");
     const bool mismatch=!strcmp(mode,"ss-mismatch");
@@ -423,6 +425,11 @@ static void superSpeed(const char *mode) {
     unsigned saved[0x4000/4]; memcpy(saved,regions[13],sizeof saved);
     worker_xhc::Bus bus(badConfig?worker_xhc::changedConfig:wrongSpeed?worker_xhc::wrongSpeed:worker_xhc::ok,
                         gen2||capped?5:4);
+    bus.addressedBos=true;
+    if (badPrefix) bus.fault=worker_xhc::bosPrefix;
+    if (missingRate) bus.fault=worker_xhc::bosRate;
+    if (shortRead) bus.fault=worker_xhc::bosShort;
+    if (bosChanged) bus.fault=worker_xhc::bosChange;
     controller=&bus; losePipe=loss;
     memcpy(regions[9],bus.regs,sizeof bus.regs);
     passive=false; reenter=true;
@@ -431,12 +438,16 @@ static void superSpeed(const char *mode) {
     // A trained SuperSpeed port must never receive a USB2 reset.
     assert(M::writes==16 && writes==2 && !bus.resets && !bus.running && word(0xa6f8808)==4 &&
            reports("pinned=1") && reports("halted=1") && mapped-closed==14 && !M::frees);
-    if (loss || badConfig || wrongSpeed || capped) {
+    if (badPrefix || missingRate || shortRead || bosChanged) {
+        assert(reports("host=stopped") && reports("mbps=0 config=0") && bus.bells==8);
+        assert(reports(shortRead?"result=10 ":bosChanged?"result=7 ":"result=21 "));
+    } else if (loss || badConfig || wrongSpeed || capped) {
         assert(reports("host=stopped") && reports("mbps=0 config=0"));
         if (loss) assert(bus.bells==3);
         if (capped || wrongSpeed) assert(!bus.bells && reports("result=9 "));
     } else {
-        assert(bus.bells==7 && !bus.active && reports("host=hub") && reports("result=15 completions=7") &&
+        for (unsigned i=0;i<256;++i) assert(!bus.mem.p[0x6000+i]);
+        assert(bus.bells==9 && !bus.active && reports("host=hub") && reports("result=15 completions=9") &&
                reports(gen2?"mbps=10000 config=3":"mbps=5000 config=3"));
     }
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));

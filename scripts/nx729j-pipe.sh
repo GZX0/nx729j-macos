@@ -92,7 +92,7 @@ printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
         $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&
         $9=="phy=10" && $10=="err=0" && $11~/^reg=[0-9a-f]+$/ && $12~/^value=[0-9a-f]+$/ &&
         $13~/^writes=[1-9][0-9]*$/ && $14=="repeater=0" && $15=="xhc=12" &&
-        $16=="result=15" && $17=="completions=7" && $18=="halted=1" &&
+        $16=="result=15" && $17=="completions=9" && $18=="halted=1" &&
         $19~/^mbps=(5000|10000)$/ && $20~/^config=[1-9][0-9]*$/ && substr($20,8)+0<=255 {ok=1}
     END {if (NR!=1 || !ok) exit 1}' || stop 'No confirmed SuperSpeed result. Read status.'
 printf '%s\n' "$line"

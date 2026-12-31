@@ -312,7 +312,14 @@ class Probe {
         r.step=step;
         if (!live()) return false;
         const unsigned off=cursor;
-        if ((!granted && !inputRun) || !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
+        // An inherited PIPE authorizes a standard BOS read at address
+        // state, not a configuration, feature, or hub-class operation.
+        const bool bos=inheritedPipe && link==Link::Usb3 && root==caps.usb3 &&
+            (speed==4 || speed==5) && q==Query::Bos && !arg && dst &&
+            ((step==Step::BosHeader && bytes==HubBos::headerBytes && cursor==Area::setup(3)) ||
+             (step==Step::BosBody && bytes>=15 && cursor==Area::setup(4)));
+        if ((!granted && !inputRun && !bos) ||
+            !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
         if (q==Query::Enable) r.configurationUnresolved=true;
         if (!submit(off,true,1,bytes?32:16)) return false;
         io.fence();
@@ -344,13 +351,13 @@ class Probe {
         if (!query(Step::BosHeader,Query::Bos,0,sizeof head,head)) return false;
         const unsigned n=HubBos::size(head);
         if (!n) return fail(Result::Capability);
-        if (!query(Step::BosBody,Query::Bos,0,n,body)) return false;
-        const bool ok=HubBos::parse(head,body,n,speed);
+        const bool complete=query(Step::BosBody,Query::Bos,0,n,body);
+        const bool ok=complete && HubBos::parse(head,body,n,speed);
         // Erase opaque capabilities after the completed transfer. Do not
         // touch a DMA buffer after loss of its lease or a failed transfer.
         volatile uint8_t *bytes=body;
         for (unsigned i=0;i<n;++i) bytes[i]=0;
-        if (!live()) return false;
+        if (!complete || !live()) return false;
         for (unsigned i=0;i<n;++i) mem.p[buffer+i]=0;
         return ok || fail(Result::Capability);
     }
@@ -635,6 +642,7 @@ class Probe {
                 r.result=Result::Hub;
                 return true;
             }
+            if (inheritedPipe && !checkBos()) return false;
             if (grant.check && !survey(config,identity)) return false;
         }
         if (!command(Step::Disable,10,1,0,1u<<24)) return false;

@@ -36,7 +36,7 @@ SECOND = FIRST.replace("gen=9", "gen=10").replace("input=5", "input=6")
 AUDIT = ("audit=pipe gen=9 input=5 step=pipe rail=2 page=000 phy=3 err=0 reg=0a60c2c0 value=00000000 "
          "writes=0 dma=0")
 RESULT = ("host=hub gen=10 step=hub input=6 rail=2 page=000 dma=2 pinned=1 phy=10 err=0 reg=0a600044 "
-          "value=00000001 writes=31 repeater=0 xhc=12 result=15 completions=7 halted=1 mbps=5000 config=3")
+          "value=00000001 writes=31 repeater=0 xhc=12 result=15 completions=9 halted=1 mbps=5000 config=3")
 
 
 @unittest.skipUnless(SH, "requires sh")
@@ -82,5 +82,5 @@ class Pipe(unittest.TestCase):
 
     def test_report(self):
         for wrong in (RESULT.replace("mbps=5000", "mbps=480"), RESULT.replace("halted=1", "halted=0"),
-                      RESULT.replace("completions=7", "completions=5"), RESULT+" private"):
+                      RESULT.replace("completions=9", "completions=7"), RESULT+" private"):
             self.simulate(result=wrong)

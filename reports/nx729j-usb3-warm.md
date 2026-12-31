@@ -2,7 +2,7 @@
 
 ## 当前进度
 
-新增一条由 SSH 单独启动的 SuperSpeed 主机路径，目标是读取带电空 Hub 的设备和配置描述符，随后释放设备槽并停机。此路径不会向 Hub 发送 SET_CONFIGURATION，不会上挂系统磁盘。速率字段表示 xHCI 根端口协商值，实际吞吐量仍需单独实测。当前 fbbecf0 尚未运行此项。
+新增一条由 SSH 单独启动的 SuperSpeed 主机路径，目标是读取带电空 Hub 的设备、配置和 BOS 描述符，随后释放设备槽并停机。此路径不会向 Hub 发送 SET_CONFIGURATION，不会上挂系统磁盘。速率字段表示 xHCI 根端口协商值，实际吞吐量仍需单独实测。当前 fbbecf0 尚未运行此项。
 
 红魔同机 [Linux 设备树](https://github.com/KFCheems/nx729j-mainline-linux/blob/fcd37871e01c5fca37d1fb2859a54469647ed132/kernel/dts/sm8550-nubia-nx729j.dts#L1170-L1178) 把组合 PHY 的两路电源接到 L3E、L3F。HyperOS 4 的七份基础树给出 1.2 V 和 0.880–0.912 V，DTBO 14 的第 13 个片段用 periph-5c3-supply 指向 L3F。Linux 6.18.66 的 qcom-rpmh-regulator.c 将 PM8550VE 的 LDO3 归为 NLDO515。[本机校验](../scripts/nx729j-io-wiring.py)同时检查了 USB3 表和 QMP 控制寄存器偏移。
 
@@ -13,8 +13,8 @@
 - 管理员用 `sh nx729j-pipe.sh audit` 先看继承条件。检查通过会返回 `audit=pipe`、零控制器写入、零 DMA。如需一次完整测试，直接使用 `sh nx729j-pipe.sh probe`，它从头检查并要求第二次新测量。状态由 `sh nx729j-pipe.sh status` 只读回显。
 - [电源检查](../package/NxHostRails.h)在原有五路基础上单独核对 L3F，双向 84 次 SPMI 读取。USB 2 仍是原有 70 次。没有调压。两轮测量要有相同的端口、合约、方向和通知计数，电池电量至少 20%，温度 5–42°C，实测输入 4.75–5.25 V。没有显示通知的纯 USB 接法不会制造 PAN。
 - [组合 PHY](../package/NxPipe.h) 只读映射，要求 GCC、TCSR、USB 和 PHY 电源域均已就绪，COM 为 USB-only，方向与 CC 和 GPIO11 相符，PCS 已启动，PIPE 已运行。初始 DWC3 须处于设备模式且已停机。保留 PIPE，不修改 QMP、VBUS 和高速复用。D+/D− 使用红魔专用的 eUSB2 初始化。遇到改向、掉电、链路失锁即停止，不切去另一种模式。
-- [工作线程](../package/NxHostStart.cpp) 使用相同的受限 SID 与 DMA 窗口，读取 USB3 Supported Protocol、PSI 和 PORTSC，要求已在 U0，且协商结果不高于 DWC3 报告的物理速率。完成地址分配、设备和配置描述符校验、Disable Slot 后，返回 `host=hub`、`result=15`、`completions=7`、`halted=1` 以及 `mbps=5000` 或 `mbps=10000`。端口不会收到 USB2 reset 或 SuperSpeed warm reset。
+- [工作线程](../package/NxHostStart.cpp) 使用相同的受限 SID 与 DMA 窗口，读取 USB3 Supported Protocol、PSI 和 PORTSC，要求已在 U0，且协商结果不高于 DWC3 报告的物理速率。完成地址分配、设备和配置描述符校验、Disable Slot 后，返回 `host=hub`、`result=15`、`completions=9`、`halted=1` 以及 `mbps=5000` 或 `mbps=10000`。端口不会收到 USB2 reset 或 SuperSpeed warm reset。
 
 ## 验证边界
 
-本机模拟实际线程入口，5 和 10 Gb/s、反插、错误描述符、相邻代次不一致、训练过程中失锁、错误端口速率、超过物理上限和 21 项时钟及 PHY 反例均有覆盖。另测 L3F 不存在、类型不符、越界和任一读失败。实机可能没有继承已运行的 PIPE。该情况下需看失败的寄存器和供电页，再决定是否具备冷启动条件。不会使用平板 PS5169 或直接写入其他设备的初始化值。
+本机模拟实际线程入口，5 和 10 Gb/s、反插、错误描述符、相邻代次不一致、训练过程中失锁、错误端口速率、超过物理上限和 21 项时钟及 PHY 反例均有覆盖。BOS 的头和正文分别读取，必须与实测速率相符，10 Gb/s 需要 SuperSpeedPlus 的对称单通道子链路证据。测试还覆盖前后长度或能力数不一致、只有 5 Gb/s 能力、短应答和读取时换线。解析完成后清除暂存数据，不上报容器标识。另测 L3F 不存在、类型不符、越界和任一读失败。实机可能没有继承已运行的 PIPE。该情况下需看失败的寄存器和供电页，再决定是否具备冷启动条件。不会使用平板 PS5169 或直接写入其他设备的初始化值。

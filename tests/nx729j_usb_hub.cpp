@@ -12,7 +12,19 @@ enum Fault { ok, missingLease, stale, tablet, tablesDamaged, notHalted, stuckSta
              notHub, wrongProtocol, wrongPacket, staleCycle, flood, badPort, droppedStore, crcrZero,
              badLength, noConfig, staleRing, slowTrain, dropTraining, multiTT, noTT,
              shortHeader, oldHeader, largeConfig, changedConfig, badEndpoint, outEndpoint,
-             badCompanion, changedBody, badAlternate, invalidPower, zeroConfig, excessIface };
+             badCompanion, changedBody, badAlternate, invalidPower, zeroConfig, excessIface, bosPrefix, bosRate, bosShort, bosChange };
+
+// Match the Linux 6.18 xHCI SuperSpeed descriptors, but deliberately
+// number the 10 Gbit/s RX/TX sublinks differently from the root port.
+static void makeBos(uint8_t *p) {
+    const uint8_t wire[]={
+        5,15,50,0,3, 7,16,2,2,0,0,0,
+        10,16,3,0,8,0,3,0,0,0,
+        28,16,10,0,35,0,0,0,4,0x11,0,0,
+        0x34,0,5,0, 0xb4,0,5,0, 0x39,0x40,10,0, 0xb9,0x40,10,0
+    };
+    for (unsigned i=0;i<sizeof wire;++i) p[i]=wire[i];
+}
 
 // The model publishes SID 0x40 using the same Wire ATOSNS fixture as
 // nx729j_usb_stream.cpp. Only the xHC side sees its separate 32 KiB view.
@@ -32,6 +44,7 @@ struct Bus : WireIo {
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
     unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
     bool cable=true, running=false, active=false, usb3;
+    bool addressedBos=false;
     Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2, unsigned ticket=1)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
         grant.generation=ticket;
@@ -109,7 +122,7 @@ struct Bus : WireIo {
         assert(!mem.get(0x1fffc) && !mem.get(0x400c) && !mem.get(0x500c));
     }
     void commandEvent() {
-        assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:7u));
+        assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:addressedBos?9u:7u));
         const unsigned off=0x3000+16*(bells>3?3:bells-1);
         const unsigned cmd=mem.get(off+12);
         const unsigned type=(cmd>>10)&63;
@@ -143,6 +156,25 @@ struct Bus : WireIo {
              (fault==failed?5u:1u)<<24,(slot<<24)|(33<<10)|unsigned(fault!=staleCycle));
     }
     void transferEvent() {
+        if (addressedBos && bells>=7) {
+            assert(active && usb3 && (bells==7 || bells==8));
+            const unsigned off=0x5000+48*(bells-4);
+            const unsigned total=speed==5?50:22, bytes=bells==7?5:total;
+            assert(mem.get(off)==0x0f000680 && mem.get(off+4)==bytes<<16);
+            assert(mem.get(off+8)==8 && mem.get(off+12)==0x30841);
+            assert(mem.get(off+16)==0x90006000 && !mem.get(off+20) && mem.get(off+24)==bytes);
+            assert(mem.get(off+28)==0x10c05 && mem.get(off+44)==0x1021);
+            for (unsigned i=0;i<256;++i) assert(!data[0x6000+i]);
+            uint8_t wire[50]{};
+            makeBos(wire);
+            if (speed==4) {wire[2]=22; wire[4]=2;}
+            if (bells==8 && fault==bosPrefix) ++wire[4];
+            if (fault==bosRate) wire[44]=wire[48]=5;
+            for (unsigned i=0;i<bytes;++i) data[0x6000+i]=wire[i];
+            if (fault==bosChange && bells==8) reg(selected)|=1u<<17;
+            push(0x90000000+off+32,0,(fault==bosShort && bells==8)?0x0d000001:0x01000000,0x01018001);
+            return;
+        }
         assert(bells>=4 && bells<=6 && active);
         const bool multi=fault==multiTT || fault==badAlternate;
         const unsigned total=usb3?31:multi?41:25;
@@ -213,7 +245,7 @@ struct Bus : WireIo {
             } else assert(false);
             return !drop;
         } else if (off==db || off==db+4) {
-            assert(running && ++bells<=7);
+            assert(running && ++bells<=(addressedBos?9u:7u));
             if (off==db) { assert(!v); commandEvent(); }
             else { assert(v==1); transferEvent(); }
             return !drop;
@@ -799,17 +831,6 @@ enum class Defect {
     Interval, Mult, MaxEsit, EsitHi, Burst, Cycle, FinalOcp, FinalPower, FinalConfig,
     BosSize, BosPrefix, BosSlow, BosLanes, BosCorrupt
 };
-// Match the Linux 6.18 xHCI SuperSpeed descriptors, but deliberately
-// number the 10 Gbit/s RX/TX sublinks differently from the root port.
-static void makeBos(uint8_t *p) {
-    const uint8_t wire[]={
-        5,15,50,0,3, 7,16,2,2,0,0,0,
-        10,16,3,0,8,0,3,0,0,0,
-        28,16,10,0,35,0,0,0,4,0x11,0,0,
-        0x34,0,5,0, 0xb4,0,5,0, 0x39,0x40,10,0, 0xb9,0x40,10,0
-    };
-    for (unsigned i=0;i<sizeof wire;++i) p[i]=wire[i];
-}
 struct Dock : Bus {
     unsigned ports, offset=0x5090, nextCmd=0x3030, classReads=0, snapshots=0, sets=0, releases=0;
     unsigned devConfig=0, portReads=0, denyAt=0, endpt;
