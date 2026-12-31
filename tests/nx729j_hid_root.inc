@@ -118,8 +118,13 @@ struct RootInput : Handset {
         } else if (arg==0x900) {
             assert(!n && !idx && devConfig && !releases++);
             devConfig=0;
+        } else if (arg==0x22000681) {
+            assert(devConfig && protocols<device.bootCount);
+            device.descriptor(idx,n,data+buffer);
         } else {
-            assert(arg==0xb21 && !n && devConfig && protocols<device.bootCount);
+            assert((arg==0xb21 || arg==0x10b21) && !n && devConfig && protocols<device.bootCount);
+            assert((arg>>16)==unsigned(device.enhanced && idx==device.mouseInterface()));
+            if (arg>>16) { assert(device.reportReads); ++device.reportProtocols; }
             assert(idx==device.interfaceIds[protocols++]);
         }
         mem.put(outCtx+stride+8,iova(control+16*ctl.position)|1);
@@ -139,7 +144,11 @@ struct RootInput : Handset {
         const bool mouse=dci==5;
         mem.put(buf,mouse?0x00100a01:0x00040002);
         const auto code=mouse?13u:1u;
-        push(iova(td)+(problem==RootFault::BadEvent?16:0),0,(code<<24)|(mouse?5u:0u),
+        if (mouse && device.enhanced) {
+            mem.put(buf,0xf00a1907);
+            data[buf+4]=0xff;
+        }
+        push(iova(td)+(problem==RootFault::BadEvent?16:0),0,(code<<24)|(mouse?(device.enhanced?3u:5u):0u),
              (1u<<24)|(dci<<16)|(32u<<10)|1);
         switch (problem) {
             case RootFault::Removed: reg(selected)&=~1u;break;
@@ -209,6 +218,14 @@ static void directRootTests() {
                     for (auto v:reports[i+r.inputs]) assert(!v);
                 }
                 m.order.finish(m.event);
+            }
+            {
+                RootInput m(stride,speed,flip,2);
+                m.device.wheel();
+                const auto r=m.test();
+                assert(r.result==Result::DirectInput && r.mouseReports==1 && m.device.reportReads==1);
+                assert(m.device.reportProtocols==1 && reports.size()==2);
+                assert(reports[0]==std::vector<uint8_t>({25,10,0xf0,0xff}) && reports[1]==std::vector<uint8_t>(4));
             }
             RootInput denied(stride,speed,flip,1,RootFault::None,false);
             assert(denied.test(false).result==Result::Speed && !denied.bells && !denied.sets);

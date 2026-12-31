@@ -621,6 +621,33 @@ static void mixedInput(unsigned stride) {
     assert(reports[0]==std::vector<uint8_t>({1,9,0xf9}));
     assert(reports[1]==std::vector<uint8_t>(3) && reports[2]==std::vector<uint8_t>(8));
 }
+static void wheelInput(unsigned stride) {
+    for (unsigned failure=0;failure<4;++failure) {
+        InputHub bus(stride,upstream::Defect::BusPowered);
+        Worker worker{bus};
+        auto &receiver=bus.children.device[1];
+        receiver.initReceiver();
+        receiver.wheel();
+        receiver.packet(0x82,failure==2?4:5,failure==1?8:7,0x19,11);
+        receiver.input[3]=0xe9;
+        receiver.input[4]=failure==3?0x80:0xfe;
+        bus.children.unplug(2);
+        reports.clear();
+        const auto r=run(bus,worker);
+        assert(receiver.reportReads==1 && receiver.reportProtocols==1 && receiver.features==3);
+        assert(r.halted && !r.keyboardReports && liveObjects==1);
+        if (failure) {
+            assert(r.inputError==unsigned(hid::Failure::Input) && !r.mouseReports);
+            assert(reports.size()==2 && reports[0]==std::vector<uint8_t>(4));
+        } else {
+            assert(r.result==Result::Hub && r.inputs==2 && !r.inputError && !r.configurationUnresolved);
+            assert(r.mouseReports==1 && bus.disabled && bus.releases==1);
+            assert(reports.size()==3 && reports[0]==std::vector<uint8_t>({25,11,0xe9,0xfe}));
+            assert(reports[1]==std::vector<uint8_t>(4));
+        }
+        assert(reports.back()==std::vector<uint8_t>(8));
+    }
+}
 static void idle() {
     for (unsigned mode=0;mode<3;++mode) {
         InputHub bus(64);
@@ -720,6 +747,7 @@ int main() {
         input(stride,upstream::Defect::None,5);
         input(stride,upstream::Defect::BusPowered,25);
         mixedInput(stride);
+        wheelInput(stride);
         // The descriptor permits a local supply, but currently has none.
         input(stride,upstream::Defect::NoPower,19);
     }

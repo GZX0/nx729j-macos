@@ -4,11 +4,12 @@
 // The existing address-only Probe is NOT a transport for this session.
 #pragma once
 #include "NxHubConfig.h"
+#include "NxHidPointer.h"
 
 namespace nx_usb::xhci::hid {
-enum : unsigned { Keyboard=1, Mouse=2, Full=1, Low=2, High=3 };
+enum : unsigned { Keyboard=1, Mouse=2, Wheel=4, Full=1, Low=2, High=3 };
 struct Endpoint {
-    unsigned interface=0, protocol=0, address=0, packet=0, interval=0;
+    unsigned interface=0, protocol=0, address=0, packet=0, interval=0, reportBytes=0;
 };
 struct Device {
     static constexpr unsigned maxBytes=512;
@@ -60,12 +61,14 @@ struct Device {
                 ++next; --grouped;
             }
             interfaces|=1u<<i[2]; pos+=9;
+            unsigned reportBytes=0;
             if (!vendor) {
                 if (i[5]!=3 || i[6]>1 || (i[6] && i[7]!=Keyboard && i[7]!=Mouse) ||
                     n-pos<9) return false;
                 const auto *h=p+pos;
                 if (h[1]!=0x21 || h[0]>n-pos || h[0]!=6+3*h[5] || !h[5] ||
                     h[6]!=0x22 || !HubConfig::le16(h+7)) return false;
+                if (i[6] && i[7]==Mouse) reportBytes=HubConfig::le16(h+7);
                 pos+=h[0];
             }
             Endpoint input{};
@@ -81,7 +84,7 @@ struct Device {
                 addresses|=bit;
                 if (in) {
                     if (input.address) return false;
-                    input={i[2],i[7],e[2],mps,e[6]};
+                    input={i[2],i[7],e[2],mps,e[6],reportBytes};
                 }
                 pos+=7;
             }
@@ -121,6 +124,10 @@ class Session {
         unsigned slot=0,speed=0,attached=0;
         uint64_t since=0;
         Device device{};
+        Pointer pointer{};
+        unsigned format(const Endpoint &ep) const {
+            return ep.protocol==Mouse && pointer.active()?unsigned(Wheel):ep.protocol;
+        }
     };
     Transport &bus;
     Sink &sink;
@@ -172,8 +179,8 @@ class Session {
         Port &p=ports[id-1];
         uint8_t up[8]{};
         for (unsigned j=0;j<p.attached;++j) {
-            unsigned proto=p.device.endpoints[j].protocol;
-            (void)sink.report(epoch,id,proto,up,proto==Keyboard?8u:3u);
+            unsigned proto=p.format(p.device.endpoints[j]);
+            (void)sink.report(epoch,id,proto,up,proto==Keyboard?8u:proto==Wheel?4u:3u);
             sink.detach(epoch,id,proto);
             --total;
         }
@@ -224,15 +231,23 @@ class Session {
         if (!tx(slot,0,9,dev.number,0)) return false;
         uint8_t selected=0;
         if (!tx(slot,0x80,8,0,0,&selected,1) || selected!=dev.number) return fail(Failure::Transfer);
-        for (unsigned j=0;j<dev.count;++j)
-            if (!tx(slot,0x21,0x0b,0,dev.endpoints[j].interface)) return false;
+        for (unsigned j=0;j<dev.count;++j) {
+            const auto &ep=dev.endpoints[j];
+            bool useReport=false;
+            if (ep.protocol==Mouse && Pointer::candidate(ep.reportBytes,ep.packet)) {
+                static_assert(Pointer::maxBytes<=Device::maxBytes,"bounded descriptor scratch");
+                if (!tx(slot,0x81,6,0x2200,ep.interface,body,ep.reportBytes)) return false;
+                useReport=p.pointer.parse(body,ep.reportBytes,ep.packet);
+            }
+            if (!tx(slot,0x21,0x0b,unsigned(useReport),ep.interface)) return false;
+        }
         if (!direct) {
             unsigned bits,change;
             if (!health() || !status(id,bits,change)) return false;
             if (!usable(bits) || change || speed(bits)!=p.speed) return fail(Failure::Hub);
         } else selection=selected;
         for (unsigned j=0;j<dev.count;++j) {
-            if (!live() || !sink.attach(epoch,id,dev.endpoints[j].protocol)) return fail(Failure::Input);
+            if (!live() || !sink.attach(epoch,id,p.format(dev.endpoints[j]))) return fail(Failure::Input);
             ++p.attached; ++total;
         }
         p.state=State::Online;
@@ -318,8 +333,13 @@ class Session {
                     for (unsigned i=0;i<8;++i) data[i]=0;
                     break;
                 }
+            } else if (p.pointer.active()) {
+                uint8_t frame[4]{};
+                if (!p.pointer.decode(data,unsigned(n),frame)) return fail(Failure::Input);
+                for (unsigned k=0;k<4;++k) data[k]=frame[k];
+                size=4;
             } else data[0]&=7;
-            if (!live() || !sink.report(epoch,id,ep.protocol,data,size)) return fail(Failure::Input);
+            if (!live() || !sink.report(epoch,id,p.format(ep),data,size)) return fail(Failure::Input);
             // Count successfully delivered device reports only. Never log
             // bytes, synthetic releases on detach or rollover recovery.
             auto &reports=ep.protocol==Keyboard?keyReports:pointerReports;

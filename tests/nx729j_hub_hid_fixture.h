@@ -27,7 +27,37 @@ struct Child {
     unsigned bootCount=0,interfaceIds[2]{},endpoints[2]{};
     bool association=false;
     int size=0;
-    unsigned ep=0;
+    unsigned ep=0,reportReads=0,reportProtocols=0;
+    bool enhanced=false;
+    static constexpr uint8_t scroll[]={
+        5,1,9,2,0xa1,1,0x85,7,9,1,0xa1,0,
+        5,9,0x19,1,0x29,5,0x15,0,0x25,1,0x75,1,0x95,5,0x81,2,
+        0x75,3,0x95,1,0x81,3,
+        5,1,9,0x30,9,0x31,9,0x38,0x15,0x81,0x25,0x7f,
+        0x75,8,0x95,3,0x81,6,0xc0,0xc0
+    };
+    unsigned mouseInterface() const {
+        for (unsigned j=0;j<bootCount;++j) if (endpoints[j]==0x82) return interfaceIds[j];
+        return 255;
+    }
+    void wheel() {
+        assert(mouseInterface()!=255);
+        enhanced=true;
+        unsigned off=association?9+23+8:9+25*mouseInterface();
+        assert(cfg[off+7]==2 && cfg[off+15]==0x22);
+        cfg[off+16]=uint8_t(sizeof scroll);
+    }
+    void descriptor(unsigned index,unsigned n,uint8_t *out) {
+        assert(index==mouseInterface() && n<=512);
+        ++reportReads;
+        if (enhanced) {
+            assert(n==sizeof scroll);
+            memcpy(out,scroll,n);
+        } else {
+            assert(n==(association?49u:63u));
+            memset(out,0,n);
+        }
+    }
     void init(unsigned protocols,unsigned rate=Low) {
         speed=rate; mps=rate==Low?8:rate==Full?16:64;
         uint8_t h[]{9,2,9,0,0,1,0,0x80,25};

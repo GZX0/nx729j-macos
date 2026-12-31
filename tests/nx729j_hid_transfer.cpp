@@ -227,13 +227,18 @@ struct Model {
             if (value==0x100) assert(len==8 || len==18);
             else assert(value==0x200 && (len==9 || len==d.cfg[2]));
             memcpy(data+out,value==0x100?dev:d.cfg,len);
+        } else if (type==0x81) {
+            assert(req==6 && value==0x2200 && d.features);
+            d.descriptor(index,len,data+out);
         } else if (type==0 && req==9) {
             assert(!index && value==1 && !len && configs);
             ++d.features;
         } else if (type==0x80) {
             assert(req==8 && !index && !value && len==1 && d.features==1);data[out]=1;
         } else {
-            assert(type==0x21 && req==11 && !len && !value && index<d.cfg[4]);
+            assert(type==0x21 && req==11 && !len && index<d.cfg[4]);
+            assert(value==unsigned(d.enhanced && index==d.mouseInterface()));
+            if (value) { assert(d.reportReads); ++d.reportProtocols; }
             assert(d.features && d.features<=d.bootCount && d.interfaceIds[d.features-1]==index);
             ++d.features;
         }
@@ -531,8 +536,28 @@ static void lateFaults() {
         assert(!f.s.keyboardReports() && !f.s.mouseReports());
     }
 }
+static void reportBoundaries() {
+    for (unsigned i=0;i<6;++i) {
+        Setup f;
+        f.hw.attach(1,Keyboard|Mouse,Full);
+        assert(f.launch() && f.hw.device[1].reportReads==1 && !f.hw.device[1].reportProtocols);
+        const auto slot=f.hw.device[1].slot;
+        const auto before=f.hw.writes;
+        uint8_t data[512]{};
+        switch (i) {
+        case 0:assert(!f.tx.control(slot,0x81,6,0x2200,1,data,63));break;
+        case 1:assert(!f.tx.control(slot,0x81,6,0x2200,0,data,63));break;
+        case 2:assert(!f.tx.control(slot,0x81,6,0x2200,1,data,513));break;
+        case 3:assert(!f.tx.control(slot,0x21,11,1,1,nullptr,0));break;
+        case 4:assert(!f.tx.control(slot,0x21,11,1,0,nullptr,0));break;
+        case 5:assert(!f.tx.control(slot,0x21,9,0x200,1,data,1));break;
+        }
+        assert(f.hw.writes==before);
+        assert(!f.s.poll(221) && !f.s.count());
+    }
+}
 int main() {
     transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
-    mixedReceiver(32);mixedReceiver(64);invalidReceiver();
+    mixedReceiver(32);mixedReceiver(64);invalidReceiver();reportBoundaries();
     return 0;
 }

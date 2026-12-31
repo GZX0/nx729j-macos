@@ -20,7 +20,7 @@ class Transport {
         Cursor ring{};
         Endpoint ep{};
         unsigned ptr=0, bytes=0;
-        bool waiting=false, completed=false;
+        bool waiting=false, completed=false, descriptor=false, protocol=false;
     };
     struct Child {
         unsigned port=0,speed=0,n=0,ma=0;
@@ -73,7 +73,7 @@ class Transport {
     }
     static bool same(const Endpoint &a,const Endpoint &b) {
         return a.address==b.address && a.protocol==b.protocol && a.packet==b.packet &&
-               a.interface==b.interface && a.interval==b.interval;
+               a.interface==b.interface && a.interval==b.interval && a.reportBytes==b.reportBytes;
     }
     void clear(unsigned start,unsigned bytes) {
         for(unsigned j=0;j<bytes;++j) mem.p[start+j]=0;
@@ -184,8 +184,19 @@ class Transport {
             return !bytes && !idx && (releasing ? selected && !val : !selected && val && val<=255);
         if (type==0 && req==9) return !bytes && val && val<=255 && !idx;
         if (type==0x80 && req==8) return bytes==1 && !val && !idx;
-        if (type==0x21 && req==11 && !val && !bytes)
-            for (unsigned j=0;j<child->n;++j) if(child->pipes[j].ep.interface==idx)return true;
+        for (unsigned j=0;j<child->n;++j) {
+            auto &p=child->pipes[j];
+            if (p.ep.interface!=idx || p.protocol) continue;
+            if (type==0x81 && req==6 && val==0x2200 && p.ep.protocol==Mouse &&
+                !p.descriptor && bytes==p.ep.reportBytes && Pointer::candidate(bytes,p.ep.packet)) {
+                p.descriptor=true;
+                return true;
+            }
+            if (type==0x21 && req==11 && !bytes && (!val || (val==1 && p.descriptor))) {
+                p.protocol=true;
+                return true;
+            }
+        }
         return false;
     }
 public:
