@@ -32,6 +32,10 @@ class UsbHid(unittest.TestCase):
         mock = ROOT / "package/tests/keyboard-hid"
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
             base = Path(folder)
+            # The XNU build includes sys/errno.h. The host test runs
+            # with KERNEL defined even on SDKs with only errno.h.
+            (base / "sys").mkdir()
+            (base / "sys/errno.h").write_text("#pragma once\n#include <errno.h>\n", encoding="ascii")
             text = (mock / "MockHid.h").read_text(encoding="ascii")
             self.assertEqual(text.count("    bool terminated = false;"), 1)
             (base / "MockHid.h").write_text(text.replace("    bool terminated = false;",
