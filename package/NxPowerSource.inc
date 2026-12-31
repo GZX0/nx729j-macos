@@ -9,6 +9,7 @@
 #endif
 
 extern "C" int nx_battery_request(int);
+extern "C" int nx_battery_cycle_start(void);
 extern "C" int nx_ac_notify(int);
 extern "C" bool nx_register_battery_class(void);
 
@@ -22,6 +23,7 @@ public:
         setIsCharging(r.charging());
         setCurrentCapacity(unsigned(r.percent));
         setMaxCapacity(100);
+        if (r.cycles>=0 && r.cycles<65535) setCycleCount(unsigned(r.cycles));
         setVoltage(unsigned(r.millivolts()));
         setAmperage(r.milliamps());
         setTimeRemaining(0xffff);
@@ -65,6 +67,19 @@ static bool eligible() {
     return r.phase == 6 && r.fresh(now, nx_battery::Reading::maxAgeMs).publishable();
 }
 
+struct CycleRequest {
+    unsigned attempts=0;
+    bool done=false;
+    // Only local admission failures can wait for another window. The
+    // PMIC worker owns the packet and deadline after a successful enqueue.
+    void consider(const nx_battery::Reading &r) {
+        if (done || attempts>=3 || load()!=Live || r.phase!=6) return;
+        if (r.cycles>=0) { done=true; return; }
+        ++attempts;
+        const int rc=nx_battery_cycle_start();
+        done=rc!=-EAGAIN && rc!=-EBUSY;
+    }
+};
 // The daily SCPQ sampler is excluded by the ADSP profile. This path
 // only consumes USB_ONLINE from complete, timed PMIC GET sequences.
 // Never derive external supply from battery current or charging status.
@@ -113,6 +128,7 @@ static void nxPowerThread(void *manual, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx-battery");
     NxPowerSource *source = nullptr;
     nx_publish::Adapter adapter{};
+    nx_publish::CycleRequest cycles{};
     uint64_t last = 0;
     bool seen = false;
     unsigned invalid = 0;
@@ -165,6 +181,8 @@ static void nxPowerThread(void *manual, wait_result_t) {
         if (check.sampledMs==last && check.usb==r.usb)
             adapter.observe(check,checkedAt,true);
         else adapter.invalidate();
+        if (manual && check.sampledMs==last && check.fresh(checkedAt,nx_battery::Reading::maxAgeMs).publishable())
+            cycles.consider(check);
     }
     adapter.invalidate();
     if (source) {

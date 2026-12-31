@@ -183,6 +183,9 @@ void nxStoreBattery(const nx_battery::Reading &value) {
     if (!lock) return;
     IOLockLock(lock);
     nxBatteryReading = value;
+    if (value.phase == nx_battery::Sample::Stopped || value.phase == nx_battery::Sample::Expired)
+        nxCycles={};
+    nxBatteryReading.cycles=nxCycles.value;
     if (value.phase == nx_battery::Sample::Stopped) {
         nxAltReading = {};
         nxPanView = {};

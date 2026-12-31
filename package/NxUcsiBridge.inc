@@ -28,6 +28,7 @@ static NxInputView nxInputView{};
 static bool nxInputPending;
 using NxPower = nx_battery::PowerSensors;
 static NxPower::View nxPowerView{};
+static nx_battery::CycleCache nxCycles{};
 static unsigned nxPowerPending;
 using NxPan = nx_alt::Subscription;
 static NxPan::View nxPanView{};
@@ -79,6 +80,7 @@ static void nxBatteryInterrupted() {
     nxInputView = gNxBattery.inputView();
     nxPowerPending = 0;
     nxPowerView = gNxBattery.powerView();
+    nxCycles = {};
     nxPanPending = false;
     nxPanView = gNxBattery.panView();
     nxSensorsPending = false;
@@ -127,7 +129,7 @@ static unsigned nxPmicWindow(uint64_t now) {
 #endif
     return nxPortWindow(now);
 }
-static int nxManualSubmit(NxManual kind, unsigned request=0) {
+static int nxManualSubmit(NxManual kind, unsigned request=0, bool initial=false) {
     // Acquire the published worker before reading its immutable mode.
     if (nx_battery_request(0) != 3) return -ENOTSUP;
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -153,6 +155,8 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     else if (kind == NxManual::Power) {
         const unsigned field=request;
         if (!NxPower::bit(field)) rc=-EINVAL;
+        else if (initial && (field!=NxPower::Cycles || nxPowerView.generation ||
+                             nxCycles.accepted || !nxBatteryReading.publishable())) rc=-EALREADY;
         else if ((nxPowerView.blocked&NxPower::bit(field)) || nxPowerView.generation==UINT32_MAX) rc=-EIO;
         else if (!nxPortWindow(now) || nxPowerView.phase==NxPower::View::Offline) rc=-EAGAIN;
         else {
@@ -214,6 +218,15 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
 extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
 extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(NxManual::Current); }
 extern "C" int nx_power_sensor_submit(unsigned field) { return nxManualSubmit(NxManual::Power,field); }
+// The staged power publisher may enqueue this optional GET only after
+// becoming live. Any manual property request takes precedence. No wire
+// transaction can be retried by the publisher, even if it later expires.
+extern "C" int nx_battery_cycle_start(void) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxStagedBoot()) return nxManualSubmit(NxManual::Power,NxPower::Cycles,true);
+#endif
+    return -ENOTSUP;
+}
 extern "C" int nx_pan_submit(void) { return nxManualSubmit(NxManual::Notifications); }
 extern "C" int nx_sensors_submit(void) { return nxManualSubmit(NxManual::Sensors); }
 extern "C" int nx_trial_submit(unsigned which) { return nxManualSubmit(NxManual::Trial, which); }
@@ -487,6 +500,11 @@ static void nxPortService() {
     nxPortView = view;
     nxInputView = input;
     nxPowerView = powerView;
+    if (nxBatteryReading.phase==nx_battery::Sample::Stopped ||
+        nxBatteryReading.phase==nx_battery::Sample::Expired || nxPortDiagnostic)
+        nxCycles={};
+    else nxCycles.observe(powerView,nxBatteryClock());
+    nxBatteryReading.cycles=nxCycles.value;
     nxSensorsView = sensors;
     nxTrialView = sample;
     IOLockUnlock(lock);

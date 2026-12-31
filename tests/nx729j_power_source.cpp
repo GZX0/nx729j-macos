@@ -14,7 +14,9 @@ static int manualState, classes, cancelAt;
 static bool failLoad, failThread, loseWhenAttaching;
 static uint64_t age;
 static Reading current{};
-static unsigned edges, edgeCalls;
+static unsigned edges, edgeCalls, cycleQueries, publishedCycles;
+static int cycleResult;
+extern "C" int nx_battery_cycle_start() { ++cycleQueries; return cycleResult; }
 static int lastInput=-1;
 static bool reject, loseDuringUpdate;
 extern "C" int nx_ac_notify(int input) {
@@ -55,7 +57,7 @@ void IOSleep(int ms) {
         case 3: current.phase = 10; break;
         case 4: current = {6, 50, 1, 2, 8890000, -188000, 235, 10010}; break;
         case 5: current.phase = 11; break;
-        case 6: current = {6, 51, 1, 1, 8900000, 38000, 244, 20010}; break;
+        case 6: current = {6, 51, 1, 1, 8900000, 38000, 244, 20010, 20011, 776}; break;
         case 7: current = {6, 51, 0, 1, 8900000, 38000, 244, 30010}; break;
         case 8: current = {6, 51, 0, 0, 8900000, -38000, 244, 40010}; break;
         case 9: current = {6, 51, 0, stale ? 0 : 2, 8900000, -38000, 244, 50010}; break;
@@ -104,6 +106,7 @@ struct IOPMPowerSource {
     void setIsCharging(bool v) { assert(v == (ticks == 6)); }
     void setCurrentCapacity(unsigned v) { assert(v == (ticks == 4 ? 50u : 51u)); }
     void setMaxCapacity(unsigned v) { assert(v == 100); }
+    void setCycleCount(unsigned v) { assert(ticks==6 && v==776); ++publishedCycles; }
     void setTimeRemaining(int v) { assert(v == 0xffff); }
     void setVoltage(unsigned v) { assert(v == (ticks == 4 ? 8890u : 8900u)); }
     void setAmperage(int v) { assert(v == (ticks == 4 ? -188 : ticks == 9 ? -38 : 38)); }
@@ -133,6 +136,31 @@ struct IOPMPowerSource {
 };
 #include "NxPowerSource.inc"
 
+static void cycleTests() {
+    Reading r{6,50,1,1,8700000,125000,299,10,11};
+    nx_publish::CycleRequest q;
+    q.consider(r);
+    assert(!cycleQueries);
+    nx_publish::state=nx_publish::Live;
+    r.phase=11; q.consider(r);
+    assert(!cycleQueries);
+    r.phase=6;
+    cycleResult=-EAGAIN; q.consider(r);
+    cycleResult=-EBUSY; q.consider(r);
+    cycleResult=0; q.consider(r); q.consider(r);
+    assert(cycleQueries==3 && q.done);
+    q={}; cycleResult=-EIO;
+    q.consider(r); q.consider(r);
+    assert(cycleQueries==4 && q.done);
+    q={}; cycleResult=-EBUSY;
+    for (unsigned i=0;i<100;++i) q.consider(r);
+    assert(cycleQueries==7);
+    q={}; r.cycles=0; q.consider(r);
+    assert(cycleQueries==7 && q.done);
+    nx_publish::state=nx_publish::Off;
+    cycleQueries=0;
+    cycleResult=0;
+}
 static void adapterTests() {
     nx_publish::Adapter adapter;
     auto next=[&](int input,uint64_t when,bool attached=true) {
@@ -165,6 +193,7 @@ static void adapterTests() {
     current={}; edges=edgeCalls=0; lastInput=-1;
 }
 int main() {
+    cycleTests();
     adapterTests();
     silent = true;
     nx_power_source_start();
@@ -186,6 +215,7 @@ int main() {
     assert(ticks == 10 && attached == 1 && notifications == 3 && registrations == 1);
     assert(withdrawals == 1 && releases == 1);
     assert(edges==1 && lastInput==1 && nx_battery_ac_cached()==-1);
+    assert(publishedCycles==1 && !cycleQueries);
     ticks = attached = notifications = registrations = withdrawals = releases = 0;
     loseDuringUpdate=true;
     nx_power_source_start();
@@ -218,7 +248,7 @@ int main() {
     assert(nx_battery_publish(0) == -EALREADY && nx_battery_publish(2) == -EINVAL);
     assert(nx_battery_publish(-1) == 1 && !classes);
     for (unsigned kind = 0; kind < 6; ++kind) {
-        const unsigned prior=edges;
+        const unsigned prior=edges, oldCycles=cycleQueries, oldPublished=publishedCycles;
         // Each case starts with a fresh boot. No second worker in a session.
         nx_publish::state = 0;
         ticks = attached = notifications = registrations = withdrawals = releases = classes = 0;
@@ -234,6 +264,8 @@ int main() {
         assert(attached == int(kind >= 3) && withdrawals == attached && releases == attached);
         assert(registrations == int(kind == 3 || kind == 5));
         assert(notifications == (kind == 3 ? 1 : kind == 5 ? 3 : 0));
+        assert(cycleQueries==oldCycles+unsigned(kind==3 || kind==5));
+        assert(publishedCycles==oldPublished+unsigned(kind==5));
         assert(edges==prior+unsigned(kind==3 || kind==5) && nx_battery_ac_cached()==-1);
     }
 }

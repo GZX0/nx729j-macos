@@ -47,7 +47,7 @@ void reset(Integration &s) {
     adsp=2;
     nxBatteryLock=nullptr;
     nxBatteryReading={};
-    nxPortView={}; nxInputView={}; nxPowerView={}; nxSensorsView={};
+    nxPortView={}; nxInputView={}; nxPowerView={}; nxCycles={}; nxSensorsView={};
     nxPanView={}; nxTrialView={};
     nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
     nxPortUnsent=false;
@@ -149,6 +149,40 @@ static void missedWindowFaults() {
     }
 }
 
+static void stagedCycles() {
+    for (unsigned fault=0;fault<8;++fault) {
+        Integration s(2);
+        reset(s);
+        nxGlinkState=NxActive;
+        nxBatteryLock=&guard;
+        s.notify(initialUp); s.complete(); pump(s);
+        assert(!nx_battery_cycle_start() && !s.powerReads && s.gets==6);
+        assert(nx_battery_cycle_start()==-EBUSY && nx_ucsi_start(5)<0);
+        pump(s);
+        assert(s.powerReads==1 && s.powerOp==0x30 && s.powerId==15);
+        if (fault==1) tick+=4000;
+        else s.property(15,fault==2?0: fault==3?65535: fault==4?-1:776,false);
+        pump(s);
+        const int expected=fault==2?0: fault>=1 && fault<=4 ? -1:776;
+        assert(nxBatteryReading.cycles==expected && nx_battery_cycle_start()<0);
+        assert(!s.connectorPackets && s.gets==6);
+        if (fault==5) {
+            nxBatteryInterrupted();
+            assert(nxCycles.value<0 && nxBatteryReading.cycles<0);
+            continue;
+        }
+        if (fault==6 || fault==7) {
+            assert(!nx_power_sensor_submit(fault==6 ? 7 : 2)); pump(s);
+            s.property(15,1,fault==6); pump(s);
+            assert(nxBatteryReading.cycles==776);
+        }
+        tick=Sample::refreshMs; pump(s);
+        assert(s.gets==7);
+        s.complete(); pump(s);
+        assert(s.gets==12 && s.powerReads==1+unsigned(fault>=6) &&
+               nxBatteryReading.cycles==expected && nxBatteryReading.publishable());
+    }
+}
 static void stagedPmic() {
     for (unsigned fault=0; fault<11; ++fault) {
         Integration s(2);
@@ -872,6 +906,7 @@ int main() {
     bridge::boundaries();
     bridge::missedWindowFaults();
     bridge::stagedPmic();
+    bridge::stagedCycles();
     bridge::registerConnector();
     bridge::stagedPan();
     bridge::connector();
