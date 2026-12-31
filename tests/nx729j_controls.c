@@ -187,6 +187,8 @@ static int (*nx_ucsi_events_text)(char *, size_t);
 static int (*nx_pd_contract_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
+static int (*nx_hid_submit)(unsigned);
+static int (*nx_hid_diag_text)(char *,size_t);
 static unsigned hostCalls;
 static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
 static int (*nx_host_audit_submit)(unsigned);
@@ -291,6 +293,13 @@ int main(void) {
     assert(run(nxhost_start,&write)==EAGAIN && hostCalls==1);
     assert(!run(nxhost,&read) && hostCalls==1);
     checkHostAudit();
+    assert(!run(nxhid_start,&read) && run(nxhid_start,&write)==ENOTSUP);
+    assert(run(nxhid_diag,&read)==ENOTSUP && run(nxhid_diag,&write)==EPERM);
+    nx_hid_diag_text=auditText;
+    assert(!run(nxhid_diag,&read));
+    nx_hid_submit=submitAudit;
+    uid=501; assert(run(nxhid_start,&write)==EPERM);
+    uid=0; value=2; assert(!run(nxhid_start,&write) && auditGen==2 && hostCalls==2);
     value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
     assert(run(nxusbrails_sample,&write)==ENOTSUP);

@@ -5,6 +5,7 @@
 #pragma once
 #include "NxUsbHandoff.h"
 #include "NxHostPath.h"
+#include "NxOtgContact.h"
 
 namespace nx_usb::hostphy {
 enum Stage : unsigned { Initial, Connection, Handoff, Clocks, Repeater, Reset, Analog,
@@ -32,7 +33,7 @@ class Transition {
     static constexpr uint64_t base=0x0a600000, dwc=base+0xc000, qs=base+0xf8800;
     static constexpr uint64_t phy=0x088e3000, gcc=0x100000, bcr=gcc+0x12000;
     Bus &hw;
-    bool auditOnly=false;
+    bool auditOnly=false,sourceHid=false;
     uint64_t generation, since=0, last=0;
     Report out{};
     nx_ucsi::View insertion{};
@@ -53,7 +54,7 @@ class Transition {
         last=now;
         return true;
     }
-    bool contact() {
+    bool contact(bool sourceAudit=false) {
         nx_host_path::Evidence a{},b{};
         nx_port_live::Status cc{};
         uint64_t begin=0,end=0;
@@ -63,8 +64,10 @@ class Transition {
         // A dock may retain its pin D assignment with HDMI unplugged.
         // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
-            !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
+        if (sourceAudit || sourceHid) {
+            if ((sourceAudit!=auditOnly) || !nx_otg::sourceContact(a,cc,b,last)) return fail(Stale);
+        } else if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
+                   !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
         const auto t=cc.contact();
         if (insertion.generation) {
             if (insertion.generation!=p.generation || insertion.status!=p.status ||
@@ -202,7 +205,10 @@ class Transition {
             hw.delayUs(100000);
             if (!write(dwc+0x110,0x800,0)) return false;
         }
+        // SM8550's USB2 suspend quirks must hold before changing PRTCAP.
+        // Never manipulate the companion PIPE or display lanes here.
         if (!contact() || !clocks(false) || !expect(dwc+0x110,0x3800,0x2000) ||
+            !write(dwc+0x200,0x140,0) ||
             !write(dwc+0x110,0x3000,0x1000)) return false;
         // From here on, never touch device mode registers.
         for (unsigned i=0;;++i) {
@@ -212,7 +218,7 @@ class Transition {
             if ((v&0x33) || i==100) return fail(Timeout);
             hw.delayUs(100);
         }
-        return write(dwc+0x200,0x140,0);
+        return expect(dwc+0x200,0x140,0);
     }
     bool halted() {
         if (!clocks(false) || !expect(qs+8,UINT32_MAX,13) ||
@@ -238,17 +244,24 @@ public:
     Transition &operator=(const Transition &)=delete;
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
-    Report audit() {
+    Report audit(bool sourceAudit=false) {
         if (out.stage!=Initial) { fail(Busy); return out; }
         auditOnly=true;
         since=last=hw.nowMs();
         out.stage=Connection;
-        if (!contact()) return out;
+        if (!contact(sourceAudit)) return out;
         out.stage=Handoff;
         if (!handoff()) return out;
         out.stage=Clocks;
-        if (!clocks(true) || !contact()) return out;
+        if (!clocks(true) || !contact(sourceAudit)) return out;
         return out;
+    }
+    // Only a dedicated USB2 input owner can select this path. Its
+    // independent live power and DMA grants are checked on each access.
+    Report runSourceHid() {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        sourceHid=true;
+        return run();
     }
     Report run() {
         if (out.stage!=Initial) { fail(Busy); return out; }

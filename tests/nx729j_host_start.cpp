@@ -15,6 +15,7 @@ extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage;
+static unsigned flipAfter;
 static bool auditResult(const char *s) {
     char out[256];
     const int n=nx_host_audit_text(out,sizeof out);
@@ -149,6 +150,11 @@ static void xhcWrite(uint64_t pa,uint32_t v);
 #define br_read8 observation
 #define br_write8 repeater
 #include "entry.cpp"
+static unsigned revoked;
+extern "C" bool nx_usb_hid_attach(uint64_t,unsigned,unsigned) {assert(false);return false;}
+extern "C" bool nx_usb_hid_report(uint64_t,unsigned,unsigned,const uint8_t *,unsigned) {assert(false);return false;}
+extern "C" void nx_usb_hid_detach(uint64_t,unsigned,unsigned) {assert(false);}
+extern "C" void nx_usb_hid_revoke(uint64_t g) {assert(g==generation); ++revoked;}
 
 // Use the same xHC and DMA bytes as the controller tests, but let the
 // real worker install its own mapping, drive the PHY and ring each bell.
@@ -183,6 +189,14 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         pan->notices=a->events; pan->confirmed=pan->notices-unsigned(missingAck);
     }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
+    if (negotiated==nx_otg::sourceWord) {
+        port->events={true,true,1,9,9,0x403d5804,generation-1};
+        port->contract={generation,0,0};
+        if (flipAfter && !--flipAfter) {
+            bytes[1][0xb]^=2;
+            word(0xf10b004)^=1;
+        }
+    }
     *ms=mach_continuous_time(); return true;
 }
 extern "C" bool nx_ucsi_connection(uint32_t *g,uint32_t *s) {
@@ -196,6 +210,7 @@ extern "C" uint32_t nx_host_audit_input(uint32_t g) {
     assert(!M::locked);
     return g==generation ? pairId : 0;
 }
+extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {
@@ -277,6 +292,40 @@ int main(int argc,char **argv) {
     assert(nx_host_submit(8)==-EAGAIN);
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
+    assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (!strncmp(argv[1],"hid-",4)) {
+        assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=idle"));
+        const bool flip=!strcmp(argv[1],"hid-flip");
+        const bool source=strcmp(argv[1],"hid-pd")!=0;
+        if (source) {
+            negotiated=0x403d0000; bytes[1][6]=0; bytes[1][8]=8;
+            bytes[1][0xa]=0xb9; bytes[1][0xb]=0xc9;
+        }
+        passive=true;
+        assert(!nx_host_audit_submit(generation)); run();
+        assert(auditResult("audit=pass") && !M::writes);
+        passive=false;
+        assert(nx_hid_submit(generation)==-EALREADY);
+        ++generation;
+        assert(nx_hid_submit(generation)==-EAGAIN);
+        ++pairId;
+        if (flip) {bytes[1][0xb]=0xcb;word(0xf10b004)=1;}
+        reenter=true;
+        assert(!nx_hid_submit(generation));
+        assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=busy"));
+        run();
+        assert(nx_hid_diag_text(line,sizeof line)>8 && strstr(line,"hid=done gen=3 ") &&
+               strstr(line,"ports=0 powered=00000000 connected=00000000"));
+        assert(reports(" hid=1 inputs=0 input_err=0 unresolved=0"));
+        if (flip) {
+            assert(!writes && !M::writes && !revoked && reports("step=dock"));
+        } else {
+            // No fake xHC in this mode: reach the capability guard, then
+            // stop without writing any controller register.
+            assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
+        }
+        return 0;
+    }
     if (!strcmp(argv[1],"audit")) {
         passive=highVoltage=idleDock=true;
         negotiated=0x406b0000;
@@ -309,8 +358,39 @@ int main(int argc,char **argv) {
         word(0xa60c40c)=4; observe("reg=0a60c40c"); word(0xa60c40c)=0;
         observe("audit=pass");
         assert(auditResult("step=handoff rail=2 page=000 phy=3 err=0"));
+        assert(!auditResult(" otg="));
+        // Unpowered 27867a2 hub. Even on the observed CC2/CC1 pairs
+        // there is no role selection, no DMA, and no PHY mapping.
+        idleDock=false; negotiated=0x403d0000;
+        bytes[1][6]=0; bytes[1][8]=8;
+        bytes[1][0xa]=0xb9; bytes[1][0xb]=0xc9;
+        observe("audit=pass"); assert(auditResult(" otg=cc1"));
+        bytes[1][0xb]=0xcb;
+        observe("audit=blocked"); assert(auditResult(" otg=unknown"));
+        word(0xf10b004)=1;
+        observe("audit=pass"); assert(auditResult(" otg=cc2"));
+        // A simultaneous change of both observations after dock()
+        // remains locally consistent but must invalidate the audit.
+        flipAfter=3; observe("audit=blocked");
+        assert(!flipAfter && auditResult("step=handoff") && auditResult(" otg=cc2"));
+        observe("audit=blocked",true);
+        idleDock=true; observe("audit=blocked"); idleDock=false;
+        bytes[1][8]=4; observe("audit=blocked"); bytes[1][8]=8;
+        bytes[1][0xa]=0xb8; observe("audit=blocked"); bytes[1][0xa]=0xb9;
+        bytes[1][0xb]=0xcd; observe("audit=blocked"); // VCONN overcurrent
+        bytes[1][0xb]=0xd9; observe("audit=blocked"); // VBUS error
+        bytes[1][0xb]=0xe9; bytes[1][0xa]=0x39; observe("audit=blocked");
+        bytes[1][0xb]=0xc9; bytes[1][0xa]=0xb9;
+        word(0xa60c40c)=4; observe("reg=0a60c40c"); word(0xa60c40c)=0;
+        observe("audit=pass"); assert(auditResult(" otg=cc1"));
         // A later ordinary 5 V request still has to pass all real checks.
         passive=highVoltage=false;
+        // Even if the simulated PMIC incorrectly offered the source token
+        // to the writer, Machine must reject it before reserving DMA.
+        retry("step=dock");
+        assert(!writes && !M::writes && !M::locks && !fences && !M::frees);
+        negotiated=0x402b0000;
+        bytes[1][6]=2; bytes[1][8]=0x80; bytes[1][0xa]=0x39; bytes[1][0xb]=0xa9;
         bytes[4][0x46]=0; retry("step=rails"); bytes[4][0x46]=0x80;
         assert(auditResult("audit=pass") && reports("host=retry"));
         return 0;

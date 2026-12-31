@@ -109,8 +109,9 @@ struct Bus {
         else if (pa==dwc+0x110) {
             assert(!host && !(v&~0x103801u) && !(reg(qs+0x10)));
             host=(v&0x3800)==0x1000;
+            if (host) assert(!(reg(dwc+0x200)&0x140));
             if (host && !skipRole) reg(dwc+0x118)|=1;
-        } else assert(pa==dwc+0x200 && !v && host);
+        } else assert(pa==dwc+0x200 && !v && !host && controls==3);
         reg(pa)=v;
         return writes!=fault;
     }

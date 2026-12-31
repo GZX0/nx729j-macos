@@ -1,0 +1,306 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// USB2 xHC: transport for one HS single-TT hub and up to four HID children.
+// No bus-master enable, port power, link mode, clock or DMA ownership here.
+// The owner keeps the same guarded window and bounds every access, including
+// the time spent polling for completions. A failed lease never resumes.
+#pragma once
+#include "NxHidContexts.h"
+#include "NxHubHid.h"
+#include "NxXhci.h"
+
+namespace nx_usb::xhci::hid {
+template<class Bus>
+class Transport {
+    struct Cursor {
+        unsigned base=0, count=0, next=0, cycle=1;
+        unsigned at() const { return base+16*next; }
+    };
+    struct Pipe {
+        Cursor ring{};
+        Endpoint ep{};
+        unsigned ptr=0, bytes=0;
+        bool waiting=false, completed=false;
+    };
+    struct Child {
+        unsigned port=0,speed=0,n=0,ma=0;
+        Cursor ep0{};
+        Pipe pipes[2]{};
+    };
+    struct Event {
+        unsigned ptr=0, residual=0, kind=0, id=0, slot=0, code=0;
+    };
+    Bus &bus;
+    Area mem;
+    Caps caps;
+    Contexts ctx;
+    Cursor cmd{},ep0{};
+    Child devices[4]{};
+    uint64_t epoch=0;
+    unsigned root=0,tt=0,ports=0,dequeue=0,phase=1,total=0;
+    unsigned perPort;
+    bool invalid=false, releasing=false;
+    unsigned lastCode=0, lastPort=0;
+    bool fail() { invalid=true; return false; }
+    bool valid() {
+        return (!invalid && epoch && bus.live(epoch) && bus.power(total)) || fail();
+    }
+    bool read(unsigned reg,uint32_t &v) {
+        return (region(reg,4) && valid() && bus.load32(reg,v) && v!=UINT32_MAX) || fail();
+    }
+    bool write(unsigned reg,uint32_t v) {
+        return (region(reg,4) && valid() && bus.store32(reg,v)) || fail();
+    }
+    bool healthy() {
+        uint32_t st=0,p=0;
+        // HCHalted, HSE, SSS, RSS, SRE, CNR and HCE. A change on the
+        // upstream port invalidates every outstanding downstream report.
+        if (!read(caps.op+4,st) || (st&0x1f05) || !read(caps.port(root),p)) return fail();
+        lastPort=p;
+        return ((p&0x3fff)==0xe03 && !(p&0x80fe0000)) || fail();
+    }
+    static unsigned slotBase(unsigned slot) { return 0x18000+(slot-2)*0x2000; }
+    bool freeSlot(unsigned slot) const {
+        return slot>=2 && slot<=5 && !mem.get(dcbaa+slot*8) && !mem.get(dcbaa+slot*8+4);
+    }
+    static unsigned dci(const Endpoint &ep) { return 2u*(ep.address&15u)+1; }
+    Child *find(unsigned slot) {
+        if (slot<2 || slot>5 || !devices[slot-2].port) return nullptr;
+        return devices+slot-2;
+    }
+    static bool same(const Endpoint &a,const Endpoint &b) {
+        return a.address==b.address && a.protocol==b.protocol && a.packet==b.packet &&
+               a.interface==b.interface && a.interval==b.interval;
+    }
+    void clear(unsigned start,unsigned bytes) {
+        for(unsigned j=0;j<bytes;++j) mem.p[start+j]=0;
+    }
+    // Fill a TD with its first TRB hidden from the consumer until the
+    // payload, later stages and any wrapping Link TRB have been published.
+    unsigned push(Cursor &c,uint32_t lo,uint32_t hi,uint32_t size,uint32_t flags,bool hide) {
+        const unsigned pos=c.at();
+        mem.trb(pos,lo,hi,size,flags|(c.cycle^unsigned(hide)));
+        if (++c.next==c.count-1) {
+            mem.trb(c.at(),iova(c.base),0,0,(6u<<10)|2u|c.cycle);
+            c.next=0; c.cycle^=1;
+        }
+        return pos;
+    }
+    bool door(unsigned ptr,unsigned slot,unsigned target) {
+        if (!healthy()) return false;
+        bus.fence();
+        mem.p[ptr+12]^=1;
+        bus.fence();
+        return write(caps.door+4*slot,target);
+    }
+    // ERDP always points into this one segment. No addresses in events
+    // are dereferenced; only exact software-owned TRB addresses can match.
+    int pop(Event &e) {
+        if (!healthy()) return -1;
+        const unsigned pos=events+16*dequeue;
+        if ((mem.p[pos+12]&1)!=phase) return 0;
+        bus.fence();
+        uint32_t a=mem.get(pos),b=mem.get(pos+4),c=mem.get(pos+8),d=mem.get(pos+12);
+        e={a,c&0xffffff,(d>>10)&63,(d>>16)&31,d>>24,c>>24};
+        lastCode=e.code;
+        if ((d&1)!=phase || b || (d&4) || (e.kind!=32 && e.kind!=33 && e.kind!=34)) {
+            fail(); return -1;
+        }
+        if (++dequeue==ringSize) { dequeue=0;phase^=1; }
+        bus.fence();
+        if (!write(caps.ir()+24,iova(events+dequeue*16)|8)) return -1;
+        bus.fence();
+        if (!write(caps.ir()+28,0)) return -1;
+        return 1;
+    }
+    bool other(const Event &e) {
+        if (e.kind==34) {
+            // Never clear or service a companion port here.
+            const unsigned id=e.ptr>>24;
+            uint32_t v=0;
+            return (id && id!=root && id<=caps.ports && !(e.ptr&0xffffff) && e.code==1 &&
+                    read(caps.port(id),v) && !(v&0x100008)) || fail();
+        }
+        Child *ch=find(e.slot);
+        if (!ch || e.kind!=32 || (e.code!=1 && e.code!=13)) return fail();
+        for (unsigned j=0;j<ch->n;++j) {
+            auto &p=ch->pipes[j];
+            if (e.id!=dci(p.ep)) continue;
+            if (!p.waiting || p.completed || iova(p.ptr)!=e.ptr || e.residual>=p.ep.packet ||
+                ((e.code==1)!=(e.residual==0))) return fail();
+            p.bytes=p.ep.packet-e.residual;
+            p.waiting=false; p.completed=true;
+            return true;
+        }
+        return fail();
+    }
+    bool wait(unsigned pos,unsigned slot,unsigned *enabled=nullptr,bool transfer=false) {
+        for(unsigned j=0;j<4000;++j) {
+            Event event{};
+            int n=pop(event);
+            if(n<0) return false;
+            if(!n) { bus.delayUs(100); continue; }
+            if (event.kind==34 || (event.kind==32 && event.id>1)) {
+                if (!other(event)) return false;
+                continue;
+            }
+            if (event.kind!=(transfer?32u:33u) || event.ptr!=iova(pos) ||
+                event.code!=1 || event.residual || (transfer && event.id!=1)) return fail();
+            if (enabled) {
+                if (event.slot<2 || event.slot>5 || find(event.slot)) return fail();
+                *enabled=event.slot;
+            } else if (event.slot!=slot) return fail();
+            return healthy();
+        }
+        return fail();
+    }
+    bool command(unsigned kind,unsigned slot,unsigned *enabled=nullptr) {
+        if (!healthy()) return false;
+        unsigned arg=kind>=11?iova(inCtx):0;
+        unsigned at=push(cmd,arg,0,0,(kind<<10)|(slot<<24)|(kind==9?caps.hsSlot<<16:0),true);
+        return door(at,0,0) && wait(at,slot,enabled);
+    }
+    bool allowed(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned idx,unsigned bytes) {
+        if (slot==1) {
+            if (type==0) return releasing && req==9 && !val && !idx && !bytes;
+            if (type==0x80) return !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1));
+            if (type==0xa0) return req==0 && !val && !idx && bytes==4;
+            if (!idx || idx>ports) return false;
+            if (type==0xa3) return req==0 && !val && bytes==4;
+            return type==0x23 && !bytes && ((req==3 && val==4) ||
+                   (req==1 && (val==1 || val==16 || val==17 || val==20)));
+        }
+        auto *child=find(slot);
+        if (!child) return false;
+        if (type==0x80 && req==6 && !idx && !child->n)
+            return (val==0x100 && (bytes==8 || bytes==18)) ||
+                   (val==0x200 && bytes>=9 && bytes<=Device::maxBytes);
+        if (!child->n) return false;
+        if (type==0 && req==9) return !bytes && val && val<=255 && !idx;
+        if (type==0x80 && req==8) return bytes==1 && !val && !idx;
+        if (type==0x21 && req==11 && !val && !bytes)
+            for (unsigned j=0;j<child->n;++j) if(child->pipes[j].ep.interface==idx)return true;
+        return false;
+    }
+public:
+    Transport(Bus &b,Area m,Caps c,unsigned limit=500):bus(b),mem(m),caps(c),ctx(m,c),perPort(limit) {}
+    Transport(const Transport &)=delete;
+    Transport &operator=(const Transport &)=delete;
+    unsigned completion() const {return lastCode;}
+    unsigned portStatus() const {return lastPort;}
+    bool begin(uint64_t generation,unsigned hubSlot,unsigned rootPort,unsigned ttBits,
+               unsigned firstCommand,unsigned firstEvent,unsigned firstControl,unsigned numPorts) {
+        if (invalid || epoch || !mem.p || !generation || (perPort!=100 && perPort!=500) ||
+            hubSlot!=1 || !rootPort || rootPort!=caps.usb2 ||
+            rootPort>caps.ports || caps.pads>17 || !numPorts || numPorts>15 ||
+            !ttBits || ttBits>32 || (ttBits&7) || firstCommand>=ringSize-1 ||
+            firstControl>=ringSize-1 || firstEvent>=ringSize) return fail();
+        for(unsigned id=2;id<=5;++id) if(!freeSlot(id)) return fail();
+        epoch=generation; root=rootPort; tt=ttBits; ports=numPorts;
+        cmd={commands,ringSize,firstCommand,1};
+        ep0={xhci::control,ringSize,firstControl,1};
+        dequeue=firstEvent;
+        uint32_t v=0;
+        return (healthy() && read(4,v) && (v&255)>=5 && read(caps.op+0x38,v) && (v&255)==5 &&
+                ctx.hub(root,ports,tt) && command(12,1) && ctx.hubConfigured(root,ports,tt)) || fail();
+    }
+    bool live(uint64_t generation) { return (generation==epoch && healthy()) || fail(); }
+    bool control(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned index,uint8_t *data,unsigned bytes) {
+        if (!healthy() || !allowed(slot,type,req,val,index,bytes) || (bytes && !data)) return fail();
+        Cursor &ring=slot==1?ep0:find(slot)->ep0;
+        unsigned addr=slot==1?buffer:slotBase(slot)+0x1600;
+        if (bytes) clear(addr,bytes);
+        const unsigned start=push(ring,type|(req<<8)|(val<<16),index|(bytes<<16),8,
+                                  (2u<<10)|64|(bytes?3u<<16:0u),true);
+        if(bytes) push(ring,iova(addr),0,bytes,(3u<<10)|(1u<<16)|4,false);
+        const unsigned end=push(ring,0,0,0,(4u<<10)|32|(bytes?0u:1u<<16),false);
+        if (!door(start,slot,1) || !wait(end,slot,nullptr,true)) return false;
+        bus.fence();
+        for(unsigned j=0;j<bytes;++j)data[j]=mem.p[addr+j];
+        return healthy();
+    }
+    unsigned address(unsigned hubSlot,unsigned rootPort,unsigned port,unsigned speed,unsigned ttBits) {
+        if (!healthy() || hubSlot!=1 || rootPort!=root || !port || port>ports ||
+            ttBits!=tt || speed<1 || speed>3 || !bus.power(total+100)) {fail(); return 0;}
+        for(const auto &d:devices) if(d.port==port) {fail(); return 0;}
+        unsigned slot=0;
+        if(!command(9,0,&slot)) return 0;
+        if(!freeSlot(slot)) {fail();return 0;}
+        auto &d=devices[slot-2];
+        d.port=port; d.speed=speed; d.ma=100; total+=100;
+        clear(slotBase(slot),0x2000);
+        d.ep0={slotBase(slot)+0x1000,32,0,1};
+        if (!ctx.address(slot,root,port,speed,tt) || !command(11,slot) ||
+            !ctx.addressed(slot,root,port,speed)) {fail();return 0;}
+        return slot;
+    }
+    bool packet(unsigned slot,unsigned mps) {
+        Child *ch=find(slot);
+        return (ch && !ch->n && ch->speed==Full && Device::packet(Full,mps) && healthy() &&
+                ctx.packet(slot,mps) && command(13,slot) && ctx.addressed(slot,root,ch->port,Full) &&
+                (mem.get(Contexts::child(slot)+caps.stride+4)>>16)==mps) || fail();
+    }
+    bool configure(unsigned slot,const Endpoint *eps,unsigned count,unsigned ma) {
+        Child *d=find(slot);
+        if (!d || d->n || !eps || !count || count>2 || ma>perPort || !healthy()) return fail();
+        unsigned budget=total-d->ma+(ma<100?100:ma);
+        if (!bus.power(budget)) return fail();
+        total=budget; d->ma=ma<100?100:ma;
+        if (!ctx.configure(slot,eps,count) || !command(12,slot) || !ctx.configured(slot,eps,count)) return fail();
+        for(unsigned j=0;j<count;++j) {
+            d->pipes[j].ep=eps[j];
+            d->pipes[j].ring={slotBase(slot)+0x1200+0x200*j,32,0,1};
+        }
+        d->n=count;
+        return healthy();
+    }
+    int interrupt(unsigned slot,const Endpoint &ep,uint8_t *dst,unsigned capacity) {
+        auto *d=find(slot);
+        if(!d || !dst || capacity<ep.packet || !ep.packet || ep.packet>64 || !healthy()) {fail();return -1;}
+        for(unsigned n=0;n<16;++n) {
+            Event event{};
+            const int rc=pop(event);
+            if (rc<0 || (rc && !other(event))) return -1;
+            if (!rc) break;
+        }
+        for(unsigned j=0;j<d->n;++j) {
+            Pipe &p=d->pipes[j];
+            if (!same(p.ep,ep)) continue;
+            if (p.waiting) return 0;
+            const unsigned addr=slotBase(slot)+0x1800+0x40*j;
+            unsigned got=0;
+            if (p.completed) {
+                bus.fence();
+                got=p.bytes;
+                for(unsigned k=0;k<got;++k)dst[k]=mem.p[addr+k];
+                p.completed=false;
+            }
+            clear(addr,ep.packet);
+            p.ptr=push(p.ring,iova(addr),0,ep.packet,(1u<<10)|36,true);
+            p.waiting=true;
+            return door(p.ptr,slot,dci(ep))?int(got):-1;
+        }
+        fail(); return -1;
+    }
+    void close(unsigned slot) {
+        auto *d=find(slot);
+        if (!d || !healthy() || !command(10,slot)) {fail();return;}
+        bus.fence();
+        mem.put(dcbaa+8*slot,0);mem.put(dcbaa+8*slot+4,0);
+        total-=d->ma;
+        clear(slotBase(slot),0x2000);
+        *d={};
+        bus.fence();
+    }
+    bool finish() {
+        if (!healthy() || releasing || total) return fail();
+        for(unsigned id=2;id<=5;++id) if(find(id) || !freeSlot(id)) return fail();
+        releasing=true;
+        uint8_t active=255;
+        if (!control(1,0,9,0,0,nullptr,0) || !control(1,0x80,8,0,0,&active,1) ||
+            active || !command(10,1)) return fail();
+        bus.fence();
+        invalid=true;
+        return true;
+    }
+};
+} // namespace nx_usb::xhci::hid

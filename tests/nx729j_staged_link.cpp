@@ -515,6 +515,46 @@ static void registerConnector() {
             nxPortView.status=0x406b0000; nxAltReading.received=nxPortView.sampled;
             denied();
             nxPanView=oldPan; nxAltReading=oldAlt; nxPortView.status=0x402b0000;
+            // Distinct source-mode audit. Offline replay of a 27867a2
+            // battery + GET + USBIN pair with a bus-powered hub. None
+            // of these readings may authorize a live host request.
+            const auto original=nxPortView;
+            nxPortView.status=0x403d0000;
+            nxPortView.events.lastStatus=0x403d5804;
+            nxPortView.contract={3,0,0};
+            nxInputView=measured;
+            nxInputView.uv=5084000;
+            nxInputView.ua=0;
+            nxBatteryReading={6,85,0,2,8297000,-250000,302,
+                              nxPortView.sampled-200,nxPortView.sampled-10};
+            const auto liveSource=nxBatteryReading;
+            assert(!nx_host_input(3) && nx_host_audit_input(3)==1 && !guard.held);
+            assert(nx_hid_input(3)==1 && !nx_hid_input(4) && !guard.held);
+            nxBatteryReading.deciC=421; assert(!nx_hid_input(3));
+            nxBatteryReading=liveSource; nxBatteryReading.percent=19; assert(!nx_hid_input(3));
+            nxBatteryReading=liveSource;
+            assert(!nx_host_audit_input(2) && !nx_host_audit_input(4));
+            for (const auto uv:limits) {
+                nxInputView.uv=uv;
+                assert(nx_hid_input(3)==unsigned(uv>=4750000 && uv<=5250000));
+                assert(!nx_host_input(3) &&
+                       nx_host_audit_input(3)==unsigned(uv>=4500000 && uv<=5500000));
+            }
+            nxInputView.uv=27000; denied();
+            nxInputView.uv=5084000;
+            nxInputView.ua=1; denied(); nxInputView.ua=0;
+            nxPortView.contract.rdo=1; denied(); nxPortView.contract.rdo=0;
+            nxInputPending=true; denied(); nxInputPending=false;
+            nxPortPending=1; denied(); nxPortPending=0;
+            nxAltReading.irqChain=true; denied(); nxAltReading=oldAlt;
+            nxPanView.notices=nxPanView.confirmed=1; denied(); nxPanView=oldPan;
+            nxAltReading.events=1; denied(); nxAltReading=oldAlt;
+            nxBatteryReading=battery; denied();
+            nxBatteryReading=liveSource;
+            nxBatteryReading.completedMs=nxPortView.sampled+1; denied();
+            nxBatteryReading=liveSource;
+            nxInputView.sampled=nxPortView.sampled; denied();
+            nxBatteryReading=battery; nxPortView=original;
             nxInputView=pd;
             tick+=4000; denied();
             cached("pd_cache=expired");

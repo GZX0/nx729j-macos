@@ -2,6 +2,7 @@
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
 #include "NxQmp.h"
+#include "NxOtgSense.h"
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
 // One locked slot. Clearing a request always clears its mode as well.
@@ -577,18 +578,51 @@ static uint32_t nxHostInputGeneration(uint32_t generation) {
     const auto &p=nxPortView;
     const auto &i=nxInputView;
     const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
-    const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
-        p.generation==generation && p.fresh(now) && !p.error && p.events.enabled &&
+    const bool ready=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        p.generation==generation;
+    bool valid=ready && p.fresh(now) && !p.error && p.events.enabled &&
         p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
         nx_qmp::idlePoweredUsb2(nxAltReading,nxPanView,p,now) &&
         b.publishable() && b.usb==1 && i.fresh(now) && !i.error &&
         i.sampled>p.sampled && i.uv>=4500000 && i.uv<=maxUv && i.ua>=0;
+    if constexpr (audit) {
+        // The passive worker may also inspect a source attachment.
+        // No current or voltage measurement grants a controller lease.
+        if (ready && p.status==nx_otg::sourceWord)
+            valid=nx_otg::quiet(nxAltReading,nxPanView) &&
+                  nx_otg::inspect(p,i,b,now)==nx_otg::Observation::Near5V;
+    }
     const uint32_t result=valid?i.generation:0;
     IOLockUnlock(lock);
     return result;
 }
 extern "C" uint32_t nx_host_input(uint32_t generation) {
     return nxHostInputGeneration<false>(generation);
+}
+// Separate, short-lived HID path. Never use the wider passive audit
+// limits for a live device. This returns a measurement serial only, not
+// ownership of the PHY, a DMA grant or permission to change VBUS.
+extern "C" uint32_t nx_hid_input(uint32_t generation) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool ready=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        p.generation==generation && p.fresh(now) && !p.error && p.events.enabled &&
+        p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
+        b.publishable() && b.phase==6 && b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+        i.fresh(now) && !i.error && i.sampled>p.sampled && i.uv>=4750000 && i.uv<=5250000;
+    const bool source=p.status==nx_otg::sourceWord;
+    const bool valid=ready && (source ?
+        nx_otg::quiet(nxAltReading,nxPanView) &&
+        nx_otg::inspect(p,i,b,now)==nx_otg::Observation::Near5V :
+        nx_qmp::idlePoweredUsb2(nxAltReading,nxPanView,p,now) && b.usb==1 && i.ua>=0);
+    const uint32_t result=valid?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
 }
 // Passive audit only. A powered dock measured at 8502000 uV may be
 // inspected, but remains ineligible for the live host operation.

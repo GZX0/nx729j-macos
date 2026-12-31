@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Independent xHC, transaction translator and boot HID devices. Only writes
+// to the controller's doorbells can cause simulated command completions.
+#include "NxHidTransfer.h"
+#include "nx729j_hub_hid_fixture.h"
+
+enum class Fault { None, OldCommand, OldControl, EventSlot, EventHigh, EventData,
+                   ShortControl, OldInterrupt, EventEndpoint, Revoked,
+                   Stall, Silent, PortOverCurrent, Detached, Power, DirtySlot, LostPacket };
+struct Model {
+    static constexpr unsigned op=0x40, db=0x1000, ir=0x820;
+    static constexpr unsigned port1=op+0x400;
+    static constexpr uint64_t generation=123;
+    static constexpr unsigned childArea(unsigned slot) { return 0x18000+0x2000*(slot-2); }
+    static constexpr unsigned map(unsigned slot) { return slot==1 ? outCtx : childArea(slot); }
+    struct Ring {
+        unsigned base=0,count=0,position=0,wraps=0;
+        bool cycle=true;
+        void init(unsigned off,unsigned n,unsigned pos=0) {
+            base=off;count=n;position=pos;wraps=0;cycle=true;
+        }
+        unsigned take(Area m) {
+            assert(count && position<count);
+            unsigned off=base+16*position;
+            if (position==count-1) {
+                assert(m.get(off)==iova(base) && !m.get(off+4));
+                assert((m.get(off+12)&0xfc03)==((6u<<10)|2|unsigned(cycle)));
+                ++wraps;position=0;cycle=!cycle;off=base;
+            }
+            assert((m.get(off+12)&1)==unsigned(cycle));
+            ++position;
+            return off;
+        }
+    };
+    struct Pending { unsigned trb=0,pointer=0,bytes=0; };
+    struct Slot {
+        bool enabled=false;
+        unsigned port=0;
+        Ring ep0{},in[2]{};
+        unsigned dci[2]{};
+        Pending pending[2]{};
+    };
+    uint8_t data[nx_usb::dma::kBytes]{};
+    uint32_t regs[aperture/4]{};
+    Area mem{data};
+    Caps caps{};
+    Ring command{};
+    Slot slot[6]{};
+    unsigned inserted[8]{},changes[8]{};
+    Child device[8]{};
+    unsigned nports=2,produced=0,consumed=0,delay=0,writes=0,fences=0,interrupts=0;
+    unsigned closes=0,configs=0,resets=0,markedHub=0,evaluates=0,assigned=0,ma=0;
+    unsigned limit=500,deviceStatus=1,selection=1,hubStatus=0,erdpFence=0,ttBits=8;
+    bool held=true;
+    Fault fault=Fault::None;
+    Model(unsigned stride=64,unsigned c=0,unsigned e=0,unsigned t=0) {
+        caps.op=op;caps.runtime=0x800;caps.door=db;caps.ports=2;
+        caps.usb2=1;caps.usb3=2;caps.stride=stride;caps.pads=2;caps.hsSlot=3;
+        mem.init(caps);
+        reg(0)=0x01100040;reg(4)=0x02000110;reg(8)=2u<<27;reg(16)=stride==64?4:0;
+        reg(20)=db;reg(24)=0x800;reg(op)=1;reg(op+8)=1;
+        reg(op+0x18)=iova(commands)|1;reg(op+0x30)=iova(dcbaa);reg(op+0x38)=5;
+        reg(port1)=0xe03;reg(port1+16)=0x200;
+        reg(ir+8)=1;reg(ir+16)=iova(erst);reg(ir+24)=iova(events+16*e);
+        command.init(commands,256,c);produced=consumed=e;
+        // The root-hub probe left these events consumed, with cycle bit 1.
+        for (unsigned n=0;n<e;++n) mem.trb(events+16*n,0,0,1u<<24,(33u<<10)|1u);
+        slot[1].enabled=true;slot[1].ep0.init(control,256,t);
+        mem.put(outCtx,(3u<<27)|(3u<<20));mem.put(outCtx+4,1u<<16);
+        mem.put(outCtx+12,(3u<<27)|1);
+        mem.put(outCtx+stride,1);mem.put(outCtx+stride+4,(64u<<16)|(4u<<3)|6);
+        mem.put(outCtx+stride+8,iova(control+16*t)|1);mem.put(outCtx+stride+16,8);
+        mem.put(outCtx+3*stride,(11u<<16)|1);mem.put(outCtx+3*stride+4,(2u<<16)|(7u<<3)|6);
+        mem.put(outCtx+3*stride+8,iova(parked)|1);mem.put(outCtx+3*stride+16,(2u<<16)|2);
+        mem.trb(parked+16*(parkedSize-1),iova(parked),0,0,(6u<<10)|3);
+    }
+    uint32_t &reg(unsigned off) { assert(!(off&3) && off<aperture);return regs[off/4]; }
+    bool live(uint64_t g) const { return held && g==generation; }
+    bool power(unsigned total) { ma=total;return total<=limit && (fault!=Fault::Power || !total); }
+    void delayUs(unsigned us) { assert(us && us<=10000);delay+=us;assert(delay<3000000); }
+    void fence() { ++fences; }
+    bool load32(unsigned off,uint32_t &v) {
+        assert(held);
+        v=reg(off);
+        if (off==port1 && fault==Fault::PortOverCurrent) v|=8;
+        if (off==port1 && fault==Fault::Detached) v&=~1u;
+        return true;
+    }
+    void attach(unsigned id,unsigned protocol,unsigned speed=Low) {
+        assert(id>0 && id<=nports);
+        inserted[id]=0x101;changes[id]=1;
+        device[id]={};device[id].init(protocol,speed);
+    }
+    void unplug(unsigned id) { inserted[id]=0x100;changes[id]=1; }
+    void event(unsigned off,unsigned id,unsigned ep,unsigned code=1,unsigned residual=0) {
+        if (fault==Fault::Silent) return;
+        if (fault==Fault::Revoked) { held=false; return; }
+        assert(produced-consumed<255);
+        unsigned kind=ep?32u:33u;
+        if ((fault==Fault::OldControl && ep==1) || (fault==Fault::OldInterrupt && ep>1) ||
+            (fault==Fault::OldCommand && !ep)) off-=16;
+        if (fault==Fault::ShortControl && ep==1) {code=13;residual=1;}
+        if (fault==Fault::Stall) code=6;
+        if (fault==Fault::EventSlot) id++;
+        if (fault==Fault::EventEndpoint && ep>1) ep+=2;
+        const unsigned bit=1-((produced/256)&1);
+        const unsigned at=events+16*(produced%256);
+        mem.trb(at,iova(off),fault==Fault::EventHigh?1:0,(code<<24)|residual,
+                (id<<24)|(ep<<16)|(kind<<10)|bit|(fault==Fault::EventData?4:0));
+        ++produced;
+    }
+    void copy(unsigned dst,unsigned src) {
+        for (unsigned i=0;i<caps.stride;i+=4) mem.put(dst+i,mem.get(src+i));
+    }
+    void execute() {
+        const unsigned off=command.take(mem),ctrl=mem.get(off+12);
+        const unsigned type=(ctrl>>10)&63, stride=caps.stride;
+        unsigned id=ctrl>>24;
+        assert(!mem.get(off+4) && !mem.get(off+8));
+        if (type==9) {
+            assert(!id && ((ctrl>>16)&31)==caps.hsSlot);
+            for (unsigned i=2;i<=5;++i) if (!slot[i].enabled) { id=i;break; }
+            assert(id);slot[id]={};slot[id].enabled=true;
+            if (fault==Fault::DirtySlot) mem.put(dcbaa+8*id,iova(map(id)));
+        } else {
+            assert(id && id<=5 && slot[id].enabled);
+            auto &s=slot[id];
+            const unsigned dst=map(id),in=inCtx+stride;
+            if (type==10) {
+                assert(id>1 && !mem.get(off));
+                if (s.port) device[s.port].slot=0;
+                s={};++closes;
+            } else {
+                assert(mem.get(off)==iova(inCtx) && mem.get(dcbaa+8*id)==iova(dst));
+                assert(!mem.get(dcbaa+8*id+4));
+                unsigned adds=mem.get(inCtx+4);
+                if (type==11) {
+                    assert(!(ctrl&(1u<<9)) && adds==3 && id>1 && markedHub==1);
+                    const unsigned route=mem.get(in)&0xfffff;
+                    assert(route && route<=nports && inserted[route]&2);
+                    auto &child=device[route];
+                    const unsigned rate=child.speed;
+                    assert(((mem.get(in)>>20)&15)==rate && mem.get(in+4)==(1u<<16));
+                    if (rate!=High) assert((mem.get(in+8)&65535)==(1|(route<<8)));
+                    else assert(!mem.get(in+8));
+                    assert(!child.slot);child.slot=id;s.port=route;
+                    const unsigned ep0=in+stride;
+                    assert((mem.get(ep0+4)>>16)==(rate==High?64u:8u));
+                    assert((mem.get(ep0+4)&63)==38 && !mem.get(ep0+12));
+                    assert(mem.get(ep0+8)==(iova(dst+0x1000)|1));
+                    s.ep0.init(dst+0x1000,32);
+                    copy(dst,in);mem.put(dst+12,(2u<<27)|id);
+                    copy(dst+stride,ep0);mem.put(dst+stride,1);++assigned;
+                } else if (type==13) {
+                    assert(id>1 && adds==2);
+                    const auto bytes=mem.get(in+stride+4)&0xffff0000;
+                    assert((bytes>>16)==device[s.port].mps);
+                    if (fault!=Fault::LostPacket)
+                        mem.put(dst+stride+4,bytes|(mem.get(dst+stride+4)&65535));
+                    ++evaluates;
+                } else {
+                    assert(type==12 && (adds&1));
+                    if (id==1) {
+                        assert(adds==1 && (mem.get(in)&(1u<<26)) && !(mem.get(in)&(1u<<25)));
+                        assert((mem.get(in+4)>>24)==nports);
+                        assert(((mem.get(in+8)>>16)&3)==ttBits/8-1);
+                        ++markedHub;
+                    } else {
+                        auto &child=device[s.port];
+                        unsigned found=0;
+                        for (unsigned dci=2;dci<32;++dci) if (adds&(1u<<dci)) {
+                            assert((dci&1) && found<2);
+                            const auto ep=in+dci*stride,actual=dst+dci*stride;
+                            const auto ring=mem.get(ep+8);
+                            assert(!mem.get(ep+12) && (ring&1));
+                            assert((mem.get(ep+4)&0xffff0038)==((8u<<16)|(7u<<3)));
+                            assert((mem.get(ep+16)>>16)==8);
+                            assert(ring==(iova(dst+0x1200+0x200*found)|1));
+                            s.in[found].init(dst+0x1200+0x200*found,32);s.dci[found]=dci;
+                            copy(actual,ep);mem.put(actual,mem.get(actual)|1);
+                            ++found;
+                        }
+                        assert(found && found==child.cfg[4]);++configs;
+                    }
+                    copy(dst,in);mem.put(dst+12,(3u<<27)|id);
+                }
+            }
+        }
+        event(off,id,0);
+    }
+    void portCommand(unsigned type,unsigned req,unsigned feature,unsigned id,unsigned len,unsigned out) {
+        if (type==0x80) {
+            assert(!id && !feature && ((!req && len==2) || (req==8 && len==1)));
+            mem.put(out,req?selection:deviceStatus);return;
+        }
+        if (type==0xa0) {
+            assert(!id && !req && !feature && len==4);
+            mem.put(out,hubStatus);return;
+        }
+        assert(id && id<=nports);
+        auto &status=inserted[id],&change=changes[id];
+        if (type==0xa3) {
+            assert(!req && !feature && len==4);
+            mem.put(out,status|(change<<16));return;
+        }
+        assert(type==0x23 && !len && feature!=8);
+        if (req==3) {
+            assert(feature==4 && (status&0x101)==0x101);
+            const unsigned speed=device[id].speed;
+            status|=2|(speed==Low?0x200:speed==High?0x400:0);change|=16;++resets;
+        } else {
+            assert(req==1);
+            if (feature==1) status&=~2u;
+            else { assert(feature==16 || feature==17 || feature==20); change&=~(1u<<(feature-16)); }
+        }
+    }
+    void deviceCommand(unsigned slotId,unsigned type,unsigned req,unsigned value,
+                       unsigned index,unsigned len,unsigned out) {
+        auto &d=device[slot[slotId].port];
+        if (type==0x80 && req==6) {
+            assert(!index);
+            const uint8_t dev[]{18,1,0,2,0,0,0,uint8_t(d.mps),1,2,3,4,0,1,0,0,0,1};
+            if (value==0x100) assert(len==8 || len==18);
+            else assert(value==0x200 && (len==9 || len==d.cfg[2]));
+            memcpy(data+out,value==0x100?dev:d.cfg,len);
+        } else if (type==0 && req==9) {
+            assert(!index && value==1 && !len && configs);
+            ++d.features;
+        } else if (type==0x80) {
+            assert(req==8 && !index && !value && len==1 && d.features==1);data[out]=1;
+        } else {
+            assert(type==0x21 && req==11 && !len && !value && index<d.cfg[4]);
+            assert(d.features==1); ++d.features;
+            if (d.cfg[4]==2 && index==0) d.features=1;
+        }
+    }
+    void ep0(unsigned id) {
+        auto &ring=slot[id].ep0;
+        unsigned start=ring.take(mem);
+        for (unsigned i=0;i<3 && ((mem.get(start+12)>>10)&63)==8;++i) start=ring.take(mem);
+        const unsigned ctrl=mem.get(start+12),setup=mem.get(start),high=mem.get(start+4);
+        assert(((ctrl>>10)&63)==2 && (ctrl&64) && mem.get(start+8)==8);
+        unsigned type=setup&255,req=(setup>>8)&255,value=setup>>16,index=high&65535,len=high>>16;
+        assert(((ctrl>>16)&3)==(len?3u:0u));
+        const unsigned buf=id==1?buffer:map(id)+0x1600;
+        if (len) {
+            const unsigned stage=ring.take(mem);
+            assert(mem.get(stage)==iova(buf) && !mem.get(stage+4));
+            assert((mem.get(stage+8)&0x1ffff)==len && len<=512);
+            assert(((mem.get(stage+12)>>10)&63)==3 && (mem.get(stage+12)&65536));
+        }
+        const unsigned last=ring.take(mem),status=mem.get(last+12);
+        assert(((status>>10)&63)==4 && (status&32) && !mem.get(last+8));
+        assert(bool(status&65536)==!len);
+        if (id==1) portCommand(type,req,value,index,len,buf);
+        else deviceCommand(id,type,req,value,index,len,buf);
+        event(last,id,1);
+    }
+    void complete(unsigned id,unsigned which) {
+        auto &s=slot[id];auto &pending=s.pending[which];auto &d=device[s.port];
+        if (!pending.trb || !d.ep || s.dci[which]!=2*(d.ep&15)+1) return;
+        assert(d.size>0 && unsigned(d.size)<=pending.bytes);
+        memcpy(data+pending.pointer,d.input,d.size);
+        const unsigned remain=pending.bytes-unsigned(d.size);
+        event(pending.trb,id,s.dci[which],remain?13:1,remain);
+        d.ep=0;pending={};
+    }
+    void report(unsigned port,unsigned ep,int length,unsigned a,unsigned b=0,unsigned c=0) {
+        device[port].packet(ep,length,a,b,c);
+        const unsigned id=device[port].slot;
+        assert(id);complete(id,0);complete(id,1);
+    }
+    void intr(unsigned id,unsigned dci) {
+        auto &s=slot[id];
+        unsigned which=s.dci[0]==dci?0:1;
+        assert(dci && s.dci[which]==dci && !s.pending[which].trb);
+        unsigned off=s.in[which].take(mem);
+        assert(((mem.get(off+12)>>10)&63)==1 && (mem.get(off+12)&32) && !mem.get(off+4));
+        assert(mem.get(off)==iova(map(id)+0x1800+64*which));
+        const auto bytes=mem.get(off+8)&0x1ffff;
+        assert(bytes>=3 && bytes<=64);
+        s.pending[which]={off,map(id)+0x1800+64*which,bytes};
+        ++interrupts;complete(id,which);
+    }
+    bool store32(unsigned off,uint32_t word) {
+        assert(held && fences && !(off&3));
+        ++writes;
+        if (erdpFence) {
+            assert(off==ir+28 && !word && fences>erdpFence);
+            erdpFence=0;return true;
+        }
+        if (off==ir+24) {
+            assert((word&8) && consumed<produced);
+            erdpFence=fences;
+            ++consumed;
+            assert((word&~8u)==iova(events+16*(consumed%256)));
+            reg(off)=word&~8u;return true;
+        }
+        assert(off>=db && off<=db+20);
+        const unsigned id=(off-db)/4;
+        if (!id) { assert(!word);execute(); }
+        else {
+            assert(slot[id].enabled);
+            if (word==1) ep0(id);
+            else intr(id,word);
+        }
+        return true;
+    }
+};
+
+struct Setup {
+    Model hw;
+    Sink sink{};
+    Transport<Model> tx;
+    Session<Transport<Model>,Sink> s;
+    Setup(unsigned stride=64,unsigned c=0,unsigned e=0,unsigned t=0)
+        :hw(stride,c,e,t),tx(hw,hw.mem,hw.caps),s(tx,sink) {}
+    bool start() {
+        return tx.begin(Model::generation,1,1,8,hw.command.position,hw.produced,
+                        hw.slot[1].ep0.position,hw.nports);
+    }
+    bool launch() {
+        if (!start() || !s.start(Model::generation,1,1,config(),hub(hw.nports))) return false;
+        for (unsigned t=0;t<=220;t+=10) if (!s.poll(t)) return false;
+        return true;
+    }
+};
+
+// Ring crossings are checked from the controller's consumer positions.
+// An empty interrupt transfer is pending until the device sends a report.
+static void transfers(unsigned stride) {
+    Setup f(stride,4,11,15);
+    f.hw.attach(1,Keyboard);
+    f.hw.attach(2,Mouse,Full);
+    assert(f.launch() && f.s.count()==2 && f.hw.markedHub==1);
+    assert(f.hw.assigned==2 && f.hw.evaluates==1 && f.hw.configs==2 && f.hw.resets==2);
+    assert(f.sink.calls==2 && !f.sink.reports);
+    for (unsigned i=0;i<320;++i) {
+        f.hw.report(1,0x81,8,2,0,4+i%20);
+        f.hw.report(2,0x82,3,1,i&127,0xf0);
+        for (unsigned j=0;j<3 && f.sink.reports<2*(i+1);++j) assert(f.s.poll(221+4*i+j));
+        assert(f.sink.reports==2*(i+1) && f.sink.key[2]==4+i%20 && f.sink.mouse[1]==(i&127));
+    }
+    assert(f.hw.produced>512 && f.hw.slot[1].ep0.wraps>1 &&
+           f.hw.slot[2].in[0].wraps>=10 && f.hw.slot[3].in[0].wraps>=10);
+    f.hw.unplug(1);
+    assert(f.s.poll(1700) && f.s.count()==1 && f.hw.closes==1 && !f.sink.key[0]);
+    f.hw.attach(1,Keyboard,High);
+    for (unsigned t=1800;t<=2000;t+=10) assert(f.s.poll(t));
+    assert(f.s.count()==2);
+    f.s.stop();f.s.stop();
+    assert(f.hw.closes==3 && f.sink.closed==3 && !f.hw.erdpFence);
+    assert(f.s.keyboardReports()==320 && f.s.mouseReports()==320);
+}
+static void receiver() {
+    Setup f;
+    f.hw.attach(1,3,Full);
+    assert(f.launch() && f.s.count()==2 && f.hw.configs==1);
+    // The mouse transfer completes first, while the keyboard is pending.
+    f.hw.report(1,0x82,3,0x05,0xff,12);
+    f.hw.report(1,0x81,8,0,0,4);
+    for (unsigned i=0;i<3;++i) assert(f.s.poll(221+i));
+    assert(f.sink.reports==2 && f.sink.mouse[0]==5 && f.sink.key[2]==4);
+    f.hw.held=false;
+    unsigned writes=f.hw.writes;
+    assert(!f.s.poll(230) && !f.s.count() && f.sink.closed==2);
+    assert(!f.sink.key[2] && !f.sink.mouse[0] && f.hw.writes==writes);
+}
+static void crossing() {
+    // Exercise a Link TRB between Setup/Data and Data/Status, and advance
+    // both command and event rings while the initial hub command is live.
+    for (unsigned t=253;t<=254;++t) {
+        Setup f(64,t,t+1,t);
+        f.hw.attach(2,3,Full);
+        assert(f.launch() && f.hw.command.wraps==1 && f.hw.slot[1].ep0.wraps==1);
+        assert(f.hw.produced>256 && f.hw.produced==f.hw.consumed && f.s.count()==2);
+        f.hw.report(2,0x81,8,1,0,4);
+        f.hw.unplug(2);
+        assert(f.s.poll(223) && !f.s.count() && !f.sink.key[2] && f.hw.closes==1);
+        assert(f.sink.closed==2 && f.sink.reports==2); // discard the stale key, all-up only
+        assert(!f.s.keyboardReports() && !f.s.mouseReports());
+        f.s.stop();
+    }
+}
+static void powerGuards() {
+    for (unsigned req=1;req<=3;req+=2) {
+        Setup f;
+        assert(f.start());
+        unsigned writes=f.hw.writes;
+        assert(!f.tx.control(1,0x23,req,8,1,nullptr,0));
+        assert(f.hw.writes==writes && !f.tx.live(Model::generation));
+    }
+    {
+        Setup f;
+        f.hw.attach(1,Keyboard);
+        f.hw.device[1].cfg[8]=99; // 198 mA > the remaining 100 mA
+        f.hw.limit=100;
+        assert(!f.launch() && !f.hw.configs && !f.hw.device[1].features && !f.sink.calls);
+        assert(f.hw.ma==198 && !f.tx.live(Model::generation));
+    }
+    {
+        Setup f;
+        f.hw.attach(1,Keyboard);
+        f.hw.attach(2,Mouse,Full);
+        assert(f.launch() && f.hw.ma==200);
+        const unsigned writes=f.hw.writes;
+        f.hw.limit=150;
+        assert(!f.s.poll(227) && !f.s.count() && f.sink.closed==2);
+        assert(writes==f.hw.writes);
+    }
+    for (unsigned j=0;j<3;++j) {
+        Setup f;
+        f.hw.attach(1,Keyboard);
+        assert(f.launch());
+        f.hw.report(1,0x81,8,2,0,6);
+        if (!j) f.hw.deviceStatus=0;
+        else if (j==1) f.hw.selection=0;
+        else f.hw.hubStatus=2u<<16;
+        assert(!f.s.poll(350) && !f.s.count() && !f.sink.key[2]);
+        assert(f.sink.closed==1 && f.sink.reports==1);
+    }
+}
+static void staleDevices() {
+    const uint32_t marker=0xe6e6e6e6;
+    for (unsigned id=2;id<=5;++id) {
+        for (unsigned hi=0;hi<2;++hi) {
+            Setup f;
+            f.hw.mem.put(dcbaa+8*id+4*hi,hi?1:iova(Model::map(id)));
+            f.hw.mem.put(Model::map(id),marker);
+            assert(!f.start() && !f.hw.writes && f.hw.mem.get(Model::map(id))==marker);
+        }
+    }
+    {
+        Setup f;
+        f.hw.fault=Fault::DirtySlot;
+        f.hw.mem.put(Model::map(2),marker);
+        f.hw.attach(1,Keyboard);
+        assert(!f.launch() && !f.hw.assigned && f.hw.mem.get(Model::map(2))==marker);
+    }
+    {
+        Setup f;
+        f.hw.fault=Fault::LostPacket;
+        f.hw.attach(1,Mouse,Full);
+        assert(!f.launch() && f.hw.evaluates==1 && !f.hw.configs && !f.sink.calls);
+    }
+    {
+        Setup f;
+        f.hw.attach(1,3,Full);
+        assert(f.launch() && f.s.count()==2);
+        f.hw.report(1,0x81,8,2,0,7);
+        assert(f.s.poll(225) && f.sink.key[2]==7);
+        // Disconnect and reconnect between scans. The old receiver has an
+        // outstanding mouse report; the replacement only has a keyboard.
+        f.hw.report(1,0x82,3,1,2,3);
+        f.hw.attach(1,Keyboard);
+        assert(f.s.poll(226) && !f.s.count() && !f.sink.key[2] && !f.sink.mouse[0]);
+        assert(f.hw.closes==1 && f.sink.closed==2 && f.sink.reports==3);
+        for (unsigned t=230;t<=550;t+=10) assert(f.s.poll(t));
+        assert(f.s.count()==1 && f.hw.assigned==2 && f.hw.device[1].slot==2);
+        f.hw.report(1,0x81,8,0,0,5);
+        assert(f.s.poll(551) && f.sink.key[2]==5 && f.sink.reports==4);
+        f.s.stop();
+    }
+}
+static void earlyFaults() {
+    const Fault faults[]={Fault::OldCommand,Fault::EventSlot,Fault::EventHigh,
+                          Fault::Silent,Fault::Revoked,Fault::PortOverCurrent,Fault::Detached};
+    for (auto fault:faults) {
+        Setup f;f.hw.fault=fault;
+        assert(!f.start() && !f.hw.resets);
+    }
+    const Fault controls[]={Fault::OldControl,Fault::ShortControl,Fault::EventData,Fault::Stall,Fault::Power};
+    for (auto fault:controls) {
+        Setup f;f.hw.fault=fault;
+        f.hw.attach(1,Keyboard);
+        assert(!f.launch() && !f.s.count() && !f.sink.reports);
+    }
+}
+static void lateFaults() {
+    const Fault faults[]={Fault::OldInterrupt,Fault::EventEndpoint,Fault::EventData,
+        Fault::EventSlot,Fault::EventHigh,Fault::Stall,Fault::PortOverCurrent,Fault::Detached};
+    for (auto fault:faults) {
+        Setup f;
+        f.hw.attach(1,Keyboard);
+        assert(f.launch() && f.s.count()==1);
+        f.hw.fault=fault;
+        f.hw.report(1,0x81,8,3,0,4);
+        for (unsigned i=0;f.s.running() && i<4;++i) f.s.poll(221+i);
+        assert(!f.s.running() && !f.s.count() && !f.sink.key[2] && f.sink.closed==1);
+        assert(f.sink.reports==1); // all-up only
+        assert(!f.s.keyboardReports() && !f.s.mouseReports());
+    }
+}
+int main() {
+    transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
+    return 0;
+}
