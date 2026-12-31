@@ -88,6 +88,7 @@ class Probe {
     // Only BoardHost may supply a separate, live D+/D- grant. No fallback
     // to it on a lost QMP lease, no configuration of the external hub.
     bool (*highSpeed)(Bus &)=nullptr;
+    int (*keepInput)(Bus &,unsigned,unsigned,unsigned)=nullptr;
     bool privateVm=false, directAllowed=false;
     using Query=Area::Query;
 
@@ -518,13 +519,21 @@ class Probe {
             if (ok) r.directConfig=session.configuration();
         }
         const auto startMs=owner.nowMs();
+        bool sustained=false;
         while (ok && owner.more()) {
             const auto now=owner.nowMs();
             if (now<startMs) { ok=false; break; }
-            if (now-startMs>=800) break;
+            if (!sustained && now-startMs>=800) break;
             ok=session.poll(now);
             if (r.inputs<session.count()) r.inputs=session.count();
-            if (ok && !delay(2000)) ok=false;
+            if (ok && keepInput && (session.count() || sustained)) {
+                const int decision=keepInput(io,session.count(),session.keyboardReports(),session.mouseReports());
+                if (decision<0 || (sustained && !decision)) { ok=false; break; }
+                if (decision==2) break;
+                sustained=decision==1;
+                if (!sustained) keepInput=nullptr;
+            }
+            if (ok && !delay(sustained?4000:2000)) ok=false;
         }
         session.stop();
         const auto &snapshot=session.snapshot();
@@ -706,7 +715,23 @@ class BoardHost {
     nx_qmp::Route lanes{};
     nx_qmp::Contact cc{};
     nx_eusb2::Tune tune{};
-    uint64_t began=0, last=0;
+    uint64_t began=0, last=0, pulsed=0;
+    bool watching=false;
+    using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
+    Pulse pulse=nullptr;
+    static int heartbeat(BoardHost &s,unsigned count,unsigned keys,unsigned mouse) {
+        if (!s.independent || s.kind!=Link::Usb2 || s.wiring!=Wiring::UtmiOnly ||
+            !s.pulse || !s.live()) return -1;
+        const int rc=s.pulse(s.hw,count,keys,mouse);
+        const auto now=s.hw.nowMs();
+        if (now<s.last || (s.watching && now-s.pulsed>=500) ||
+            (!s.watching && now-s.began>=1000)) return -1;
+        if (rc==1) {
+            s.pulsed=now;
+            s.watching=true;
+        }
+        return rc;
+    }
 
     bool retained() { return hw.hostHeld(area,cfg,slot); }
     bool owned(dma::Window w,const dma::Config &c) {
@@ -815,7 +840,16 @@ class BoardHost {
     }
     bool live() {
         const auto now=hw.nowMs();
-        if (now<last || now-began>=1000 || !insertion.port.fresh(now)) return false;
+        if (now<last) return false;
+        if (watching) {
+            // Retain the immutable ring identity. The platform validates
+            // the actual newer port and voltage serials on every access.
+            last=now;
+            return independent && pulse && kind==Link::Usb2 && wiring==Wiring::UtmiOnly &&
+                now>=pulsed && now-pulsed<500 && retained() &&
+                hw.pdSinkHeld(cfg.generation,insertion,cc);
+        }
+        if (now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
         if (sourceInput && (!nx_otg::settled(insertion.port,now) ||
             !nx_otg::quiet(insertion.alt,insertion.pan))) return false;
@@ -838,6 +872,11 @@ public:
     BoardHost(Platform &platform,Mapper &owner,Mapping &s,dma::Reservation where,
               dma::Window w,const dma::Config &c,Link link,Wiring path=Wiring::Routed)
         :hw(platform),mapper(owner),stream(s),slot(where),area(w),cfg(c),kind(link),wiring(path) {}
+    // The short path remains the default. A board owner can opt in only
+    // before issuing a command, never on a QMP or ordinary hub survey.
+    void onInput(Pulse check) {
+        if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) pulse=check;
+    }
     BoardHost(const BoardHost &)=delete;
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
@@ -870,12 +909,14 @@ private:
         Probe<BoardHost> probe(*this,area,cfg,grant,cc,kind);
         probe.privateVm=bool(cfg.cbar&255u);
         if (independent) probe.highSpeed=usb2Held;
+        if (independent && pulse) probe.keepInput=heartbeat;
         probe.directAllowed=independent && sourceInput && !screenInput &&
                             kind==Link::Usb2 && wiring==Wiring::UtmiOnly;
         auto r=check(probe);
         if (r.touched && r.halted) {
             if (!mapped()) r.result=Result::Retain;
-            else if ((r.linkMbps || r.directKbps) && (!live() || !coreReady() || !sample(false))) r.result=Result::Changed;
+            else if ((r.linkMbps || r.directKbps) &&
+                     (!live() || !coreReady() || !(watching ? live() : sample(false)))) r.result=Result::Changed;
             if (r.result==Result::Retain || r.result==Result::Changed) {
                 r.linkMbps=0; r.directKbps=0; r.directConfig=0; r.config={}; r.details={};
             }

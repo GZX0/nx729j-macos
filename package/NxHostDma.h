@@ -64,20 +64,21 @@ class HostDomain final {
         return b.state==2 && b.slot==pick.slot && b.bank==pick.bank && b.asid==pick.asid &&
                b.vmid==pick.vmid && b.control==pick.control && b.initialCtl==pick.initialCtl;
     }
-    bool verify(unsigned phase) {
+    bool verify(unsigned phase,bool streaming=false) {
         const unsigned cb=base();
         uint32_t lo=0,hi=0;
         // Re-scan foreign slots and bank tags at each publication step.
         // Validate actual tables from the read-back root, without using
         // a hardware-supplied PA as a pointer.
-        return phase<=2 && stopped() && survey(&pick,phase).state==2 &&
+        return phase<=2 && (streaming ? phase==2 && ready() : stopped()) &&
+               survey(&pick,phase).state==2 &&
                same(0x1000+4*pick.bank,plan.cbar) && same(0x1800+4*pick.bank,1) &&
                same(cb,ctl) && same(cb+0x10,tcr2) && same(cb+0x30,plan.tcr) &&
                same(cb+0x28,0) && same(cb+0x2c,0) && same(cb+0x38,plan.mair) &&
                same(cb+0x3c,0) && same(cb+0x7f4,0) && clean(true) &&
                read(cb+0x20,lo) && read(cb+0x24,hi) &&
                detail::walkWireTables(*this,area,plan,(uint64_t(hi)<<32)|lo) &&
-               clean(true) && stopped();
+               clean(true) && (streaming ? ready() : stopped());
     }
     int publish(uint64_t generation) {
         static_assert(kSid==0x40 && kIova+kBytes<=nx_wifi::dmaBase);
@@ -172,6 +173,16 @@ public:
                plan.cbar==c.cbar && plan.cba2r==c.cba2r;
     }
     bool page(const void *p,Page &out) { return active() && (locked || ready()) && hw.page(p,out); }
+    // Read-only heartbeat for an already running xHC. The platform
+    // verifies the running controller before and after, outside the SMMU
+    // lock. Preserve the ability to clear Run/Stop even after a failure.
+    [[nodiscard]] bool checkActive() {
+        if (!ready() || locked || !hw.lock()) return false;
+        locked=true;
+        const bool ok=verify(2,true);
+        unlockStream();
+        return ok && ready();
+    }
     bool lockStream() { return ready() && acquire(); }
     void unlockStream() {
         if (locked) { locked=false; hw.releaseLock(); }

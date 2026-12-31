@@ -175,6 +175,7 @@ struct Worker {
     unsigned limit=500,revokeMs=0;
     bool reversed=false;
     unsigned baseMs=0;
+    bool longRun=false;
     bool permit(uint32_t vidpid,unsigned totalMa,bool selfPowered) {
         assert(vidpid==0x55010042 && bus.lease && bus.cable);
         if (totalMa>bus.peak) bus.peak=totalMa;
@@ -187,6 +188,7 @@ struct Worker {
     }
     uint64_t nowMs() const { return reversed && bus.passes ? 0 : baseMs+bus.elapsed/1000; }
     bool more() {
+        if (longRun) { assert(++bus.passes<5000); return true; }
         assert(++bus.passes<2000);
         return nowMs()<baseMs+680;
     }
@@ -200,6 +202,26 @@ struct Handset : InputHub {
     nx_battery::Reading battery{6,87,0,2,8350000,-372000,306,90,93};
     nx_battery::UsbInput::View input{nx_battery::UsbInput::View::Ready,2,0,5084000,0,98};
     bool locked=false,permitHost=true,permitPower=true,flipOnExit=false;
+    unsigned duration=0,heartbeatCount=0,failAt=0;
+    void delayUs(unsigned us) {
+        if (!duration || !handoff) { InputHub::delayUs(us); return; }
+        assert(lease && us && us<=10000);
+        elapsed+=us;
+        assert(elapsed<(duration+1000)*1000);
+    }
+    static int pulse(Handset &bus,unsigned count,unsigned keys,unsigned mouse) {
+        assert(bus.running && !bus.locked && bus.handoff && count && count<=2);
+        ++bus.heartbeatCount;
+        if (bus.elapsed/1000>=bus.duration) {
+            assert(keys==1 && mouse==1);
+            return 2;
+        }
+        if (bus.failAt && bus.elapsed/1000>=bus.failAt) {
+            if (bus.failAt==3000) return -1;
+            if (bus.failAt==3500) bus.elapsed+=500000;
+        }
+        return 1;
+    }
     unsigned maps=0,reads=0,checks=0,revoke=0,cut=0,clockBase=100;
     Handset(bool source,unsigned flip,bool pinC=false,bool monitor=false)
         :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None,monitor?9:1) {
@@ -312,7 +334,9 @@ struct Handset : InputHub {
     Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false,bool quiet=false) {
         Worker worker{*this};
         worker.baseMs=clockBase;
+        worker.longRun=duration!=0;
         BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,link,wiring);
+        if (duration) board.onInput(pulse);
         auto result=quiet?board.runDataHid(worker):screen?board.runScreenHid(worker):
             normal?board.run():board.runHid(worker,source);
         assert(!locked && !running && writes==15);
@@ -332,6 +356,31 @@ struct Handset : InputHub {
         assert(!nread && !nwrite && !bells && !handoff && !sets && !children.interrupts);
     }
 };
+static void streamedInput() {
+    for (unsigned flip=0;flip<=1;++flip) for (unsigned mode=0;mode<4;++mode) {
+        Handset b(false,flip,true,true);
+        b.before.alt.received=b.before.port.sampled-30000;
+        b.before.alt.hpd=0;
+        b.after=b.before;
+        b.duration=12500;
+        if (mode==1) b.failAt=3000;
+        if (mode==2) b.failAt=3500;
+        if (mode==3) b.revoke=b.clockBase+5500;
+        reports.clear();
+        const auto r=b.trial(false,Wiring::UtmiOnly,Link::Usb2,false,false,true);
+        assert(b.heartbeatCount>500 && r.touched && r.halted && liveObjects==1);
+        assert(reports.size()==4 && reports[2]==std::vector<uint8_t>(8) &&
+               reports[3]==std::vector<uint8_t>(3));
+        if (!mode) {
+            assert(r.result==Result::Hub && r.linkMbps==480 && r.inputs==2);
+            assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+            assert(b.elapsed>=12500000 && b.children.consumed>512);
+        } else {
+            assert(r.result==Result::Changed && !r.linkMbps && b.elapsed<6000000);
+            if (mode==3) assert(b.cut && b.nwrite==b.cut+1);
+        }
+    }
+}
 static void quietDock() {
     for (unsigned flip=0;flip<2;++flip) for (unsigned mode=0;mode<=15;++mode) {
         Handset b(false,flip,true,true);
@@ -676,6 +725,7 @@ int main() {
     boards();
     fourLaneDock();
     quietDock();
+    streamedInput();
     directRootTests();
     return 0;
 }

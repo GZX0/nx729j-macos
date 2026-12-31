@@ -102,7 +102,7 @@ fake_stat() {
     case "$3" in
         .) echo "$dir_mode" ;;
         ./nx729j-hid.sh) echo "$test_mode" ;;
-        ./nx729j-otg.sh|./nx729j-host.sh) echo "$helper_mode" ;;
+        ./nx729j-otg.sh|./nx729j-host.sh|./nx729j-hid-watch.inc) echo "$helper_mode" ;;
         *) echo unexpected >&3; exit 83 ;;
     esac
 }
@@ -132,6 +132,15 @@ fake_sysctl() {
                 "$bat" "$pan" "$event" 3 "$audit" "$host"
             if [ "$stage" != 0 ]; then echo "$cc"; fi ;;
         '-w kern.nxprobe=2') stage=$((stage+1)) ;;
+        '-w kern.nxhid_keep=16') [ "$stage" = 2 ] || exit 94; : > armed ;;
+        '-n kern.nxhid_watch')
+            [ -f armed ] || exit 94
+            if [ "$stage" = 2 ]; then
+                echo "watch=armed root=16 input=5 mode=$watch_mode port=16 pair=5 rounds=0 stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+            else
+                [ "$stage" = 3 ] || exit 94
+                echo "watch=input root=16 input=5 mode=$watch_mode port=19 pair=8 rounds=3 stop=0 reason=0 inputs=1 kbd_reports=3 mouse_reports=0"
+            fi ;;
         '-w kern.nxhid_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
         '-n kern.nxhost')
             [ "$stage" = 3 ] || exit 90
@@ -146,7 +155,7 @@ fake_sysctl() {
 @unittest.skipUnless(SH,"requires POSIX sh")
 class HidTool(unittest.TestCase):
     def check(self,n,rc=1,args=("test-otg",),sample=None,helper_exit=0,missing=False,dp=False,chain=False,**opts):
-        pd=args==("test-hub",)
+        pd=args in (("test-hub",),("keep-hub",))
         helper,action=("nx729j-host.sh","sample-input") if pd else ("nx729j-otg.sh","source-sense")
         env=dict(keys=KEYS,platform="Darwin",uid="0",dir_mode="0:755",test_mode="0:0644",helper_mode="0:600",
                  gate="0",host=IDLE,audit=OTG,pan=PAN,event=EVENT,bat=BAT,port=PORT,input=INPUT,cc=CC,
@@ -178,6 +187,9 @@ class HidTool(unittest.TestCase):
             folder.mkdir()
             path=folder/"nx729j-hid.sh"
             path.write_bytes((MOCK+source).encode("ascii"))
+            watch=(ROOT/"scripts/nx729j-hid-watch.inc").read_text("ascii")
+            (folder/"nx729j-hid-watch.inc").write_bytes(watch.replace("/usr/sbin/sysctl","fake_sysctl")
+                .replace("/bin/sleep","fake_sleep").encode("ascii"))
             if not missing:
                 script=f"""[ "$#" = 1 ] && [ "$1" = {action} ] && [ "$0" = ./{helper} ] &&
     [ -z "$LEAK_ME$CDPATH" ] && [ "$LC_ALL" = C ] || {{ echo unexpected >&3; exit 92; }}
@@ -199,6 +211,7 @@ exit {helper_exit}
                              env=dict(os.environ,**env),timeout=25)
         self.assertNotIn("unexpected",p.stderr)
         expect=[CC_READ,action,CC_READ,TRIAL][:n]
+        if n==4 and args in (("keep-hub",),("keep-otg",)): expect.insert(3,"-w kern.nxhid_keep=16")
         if chain:expect[2:2]=["-w kern.nxucsi_start=1","-w kern.nxusbinput_query=1"]
         calls=[s for s in p.stderr.splitlines() if s.startswith("-w ") or s in ("source-sense","sample-input")]
         self.assertEqual((p.returncode,calls),(rc,expect),p.stderr)
@@ -206,6 +219,8 @@ exit {helper_exit}
         return p.stdout
 
     def test_short_usb2_trial(self):
+        for cmd in ("keep-otg","keep-hub"):
+            self.assertIn("rounds=3",self.check(4,0,args=(cmd,)))
         self.assertEqual(SOURCE.count("nxhid_start="),1)
         self.assertNotIn("nxhost_start",SOURCE)
         self.assertNotIn("nxhost_audit_start",SOURCE)

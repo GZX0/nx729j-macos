@@ -13,8 +13,12 @@ static unsigned nxPortPending; // 0 empty, 1 GET, 5 basic handshake, 6 connector
 // expired in our own queue before handing it to the GLINK query machine.
 // Do not infer this from an idle transport or the absence of a response.
 static bool nxPortUnsent;
+#include "NxHidWatch.h"
+static nx_hid_watch::Watch nxHidWatch{};
+static bool nxHidQueued;
 namespace {
 static bool nxStagedPmicReady(bool dequeue);
+static void nxHidDequeue(uint64_t now);
 static bool nxStagedPanReady(bool dequeue);
 static bool nxStagedYieldToPan(const nx_alt::Subscription::View &pan);
 }
@@ -72,6 +76,8 @@ static void nxBatteryInterrupted() {
     IOLockLock(lock);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     nxPortUnsent = false;
+    nxHidQueued=false;
+    nxHidWatch.lose(nx_hid_watch::Link);
 #endif
     nxPortPending = false;
     nxPortDiagnostic = false;
@@ -146,7 +152,8 @@ static int nxManualSubmit(NxManual kind, unsigned request=0, bool initial=false)
     int rc = 0;
     const bool input = kind == NxManual::Current;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (staged && (kind==NxManual::Notifications ? !nxStagedPanReady(false) :
+    if (nxHidWatch.running()) rc = -EBUSY;
+    else if (staged && (kind==NxManual::Notifications ? !nxStagedPanReady(false) :
                                                    !nxStagedPmicReady(false))) rc = -ENOTSUP;
     else
 #endif
@@ -378,6 +385,7 @@ static void nxPortService() {
     bool quiet = true;
     bool yielded = false;
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxHidQueued) nxHidDequeue(now);
     // GLINK may already have received a new port-0 event since the
     // sysctl caller saw the previous, fully acknowledged notification.
     // Only this worker may inspect the live subscription. Do not block

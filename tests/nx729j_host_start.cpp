@@ -9,6 +9,10 @@
 #include "BootResetCore.h"
 
 using M=HostWire;
+extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned) { return false; }
+extern "C" int nx_hid_watch_live(unsigned) { assert(false); return 0; }
+extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned) { assert(false); }
+extern "C" void nx_hid_watch_end(unsigned,bool) { assert(false); }
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);

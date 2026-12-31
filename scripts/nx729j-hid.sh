@@ -13,11 +13,13 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|keep-otg|keep-hub' >&2; exit 2; }
 [ "$#" = 1 ] || usage
+keep=0
+case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
-    test-otg) otg=1; helper=./nx729j-otg.sh; action=source-sense ;;
-    test-hub) otg=0; helper=./nx729j-host.sh; action=sample-input ;;
+    test-otg|keep-otg) watch_mode=2; otg=1; helper=./nx729j-otg.sh; action=source-sense ;;
+    test-hub|keep-hub) watch_mode=1; otg=0; helper=./nx729j-host.sh; action=sample-input ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -40,6 +42,12 @@ esac
     [ -f ./nx729j-hid.sh ] && trusted ./nx729j-hid.sh &&
     [ -f "$helper" ] && trusted "$helper" ||
     stop 'Need both trusted scripts in the same root-owned directory.'
+
+if [ "$keep" = 1 ]; then
+    [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
+        stop 'Need the trusted HID renewal helper.'
+    . ./nx729j-hid-watch.inc
+fi
 
 # Step 0 checks the untouched audit and its still-live port/input pair.
 # Step 1 checks a new CC observation of the audit generation, not the old
@@ -225,7 +233,16 @@ final=$(snapshot 2 "$before" "$sample") || stop 'Contact or power changed. No HI
 [ -n "$final" ] || stop 'Missing final contact. No HID request.'
 set -- $sample
 [ "$#" = 7 ] || stop 'Missing sample.'
+if [ "$keep" = 1 ]; then
+    watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
+fi
 /usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
+
+if [ "$keep" = 1 ]; then
+    watch_observe "$1" "$2" "$watch_mode" && exit 0
+    /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
+    stop 'No confirmed continuous input. Check nxhid_watch and nxhost before further tests.'
+fi
 
 result() {
     wire=$(/usr/sbin/sysctl -n kern.nxhost && printf '#') || return 1

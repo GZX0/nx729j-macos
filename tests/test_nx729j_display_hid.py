@@ -17,6 +17,8 @@ fake_stat() { echo "$mode"; }
 fake_sleep() { exit 89; }
 fake_sysctl() {
     n=8
+    token=4
+    case "$arg" in keep-usb2|test-usb2) token=3 ;; esac
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$*" in
@@ -26,7 +28,7 @@ fake_sysctl() {
             if [ "$fault" = changed ] && [ "$n" = 10 ]; then x=6; fi
             pan="pan=listening wait=0 notices=$x confirmed=$x err=0"
             alt="alt=dp port=0 events=7 age_ms=410 orientation=normal svid=ff01 mux=2 pin=3 hpd=1 irq_event=0 dp_mux_lanes=4 aux_target=normal gate=hpd gen=$n qmp_plan=dp4 usb_data=host qmp_gen=$n applied=0"
-            if [ "$fault" = expired ] || [ "$arg" = test-usb2 ]; then alt='alt=expired port=0 events=7'; fi
+            if [ "$fault" = expired ] || [ "$token" = 3 ]; then alt='alt=expired port=0 events=7'; fi
             if [ "$fault" = fresh ]; then alt="alt=dp port=0 events=7"; fi
             host="host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0"
             printf '%s\n' 0 0 "$pan" "$alt" "$pan" "$host" ;;
@@ -35,9 +37,21 @@ fake_sysctl() {
         "-n kern.nxhost_audit")
             [ -f checked ] || exit 91
             state=checked
-            if [ "$arg" = test-usb2 ] && [ "$fault" != crossed ]; then state=dpair; fi
+            if [ "$token" = 3 ] && [ "$fault" != crossed ]; then state=dpair; fi
             if [ "$fault" = passive ]; then state=observed; fi
             echo "audit=$state gen=9 input=4 step=handoff rail=2 page=000 phy=3 err=0 reg=0013905c value=00000000 writes=0 dma=0 display=cc1" ;;
+        "-w kern.nxhid_keep=10") [ -f two ] || exit 96; echo arm >> calls ;;
+        "-w kern.nxhid_keep=0") echo cancel >> calls ;;
+        "-n kern.nxhid_watch")
+            if [ -f started ]; then
+                r=2
+                if [ "$fault" = serial ]; then r=3; fi
+                echo "watch=live root=10 input=5 mode=$token port=12 pair=7 rounds=$r stop=0 reason=0 inputs=2 kbd_reports=0 mouse_reports=4"
+                if [ "$fault" = extra ]; then echo stale; fi
+            else
+                if [ "$fault" = wrong ]; then token=1; fi
+                echo "watch=armed root=10 input=5 mode=$token port=10 pair=5 rounds=0 stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+            fi ;;
         "-w kern.nxscreen_hid_start=10") echo trial >> calls; : > started ;;
         "-w kern.nxdpair_start=10") echo pair-trial >> calls; : > started ;;
         "-n kern.nxhost")
@@ -80,6 +94,9 @@ class DisplayHid(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name=="nt" else None) as tmp:
             kit=Path(tmp)
             (kit/NAME).write_bytes((MOCK+source).encode("ascii"))
+            watch=(ROOT/"scripts/nx729j-hid-watch.inc").read_text("ascii")
+            (kit/"nx729j-hid-watch.inc").write_bytes(watch.replace("/usr/sbin/sysctl","fake_sysctl")
+                .replace("/bin/sleep","fake_sleep").encode("ascii"))
             (kit/"nx729j-host.sh").write_bytes(SAMPLE.encode("ascii"))
             (kit/"mode").write_bytes((fault+"\n").encode())
             (kit/"calls").write_bytes(b"")
@@ -89,6 +106,15 @@ class DisplayHid(unittest.TestCase):
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
                 self.assertIn("inputs=2",p.stdout)
+
+    def test_renewal(self):
+        for arg,check,start in (("keep-usb2","pair-check","pair-trial"),("keep-pin-c","preflight","trial")):
+            pre=f"measure {check} measure"
+            self.simulate("ok",0,f"{pre} arm {start}",arg=arg)
+            self.simulate("wrong",1,pre+" arm",arg=arg)
+            self.simulate("voltage",1,pre,arg=arg)
+            for fault in ("serial","extra"):
+                self.simulate(fault,1,f"{pre} arm {start} cancel",arg=arg)
 
     def test_explicit(self):
         self.simulate("ok",2,"",arg="audit-display")

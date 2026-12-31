@@ -189,12 +189,18 @@ static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
 static int (*nx_hid_submit)(unsigned);
 static int (*nx_hid_diag_text)(char *,size_t);
+static int (*nx_hid_watch_text)(char *,size_t);
+static int (*nx_hid_watch_submit)(unsigned);
+static unsigned watchCalls;
+static int watchSubmit(unsigned gen) { ++watchCalls; assert(!uid && (!gen || gen==2)); return 0; }
 static unsigned hostCalls;
 static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
 static int (*nx_host_audit_submit)(unsigned);
 static int (*nx_screen_audit_submit)(unsigned);
 static int (*nx_screen_check_submit)(unsigned);
 static int (*nx_screen_hid_submit)(unsigned);
+static int (*nx_dpair_submit)(unsigned);
+static int (*nx_dpair_check_submit)(unsigned);
 static int (*nx_host_audit_text)(char *, size_t);
 static unsigned auditCalls, auditReads, auditGen;
 static int submitAudit(unsigned gen) {
@@ -312,6 +318,17 @@ int main(void) {
     nx_hid_diag_text=auditText;
     assert(!run(nxhid_diag,&read));
     nx_hid_submit=submitAudit;
+    value=2;
+    assert(run(nxhid_keep,&write)==ENOTSUP && run(nxhid_watch,&read)==ENOTSUP);
+    nx_hid_watch_text=auditText; nx_hid_watch_submit=watchSubmit;
+    uid=501; assert(run(nxhid_keep,&write)==EPERM && run(nxhid_watch,&write)==EPERM);
+    uid=0; value=-1; assert(run(nxhid_keep,&write)==EINVAL);
+    value=1; assert(run(nxhid_keep,&write)==EINVAL);
+    value=2; write.newlen=1; assert(run(nxhid_keep,&write)==EINVAL);
+    write.newlen=sizeof value;
+    assert(!run(nxhid_keep,&read) && !run(nxhid_watch,&read) && !watchCalls);
+    assert(!run(nxhid_keep,&write) && watchCalls==1);
+    value=0; assert(!run(nxhid_keep,&write) && watchCalls==2);
     uid=501; assert(run(nxhid_start,&write)==EPERM);
     uid=0; value=2; assert(!run(nxhid_start,&write) && auditGen==2 && hostCalls==2);
     value=1;
@@ -329,6 +346,14 @@ int main(void) {
     write.newlen=sizeof value;
     assert(run(nxscreen_hid_check,&write)==EBUSY && hostCalls==2);
     assert(run(nxscreen_hid_start,&write)==EAGAIN && hostCalls==3);
+    assert(!run(nxdpair_check,&read) && !run(nxdpair_start,&read));
+    assert(run(nxdpair_check,&write)==ENOTSUP && run(nxdpair_start,&write)==ENOTSUP);
+    nx_dpair_check_submit=submitAudit; nx_dpair_submit=submitHost;
+    uid=501; assert(run(nxdpair_check,&write)==EPERM && run(nxdpair_start,&write)==EPERM);
+    uid=0; value=1;
+    assert(run(nxdpair_check,&write)==EINVAL && run(nxdpair_start,&write)==EINVAL);
+    value=3;
+    assert(run(nxdpair_check,&write)==EBUSY && run(nxdpair_start,&write)==EAGAIN && hostCalls==4);
     value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
     assert(run(nxusbrails_sample,&write)==ENOTSUP);

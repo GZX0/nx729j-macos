@@ -27,6 +27,9 @@ static void nxStagedAbort() {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (lock) IOLockLock(lock);
     nxLinkSet(nxUcsiState, NxFailed);
+    nxHidWatch.lose(nx_hid_watch::Link);
+    if (nxHidQueued) nxInputPending=false;
+    nxHidQueued=false;
     nxPortPending = false;
     nxPortUnsent = false;
     nxPanPending = false;
@@ -89,6 +92,61 @@ static bool nxStagedYieldToPan(const NxPan::View &pan) {
     nxLinkSet(nxUcsiState,NxComplete);
     return true;
 }
+// Under nxBatteryLock. A live xHC session does not own GLINK. The only
+// extra packets are the ordinary connector GET/ACK, the two measured
+// USBIN properties and the existing six-property battery sequence.
+static bool nxHidPeer() {
+    const auto gate=nxLinkRead(nxUcsiState);
+    return nxLinkLive() && nxLinkRead(nxGlinkState)==NxComplete && !nxPortDiagnostic &&
+        !nxPortUnsent && (gate==NxComplete ||
+            (gate==NxActive && nxHidWatch.phase==nx_hid_watch::PortWait)) &&
+        !nxPowerPending && !nxPanPending && !nxSensorsPending && !nxTrialPending &&
+        !nxTrialView.running() && nxSensorsView.phase!=NxSensors::Running &&
+        nxPowerView.phase!=NxPower::View::Running;
+}
+static bool nxHidWorkerPeer() {
+    return nxHidPeer() && gGlink.version_agreed && !gGlink.broken && !nxSmp2pPaused &&
+           (gSlave & (kReady|kFatal))==kReady;
+}
+static void nxHidDequeue(uint64_t now) {
+    nxHidQueued=false;
+    const bool valid=nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,
+        nxAltReading,nxPanView,now,nxHidWorkerPeer());
+    if (valid && !nxHidWatch.ending) return;
+    // No command was submitted. Restore only the preceding generation
+    // and do not touch any independently outstanding wire transaction.
+    if (nxPortPending==1 && nxLinkRead(nxUcsiState)==NxActive &&
+        nxExpectedPort && nxExpectedPort-1==nxPortView.generation) {
+        nxPortPending=0;
+        nxExpectedPort=nxPortView.generation;
+        nxLinkSet(nxUcsiState,NxComplete);
+    }
+    nxInputPending=false;
+}
+static bool nxHidService(uint64_t now) {
+    if (!nxHidWatch.running()) return false;
+    const bool idle=!nxManualBusy(true) && nxLinkRead(nxUcsiState)==NxComplete;
+    const auto action=nxHidWatch.step(nxPortView,nxInputView,nxBatteryReading,
+        nxAltReading,nxPanView,now,nxHidWorkerPeer(),idle);
+    if (action==nx_hid_watch::Nothing) return false;
+    if (action==nx_hid_watch::Refresh)
+        return gNxBattery.prepareRefresh() || nxHidWatch.lose(nx_hid_watch::Link);
+    if (!nxStagedPmicReady(true) || nxExpectedPort!=nxPortView.generation)
+        return nxHidWatch.lose(nx_hid_watch::Link);
+    if (action==nx_hid_watch::GetPort) {
+        if (!nxCanReadPort(now)) return nxHidWatch.lose(nx_hid_watch::Aged);
+        nxExpectedPort=nxPortView.generation+1;
+        nxPortPending=1;
+        nxLinkSet(nxUcsiState,NxActive);
+    } else if (action==nx_hid_watch::GetInput) {
+        if (nxInputView.phase==NxInputView::Failed || nxInputView.phase==NxInputView::Offline)
+            return nxHidWatch.lose(nx_hid_watch::Pair);
+        nxInputPending=true;
+    } else return nxHidWatch.lose(nx_hid_watch::Link);
+    nxPortRequestedAt=now;
+    nxHidQueued=true;
+    return true;
+}
 static void nxStagedProgress(uint64_t now) {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
@@ -117,7 +175,9 @@ static void nxStagedProgress(uint64_t now) {
         if (ready) nxLinkSet(nxGlinkState, NxComplete);
         nxLinkSet(nxUcsiState, ready ? NxAvailable : NxWaiting);
     }
+    const bool again=nxHidWatch.running() && nxHidService(nxBatteryClock());
     IOLockUnlock(lock);
+    if (again) wake(kEvSend);
 }
 static void nxStagedWorker() {
     if (!nxStagedPeer()) {fail(StReady, -EIO); return;}
@@ -156,6 +216,90 @@ static void nxStagedWorker() {
 }
 } // namespace
 
+// The opt-in is bound to *both* measured serials. Merely arming it
+// does not open the controller, claim the bus or start PMIC polling.
+extern "C" int nx_hid_watch_submit(unsigned gen) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return -ENOTSUP;
+    IOLockLock(lock);
+    int rc=0;
+    if (!gen) {
+        if (nxHidWatch.running()) nxHidWatch.ending=true;
+        else if (nxHidWatch.phase==nx_hid_watch::Armed) nxHidWatch={};
+        else rc=-EALREADY;
+    } else if (gen<2) rc=-EINVAL;
+    else if (nxHidWatch.running() || nxManualBusy(true)) rc=-EBUSY;
+    else if (!nxStagedPmicReady(false) || nxHidQueued ||
+        !nxHidWatch.arm(gen,nxPortView,nxInputView,nxBatteryReading,
+                        nxAltReading,nxPanView,nxBatteryClock())) rc=-EAGAIN;
+    IOLockUnlock(lock);
+    return rc;
+}
+// Called only after a real Boot HID endpoint is configured by the
+// board worker. A missing or expired opt-in leaves the short test intact.
+extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return false;
+    IOLockLock(lock);
+    const bool ok=!nxHidQueued && !nxManualBusy(true) && nxStagedPmicReady(false) &&
+        nxHidWatch.begin(gen,pair,mode,nxPortView,nxInputView,nxBatteryReading,
+                         nxAltReading,nxPanView,nxBatteryClock());
+    IOLockUnlock(lock);
+    if (ok) wake(kEvSend);
+    return ok;
+}
+// 1 active, 2 orderly cancellation requested, 0 authorization lost.
+// No MMIO, GLINK, sysctl or notification calls under the shared lock.
+extern "C" int nx_hid_watch_live(unsigned gen) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !gen) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const bool ok=nxHidWatch.root==gen && nxHidWatch.check(nxPortView,nxInputView,
+        nxBatteryReading,nxAltReading,nxPanView,now,nxHidPeer());
+    if (ok) nxHidWatch.client=now;
+    const int result=ok ? (nxHidWatch.ending?2:1) : 0;
+    IOLockUnlock(lock);
+    return result;
+}
+extern "C" void nx_hid_watch_end(unsigned gen,bool clean) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    if (nxHidWatch.root==gen && (nxHidWatch.running() || nxHidWatch.phase==nx_hid_watch::Armed)) {
+        nxHidWatch.phase=nx_hid_watch::Closed;
+        nxHidWatch.reason=clean ? nx_hid_watch::Cancel : nx_hid_watch::Host;
+    }
+    IOLockUnlock(lock);
+}
+extern "C" void nx_hid_watch_report(unsigned gen,unsigned attached,unsigned keys,unsigned mouse) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    if (gen==nxHidWatch.root && nxHidWatch.running()) {
+        nxHidWatch.attached=attached;
+        nxHidWatch.keys=keys;
+        nxHidWatch.mouse=mouse;
+    }
+    IOLockUnlock(lock);
+}
+extern "C" int nx_hid_watch_text(char *out,size_t n) {
+    if (!out || !n) return 0;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return snprintf(out,n,"watch=off");
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto w=nxHidWatch;
+    IOLockUnlock(lock);
+    if (w.phase==nx_hid_watch::Off) return snprintf(out,n,"watch=off");
+    const bool expired=(w.phase==nx_hid_watch::Armed && (now<w.since || now-w.since>=w.armMs)) ||
+        (w.running() && (now<w.last || now-w.client>=w.clientBeat || now-w.worker>=w.beat ||
+                         !w.port.fresh(now) || !w.input.fresh(now)));
+    return snprintf(out,n,"watch=%s root=%u input=%u mode=%u port=%u pair=%u rounds=%u stop=%u reason=%u "
+        "inputs=%u kbd_reports=%u mouse_reports=%u",
+        expired?"expired":w.name(),w.root,w.first,w.mode,w.port.generation,w.input.generation,
+        w.rounds,unsigned(w.ending),unsigned(w.reason),w.attached,w.keys,w.mouse);
+}
 extern "C" int nx_glink_start(int request) {
     if (!request) return int(nxLinkRead(nxGlinkState));
     if (request != 1) return -EINVAL;
@@ -179,7 +323,8 @@ extern "C" int nx_ucsi_start(int request) {
     const auto state = nxLinkRead(nxUcsiState);
     const auto now = nxBatteryClock();
     int rc = 0;
-    if (state == NxFailed) rc = -EIO;
+    if (nxHidWatch.running()) rc = -EBUSY;
+    else if (state == NxFailed) rc = -EIO;
     else if (state == NxActive) rc = -EBUSY;
     else if (nxLinkRead(nxGlinkState) != NxComplete ||
              (state != NxAvailable && state != NxComplete) || !nxCanReadPort(now)) rc = -EAGAIN;

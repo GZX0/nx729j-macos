@@ -15,6 +15,11 @@
 #include "NxHostRails.h"
 #include "NxHub.h"
 #include "NxUsbHid.h"
+#include "NxHidWatch.h"
+extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
+extern "C" int nx_hid_watch_live(unsigned);
+extern "C" void nx_hid_watch_end(unsigned,bool);
+extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned);
 
 extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,nx_ucsi::View *,uint64_t *);
 extern "C" bool nx_ucsi_connection(uint32_t *,uint32_t *);
@@ -90,7 +95,8 @@ class Machine final {
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
     const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly;
-    uint64_t hostSince=0;
+    uint64_t hostSince=0, verified=0, vacant=0;
+    bool watching=false, cancelled=false;
     unsigned previous=Idle;
     static constexpr uint64_t core=0xa600000;
     static bool held(void *p) {
@@ -141,12 +147,13 @@ class Machine final {
     }
     bool active() {
         const auto now=nowMs();
-        if (invalid || !held(this) || now<since || now-since>=1800 ||
+        if (invalid || !held(this) || now<since || (!watching && now-since>=1800) ||
             !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active()) ||
+            (watching ? !nx_hid_watch_live(gen) :
             (dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
-             hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair)
+             hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
             invalid=true;
         return !invalid;
     }
@@ -362,8 +369,35 @@ public:
             (sourcePort || selfPowered) && warm() && connector.valid &&
             pin11()==int((connector.misc>>1)&1);
     }
+    // May extend only an already enumerated USB2 boot device. Never
+    // acquire new DMA pages or an SS/DP route during the session.
+    static int heartbeat(Machine &s,unsigned count,unsigned keys,unsigned mouse) {
+        if (!s.hidTrial || s.auditOnly || !s.host || !s.active()) return -1;
+        if (!s.watching) {
+            const auto kind=s.dataOnly ? nx_hid_watch::Quiet : s.pinC ? nx_hid_watch::PinC :
+                            s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
+            if (!count || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
+            s.watching=true;
+        }
+        const auto now=s.nowMs();
+        if (now<s.verified || (s.verified && now-s.verified>=500)) return -1;
+        if (!s.verified || now-s.verified>=200) {
+            if (!s.line() || !s.clocks() || !s.domain.checkActive() || !s.line() ||
+                !s.clocks()) { s.invalid=true; return -1; }
+            s.verified=now;
+            nx_hid_watch_report(s.gen,count,keys,mouse);
+        }
+        // Keep a live hub available for a brief keyboard/mouse swap.
+        if (count) s.vacant=0;
+        else if (!s.vacant) s.vacant=now;
+        const int rc=nx_hid_watch_live(s.gen);
+        if (!rc) { s.invalid=true; return -1; }
+        if (rc==2 || (s.vacant && now-s.vacant>=30000)) { s.cancelled=true; return 2; }
+        return 1;
+    }
     bool more() {
         const auto now=nowMs();
+        if (watching) return !cancelled;
         return now>=hostSince && now-hostSince<800 && now>=since && now-since<1500;
     }
     Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display)
@@ -419,6 +453,7 @@ public:
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
                               domain.window(),domain.config(),xhci::Link::Usb2,
                               xhci::Wiring::UtmiOnly);
+        if (hidTrial) probe.onInput(heartbeat);
         hostSince=nowMs();
         const auto r=dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
@@ -454,6 +489,7 @@ public:
         auto &s=*static_cast<Machine *>(p);
         const bool pass=s.auditOnly && s.inspect();
         const unsigned done=s.auditOnly ? s.previous : unsigned(s.run());
+        if (s.watching) nx_hid_watch_end(s.gen,s.cancelled && s.report.halted && done==Enumerated);
         if (s.auditOnly || done==Retryable) {
             s.owner=false;
             for (auto &w:s.pages) w.close();

@@ -566,6 +566,21 @@ static void domains() {
         assert(r.result==Result::Hub && r.halted && r.completions==7 && r.linkMbps==mbps(id));
         assert(M::locks==3 && M::writes==16 && M::reg(0x804)==0x80000040);
     }
+    for (unsigned fault=0;fault<7;++fault) {
+        PrivateDock b;
+        assert(!b.host.checkActive() && b.publish());
+        M::idle=false;
+        b.running=true;
+        const auto writes=M::writes;
+        if (fault==1) M::reg(0x804)^=1;
+        if (fault==2) M::reg(M::cb+0x58)|=1;
+        if (fault==3) M::reg(M::cb+0x24)^=0x10000;
+        if (fault==4) M::denied=true;
+        if (fault==5) M::busy=true;
+        if (fault==6) tables[1024+31]^=4096;
+        assert(b.host.checkActive()==!fault && !M::locked && M::writes==writes);
+        assert(!b.host.lockStream()); // publication routines still require HCHalted
+    }
     for (unsigned i=0;i<12;++i) {
         PrivateDock b;
         if (i==0) M::idle=false;

@@ -51,6 +51,7 @@ void reset(Integration &s) {
     nxPanView={}; nxTrialView={};
     nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
     nxPortUnsent=false;
+    nxHidWatch={}; nxHidQueued=false;
     nxTrialPending=nxPowerPending=nxExpectedPort=0;
     opens=pass=wakes=nxGlinkState=nxUcsiState=0;
     nxPortRequestedAt=nxPortVerifiedAt=0;
@@ -253,7 +254,7 @@ static void stagedPmic() {
 // Use actual transport packets through GLINK, including the two distinct
 // ACK commands. None of the new status reads may enqueue a request.
 static void registerConnector() {
-    for (unsigned fault=0;fault<17;++fault) {
+    for (unsigned fault=0;fault<32;++fault) {
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -282,6 +283,9 @@ static void registerConnector() {
                 frame[32]=cci&2 ? 0x5a : 0x7b;
                 frame[33]=0x56; frame[34]=0x34; frame[35]=0x12;
                 frame[36]=cci&2 ? 0xfd : 0xfe;
+                if (fault==31 && word==0x406b0000u) {
+                    frame[32]=0x2c; frame[33]=0xb1; frame[34]=4; frame[35]=0x13;
+                }
             }
             send(frame,sizeof frame);
         };
@@ -375,6 +379,160 @@ static void registerConnector() {
                strstr(line,"indications=1 confirmed=1 last_gen=2 last_status=402b5a44") &&
                strstr(line,"features=012c am_count=3"));
         assert(s.enables==1 && !s.acks && !s.sensorsOpened);
+        if (fault==31) {
+            // The monitor keeps Pin C assigned for an extended period.
+            // Do not refresh that PAN or its age with connector queries.
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack|2); command(0x10012);
+            read(status|2,0x406b0a44); command(0x30004); read(ack);
+            tick+=100; pump(s); command(0x10012);
+            read(status,0x406b0000); command(0x20004); read(ack);
+            const uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
+            ++tick; send(dp,sizeof dp); send(response,sizeof response);
+            const auto eventTime=tick;
+            assert(nxPanView.notices==1 && nxPanView.confirmed==1 && nxAltReading.received==tick);
+            for (unsigned i=0;i<4;++i) {
+                tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            }
+            auto retrieve=[&]() {
+                pump(s); read(ack); command(0x10012);
+                read(status,0x406b0000); command(0x20004); read(ack);
+            };
+            assert(!nx_ucsi_start(1)); retrieve();
+            assert(!nx_usb_input_submit()); pump(s);
+            s.property(1,4798000,true); pump(s);
+            s.property(3,878000,true); pump(s);
+            assert(nx_dpair_input(4)==1 && !nx_hid_watch_submit(4));
+            assert(nx_hid_watch_begin(4,1,nx_hid_watch::Quiet));
+            const auto start=tick;
+            for (unsigned r=1;r<=512;++r) {
+                for (unsigned n=0;!nxPortPending;++n) {
+                    assert(n<25 && nx_hid_watch_live(4)==1);
+                    tick+=200+(r+n)%61; pump(s);
+                    if (s.gets%6) {
+                        assert(!nxInputPending && !nxPortPending && s.gets%6==1);
+                        tick+=100;
+                        s.complete(); pump(s);
+                    }
+                }
+                assert(nxHidQueued && nx_hid_watch_live(4)==1);
+                retrieve();
+                assert(nxInputPending && nxHidQueued && nx_hid_watch_live(4)==1);
+                pump(s);
+                tick+=30;
+                s.property(1,4798000,true); pump(s);
+                tick+=30;
+                s.property(3,878000,true); pump(s);
+                assert(nxHidWatch.rounds==r && nx_hid_watch_live(4)==1 &&
+                       nxHidWatch.port.generation==4+r && nxHidWatch.input.generation==1+r &&
+                       nxHidWatch.port.contract.rdo==0x1304b12c && nxAltReading.received==eventTime);
+            }
+            assert(tick-start>700000);
+            nx_hid_watch_report(4,2,5,11);
+            assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"inputs=2 kbd_reports=5 mouse_reports=11"));
+            // A new PAN invalidates the session even with identical data.
+            send(dp,sizeof dp);
+            assert(!nx_hid_watch_live(4) && nxHidWatch.phase==nx_hid_watch::Lost);
+            send(response,sizeof response);
+            assert(!nx_hid_watch_live(4) && nxPanView.confirmed==2);
+            continue;
+        }
+        if (fault>=17) {
+            // Keep the same powered, registered port over both the 4s
+            // lifetime and many complete battery cycles. The worker must
+            // originate every packet, including all five GLINK UCSI legs.
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+            read(status,0x402b0000); command(0x20004); read(ack);
+            assert(!nx_usb_input_submit()); pump(s);
+            s.property(1,4802000,true); pump(s);
+            s.property(3,1044000,true); pump(s);
+            const auto sent0=s.connectorPackets;
+            assert(nx_hid_watch_submit(1)==-EINVAL && nx_hid_watch_submit(4)<0);
+            assert(!nx_hid_watch_submit(3) && nx_hid_watch_submit(3)<0);
+            assert(!nx_hid_watch_begin(2,1,1) && !nx_hid_watch_begin(3,2,1) &&
+                   !nx_hid_watch_begin(3,1,2) && !nx_hid_watch_live(3));
+            assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=armed root=3"));
+            assert(!nx_hid_watch_submit(0) && !nx_hid_watch_submit(3));
+            assert(nx_hid_watch_begin(3,1,1) && nx_hid_watch_live(3)==1);
+            assert(!nx_hid_watch_live(4) && nx_power_sensor_submit(1)==-EBUSY &&
+                   nx_usb_input_submit()==-EBUSY && nx_ucsi_start(1)==-EBUSY);
+            assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=live"));
+            assert(s.connectorPackets==sent0 && s.inputs==2 && s.gets==12);
+            if (fault>=22) {
+                if (fault==22) tick+=500;
+                if (fault==23) {tick+=450; assert(nx_hid_watch_live(3)==1); tick+=400;}
+                if (fault==24) nxBatteryReading.deciC=421;
+                if (fault==25) ++nxPanView.notices;
+                if (fault==26) nxBatteryInterrupted();
+                if (fault==27) nxStagedAbort();
+                if (fault==28) nxBatteryReading.percent=19;
+                if (fault==29) --tick;
+                if (fault==30) nxBatteryReading.usb=0;
+                assert(!nx_hid_watch_live(3) && nxHidWatch.phase==nx_hid_watch::Lost);
+                assert(!nxHidWatch.running() && s.connectorPackets==sent0);
+                continue;
+            }
+            for (unsigned round=1;round<=128;++round) {
+                for (unsigned n=0;!nxPortPending;++n) {
+                    assert(n<40 && nx_hid_watch_live(3)==1);
+                    tick+=125; pump(s);
+                    if (s.gets%6) {
+                        assert(s.gets%6==1 && !nxInputPending && !nxPortPending);
+                        s.complete(); pump(s);
+                    }
+                }
+                assert(nxHidWatch.phase==nx_hid_watch::PortWait && nxHidQueued);
+                if (fault==18) {
+                    assert(!nx_hid_watch_submit(0));
+                    pump(s);
+                    assert(!nxHidQueued && !nxPortPending && nx_hid_watch_live(3)==2 &&
+                           nx_ucsi_start(0)==3 && s.connectorPackets==sent0);
+                    nx_hid_watch_end(3,true);
+                    break;
+                }
+                pump(s);
+                if (fault==19) {
+                    // Still-healthy clients cannot renew from an unanswered GET.
+                    for (unsigned j=0;j<26 && nxHidWatch.running();++j) {
+                        assert(nx_hid_watch_live(3)==1);
+                        tick+=125; pump(s);
+                    }
+                    assert(!nx_hid_watch_live(3) && nxHidWatch.reason==nx_hid_watch::Aged);
+                    break;
+                }
+                assert(nx_hid_watch_live(3)==1 && !nxHidQueued);
+                read(ack); command(0x10012); read(status,fault==20 ? 0x202b0000u : 0x402b0000u);
+                command(0x20004); read(ack);
+                if (fault==20) {
+                    assert(!nx_hid_watch_live(3) && !nxInputPending && s.inputs==2);
+                    break;
+                }
+                assert(nxInputPending && nxHidQueued && nx_hid_watch_live(3)==1);
+                pump(s);
+                s.property(1,fault==21 ? 4734000 : 4802000,true); pump(s);
+                if (fault==21) {
+                    assert(!nx_hid_watch_live(3) && nxHidWatch.reason==nx_hid_watch::Supply);
+                    // The client is stopped, the outstanding reply still drains.
+                    s.property(3,1350000,true); pump(s);
+                    assert(nxInputView.fresh(tick) && !nxHidWatch.running());
+                    break;
+                }
+                assert(nx_hid_watch_live(3)==1);
+                s.property(3,1044000,true); pump(s);
+                assert(nx_hid_watch_live(3)==1 && nxHidWatch.rounds==round);
+                assert(s.connectorPackets==sent0+round*5 && s.inputs==2+round*2 &&
+                       nxHidWatch.port.generation==3+round && nxHidWatch.input.generation==1+round);
+            }
+            if (fault==17) {
+                assert(tick>200000 && s.gets>200 && !nx_hid_watch_submit(0) && nx_hid_watch_live(3)==2);
+                nx_hid_watch_end(3,true);
+                assert(!nx_hid_watch_live(3) && nx_hid_watch_text(line,sizeof line)>0 &&
+                       strstr(line,"watch=closed") && strstr(line,"rounds=128"));
+                assert(!nx_ucsi_start(1));
+            }
+            continue;
+        }
         if (fault>=13) {
             // USB-A reinsertion, gen 5. The ACK+port doorbell can arrive
             // on either side of the WRITE_BUF receipt. Only a new GET can

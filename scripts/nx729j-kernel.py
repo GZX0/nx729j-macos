@@ -37,6 +37,8 @@ def stage(ctx, kernel, payload):
             b'nxhid_start\0', b'_nx_hid_submit\0', b'_nx_hid_input\0',
             b'nxscroll\0', b'nxscroll_diag\0', b'_nx_scroll_mode\0', b'_nx_scroll_counters\0',
             b'nxhid_diag\0', b'_nx_hid_diag_text\0',
+            b'nxhid_keep\0', b'nxhid_watch\0', b'_nx_hid_watch_text\0', b'_nx_hid_watch_submit\0',
+            b'_nx_hid_watch_begin\0', b'_nx_hid_watch_live\0', b'_nx_hid_watch_end\0', b'_nx_hid_watch_report\0',
             b'_nx_usb_hid_ready\0', b'_nx_usb_hid_report\0', b'_nx_usb_hid_revoke\0',
             b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',
             b'_nx_host_audit_input\0', b'_nx_host_audit_text\0',

@@ -1,0 +1,180 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// One explicit, generation-bound, renewable USB2 input session. No I/O.
+// The original generation identifies the allocated xHC rings and devices.
+// It is never used to refresh the age of a connector or supply reading.
+#pragma once
+#include "NxDisplayUsb.h"
+#include "NxOtgSense.h"
+
+namespace nx_hid_watch {
+using Port=nx_ucsi::View;
+using Input=nx_battery::UsbInput::View;
+using Battery=nx_battery::Reading;
+using Alt=nx_alt::Sample;
+using Pan=nx_alt::Subscription;
+enum Mode : unsigned { Dock=1, Source, Quiet, PinC };
+enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
+enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host };
+enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
+
+struct Watch {
+    uint32_t root=0, first=0, rounds=0;
+    unsigned attached=0, keys=0, mouse=0;
+    unsigned mode=0;
+    Phase phase=Off;
+    Reason reason=Ok;
+    bool ending=false;
+    uint64_t since=0, worker=0, client=0, last=0;
+    Port port{};
+    Input input{};
+    Alt alt{};
+    uint32_t notices=0;
+    // Expiry for the two independent heartbeats. Service polls every
+    // 250 ms when quiet, the HID client checks on every transfer.
+    static constexpr uint64_t beat=850, clientBeat=500, armMs=1600;
+    bool running() const { return phase==Live || phase==PortWait || phase==InputWait; }
+    const char *name() const {
+        switch(phase) {
+            case Armed: return "armed";
+            case Live: return "live";
+            case PortWait: return "port";
+            case InputWait: return "input";
+            case Closed: return "closed";
+            case Lost: return "lost";
+            default: return "off";
+        }
+    }
+    bool lose(Reason why) {
+        if (running() || phase==Armed) { phase=Lost; reason=why; }
+        return false;
+    }
+    bool sameEvents(const Port &p) const {
+        const auto &a=port.events;
+        const auto &b=p.events;
+        return b.basic && b.enabled && b.connectors==1 && b.capGen && b.capGen==a.capGen &&
+               b.indications==b.confirmed && b.indications==a.indications &&
+               b.confirmed!=UINT32_MAX && b.lastGen==a.lastGen && b.lastStatus==a.lastStatus;
+    }
+    bool samePan(const Alt &a,const Pan::View &pan) const {
+        return pan.state==Pan::Listening && !pan.error && !pan.waiting &&
+               pan.notices==notices && pan.confirmed==notices && notices!=UINT32_MAX &&
+               a.listening && a.events==alt.events && a.received==alt.received &&
+               a.problem==Alt::None && !a.irq && !a.irqChain && !a.irqSince &&
+               a.svid==alt.svid && a.mux==alt.mux && a.pin==alt.pin &&
+               a.orientation==alt.orientation && a.hpd==alt.hpd;
+    }
+    bool route(const Alt &a,const Pan::View &pan,const Port &p,uint64_t now) const {
+        if (!p.fresh(now) || !p.sampled || !p.generation || p.generation==UINT32_MAX ||
+            p.error || p.version!=port.version || p.status!=port.status ||
+            p.trace.cci!=0x20000000 || !sameEvents(p) || !samePan(a,pan) ||
+            p.contract.generation!=p.generation || p.contract.rdo!=port.contract.rdo ||
+            p.contract.bc!=port.contract.bc || p.contract.bc>3) return false;
+        switch(mode) {
+            case Source: return nx_otg::settled(p,now) && nx_otg::quiet(a,pan);
+            case Dock: return nx_qmp::idlePoweredUsb2(a,pan,p,now);
+            case Quiet: return nx_display_usb::quietData(a,pan,p,now);
+            case PinC: return nx_display_usb::pinC(a,pan,p,now);
+            default: return false;
+        }
+    }
+    bool battery(const Battery &b,uint64_t now) const {
+        // A normal six-GET refresh retains the previous coherent value.
+        // A withdrawal, discontinuity or partial first round does not.
+        return ((b.phase>=2 && b.phase<=6) || b.phase==10 || b.phase==11) &&
+            b.publishable() && b.sampledMs && b.completedMs>=b.sampledMs &&
+            now>=b.completedMs && now-b.sampledMs<Battery::maxAgeMs &&
+            now-b.completedMs<8000 && b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+            (mode==Source ? b.usb==0 && b.status==2 && b.ua<=0 : b.usb==1);
+    }
+    bool measured(const Port &p,const Input &i,const Battery &b,uint64_t now) const {
+        return i.generation && i.generation!=UINT32_MAX && i.fresh(now) && !i.error &&
+            b.phase==6 && battery(b,now) && p.sampled>=b.completedMs &&
+            p.sampled-b.completedMs<5000 && i.sampled>p.sampled &&
+            i.uv>=4750000 && i.uv<=5250000 && i.ua>=0 && i.ua<INT32_MAX &&
+            (mode!=Source || nx_otg::inspect(p,i,b,now)==nx_otg::Observation::Near5V);
+    }
+    bool arm(uint32_t gen,const Port &p,const Input &i,const Battery &b,
+             const Alt &a,const Pan::View &pan,uint64_t now) {
+        if (running() || phase==Closed || phase==Lost || (phase==Armed && now>=since && now-since<armMs) ||
+            gen<2 || gen!=p.generation || !p.fresh(now) || now-p.sampled>=armMs) return false;
+        Watch next{};
+        next.mode=p.status==nx_otg::sourceWord ? Source :
+            nx_display_usb::quietData(a,pan,p,now) ? Quiet :
+            nx_display_usb::pinC(a,pan,p,now) ? PinC : Dock;
+        next.port=p; next.input=i; next.alt=a; next.notices=pan.notices;
+        if (!next.route(a,pan,p,now) || !next.measured(p,i,b,now)) return false;
+        next.phase=Armed; next.root=gen; next.first=i.generation;
+        next.since=next.last=now;
+        *this=next;
+        return true;
+    }
+    bool begin(uint32_t gen,uint32_t pair,unsigned which,const Port &p,const Input &i,
+               const Battery &b,const Alt &a,const Pan::View &pan,uint64_t now) {
+        if (phase!=Armed || gen!=root || pair!=first || which!=mode) return false;
+        if (now<since || now-since>=armMs || now<port.sampled || now-port.sampled>=2400 ||
+            !route(a,pan,p,now) || !measured(p,i,b,now) || p.generation!=root ||
+            i.generation!=first || i.sampled!=input.sampled || port.sampled!=p.sampled ||
+            i.uv!=input.uv || i.ua!=input.ua) return lose(Change);
+        phase=Live;
+        last=client=worker=now;
+        return true;
+    }
+    // A GET in flight never extends the preceding completed pair. A
+    // battery round can make the worker's USBIN slot temporarily offline,
+    // but only the original independently timed reading can bridge it.
+    bool check(const Port &p,const Input &i,const Battery &b,const Alt &a,
+               const Pan::View &pan,uint64_t now,bool peer) {
+        if (!running()) return false;
+        if (!peer) return lose(Link);
+        if (now<last || now-client>=clientBeat || now-worker>=beat) return lose(Clock);
+        last=now;
+        if (!port.fresh(now) || !input.fresh(now)) return lose(Aged);
+        if (!battery(b,now) || i.voltageFault) return lose(Supply);
+        if (!samePan(a,pan) || !sameEvents(p)) return lose(Event);
+        if (!route(a,pan,port,now) || p.error || i.error || p.phase==Port::Expired ||
+            i.phase==Input::Expired || i.phase==Input::Failed) return lose(Change);
+        if (phase==PortWait && (p.generation==port.generation+1 || p.generation==port.generation) &&
+            p.phase==Port::Running)
+            return i.generation==input.generation || lose(Pair);
+        const bool same=p.generation==port.generation;
+        if (!route(a,pan,p,now) || (same ? p.sampled!=port.sampled || phase==InputWait :
+            phase==Live || p.generation!=port.generation+1 || p.sampled<=input.sampled)) return lose(Change);
+        if (i.generation==input.generation)
+            return (i.phase==Input::Offline || i.phase==Input::Idle ||
+                (i.phase==Input::Ready && i.sampled==input.sampled && i.uv==input.uv && i.ua==input.ua)) || lose(Pair);
+        if (phase!=InputWait || i.generation!=input.generation+1) return lose(Pair);
+        return i.phase==Input::Running || measured(p,i,b,now) || lose(Supply);
+    }
+    Action step(const Port &p,const Input &i,const Battery &b,const Alt &a,const Pan::View &pan,
+                uint64_t now,bool peer,bool idle) {
+        if (!check(p,i,b,a,pan,now,peer)) return Nothing;
+        worker=now;
+        if (ending || !idle || b.phase!=6) return Nothing;
+        const auto age=now-b.completedMs;
+        if (phase==InputWait) {
+            if (i.generation!=input.generation+1 || !measured(p,i,b,now)) {
+                lose(Pair);
+                return Nothing;
+            }
+            port=p; input=i; ++rounds;
+            phase=Live;
+        }
+        if (phase==PortWait) {
+            if (p.generation!=port.generation+1 || age>=5700) { lose(Pair); return Nothing; }
+            if (now==p.sampled) return Nothing;
+            phase=InputWait;
+            return GetInput;
+        }
+        // Advance the next six-GET round only while an input device is
+        // online. This leaves the original four-second wire budgets and
+        // all unnumbered GET exclusions intact. Never start two at once.
+        if (age>=4700) return Refresh;
+        const auto elapsed=now-port.sampled;
+        if (elapsed>=1700 || (age>=3900 && elapsed>=750)) {
+            phase=PortWait;
+            return GetPort;
+        }
+        return Nothing;
+    }
+};
+} // namespace nx_hid_watch

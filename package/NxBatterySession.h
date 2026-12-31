@@ -204,6 +204,13 @@ struct Session {
             return c.view;
         }
         if (!alone && !windowValid(link, now)) {
+            // A scheduled HID battery round deliberately overlaps the
+            // last completed port sample, never a wire transaction. Keep
+            // its original deadlines only while the previous battery
+            // reading and the physical attachment remain continuous.
+            if (guardedRefresh && !requested && !c.running() && c.view.fresh(now) &&
+                !probe.supplyChanged() && report.capacity>=0 && sensorLink(link,now) &&
+                router->hello_received) return c.view;
             if ((c.running() || requested) && !c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
             c.invalidate();
             return c.view.phase == View::Failed ? c.view : View{};
@@ -225,6 +232,17 @@ struct Session {
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
         return c.view;
     }
+    // ADSP worker only, after verifying the active USB2 client and both
+    // ACK queues. Never issue a GET from the consumer or sysctl thread.
+    bool prepareRefresh() {
+        const auto &pan=probe.pan.view;
+        if (report.phase!=Sample::Complete || probe.phase!=Probe::Done ||
+            probe.connector.running() || probe.input.running() || probe.power.running() ||
+            sensors.running() || burst.view.running() || pan.state!=nx_alt::Subscription::Listening ||
+            pan.error || pan.waiting || pan.notices!=pan.confirmed) return false;
+        earlyRound=guardedRefresh=true;
+        return true;
+    }
     // Run on both sides of qcom_glink_poll. Only the second call may send.
     void poll(QcomGlink &link, bool after) {
         if (connectorOnly()) {
@@ -235,7 +253,9 @@ struct Session {
         if (link.broken || probe.phase == Probe::Stopped || router->data_hook != receive || router->data_hook_context != this ||
             router->service_hook != service || router->service_hook_context != this ||
             (pd.peerPort() && !router->hello_received)) pd.stop();
-        report = sample.poll(clockMs(), pd, probe.connected(), probe);
+        report = sample.poll(clockMs(), pd, probe.connected(), probe, earlyRound);
+        earlyRound=false;
+        if (!timed() || report.phase==Sample::Complete) guardedRefresh=false;
         if (!after || !timed()) return;
         if (!pd.peerPort()) {
             ChargerPd::Packet packet{};
@@ -248,6 +268,7 @@ struct Session {
     }
 
 private:
+    bool earlyRound=false,guardedRefresh=false;
     Probe probe{};
     ChargerPd pd{};
     Sample sample{};

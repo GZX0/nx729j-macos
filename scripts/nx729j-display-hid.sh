@@ -10,11 +10,13 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2' >&2; exit 2; }
 [ "$#" = 1 ] || usage
+keep=0
+case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
-    test-pin-c) independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
-    test-usb2) independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
+    test-pin-c|keep-pin-c) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
+    test-usb2|keep-usb2) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -37,6 +39,12 @@ esac
     [ -f ./nx729j-display-hid.sh ] && trusted ./nx729j-display-hid.sh &&
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh ||
     stop 'Need both trusted scripts in the same root-owned directory.'
+
+if [ "$keep" = 1 ]; then
+    [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
+        stop 'Need the trusted HID renewal helper.'
+    . ./nx729j-hid-watch.inc
+fi
 
 # Require a current Pin C assignment before the first GET. Only kernel
 # state is authoritative. The generation and power checks are repeated
@@ -140,7 +148,15 @@ set -- $second
 [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
     [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||
     stop 'Preflight no longer covers this generation.'
+if [ "$keep" = 1 ]; then
+    watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
+fi
 /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'HID trial rejected.'
+if [ "$keep" = 1 ]; then
+    watch_observe "$1" "$2" "$watch_mode" && exit 0
+    /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
+    stop 'No confirmed continuous input. Check nxhid_watch and nxhost before further tests.'
+fi
 left=35
 while :; do
     result=$(read_one kern.nxhost) || stop 'HID response unavailable.'

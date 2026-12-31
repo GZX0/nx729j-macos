@@ -32,12 +32,14 @@ class Manifest(unittest.TestCase):
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h",
-                         "NxDisplayUsb.h", "NxDpUsbEvidence.h"} <= sources)
+                         "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h"} <= sources)
         self.assertIn("'NxUsbNode', 'NxHostStart'", SCRIPT.read_text(encoding="utf-8"))
         self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
         stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
         for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text",
+                       "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
+                       "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",
                        "nxscreen_hid_check", "nxscreen_hid_start", "_nx_screen_hid_input",
                        "_nx_screen_check_submit", "_nx_screen_hid_submit",

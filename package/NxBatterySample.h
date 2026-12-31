@@ -58,7 +58,7 @@ struct Sample {
     // Consume this view only. The underlying Probe retains intermediate
     // values after disconnect and has no transaction ID to match late GETs.
     // A timeout cannot be retried safely on the same channel.
-    View poll(uint64_t now, ChargerPd &pd, bool pmicUp, Probe &probe) {
+    View poll(uint64_t now, ChargerPd &pd, bool pmicUp, Probe &probe, bool early=false) {
         if (phase == Off || phase == Stopped || phase == Expired) return view();
         const bool ready = pd.ready(now);
         if (now < last || pd.failed() || probe.phase == Probe::Stopped ||
@@ -71,7 +71,8 @@ struct Sample {
             published = {};
             return view();
         }
-        if (periodic && phase == Complete && now - since >= refreshMs) {
+        if (periodic && phase == Complete &&
+            (now - since >= refreshMs || (early && now - since >= 4700))) {
             if (!probe.refresh()) return stop();
             refreshed = true;
             since = now;
