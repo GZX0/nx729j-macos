@@ -75,7 +75,17 @@ struct Watch {
                 return nx_qmp::idlePoweredUsb2(a,pan,p,now) &&
                        (!paired || (!pan.notices && nx_pipe::port(a,pan,p,now)));
             case Quiet: return nx_display_usb::quietData(a,pan,p,now);
-            case PinC: return nx_display_usb::pinC(a,pan,p,now);
+            case PinC:
+                if (a.recent(now)) return nx_display_usb::pinC(a,pan,p,now);
+                // PAN is edge-triggered. Its absence after 30 s must
+                // neither renew a DP grant nor tear down an unrelated
+                // UTMI transfer. Only keep an already running D+/D-
+                // client with a renewed, independent USB contract. The
+                // last 4 s pair can straddle the PAN expiry. samePan()
+                // and sameEvents() still revoke even an identical edge.
+                return running() && !paired && rounds && root && root<port.generation &&
+                       since<=now && alt.fresh(since) &&
+                       nx_display_usb::dataPartner(a,pan,p,now);
             default: return false;
         }
     }

@@ -411,9 +411,10 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned scenario=0;scenario<90;++scenario) {
-        const bool paired=scenario>=76;
-        const unsigned fault=paired?scenario-76+17:scenario;
+    for (unsigned scenario=0;scenario<92;++scenario) {
+        const bool pinClient=scenario>=90;
+        const bool paired=scenario>=76 && !pinClient;
+        const unsigned fault=pinClient?31:paired?scenario-76+17:scenario;
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -547,11 +548,12 @@ static void registerConnector() {
             read(status|2,0x406b0a44); command(0x30004); read(ack);
             tick+=100; pump(s); command(0x10012);
             read(status,0x406b0000); command(0x20004); read(ack);
-            const uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
+            uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
+            if (pinClient) dp[20]=67;
             ++tick; send(dp,sizeof dp); send(response,sizeof response);
             const auto eventTime=tick;
             assert(nxPanView.notices==1 && nxPanView.confirmed==1 && nxAltReading.received==tick);
-            const unsigned cycles=fault==72 || fault==73 ? 1u : 4u;
+            const unsigned cycles=pinClient || fault==72 || fault==73 ? 1u : 4u;
             for (unsigned i=0;i<cycles;++i) {
                 tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
             }
@@ -667,8 +669,10 @@ static void registerConnector() {
                 assert(route.consistent() && aux.routed() && aux.hpd==(fault!=70) && s.enables==2 && s.acks==2);
                 continue;
             }
-            assert(nx_dpair_input(4)==1 && !nx_hid_watch_submit(4));
-            assert(nx_hid_watch_begin(4,1,nx_hid_watch::Quiet));
+            assert((pinClient?nx_screen_hid_input(4):nx_dpair_input(4))==1);
+            assert(!(pinClient?nx_dpair_input(4):nx_screen_hid_input(4)));
+            assert(!nx_hid_watch_submit(4));
+            assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::PinC:nx_hid_watch::Quiet));
             const auto start=tick;
             for (unsigned r=1;r<=512;++r) {
                 for (unsigned n=0;!nxPortPending;++n) {
@@ -691,11 +695,25 @@ static void registerConnector() {
                 assert(nxHidWatch.rounds==r && nx_hid_watch_live(4)==1 &&
                        nxHidWatch.port.generation==4+r && nxHidWatch.input.generation==1+r &&
                        nxHidWatch.port.contract.rdo==0x1304b12c && nxAltReading.received==eventTime);
+                if (pinClient && r==40) {
+                    assert(!nxAltReading.fresh(tick));
+                    const auto &w=nxHidWatch;
+                    assert(!nx_display_usb::pinC(w.alt,nxPanView,w.port,tick));
+                    assert(!nx_qmp::Route::select(w.alt,nxPanView,w.port,false,tick).consistent());
+                    assert(w.route(w.alt,nxPanView,w.port,tick));
+                    auto invalid=w;
+                    invalid.rounds=0; assert(!invalid.route(w.alt,nxPanView,w.port,tick));
+                    invalid=w; invalid.phase=nx_hid_watch::Armed;
+                    assert(!invalid.route(w.alt,nxPanView,w.port,tick));
+                    invalid=w; invalid.port.contract.rdo&=~(1u<<25);
+                    assert(!invalid.route(w.alt,nxPanView,invalid.port,tick));
+                }
             }
             assert(tick-start>700000);
             nx_hid_watch_report(4,2,5,11);
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"inputs=2 kbd_reports=5 mouse_reports=11"));
             // A new PAN invalidates the session even with identical data.
+            if (scenario==91) dp[20]=3;
             send(dp,sizeof dp);
             assert(!nx_hid_watch_live(4) && nxHidWatch.phase==nx_hid_watch::Lost);
             send(response,sizeof response);

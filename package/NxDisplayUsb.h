@@ -90,14 +90,17 @@ inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,ui
 // readings. The last PAN is a change detector only, never a source of
 // polarity, HPD, lane ownership or routing. Require the entire quiet
 // interval to precede the first GET. No operation on QMP is permitted.
-inline bool quietData(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
-                      const nx_ucsi::View &p,uint64_t now) {
+inline bool dataPartner(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                        const nx_ucsi::View &p,uint64_t now) {
     return port(a,pan,p,now) && a.problem==nx_alt::Sample::None &&
-        p.sampled-a.received>=nx_alt::Sample::freshnessMs &&
         p.events.indications!=UINT32_MAX && p.events.lastGen && p.events.capGen &&
         p.contract.rdo!=UINT32_MAX && ((p.contract.rdo>>28)&7u) &&
         !(p.contract.rdo&0x80000000u) && (p.contract.rdo&(1u<<25)) &&
         p.generation!=UINT32_MAX && pan.notices!=UINT32_MAX;
+}
+inline bool quietData(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                      const nx_ucsi::View &p,uint64_t now) {
+    return dataPartner(a,pan,p,now) && p.sampled-a.received>=nx_alt::Sample::freshnessMs;
 }
 
 template<class Evidence,class Status>
