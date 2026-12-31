@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+QMP = Path(os.environ.get("NX729J_DWC3", ROOT / "drivers/QcomDwc3/QcomDwc3.cpp")).with_name("QcomQmpUsb3.h")
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("zig")
 
 
@@ -42,16 +43,28 @@ class HostStart(unittest.TestCase):
         domain = domain[:cutoff] + "namespace nx_usb::dma { using HostDma=HostDomain<HostWire>; }\n"
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             folder = Path(tmp)
+            if not QMP.exists():
+                # A minimal checkout can still exercise the independent USB2
+                # and warm paths. Offset zero is rejected before any write.
+                (folder / QMP.name).write_text(
+                    "static const struct {unsigned offset,value;} kQmpUsb3Init[165]={};\n")
             (folder / "entry.cpp").write_text(source, encoding="utf-8")
             (folder / "xhc.inc").write_text(controller, encoding="utf-8")
             (folder / "NxHostDma.h").write_text(domain, encoding="utf-8")
             exe = folder / ("worker.exe" if os.name == "nt" else "worker")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder,
-                            "-I", kit, ROOT / "tests/nx729j_host_start.cpp", "-o", exe],
+                            "-I", kit, "-I", QMP.parent, ROOT / "tests/nx729j_host_start.cpp", "-o", exe],
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
+            if QMP.exists():
+                for mode in ("ss-cold-5", "ss-cold-10-xo-reverse", "ss-cold-mux-10", "ss-cold-mux-reverse",
+                             "ss-cold-deny", "ss-cold-change", "ss-cold-xo-timeout", "ss-cold-hid-other",
+                             "ss-cold-xo-clockfail", "ss-cold-veto", "ss-cold-takeover", "ss-cold-drop",
+                             "ss-cold-brownout", "ss-cold-gatefault-xo", "ss-cold-all-writes"):
+                    with self.subTest(mode=mode):
+                        subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
                          "hid-outlets", "dpair-outlets", "pin-c-outlets",
                          "hid-heat", "hid-sensor",

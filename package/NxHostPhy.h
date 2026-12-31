@@ -302,6 +302,14 @@ private:
         return out;
     }
 public:
+    // Require the SS contact, caps and idle GUSB3PIPECTL, but sample
+    // the independent UTMI path before attempting a cold USB-only PHY.
+    // This entry never writes and never grants a host role by itself.
+    Report auditColdPipe() {
+        if (out.stage!=Initial || auditOnly || inheritedPipe) { fail(Busy); return out; }
+        inheritedPipe=true;
+        return inspect(false,false,true,false);
+    }
     // The board provider continuously checks the warm, unmodified PHY.
     Report pipe(bool passive) {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }

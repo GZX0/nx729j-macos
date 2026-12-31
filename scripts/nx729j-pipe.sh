@@ -2,16 +2,21 @@
 # SPDX-License-Identifier: MIT
 # Powered, plain USB 3 dock only. Leave it empty for audit/probe.
 # Only hid or keep-hid may configure the USB2 companion and its keyboard/mouse.
-# No QMP writes, DP, VBUS requests, outlet switching or fallback.
+# Warm and cold requests are distinct. Only an explicit cold launch
+# programs USB QMP. No DP, VBUS requests, outlet switching or fallback.
 set -efu
 unset CDPATH ENV BASH_ENV
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|audit|probe|hid|keep-hid'
+[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|[cold-]audit|[cold-]probe|[cold-]hid|[cold-]keep-hid'
+check=nxss_check; start=nxss_start; paired=nxss_hid; path=pipe
 case "$1" in
     status) /usr/sbin/sysctl -n kern.nxhost_audit kern.nxhost; exit 0 ;;
     audit|probe|hid|keep-hid) action=$1 ;;
+    cold-audit|cold-probe|cold-hid|cold-keep-hid)
+        action=${1#cold-}; path=cold
+        check=nxss_cold_check; start=nxss_cold; paired=nxss_cold_hid ;;
     *) stop 'Unknown operation.' ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -29,8 +34,8 @@ case "$0" in
 esac
 [ ! -L "$dir" ] && cd -P -- "$dir" && trusted . && trusted ./nx729j-pipe.sh &&
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh || stop 'Need a trusted host helper.'
-[ "$(/usr/sbin/sysctl -n kern.nxss_check)" = 0 ] &&
-    [ "$(/usr/sbin/sysctl -n kern.nxss_start)" = 0 ] || stop 'No PIPE interface.'
+[ "$(/usr/sbin/sysctl -n "kern.$check")" = 0 ] &&
+    [ "$(/usr/sbin/sysctl -n "kern.$start")" = 0 ] || stop 'No matching PIPE interface.'
 keep=0
 if [ "$action" = keep-hid ]; then
     [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
@@ -40,7 +45,7 @@ if [ "$action" = keep-hid ]; then
     keep=1
 fi
 if [ "$action" = hid ]; then
-    [ "$(/usr/sbin/sysctl -n kern.nxss_hid)" = 0 ] || stop 'No companion HID interface.'
+    [ "$(/usr/sbin/sysctl -n "kern.$paired")" = 0 ] || stop 'No companion HID interface.'
 fi
 # The companion helper obtains a fresh GET and input pair, never a host
 # launch. A raw contract only binds two measurements, never proves VBUS.
@@ -83,13 +88,13 @@ pair=$(capture sample-first) || stop 'Need a fresh 5 V powered USB-only data hos
 set -- $pair
 [ "$#" = 3 ] || stop 'Invalid pair.'
 gen=$1; input=$2; sig=$3
-/usr/sbin/sysctl -w "kern.nxss_check=$gen" >/dev/null || stop 'PIPE check refused.'
+/usr/sbin/sysctl -w "kern.$check=$gen" >/dev/null || stop 'PIPE check refused.'
 wait_for nxhost_audit || stop 'Check not confirmed. Read status.'
-printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
-    NR==1 && NF==12 && $1=="audit=pipe" && $2==("gen=" g) && $3==("input=" i) &&
-        $4=="step=pipe" && $5=="rail=2" && $6=="page=000" && $7=="phy=3" && $8=="err=0" &&
+printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" -v p="$path" '
+    NR==1 && NF==12 && $1==("audit=" p) && $2==("gen=" g) && $3==("input=" i) &&
+        $4==("step=" p) && $5=="rail=2" && $6=="page=000" && $7=="phy=3" && $8=="err=0" &&
         $9~/^reg=[0-9a-f]+$/ && $10~/^value=[0-9a-f]+$/ && $11=="writes=0" && $12=="dma=0" {ok=1}
-    END {if (NR!=1 || !ok) exit 1}' || stop 'No inherited PIPE. Read status.'
+    END {if (NR!=1 || !ok) exit 1}' || stop 'Selected PIPE preflight did not pass. Read status.'
 printf '%s\n' "$line"
 [ "$action" != audit ] || exit 0
 pair=$(capture sample-follow "$gen" "$input") || stop 'Second measurement failed.'
@@ -97,8 +102,8 @@ set -- $pair
 [ "$#" = 3 ] && [ "$1" = "$((gen+1))" ] && [ "$2" = "$((input+1))" ] &&
     [ "$3" = "$sig" ] || stop 'Dock or measurement changed.'
 gen=$1; input=$2
-key=nxss_start
-if [ "$action" = hid ]; then key=nxss_hid; fi
+key=$start
+if [ "$action" = hid ]; then key=$paired; fi
 if [ "$keep" = 1 ]; then
     watch_arm "$gen" "$input" 1 || stop 'No renewal grant on this powered dock.'
 fi
@@ -112,8 +117,16 @@ if [ "$keep" = 1 ]; then
     stop 'No confirmed sustained keyboard or mouse. Inspect nxhid_watch and nxhost.'
 fi
 wait_for nxhost || stop 'Stop not confirmed. Read status.'
+record=$line
+if [ "$path" = cold ]; then
+    suffix=' cold=1 qmp=0 isolated=1'
+    case "$record" in
+        *"$suffix") record=${record%"$suffix"} ;;
+        *) stop 'Cold PHY completion or isolation not confirmed. Read status.' ;;
+    esac
+fi
 if [ "$action" = hid ]; then
-    printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
+    printf '%s\n' "$record" | /usr/bin/awk -v g="$gen" -v i="$input" '
         NR==1 && NF==27 && $1=="host=hub" && $2==("gen=" g) && $3=="step=paired" &&
             $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&
             $9=="phy=10" && $10=="err=0" && $11~/^reg=[0-9a-f]+$/ && $12~/^value=[0-9a-f]+$/ &&
@@ -127,7 +140,7 @@ if [ "$action" = hid ]; then
     printf '%s\n' "$line"
     exit 0
 fi
-printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
+printf '%s\n' "$record" | /usr/bin/awk -v g="$gen" -v i="$input" '
     NR==1 && NF==20 && $1=="host=hub" && $2==("gen=" g) && $3=="step=hub" &&
         $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&
         $9=="phy=10" && $10=="err=0" && $11~/^reg=[0-9a-f]+$/ && $12~/^value=[0-9a-f]+$/ &&

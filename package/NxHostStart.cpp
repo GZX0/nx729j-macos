@@ -12,6 +12,8 @@
 #include "NxAdspOnline.h"
 #include "NxHostDma.h"
 #include "NxHostPhy.h"
+#include "NxPipeCold.h"
+#include "QcomQmpUsb3.h"
 #include "NxHostRails.h"
 #include "BoardClock.h"
 #include "NxHub.h"
@@ -58,6 +60,9 @@ struct Summary {
     bool hid, unresolved, observed, checked, dedicated;
     nx_display_usb::Link link;
     bool super, qualified;
+    bool cold, isolated;
+    unsigned qmpResult;
+    nx_pipe::ColdState start;
     nx_pipe::Signature ss;
     detail::DisplayClock displayClock;
 };
@@ -139,12 +144,13 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, auxOnly, auxDrive, training, chart, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, outlets;
     nx_dp_aux::Report auxReport{};
     bool parked=false;
     bool monitoring=false;
     unsigned maxMbps=0;
     nx_pipe::Failure pipeFault{};
+    nx_pipe::Cold<Machine> coldPhy{*this,pipeFault};
     uint64_t hostSince=0, verified=0, vacant=0;
     bool watching=false, cancelled=false;
     nx_hid_watch::Thermal thermal{};
@@ -191,11 +197,12 @@ class Machine final {
         // other mappings are read-only. Omit the channel writer, the xHC
         // aperture and the USB2 PHY altogether.
         mapped=(auditOnly || pages[Tx].open(0xc500000+block*BR_CHNL_APID_STRIDE,0x4000,true)) &&
-            pages[Gcc].open(0x138000,0x4000,false) && pages[Power].open(0x150000,0x4000,false) &&
+            pages[Gcc].open(0x138000,0x4000,cold && !auditOnly) && pages[Power].open(0x150000,0x4000,false) &&
             pages[Reset].open(0x110000,0x4000,!auditOnly) && pages[Ref].open(0x1fd4000,0x4000,false) &&
             (auditOnly || pages[Core].open(core,0x8000,true)) && pages[Global].open(core+0xc000,0x4000,!auditOnly) &&
             pages[Scratch].open(core+0xf8000,0x4000,!auditOnly) && (auditOnly || pages[Phy].open(0x88e0000,0x4000,true));
-        if (mapped && super) mapped=pages[Combo].open(nx_pipe::base,0x4000,false);
+        if (mapped && super) mapped=pages[Combo].open(nx_pipe::base,0x4000,cold && !auditOnly);
+        if (mapped && cold) mapped=pages[DispClock].open(0xaf08000,0x4000,false);
         if (mapped && auxOnly) {
             // Even a live AUX request retains all USB, CC and SPMI data
             // windows read-only. No modem or UFS mappings are needed.
@@ -241,7 +248,7 @@ class Machine final {
         const auto r=(super || auxOnly)?hostrails::inspect<true,true>(arb,read):hostrails::inspect<true>(arb,read);
         report.rails=r.state; report.page=r.page;
         // DTBO14 DP core supply target, distinct from the USB range.
-        if (auxOnly && r.ready() && r.rail[hostrails::L3F].applied!=912) {
+        if ((cold || auxOnly) && r.ready() && r.rail[hostrails::L3F].applied!=912) {
             report.page=hostrails::pages[hostrails::L3F]; report.rails=hostrails::Report::Range;
             invalid=true;
             return false;
@@ -250,7 +257,7 @@ class Machine final {
         checked=nowMs();
         return true;
     }
-    // The QMP page is read-only even during a live SuperSpeed run.
+    // A warm handoff retains a read-only QMP page throughout.
     // Check its clocks outside the SMMU lock and bracket every PHY
     // operation. No fallback to UTMI after a failed grant.
     bool pipeHeld() {
@@ -262,7 +269,8 @@ class Machine final {
             }
             return readPhysical(pa,v);
         };
-        if (pin11()!=reverse || !nx_pipe::warm(read,bool(reverse),pipeFault) || pin11()!=reverse) {
+        if (pin11()!=reverse || (cold && !coldPhy.running()) ||
+            !nx_pipe::warm(read,bool(reverse),pipeFault) || pin11()!=reverse) {
             invalid=true;
             if (pipeFault.pa) {report.reg=pipeFault.pa;report.last=pipeFault.value;}
             return false;
@@ -368,6 +376,59 @@ class Machine final {
         return nullptr;
     }
 public:
+    // Cold operation has its own local isolation authority. Losing the
+    // cable revokes launch immediately. A stale rail sample, display
+    // takeover or sleeping SoC also forbids writing a saved state back.
+    bool coldOwned() {
+        const auto now=nowMs();
+        return cold && super && !screen && !sourcePort && powered && held(this) &&
+               now>=checked && now-checked<40 && nx_ac_awake() && nx_touch_supply_ready() &&
+               !(sheng_dp_is_active && sheng_dp_is_active());
+    }
+    bool coldLive() {
+        return !auditOnly && !host && !monitoring && connector.valid && domain.ready() &&
+               coldOwned() && warm() && pin11()==int((connector.misc>>1)&1) &&
+               report.ss.gen==gen && connector.status==report.ss.status;
+    }
+    bool coldRead(unsigned pa,unsigned &v) {
+        if (!coldOwned() || (pa&3)) return false;
+        if (pa>=nx_pipe::base && pa<nx_pipe::base+0x2000)
+            v=pages[Combo].va[(pa-nx_pipe::base)/4];
+        else if (pa>=0xaf08000 && pa<=0xaf09000)
+            v=pages[DispClock].va[(pa-0xaf08000)/4];
+        else return readPhysical(pa,v);
+        return v!=UINT32_MAX;
+    }
+    bool coldStore(unsigned pa,unsigned v) {
+        if (!coldOwned() || auditOnly || !domain.ready() || (pa&3)) return false;
+        if (pa==0xa6f8808) {
+            if (v!=4 && v!=13 && v!=0x104 && v!=0x10d) return false;
+            pages[Scratch].va[0x808/4]=v;
+        } else {
+            if (pa<nx_pipe::base || pa>=nx_pipe::base+0x2000) return false;
+            const unsigned offset=pa-nx_pipe::base;
+            switch (offset) {
+                case 0: case 4: case 8: case 12: case 16: case 28:
+                case 0x1c00: case 0x1c40: case 0x1c44: break;
+                default:
+                    // Allow only a pinned USB tuning register and value.
+                    bool known=false;
+                    for (const auto &e:kQmpUsb3Init)
+                        if (offset==e.offset && v==e.value) { known=true; break; }
+                    if (!known || host || monitoring) return false;
+            }
+            pages[Combo].va[offset/4]=v;
+        }
+        fence();
+        return true;
+    }
+    bool coldGate(unsigned pa,unsigned clear,unsigned set) {
+        const unsigned mask=pa==0x139068?1:pa==0x13906c?2:0;
+        if (!mask || (clear|set)!=mask || (clear&set) ||
+            !coldOwned() || auditOnly || !domain.ready()) return false;
+        auto *p=reg(pa);
+        return p && sm8550_gcc_update32(p,clear,set);
+    }
     static void *operator new(size_t,void *storage) noexcept { return storage; }
     void fence() { __asm__ volatile("dsb sy" ::: "memory"); }
     void delayUs(unsigned us) {
@@ -522,10 +583,10 @@ public:
         return now>=hostSince && now-hostSince<800 && now>=since && now-since<1500;
     }
     Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display,
-            bool allowOutlets=false)
+            bool allowOutlets=false,bool coldStart=false)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
-         assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),
+         assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
          auxOnly(display>=4),auxDrive(display>=5),training(display==6 || display==7),chart(display==7),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
@@ -645,6 +706,7 @@ public:
     bool inspect() {
         report.generation=gen;
         report.super=super;
+        report.cold=cold;
         report.hid=hidTrial;
         report.pair=pair;
         if (sourcePort) report.otg="unknown";
@@ -671,7 +733,7 @@ public:
         if (auxOnly) return displayProbe();
         report.step="handoff";
         hostphy::Transition<Machine> transition(*this,gen);
-        const auto pre=super ? transition.pipe(true) :
+        const auto pre=cold ? transition.auditColdPipe() : super ? transition.pipe(true) :
                        screen ? transition.audit(false,true,true) :
                        (auditOnly || hidTrial) ? transition.auditUsb2(sourcePort) :
                        transition.audit();
@@ -685,11 +747,21 @@ public:
             return false;
         }
         if (!super) return true;
-        report.step="pipe";
-        if (!pipeHeld()) return false;
+        report.step=cold?"cold":"pipe";
+        if (cold) {
+            if (!coldPhy.inspect(report.displayClock.choice,connector.misc&2,report.start)) {
+                if (pipeFault.pa) {report.reg=pipeFault.pa;report.last=pipeFault.value;}
+                return false;
+            }
+            if (!auditOnly && !report.start.same(auditHistory.start)) {
+                report.step="clock-change";
+                return false;
+            }
+        } else if (!pipeHeld()) return false;
         uint32_t caps=0;
         if (!readPhysical(core+0xc14c,caps) || ((caps&3)!=1 && (caps&3)!=2)) return false;
         maxMbps=(caps&3)==2 ? 10000 : 5000;
+        if (cold) return line() && halted(this);
         monitoring=true;
         return line() && pipeHeld();
     }
@@ -703,6 +775,13 @@ public:
         if (!mappedDma) return report.pinned?Retained:Retryable;
         report.step="power";
         if (!dock() || !rails() || !clocks()) return Stopped;
+        if (cold) {
+            report.step="qmp";
+            if (!halted(this) || !line() || !coldPhy.start(auditHistory.start,kQmpUsb3Init)) return Stopped;
+            report.displayClock={};
+            monitoring=true;
+            if (!pipeHeld() || !halted(this) || !line() || !dock()) return Stopped;
+        }
         report.step="phy";
         const auto phy=super ? hostphy::Transition<Machine>(*this,gen).pipe(false) :
             dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid(report.displayClock) :
@@ -762,13 +841,32 @@ public:
         report.config=r.config.number;
         return Enumerated;
     }
+    unsigned finishCold(unsigned done) {
+        if (!cold || auditOnly || !coldPhy.writes) return done;
+        report.qmpResult=unsigned(coldPhy.result);
+        // No release until the controller has demonstrably stopped. In
+        // particular never drop PIPE under live DMA or a pending command.
+        if (done!=Retained && domain.ready() && coldOwned() &&
+            (!host || (report.halted && !report.unresolved)) &&
+            (!coldPhy.usingPipe() || (coldPhy.running() && halted(this)))) {
+            monitoring=false;
+            report.isolated=coldPhy.isolate();
+        }
+        report.writes+=coldPhy.writes;
+        if (pipeFault.pa) {report.reg=pipeFault.pa; report.last=pipeFault.value;}
+        if (!report.isolated) {
+            report.step="qmp-retained";
+            return Retained;
+        }
+        return done;
+    }
     static void worker(void *p,wait_result_t) {
         thread_set_thread_name(current_thread(),"nx_host");
         __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
         auto &s=*static_cast<Machine *>(p);
         const bool pass=s.auditOnly && s.inspect();
         const unsigned done=s.auxReport.dirty ? unsigned(Retained) :
-                            s.auditOnly ? s.previous : unsigned(s.run());
+                            s.auditOnly ? s.previous : s.finishCold(unsigned(s.run()));
         if (s.watching) nx_hid_watch_end(s.gen,s.cancelled && s.report.halted && done==Enumerated,s.stopReason);
         if ((s.auditOnly && !s.auxReport.dirty) || done==Retryable) {
             s.owner=false;
@@ -840,10 +938,13 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // Only the separate display wrappers may touch a quiescent display
 // mux. Mode 6 trains an assigned 2/4-lane RBR link. Only mode 7 may additionally
 // run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
+// Mode 8 is a separate cold USB-only PHY request, never a fallback.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
     const bool outlets=display&16;
+    const bool cold=display==8;
+    if (cold) display=3;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
     const bool auxOnly=display>=4 && display<=7,auxDrive=display>=5 && display<=7;
@@ -896,7 +997,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         drop();
         return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
     }
-    if (super && !audit && (!auditHistory.qualified || requested || !token ||
+    if (super && !audit && (!auditHistory.qualified || cold!=auditHistory.cold || requested || !token ||
         token-1!=auditHistory.pair || !pipe.follows(auditHistory.ss,pipeAt))) {
         drop();
         return -EAGAIN;
@@ -935,7 +1036,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets),&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold),&thread)!=KERN_SUCCESS) {
         requested=old;
         auditing=displayBusy=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
@@ -994,6 +1095,9 @@ extern "C" int nx_screen_hid_submit(unsigned gen) { return nxHostQueue(gen,false
 extern "C" int nx_ss_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,3);}
 extern "C" int nx_ss_submit(unsigned gen) {return nxHostQueue(gen,false,false,3);}
 extern "C" int nx_ss_hid_submit(unsigned gen) {return nxHostQueue(gen,false,true,3);}
+extern "C" int nx_ss_cold_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,8);}
+extern "C" int nx_ss_cold_submit(unsigned gen) {return nxHostQueue(gen,false,false,8);}
+extern "C" int nx_ss_cold_hid_submit(unsigned gen) {return nxHostQueue(gen,false,true,8);}
 extern "C" int nx_aux_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,4);}
 extern "C" int nx_aux_submit(unsigned gen) {return nxHostQueue(gen,true,false,5);}
 extern "C" int nx_chart_submit(unsigned gen) {return nxHostQueue(gen,true,false,7);}
@@ -1079,7 +1183,7 @@ extern "C" int nx_host_audit_text(char *out,size_t n) {
     if (active) return snprintf(out,n,"audit=running gen=%u",active);
     if (!r.generation) return snprintf(out,n,"audit=idle");
     return snprintf(out,n,"audit=%s gen=%u input=%u step=%s rail=%d page=%03x phy=%u err=%u "
-        "reg=%08x value=%08x writes=%u dma=%d%s%s",r.qualified?"pipe":r.dedicated?"dpair":r.checked?"checked":r.observed?"observed":pass?"pass":"blocked",r.generation,r.pair,
+        "reg=%08x value=%08x writes=%u dma=%d%s%s",r.qualified?(r.cold?"cold":"pipe"):r.dedicated?"dpair":r.checked?"checked":r.observed?"observed":pass?"pass":"blocked",r.generation,r.pair,
         r.step,r.rails,r.page,r.phy,r.error,r.reg,r.last,r.writes,r.dma,
         r.display?" display=":r.otg?" otg=":"",r.display?r.display:r.otg?r.otg:"");
 }
@@ -1107,11 +1211,19 @@ extern "C" int nx_host_text(char *out,size_t n) {
         r.pair,r.rails,r.page,r.dma,unsigned(r.pinned),r.phy,r.error,r.reg,r.last,
         r.writes,r.repeater,r.hstep,r.result,r.commands,unsigned(r.halted),
         r.directKbps?r.directKbps:r.mbps,r.config);
-    if (!r.hid || size<0 || size_t(size)>=n) return size;
-    const int extra=snprintf(out+size,n-size_t(size)," hid=1 inputs=%u input_err=%u unresolved=%u "
-                             "kbd_reports=%u mouse_reports=%u",r.inputs,r.inputError,unsigned(r.unresolved),
-                             r.keyboardReports,r.mouseReports);
-    if (extra<0 || !r.super || size_t(size+extra)>=n) return extra<0 ? extra : size+extra;
-    const auto paired=snprintf(out+size+extra,n-size_t(size+extra)," ss_mbps=%u",r.companionMbps);
-    return paired<0 ? paired : size+extra+paired;
+    if (size<0 || size_t(size)>=n) return size;
+    int at=size;
+    if (r.hid) {
+        const int extra=snprintf(out+at,n-size_t(at)," hid=1 inputs=%u input_err=%u unresolved=%u "
+                                 "kbd_reports=%u mouse_reports=%u",r.inputs,r.inputError,unsigned(r.unresolved),
+                                 r.keyboardReports,r.mouseReports);
+        if (extra<0 || !r.super || size_t(at+extra)>=n) return extra<0 ? extra : at+extra;
+        at+=extra;
+        const int paired=snprintf(out+at,n-size_t(at)," ss_mbps=%u",r.companionMbps);
+        if (paired<0) return paired;
+        at+=paired;
+    }
+    if (!r.cold || size_t(at)>=n) return at;
+    const int wrote=snprintf(out+at,n-size_t(at)," cold=1 qmp=%u isolated=%u",r.qmpResult,unsigned(r.isolated));
+    return wrote<0?wrote:at+wrote;
 }

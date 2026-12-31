@@ -106,6 +106,8 @@ struct IOMemoryMap {
 static model::Board *displayModel;
 static void IODelay(unsigned us) { elapsed+=us; if (displayModel) displayModel->delayUs(us); }
 static bool displayWriting;
+static bool coldFixture,coldBusy,coldVeto,coldDp,coldClk,coldBrownout,coldGateFault,coldPan;
+static unsigned coldSeen,coldAt,coldScratch=13;
 static uint32_t regions[17][0x8000/4];
 static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
     0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000,0xf158000,0xaf08000,0xae90000};
@@ -135,8 +137,8 @@ struct IODeviceMemory {
     IOMemoryMap *map(unsigned mode) {
         static IOMemoryMap pages[17];
         assert(!passive || (index!=4 && index!=9 && index!=12));
-        const bool ro=passive ? index!=2 && !(displayWriting && index>=13) : index==0 || index==1 || index==3 || index==5 || index==6 || index==8 || index==13;
-        assert(index<13 || (index==13 && superFixture) || displayModel);
+        const bool ro=passive ? index!=2 && !(displayWriting && index>=13) : index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
+        assert(index<13 || (index==13 && superFixture) || (index==15 && coldFixture) || displayModel);
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
         pages[index]={regions[index],sizes[index],true};
@@ -192,6 +194,23 @@ static void barrier() {
     ++fences;
     if (displayModel) {assert(displayWriting && !M::locked && !M::writes);return;}
     assert(!M::locked && M::writes==16 && !unplug);
+    if (coldFixture) {
+        const auto scratch=word(0xa6f8808);
+        if (scratch!=coldScratch) {
+            constexpr unsigned expected[]={0x10d,0x104,4,0x104,0x10d,13};
+            assert(coldSeen<6 && scratch==expected[coldSeen]);
+            assert(word(0x139068)==1 && !word(0x13906c));
+            assert(word(0x88e9c44)==3 && word(0x88e801c)==3 && !word(0x88e9c14));
+            if (coldSeen%3) assert(elapsed>=coldAt+5);
+            coldAt=elapsed; coldScratch=scratch; ++coldSeen;
+        }
+        if (fences==20) {
+            if (coldVeto) highVoltage=true;
+            if (coldDp) word(0xaf08040)=1;
+            if (coldBrownout) word(0x15001c)=0;
+        }
+        if (coldBusy && word(0x88e9c44)==3) word(0x88e9c14)=64;
+    }
     if ((word(0xa60c110)&0x3800)==0x1000) word(0xa60c118)=0x7e800001;
 }
 static auto sheng_dp_is_active=+[](){return false;};
@@ -256,6 +275,10 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         if (screenMode) port->events.lastGen=7;
     }
     if (superFixture) {
+        if (coldPan) {
+            a->mux=1; a->events=3; a->received=4800; a->orientation=word(0xf10b004)&1;
+            pan->notices=pan->confirmed=3;
+        }
         port->trace.cci=0x20000000;
         port->events={true,true,1,2,2,0x402b0a44,3};
         port->events.capGen=2;
@@ -301,6 +324,18 @@ extern "C" uint32_t nx_ss_hid_input(uint32_t g) {return nx_ss_input(g);}
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {
+    if (coldFixture && p!=&word(0x112000)) {
+        assert(!M::locked && M::writes==16 && word(0xa6f8808)==13);
+        if (p==&word(0x13906c)) {
+            assert((clear|set)==2 && word(0x139068)==0x80000000);
+            *p=(*p&~clear)|set;
+        } else {
+            assert(p==&word(0x139068) && (clear|set)==1 && word(0x13906c)==0);
+            if (set && coldGateFault) return false;
+            *p=set?(coldClk?0x80000001:1):0x80000000;
+        }
+        return true;
+    }
     assert(!M::locked && M::writes==16 && p==&word(0x112000) && (clear|set)==1);
     *p=(*p&~clear)|set; return true;
 }
@@ -371,16 +406,101 @@ static void hub(bool changed) {
     ++generation;
     assert(nx_host_submit(generation)==-EALREADY && !pending && !closed);
 }
+// Fail each individual USB tuning, PIPE, glue and isolation write. In
+// one pass the write never arrives, in another it reaches the register
+// but its completion is lost. An explicit owner loss forbids recovery.
+struct ColdFaultBus {
+    unsigned number=0,failAt=0,us=0,selectorAt=0;
+    bool committed=false,denyOwner=false,owner=true;
+    bool coldOwned() {return owner;}
+    bool coldLive() {return owner;}
+    void delayUs(unsigned v) {us+=v;}
+    bool coldRead(unsigned pa,unsigned &v) {
+        assert(owner && !(pa&3));
+        assert(pa<0xa600000 || pa>=0xa610000);
+        v=word(pa); return true;
+    }
+    bool coldStore(unsigned pa,unsigned v) {
+        assert(owner && !(pa&3));
+        assert((pa>=0x88e8000 && pa<0x88ea000) || pa==0xa6f8808);
+        if (pa==0xa6f8808 && word(pa)&256) assert(us-selectorAt>=5);
+        if (pa==0xa6f8808) selectorAt=us;
+        const bool lost=++number==failAt;
+        if (!lost || committed) word(pa)=v;
+        if (lost && denyOwner) owner=false;
+        return !lost;
+    }
+    bool coldGate(unsigned pa,unsigned clear,unsigned set) {
+        assert(owner && word(0xa6f8808)==13 && !(clear&set));
+        assert((pa==0x139068 && (clear|set)==1) || (pa==0x13906c && (clear|set)==2));
+        if (pa==0x13906c) assert(word(0x139068)==0x80000000);
+        const bool lost=++number==failAt;
+        if (!lost || committed) word(pa)=pa==0x139068?(set?1:0x80000000):set;
+        if (lost && denyOwner) owner=false;
+        return !lost;
+    }
+};
+static void eachColdWrite() {
+    nx_pipe::ColdState state{};
+    const auto runOnce=[&](unsigned fail,bool post,bool transfer,unsigned &launch) {
+        memset(regions[13],0,sizeof regions[13]);
+        word(0x139068)=0x80000000; word(0x13906c)=2;
+        word(0xa6f8808)=13;
+        word(0x88e8004)=1; word(0x88e801c)=15; word(0x88e9c00)=1;
+        ColdFaultBus test{};
+        test.failAt=fail; test.committed=post; test.denyOwner=transfer;
+        nx_pipe::Failure failure{};
+        nx_pipe::Cold<ColdFaultBus> phy(test,failure);
+        assert(phy.inspect(0x203,true,state) && !test.number);
+        const bool ready=phy.start(state,kQmpUsb3Init);
+        if (!fail) launch=test.number;
+        assert(ready==(!fail || fail>launch));
+        if (ready) assert(phy.running() && word(0x88e8010)==3);
+        const bool safelyOff=phy.isolate();
+        if (transfer) {
+            assert(!safelyOff && !test.owner && test.number==fail);
+        } else if (fail>launch) {
+            assert(!safelyOff && test.number==fail);
+        } else {
+            assert(safelyOff && !phy.usingPipe() && !phy.isolate());
+            assert(word(0xa6f8808)==13 && word(0x139068)==0x80000000 && word(0x13906c)==2);
+            assert(word(0x88e8004)==1 && word(0x88e801c)==15 && word(0x88e9c00)==1);
+            assert(!word(0x88e8000) && !word(0x88e8008) && !word(0x88e8010));
+            assert(!word(0x88e9c40) && !word(0x88e9c44));
+        }
+        assert(test.number==phy.writes);
+        return test.number;
+    };
+    unsigned launch=0;
+    const auto total=runOnce(0,false,false,launch);
+    assert(launch==180 && total>launch);
+    for (unsigned i=1;i<=total;++i) {
+        runOnce(i,false,false,launch);
+        runOnce(i,true,false,launch);
+        runOnce(i,true,true,launch);
+    }
+    printf("NX729J USB3 cold: %u launch and %u shutdown writes, %u injected failures\n",
+           launch,total-launch,total*3);
+}
 static void superSpeed(const char *mode) {
     superFixture=true;
+    coldFixture=strstr(mode,"-cold");
+    coldPan=strstr(mode,"-mux");
+    coldBusy=strstr(mode,"-timeout");
+    coldVeto=strstr(mode,"-veto");
+    coldDp=strstr(mode,"-takeover");
+    coldClk=strstr(mode,"-clockfail");
+    coldBrownout=strstr(mode,"-brownout");
+    coldGateFault=strstr(mode,"-gatefault");
+    const bool xo=strstr(mode,"-xo");
     generation=4; pairId=8;
     passive=true;
-    const bool reverse=!strcmp(mode,"ss-reverse");
-    const bool paired=!strcmp(mode,"ss-hid-other");
+    const bool reverse=strstr(mode,"-reverse");
+    const bool paired=strstr(mode,"-hid-other");
     const bool badPrefix=!strcmp(mode,"ss-bos-prefix"), missingRate=!strcmp(mode,"ss-bos-rate");
     const bool shortRead=!strcmp(mode,"ss-bos-short"), bosChanged=!strcmp(mode,"ss-bos-change");
-    const bool gen2=!strcmp(mode,"ss-10") || missingRate || shortRead;
-    const bool loss=!strcmp(mode,"ss-drop");
+    const bool gen2=strstr(mode,"-10") || missingRate || shortRead;
+    const bool loss=strstr(mode,"-drop");
     const bool refused=!strcmp(mode,"ss-refuse");
     const bool mismatch=!strcmp(mode,"ss-mismatch");
     const bool badConfig=!strcmp(mode,"ss-descriptor");
@@ -388,19 +508,47 @@ static void superSpeed(const char *mode) {
     const bool capped=!strcmp(mode,"ss-cap");
     word(0x88e8000)=1; word(0x88e8008)=1; word(0x88e8010)=reverse?3:2;
     word(0x88e801c)=3; word(0x88e9c40)=1; word(0x88e9c44)=3;
+    if (coldFixture) {
+        word(0x139068)=0x80000000;
+        word(0x13906c)=xo?2:0;
+        word(0xa6f8808)=13;
+        word(0x88e8004)=1; word(0x88e801c)=15; word(0x88e9c00)=1;
+        word(0x88e8000)=word(0x88e8008)=word(0x88e8010)=word(0x88e9c40)=word(0x88e9c44)=0;
+        for (unsigned pa=0xaf08040;pa<=0xaf08054;pa+=4) word(pa)=0x80000000;
+        word(0xaf080a4)=1; word(0xaf09000)=0x80000000;
+    }
     if (reverse) { word(0xf10b004)=1; bytes[1][0xb]=0xab; }
     if (capped) word(0xa60c14c)=0x10420085;
+    if (!strcmp(mode,"ss-cold-all-writes")) {eachColdWrite();return;}
     assert(nx_ss_submit(generation)==-EAGAIN && !pending);
     assert(nx_ss_hid_submit(generation)==-EAGAIN && !pending);
     auto audit=[&](bool success) {
         reenter=true;
-        assert(!nx_ss_check_submit(generation) && pending);
+        assert(!(coldFixture?nx_ss_cold_check_submit(generation):nx_ss_check_submit(generation)) && pending);
         run();
-        assert(auditResult(success?"audit=pipe":"audit=blocked") && auditResult("writes=0 dma=0"));
+        assert(auditResult(success?(coldFixture?"audit=cold":"audit=pipe"):"audit=blocked") && auditResult("writes=0 dma=0"));
         assert(!M::writes && !M::locks && !writes && !fences && mapped==closed && !pending);
         assert(nx_ss_submit(generation)<0);
         ++generation; ++pairId; epoch+=500;
     };
+    if (!strcmp(mode,"ss-cold-deny")) {
+        const unsigned cases[][2]={{0x88e8000,1},{0x88e8000,2},{0x88e8004,0},{0x88e800c,3},
+            {0x88e801c,0},{0x88e801c,3},{0x88e9c44,1},{0x88e9c00,0},{0x139068,1},
+            {0x139068,0x80000002},{0x13906c,1},{0x139070,1},{0x139074,2},
+            {0x139060,0},{0x139064,0},{0x13905c,1},{0x150008,1},{0x150000,1},
+            {0xaf08000,1},{0xaf08054,1},{0xaf08040,1},{0xaf09000,1},{0xaf080a4,0},
+            {0xa60c2c0,1u<<17},{0xa6f8808,4},{0xa6f8808,0x10d},{0xa60c14c,0}};
+        for (const auto &c:cases) {
+            auto &r=word(c[0]); const auto old=r;
+            r=c[1]; audit(false); r=old;
+            assert(nx_ss_cold_submit(generation)==-EAGAIN && !pending);
+        }
+        bytes[8][0x40]=bytes[8][0x42]=0x80; audit(false);
+        assert(auditResult("step=rails") && auditResult("page=5c3"));
+        idleDock=true; negotiated=0x406b0000;
+        assert(nx_ss_cold_check_submit(generation)==-EAGAIN && !pending);
+        return;
+    }
     if (refused) {
         // A legacy USB 2 preflight is never authority to consume PIPE.
         assert(!nx_host_audit_submit(generation)); run();
@@ -428,6 +576,15 @@ static void superSpeed(const char *mode) {
         return;
     }
     audit(true);
+    if (coldFixture) {
+        assert(nx_ss_submit(generation)==-EAGAIN && nx_ss_hid_submit(generation)==-EAGAIN && !pending);
+        if (strstr(mode,"-change")) {
+            word(0x13906c)^=2; passive=false; reenter=true;
+            assert(!nx_ss_cold_submit(generation)); run();
+            assert(reports("host=retry") && reports("step=clock-change") && !M::writes && !fences && mapped==closed);
+            return;
+        }
+    } else assert(nx_ss_cold_submit(generation)==-EAGAIN && nx_ss_cold_hid_submit(generation)==-EAGAIN && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
     assert(nx_host_rearm(1)==-EINVAL && nx_host_rearm(generation)==-EALREADY);
     if (mismatch) {
@@ -452,8 +609,36 @@ static void superSpeed(const char *mode) {
     controller=&bus; losePipe=loss;
     memcpy(regions[9],bus.regs,sizeof bus.regs);
     passive=false; reenter=true;
-    assert(!(paired?nx_ss_hid_submit(generation):nx_ss_submit(generation)) && pending);
+    const auto submit=coldFixture?(paired?nx_ss_cold_hid_submit:nx_ss_cold_submit):
+                                  (paired?nx_ss_hid_submit:nx_ss_submit);
+    assert(!submit(generation) && pending);
     run(); controller=nullptr;
+    if (coldFixture) {
+        assert(!pending && M::writes==16 && !M::frees && mapped-closed==15 && !bus.running);
+        assert(nx_host_rearm(generation)==-EALREADY);
+        if (coldDp || coldBrownout) {
+            assert(reports("host=retained") && reports("isolated=0") && fences==20 && !bus.bells);
+            return;
+        }
+        if (loss) {
+            assert(reports("host=retained") && reports("isolated=0") && bus.bells==3 && coldSeen==3);
+            return;
+        }
+        assert(reports("isolated=1") && word(0xa6f8808)==13 && word(0x139068)==0x80000000 &&
+               word(0x13906c)==(xo?2u:0u) && !memcmp(saved,regions[13],0x1000) &&
+               word(0x88e9c44)==0 && word(0x88e9c40)==0 && word(0x88e9c00)==1);
+        if (coldBusy || coldVeto || coldClk || coldGateFault) {
+            assert(!coldSeen && !bus.bells && !writes && reports("host=stopped") && reports("step=qmp"));
+            if (coldBusy) assert(reports("reg=088e9c14") && reports("qmp=6"));
+            return;
+        }
+        assert(coldSeen==6 && reports("cold=1 qmp=0 isolated=1") && reports("halted=1") &&
+               writes==2 && !bus.resets && revoked==unsigned(paired));
+        if (paired) assert(reports("host=stopped") && bus.bells==5);
+        else assert(reports("host=hub") && bus.bells==9 &&
+                    reports(gen2?"mbps=10000 config=3":"mbps=5000 config=3"));
+        return;
+    }
     // A trained SuperSpeed port must never receive a USB2 reset.
     assert(M::writes==16 && writes==2 && !bus.resets && !bus.running && word(0xa6f8808)==4 &&
            reports("pinned=1") && reports("halted=1") && mapped-closed==14 && !M::frees);

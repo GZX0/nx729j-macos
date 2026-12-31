@@ -53,6 +53,8 @@ class Manifest(unittest.TestCase):
                        "nxdp_pattern", "nxdp_video", "_nx_chart_submit", "_nx_chart_text",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",
                        "nxss_hid", "_nx_ss_hid_submit", "_nx_ss_hid_input", "nxss_check", "nxss_start", "_nx_ss_check_submit", "_nx_ss_submit", "_nx_ss_input",
+                       "nxss_cold_check", "nxss_cold", "nxss_cold_hid",
+                       "_nx_ss_cold_check_submit", "_nx_ss_cold_submit", "_nx_ss_cold_hid_submit",
                        "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",
                        "nxscreen_hid_check", "nxscreen_hid_start", "_nx_screen_hid_input",
                        "_nx_screen_check_submit", "_nx_screen_hid_submit",

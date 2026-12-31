@@ -23,9 +23,13 @@ test_sh() {
 test_sysctl() {
     case "$*" in
         "-n kern.nxss_check"|"-n kern.nxss_start"|"-n kern.nxss_hid") echo 0 ;;
+        "-n kern.nxss_cold_check"|"-n kern.nxss_cold"|"-n kern.nxss_cold_hid") echo 0 ;;
         "-n kern.nxhost_audit") cat audit ;;
         "-n kern.nxhost") cat result ;;
         "-w kern.nxss_check=9") echo check >> actions ;;
+        "-w kern.nxss_cold_check=9") echo cold-check >> actions ;;
+        "-w kern.nxss_cold=10") echo cold-start >> actions ;;
+        "-w kern.nxss_cold_hid=10") echo cold-paired >> actions; : > launched ;;
         "-w kern.nxss_start=10") echo start >> actions ;;
         "-w kern.nxhid_keep=10") echo arm >> actions ;;
         "-w kern.nxhid_keep=0") echo end >> actions ;;
@@ -63,9 +67,10 @@ class Pipe(unittest.TestCase):
             (Path(td) / "actions").touch()
             p = subprocess.run([SH, NAME, action], text=True, capture_output=True, timeout=25,
                                cwd=td, env=dict(os.environ, trust=trust))
-            expected=["measure", "check", "measure", "paired" if action=="hid" else "start"]
-            if action=="keep-hid":
-                expected[3:]=["arm","paired","end"]
+            prefix="cold-" if action.startswith("cold-") else ""
+            expected=["measure", prefix+"check", "measure", prefix+("paired" if action.endswith("hid") else "start")]
+            if action.endswith("keep-hid"):
+                expected[3:]=["arm",prefix+"paired","end"]
             self.assertEqual((Path(td)/"actions").read_text().splitlines(), expected[:calls], p.stderr)
             self.assertNotIn("private", p.stdout+p.stderr)
             self.assertEqual(p.returncode==0, success, p.stderr)
@@ -76,6 +81,25 @@ class Pipe(unittest.TestCase):
         self.simulate(action="audit", calls=2, success=True)
         for speed in ("5000", "10000"):
             self.simulate(success=True, result=RESULT.replace("5000", speed))
+
+    def test_explicit_cold_only(self):
+        audit=AUDIT.replace("pipe","cold")
+        suffix=" cold=1 qmp=0 isolated=1"
+        self.simulate("cold-audit",audit=audit,calls=2,success=True)
+        self.simulate("cold-probe",audit=audit,result=RESULT+suffix,success=True)
+        self.simulate("cold-probe",audit=AUDIT,calls=2)
+        self.simulate("probe",audit=audit,calls=2)
+        self.simulate("probe",result=RESULT+suffix)
+        for status in ("", suffix[:-1]+"0", suffix.replace("qmp=0","qmp=2"), suffix+" private"):
+            self.simulate("cold-probe",audit=audit,result=RESULT+status)
+        hid=(RESULT.replace("step=hub","step=paired").replace("xhc=12","xhc=25")
+             .replace("completions=9","completions=23").replace("mbps=5000","mbps=480")
+             + " hid=1 inputs=1 input_err=0 unresolved=0 kbd_reports=0 mouse_reports=1 ss_mbps=5000")
+        self.simulate("cold-hid",audit=audit,result=hid+suffix,success=True)
+        self.simulate("cold-hid",audit=audit,result=hid)
+        row=("watch=live root=10 input=6 mode=1 port=12 pair=8 rounds=2 stop=0 reason=0 "
+             "inputs=2 kbd_reports=123 mouse_reports=458")
+        self.simulate("cold-keep-hid",audit=audit,result=row,calls=5,success=True)
 
     def test_continuous_companion(self):
         row=("watch=live root=10 input=6 mode=1 port=12 pair=8 rounds=2 stop=0 reason=0 "

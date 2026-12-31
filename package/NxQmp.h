@@ -135,13 +135,13 @@ struct Snapshot {
 // recovery. Do not attempt a second lane switch, reset or power vote here.
 // Bus includes a full barrier after each register write. pipe() selects
 // the external pipe and starts its branch. Check running after PCS starts.
-template<class Bus, class Entry, size_t N>
-Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
+namespace detail {
+template<class Bus, class Current, class Entry, size_t N>
+Snapshot sequence(Bus &io,Mode mode,bool reverse,Current current,const Entry (&seq)[N]) {
     static_assert(N==165,"recheck QMP tables against the NX729J vendor DT");
     Snapshot out{};
-    if (!g.valid()) return out;
-    const auto mode=g.route.mode;
-    const bool usb=g.route.usb3();
+    const bool usb=mode==Mode::Usb3 || mode==Mode::Usb3Dp2;
+    if ((!usb && mode!=Mode::Dp4) || !current()) return out;
     // Pinned table, USB subregions only. Never write DP registers through
     // this table or start the PCS before the reference source is stable.
     unsigned split=0;
@@ -156,7 +156,7 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     }
     if (split!=48) return out;
     auto live=[&]() {
-        if (g.valid()) return true;
+        if (current()) return true;
         out.result=Result::Lost;
         return false;
     };
@@ -182,7 +182,7 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     // Common power, hold both, select orientation and lane mode, then
     // release only the clients selected by the current pin assignment.
     if (!update(8,1,1) || !update(0x1c,15,15) ||
-        !update(0x10,3,g.route.reverse?3:2) || !update(0,3,unsigned(mode)) ||
+        !update(0x10,3,reverse?3:2) || !update(0,3,unsigned(mode)) ||
         !update(0x1c,15,hold) || !update(0xc,3,0) || !update(4,1,0) ||
         !update(0x1c40,1,1)) return out;
     if (usb) {
@@ -206,11 +206,18 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     // Do not hand out a live path following a concurrent reorientation.
     uint32_t direction=0,reset=0,observed=0;
     if (!read(0x10,direction) || !read(0x1c,reset) || !read(0,observed)) return out;
-    if ((direction&3)!=(g.route.reverse?3u:2u) || (reset&15)!=hold || (observed&3)!=unsigned(mode)) {
+    if ((direction&3)!=(reverse?3u:2u) || (reset&15)!=hold || (observed&3)!=unsigned(mode)) {
         out.result=Result::Mismatch; return out;
     }
     out.result=Result::Ready;
     return out;
+}
+} // namespace detail
+template<class Bus, class Entry, size_t N>
+Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
+    const auto expected=g.route;
+    return detail::sequence(io,expected.mode,expected.reverse,
+                            [&]() {return g.route==expected && g.valid();},seq);
 }
 } // namespace nx_qmp
 

@@ -845,7 +845,8 @@ if MACOS:
     runpy.run_path(str(acm_tool))['build_headers'](acm_headers, os.environ.get('NX729J_ACM_SOURCE'))
     for stem in ('NxUsbStart', 'NxUsbNode', 'NxHostStart'):
         usb_obj = USB_OUT / (stem + '.o')
-        compile_cpp(KITS / (stem + '.cpp'), usb_obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
+        include_usb = ('-I', str(USB)) if stem == 'NxHostStart' else ()
+        compile_cpp(KITS / (stem + '.cpp'), usb_obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS), *include_usb))
         input_objects.append(usb_obj)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
@@ -1203,7 +1204,7 @@ if MACOS:
                          'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
-    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxDpAux.h', 'NxDpProbe.h',
+    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',
                                           'NxDpTraining.h', 'NxDpTx.h', 'NxDpPattern.h',
                                         'NxHostRails.h', 'BoardClock.h', 'BootResetCore.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',
                                         'NxHubHid.h', 'NxHidPointer.h', 'NxHidContexts.h', 'NxHidTransfer.h')]

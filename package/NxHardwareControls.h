@@ -583,7 +583,7 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdp_pattern, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_chart_action, "I", d_nx_chart);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 18,
             nx_connector_snapshot, "A", d_nx_chart_status);
-// Warm SuperSpeed only. No fallback to the separate USB2 path.
+// Distinct SuperSpeed admissions, no implicit switch or fallback.
 static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)
   int value=0;
@@ -592,7 +592,14 @@ static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_AR
   if (req->newptr && req->newlen!=sizeof value) return EINVAL;
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
-  if (value<2 || (arg2!=0 && arg2!=1 && arg2!=2)) return EINVAL;
+  if (value<2 || (unsigned)arg2>5u) return EINVAL;
+  if (arg2>=3) {
+    if (!nx_ss_cold_check_submit || !nx_ss_cold_submit || !nx_host_audit_text ||
+        !nx_host_text || (arg2==5 && (!nx_ss_cold_hid_submit || !nx_hid_diag_text))) return ENOTSUP;
+    const int rc=arg2==3 ? nx_ss_cold_check_submit((unsigned)value) :
+                 arg2==4 ? nx_ss_cold_submit((unsigned)value) : nx_ss_cold_hid_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (!nx_ss_check_submit || !nx_ss_submit || !nx_host_audit_text ||
       !nx_host_text) return ENOTSUP;
   if (arg2==2 && (!nx_ss_hid_submit || !nx_hid_diag_text)) return ENOTSUP;
@@ -621,6 +628,27 @@ SYSCTL_PROC(_kern, OID_AUTO, nxss_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCK
             nx_ss_check_action, "I", d_nx_ss_check);
 SYSCTL_PROC(_kern, OID_AUTO, nxss_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
             nx_ss_action, "I", d_nx_ss);
+static int nx_ss_cold_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,3,req);
+}
+static int nx_ss_cold_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,4,req);
+}
+static int nx_ss_cold_hid_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,5,req);
+}
+static const char d_nx_ss_cold_check[] BDE_DC = "NX729J check cold USB PHY and independent UTMI, no controller writes";
+static const char d_nx_ss_cold[] BDE_DC = "NX729J start cold USB-only PHY for one powered hub probe";
+static const char d_nx_ss_cold_hid[] BDE_DC = "NX729J start cold USB-only PHY with companion keyboard or mouse";
+SYSCTL_PROC(_kern, OID_AUTO, nxss_cold_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,
+            nx_ss_cold_check_action, "I", d_nx_ss_cold_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxss_cold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 4,
+            nx_ss_cold_action, "I", d_nx_ss_cold);
+SYSCTL_PROC(_kern, OID_AUTO, nxss_cold_hid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5,
+            nx_ss_cold_hid_action, "I", d_nx_ss_cold_hid);
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
