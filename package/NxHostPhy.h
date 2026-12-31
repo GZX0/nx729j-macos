@@ -278,8 +278,18 @@ public:
     // reserving an SMMU context. Always repeat the full check after mapping.
     Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false,bool aux=false) {
         if (aux && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
-        if (out.stage!=Initial) { fail(Busy); return out; }
         if (independent && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
+        return inspect(sourceAudit,displayAudit,independent,aux);
+    }
+    // The dedicated D+/D- clock may also have been selected before
+    // attaching a non-display dock. This grants no PIPE/DP ownership.
+    Report auditUsb2(bool source) {
+        if (inheritedPipe) { fail(Busy); return out; }
+        return inspect(source,false,true,false);
+    }
+private:
+    Report inspect(bool sourceAudit,bool displayAudit,bool independent,bool aux) {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
         allowIndependent=independent;
         auditOnly=true;
         since=last=hw.nowMs();
@@ -291,6 +301,7 @@ public:
         if (!clocks(true) || !contact(sourceAudit,displayAudit,aux)) return out;
         return out;
     }
+public:
     // The board provider continuously checks the warm, unmodified PHY.
     Report pipe(bool passive) {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
@@ -311,9 +322,12 @@ public:
         out.display=prior;
         return run();
     }
-    Report runSourceHid() {
-        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
-        sourceHid=true;
+    Report runUsb2Hid(bool source,detail::DisplayClock prior) {
+        if (out.stage!=Initial || auditOnly || inheritedPipe ||
+            prior.choice==detail::DisplayClock::unknown) { fail(Busy); return out; }
+        sourceHid=source;
+        allowIndependent=true;
+        out.display=prior;
         return run();
     }
     Report run() {

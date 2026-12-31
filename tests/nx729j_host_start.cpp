@@ -688,11 +688,18 @@ int main(int argc,char **argv) {
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
     if (!strncmp(argv[1],"aux-",4)) {monitorProbe(argv[1]);return 0;}
     if (!strncmp(argv[1],"ss-",3)) { superSpeed(argv[1]);return 0; }
+    const bool utmi=strstr(argv[1],"-utmi")!=nullptr;
+    const bool changeRoute=utmi && strstr(argv[1],"change");
+    if (utmi) {
+        word(0x139068)=strstr(argv[1],"running")?1:0x80000000;
+        word(0x13906c)=strstr(argv[1],"xo")?2:0;
+        word(0xa6f8808)=13;
+    }
     if (!strncmp(argv[1],"hid-",4)) {
         assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=idle"));
         const bool flip=!strcmp(argv[1],"hid-flip");
         const bool outlets=!strcmp(argv[1],"hid-outlets");
-        const bool source=!outlets && strcmp(argv[1],"hid-pd")!=0;
+        const bool source=!outlets && strncmp(argv[1],"hid-pd",6)!=0;
         if (source) {
             negotiated=0x403d0000; bytes[1][6]=0; bytes[1][8]=8;
             bytes[1][0xa]=0xb9; bytes[1][0xb]=0xc9;
@@ -708,6 +715,7 @@ int main(int argc,char **argv) {
         assert(nx_hid_submit(generation)==-EAGAIN);
         ++pairId;
         if (flip) {bytes[1][0xb]=0xcb;word(0xf10b004)=1;}
+        if (changeRoute) word(0x13906c)=2;
         reenter=true;
         if (source) assert(nx_hid_outlet_submit(generation)==-EAGAIN && !pending);
         assert(!(outlets?nx_hid_outlet_submit(generation):nx_hid_submit(generation)));
@@ -738,7 +746,12 @@ int main(int argc,char **argv) {
                    nx_host_rearm(generation)==-EALREADY);
             return 0;
         }
-        if (flip) {
+        if (utmi) assert(word(0xa6f8808)==13 &&
+            word(0x13906c)==((changeRoute || strstr(argv[1],"xo"))?2u:0u) &&
+            word(0x139068)==(strstr(argv[1],"running")?1u:0x80000000u));
+        if (changeRoute) {
+            assert(!writes && !M::writes && !revoked && reports("step=clock-change") && reports("host=retry"));
+        } else if (flip) {
             assert(!writes && !M::writes && !revoked && reports("step=dock"));
         } else {
             // No fake xHC in this mode: reach the capability guard, then
@@ -746,13 +759,6 @@ int main(int argc,char **argv) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         }
         return 0;
-    }
-    const bool utmi=strstr(argv[1],"-utmi")!=nullptr;
-    const bool changeRoute=utmi && strstr(argv[1],"change");
-    if (utmi) {
-        word(0x139068)=strstr(argv[1],"running")?1:0x80000000;
-        word(0x13906c)=strstr(argv[1],"xo")?2:0;
-        word(0xa6f8808)=13;
     }
     if (!strncmp(argv[1],"dpair",5)) {
         generation=10; epoch=4150000;

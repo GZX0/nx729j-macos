@@ -671,12 +671,16 @@ public:
         if (auxOnly) return displayProbe();
         report.step="handoff";
         hostphy::Transition<Machine> transition(*this,gen);
-        const auto pre=super ? transition.pipe(true) : transition.audit(sourcePort,screen,screen);
+        const auto pre=super ? transition.pipe(true) :
+                       screen ? transition.audit(false,true,true) :
+                       (auditOnly || hidTrial) ? transition.auditUsb2(sourcePort) :
+                       transition.audit();
         report.displayClock=pre.display;
         report.phy=pre.stage; report.error=pre.error;
         report.reg=unsigned(pre.pa); report.last=pre.value;
         if (pre.error || pre.stage!=hostphy::Clocks || pre.touched || !halted(this) || !line()) return false;
-        if (!auditOnly && screen && !report.displayClock.agrees(auditHistory.displayClock)) {
+        if (!auditOnly && hidTrial && !super &&
+            !report.displayClock.agrees(auditHistory.displayClock)) {
             report.step="clock-change";
             return false;
         }
@@ -703,8 +707,8 @@ public:
         const auto phy=super ? hostphy::Transition<Machine>(*this,gen).pipe(false) :
             dataOnly ? hostphy::Transition<Machine>(*this,gen).runDataHid(report.displayClock) :
             assigned ? hostphy::Transition<Machine>(*this,gen).runScreenHid(report.displayClock) :
-            sourcePort && hidTrial ?
-            hostphy::Transition<Machine>(*this,gen).runSourceHid() : hostphy::prepare(*this,gen);
+            hidTrial ? hostphy::Transition<Machine>(*this,gen).runUsb2Hid(sourcePort,report.displayClock) :
+            hostphy::prepare(*this,gen);
         report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);
         report.last=phy.value; report.writes=phy.writes; report.repeater=phy.repeater;
         if (pipeFault.pa) {report.reg=pipeFault.pa;report.last=pipeFault.value;}

@@ -55,6 +55,8 @@ class HostStart(unittest.TestCase):
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
                          "hid-outlets", "dpair-outlets", "pin-c-outlets",
                          "hid-heat", "hid-sensor",
+                         "hid-pd-utmi", "hid-pd-utmi-xo", "hid-pd-utmi-running-xo", "hid-pd-utmi-change",
+                         "hid-otg-utmi", "hid-otg-utmi-xo", "hid-otg-utmi-running-xo", "hid-otg-utmi-change",
                          "dpair-utmi", "dpair-utmi-xo", "pin-c-utmi", "pin-c-utmi-xo",
                          "dpair-utmi-running", "dpair-utmi-running-xo", "dpair-utmi-change",
                          "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",
