@@ -48,7 +48,7 @@ struct Report {
     Result result=Result::Refused;
     Step step=Step::Lease;
     bool touched=false, halted=false;
-    unsigned completions=0, linkMbps=0;
+    unsigned completions=0, linkMbps=0, companionMbps=0;
     unsigned directKbps=0, directConfig=0;
     HubConfig config{};
     HubDetails details{};
@@ -94,7 +94,17 @@ class Probe {
     int (*keepInput)(Bus &,unsigned,unsigned,unsigned)=nullptr;
     // No synthetic PAN for an ordinary USB-only connector. The board
     // explicitly checks warm COM, PCS, PIPE and the physical orientation.
-    bool inheritedPipe=false;
+    bool inheritedPipe=false,pipeGrant=false;
+    // An explicit dual probe keeps the SS lease for its whole lifetime.
+    // Only after BOS and Disable Slot may we touch the matching HS port.
+    unsigned retainedSpeed=0;
+    bool companionStable() {
+        if (!retainedSpeed || !running) return true;
+        uint32_t v=0;
+        return root==caps.usb2 && caps.usb3 && pipeGrant && link==Link::Usb3 &&
+               io.load32(caps.port(caps.usb3),v) &&
+               (v&0x80fe3fffu)==(0x203u|(retainedSpeed<<10));
+    }
     unsigned maxUsb3Mbps=10000;
     bool privateVm=false, directAllowed=false,switches=false;
     using Query=Area::Query;
@@ -103,7 +113,7 @@ class Probe {
     bool owned() { return io.owned(w,plan); }
     bool current() { return highSpeed ? highSpeed(io) : io.current(route,link); }
     bool live() {
-        return (owned() && current() && (!granted ||
+        return (owned() && current() && companionStable() && (!granted ||
                 grant.check(grant.owner,route,link,grant.identity,requestedMa)) && owned()) ||
                fail(Result::Changed);
     }
@@ -205,12 +215,12 @@ class Probe {
             if (s&((1u<<20)|8)) return fail(Result::Overcurrent);
             if (!(s&0x200) || (s&(1u<<23)) || (connected && !(s&1))) return fail(Result::Port);
             connected=s&1;
-            if (connected && (link==Link::Usb2 || (s&0x1f2)==2)) break;
+            if (connected && (root==caps.usb2 || (s&0x1f2)==2)) break;
             if (ms==150 || (s&((1u<<31)|reset))) return fail(Result::Port);
             if (!delay(1000)) return false;
         }
         if (!port(s,true)) return false;
-        if (link==Link::Usb3) {
+        if (root==caps.usb3) {
             // A trained SuperSpeed link has already completed reset and
             // reached U0. Never issue the USB2 PR or a USB3 warm reset.
             if ((s&0x1f2)!=2 || (s&((1u<<31)|(1u<<19)|prc))) return fail(Result::Port);
@@ -294,7 +304,7 @@ class Probe {
     bool command(Step step, unsigned type, unsigned slot, unsigned arg=0, unsigned extra=0) {
         r.step=step;
         if (!live()) return false;
-        if (cmd>=6) return fail(Result::Unexpected);
+        if (cmd>=(retainedSpeed?7u:6u)) return fail(Result::Unexpected);
         const unsigned off=commands+16*cmd++;
         mem.trb(off,arg,0,0,(type<<10)|extra);
         return submit(off,false,slot);
@@ -302,8 +312,8 @@ class Probe {
     bool descriptor(Step step, unsigned index, unsigned bytes, uint8_t *copy=nullptr) {
         r.step=step;
         if (!live()) return false;
-        if (!mem.request(index,bytes)) return fail(Result::Descriptor);
-        if (!submit(Area::setup(index),true,1)) return false;
+        if (!mem.request(index,bytes,retainedSpeed!=0)) return fail(Result::Descriptor);
+        if (!submit(Area::setup((retainedSpeed?5:0)+index),true,1)) return false;
         io.fence();
         if (copy) for (unsigned i=0;i<bytes;++i) copy[i]=mem.p[buffer+i];
         return live();
@@ -314,11 +324,11 @@ class Probe {
         const unsigned off=cursor;
         // An inherited PIPE authorizes a standard BOS read at address
         // state, not a configuration, feature, or hub-class operation.
-        const bool bos=inheritedPipe && link==Link::Usb3 && root==caps.usb3 &&
+        const bool bos=pipeGrant && link==Link::Usb3 && root==caps.usb3 &&
             (speed==4 || speed==5) && q==Query::Bos && !arg && dst &&
             ((step==Step::BosHeader && bytes==HubBos::headerBytes && cursor==Area::setup(3)) ||
              (step==Step::BosBody && bytes>=15 && cursor==Area::setup(4)));
-        if ((!granted && !inputRun && !bos) ||
+        if ((!granted && !(inputRun && root==caps.usb2) && !bos) ||
             !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
         if (q==Query::Enable) r.configurationUnresolved=true;
         if (!submit(off,true,1,bytes?32:16)) return false;
@@ -578,13 +588,58 @@ class Probe {
         r.configurationUnresolved=false;
         return true;
     }
+    bool readHubConfig(unsigned protocol,HubConfig &config) {
+        uint8_t header[HubConfig::headerBytes]{}, body[HubConfig::maxBytes]{};
+        if (!descriptor(Step::ConfigHeader,1,sizeof header,header)) return false;
+        const unsigned bytes=HubConfig::size(header,speed,protocol);
+        if (!bytes || bytes>sizeof body) return fail(Result::Descriptor);
+        if (!descriptor(Step::ConfigBody,2,bytes,body)) return false;
+        return HubConfig::parse(header,body,bytes,speed,protocol,config) || fail(Result::Descriptor);
+    }
+    bool companion(const HubConfig &ss) {
+        if (!pipeGrant || link!=Link::Usb3 || !inputRun || switches || keepInput ||
+            root!=caps.usb3 || !caps.usb2 || caps.usb2==root || retainedSpeed ||
+            (speed!=4 && speed!=5) || ss.protocol!=3 || !ss.selfPowered ||
+            cursor!=Area::setup(5) || cmd!=3 || granted || r.configurationUnresolved)
+            return fail(Result::Power);
+        // The SS half remains in the unconfigured state. Wait for the
+        // exact Disable Slot response before retiring either context.
+        if (!command(Step::Disable,10,1,0,1u<<24) || !live()) return false;
+        io.fence();
+        retainedSpeed=speed;
+        root=caps.usb2; speed=0; ready=false;
+        if (!live()) return false;
+        for (unsigned i=0;i<33*caps.stride;i+=4) mem.put(inCtx+i,0);
+        for (unsigned i=0;i<32*caps.stride;i+=4) mem.put(outCtx+i,0);
+        io.fence();
+        if (!preparePort() || speed!=hid::High ||
+            !command(Step::Enable,9,1,0,caps.hsSlot<<16)) return false;
+        mem.address(caps,root,speed,true);
+        if (!command(Step::Address,11,1,iova(inCtx),1u<<24)) return false;
+        io.fence();
+        if (!mem.addressed(caps,root,speed)) return fail(Result::Address);
+        if (!delay(2000) || !descriptor(Step::Read,0,18)) return false;
+        bool hub=false;
+        unsigned protocol=0;
+        if (!mem.device(speed,hub,protocol) || !hub || !protocol) return fail(Result::Descriptor);
+        const uint32_t id=mem.get(buffer+8);
+        HubConfig hs{};
+        if (!readHubConfig(protocol,hs)) return false;
+        if (!hs.selfPowered) return fail(Result::Power);
+        cursor=Area::setup(8);
+        if (!inputRun(*this,inputOwner,hs,id)) return false;
+        if (!live() || r.configurationUnresolved || r.inputError) return fail(Result::Changed);
+        r.config=hs;
+        r.result=Result::Hub;
+        return true;
+    }
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
         if (highSpeed) {
             if (link!=Link::Usb2 || grant.check || route.mode!=nx_qmp::Mode::None) return false;
         } else if (inheritedPipe) {
-            if (link!=Link::Usb3 || grant.check || inputRun || route.mode!=nx_qmp::Mode::None ||
+            if (link!=Link::Usb3 || grant.check || !pipeGrant || route.mode!=nx_qmp::Mode::None ||
                 !contact.valid || contact.generation!=plan.generation ||
                 (contact.status!=0x402b0000 && contact.status!=0x802b0000)) return false;
         } else if (!contact.matches(route) || route.data!=nx_qmp::Data::Host ||
@@ -601,7 +656,8 @@ class Probe {
         r.result=Result::Geometry;
         if (!identify([&](unsigned reg,uint32_t &v){return get(reg,v);},caps)) return false;
         root=link==Link::Usb3?caps.usb3:caps.usb2;
-        if (!root) return false;
+        if (!root || (inputRun && link==Link::Usb3 && (!pipeGrant || !caps.usb2 ||
+            switches || keepInput || (!inheritedPipe && route.mode!=nx_qmp::Mode::Usb3)))) return false;
         if (inputRun) {
             uint32_t slots=0;
             if (caps.pads>17 || !get(4,slots) || (slots&255)<5) return fail(Result::Geometry);
@@ -630,19 +686,15 @@ class Probe {
         const uint32_t identity=mem.get(buffer+8);
         HubConfig config{};
         if (hub) {
-            uint8_t header[HubConfig::headerBytes]{}, body[HubConfig::maxBytes]{};
-            if (!descriptor(Step::ConfigHeader,1,sizeof header,header)) return false;
-            const unsigned bytes=HubConfig::size(header,speed,protocol);
-            if (!bytes || bytes>sizeof body) return fail(Result::Descriptor);
-            if (!descriptor(Step::ConfigBody,2,bytes,body)) return false;
-            if (!HubConfig::parse(header,body,bytes,speed,protocol,config)) return fail(Result::Descriptor);
+            if (!readHubConfig(protocol,config)) return false;
+            if (pipeGrant && !checkBos()) return false;
+            if (inputRun && pipeGrant) return companion(config);
             if (inputRun) {
                 if (!inputRun(*this,inputOwner,config,identity)) return false;
                 r.config=config;
                 r.result=Result::Hub;
                 return true;
             }
-            if (inheritedPipe && !checkBos()) return false;
             if (grant.check && !survey(config,identity)) return false;
         }
         if (!command(Step::Disable,10,1,0,1u<<24)) return false;
@@ -674,7 +726,7 @@ public:
     Probe(const Probe &)=delete;
     Probe &operator=(const Probe &)=delete;
     template<class Owner> Report runHid(Owner &owner) {
-        if (used || link!=Link::Usb2 || grant.check) return {};
+        if (used || (link!=Link::Usb2 && !(pipeGrant && link==Link::Usb3)) || grant.check) return {};
         inputOwner=&owner;
         inputRun=[](Probe &p,void *ctx,HubConfig cfg,uint32_t id) {
             return p.inputs(*static_cast<Owner *>(ctx),cfg,id);
@@ -696,7 +748,10 @@ public:
             if (!r.halted) r.result=Result::Retain;
             else if (done && live()) {
                 if (r.result==Result::DirectInput) r.directKbps=speed==hid::Low?1500:12000;
-                else r.linkMbps=mbps(speed);
+                else if (!(inputRun && pipeGrant && !retainedSpeed)) {
+                    r.linkMbps=mbps(speed);
+                    if (retainedSpeed && r.result==Result::Hub) r.companionMbps=mbps(retainedSpeed);
+                }
             }
         }
         if (!r.linkMbps) { r.config={}; r.details={}; }
@@ -921,6 +976,11 @@ public:
     [[nodiscard]] Report run() {
         return execute([](Probe<BoardHost> &probe){return probe.run();});
     }
+    template<class Owner> [[nodiscard]] Report runCompanionHid(Owner &owner) {
+        if (used || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe ||
+            pulse || switches || sourceInput || dataInput || screenInput) return {};
+        return execute([&](Probe<BoardHost> &probe){return probe.runHid(owner);});
+    }
     template<class Owner> [[nodiscard]] Report runDataHid(Owner &owner) {
         if (used || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};
         dataInput=true;
@@ -952,6 +1012,7 @@ private:
             uint32_t params=0;
             if (!live() || !hw.readPhysical(core+0xc14c,params) || !live() ||
                 ((params&3)!=1 && (params&3)!=2)) return {};
+            probe.pipeGrant=true;
             probe.inheritedPipe=!insertion.pan.notices;
             probe.maxUsb3Mbps=(params&3)==1?5000:10000;
         }
@@ -968,7 +1029,7 @@ private:
             else if ((r.linkMbps || r.directKbps) &&
                      (!live() || !coreReady() || !(watching ? live() : sample(false)))) r.result=Result::Changed;
             if (r.result==Result::Retain || r.result==Result::Changed) {
-                r.linkMbps=0; r.directKbps=0; r.directConfig=0; r.config={}; r.details={};
+                r.linkMbps=0; r.companionMbps=0; r.directKbps=0; r.directConfig=0; r.config={}; r.details={};
             }
         }
         return r;

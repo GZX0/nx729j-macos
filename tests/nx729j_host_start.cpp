@@ -362,6 +362,7 @@ static void superSpeed(const char *mode) {
     generation=4; pairId=8;
     passive=true;
     const bool reverse=!strcmp(mode,"ss-reverse");
+    const bool paired=!strcmp(mode,"ss-hid-other");
     const bool badPrefix=!strcmp(mode,"ss-bos-prefix"), missingRate=!strcmp(mode,"ss-bos-rate");
     const bool shortRead=!strcmp(mode,"ss-bos-short"), bosChanged=!strcmp(mode,"ss-bos-change");
     const bool gen2=!strcmp(mode,"ss-10") || missingRate || shortRead;
@@ -376,6 +377,7 @@ static void superSpeed(const char *mode) {
     if (reverse) { word(0xf10b004)=1; bytes[1][0xb]=0xab; }
     if (capped) word(0xa60c14c)=0x10420085;
     assert(nx_ss_submit(generation)==-EAGAIN && !pending);
+    assert(nx_ss_hid_submit(generation)==-EAGAIN && !pending);
     auto audit=[&](bool success) {
         reenter=true;
         assert(!nx_ss_check_submit(generation) && pending);
@@ -415,7 +417,8 @@ static void superSpeed(const char *mode) {
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
     if (mismatch) {
         changeContract=true; assert(nx_ss_submit(generation)==-EAGAIN && !pending); changeContract=false;
-        ++pairId; assert(nx_ss_submit(generation)==-EAGAIN && !pending); --pairId;
+        ++pairId; assert(nx_ss_submit(generation)==-EAGAIN && !pending);
+        assert(nx_ss_hid_submit(generation)==-EAGAIN && !pending); --pairId;
         word(0xf10b004)=1; bytes[1][0xb]=0xab; word(0x88e8010)=3;
         passive=false; reenter=true;
         assert(!nx_ss_submit(generation)); run();
@@ -426,6 +429,7 @@ static void superSpeed(const char *mode) {
     worker_xhc::Bus bus(badConfig?worker_xhc::changedConfig:wrongSpeed?worker_xhc::wrongSpeed:worker_xhc::ok,
                         gen2||capped?5:4);
     bus.addressedBos=true;
+    if (paired) {bus.pairedSlots=true;bus.fault=worker_xhc::notHub;}
     if (badPrefix) bus.fault=worker_xhc::bosPrefix;
     if (missingRate) bus.fault=worker_xhc::bosRate;
     if (shortRead) bus.fault=worker_xhc::bosShort;
@@ -433,12 +437,15 @@ static void superSpeed(const char *mode) {
     controller=&bus; losePipe=loss;
     memcpy(regions[9],bus.regs,sizeof bus.regs);
     passive=false; reenter=true;
-    assert(!nx_ss_submit(generation) && pending);
+    assert(!(paired?nx_ss_hid_submit(generation):nx_ss_submit(generation)) && pending);
     run(); controller=nullptr;
     // A trained SuperSpeed port must never receive a USB2 reset.
     assert(M::writes==16 && writes==2 && !bus.resets && !bus.running && word(0xa6f8808)==4 &&
            reports("pinned=1") && reports("halted=1") && mapped-closed==14 && !M::frees);
-    if (badPrefix || missingRate || shortRead || bosChanged) {
+    if (paired) {
+        assert(bus.bells==5 && !bus.active && reports("host=stopped") && reports("mbps=0 config=0") &&
+               reports("hid=1 inputs=0 input_err=0 unresolved=0") && reports("ss_mbps=0"));
+    } else if (badPrefix || missingRate || shortRead || bosChanged) {
         assert(reports("host=stopped") && reports("mbps=0 config=0") && bus.bells==8);
         assert(reports(shortRead?"result=10 ":bosChanged?"result=7 ":"result=21 "));
     } else if (loss || badConfig || wrongSpeed || capped) {
@@ -451,7 +458,7 @@ static void superSpeed(const char *mode) {
                reports(gen2?"mbps=10000 config=3":"mbps=5000 config=3"));
     }
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
-    assert(!revoked && !pending);
+    assert(revoked==unsigned(paired) && !pending);
 }
 static void monitorProbe(const char *arg) {
     const bool chart=!strncmp(arg,"aux-chart",9);

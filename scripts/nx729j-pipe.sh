@@ -1,16 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Empty, powered, plain USB 3 dock only. The operator chooses audit or
-# probe. No QMP writes, DP, VBUS requests, SET_CONFIGURATION or fallback.
+# Powered, plain USB 3 dock only. Leave it empty for audit/probe.
+# Only hid may configure the USB2 companion and its keyboard/mouse.
+# No QMP writes, DP, VBUS requests, outlet switching or fallback.
 set -efu
 unset CDPATH ENV BASH_ENV
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|audit|probe'
+[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|audit|probe|hid'
 case "$1" in
     status) /usr/sbin/sysctl -n kern.nxhost_audit kern.nxhost; exit 0 ;;
-    audit|probe) action=$1 ;;
+    audit|probe|hid) action=$1 ;;
     *) stop 'Unknown operation.' ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -30,6 +31,9 @@ esac
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh || stop 'Need a trusted host helper.'
 [ "$(/usr/sbin/sysctl -n kern.nxss_check)" = 0 ] &&
     [ "$(/usr/sbin/sysctl -n kern.nxss_start)" = 0 ] || stop 'No PIPE interface.'
+if [ "$action" = hid ]; then
+    [ "$(/usr/sbin/sysctl -n kern.nxss_hid)" = 0 ] || stop 'No companion HID interface.'
+fi
 # The companion helper obtains a fresh GET and input pair, never a host
 # launch. A raw contract only binds two measurements, never proves VBUS.
 capture() {
@@ -79,14 +83,31 @@ printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
         $9~/^reg=[0-9a-f]+$/ && $10~/^value=[0-9a-f]+$/ && $11=="writes=0" && $12=="dma=0" {ok=1}
     END {if (NR!=1 || !ok) exit 1}' || stop 'No inherited PIPE. Read status.'
 printf '%s\n' "$line"
-[ "$action" = probe ] || exit 0
+[ "$action" != audit ] || exit 0
 pair=$(capture) || stop 'Second measurement failed.'
 set -- $pair
 [ "$#" = 3 ] && [ "$1" = "$((gen+1))" ] && [ "$2" = "$((input+1))" ] &&
     [ "$3" = "$sig" ] || stop 'Dock or measurement changed.'
 gen=$1; input=$2
-/usr/sbin/sysctl -w "kern.nxss_start=$gen" >/dev/null || stop 'SuperSpeed launch refused.'
+key=nxss_start
+if [ "$action" = hid ]; then key=nxss_hid; fi
+/usr/sbin/sysctl -w "kern.$key=$gen" >/dev/null || stop 'SuperSpeed launch refused.'
 wait_for nxhost || stop 'Stop not confirmed. Read status.'
+if [ "$action" = hid ]; then
+    printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
+        NR==1 && NF==27 && $1=="host=hub" && $2==("gen=" g) && $3=="step=paired" &&
+            $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&
+            $9=="phy=10" && $10=="err=0" && $11~/^reg=[0-9a-f]+$/ && $12~/^value=[0-9a-f]+$/ &&
+            $13~/^writes=[1-9][0-9]*$/ && $14=="repeater=0" && $15=="xhc=25" &&
+            $16=="result=15" && $17~/^completions=2[23]$/ && $18=="halted=1" &&
+            $19=="mbps=480" && $20~/^config=[1-9][0-9]*$/ && substr($20,8)+0<=255 &&
+            $21=="hid=1" && $22~/^inputs=[1-8]$/ && $23=="input_err=0" && $24=="unresolved=0" &&
+            $25~/^kbd_reports=[0-9]+$/ && $26~/^mouse_reports=[0-9]+$/ &&
+            $27~/^ss_mbps=(5000|10000)$/ {ok=1}
+        END {if (NR!=1 || !ok) exit 1}' || stop 'No confirmed companion HID. Read status.'
+    printf '%s\n' "$line"
+    exit 0
+fi
 printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
     NR==1 && NF==20 && $1=="host=hub" && $2==("gen=" g) && $3=="step=hub" &&
         $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&

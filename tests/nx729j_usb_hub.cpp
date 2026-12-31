@@ -44,7 +44,7 @@ struct Bus : WireIo {
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
     unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
     bool cable=true, running=false, active=false, usb3;
-    bool addressedBos=false;
+    bool addressedBos=false,afterSuper=false,pairedSlots=false;
     Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2, unsigned ticket=1)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
         grant.generation=ticket;
@@ -109,7 +109,7 @@ struct Bus : WireIo {
         mem.trb(e,a,b,c,d);
     }
     void checkLayout() {
-        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==1);
+        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==(pairedSlots?5u:1u));
         assert(reg(op+0x18)==0x90003001 && !reg(op+0x1c));
         assert(reg(ir+8)==1 && reg(ir+16)==0x90000900 && reg(ir+24)==0x90004000);
         assert(!reg(ir) && !reg(ir+20) && !reg(ir+28));
@@ -123,7 +123,7 @@ struct Bus : WireIo {
     }
     void commandEvent() {
         assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:addressedBos?9u:7u));
-        const unsigned off=0x3000+16*(bells>3?3:bells-1);
+        const unsigned off=(afterSuper?0x3030:0x3000)+16*(bells>3?3:bells-1);
         const unsigned cmd=mem.get(off+12);
         const unsigned type=(cmd>>10)&63;
         assert((cmd&1) && !mem.get(off+4) && !mem.get(off+8));
@@ -134,7 +134,7 @@ struct Bus : WireIo {
             assert(mem.get(off)==0x90001000 && !mem.get(inCtx) && mem.get(inCtx+4)==3);
             const unsigned slot=inCtx+stride, ep=slot+stride;
             assert(mem.get(slot)==((1u<<27)|(speed<<20)) && mem.get(slot+4)==(root<<16));
-            assert(mem.get(ep+4)==((usb3?512u:64u)<<16|38) && mem.get(ep+8)==0x90005001);
+            assert(mem.get(ep+4)==((usb3?512u:64u)<<16|38) && mem.get(ep+8)==(afterSuper?0x900050f1u:0x90005001u));
             assert(!mem.get(ep+12) && mem.get(ep+16)==8);
             mem.put(outCtx,mem.get(slot)); mem.put(outCtx+4,mem.get(slot+4));
             mem.put(outCtx+12,fault==wrongState?1:0x10000001);
@@ -178,7 +178,7 @@ struct Bus : WireIo {
         assert(bells>=4 && bells<=6 && active);
         const bool multi=fault==multiTT || fault==badAlternate;
         const unsigned total=usb3?31:multi?41:25;
-        const unsigned off=0x5000+48*(bells-4), n=bells==4?18: bells==5?9:total;
+        const unsigned off=(afterSuper?0x50f0:0x5000)+48*(bells-4), n=bells==4?18: bells==5?9:total;
         assert(mem.get(off)==(bells==4?0x01000680u:0x02000680u) && mem.get(off+4)==n<<16);
         assert(mem.get(off+8)==8 && mem.get(off+12)==0x30841);
         assert(mem.get(off+16)==0x90006000 && !mem.get(off+20) && mem.get(off+24)==n);
@@ -220,7 +220,7 @@ struct Bus : WireIo {
         if (fault==wrongPacket) data[0x6007]=usb3?64:9;
         if (fault==badLength) data[0x6000]=8;
         if (fault==noConfig) data[0x6011]=0;
-        push(fault==badPointer?0x90020000:0x90005020,0,((fault==shortData?13u:1u)<<24) |
+        push(fault==badPointer?0x90020000:0x90000000+off+32,0,((fault==shortData?13u:1u)<<24) |
              unsigned(fault==residual),0x01008001|((fault==wrongEp?2:1)<<16)|(fault==eventData?4:0));
     }
     bool store32(unsigned off,uint32_t v) {
@@ -850,7 +850,7 @@ struct Dock : Bus {
         const unsigned type=(ctrl>>10)&63, id=endpt*2+1;
         const unsigned input=0x1000+stride, inputEp=input+stride*id, output=0x2000+id*stride;
         assert(!mem.get(nextCmd+4) && !mem.get(nextCmd+8) && ctrl>>24==1 && (ctrl&1));
-        if (nextCmd==0x3030) {
+        if (nextCmd==(afterSuper?0x3060u:0x3030u)) {
             assert(type==12 && !(ctrl&512) && !devConfig && checked && active && !sets);
             assert(mem.get(nextCmd)==0x90001000 && !mem.get(0x1000) &&
                    mem.get(0x1004)==(1u|(1u<<id)));
@@ -927,7 +927,7 @@ struct Dock : Bus {
             if (defect==Defect::FinalPower && snapshots==2) data[0x6000]=0;
             break;
         case 0x30900:
-            assert(!n && !devConfig && !sets++ && nextCmd==0x3040);
+            assert(!n && !devConfig && !sets++ && nextCmd==(afterSuper?0x3070u:0x3040u));
             devConfig=3;
             if (defect==Defect::Unplugged) cable=false;
             break;

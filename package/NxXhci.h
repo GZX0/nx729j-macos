@@ -157,7 +157,7 @@ struct Area {
         trb(control+16*(ringSize-1),iova(control),0,0,(6u<<10)|3);
     }
     // No TT. Negotiate the real port speed before preparing EP0.
-    void address(const Caps &c, unsigned port, unsigned speed) {
+    void address(const Caps &c, unsigned port, unsigned speed,bool afterBos=false) {
         const unsigned slot=inCtx+c.stride, ep=slot+c.stride;
         put(inCtx+4,3);
         put(slot,(1u<<27)|(speed<<20));
@@ -165,7 +165,9 @@ struct Area {
         // For a directly attached LS/FS function start at 8 bytes and
         // evaluate EP0 after the first eight descriptor bytes (USB 2 §9.6.1).
         put(ep+4,((speed<=2?8u:speed==3?64u:512u)<<16)|(4u<<3)|(3u<<1));
-        put(ep+8,iova(control)|1);
+        // The SS companion consumed five complete GET_DESCRIPTOR TDs.
+        // An old status event must never complete the new EP0 transfer.
+        put(ep+8,iova(afterBos ? setup(5) : control)|1);
         put(ep+16,8);
     }
     bool addressed(const Caps &c, unsigned port, unsigned speed) const {
@@ -247,10 +249,10 @@ struct Area {
     // EP0 packet and gets its own three TRBs. A late completion for the
     // preceding transfer must not match this status stage.
     static unsigned setup(unsigned index) { return control+48*index; }
-    bool request(unsigned index,unsigned bytes) {
+    bool request(unsigned index,unsigned bytes,bool afterBos=false) {
         if (index>2 || (index==0 ? bytes!=18 : index==1 ? bytes!=9 :
             (bytes!=25 && bytes!=31 && bytes!=HubConfig::maxBytes))) return false;
-        const unsigned off=setup(index);
+        const unsigned off=setup((afterBos?5:0)+index);
         for (unsigned i=0;i<HubConfig::maxBytes;++i) p[buffer+i]=0;
         // Leave setup C clear until both following stages are visible.
         trb(off,index?0x02000680:0x01000680,bytes<<16,8,(2u<<10)|(3u<<16)|64);

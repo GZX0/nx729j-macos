@@ -43,7 +43,7 @@ class Manifest(unittest.TestCase):
                        "nxsample_query", "nxsample", "_nx_trial_submit", "_nx_trial_text",
                        "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
-                       "nxss_check", "nxss_start", "_nx_ss_check_submit", "_nx_ss_submit", "_nx_ss_input",
+                       "nxss_hid", "_nx_ss_hid_submit", "nxss_check", "nxss_start", "_nx_ss_check_submit", "_nx_ss_submit", "_nx_ss_input",
                        "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",
                        "nxscreen_hid_check", "nxscreen_hid_start", "_nx_screen_hid_input",
                        "_nx_screen_check_submit", "_nx_screen_hid_submit",

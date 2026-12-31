@@ -94,7 +94,7 @@ struct InputHub : upstream::Dock {
         assert(active && running && sets==1 && !releases && classReads==1 && snapshots==1);
         assert(settled>=settle*2000);
         assert(devConfig==3 && reg(ir+24)==iova(events+16*event));
-        assert(nextCmd==commands+4*16 && offset>=control && offset<control+4096 && !(offset&15));
+        assert(nextCmd==commands+(afterSuper?7:4)*16 && offset>=control && offset<control+4096 && !(offset&15));
         children.command.init(commands,256,(nextCmd-commands)/16);
         children.slot[1].ep0.init(control,256,(offset-control)/16);
         children.produced=children.consumed=event;
@@ -223,8 +223,8 @@ struct Handset : InputHub {
         return 1;
     }
     unsigned maps=0,reads=0,checks=0,revoke=0,cut=0,clockBase=100;
-    Handset(bool source,unsigned flip,bool pinC=false,bool monitor=false)
-        :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None,monitor?9:1) {
+    Handset(bool source,unsigned flip,bool pinC=false,bool monitor=false,unsigned ticket=1)
+        :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None,monitor?9:ticket) {
         before.pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,0,0,false};
         before.alt.listening=true;
         if (pinC) {
@@ -359,6 +359,116 @@ struct Handset : InputHub {
         assert(!nread && !nwrite && !bells && !handoff && !sets && !children.interrupts);
     }
 };
+// The two sides share an insertion, xHC, command ring and ERDP. The
+// SS half accepts no SET_CONFIGURATION. Only the HS side has a TT.
+struct Dual : Handset {
+    enum Fault { None, Disconnect, SsChange, SsLate, SsOvercurrent, Missing, WrongSlot,
+                 LateTd, LateCommand, Weak, NoSsPower, NotHub, Unplug, Obsolete, ChangeAtExit, LostClock };
+    Fault issue=None;
+    unsigned checks3=0,ssCalls=0;
+    bool qualified=false;
+    Dual(unsigned id,unsigned flipped,Fault f=None):Handset(false,flipped,false,false,8),issue(f) {
+        before.port.trace.cci=0x20000000;
+        before.port.events.capGen=2;
+        before.port.events.lastGen=6;
+        before.port.contract={8,0x1304b12c,2};
+        after=before;
+        assert(nx_pipe::contact(before,pins,after,nowMs()));
+        usb3=addressedBos=true; speed=id; root=2;
+        selected=port2; companion=port1;
+        reg(selected)=0x20203|(id<<10);
+        reg(companion)=issue==Missing?0x200:0x202e1;
+        if (issue==Obsolete) before.pan.notices=1;
+        if (issue==ChangeAtExit) after.port.contract.bc=1;
+    }
+    bool qmpHeld(uint64_t g,const nx_qmp::Route &r,Link link) {
+        assert(g==8 && !locked && r==nx_qmp::Route{} && link==Link::Usb3);
+        ++checks3;
+        return !(issue==LostClock && resets);
+    }
+    bool readPhysical(uint64_t pa,uint32_t &v) {
+        if (pa==0xa60c14c) {v=2; return true;}
+        if (pa==0xa6f8808) {v=4; return true;}
+        if (pa==0xa60c2c0) {v=0; return true;}
+        return Handset::readPhysical(pa,v);
+    }
+    bool writeHost(uint64_t pa,uint32_t v) {
+        const unsigned off=unsigned(pa-0xa600000);
+        if (issue==LostClock && resets) assert(off==op && !v);
+        if (!afterSuper) {
+            order.observe(off,v,barriers,5);
+            if (off==op && v) return startController();
+            const bool ok=upstream::Bus::store32(off,v);
+            ssCalls=bells;
+            if (issue==NoSsPower && off==db+4 && bells>=5 && bells<=6) data[buffer+7]=0x80;
+            if (issue==NotHub && off==db+4 && bells==4) { data[buffer+4]=8;fault=upstream::notHub; }
+            if (off==db && bells==9 && issue==LateCommand)
+                mem.put(events+16*(event-1),iova(commands+16));
+            if (off==ir+28 && bells==9) {
+                assert(!active && !sets && reg(ir+24)==iova(events+event*16));
+                assert(event==11 && !resets && reg(port2)==(0x203|(speed<<10)));
+                for (unsigned i=0;i<256;++i) assert(!data[buffer+i]);
+                qualified=true;
+                afterSuper=true; usb3=addressedBos=false; root=1; speed=3;
+                selected=port1; companion=port2;
+                bells=1; // the common NOOP isn't repeated
+                nextCmd=0x3060; offset=0x5180;
+                if (issue==Disconnect) reg(port2)&=~1u;
+                if (issue==SsChange) reg(port2)|=1u<<17;
+                if (issue==SsOvercurrent) reg(port2)|=8;
+                if (issue==WrongSlot) fault=upstream::badSlot;
+            }
+            return ok;
+        }
+        assert(qualified && off!=port2);
+        if (off==db && bells==1) {
+            // Previous SS context may not leak into the HS Address Device.
+            for (unsigned i=0;i<32*stride;i+=4) assert(!mem.get(outCtx+i));
+        }
+        const bool ok=Handset::writeHost(pa,v);
+        if (off==db+4 && bells==4 && issue==LateTd) mem.put(events+16*(event-1),iova(control+32));
+        if (off==db+4 && issue==Weak && bells>=5 && bells<=6) data[buffer+7]=0x80;
+        if (issue==SsLate && sets) reg(port2)|=1u<<17;
+        if (issue==Unplug && handoff && children.interrupts) reg(port2)=0x200;
+        return ok;
+    }
+    void exercise(unsigned id) {
+        Worker worker{*this}; worker.baseMs=clockBase;
+        BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,
+                        Link::Usb3,Wiring::InheritedPipe);
+        reports.clear();
+        assert(!board.runHid(worker,false).touched);
+        const auto r=board.runCompanionHid(worker);
+        assert(!running && !locked && !board.runCompanionHid(worker).touched);
+        if (issue==Obsolete) {
+            assert(!r.touched && !nwrite && !checks3);
+            return;
+        }
+        assert(r.touched && r.halted && checks3 && maps==2);
+        if (issue!=None) {
+            assert(!r.linkMbps && !r.companionMbps && r.result!=Result::Hub);
+            if (issue==Disconnect || issue==SsChange || issue==SsOvercurrent || issue==Missing ||
+                issue==LateCommand || issue==NoSsPower || issue==NotHub)
+                assert(!resets && !sets && !handoff);
+            if (issue==LateTd || issue==WrongSlot) assert(r.result==Result::Unexpected);
+            if (issue==SsLate || issue==Unplug) assert(r.configurationUnresolved);
+            if (issue==ChangeAtExit) assert(disabled && !r.configurationUnresolved);
+            return;
+        }
+        assert(r.result==Result::Hub && r.companionMbps==mbps(id) && r.linkMbps==480 &&
+               !r.configurationUnresolved && r.inputs==2 && !r.inputError && r.config.number==3);
+        assert(qualified && ssCalls==9 && sets==1 && releases==1 && resets==1 && handoff && disabled);
+        assert(r.completions==22 && unsigned(r.step)==25);
+        assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+        assert(children.consumed==children.produced && children.closes==2);
+        order.finish(children.consumed);
+    }
+};
+static void dualDock() {
+    for (unsigned speed:{4u,5u}) for (unsigned flip:{0u,1u})
+        for (unsigned issue=0;issue<=Dual::LostClock;++issue)
+            Dual(speed,flip,Dual::Fault(issue)).exercise(speed);
+}
 static void streamedInput() {
     for (unsigned flip=0;flip<=1;++flip) for (unsigned mode=0;mode<4;++mode) {
         Handset b(false,flip,true,true);
@@ -794,6 +904,7 @@ static void rejected() {
 int main() {
     IOService provider;
     nx_usb_hid_ready(&provider);
+    dualDock();
     for (auto stride:{32u,64u}) {
         for (unsigned speed=3;speed<=5;++speed) {
             AddressOnly(upstream::ok,speed,false,stride).check();

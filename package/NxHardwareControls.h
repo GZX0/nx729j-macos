@@ -503,10 +503,12 @@ static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_AR
   if (req->newptr && req->newlen!=sizeof value) return EINVAL;
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
-  if (value<2 || (arg2!=0 && arg2!=1)) return EINVAL;
+  if (value<2 || (arg2!=0 && arg2!=1 && arg2!=2)) return EINVAL;
   if (!nx_ss_check_submit || !nx_ss_submit || !nx_host_audit_text ||
       !nx_host_text) return ENOTSUP;
-  const int rc=arg2==0 ? nx_ss_check_submit((unsigned)value) : nx_ss_submit((unsigned)value);
+  if (arg2==2 && (!nx_ss_hid_submit || !nx_hid_diag_text)) return ENOTSUP;
+  const int rc=arg2==2 ? nx_ss_hid_submit((unsigned)value) :
+               arg2==0 ? nx_ss_check_submit((unsigned)value) : nx_ss_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
 static int nx_ss_check_action SYSCTL_HANDLER_ARGS {
@@ -517,6 +519,13 @@ static int nx_ss_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_ss_request(oidp,arg1,1,req);
 }
+static int nx_ss_hid_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,2,req);
+}
+static const char d_nx_ss_hid[] BDE_DC = "NX729J SuperSpeed hub BOS and short USB2 companion keyboard or mouse test";
+SYSCTL_PROC(_kern, OID_AUTO, nxss_hid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2,
+            nx_ss_hid_action, "I", d_nx_ss_hid);
 static const char d_nx_ss_check[] BDE_DC = "NX729J check an inherited USB-only PIPE on a powered dock";
 static const char d_nx_ss[] BDE_DC = "NX729J one SuperSpeed hub descriptor probe after the PIPE check";
 SYSCTL_PROC(_kern, OID_AUTO, nxss_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

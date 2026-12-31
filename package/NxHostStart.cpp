@@ -51,7 +51,7 @@ struct Summary {
     unsigned misc, status, indications, inputs, inputError;
     unsigned keyboardReports, mouseReports;
     xhci::InputTrace trace;
-    unsigned elapsed, directKbps;
+    unsigned elapsed, directKbps, companionMbps;
     bool hid, unresolved, observed, checked, dedicated;
     nx_display_usb::Link link;
     bool super, qualified;
@@ -654,10 +654,11 @@ public:
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
                               super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
-        if (hidTrial) probe.onInput(heartbeat);
+        if (hidTrial && !super) probe.onInput(heartbeat);
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
-        const auto r=dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
+        const auto r=super && hidTrial ? probe.runCompanionHid(*this) :
+            dataOnly ? probe.runDataHid(*this) : pinC ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
         if (hidTrial) sink.revoke(gen);
         report.trace=r.trace;
@@ -680,9 +681,16 @@ public:
             report.config=r.directConfig;
             return Enumerated;
         }
-        if (r.result!=xhci::Result::Hub || !r.config.number ||
-            (super ? ((r.linkMbps!=5000 && r.linkMbps!=10000) || r.linkMbps>maxMbps || !pipeHeld()) :
-                     r.linkMbps!=480)) return Stopped;
+        if (r.result!=xhci::Result::Hub || !r.config.number) return Stopped;
+        if (super) {
+            const auto rate=hidTrial?r.companionMbps:r.linkMbps;
+            if ((rate!=5000 && rate!=10000) || rate>maxMbps || !pipeHeld()) return Stopped;
+            if (hidTrial) {
+                if (r.linkMbps!=480 || r.inputError || r.inputs>8 || r.trace.issued) return Stopped;
+                report.companionMbps=rate;
+                report.step="paired";
+            }
+        } else if (r.linkMbps!=480 || r.companionMbps) return Stopped;
         report.mbps=r.linkMbps;
         report.config=r.config.number;
         return Enumerated;
@@ -743,7 +751,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
     const bool auxOnly=display>=4 && display<=7,auxDrive=display>=5 && display<=7;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
-    if (display>7 || (dataOnly && !hid) || (super && hid) || (auxOnly && (!audit || hid))) return -EINVAL;
+    if (display>7 || (dataOnly && !hid) || (auxOnly && (!audit || hid))) return -EINVAL;
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
@@ -811,7 +819,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         drop();
         return -EAGAIN;
     }
-    const bool qualified=screen ? qualifiedDisplay && auditHistory.display :
+    const bool qualified=super ? auditHistory.qualified && !auditHistory.display :
+                        screen ? qualifiedDisplay && auditHistory.display :
                                   auditPassed && !auditHistory.display;
     if (hid && !audit && (!qualified || !auditHistory.generation || requested ||
         gen-1!=auditHistory.generation || token-1!=auditHistory.pair ||
@@ -884,6 +893,7 @@ extern "C" int nx_screen_check_submit(unsigned gen) { return nxHostQueue(gen,tru
 extern "C" int nx_screen_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true,1); }
 extern "C" int nx_ss_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,3);}
 extern "C" int nx_ss_submit(unsigned gen) {return nxHostQueue(gen,false,false,3);}
+extern "C" int nx_ss_hid_submit(unsigned gen) {return nxHostQueue(gen,false,true,3);}
 extern "C" int nx_aux_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,4);}
 extern "C" int nx_aux_submit(unsigned gen) {return nxHostQueue(gen,true,false,5);}
 extern "C" int nx_chart_submit(unsigned gen) {return nxHostQueue(gen,true,false,7);}
@@ -1001,5 +1011,7 @@ extern "C" int nx_host_text(char *out,size_t n) {
     const int extra=snprintf(out+size,n-size_t(size)," hid=1 inputs=%u input_err=%u unresolved=%u "
                              "kbd_reports=%u mouse_reports=%u",r.inputs,r.inputError,unsigned(r.unresolved),
                              r.keyboardReports,r.mouseReports);
-    return extra<0 ? extra : size+extra;
+    if (extra<0 || !r.super || size_t(size+extra)>=n) return extra<0 ? extra : size+extra;
+    const auto paired=snprintf(out+size+extra,n-size_t(size+extra)," ss_mbps=%u",r.companionMbps);
+    return paired<0 ? paired : size+extra+paired;
 }

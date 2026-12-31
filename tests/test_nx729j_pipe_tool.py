@@ -21,11 +21,12 @@ test_sh() {
 }
 test_sysctl() {
     case "$*" in
-        "-n kern.nxss_check"|"-n kern.nxss_start") echo 0 ;;
+        "-n kern.nxss_check"|"-n kern.nxss_start"|"-n kern.nxss_hid") echo 0 ;;
         "-n kern.nxhost_audit") cat audit ;;
         "-n kern.nxhost") cat result ;;
         "-w kern.nxss_check=9") echo check >> actions ;;
         "-w kern.nxss_start=10") echo start >> actions ;;
+        "-w kern.nxss_hid=10") echo paired >> actions ;;
         *) echo unexpected >> actions; exit 83 ;;
     esac
 }
@@ -54,7 +55,7 @@ class Pipe(unittest.TestCase):
             p = subprocess.run([SH, NAME, action], text=True, capture_output=True, timeout=25,
                                cwd=td, env=dict(os.environ, trust=trust))
             self.assertEqual((Path(td)/"actions").read_text().splitlines(),
-                             ["measure", "check", "measure", "start"][:calls], p.stderr)
+                             ["measure", "check", "measure", "paired" if action=="hid" else "start"][:calls], p.stderr)
             self.assertNotIn("private", p.stdout+p.stderr)
             self.assertEqual(p.returncode==0, success, p.stderr)
             if success:
@@ -64,6 +65,20 @@ class Pipe(unittest.TestCase):
         self.simulate(action="audit", calls=2, success=True)
         for speed in ("5000", "10000"):
             self.simulate(success=True, result=RESULT.replace("5000", speed))
+
+    def test_companion_hid(self):
+        dual = (RESULT.replace("step=hub", "step=paired").replace("xhc=12", "xhc=25")
+                .replace("completions=9", "completions=22").replace("mbps=5000", "mbps=480")
+                + " hid=1 inputs=2 input_err=0 unresolved=0 kbd_reports=0 mouse_reports=2 ss_mbps=10000")
+        self.simulate(action="hid", result=dual, success=True)
+        self.simulate(action="hid", result=dual.replace("22 ", "23 ").replace("10000", "5000"), success=True)
+        self.simulate(action="hid", result=RESULT)
+        self.simulate(action="probe", result=dual)
+        self.simulate(action="hid", second=SECOND.replace("402b", "406b"), calls=3)
+        for old,new in (("step=paired","step=hub"), ("inputs=2","inputs=0"), ("ss_mbps=10000","ss_mbps=480"),
+                        ("unresolved=0","unresolved=1"), ("mbps=480","mbps=5000"), ("xhc=25","xhc=12"),
+                        ("completions=22","completions=7"), ("input_err=0","input_err=2"), ("halted=1","halted=0")):
+            self.simulate(action="hid", result=dual.replace(old,new))
 
     def test_untrusted_and_bad_source(self):
         self.simulate(trust="0:775", calls=0)
