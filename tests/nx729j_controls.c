@@ -52,6 +52,15 @@ static int (*nx_panel_delta)(int);
 static int (*nx_panel_status)(char *, unsigned);
 static int (*nx_port_status)(char *, unsigned);
 static int (*nx_tsens_status)(char *, unsigned);
+static int (*nx_epss_status)(char *, unsigned);
+static int epssResult=7;
+static unsigned epssCalls;
+static int epss(char *s,unsigned cap) {
+    assert(!uid && cap==416);
+    ++epssCalls;
+    memcpy(s,"epss=ok",8);
+    return epssResult;
+}
 static int (*nx_fan_status)(char *, unsigned);
 static int (*nx_adsp_status)(char *, unsigned);
 static int (*nx_game_status)(char *, unsigned);
@@ -324,6 +333,31 @@ static void checkHostAudit(void) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    {
+        assert(!run(nxepss_sample,&read) && run(nxepss,&read)==ENOENT);
+        assert(run(nxepss_sample,&write)==ENOTSUP);
+        nx_epss_status=epss;
+        uid=501;
+        assert(run(nxepss_sample,&write)==EPERM && run(nxepss,&write)==EPERM);
+        uid=0; value=2;
+        assert(run(nxepss_sample,&write)==EINVAL);
+        value=1; write.copy_error=EFAULT;
+        assert(run(nxepss_sample,&write)==EFAULT);
+        write.copy_error=0; nx_hw_busy=1;
+        assert(run(nxepss_sample,&write)==EBUSY && run(nxepss,&read)==EBUSY && !epssCalls);
+        nx_hw_busy=0; ticks=1000000;
+        assert(!run(nxepss_sample,&write) && epssCalls==1);
+        ticks=23500000;
+        assert(!run(nxepss,&read) && !strcmp(output,"gen=1 age_ms=22 epss=ok") && !nx_hw_generation);
+        ticks=0;
+        assert(run(nxepss,&read)==EIO);
+        epssResult=-EBUSY;
+        assert(run(nxepss_sample,&write)==EBUSY && run(nxepss,&read)==ENOENT && epssCalls==2);
+        epssResult=416;
+        assert(run(nxepss_sample,&write)==EIO && run(nxepss,&read)==ENOENT && !nx_hw_busy);
+        nx_epss_generation=UINT64_MAX;
+        assert(run(nxepss_sample,&write)==EOVERFLOW && epssCalls==3 && !nx_hw_generation);
+    }
     assert(!run(nxhost_start,&read) && run(nxhost,&read)==ENOTSUP);
     assert(run(nxhost_start,&write)==EINVAL);
     value=3; assert(run(nxhost_start,&write)==ENOTSUP);

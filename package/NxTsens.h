@@ -5,6 +5,7 @@
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
 #include "NxGameSwitch.h"
+#include "NxEpss.h"
 #include "NxAccessoryPads.h"
 #include "NxDpSwitch.h"
 #ifdef KERNEL
@@ -47,14 +48,17 @@ struct Region {
     Region(const Region &) = delete;
     Region &operator=(const Region &) = delete;
     ~Region() { if (mapping) mapping->release(); }
-    bool open(uint64_t pa) {
-        // All offsets fit the first 0x100 bytes of the smaller vendor
-        // windows. IOKit handles the physical offset within a 16 KiB page.
-        IODeviceMemory *mem = IODeviceMemory::withRange(pa, 0x100);
+    bool open(uint64_t pa,unsigned bytes=0x100) {
+        // TSENS and pad windows use 0x100 bytes. The three EPSS windows
+        // extend to the last possible per-CPU request. IOKit preserves
+        // the offset within a 16 KiB page.
+        if (bytes!=0x100 && (bytes!=nx_epss::span || pa<nx_epss::start ||
+            pa>nx_epss::start+0x2000 || (pa&0xfff))) return false;
+        IODeviceMemory *mem = IODeviceMemory::withRange(pa, bytes);
         if (!mem) return false;
         mapping = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
         mem->release();
-        if (!mapping || mapping->getLength() < 0x100) return false;
+        if (!mapping || mapping->getLength() < bytes) return false;
         base = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
         return base && !(reinterpret_cast<uintptr_t>(base) & 3u);
     }
@@ -330,6 +334,51 @@ static int monitorStatus(char *text,unsigned size,Observer observe) {
 // The static boot profile is checked before mapping any SPMI windows.
 extern "C" bool nx_ac_profile(void) { return nx_tsens::passiveProfile(); }
 extern "C" bool nx_ac_awake(void) { return !native_thermal_info[0] && !readSleeping(); }
+
+// Same NX-only profile as the TSENS reader, including cpufreq=0.
+// A control write requests one snapshot, never an OPP or CPU mask.
+extern "C" int nx_epss_status(char *text,unsigned size) {
+    if (!text || size<2) return -EINVAL;
+    *text=0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    nx_epss::Domain cpu[3]{};
+    nx_tsens::Snapshot heat;
+    for (unsigned c=0;c<3;++c) {
+        if (!nx_ac_awake()) return -EBUSY;
+        heat.sample<nx_tsens::Region>(c);
+        if (!nx_ac_awake()) return -EBUSY;
+        if (heat.valid[c]!=nx_tsens::wanted[c]) return -EIO;
+    }
+    unsigned captured=0;
+    for (unsigned d=0;d<3;++d) {
+        if (!nx_ac_awake()) return -EBUSY;
+        nx_tsens::Region r;
+        if (!r.open(nx_epss::start+0x1000u*d,nx_epss::span)) continue;
+        bool lost=false;
+        cpu[d]=nx_epss::inspect(d,[&](unsigned offset,uint32_t &value) {
+            if (!nx_ac_awake()) {lost=true;return false;}
+            value=r.read(offset);
+            return true;
+        });
+        if (lost || !nx_ac_awake()) return -EBUSY;
+        if (cpu[d].status!=nx_epss::Missing) captured|=1u<<d;
+    }
+    if (!nx_ac_awake()) return -EBUSY;
+    if (!captured) return -EIO;
+    int n=snprintf(text,size,"epss=%s cpu_dc=%d/%d/%d alarm=%x/%x/%x writes=0",
+        captured==7?"complete":"partial",int(heat.hottest[0]),int(heat.hottest[1]),
+        int(heat.hottest[2]),heat.alarm[0],heat.alarm[1],heat.alarm[2]);
+    if (n<=0 || unsigned(n)>=size) {*text=0;return -EOVERFLOW;}
+    for (unsigned d=0;d<3;++d) {
+        const auto &x=cpu[d];
+        const auto left=size-unsigned(n);
+        const int extra=snprintf(text+n,left," d%u=%s levels=%u top_khz=%u voters=%u req_khz=%u/%u lmh_khz=%u/%u",
+            d,x.name(),x.levels,x.max,x.requests,x.lo,x.hi,x.first,x.last);
+        if (extra<=0 || unsigned(extra)>=left) {*text=0;return -EOVERFLOW;}
+        n+=extra;
+    }
+    return n;
+}
 
 extern "C" int nx_adc_status(char *text,unsigned size) {
 #ifdef KERNEL

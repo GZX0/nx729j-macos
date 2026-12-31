@@ -75,6 +75,60 @@ SYSCTL_PROC(_kern, OID_AUTO, nxusbrails_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFL
 SYSCTL_PROC(_kern, OID_AUTO, nxusbrails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_rails_snapshot, "A", d_nx_rails_cache);
 
+// Keep the original nxprobe numbering / nxcache age ABI. Never return
+// the previous EPSS reading as the result of a failed measurement.
+static char nx_epss_cache[416];
+static uint64_t nx_epss_generation, nx_epss_started;
+static int nx_epss_sample SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int error=sysctl_handle_int(oidp,&value,0,req);
+  if (error || !req->newptr) return error;
+  if (value!=1) return EINVAL;
+  if (!nx_epss_status) return ENOTSUP;
+  if (__atomic_exchange_n(&nx_hw_busy,1u,__ATOMIC_ACQUIRE)) return EBUSY;
+  nx_epss_cache[0]=0;
+  int rc=EOVERFLOW;
+  if (nx_epss_generation!=UINT64_MAX) {
+    ++nx_epss_generation;
+    nx_epss_started=mach_continuous_time();
+    const int n=nx_epss_status(nx_epss_cache,sizeof nx_epss_cache);
+    const int ok=n>0 && (size_t)n<sizeof nx_epss_cache && !nx_epss_cache[n];
+    if (!ok) nx_epss_cache[0]=0;
+    rc=ok ? 0 : n==-EBUSY || n==-ENOTSUP || n==-EINVAL || n==-EOVERFLOW ? -n : EIO;
+  }
+  __atomic_store_n(&nx_hw_busy,0u,__ATOMIC_RELEASE);
+  return rc;
+}
+static int nx_epss_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (__atomic_exchange_n(&nx_hw_busy,1u,__ATOMIC_ACQUIRE)) return EBUSY;
+  const uint64_t now=mach_continuous_time(),start=nx_epss_started,generation=nx_epss_generation;
+  char body[sizeof nx_epss_cache];
+  const size_t bytes=strlcpy(body,nx_epss_cache,sizeof body);
+  __atomic_store_n(&nx_hw_busy,0u,__ATOMIC_RELEASE);
+  if (!bytes || bytes>=sizeof body) return ENOENT;
+  if (now<start) return EIO;
+  uint64_t ns=0;
+  absolutetime_to_nanoseconds(now-start,&ns);
+  char text[NX_REPORT_SIZE];
+  static const char format[] BDE_DC="gen=%llu age_ms=%llu %s";
+  const int n=snprintf(text,sizeof text,format,(unsigned long long)generation,
+                       (unsigned long long)(ns/1000000u),body);
+  if (n<=0 || (size_t)n>=sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req,text,(size_t)n+1);
+}
+static const char d_nx_epss_sample[] BDE_DC="NX729J sample EPSS and TSENS once, 1 only, no votes";
+static const char d_nx_epss_cache[] BDE_DC="NX729J three CPU domains, requested kHz and LMh feedback, zeros unavailable";
+SYSCTL_PROC(_kern, OID_AUTO, nxepss_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_epss_sample, "I", d_nx_epss_sample);
+SYSCTL_PROC(_kern, OID_AUTO, nxepss, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_epss_snapshot, "A", d_nx_epss_cache);
+
 // Independent of nxprobe. Writing 1 requests one measurement, never a
 // desired AC value. Do not hold the hardware lease across user copyout.
 static int nx_ac_action SYSCTL_HANDLER_ARGS {

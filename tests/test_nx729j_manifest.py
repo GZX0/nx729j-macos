@@ -28,7 +28,7 @@ class Manifest(unittest.TestCase):
                 continue
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
-        self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h", "NxBtCommand.c",
+        self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxPipe.h",
@@ -44,6 +44,8 @@ class Manifest(unittest.TestCase):
                        "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "_nx_usb_thermals",
+                       "nxepss_sample", "nxepss", "_nx_epss_status",
+                       "nxgamekeys", "_nx_game_keys", "_nx_game_enable", "_nx_game_tick",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",
                        "_nx_aux_check_submit", "_nx_aux_submit", "_nx_aux_text",
                        "nxdp_train", "nxdp_link", "_nx_rbr_submit", "_nx_rbr_text",

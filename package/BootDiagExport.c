@@ -1006,6 +1006,7 @@ extern int nx_panel_delta(int) __attribute__((weak_import));
 extern int nx_panel_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_port_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_tsens_status(char *, unsigned) __attribute__((weak_import));
+extern int nx_epss_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_fan_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_adsp_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_game_status(char *, unsigned) __attribute__((weak_import));
