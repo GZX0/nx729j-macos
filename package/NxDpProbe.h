@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // One port, one stable Pin C assignment, one serialized DPTX0 AUX probe.
 // SM8550 dispcc-sm8550.c, phy-qcom-qmp-combo.c (sm8550_usb3dpphy_cfg,
-// qmp_v4_dp_aux_init). GX/DSI, USB PIPE, DP link, pixel and VBUS are
-// never enabled here. Do not enter the tablet mux or DPU code paths.
+// qmp_v4_dp_aux_init). A distinct request may train the mainlink.
+// No user modes, GX/DSI, USB PIPE, VBUS or tablet mux programming.
 #pragma once
 #include "NxDpRoute.h"
-#include "NxDpAux.h"
+#include "NxDpTx.h"
 
 namespace nx_dp_aux {
 constexpr unsigned qmp=0x088e8000, phy=qmp+0x2a00, cc=0x0af00000;
@@ -29,11 +29,14 @@ struct Report {
     bool dirty=false, restored=false;
     Snapshot before{};
     Sink sink{};
+    LinkResult link{};
+    TxStatus tx{};
 };
 // Small reversible register journal. A completed probe owns only the
 // exact bits it changed. Never replay a saved register across a new owner.
 template<class Bus>
 class Probe {
+    friend class Rbr<Probe>;
     using Switch=nx_dp_switch::Switch;
     using Target=nx_dp_switch::Target;
     struct Change {unsigned pa,mask,old,set;};
@@ -43,7 +46,7 @@ class Probe {
     Switch pads{};
     Change changes[36]{};
     unsigned count=0;
-    bool isolation=false, opened=false, accessed=false, changedPads=false;
+    bool isolation=false, opened=false, accessed=false, changedPads=false, mainlink=false;
     bool bad(unsigned pa,unsigned word=UINT32_MAX) {
         if (!r.reg) {r.reg=pa; r.value=word;}
         return false;
@@ -80,7 +83,7 @@ class Probe {
     }
     // Check all six link branches, including PIXEL1. In particular do
     // not assert SW_RESET_PLL while any consumer still selects that PLL.
-    bool idle() {
+    bool baseIdle() {
         if (!bus.owned() || !match(cc+0x9000,mask,0x80000000) ||
             !match(cc+0x8000,1,0) || !match(cc+0x80a4,mask,1) ||
             !match(0x139008,0x18000,0x10000) || !match(0x15001c,0x18000,0x10000) ||
@@ -89,10 +92,20 @@ class Probe {
             !match(0x139060,mask,1) || !match(0x139064,mask,1) ||
             !match(0x139068,mask,r.before.parked?0x80000000u:1u) ||
             (!r.before.parked && !match(0x13906c,3,0))) return false;
-        for (unsigned off=0x8040;off<=0x8054;off+=4)
-            if (!match(cc+off,mask,0x80000000)) return false;
         // Only a pre-existing 19.2 MHz bi_tcxo root, no reparenting.
         return match(cc+0x81bc,1,0) && match(cc+0x81c0,0x371e,0);
+    }
+    bool idle() {
+        if (!baseIdle()) return false;
+        for (unsigned off=0x8040;off<=0x8054;off+=4) {
+            const bool on=mainlink && (off==0x8040 || off==0x8048);
+            if (!match(cc+off,mask,on?1u:0x80000000u)) return false;
+        }
+        if (!mainlink) return true;
+        return match(cc+0x8068,mask,0x80000000) && match(rbr::root,3,0) &&
+            match(rbr::root+4,0x371f,0x101) && match(rbr::link,3,1) &&
+            match(rbr::pll+0x1f8,1,1) && match(rbr::pll+0x1d0,3,3) &&
+            match(phy+0xe4,3,3) && match(phy+0x18,255,0x7d);
     }
     bool routing() {
         return match(qmp+8,1,1) && match(qmp+4,1,0) && match(qmp,3,2) &&
@@ -190,6 +203,8 @@ class Probe {
         return true;
     }
     bool restore() {
+        if (mainlink || (r.tx.phase!=TxStatus::None && r.tx.phase!=TxStatus::Inherited &&
+                         r.tx.phase!=TxStatus::Stopped)) return false;
         if (!r.writes) return true;
         if (!bus.owned() || !idle()) return false;
         const bool separated=isolate();
@@ -205,9 +220,10 @@ class Probe {
     }
 public:
     Probe(Bus &hw,Report &out):bus(hw),r(out) {}
-    bool run(const Target &assignment,unsigned pair,bool passive,const Snapshot &prior,Scratch &storage) {
+    bool run(const Target &assignment,unsigned pair,bool passive,const Snapshot &prior,Scratch &storage,
+             TxBank *bank=nullptr) {
         r={}; r.generation=assignment.generation; r.input=pair; target=assignment;
-        if (!pair || !inspect()) return false;
+        if (!pair || (passive && bank) || !inspect()) return false;
         if (passive) {r.stage=Report::Qualified;return true;}
         if (!prior.same(r.before)) return false;
         bool success=configure();
@@ -215,12 +231,18 @@ public:
             r.stage=Report::Receiver;
             accessed=true;
             Transfer<Probe> transfer{*this,r.sink,storage};
-            success=transfer.discover() && attached();
+            if (bank) {
+                Rbr<Probe> source(*this,*bank,r.tx);
+                Training<Probe,Rbr<Probe>> training(transfer,source,r.link);
+                success=transfer.discover([&](const ShengDpStatusSnapshot &s,const uint8_t *d) {
+                    return training.run(s,d,[](const ShengDpTiming &){return true;});
+                }) && attached();
+            } else success=transfer.discover() && attached();
         }
         const auto stopped=r.stage;
         r.stage=Report::Restoring;
         r.restored=restore();
-        r.dirty=r.writes && !r.restored;
+        r.dirty=r.writes && (!r.restored || r.link.pending);
         if (!success || !r.restored || !bus.current()) {
             if (r.restored) r.stage=stopped;
             r.sink.clearResult();

@@ -26,12 +26,20 @@ fake_sysctl() {
         "-w kern.nxhid_outlets=10") echo ports >> calls; : > started ;;
         "-w kern.nxaux_check=9") echo aux-check >> calls ;;
         "-w kern.nxaux_probe=10") echo aux-read >> calls; : > started ;;
+        "-w kern.nxdp_train=10") echo train >> calls; : > started; : > training ;;
+        "-n kern.nxdp_link")
+            stable=1; remote=1
+            if [ "$fault" = nolock ]; then stable=0; fi
+            if [ "$fault" = noreturn ]; then remote=0; fi
+            echo "rbr=trained gen=10 input=5 stage=10 phase=9 failed=0 khz=162000 width=1920 height=1080 hz=60 pll=00000001 common=00000003 phy=00000003 main=00000040 tps=4 swing=0 pre=0 cr=1 eq=1 status=017777 stable=$stable sent=9 sink_idle=$remote source_idle=1 branches=4" ;;
         "-n kern.nxaux")
             common="rail=2 page=000 reg=00000000 value=00000000 cold=1 parked=1 reverse=0 hw=10020000"
             if [ -f started ]; then
                 restore=1
                 if [ "$fault" = dirty ]; then restore=0; fi
-                echo "aux=read gen=10 input=5 step=dp-aux stage=12 $common writes=1518 restored=$restore frames=66 ok=66 defer=0 stat=00000008 err=0 edid=256 lanes=4 rate=810000 modes=2 width=1920 height=1080 hz=60 converter=0"
+                label=read; step=dp-aux
+                if [ -f training ] && [ "$fault" != oldread ]; then label=trained; step=dp-rbr; fi
+                echo "aux=$label gen=10 input=5 step=$step stage=12 $common writes=1518 restored=$restore frames=66 ok=66 defer=0 stat=00000008 err=0 edid=256 lanes=4 rate=810000 modes=2 width=1920 height=1080 hz=60 converter=0"
             elif [ "$fault" = blocked ]; then echo "aux=blocked gen=9 input=4"
             else
                 echo "aux=checked gen=9 input=4 step=dp-check stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
@@ -49,6 +57,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxaux_check kern.nxdp_train kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxaux_probe kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdpair_check kern.nxdpair_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
@@ -133,7 +142,7 @@ class DisplayHid(unittest.TestCase):
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
-                expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920"}
+                expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained"}
                 self.assertIn(expects.get(arg,"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -144,6 +153,14 @@ class DisplayHid(unittest.TestCase):
         for fault in ("voltage","contract","stale","changed"):
             self.simulate(fault,1,"measure aux-check measure",arg="probe-aux")
         self.simulate("expired",1,"",arg="probe-aux")
+
+    def test_training(self):
+        self.simulate("ok",0,"measure aux-check measure train",arg="train-link")
+        for fault in ("nolock","oldread","dirty","noreturn"):
+            self.simulate(fault,1,"measure aux-check measure train",arg="train-link")
+        for fault in ("voltage","contract","stale","changed"):
+            self.simulate(fault,1,"measure aux-check measure",arg="train-link")
+        self.simulate("expired",1,"",arg="train-link")
 
     def test_refresh(self):
         self.simulate("ok",0,"measure measure refresh",arg="refresh-pan")

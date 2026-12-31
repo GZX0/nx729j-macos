@@ -243,7 +243,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 16 ? nx_aux_text :
+  int (*snapshot)(char *, size_t) = arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
                                      arg2 == 15 ? nx_pan_refresh_text :
                                      arg2 == 14 ? nx_domains_text :
                                      arg2 == 13 ? nx_hid_watch_text :
@@ -452,6 +452,26 @@ SYSCTL_PROC(_kern, OID_AUTO, nxaux_probe, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
             nx_aux_action, "I", d_nx_aux);
 SYSCTL_PROC(_kern, OID_AUTO, nxaux, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 16,
             nx_connector_snapshot, "A", d_nx_aux_result);
+// The RBR action cannot be triggered through a discovery selector.
+static int nx_rbr_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<3) return EINVAL;
+  if (!nx_aux_check_submit || !nx_aux_text || !nx_rbr_submit || !nx_rbr_text) return ENOTSUP;
+  const int rc=nx_rbr_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_train[] BDE_DC = "NX729J one Pin C SST DPTX0 4-lane RBR link test without video or DMA";
+static const char d_nx_train_status[] BDE_DC = "NX729J DPTX0 link test and local and remote cleanup results";
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_train, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_rbr_action, "I", d_nx_train);
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 17,
+            nx_connector_snapshot, "A", d_nx_train_status);
 // Warm SuperSpeed only. No fallback to the separate USB2 path.
 static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)

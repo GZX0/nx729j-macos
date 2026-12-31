@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Explicit USB2 HID trial or independent DPTX0 AUX read on a powered monitor.
+# Explicit USB2 HID, DPTX0 AUX read or RBR test on a powered monitor.
+# train-link uses the four DP lanes. It reports synchronization only.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
@@ -13,7 +14,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux|train-link' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -23,6 +24,7 @@ refresh=0
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
+    train-link) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_train ;;
     check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
     test-pin-c|keep-pin-c|keep-pin-c-ports) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
     test-usb2|keep-usb2|keep-usb2-ports) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
@@ -192,7 +194,7 @@ aux_result() {
                         $27!="hz=0" || $28!="converter=0") exit 1
                     print; next
                 }
-                $4!="step=dp-aux" || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
+                $4!=(stage=="trained"?"step=dp-rbr":"step=dp-aux") || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
                 $15!="restored=1" || $16!~/^frames=[1-9][0-9]*$/ || $17!~/^ok=[1-9][0-9]*$/ ||
                 $18!~/^defer=[0-9]+$/ || substr($16,8)+0!=substr($17,4)+substr($18,7) ||
                 $19!="stat=00000008" || $21!~/^edid=(128|256|384|512)$/ ||
@@ -218,14 +220,34 @@ g=$1; p=$2; pd=$3
 if [ "$aux" != 0 ]; then
     checked=$(aux_result "$g" "$p" checked) || stop 'DPTX0 preflight did not pass.'
     printf '%s\n' "$checked"
-    [ "$aux" = probe-aux ] || exit 0
+    [ "$aux" != check-aux ] || exit 0
     second=$(measure) || stop 'Second display pair rejected.'
     set -- $second
     [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
         [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxaux)" = "$checked" ] ||
         stop 'Display changed after preflight.'
-    /usr/sbin/sysctl -w "kern.nxaux_probe=$1" >/dev/null || stop 'AUX request rejected.'
-    aux_result "$1" "$2" read || stop 'AUX read did not complete. Do not repeat.'
+    /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'
+    if [ "$aux" = train-link ]; then
+        aux_result "$1" "$2" trained || {
+            read_one kern.nxdp_link >&2 || :
+            stop 'Training or release incomplete. Do not repeat.'
+        }
+        row=$(read_one kern.nxdp_link) || stop 'No final training result.'
+        printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" '
+        NR!=1 || NF!=25 || $1!="rbr=trained" || $2!="gen=" g || $3!="input=" i ||
+        $4!="stage=10" || $5!="phase=9" || $6!="failed=0" || $7!="khz=162000" ||
+        $8!~/^width=[1-9][0-9]*$/ || $9!~/^height=[1-9][0-9]*$/ || $10!~/^hz=[1-9][0-9]*$/ ||
+        $11!~/^pll=[0-9a-f]+[13579bdf]$/ || $12!~/^common=[0-9a-f]+[37bf]$/ ||
+        $13!~/^phy=[0-9a-f]+[37bf]$/ || $14!~/^main=[0-9a-f]+$/ ||
+        $15!~/^tps=[234]$/ || $16!~/^swing=[0-3]$/ || $17!~/^pre=[0-3]$/ ||
+        $18!~/^cr=([1-9]|10)$/ || $19!~/^eq=[1-6]$/ || $20!~/^status=[0-9a-f][13579bdf][7f][7f][7f][7f]$/ ||
+        $21!="stable=1" || $22!~/^sent=[1-9][0-9]*$/ || $23!="sink_idle=1" ||
+        $24!="source_idle=1" || $25!="branches=4" {exit 1}
+        {print}
+        END {if (NR!=1) exit 1}' || stop 'Inconsistent training status.'
+    else
+        aux_result "$1" "$2" read || stop 'AUX read did not complete. Do not repeat.'
+    fi
     exit 0
 fi
 left=15

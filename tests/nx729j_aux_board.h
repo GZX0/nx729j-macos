@@ -8,13 +8,67 @@ constexpr unsigned branch=nx_dp_aux::clock;
 struct Board {
     AuxWire wire{};
     struct Cell {unsigned addr,value;};
-    Cell regs[112]{};
+    Cell regs[256]{};
     unsigned size=0, since=0, writes=0, n=0, stale=0, lost=0, dropped=0;
-    bool frozen=false, mismatch=false, cable=true;
+    bool frozen=false, mismatch=false, cable=true, tx=false, unowned=false;
+    unsigned faultTx=0, channelWrites=0, shutdowns=0, lastTx=0, firstTx=0;
+    void prepareLink() {
+        tx=wire.allowLink=true;
+        for (unsigned i=0x805c;i<=0x80a0;i+=4) word(cc+i)=0x80000000;
+        word(rbr::root)=0x80000000;
+        word(rbr::root+4)=1;
+        word(rbr::a+0x54)=21;
+        word(rbr::b+0x54)=21;
+        word(rbr::link+0x38)=228;
+    }
+    bool channel(unsigned pa,unsigned v) {
+        using namespace nx_dp_aux::rbr;
+        assert(tx && wire.allowLink && allowed(pa) && !unowned);
+        if (!firstTx) firstTx=writes;
+        lastTx=writes;
+        ++channelWrites;
+        if (pa==cb || pa==intf) {
+            if (v&1) {
+                assert(word(root+4)==0x101 && !(word(root)&1) && word(lanes+0xe4)==3);
+                if (pa==intf) assert(word(cb)==1);
+                if (faultTx==3 && pa==intf) return true;
+                word(pa)=1;
+            } else {
+                assert(!(word(link)&3));
+                if (pa==cb) assert(word(intf)==off);
+                if (faultTx==4 && pa==cb) return true;
+                word(pa)=off;
+            }
+        } else if (pa==root || pa==root+4) {
+            assert(word(cb)==off && word(intf)==off);
+            if (pa==root) word(pa)=faultTx==5 ? v : v&~1u;
+            else word(pa)=v;
+        } else if (pa==pll+0x118 || pa==lanes+0x10) {
+            if (pa==pll+0x118 && v==32) {
+                assert(word(lanes+0x10)==9 && word(lanes+0x18)==0x7d && word(lanes+0x70)==1);
+                assert(word(pll+0x3c)==5 && word(pll+0x88)==0x34 && word(pll+0x80)==0x37);
+                assert(word(lanes+0x1c)==(word(tlmm+11*4096+4) ? 0x4cu : 0x5cu));
+                if (faultTx!=1) {word(pll+0x1f8)=1; word(pll+0x1d0)=3;}
+            }
+            if (pa==lanes+0x10 && v==0x19 && faultTx!=2) word(lanes+0xe4)=3;
+            if (pa==lanes+0x10 && v==0) {
+                assert(word(cb)==off && word(intf)==off && word(root+4)==1 && !(word(root)&1));
+                assert(!(word(link)&1));
+                ++shutdowns;
+                word(pll+0x1f8)=word(pll+0x1d0)=word(lanes+0xe4)=0;
+            }
+            word(pa)=v;
+        } else if (pa>=link && pa<link+0x100) {
+            assert(word(cb)==1 && word(intf)==1 && word(lanes+0xe4)==3);
+            if (pa==link+4 && faultTx!=6) word(link+0x40)=v<<3;
+            word(pa)=v;
+        } else word(pa)=v;
+        return true;
+    }
     bool remote(unsigned pa) {return pa==trans || pa==irq || pa==fifo || pa==aux+0xbc || pa==aux+0x4c;}
     unsigned &word(unsigned pa) {
         for (unsigned i=0;i<size;++i) if (regs[i].addr==pa) return regs[i].value;
-        assert(size<112);
+        assert(size<256);
         regs[size].addr=pa;
         return regs[size++].value;
     }
@@ -50,18 +104,20 @@ struct Board {
     }
     bool put(unsigned pa,unsigned v) {
         assert(owned() && !(pa&3));
-        assert(pa==branch || pa==enable || pa==enable+4 || pa==mode || pa==mode+4 ||
+        assert((tx && rbr::allowed(pa)) || pa==branch || pa==enable || pa==enable+4 || pa==mode || pa==mode+4 ||
                pa==qmp || pa==qmp+4 || pa==qmp+8 || pa==qmp+0x10 || pa==qmp+0x1c ||
                pa==qmp+0x1c40 || pa==qmp+0x20dc || pa==phy+0x18 ||
                (pa>=phy+0x20 && pa<=phy+0x44) || pa==phy+0x54 || pa==aux+0x3c ||
                pa==aux+0x40 || pa==aux+0x30 || remote(pa));
         ++writes;
         if (dropped==writes) return false;
+        if (tx && rbr::allowed(pa)) return channel(pa,v);
         if (remote(pa)) {
             if (pa==trans && v) {
                 assert(cable && word(enable)==0x201 && word(enable+4)==0 && word(mode)==0x201);
                 assert(word(mode+4)==3*word(tlmm+11*4096+4) && word(branch)==1 &&
-                       word(qmp)==2 && word(qmp+0x1c)==12 && word(phy+0x18)==0x67);
+                       word(qmp)==2 && word(qmp+0x1c)==12 &&
+                       (word(phy+0x18)==0x67 || (tx && word(phy+0x18)==0x7d)));
             }
             return wire.store(pa,v);
         }

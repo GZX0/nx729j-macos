@@ -442,7 +442,8 @@ static void superSpeed(const char *mode) {
     assert(!revoked && !pending);
 }
 static void monitorProbe(const char *arg) {
-    const bool reverse=!strcmp(arg,"aux-reverse");
+    const bool train=!strncmp(arg,"aux-rbr",7);
+    const bool reverse=!strcmp(arg,"aux-reverse") || !strcmp(arg,"aux-rbr-reverse");
     const bool warm=!strcmp(arg,"aux-warm");
     generation=8;
     passive=idleDock=hpd=screenFixture=screenMode=true;
@@ -451,6 +452,11 @@ static void monitorProbe(const char *arg) {
     if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
     model::Board b(reverse,!warm);
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
+    if (train) {
+        b.prepareLink();
+        if (!strcmp(arg,"aux-rbr-busy")) b.word(0xaf08068)=1;
+        if (!strcmp(arg,"aux-rbr-noeq")) b.wire.channel=AuxWire::NoAlignment;
+    }
     displayModel=&b;
     for (unsigned i=0;i<b.size;++i) word(b.regs[i].addr)=b.regs[i].value;
     if (!strcmp(arg,"aux-rail")) bytes[8][0x40]=bytes[8][0x42]=128;
@@ -461,7 +467,7 @@ static void monitorProbe(const char *arg) {
     };
     result("aux=idle");
     assert(!nx_aux_text(nullptr,sizeof line) && !nx_aux_text(line,0));
-    assert(nx_aux_submit(generation)==-EAGAIN);
+    assert(nx_rbr_submit(generation)==-EAGAIN && nx_aux_submit(generation)==-EAGAIN);
     assert(!nx_aux_check_submit(generation) && pending && nx_screen_audit_submit(generation)==-EBUSY);
     result("aux=running");
     run();
@@ -484,11 +490,25 @@ static void monitorProbe(const char *arg) {
         return;
     }
     displayWriting=true; reenter=true;
-    assert(!nx_aux_submit(generation) && nx_host_submit(generation)==-EBUSY);
+    assert(!(train?nx_rbr_submit(generation):nx_aux_submit(generation)) && nx_host_submit(generation)==-EBUSY);
+    assert(nx_rbr_submit(generation)==-EBUSY && nx_aux_submit(generation)==-EBUSY);
     if (!strcmp(arg,"aux-drop")) hpd=false;
     run();
     assert(!writes && !M::writes && !M::locks && mapped==closed && !pending);
     if (!hpd) {result("aux=blocked"); assert(!fences);}
+    else if (train) {
+        assert(nx_rbr_text(line,sizeof line)>0);
+        if (!strcmp(arg,"aux-rbr-busy") || !strcmp(arg,"aux-rbr-noeq")) {
+            assert(strstr(line,"rbr=blocked") && !strstr(line,"stable=1"));
+            result("aux=blocked");
+        } else {
+            assert(strstr(line,"rbr=trained") && strstr(line,"stable=1") && strstr(line,"source_idle=1"));
+            result("aux=trained");result("step=dp-rbr");
+            assert(b.wire.commands>66 && b.shutdowns==1 && b.writes==fences);
+        }
+        result("restored=1");
+        assert(!nx_rbr_text(line,16) && !line[0]);
+    }
     else if (b.wire.fault==AuxWire::Nack) {result("aux=blocked");result("restored=1");result("edid=0");}
     else {
         result("aux=read");

@@ -14,6 +14,7 @@ struct LinkResult {
     unsigned khz=0, width=0, height=0, hz=0, pattern=0;
     unsigned swing=0, pre=0, cr=0, eq=0, state=0, sent=0;
     bool recovered=false, aligned=false, stable=false, receiverRestored=false, sourceRestored=false;
+    bool pending=false;
 };
 
 template<class IO,class Tx>
@@ -56,7 +57,7 @@ class Training {
             if (!level(p[0]) || p[0]!=p[1] || p[0]!=p[2] || p[0]!=p[3]) return false;
         } else if (p[0] || p[1]!=1) return false;
         if (!sameSink()) return false;
-        touched=true;
+        r.pending=touched=true;
         if (auxiliary.packet(true,false,0x100+index,p,n,false)!=int(n)) return false;
         ++r.sent;
         memcpy(current+index,p,n);
@@ -165,6 +166,7 @@ public:
             ok=sameSink() && show(mode) && sameSink();
         }
         r.receiverRestored=restore();
+        r.pending=!r.receiverRestored;
         // Local quiesce never depends on a peer acknowledging a write.
         r.sourceRestored=tx.stop();
         if (!ok || !r.receiverRestored || !r.sourceRestored || !sameSink()) return false;
