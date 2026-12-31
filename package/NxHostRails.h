@@ -54,20 +54,46 @@ constexpr bool inRange(unsigned i, unsigned mv) {
     }
 }
 
+// Resolve all five PPIDs in a single pass through the uncached APID
+// table. Preserve observerId's one-local-owner preference and ambiguous
+// duplicate rejection. Do not reuse a selection across observations.
+inline bool select(const br_arbiter &a,sense_detail::Channel (&out)[Count],unsigned &page) {
+    struct Hits { int any=-1, local=-1; } hit[Count]{};
+    for (unsigned id=0;id<sense_detail::count;++id) {
+        const uint32_t map=a.core[BR_APID_MAP/4+id];
+        const unsigned ppid=(map>>8)&0xfff;
+        for (unsigned i=0;i<Count;++i) if (ppid==pages[i]) {
+            auto &h=hit[i];
+            h.any=h.any==-1?int(id):-2;
+            if ((a.cnfg[BR_CNFG_OWNER/4+id]&7)==a.ee)
+                h.local=h.local==-1?int(id):-2;
+            break;
+        }
+    }
+    for (unsigned i=0;i<Count;++i) {
+        auto &r=out[i];
+        page=pages[i];
+        r.apid=hit[i].local==-1?hit[i].any:hit[i].local;
+        if (r.apid<0) return false;
+        r.map=a.core[BR_APID_MAP/4+r.apid];
+        r.owner=a.cnfg[BR_CNFG_OWNER/4+r.apid];
+        if (r.owner==UINT32_MAX || ((r.map>>8)&0xfff)!=page ||
+            bool(hit[i].local>=0)!=((r.owner&7)==a.ee)) return false;
+    }
+    return true;
+}
+
 // The caller holds ObserverGuard and live mappings throughout. A timeout
 // retires the observer in the caller. No retries and no input from caches.
 // Success only covers this sample. Recheck at each new handoff.
-template<class Read>
+template<bool packed=false,class Read>
 [[nodiscard]] Report inspect(const br_arbiter &arb, Read read) {
     Report out{};
     out.state = Report::Layout;
     if (!sense_detail::layout(arb)) return out;
     sense_detail::Channel route[Count]{};
     out.state = Report::Channel;
-    for (unsigned i = 0; i < Count; ++i) {
-        out.page = pages[i];
-        if (!route[i].find(arb, pages[i]) || route[i].owner == UINT32_MAX) return out;
-    }
+    if (!select(arb,route,out.page)) return out;
     out.state = Report::Unstable;
     const auto stable = [&] {
         if (!sense_detail::layout(arb)) return false;
@@ -86,19 +112,34 @@ template<class Read>
         const unsigned i = second ? 2 * Count - 1 - pass : pass;
         out.page = pages[i];
         auto &rail = out.rail[i];
-        const auto byte = [&](uint8_t offset, uint8_t &v) {
-            if (!stable()) return false;
-            const int rc = read(route[i].apid, offset, &v);
-            if (rc) {
-                out.state = rc == 1 ? Report::TimedOut : Report::ReadError;
-                return false;
+        // SPMI v7 EXT_READL returns low-address bytes first. TYPE and
+        // SUBTYPE are contiguous. So are VSET and VSET_VALID. Keep the
+        // two single-byte STATUS/EN_CTL brackets on *each* pass. The
+        // byte path is also the independent software regression oracle.
+        const auto group = [&](uint8_t offset,unsigned width,uint32_t &v) {
+            v=0;
+            for (unsigned j=0;j<(packed?1u:width);++j) {
+                if (!stable()) return false;
+                int rc;
+                if constexpr (packed) {
+                    rc=read(route[i].apid,offset,width,&v);
+                } else {
+                    uint8_t octet=0;
+                    rc=read(route[i].apid,uint8_t(offset+j),&octet);
+                    v|=uint32_t(octet)<<(8*j);
+                }
+                if (rc) {
+                    out.state = rc == 1 ? Report::TimedOut : Report::ReadError;
+                    return false;
+                }
+                if (!stable()) return false;
             }
-            return stable();
+            return width==4 || !(v>>(width*8));
         };
         const auto identity = [&] {
-            uint8_t type, sub;
-            if (!byte(4, type) || !byte(5, sub)) return false;
-            const unsigned kind = (unsigned(type) << 8) | sub;
+            uint32_t id;
+            if (!group(4,2,id)) return false;
+            const unsigned kind=((id&255)<<8)|(id>>8);
             if (rail.kind && rail.kind != kind) return false;
             rail.kind = kind;
             if (kindMatches(i, kind)) return true;
@@ -108,8 +149,8 @@ template<class Read>
         // PmicLib pm_pwr_alg.c:568,720,934. Require VREG_READY,
         // no OCP latch or unknown high flag, and software enable.
         const auto enabled = [&](unsigned slot) {
-            uint8_t status, enable;
-            if (!byte(8, status)) return false;
+            uint32_t status, enable;
+            if (!group(8,1,status)) return false;
             rail.status |= unsigned(status) << (slot * 8);
             if ((status & 0xe0) != 0x80) { out.state = Report::NotReady; return false; }
             // FTS525 STATUS oscillates 87/8f in normal operation.
@@ -117,26 +158,23 @@ template<class Read>
             // on the buck and still require matching valid selectors.
             const unsigned delta = (rail.status & 0xff) ^ status;
             if (delta && !(i == S6G && delta == 8 && (status & ~8u) == 0x87)) return false;
-            if (!byte(0x46, enable)) return false;
+            if (!group(0x46,1,enable)) return false;
             rail.enable = enable;
             if (enable != 0x80) out.state = Report::NotReady;
             return enable == 0x80;
         };
         if (!identity() || !enabled(second ? 2 : 0)) return out;
         uint32_t pair = 0;
-        for (unsigned j = 0; j < 4; ++j) {
-            uint8_t value;
-            if (!byte(0x40 + j, value)) return out;
-            pair |= uint32_t(value) << (8 * j);
-        }
+        if (!group(0x40,4,pair)) return out;
         if (!enabled(second ? 3 : 1) || !identity() || (second && pair != pairs[i])) return out;
         pairs[i] = pair;
     }
-    for (unsigned i = 0; i < Count; ++i) {
-        out.page = pages[i];
-        bool local;
-        if (nx_wcn::observerId(arb, sense_detail::count, pages[i], local) != route[i].apid ||
-            !stable()) return out;
+    sense_detail::Channel end[Count]{};
+    if (!select(arb,end,out.page)) return out;
+    for (unsigned i=0;i<Count;++i) {
+        out.page=pages[i];
+        if (route[i].apid!=end[i].apid || route[i].map!=end[i].map ||
+            route[i].owner!=end[i].owner || !stable()) return out;
     }
     for (unsigned i = 0; i < Count; ++i) {
         out.page = pages[i];

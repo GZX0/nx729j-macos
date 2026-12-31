@@ -138,6 +138,61 @@ void integrity() {
     subtype.reject(Report::Unstable, ppid[4], 60);
 }
 
+void grouped() {
+    // Five rails, forward and reverse. TYPE:SUBTYPE, brackets,
+    // VSET/VSET_VALID, brackets, TYPE:SUBTYPE = seven transactions.
+    constexpr unsigned width[]={2,1,1,4,1,1,2}, reg[]={4,8,0x46,0x40,8,0x46,4};
+    const auto run=[&](Fixture &f,unsigned cut=70,int error=0,unsigned change=0) {
+        return nx_usb::hostrails::inspect<true>(f.arb,[&](int id,uint8_t off,unsigned n,uint32_t *v) {
+            const unsigned at=f.calls++,i=order[at/7];
+            assert(at<70 && id==f.apid[i] && n==width[at%7] && off==reg[at%7]);
+            *v=0;
+            for (unsigned j=0;j<n;++j) *v|=uint32_t(f.regs[i][off+j])<<(8*j);
+            if (at!=cut) return 0;
+            if (change==1) f.map(id)^=0x1000000;
+            if (change==2) f.cnfg[id]^=1;
+            if (change==3) f.map(44)=f.map(id);
+            if (change==4) *v^=1;
+            if (change==5) *v|=1u<<31;
+            return error;
+        });
+    };
+    Fixture f,ref;
+    const auto compact=run(f), full=ref.run();
+    assert(f.calls==70 && ref.calls==120 && compact.ready() && !memcmp(&compact,&full,sizeof compact));
+    for (unsigned n=0;n<70;++n) {
+        for (int rc=1;rc<=2;++rc) {
+            Fixture broken;
+            auto r=run(broken,n,rc);
+            assert(!r.ready() && r.page==ppid[order[n/7]] && broken.calls==n+1);
+            assert(r.state==(rc==1?Report::TimedOut:Report::ReadError));
+        }
+        for (unsigned change=1;change<=5;++change) {
+            Fixture bad;
+            const auto result=run(bad,n,0,change);
+            assert(!result.ready() && result.page==ppid[order[n/7]]);
+            if (change<=2) assert(bad.calls==n+1);
+        }
+    }
+    // One scan must agree with the original per-PPID search including
+    // competing foreign owners and multiple local owners.
+    for (unsigned i=0;i<5;++i) for (unsigned mask=0;mask<64;++mask) {
+        Fixture t;
+        for (int j=0;j<3;++j) {
+            const int id=41+j;
+            if (mask&(1u<<j)) t.map(id)=t.map(t.apid[i]);
+            t.cnfg[id]=(mask&(8u<<j))?0:3;
+        }
+        bool local=false;
+        const int id=nx_wcn::observerId(t.arb,768,ppid[i],local);
+        nx_usb::sense_detail::Channel channels[5]{};
+        unsigned page=0;
+        bool valid=nx_usb::hostrails::select(t.arb,channels,page);
+        assert(valid==(id>=0));
+        assert(valid?channels[i].apid==id:page==ppid[i]);
+    }
+}
+
 void limits() {
     for (unsigned i = 0; i < 5; ++i) {
         const unsigned p = ppid[i];
@@ -174,4 +229,4 @@ void limits() {
 }
 } // namespace
 
-int main() { routing(); integrity(); limits(); }
+int main() { routing(); integrity(); grouped(); limits(); }

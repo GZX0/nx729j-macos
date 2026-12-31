@@ -13,6 +13,7 @@
 #include "NxHostDma.h"
 #include "NxHostPhy.h"
 #include "NxHostRails.h"
+#include "BoardClock.h"
 #include "NxHub.h"
 #include "NxUsbHid.h"
 #include "NxHidWatch.h"
@@ -165,9 +166,11 @@ class Machine final {
     bool rails() {
         ObserverGuard guard;
         if (!guard.ready() || !paths()) return false;
-        const auto r=hostrails::inspect(arb,[&](int apid,uint8_t reg,uint8_t *v) {
+        const auto r=hostrails::inspect<true>(arb,[&](int apid,uint8_t reg,unsigned width,uint32_t *v) {
             if (invalid || !paths() || !guard.ready()) return 2;
-            const int rc=br_read8(pages[Obs].va,&arb,apid,reg,v);
+            // The same EE0 extended-read primitive used by the PMIC clock.
+            // No access to timekeeping cells or to the write channels.
+            const int rc=bc_read(pages[Obs].va,&arb,apid,reg,width,v);
             if (!transaction(guard,rc)) return rc?rc:2;
             return 0;
         });

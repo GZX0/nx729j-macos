@@ -135,7 +135,24 @@ struct IODeviceMemory {
 };
 
 static uint8_t bytes[8][256];
-static unsigned smCase,smReads;
+static unsigned smCase,smReads,railTransfers;
+static void railCmd(volatile uint32_t *channel,uint32_t cmd) {
+    assert(!M::locked && (cmd>>27)==BR_OP_EXT_READL);
+    const auto offset=channel-regions[2];
+    assert(offset>=0 && !(offset%(BR_OBS_APID_STRIDE/4)));
+    const auto apid=offset/(BR_OBS_APID_STRIDE/4);
+    const uint8_t reg=(cmd>>4)&255;
+    const unsigned width=(cmd&7)+1;
+    assert(apid>=3 && apid<8 && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
+    assert((reg==4 && width==2) || (reg==0x40 && width==4) ||
+           ((reg==8 || reg==0x46) && width==1));
+    uint32_t value=0;
+    for (unsigned j=0;j<width;++j) value|=uint32_t(bytes[apid][reg+j])<<(8*j);
+    channel[BR_RDATA0/4]=value;
+    channel[BR_STATUS/4]=BR_STATUS_DONE;
+    ++railTransfers;
+}
+#define BC_COMMAND(ch,cmd) railCmd(ch,cmd)
 static int observation(volatile uint32_t *obs,const br_arbiter *arb,int apid,uint8_t reg,
                        uint8_t *out,uint32_t *status=nullptr) {
     assert(!M::locked && obs==regions[2] && arb->core==regions[0] && arb->ee==0);
@@ -404,6 +421,7 @@ int main(int argc,char **argv) {
         run();
         if (smCase>1) assert(smReads==(smCase==4?2u:4u));
         if (smCase==1) assert(smReads>10);
+        assert(railTransfers>=70*3 && !(railTransfers%70));
         if (!strcmp(argv[1],"dpair") || smCase==1) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
