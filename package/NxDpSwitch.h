@@ -50,8 +50,23 @@ int snapshot(char *out, unsigned size, Busy busy) {
         if (after != before) { changed=true; break; }
     }
     if (busy()) return -EBUSY;
+    // The live phone has OE clear on both switch pins. Preserve the
+    // distinction between a stable pad voltage and an output latch.
+    InputPads pads{};
+    const bool inputs=!changed && cfg[0]==1 && cfg[1]==1 && cfg[2]==1;
+    if (inputs) {
+        const auto state=pads.sample([&](unsigned pin,unsigned offset) {
+            return io[pin==11 ? 0 : pin-89].read(offset);
+        },[&](){return !busy();});
+        if (state==InputPads::Busy) return -EBUSY;
+        if (state==InputPads::Invalid) return -EIO;
+        changed=state!=InputPads::Stable || pads.level(0)!=levels[0];
+    }
     const auto aux = decode(gpio(cfg[1],true),levels[1],gpio(cfg[2],true),levels[2]);
     const int n = changed ? snprintf(out, size, "DPSW st=changed applied=0") :
+        inputs ? snprintf(out,size,"DPSW st=partial cfg11=%08x cfg90=%08x cfg91=%08x "
+                 "in11=%s en_latch=na mode_latch=na aux_latch=unknown pad90=%u pad91=%u applied=0",
+                 cfg[0],cfg[1],cfg[2],bits[0],pads.level(1),pads.level(2)) :
         snprintf(out, size, "DPSW st=%s cfg11=%08x cfg90=%08x cfg91=%08x "
                  "in11=%s en_latch=%s mode_latch=%s aux_latch=%s applied=0",
                  partial ? "partial" : "stable", cfg[0], cfg[1], cfg[2], bits[0], bits[1], bits[2],name(aux));

@@ -709,7 +709,8 @@ def _pin_report(data, mode):
             return raw.decode("ascii")
         m = re.fullmatch(rb"DPSW st=(stable|partial) cfg11=" + word + b" cfg90=" + word + b" cfg91=" +
                          word + b" in11=" + level + b" en_latch=" + level + b" mode_latch=" + level +
-                         rb" aux_latch=(normal|reverse|isolated|unknown) applied=0", raw)
+                         rb" aux_latch=(normal|reverse|isolated|unknown)"
+                         rb"(?: pad90=([01]) pad91=([01]))? applied=0", raw)
         if not m:
             raise ValueError(error)
         cfg = [int(x, 16) for x in m.groups()[1:4]]
@@ -721,7 +722,9 @@ def _pin_report(data, mode):
         # EN_N is active low. An isolated switch does not require MODE.
         expected = b"isolated" if bits[1] == b"1" else b"unknown" if b"na" in bits[1:] else (
             b"reverse" if bits[2] == b"1" else b"normal")
-        if m[8] != expected:
+        # New kernels sample input bit 0 only for the three inherited
+        # input configurations. A pad voltage is not an output latch.
+        if m[8] != expected or (m[9] is not None and cfg != [1, 1, 1]):
             raise ValueError(error)
     else:
         raise ValueError(error)

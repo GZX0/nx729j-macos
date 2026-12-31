@@ -1370,6 +1370,20 @@ class HardwareReports(unittest.TestCase):
         partial = dp.replace(b"stable", b"partial").replace(b"00001a03", b"00000800").replace(
             b"mode_latch=0", b"mode_latch=na")
         self.assertEqual(live["hardware_report"](partial, "dpsw"), partial.decode())
+        original = (b"DPSW st=partial cfg11=00000001 cfg90=00000001 cfg91=00000001 in11=0 "
+                    b"en_latch=na mode_latch=na aux_latch=unknown applied=0")
+        self.assertEqual(live["hardware_report"](original, "dpsw"), original.decode())
+        for v in range(8):
+            pads = f"pad90={v>>1&1} pad91={v&1} applied=0".encode()
+            row = original.replace(b"in11=0", b"in11=1" if v&4 else b"in11=0").replace(b"applied=0", pads)
+            self.check_cache("dpsw", "/usr/sbin/sysctl -n kern.nxdpsw", row)
+            for wrong in (dp.replace(b"applied=0", pads), row.replace(b"unknown", b"reverse"),
+                          row.replace(b"cfg91=00000001", b"cfg91=00000801"),
+                          row.replace(b"en_latch=na", b"en_latch=1"),
+                          row.replace(b"pad91=", b"pad90="), row.replace(b"pad90=", b"pad90=1"),
+                          row.replace(b"applied=0", b"applied=1")):
+                with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                    live["hardware_report"](wrong, "dpsw")
 
     def test_fan_telemetry(self):
         prefix = b"FAN st=egpio cfg=00000801 end=00000801 level=na pwm_en=1 rpm=na"
