@@ -88,6 +88,7 @@ struct Watch {
                a.svid==alt.svid && a.mux==alt.mux && a.pin==alt.pin &&
                a.orientation==alt.orientation && a.hpd==alt.hpd;
     }
+    bool usbMux() const { return mode==Dock && notices && alt.mux==1; }
     bool route(const Alt &a,const Pan::View &pan,const Port &p,uint64_t now) const {
         if (!p.fresh(now) || !p.sampled || !p.generation || p.generation==UINT32_MAX ||
             p.error || p.version!=port.version || p.status!=port.status ||
@@ -97,6 +98,17 @@ struct Watch {
         switch(mode) {
             case Source: return nx_otg::settled(p,now) && nx_otg::quiet(a,pan);
             case Dock:
+                if (usbMux()) {
+                    if (a.recent(now)) return nx_pipe::port(a,pan,p,now);
+                    // Never start or reassign a PHY on a historical PAN.
+                    // An established companion only renews its USB-only
+                    // contract. The board also keeps checking the actual
+                    // QMP mode, direction, lock and both xHC ports.
+                    return paired && running() && rounds && root && root<port.generation &&
+                           since<=now && alt.fresh(since) && alt.received<p.sampled &&
+                           !a.svid && !a.pin && !a.hpd && a.orientation<2 &&
+                           nx_pipe::dockState(pan,p,now);
+                }
                 return nx_qmp::idlePoweredUsb2(a,pan,p,now) &&
                        (!paired || (!pan.notices && nx_pipe::port(a,pan,p,now)));
             case Quiet: return nx_display_usb::quietData(a,pan,p,now);
@@ -150,8 +162,9 @@ struct Watch {
         // Both halves of a plain powered dock share one consent. A
         // companion client must obey the stricter SS checks on *each*
         // renewal. It cannot renew an alternate-mode PHY assignment.
-        const bool both=which==Companion && mode==Dock && !notices;
-        if (phase!=Armed || gen!=root || pair!=first || (which!=mode && !both)) return false;
+        const bool both=which==Companion && mode==Dock && (!notices || usbMux());
+        if (phase!=Armed || gen!=root || pair!=first || (which!=mode && !both) ||
+            (usbMux() && !both)) return false;
         paired=both;
         if (now<since || now-since>=armMs || now<port.sampled || now-port.sampled>=2400 ||
             !route(a,pan,p,now) || !measured(p,i,b,now) || p.generation!=root ||

@@ -801,11 +801,15 @@ class BoardHost {
     using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
     Pulse pulse=nullptr;
     bool switches=false;
+    bool pairedRoute() const {
+        if (independent || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe || switches) return false;
+        if (!insertion.pan.notices) return lanes==nx_qmp::Route{};
+        return lanes.mode==nx_qmp::Mode::Usb3 && lanes.data==nx_qmp::Data::Host && !lanes.source &&
+               insertion.alt.mux==1 && lanes.event==insertion.alt.events && cc.matches(lanes);
+    }
     static int heartbeat(BoardHost &s,unsigned count,unsigned keys,unsigned mouse) {
         const bool usb2=s.independent && s.kind==Link::Usb2 && s.wiring==Wiring::UtmiOnly;
-        const bool paired=!s.independent && s.kind==Link::Usb3 && s.wiring==Wiring::InheritedPipe &&
-                          !s.insertion.pan.notices && !s.switches;
-        if ((!usb2 && !paired) || !s.pulse || !s.live()) return -1;
+        if ((!usb2 && !s.pairedRoute()) || !s.pulse || !s.live()) return -1;
         const int rc=s.pulse(s.hw,count,keys,mouse);
         const auto now=s.hw.nowMs();
         if (now<s.last || (s.watching && now-s.pulsed>=500) ||
@@ -939,9 +943,7 @@ class BoardHost {
             if (!pulse || now<pulsed || now-pulsed>=500 || !retained() ||
                 !hw.pdSinkHeld(cfg.generation,insertion,cc)) return false;
             if (independent) return kind==Link::Usb2 && wiring==Wiring::UtmiOnly;
-            return kind==Link::Usb3 && wiring==Wiring::InheritedPipe &&
-                !switches && !insertion.pan.notices && lanes==nx_qmp::Route{} &&
-                hw.qmpHeld(cfg.generation,lanes,kind);
+            return pairedRoute() && hw.qmpHeld(cfg.generation,lanes,kind);
         }
         if (now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
@@ -985,7 +987,7 @@ public:
         if (used || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe ||
             pulse || switches || sourceInput || dataInput || screenInput) return {};
         return execute([&](Probe<BoardHost> &probe){
-            if (check && !insertion.pan.notices && probe.pipeGrant && probe.inheritedPipe) {
+            if (check && probe.pipeGrant && pairedRoute()) {
                 pulse=check;
                 probe.keepInput=heartbeat;
             }

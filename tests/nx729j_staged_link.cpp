@@ -411,10 +411,11 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned scenario=0;scenario<94;++scenario) {
-        const bool pinClient=scenario>=90;
+    for (unsigned scenario=0;scenario<98;++scenario) {
+        const bool usbMux=scenario>=94;
+        const bool pinClient=scenario>=90 && !usbMux;
         const bool paired=scenario>=76 && !pinClient;
-        const unsigned fault=pinClient?31:paired?scenario-76+17:scenario;
+        const unsigned fault=usbMux?17:pinClient?31:paired?scenario-76+17:scenario;
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -744,6 +745,11 @@ static void registerConnector() {
             // lifetime and many complete battery cycles. The worker must
             // originate every packet, including all five GLINK UCSI legs.
             tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            uint8_t usb[32]={12,128,0,0,2,0,0,0,0x16,0,0,0,0,uint8_t(scenario&1),1};
+            if (usbMux) {
+                ++tick; send(usb,sizeof usb); send(response,sizeof response); ++tick;
+                assert(nxPanView.confirmed==1 && nxAltReading.mux==1);
+            }
             assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
             read(status,0x402b0000); command(0x20004); read(ack);
             assert(!nx_usb_input_submit()); pump(s);
@@ -761,6 +767,8 @@ static void registerConnector() {
             };
             nxPortView.events.indications++; denyPipe();
             nxPortView.contract.rdo=0; denyPipe();
+            nxPortView.contract.rdo&=~(1u<<25); denyPipe();
+            nxPortView.contract.rdo|=1u<<31; denyPipe();
             nxPortView.status=0x406b0000; denyPipe();
             nxPortView.events.lastGen=3; denyPipe();
             nxPortView.contract.generation=2; denyPipe();
@@ -768,8 +776,8 @@ static void registerConnector() {
             nxInputView.uv=5250001; denyPipe();
             nxInputView.ua=-1; denyPipe();
             nxInputView.sampled=nxPortView.sampled; denyPipe();
-            nxAltReading.orientation=0; denyPipe();
-            nxPanView.notices=nxPanView.confirmed=1; denyPipe();
+            nxAltReading.orientation=usbMux?2:0; denyPipe();
+            nxPanView.notices=nxPanView.confirmed=usbMux?0:1; denyPipe();
             nxPanView.waiting=true; denyPipe();
             nxPortView.trace.cci|=2; denyPipe();
             nxAltReading.problem=nx_alt::Sample::Change; denyPipe();
@@ -780,6 +788,12 @@ static void registerConnector() {
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=armed root=3"));
             assert(!nx_hid_watch_submit(0) && !nx_hid_watch_submit(3));
             assert(nx_ss_hid_input(3)==1 && !nx_ss_hid_input(2) && !nx_ss_input(3));
+            if (usbMux) {
+                assert(!nx_hid_watch_begin(3,1,1));
+                nxAltReading.orientation^=1;
+                assert(!nx_ss_hid_input(3));
+                nxAltReading.orientation^=1;
+            }
             ++nxInputView.ua;
             assert(!nx_ss_hid_input(3)); --nxInputView.ua;
             assert(nx_hid_watch_begin(3,1,paired?5:1) && nx_hid_watch_live(3)==1);
@@ -865,6 +879,18 @@ static void registerConnector() {
                        nxHidWatch.port.generation==3+round && nxHidWatch.input.generation==1+round);
             }
             if (fault==17) {
+                if (usbMux) {
+                    assert(!nxAltReading.recent(tick) && nxHidWatch.paired && nxHidWatch.rounds==128);
+                    assert(!nx_pipe::port(nxAltReading,nxPanView,nxPortView,tick));
+                    if (scenario>=96) {
+                        if (scenario==97) usb[13]^=1;
+                        send(usb,sizeof usb);
+                        assert(!nx_hid_watch_live(3) && nxHidWatch.phase==nx_hid_watch::Lost);
+                        send(response,sizeof response);
+                        assert(!nx_hid_watch_live(3));
+                        continue;
+                    }
+                }
                 assert(tick>200000 && s.gets>200 && !nx_hid_watch_submit(0) && nx_hid_watch_live(3)==2);
                 nx_hid_watch_end(3,true,nx_hid_watch::Cancel);
                 assert(!nx_hid_watch_live(3) && nx_hid_watch_text(line,sizeof line)>0 &&

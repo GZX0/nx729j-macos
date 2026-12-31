@@ -217,8 +217,9 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
 // Admission to the read-only PIPE check. This is not a hardware grant.
 namespace nx_pipe {
 using Pan=nx_alt::Subscription;
-inline bool port(const nx_alt::Sample &a,const Pan::View &pan,
-                 const nx_ucsi::View &p,uint64_t now) {
+// Shared by a fresh launch and a continuing USB-only contract. It
+// deliberately grants no lanes and checks no historical ALT sample.
+inline bool dockState(const Pan::View &pan,const nx_ucsi::View &p,uint64_t now) {
     const auto &e=p.events;
     const auto &d=p.contract;
     if (!p.fresh(now) || !p.sampled || p.version!=0x110 || p.error ||
@@ -228,9 +229,15 @@ inline bool port(const nx_alt::Sample &a,const Pan::View &pan,
         e.indications!=e.confirmed || e.indications==UINT32_MAX ||
         (e.indications && (!e.lastGen || (e.lastStatus&0xffff8000u)!=p.status)) ||
         (!e.indications && (e.lastGen || e.lastStatus)) ||
-        d.generation!=p.generation || !((d.rdo>>28)&7) || d.rdo==UINT32_MAX || d.bc>3 ||
+        d.generation!=p.generation || !((d.rdo>>28)&7) || (d.rdo>>31) ||
+        !(d.rdo&(1u<<25)) || d.bc>3 ||
         pan.state!=Pan::Listening || pan.waiting || pan.error ||
         pan.notices!=pan.confirmed || pan.notices==UINT32_MAX) return false;
+    return true;
+}
+inline bool port(const nx_alt::Sample &a,const Pan::View &pan,
+                 const nx_ucsi::View &p,uint64_t now) {
+    if (!dockState(pan,p,now)) return false;
     if (!pan.notices) return a.listening && !a.events && !a.received && !a.irqChain && !a.irqSince &&
         a.problem==nx_alt::Sample::None && a.orientation==2 && !a.mux && !a.svid && !a.pin && !a.hpd && !a.irq;
     const auto r=nx_qmp::Route::select(a,pan,p,false,now);

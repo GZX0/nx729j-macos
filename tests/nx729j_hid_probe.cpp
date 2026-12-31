@@ -188,7 +188,8 @@ struct Worker {
     }
     uint64_t nowMs() const { return reversed && bus.passes ? 0 : baseMs+bus.elapsed/1000; }
     bool more() {
-        if (longRun) { assert(++bus.passes<5000); return true; }
+        // The companion fixture spans a 30 s PAN expiry at 4 ms/poll.
+        if (longRun) { assert(++bus.passes<10000); return true; }
         assert(++bus.passes<2000);
         return nowMs()<baseMs+680;
     }
@@ -379,22 +380,32 @@ struct Dual : Handset {
     Fault issue=None;
     unsigned checks3=0,ssCalls=0;
     bool qualified=false;
-    Dual(unsigned id,unsigned flipped,Fault f=None):Handset(false,flipped,false,false,8),issue(f) {
+    Dual(unsigned id,unsigned flipped,Fault f=None,bool explicitUsb=false)
+        :Handset(false,flipped,false,false,8),issue(f) {
         before.port.trace.cci=0x20000000;
         before.port.events.capGen=2;
         before.port.events.lastGen=6;
         before.port.contract={8,0x1304b12c,2};
+        if (explicitUsb) {
+            uint8_t usb[32]={12,128,0,0,2,0,0,0,0x16,0,0,0,0,uint8_t(flipped),1};
+            assert(before.alt.observe(usb,sizeof usb,clockBase-10));
+            before.pan.notices=before.pan.confirmed=1;
+        }
         after=before;
         assert(nx_pipe::contact(before,pins,after,nowMs()));
         usb3=addressedBos=true; speed=id; root=2;
         selected=port2; companion=port1;
         reg(selected)=0x20203|(id<<10);
         reg(companion)=issue==Missing?0x200:0x202e1;
-        if (issue==Obsolete) before.pan.notices=1;
+        if (issue==Obsolete) ++before.pan.notices;
         if (issue==ChangeAtExit) after.port.contract.bc=1;
     }
     bool qmpHeld(uint64_t g,const nx_qmp::Route &r,Link link) {
-        assert(g==8 && !locked && r==nx_qmp::Route{} && link==Link::Usb3);
+        assert(g==8 && !locked && link==Link::Usb3);
+        if (before.pan.notices) {
+            assert(r.mode==nx_qmp::Mode::Usb3 && r.data==nx_qmp::Data::Host && !r.source &&
+                   r.reverse==bool(pins.pin11) && cc.matches(r));
+        } else assert(r==nx_qmp::Route{});
         ++checks3;
         return !(issue==LostClock && resets);
     }
@@ -481,6 +492,11 @@ struct Dual : Handset {
 };
 static void dualDock() {
     for (unsigned speed:{4u,5u}) Dual(speed,0).exercise(speed,8500);
+    for (unsigned speed:{4u,5u}) for (unsigned flip:{0u,1u}) {
+        Dual(speed,flip,Dual::None,true).exercise(speed,32500);
+        for (auto issue:{Dual::SsLate,Dual::Unplug,Dual::Obsolete,Dual::LostClock})
+            Dual(speed,flip,issue,true).exercise(speed);
+    }
     for (unsigned speed:{4u,5u}) for (unsigned flip:{0u,1u})
         for (unsigned issue=0;issue<=Dual::LostClock;++issue)
             Dual(speed,flip,Dual::Fault(issue)).exercise(speed);

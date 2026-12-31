@@ -799,7 +799,8 @@ static uint32_t nxPipeGeneration(uint32_t generation,bool companion) {
         !nxHidQueued && !nxHidWatch.running() &&
         (nxHidWatch.phase!=nx_hid_watch::Armed ||
          (companion && nxHidWatch.mode==nx_hid_watch::Dock && nxHidWatch.root==generation &&
-          !nxHidWatch.notices && !nxPanView.notices && nxHidWatch.first==i.generation &&
+          (!nxHidWatch.notices || nxHidWatch.usbMux()) &&
+          nxHidWatch.samePan(nxAltReading,nxPanView) && nxHidWatch.first==i.generation &&
           now>=nxHidWatch.since && now-nxHidWatch.since<nxHidWatch.armMs &&
           p.sampled==nxHidWatch.port.sampled && nxHidWatch.sameEvents(p) &&
           i.sampled==nxHidWatch.input.sampled && nxHidWatch.input.uv==i.uv &&
