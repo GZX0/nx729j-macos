@@ -172,11 +172,16 @@ struct Session {
     }
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
-    nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt) {
+    nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt,
+                            bool enableNotifications=false) {
         using namespace nx_ucsi;
         auto &c = probe.connector;
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool alone = connectorOnly();
+        if (enableNotifications && (alone || !requested)) {
+            c.stop(nx_ucsi::Query::Link);
+            return c.view;
+        }
         if (alone && !checkConnectorLink(link, now)) return {};
         const bool changed = alone && probe.takeDiagnosticChange();
         if (!alone && (requested || c.running()) && (!sensorLink(link, now) || !router->hello_received)) {
@@ -194,7 +199,7 @@ struct Session {
                           (!alone && sample.serviceAge(now) >= Sample::refreshMs - nx_ucsi::Query::budgetMs))) {
             if (!c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
         } else if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
-                                 probe.power.running() || !c.start(now))) c.stop(nx_ucsi::Query::Link);
+                                 probe.power.running() || !c.start(now,enableNotifications))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
         return c.view;

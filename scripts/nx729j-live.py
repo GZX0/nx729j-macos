@@ -1204,6 +1204,16 @@ def _usb_contact_agrees(fields, status):
             (mode != 5 or sink == 2))
 
 
+_UCSI_STEPS = ("none", "check", "wait-check", "get", "wait-get", "read", "wait-read",
+               "ack", "wait-ack", "verify", "wait-verify", "notify", "wait-notify",
+               "notify-read", "wait-notify-read", "notify-ack", "wait-notify-ack",
+               "notify-verify", "wait-notify-verify")
+_UCSI_TRACE = re.compile(
+    rb"step=([0-9]|1[0-8]) elapsed_ms=(0|[1-9][0-9]{0,9}) cci=[0-9a-f]{8} "
+    rb"get_rx=[01] ack_rx=[01] reads=(0|[1-9][0-9]{0,9}) notify=(0|[1-9][0-9]{0,9}) "
+    rb"bell_type=[0-9a-f]{8} bell_cci=[0-9a-f]{8}")
+
+
 def _usb_link(data):
     """One passive SSH exchange. Never turn a stored status word into a grant."""
     error = "Inconsistent USB observation. Raw output withheld."
@@ -1231,19 +1241,30 @@ def _usb_link(data):
         m = re.fullmatch(rb"ucsi=(offline|idle|pending|running|ready|expired|failed) "
                          rb"gen=(0|[1-9][0-9]{0,9}) version=(0000|0110|0120) "
                          rb"(?:err=([0-7])|status=([0-9a-f]{8}) age_ms=(0|[1-9][0-9]{0,3})) "
-                         rb"window_ms=(0|[1-9][0-9]{0,3})( diagnostic=1)?", line)
-        if (not m or int(m[2]) > 0xffffffff or int(m[7]) > (1000 if m[8] else 5000) or
+                         rb"window_ms=(0|[1-9][0-9]{0,3})(?: (step=.{1,180}?))?( diagnostic=1)?", line)
+        if (not m or int(m[2]) > 0xffffffff or int(m[7]) > (1000 if m[9] else 5000) or
                 (m[1] == b"ready") != bool(m[5]) or
+                (m[1] == b"failed") != bool(m[4] and m[4] != b"0") or
                 (m[5] and (m[3] == b"0000" or not int(m[2]) or int(m[6]) >= 4000))):
             raise ValueError(error)
+        if m[8]:
+            trace = _UCSI_TRACE.fullmatch(m[8])
+            if m[1] != b"failed" or not trace or any(int(n) > 0xffffffff for n in trace.groups()):
+                raise ValueError(error)
         return m.groups()
 
     a, b = reply(lines[5]), reply(lines[16])
-    if a[:5] != b[:5] or a[7] != b[7] or (b[5] and int(a[5]) > int(b[5])):
+    if a[:5] != b[:5] or a[7:] != b[7:] or (b[5] and int(a[5]) > int(b[5])):
         raise ValueError(error)
-    phase, gen, _, _, word, reply_age, _, diagnostic = b
+    phase, gen, version, err, word, reply_age, _, trace, diagnostic = b
     result = [f"stages pdc={pdc} adsp={adsp} glink={glink} ucsi={gate}",
               f"connector={phase.decode()} gen={int(gen)} diagnostic={int(bool(diagnostic))}"]
+    if phase == b"failed":
+        detail = "trace=unavailable"
+        if trace:
+            step = int(_UCSI_TRACE.fullmatch(trace)[1])
+            detail = f"stage={_UCSI_STEPS[step]} {trace.decode('ascii')}"
+        result.append(f"version={version.decode()} err={int(err)} {detail}")
     data_role = "unknown"
     if age is None:
         result.append("typec=unsampled")

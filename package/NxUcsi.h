@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Connector 1 on NX729J. UCSI 1.1/1.2 over PMIC_RTR_ADSP_APPS.
 // Layout: Linux drivers/usb/typec/ucsi/ucsi_glink.c, UniXNU QcomDwc3
-// 7c13943 QcomUcsi.h. No PPM reset, notifications enable, role change,
-// port reset, mux, VBUS, or controller commands. No automatic requests.
+// 7c13943 QcomUcsi.h. A first, explicit staged request may enable just
+// command/error notifications. No PPM or port reset, role, mux, VBUS,
+// controller commands or automatic requests.
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
@@ -13,6 +14,13 @@ struct View {
     Phase phase = Offline;
     uint32_t generation = 0, status = 0, version = 0, error = 0;
     uint64_t sampled = 0;
+    // Per-generation wire evidence, copied under the same lock as the
+    // query result. Never use it for role, cable or power decisions.
+    struct Trace {
+        uint32_t step = 0, elapsedMs = 0, cci = 0;
+        uint32_t getRx = 0, ackRx = 0, reads = 0, notify = 0;
+        uint32_t bellType = 0, bellCci = 0;
+    } trace{};
     static constexpr uint64_t validMs = 4000;
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
@@ -49,22 +57,37 @@ struct View {
 // Abandon further requests on protocol faults instead of accepting late replies.
 struct Query {
     static constexpr unsigned owner = 32779, maxBytes = 64;
+    static constexpr unsigned notifyRequest = 5; // distinct from every cached gate state
     static constexpr uint64_t budgetMs = 4000;
     enum Error : unsigned { Link = 1, Timeout, Protocol, Version, Occupied, Rejected, Send };
     enum class Notice { None, Command, External, Malformed };
     View view{};
     bool running() const { return view.phase == View::Running; }
-    bool start(uint64_t now) {
-        if (running() || view.phase == View::Failed || view.generation == UINT32_MAX) return false;
+    bool start(uint64_t now, bool enableNotifications=false) {
+        if (running() || view.phase == View::Failed || view.generation == UINT32_MAX ||
+            (enableNotifications && view.generation)) return false;
         view = {View::Running, view.generation + 1};
         since = last = next = now;
         step = Check;
         priorCci = 0;
         noticeCc = unknownCc;
+        configuring = enableNotifications;
         changed = false;
         return true;
     }
     void stop(Error error) {
+        if (view.phase == View::Failed) return;
+        if (running()) {
+            // 11..18 mirror 3..10 during SET_NOTIFICATION_ENABLE.
+            view.trace.step = unsigned(step) + (configuring && step >= Get ? 8u : 0u);
+            // A link abort has no clock argument. Keep the last observed
+            // monotonic timestamp, never sample a clock from a callback.
+            const uint64_t elapsed = last - since;
+            view.trace.elapsedMs = elapsed > UINT32_MAX ? UINT32_MAX : uint32_t(elapsed);
+        } else {
+            // Rejected before start: no packets from a previous query.
+            view.trace = {};
+        }
         view.phase = View::Failed;
         view.status = 0;
         view.error = error;
@@ -101,12 +124,14 @@ struct Query {
         switch (step) {
             case Check: waiting = WaitCheck; break;
             case Get: case Ack:
-                // GLINK WRITE_BUF carries the GET or its command-complete
-                // ACK. Never ack connector-change events or stale commands.
+                // SET_NOTIFICATION_ENABLE (0x80010005) precedes the GET
+                // only on a fresh manual request. Both commands require
+                // their own ACK. Never clear connector-change events.
                 bytes = maxBytes;
                 packet[8] = 0x12;
-                packet[20] = step == Get ? 0x12 : 0x04;
+                packet[20] = step == Ack ? 0x04 : configuring ? 0x05 : 0x12;
                 packet[22] = step == Get ? 1 : 2;
+                if (step == Get && configuring) packet[23] = 0x80;
                 waiting = step == Get ? WaitGet : WaitAck;
                 break;
             case Read: waiting = WaitRead; break;
@@ -127,7 +152,15 @@ struct Query {
             // offset 12 is CCI, 16 is Nubia's 0/CC1/CC2, not a receiver ID.
             // Only READ_BUF supplies the status and verifies our ACK.
             const bool valid = n==24 && word(p+4)==2 && word(p+16)<=2;
-            const bool ours = active(now) && valid && commandNotice(word(p+12),word(p+16));
+            const bool live = active(now);
+            if (live && n==24) {
+                // A17 consumes the CCI even without checking the type.
+                // Retain the last complete frame for comparison only.
+                view.trace.bellType = word(p+4);
+                view.trace.bellCci = word(p+12);
+                if (valid && view.trace.notify != UINT32_MAX) ++view.trace.notify;
+            }
+            const bool ours = live && valid && commandNotice(word(p+12),word(p+16));
             if (notice) *notice = !valid ? Notice::Malformed : ours ? Notice::Command : Notice::External;
             if (!ours) cableChanged();
             return true;
@@ -138,6 +171,10 @@ struct Query {
         if (n != (write ? 16u : maxBytes) || word(p+8) != (write ? 0x12u : 0x11u) ||
             word(p+n-4)) { stop(Protocol); return true; }
         if (write) {
+            // WRITE_BUF receipt is distinct from CCI completion. Neither
+            // receipt authorizes publishing a sample without final ACK.
+            if (step == WaitGet) view.trace.getRx = 1; // command receipt for the active leg
+            else view.trace.ackRx = 1;
             step = step == WaitGet ? Read : Verify;
             next = now + 20;
             return true;
@@ -145,7 +182,9 @@ struct Query {
         const uint32_t version = word(p+12) & 0xffffu, cci = word(p+16);
         if ((version != 0x110 && version != 0x120) ||
             (step != WaitCheck && version != view.version)) { stop(Version); return true; }
-        const unsigned bytes = statusBytes(version);
+        view.trace.cci = cci;
+        if (view.trace.reads != UINT32_MAX) ++view.trace.reads;
+        const unsigned bytes = configuring ? 0 : statusBytes(version);
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
@@ -170,10 +209,21 @@ struct Query {
             else {
                 priorCci = cci;
                 for (unsigned i=0; i<bytes; ++i) candidate[i] = p[28+i];
-                view.sampled = now;
+                if (!configuring) view.sampled = now;
                 step = Ack;
             }
         } else if (cci != ack) stop(Rejected);
+        else if (configuring) {
+            // No second deadline, generation or grant. A cable event
+            // drains this ACK but cancels GET even if the new CC matches.
+            if (changed) view.phase = View::Expired;
+            else {
+                configuring = false;
+                view.trace.getRx = view.trace.ackRx = 0;
+                priorCci = cci;
+                step = Get;
+            }
+        }
         else {
             view.phase = changed ? View::Expired : View::Ready;
             view.status = changed ? 0 : word(candidate);
@@ -181,7 +231,9 @@ struct Query {
         return true;
     }
 private:
-    enum Step { Check, WaitCheck, Get, WaitGet, Read, WaitRead, Ack, WaitAck, Verify, WaitVerify };
+    // Stable numeric steps in kern.nxucsi. Zero means no active query.
+    enum Step : unsigned { Check=1, WaitCheck=2, Get=3, WaitGet=4, Read=5, WaitRead=6,
+                           Ack=7, WaitAck=8, Verify=9, WaitVerify=10 };
     Step step = Check;
     uint64_t since = 0, last = 0, next = 0;
     uint32_t priorCci = 0;
@@ -189,7 +241,7 @@ private:
     static constexpr uint8_t unknownCc = 0xff;
     uint8_t noticeCc = unknownCc;
     uint8_t candidate[11]{};
-    bool changed = false;
+    bool changed = false, configuring = false;
     static constexpr unsigned statusBytes(unsigned version) {
         // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
         return version == 0x120 ? 11 : 9;
@@ -204,7 +256,7 @@ private:
         // include the GET length. Any simultaneous connector indication,
         // error, or wrong command phase invalidates the cable snapshot.
         if (!cci) return !cc;
-        if (get ? (cci!=complete && cci!=(complete | (statusBytes(view.version)<<8))) : cci!=ack)
+        if (get ? (cci!=complete && (configuring || cci!=(complete | (statusBytes(view.version)<<8)))) : cci!=ack)
             return false;
         if (noticeCc!=unknownCc && noticeCc!=cc) return false;
         noticeCc=uint8_t(cc);
@@ -216,7 +268,10 @@ private:
     bool active(uint64_t now, bool localTick=false) {
         if (!running()) return false;
         if (now < last || now-since >= budgetMs) {
-            if (now < last || !localTick || !expireUnsent()) stop(Timeout);
+            if (now < last || !localTick || !expireUnsent()) {
+                if (now >= last) last = now;
+                stop(Timeout);
+            }
             return false;
         }
         last = now;

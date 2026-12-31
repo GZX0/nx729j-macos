@@ -12,6 +12,18 @@ static void barrier(void)
     __asm__ volatile("dmb osh" ::: "memory");
 #endif
 }
+
+/* The IPCC doorbell is a separate MMIO write. Order both TX head and
+ * RX tail (READ_NOTIF) before it, as Linux does with writel(). The
+ * payload barrier in tx_write precedes publication of the head. */
+static void notify_peer(QcomGlink *g)
+{
+    if (!g->kick_pending || !g->kick) return;
+    g->kick_pending = 0;
+    barrier();
+    g->kick(g->kick_context);
+}
+
 static uint32_t align8(uint32_t v) {return (v + 7u) & ~7u;}
 static uint32_t le32(const uint8_t *p) {return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;}
 static void put32(uint8_t *p, uint32_t v) {p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);}
@@ -307,6 +319,8 @@ static int receive_one(QcomGlink *g)
     const uint32_t avail = qcom_glink_rx_avail(&g->rx);
     uint8_t m[8];
     if (avail < 8) return 0;
+    /* Pair the peer's publication of RX head with all reads of this frame. */
+    barrier();
     rx_peek(&g->rx, 0, m, 8);
     const uint16_t cmd = (uint16_t)(m[0] | m[1] << 8), param1 = (uint16_t)(m[2] | m[3] << 8);
     const uint32_t param2 = le32(m + 4);
@@ -471,7 +485,7 @@ int qcom_glink_poll(QcomGlink *g)
         finish_receives(g);
         progress(g);
     }
-    if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+    notify_peer(g);
     return handled;
 }
 
@@ -487,7 +501,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
             best = k;
     if (best == QCOM_GLINK_MAX_REMOTE_INTENTS) {
         if (!c->intent_asked && command(g, QCOM_GLINK_RX_INTENT_REQ, c->lcid, length) == QcomGlinkOk) c->intent_asked = 1;
-        if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+        notify_peer(g);
         return QcomGlinkAgain;
     }
     uint8_t h[16];
@@ -497,10 +511,10 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     put32(h + 12, 0);
     if (tx(g, h, 16, (const uint8_t *)data, length)) {
         request_read(g);
-        if (g->kick_pending && g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+        notify_peer(g);
         return QcomGlinkAgain;
     }
     c->remote[best].busy = 1;
-    if (g->kick) {g->kick_pending = 0; g->kick(g->kick_context);}
+    notify_peer(g);
     return QcomGlinkOk;
 }

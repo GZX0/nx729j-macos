@@ -2,6 +2,7 @@
 import ast
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -37,6 +38,34 @@ class Glink(unittest.TestCase):
         names = {v.value for n in tree.body if isinstance(n, ast.AugAssign) and
                  getattr(n.target, "id", "") == "sources" for v in ast.walk(n.value) if isinstance(v, ast.Constant)}
         self.assertTrue({"QcomGlink.c", "QcomGlink.h"} <= names)
+
+    @unittest.skipUnless(CC, "requires a C11 compiler")
+    def test_arm64_fifo_ordering(self):
+        # Host peers cannot expose weak ordering across SMEM and IPCC.
+        # Keep calls visible so that the assembly check is independent
+        # of register allocation and the compiler's inlining decisions.
+        zig = Path(CC).stem == "zig"
+        if not zig and "clang" not in Path(CC).stem:
+            self.skipTest("requires clang or zig for Apple ARM64 code generation")
+        compiler = [CC, "cc", "-target", "aarch64-macos"] if zig else [CC, "-target", "arm64-apple-macos"]
+        with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as folder:
+            out = Path(folder) / "glink.s"
+            subprocess.run([*compiler, "-x", "c", "-std=c11", "-DKERNEL", "-ffreestanding",
+                            "-Os", "-fno-inline", "-g0", "-mgeneral-regs-only", "-S",
+                            ROOT / "package/QcomGlink.c", "-o", out],
+                           cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder), check=True)
+            asm = out.read_text(encoding="utf-8")
+        functions = dict(re.findall(r"(?ms)^_(\w+):(.*?)(?=^_\w+:|\Z)", asm))
+        self.assertRegex(functions["barrier"], r"\bdmb\s+osh\b")
+        rx = functions["receive_one"]
+        self.assertLess(rx.index("_qcom_glink_rx_avail"), rx.index("_barrier"))
+        self.assertLess(rx.index("_barrier"), rx.index("_rx_peek"))
+        for name in ("tx_write", "rx_advance"):
+            self.assertRegex(functions[name], r"(?s)_barrier\b.*?\bstr\s+w\d+,")
+        self.assertRegex(functions["notify_peer"], r"(?s)_barrier\b.*?\bbl?r\s+x\d+")
+        for name in ("qcom_glink_send", "qcom_glink_poll"):
+            self.assertIn("_notify_peer", functions[name])
+            self.assertNotRegex(functions[name], r"\bbl?r\s+x\d+")
 
     @unittest.skipUnless(CC, "requires a C11 compiler")
     def test_rx_done_backpressure(self):

@@ -39,6 +39,23 @@ static bool nxCanReadPort(uint64_t now) {
            nxPortView.phase != nx_ucsi::View::Failed &&
            nxPortView.generation != UINT32_MAX && !nxManualBusy(true) && nxConnectorWindow(now);
 }
+// Under nxBatteryLock. The sysctl side only reads published state. A
+// pending property GET can itself move Available to Waiting before the
+// worker runs. Only that worker may inspect the negotiated peer directly.
+static bool nxStagedPmicReady(bool dequeue) {
+    if (!nxLinkLive() || nxLinkRead(nxGlinkState)!=NxComplete || nxPortDiagnostic ||
+        nxPortPending || nxPortUnsent || nxPortView.error ||
+        nxBatteryReading.phase!=nx_battery::Sample::Complete) return false;
+    if (dequeue && (!gGlink.version_agreed || gGlink.broken || nxSmp2pPaused ||
+                    (gSlave & (kReady | kFatal))!=kReady)) return false;
+    const auto gate=nxLinkRead(nxUcsiState);
+    if (!nxPortView.generation)
+        return nxPortView.phase==nx_ucsi::View::Idle && (gate==NxAvailable || (dequeue && gate==NxWaiting));
+    // A timeout or a withdrawn transaction must not authorize more
+    // traffic via a different interface. A stale role is never used.
+    return gate==NxComplete && nxPortView.generation==nxExpectedPort &&
+           (nxPortView.phase==nx_ucsi::View::Ready || nxPortView.phase==nx_ucsi::View::Expired);
+}
 static void nxStagedProgress(uint64_t now) {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
@@ -119,7 +136,8 @@ extern "C" int nx_glink_start(int request) {
 }
 extern "C" int nx_ucsi_start(int request) {
     if (!request) return int(nxLinkRead(nxUcsiState));
-    if (request != 1) return -EINVAL;
+    const bool notify = request == int(nx_ucsi::Query::notifyRequest);
+    if (request != 1 && !notify) return -EINVAL;
     if (!nxLinkLive()) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -EAGAIN;
@@ -131,13 +149,16 @@ extern "C" int nx_ucsi_start(int request) {
     else if (state == NxActive) rc = -EBUSY;
     else if (nxLinkRead(nxGlinkState) != NxComplete ||
              (state != NxAvailable && state != NxComplete) || !nxCanReadPort(now)) rc = -EAGAIN;
+    else if (notify && (state != NxAvailable || nxPortDiagnostic || nxPortView.generation ||
+                        nxPortView.phase != nx_ucsi::View::Idle || nxPortView.version ||
+                        nxPortView.error || !nxPortWindow(now))) rc = -ENOTSUP;
     else {
         // Matching the next generation prevents reuse of a prior status
         // when a queued command is withdrawn before it goes on the wire.
         nxExpectedPort = nxPortView.generation + 1;
         nxPortRequestedAt = now;
         nxPortUnsent = false;
-        nxPortPending = true;
+        nxPortPending = unsigned(request);
         nxLinkSet(nxUcsiState, NxActive);
     }
     IOLockUnlock(lock);

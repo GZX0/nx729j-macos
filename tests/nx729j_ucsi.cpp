@@ -12,18 +12,20 @@ struct Fixture {
     uint64_t now=10;
     uint8_t data[64]={0x0b,0x80,0,0,1,0,0,0,0x11};
     unsigned sent=0;
-    explicit Fixture(unsigned version=0x110) {
+    explicit Fixture(unsigned version=0x110, bool configure=false) {
         data[12]=uint8_t(version);
         data[13]=uint8_t(version>>8);
         data[14]=0xff; // reserved bytes are not part of the version
-        assert(q.start(now) && !q.start(now));
+        assert(q.start(now,configure) && !q.start(now));
     }
     void tick(unsigned expected,int rc=0) {
         q.tick(now,[&](const uint8_t *p,unsigned n) {
             assert(expected);
             uint8_t want[64]={0x0b,0x80,0,0,1};
             want[8]=expected==1 ? 0x11 : 0x12;
-            if (expected!=1) {
+            if (expected==4) {
+                want[20]=5; want[22]=1; want[23]=0x80;
+            } else if (expected!=1) {
                 want[20]=expected==2 ? 0x12 : 4;
                 want[22]=expected==2 ? 1 : 2;
             }
@@ -66,6 +68,129 @@ struct Fixture {
         tick(0);
     }
 };
+
+void firstNotifications() {
+    using Notice=Query::Notice;
+    for (unsigned version=0x110;version<=0x120;version+=0x10) {
+        const unsigned bytes=version==0x110 ? 9 : 11;
+        Fixture f(version,true);
+        f.tick(1); f.read(0); f.tick(4,-1);
+        f.now+=50; f.tick(4);
+        assert(f.notify(complete,2)==Notice::Command);
+        f.done(); f.now+=20; f.tick(1); f.read(1u<<28);
+        f.now+=50; f.tick(1); f.read(complete);
+        assert(!f.q.view.status && !f.q.view.sampled);
+        f.tick(3); f.done(); assert(f.notify(ack,2)==Notice::Command);
+        f.now+=20; f.tick(1); f.read(complete);
+        f.now+=50; f.tick(1); f.read(ack);
+        assert(f.q.running() && !f.q.view.sampled && !f.q.view.status);
+        assert(!f.q.view.trace.getRx && !f.q.view.trace.ackRx);
+        f.tick(2); f.done(); f.now+=20; f.tick(1); f.read(ack);
+        f.now+=50; f.tick(1); f.read(complete|(bytes<<8));
+        f.verify(); f.read(ack);
+        assert(f.sent==12 && f.q.view.fresh(f.now) && f.q.view.generation==1);
+        assert(f.q.view.status==0x40000000 && f.q.view.trace.reads==8);
+        assert(!f.q.start(f.now,true) && f.q.start(f.now));
+        f.tick(1); f.read(ack); f.tick(2);
+    }
+    // SET expects a zero-byte completion. A response to a stale GET,
+    // even one matching this version's exact length, cannot complete it.
+    Fixture stale(0x110,true);
+    stale.tick(1); stale.read(0); stale.tick(4); stale.done();
+    stale.now+=20; stale.tick(1); stale.read(complete|(9u<<8));
+    stale.failed(Query::Rejected);
+    assert(stale.q.view.trace.step==14 && !stale.q.view.sampled);
+    Fixture old(0x110,true);
+    old.tick(1); old.read(complete); old.failed(Query::Occupied);
+    assert(old.sent==1);
+    for (unsigned fault=0;fault<6;++fault) {
+        Fixture f(0x110,true);
+        f.tick(1); f.read(0); f.tick(4);
+        if (fault==0) {
+            f.now+=Query::budgetMs; f.tick(0); f.failed(Query::Timeout);
+            assert(f.q.view.trace.step==12 && !f.q.view.trace.getRx); continue;
+        }
+        assert(f.notify(complete,1)==Notice::Command);
+        f.done(); f.now+=20; f.tick(1); f.read(complete);
+        if (fault==1) f.q.cableChanged();
+        f.tick(3);
+        if (fault==2) assert(f.notify(ack,2)==Notice::External);
+        f.done(); f.now+=20; f.tick(1);
+        if (fault==3) {
+            f.now+=Query::budgetMs; f.tick(0); f.failed(Query::Timeout);
+            assert(f.q.view.trace.step==18 && f.q.view.trace.ackRx); continue;
+        }
+        f.read(ack);
+        if (fault==4) f.q.cableChanged();
+        if (fault==5) {
+            f.tick(2); f.now+=Query::budgetMs-40; f.tick(0); f.failed(Query::Timeout);
+            assert(f.q.view.trace.step==4 && !f.q.view.trace.getRx && f.q.view.trace.elapsedMs==4000);
+        } else {
+            f.tick(0);
+            assert(f.sent==5 && f.q.view.phase==View::Expired && !f.q.view.status);
+        }
+    }
+}
+
+void failureTrace() {
+    constexpr uint32_t done = complete | (9u<<8);
+    // Fail each transmit or withhold its response. Distinguish delivery
+    // from a delayed CCI, including a lost final ACK verification.
+    for (unsigned step=1; step<=10; ++step) {
+        Fixture f;
+        f.tick(1,step==1 ? -2 : 0);
+        if (step>=3) { f.read(ack); f.tick(2,step==3 ? -2 : 0); }
+        if (step>=5) { f.done(); f.now+=20; f.tick(1,step==5 ? -2 : 0); }
+        if (step>=7) { f.read(done); f.tick(3,step==7 ? -2 : 0); }
+        if (step>=9) { f.done(); f.now+=20; f.tick(1,step==9 ? -2 : 0); }
+        if (!(step&1)) { f.now=10+Query::budgetMs; f.tick(0); }
+        f.failed(step&1 ? Query::Send : Query::Timeout);
+        const auto &t=f.q.view.trace;
+        assert(t.step==step && t.elapsedMs==f.now-10);
+        assert(t.reads==(step>=7 ? 2u : step>=3 ? 1u : 0u));
+        assert(t.cci==(step>=7 ? done : step>=3 ? ack : 0u));
+        assert(t.getRx==(step>=5) && t.ackRx==(step>=9) && !t.notify);
+        // Late replies, cable events and a subsequent link abort cannot
+        // rewrite the original error or cause any additional sends.
+        const auto old=t;
+        f.now+=100; f.read(0); f.done(); f.notify(); f.q.stop(Query::Link);
+        f.failed(step&1 ? Query::Send : Query::Timeout);
+        assert(!memcmp(&old,&t,sizeof t) && f.sent==step/2);
+    }
+    Fixture stalled;
+    stalled.get();
+    stalled.notify(done,1);
+    stalled.notify(2,1);  // external, well-formed
+    stalled.notify(done,3); // malformed
+    stalled.notify(done,1,24,1); // A17 frame size, wrong type
+    stalled.notify(ack,1,23); // truncated, preserve last full frame
+    stalled.read(1u<<28);
+    stalled.now+=50; stalled.tick(1); stalled.read(0);
+    stalled.now+=50; stalled.tick(1); stalled.read(1u<<28);
+    stalled.now+=Query::budgetMs; stalled.tick(0); stalled.failed(Query::Timeout);
+    const auto &t=stalled.q.view.trace;
+    assert(t.step==5 && t.reads==4 && t.notify==2 && t.cci==(1u<<28));
+    assert(t.bellType==1 && t.bellCci==done);
+    assert(t.getRx && !t.ackRx && t.elapsedMs==Query::budgetMs+120);
+    Fixture malformed;
+    malformed.get(); malformed.read(done); malformed.tick(3);
+    const uint8_t error[16]={0x0b,0x80,0,0,1,0,0,0,0x12,0,0,0,1};
+    assert(malformed.q.receive(error,sizeof error,malformed.now));
+    malformed.failed(Query::Protocol);
+    assert(malformed.q.view.trace.step==8 && !malformed.q.view.trace.ackRx);
+    Fixture reset;
+    reset.get(); reset.read(done); reset.verify(); reset.read(ack);
+    assert(reset.q.view.fresh(reset.now) && reset.q.start(reset.now));
+    reset.tick(1); reset.now=UINT64_MAX; reset.read(done); reset.failed(Query::Timeout);
+    const auto &r=reset.q.view.trace;
+    assert(r.elapsedMs==UINT32_MAX && r.step==2 && !r.cci && !r.getRx && !r.ackRx && !r.reads && !r.notify);
+    assert(!r.bellType && !r.bellCci);
+    Fixture abort;
+    abort.get(); abort.read(done); abort.verify(); abort.read(ack);
+    abort.q.stop(Query::Link); abort.failed(Query::Link);
+    const auto &a=abort.q.view.trace;
+    assert(!a.step && !a.elapsedMs && !a.cci && !a.getRx && !a.ackRx && !a.reads && !a.notify);
+}
 // NX729J's UCSI notification carries a CCI and Nubia's cable orientation.
 // Neither field supplies MESSAGE_IN or pays any part of the ACK debt.
 void nubiaNotices(unsigned version, unsigned size) {
@@ -143,6 +268,8 @@ void nubiaNotices(unsigned version, unsigned size) {
 }
 }
 int main() {
+    failureTrace();
+    firstNotifications();
     // An unplug conflicts with an online PMIC reading. A stable empty
     // connector or a phone supplying its own hub is not a contradiction.
     View port{};

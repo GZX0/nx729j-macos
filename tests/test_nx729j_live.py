@@ -816,6 +816,25 @@ class HardwareReports(unittest.TestCase):
         missing=report(b"\n".join(book+[b""]+nodes+book))
         self.assertIn("typec=unsampled",missing)
         self.assertIn("matched_data_role=unknown",missing)
+        failure=b"ucsi=failed gen=1 version=0110 err=2 window_ms=0"
+        trace=(b" step=12 elapsed_ms=4002 cci=00000000 get_rx=0 ack_rx=0 reads=1 notify=0"
+               b" bell_type=00000000 bell_cci=00000000")
+        def fault(a,b=None):
+            stages=[b"2",b"3",b"3",b"4",stamp(None)]
+            return report(b"\n".join(stages+[a,b""]+nodes+stages+[a if b is None else b]))
+        self.assertIn("version=0110 err=2 trace=unavailable",fault(failure))
+        self.assertIn("stage=wait-notify step=12",fault(failure+trace))
+        self.assertIn("stage=wait-notify-verify",fault(failure+trace.replace(b"12 ",b"18 ")))
+        self.assertIn("matched_data_role=unknown",fault(failure+trace+b" diagnostic=1"))
+        for broken in (trace+b" extra",trace+b" get_rx=1",trace[:-1],trace.replace(b"12 ",b"19 "),
+                       trace.replace(b"reads=1",b"reads=4294967296"),trace.replace(b"rx=0",b"rx=2")):
+            with self.assertRaises(ValueError):
+                fault(failure+broken)
+        for bad in (ready+trace,offline+trace,failure.replace(b"err=2",b"err=0")+trace):
+            with self.assertRaises(ValueError):
+                fault(bad)
+        with self.assertRaises(ValueError):
+            fault(failure+trace,failure+trace.replace(b"4002",b"4003"))
 
     def test_io_plan_legacy_and_detailed(self):
         header = (b"io=preview vrm=3b bcm=7f xo=1 mx=7 cx=5 mmcx=1/1/3/4 "

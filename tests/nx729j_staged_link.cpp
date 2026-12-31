@@ -149,8 +149,72 @@ static void missedWindowFaults() {
     }
 }
 
+static void stagedPmic() {
+    for (unsigned fault=0; fault<11; ++fault) {
+        Integration s(2);
+        reset(s);
+        nxGlinkState=NxActive;
+        nxBatteryLock=&guard;
+        s.notify(initialUp);
+        s.complete();
+        assert(nx_usb_input_submit()<0 && nx_power_sensor_submit(1)<0);
+        pump(s);
+        assert(!s.inputs && !s.powerReads && !s.connectorPackets && s.gets==6);
+        assert(nx_power_sensor_submit(0)==-EINVAL && nx_power_sensor_submit(9)==-EINVAL);
+        assert(nx_sensors_submit()==-ENOTSUP && nx_pan_submit()==-ENOTSUP &&
+               nx_ucsi_submit()==-ENOTSUP && nx_trial_submit(1)==-ENOTSUP);
+        if (fault) {
+            const bool current=fault%2;
+            assert(!(current ? nx_usb_input_submit() : nx_power_sensor_submit(8)));
+            assert(nx_ucsi_start(5)<0 && nx_ucsi_start(1)<0);
+            switch(fault) {
+                case 1: tick+=1000; break;
+                case 2: nxStagedAbort(); break;
+                case 3: nxGlinkState=NxFailed; break;
+                case 4: nxUcsiState=NxFailed; break;
+                case 5: nxSmp2pPaused=true; break;
+                case 6: gSlave=kFatal; break;
+                case 7: nxPortView.error=nx_ucsi::Query::Timeout; break;
+                case 8: awake=false; break;
+                case 9: nxBatteryInterrupted(); break;
+                case 10: nxPortDiagnostic=true; break;
+            }
+            nxPortService(); s.pump();
+            assert(!nxInputPending && !nxPowerPending && !s.inputs && !s.powerReads &&
+                   !s.connectorPackets && !s.enables && !s.sensorsOpened);
+            continue;
+        }
+        assert(!nx_usb_input_submit() && !s.inputs && nx_power_sensor_submit(8)==-EBUSY);
+        nxStagedProgress(tick);
+        assert(nx_ucsi_start(0)==NxWaiting);
+        pump(s);
+        assert(s.inputs==1 && s.lastInput==1 && nx_ucsi_start(5)<0);
+        s.property(1,4900000,true); pump(s);
+        assert(s.inputs==2 && s.lastInput==3 && nx_ucsi_start(1)<0);
+        s.property(3,1250000,true); pump(s);
+        assert(nxInputView.fresh(tick) && nxInputView.uv==4900000 && nxInputView.ua==1250000);
+        assert(nx_ucsi_start(0)==NxAvailable && !nx_power_sensor_submit(8) && !s.powerReads);
+        assert(nx_usb_input_submit()==-EBUSY && nx_ucsi_start(5)<0);
+        pump(s);
+        assert(s.powerReads==1 && s.powerOp==0x32 && s.powerId==11 && nx_ucsi_start(5)<0);
+        s.property(11,3,true); pump(s);
+        assert(nxPowerView.fresh(tick) && nxPowerView.raw==3 && !s.connectorPackets);
+        assert(!nx_ucsi_start(5) && nx_usb_input_submit()<0 && nx_power_sensor_submit(7)<0);
+        pump(s);
+        assert(s.connectorPackets==1 && nx_usb_input_submit()<0);
+        tick+=nx_ucsi::Query::budgetMs;
+        pump(s);
+        assert(nx_ucsi_start(0)==NxFailed && nx_usb_input_submit()<0 && nx_power_sensor_submit(1)<0);
+        char report[256];
+        assert(nxPortWindow(tick)>0);
+        assert(nx_power_sensor_text(report,sizeof report)>0 && strstr(report," window_ms=0"));
+        assert(nx_usb_input_text(report,sizeof report)>0 && strstr(report," window_ms=0"));
+        assert(s.inputs==2 && s.powerReads==1 && s.connectorPackets==1 && !s.sensorsOpened && !s.enables);
+    }
+}
+
 static void connector() {
-    for (unsigned fault=0;fault<5;++fault) {
+    for (unsigned fault=0;fault<6;++fault) {
         Integration s(2);
         reset(s);
         staged=false;
@@ -166,12 +230,15 @@ static void connector() {
         assert(nx_glink_start(0)==3 && nx_ucsi_start(0)==1 && !s.connectorPackets);
         assert(nxPortView.phase==nx_ucsi::View::Idle && nxCanReadPort(tick));
         assert(nxPortDiagnostic==(fault==4));
-        assert(nx_ucsi_submit()==-ENOTSUP && nx_pan_submit()==-ENOTSUP &&
-               nx_usb_input_submit()==-ENOTSUP && nx_sensors_submit()==-ENOTSUP);
+        assert(nx_ucsi_submit()==-ENOTSUP && nx_pan_submit()==-ENOTSUP && nx_sensors_submit()==-ENOTSUP);
+        if (fault==4) assert(nx_usb_input_submit()==-ENOTSUP && nx_power_sensor_submit(8)==-ENOTSUP);
         awake=false;
         assert(nx_ucsi_start(1)<0 && !nxPortPending);
         awake=true;
-        assert(!nx_ucsi_start(1) && nx_ucsi_start(0)==2 && nx_ucsi_start(1)==-EBUSY);
+        if (fault==4) assert(nx_ucsi_start(5)==-ENOTSUP && !nxPortPending);
+        const int request=fault==5 ? 5 : 1;
+        assert(!nx_ucsi_start(request) && nx_ucsi_start(0)==2 && nx_ucsi_start(1)==-EBUSY);
+        assert(nx_ucsi_start(5)==-EBUSY && nxPortPending==unsigned(request));
         assert(!s.connectorPackets && nxPortPending && wakes==1);
         if (fault==1) tick+=1000;
         if (fault==2) nxStagedAbort();
@@ -200,6 +267,18 @@ static void connector() {
         uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
         uint8_t ack[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
         remote(read,sizeof read);
+        if (fault==5) {
+            assert(s.connectorBytes==64 && s.connectorPacket[20]==5 &&
+                   s.connectorPacket[22]==1 && s.connectorPacket[23]==0x80);
+            remote(ack,sizeof ack); tick+=20; pump(s);
+            read[19]=0x80;
+            remote(read,sizeof read);
+            assert(s.connectorPacket[20]==4 && s.connectorPacket[22]==2 && !s.connectorPacket[23]);
+            remote(ack,sizeof ack); tick+=20; pump(s);
+            read[19]=0x20;
+            remote(read,sizeof read);
+            assert(!nxPortView.status && nx_ucsi_start(0)==2);
+        }
         assert(s.connectorBytes==64 && s.connectorPacket[20]==0x12 && s.connectorPacket[22]==1);
         remote(ack,sizeof ack); tick+=20; pump(s);
         read[17]=9; read[19]=0x80; read[30]=0x2b; read[31]=0x40;
@@ -210,19 +289,29 @@ static void connector() {
         read[17]=0; read[19]=0x20;
         remote(read,sizeof read);
         assert(nx_ucsi_start(0)==3 && nxPortView.generation==1 && nxPortView.status==0x402b0000);
-        assert(s.connectorPackets==5 && !s.inputs && !s.powerReads && !s.enables && !s.sensorsOpened);
+        const unsigned packets=fault==5 ? 9 : 5;
+        assert(s.connectorPackets==packets && !s.inputs && !s.powerReads && !s.enables && !s.sensorsOpened);
+        if (fault==5) {
+            assert(!nx_power_sensor_submit(7) && nx_ucsi_start(1)<0);
+            pump(s);
+            assert(s.powerReads==1 && s.powerOp==0x32 && s.powerId==15);
+            s.property(15,1,true); pump(s);
+            assert(nxPowerView.fresh(tick) && nxPowerView.raw==1 && nx_ucsi_start(0)==NxComplete);
+        }
+        assert(nx_ucsi_start(5)==-ENOTSUP && !nxPortPending);
         assert(!nx_ucsi_start(1) && nx_ucsi_start(0)==2);
         tick+=1000;
         pump(s);
         // A second missed local window must not expose the last role.
         assert(nx_ucsi_start(0)==1 && !nxPortView.fresh(tick) && nxPortView.generation==1 &&
-               nxPortView.phase==nx_ucsi::View::Expired && !nxPortView.status && s.connectorPackets==5);
+               nxPortView.phase==nx_ucsi::View::Expired && !nxPortView.status && s.connectorPackets==packets);
+        assert(nx_ucsi_start(5)==-ENOTSUP && !nxPortPending);
         assert(!nx_ucsi_start(1));
         pump(s);
-        assert(nx_ucsi_start(0)==2 && nxPortView.generation==2 && s.connectorPackets==6);
+        assert(nx_ucsi_start(0)==2 && nxPortView.generation==2 && s.connectorPackets==packets+1);
         tick+=nx_ucsi::Query::budgetMs;
         pump(s);
-        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==6);
+        assert(nx_ucsi_start(0)==4 && nx_ucsi_start(1)<0 && s.connectorPackets==packets+1);
     }
 }
 } // namespace bridge
@@ -232,5 +321,6 @@ int main() {
     batteryBasics();
     bridge::boundaries();
     bridge::missedWindowFaults();
+    bridge::stagedPmic();
     bridge::connector();
 }

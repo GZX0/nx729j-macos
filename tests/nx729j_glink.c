@@ -11,7 +11,7 @@ struct endpoint {
     QcomGlinkChannel *pmic;
     uint32_t head, tail;
     uint8_t fifo[Ring], storage[Count * 64];
-    unsigned received, kicks, downs;
+    unsigned received, kicks, downs, kickedHead, kickedTail;
 };
 static struct endpoint ap, dsp;
 
@@ -20,7 +20,14 @@ static QcomGlinkFifo fifo(struct endpoint *s)
     QcomGlinkFifo f = {&s->head, &s->tail, s->fifo, Ring};
     return f;
 }
-static void kick(void *ctx) { ++((struct endpoint *)ctx)->kicks; }
+static void kick(void *ctx)
+{
+    struct endpoint *s = ctx;
+    assert(!s->link.kick_pending);
+    s->kickedHead = *s->link.tx.head;
+    s->kickedTail = *s->link.rx.tail;
+    ++s->kicks;
+}
 static void state(void *ctx, QcomGlinkChannel *c, int up)
 {
     struct endpoint *s = ctx;
@@ -106,6 +113,28 @@ static void fill_signals(void)
     const uint8_t signals[8] = {QCOM_GLINK_SIGNALS, 0, 1};
     while (qcom_glink_tx_avail(&ap.link.tx)) inject(&ap, signals, sizeof signals);
 }
+static void doorbells(unsigned reuse)
+{
+    setup(reuse);
+    const unsigned kicks = ap.kicks;
+    const unsigned tx = ap.head;
+    const uint8_t request[8] = {QCOM_GLINK_READ_NOTIF};
+    inject(&dsp, request, sizeof request);
+    /* The peer needs the new RX tail even if our TX head never moved. */
+    assert(qcom_glink_poll(&ap.link) == 1 && ap.kicks == kicks + 1);
+    assert(ap.kickedTail == dsp.head && ap.kickedHead == tx && ap.head == tx);
+    assert(!qcom_glink_poll(&ap.link) && ap.kicks == kicks + 1);
+    send(&ap, 64, 0);
+    assert(ap.kicks == kicks + 2 && ap.kickedHead == ap.head && ap.head != tx);
+    fill_signals();
+    const uint8_t payload[1] = {1};
+    assert(qcom_glink_send(&ap.link, ap.pmic, payload, 1) == QcomGlinkAgain);
+    assert(ap.kicks == kicks + 3 && ap.kickedHead == ap.head);
+    assert(ap.fifo[(ap.head + Ring - 8) % Ring] == QCOM_GLINK_READ_NOTIF);
+    assert(qcom_glink_send(&ap.link, ap.pmic, payload, 1) == QcomGlinkAgain && ap.kicks == kicks + 3);
+    pump();
+    assert(dsp.received == 1 && dsp.kickedTail == ap.head);
+}
 static void partial(unsigned reuse)
 {
     setup(reuse);
@@ -179,6 +208,7 @@ static void disconnect(unsigned reuse, unsigned replace)
 int main(void)
 {
     for (unsigned reuse = 0; reuse <= 1; ++reuse) {
+        doorbells(reuse);
         recovery(reuse);
         partial(reuse);
         fragmented(reuse);

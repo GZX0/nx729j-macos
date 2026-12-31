@@ -13,8 +13,14 @@ READY = "ucsi=ready gen=6 version=0120 status=402b004d age_ms=1"
 PORT = "typec st=2 attached=yes cc=cc1 power=sink vbus=present data=host ucsi=1/402b004d"
 QUERY = "-w kern.nxucsi_query=1"
 STAGED = "-w kern.nxucsi_start=1"
+NOTIFY = "-w kern.nxucsi_start=5"
 IDLE = "ucsi=idle gen=5 version=0000 err=0 window_ms=4000"
 NEW = READY + " window_ms=3000"
+INITIAL = IDLE.replace("gen=5", "gen=0")
+FRESH = NEW.replace("gen=6", "gen=1")
+FAILED = "ucsi=failed gen=1 version=0110 err=2 window_ms=900"
+TRACE = (" step=18 elapsed_ms=4000 cci=10000000 get_rx=1 ack_rx=1 reads=20 notify=2"
+         " bell_type=00000002 bell_cci=20000000")
 CURRENT = PORT + " in11=0 cc_match=1"
 PROBE = "-w kern.nxprobe=2"
 
@@ -66,7 +72,7 @@ fake_sysctl() {
                     esac ;;
             esac ;;
         '-n kern.nxucsi_query'|'-n kern.nxprobe') [ "$deny" != "$2" ] || return 1; echo 0 ;;
-        '-w kern.nxucsi_start=1') echo "$*" >&2; stage=first; [ "$deny" != staged ] ;;
+        '-w kern.nxucsi_start=1'|'-w kern.nxucsi_start=5') echo "$*" >&2; stage=first; [ "$deny" != staged ] ;;
         '-w kern.nxucsi_query=1') echo "$*" >&2; stage=first; [ "$deny" != query ] ;;
         '-w kern.nxprobe=2') echo "$*" >&2; stage=after; [ "$deny" != probe ] ;;
         *) echo unexpected >&2; exit 94 ;;
@@ -92,11 +98,17 @@ fake_sysctl() {
         case.update(changes)
         return self.run_tool("staged-sample", **case)
 
+    def notify(self, **changes):
+        case = dict(initial=INITIAL, next_window=INITIAL, first=FRESH, second=FRESH, third=FRESH,
+                    after=FRESH, port=CURRENT + " ucsi_gen=1")
+        case.update(changes)
+        return self.run_tool("staged-notify", **case)
+
     def test_default_cache_and_explicit_allowed_commands(self):
         subprocess.run([SHELL, "-n"], input=SOURCE, text=True, check=True)
         writes = [line.split("sysctl ", 1)[1].split(" >", 1)[0] for line in SOURCE.splitlines()
                   if "sysctl -w" in line]
-        self.assertEqual(writes, [STAGED, QUERY, PROBE])
+        self.assertEqual(writes, [NOTIFY, STAGED, QUERY, PROBE])
         for args in ((), ("status",)):
             p, writes = self.run_tool(*args, initial="absent", uid_answer="501")
             self.assertEqual((p.returncode, writes), (0, []))
@@ -105,9 +117,89 @@ fake_sysctl() {
             self.assertIn("cached kern.nxalt alt=offline", p.stdout)
             self.assertIn("cached kern.nxpan pan=offline", p.stdout)
             self.assertIn("cached kern.nxdpsw DPSW st=partial aux_latch=isolated applied=0", p.stdout)
-        for args in (("sample", "again"), ("",), ("start",)):
+        for args in (("sample", "again"), ("",), ("start",), ("staged-notify", "again"), ("notify",)):
             p, writes = self.run_tool(*args)
             self.assertEqual((p.returncode, writes), (2, []))
+
+    def test_notify_requires_first_idle_nondiagnostic_window(self):
+        for case in (dict(), dict(deny="kern.nxucsi_query"), dict(initial=INITIAL.replace("4000", "499")),
+                     dict(port=CURRENT+" ucsi_gen=1 unused=UNVERIFIED"),
+                     dict(recheck=INITIAL.replace("4000", "500")),
+                     dict(first_gate="2", first=INITIAL.replace("idle", "pending")),
+                     dict(first_gate="2", first=INITIAL.replace("idle", "running").replace("gen=0", "gen=1"))):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes), (0, [NOTIFY, PROBE]), p.stderr)
+                self.assertIn("typec attached=yes cc=cc1 power=sink vbus=present data=host", p.stdout)
+                self.assertNotIn("UNVERIFIED", p.stdout)
+                self.assertIn("Snapshots agree on UCSI gen=1 status=402b004d", p.stdout)
+        # Identical prerequisites never implicitly opt the older mode in.
+        p, writes = self.staged(initial=INITIAL, first=FRESH, after=FRESH)
+        self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+
+    def test_notify_refuses_wrong_session_even_if_it_changes_during_preflight(self):
+        bad = [dict(uid_answer="501"), dict(platform_name="Linux"), dict(deny="kern.nxprobe"),
+               dict(adsp="1"), dict(glink="2"), dict(recheck=INITIAL.replace("4000", "499")),
+               dict(initial=INITIAL.replace("4000", "0"), next_window=INITIAL.replace("idle", "expired"))]
+        bad += [dict(before_gate=g) for g in ("0", "2", "3", "4", "01", "1\n1")]
+        for report in (IDLE, FRESH.replace("gen=1", "gen=0"), INITIAL.replace("0000", "0110"),
+                       INITIAL.replace("idle", "expired"), INITIAL.replace("idle", "pending"),
+                       INITIAL.replace("4000", "750") + " diagnostic=1", INITIAL.replace("err=0", "err=1")):
+            bad.extend([dict(initial=report), dict(recheck=report)])
+        for case in bad:
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [], ""), p.stderr)
+
+    def test_notify_never_retries_or_falls_back(self):
+        pending = INITIAL.replace("idle", "pending")
+        for case in (dict(deny="staged"), dict(first_gate="1"), dict(first_gate="4", first=pending),
+                     dict(first_gate="2", first=pending, last_gate="1"),
+                     dict(first_gate="2", first=pending, last_gate="2", second=pending, third=pending),
+                     dict(first_gate="3", first=pending), dict(first=NEW),
+                     dict(first=FRESH.replace("3000", "990")+" diagnostic=1")):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+        for case in (dict(after_gate="4"), dict(after=NEW), dict(port=CURRENT+" ucsi_gen=2"),
+                     dict(port=CURRENT+"\nUNVERIFIED"), dict(after=FRESH+" UNVERIFIED")):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY, PROBE], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+
+    def test_staged_failure_is_validated_with_or_without_trace(self):
+        # The report can be published just before or after the staged gate.
+        for suffix, gate in (("", "4"), (TRACE, "2"), (TRACE, "4"), (TRACE.replace("step=18", "step=0"), "4"),
+                             (TRACE.replace("step=18", "step=11").replace("4000", "4294967295"), "4")):
+            with self.subTest(suffix=suffix, gate=gate):
+                p, writes = self.notify(first_gate=gate, first=FAILED+suffix)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+                self.assertIn("gen=1 version=0110 err=2 (timeout)" + suffix, p.stderr)
+                self.assertIn("No retry sent", p.stderr)
+        p, writes = self.staged(first_gate="2", first=IDLE.replace("idle", "pending"), last_gate="4",
+                                second=FAILED.replace("gen=1", "gen=6")+TRACE.replace("step=18", "step=6"))
+        self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED], ""), p.stderr)
+        self.assertIn("err=2 (timeout) step=6", p.stderr)
+        p, writes = self.staged(initial=INITIAL.replace("4000","800")+" diagnostic=1", first_gate="4",
+                                first=FAILED+TRACE+" diagnostic=1")
+        self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
+        self.assertIn("err=2 (timeout)"+TRACE, p.stderr)
+
+    def test_staged_rejects_malformed_failure_without_echo(self):
+        valid = FAILED+TRACE
+        bad = [valid+" UNVERIFIED", valid+"\nUNVERIFIED", valid+" step=18", valid.rsplit(" ", 1)[0]]
+        bad += [valid.replace(a, b) for a,b in (("err=2", "err=0"), ("err=2", "err=8"), ("gen=1", "gen=2"),
+                ("step=18", "step=19"), ("step=18", "step=01"), ("4000", "4294967296"),
+                ("cci=10000000", "cci=UNVERIFIED"), ("get_rx=1","get_rx=2"), ("ack_rx=1", "ack_rx=01"),
+                ("reads=20", "reads=-1"), ("notify=2", "notify=4294967296"),
+                ("bell_type=00000002", "bell_type=0"), ("bell_cci=20000000", "bell_cci=aaaaaaaaa"))]
+        for report in bad:
+            with self.subTest(report=report):
+                p, writes = self.notify(first_gate="4", first=report)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+                self.assertNotIn("err=", p.stderr)
 
     def test_staged_first_and_later_samples(self):
         pending = IDLE.replace("idle", "pending")
