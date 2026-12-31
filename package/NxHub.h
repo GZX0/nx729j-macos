@@ -17,7 +17,7 @@ template<class Platform, class Mapper, class Mapping=dma::Stream<Mapper>> class 
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
-    Power, Configuration, Class, PortChanged, Capability
+    Power, Configuration, Class, PortChanged, Capability, DirectInput
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
                   ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
@@ -46,6 +46,7 @@ struct Report {
     Step step=Step::Lease;
     bool touched=false, halted=false;
     unsigned completions=0, linkMbps=0;
+    unsigned directKbps=0, directConfig=0;
     HubConfig config{};
     HubDetails details{};
     bool configurationUnresolved=false;
@@ -87,7 +88,7 @@ class Probe {
     // Only BoardHost may supply a separate, live D+/D- grant. No fallback
     // to it on a lost QMP lease, no configuration of the external hub.
     bool (*highSpeed)(Bus &)=nullptr;
-    bool privateVm=false;
+    bool privateVm=false, directAllowed=false;
     using Query=Area::Query;
 
     bool fail(Result why) { r.result=why; return false; }
@@ -221,8 +222,11 @@ class Probe {
         for (unsigned i=0;i<200;++i) {
             if (!delay(1000) || !health() || !port(s)) return false;
             if ((s&reset) || !(s&prc)) continue;
-            if ((s&0x1e2)!=2 || (s&0x3c00)!=0xc00) return fail(Result::Speed);
-            speed=3; ready=true;
+            speed=(s>>10)&15;
+            if ((s&0x1e2)!=2 || !(caps.usb2Speeds&(1u<<speed)) ||
+                (speed!=hid::High && (!directAllowed || !inputRun || !highSpeed ||
+                 (speed!=hid::Full && speed!=hid::Low)))) return fail(Result::Speed);
+            ready=true;
             if (!set(reg,(s&keep)|prc) || !delay(10000) || !health() || !port(s)) return false;
             return !(s&prc) || fail(Result::Port);
         }
@@ -425,6 +429,12 @@ class Probe {
         bool external;
         bool live(uint64_t g) { return g==p.plan.generation && p.live(); }
         bool power(unsigned ma) {
+            if (p.speed==hid::Full || p.speed==hid::Low) {
+                // Only unconfigured EP0 reads precede identity. An actual
+                // address, not a guessed VID/PID, binds the unit load.
+                if (!p.directAllowed || external || base || ma>100) return false;
+                return id ? owner.permit(id,100,false) : !ma && p.live();
+            }
             return ma<=500 && base<=500-ma && owner.permit(id,base+ma,external);
         }
         void fence() { p.io.fence(); }
@@ -435,6 +445,14 @@ class Probe {
     template<class Owner>
     bool inputs(Owner &owner,HubConfig cfg,uint32_t id) {
         r.step=Step::Budget;
+        if (directAllowed && (speed==hid::Full || speed==hid::Low)) {
+            if (!highSpeed || id || cfg.number || !live()) return fail(Result::Power);
+            InputBus<Owner> bus{*this,owner,0,0,false};
+            hid::Transport<InputBus<Owner>> tx(bus,mem,caps,100);
+            if (!tx.beginRoot(plan.generation,root,speed,cmd,next))
+                return fail(Result::Address);
+            return pollInput(owner,bus,tx,cfg,true);
+        }
         if (speed!=3 || !cfg.protocol || cfg.protocol>2 || !(id&65535) ||
             (id&65535)==65535 || !active(Step::Budget,0) ||
             !query(Step::Budget,Query::Power,0,2)) return false;
@@ -483,9 +501,22 @@ class Probe {
             r.trace.code=tx.completion();
             return fail(Result::Configuration);
         }
+        return pollInput(owner,bus,tx,cfg,false);
+    }
+    template<class Owner,class Transfer>
+    bool pollInput(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct) {
         r.step=Step::Input;
-        hid::Session<decltype(tx),decltype(owner.sink)> session(tx,owner.sink);
-        bool ok=session.start(plan.generation,1,root,cfg,details);
+        hid::Session<Transfer,decltype(owner.sink)> session(tx,owner.sink);
+        bool ok=direct ? session.startRoot(plan.generation,speed,[&](uint32_t id) {
+            if (!id || bus.id || !live()) return false;
+            bus.id=id;
+            return bus.power(100);
+        }) : session.start(plan.generation,1,root,cfg,r.details);
+        if (direct) {
+            r.trace.budgetMa=session.rootMa();
+            r.configurationUnresolved=tx.unresolved();
+            if (ok) r.directConfig=session.configuration();
+        }
         const auto startMs=owner.nowMs();
         while (ok && owner.more()) {
             const auto now=owner.nowMs();
@@ -504,7 +535,11 @@ class Probe {
         r.keyboardReports=session.keyboardReports();
         r.mouseReports=session.mouseReports();
         r.inputError=unsigned(session.failure());
-        if (!ok || !tx.live(plan.generation)) return fail(Result::Changed);
+        if (!ok || !tx.live(plan.generation)) {
+            if (direct && session.failure()==hid::Failure::Power) return fail(Result::Power);
+            if (direct && session.failure()==hid::Failure::Unsupported) return fail(Result::OtherDevice);
+            return fail(Result::Changed);
+        }
         // EP0 and command cursors now belong to the wrapping transport.
         // Do not issue the old single-use Disable Slot at a stale offset.
         if (!tx.finish()) {
@@ -546,7 +581,15 @@ class Probe {
         if (!command(Step::Address,11,1,iova(inCtx),1u<<24)) return false;
         io.fence();
         if (!mem.addressed(caps,root,speed)) return fail(Result::Address);
-        if (!delay(2000) || !descriptor(Step::Read,0,18)) return false;
+        if (!delay(2000)) return false;
+        if (speed==hid::Full || speed==hid::Low) {
+            if (!directAllowed || !inputRun || !highSpeed) return fail(Result::Speed);
+            if (!inputRun(*this,inputOwner,{},0)) return false;
+            if (!r.inputs || !r.directConfig || r.configurationUnresolved) return fail(Result::Configuration);
+            r.result=Result::DirectInput;
+            return true;
+        }
+        if (!descriptor(Step::Read,0,18)) return false;
         bool hub=false;
         unsigned protocol=0;
         if (!mem.device(speed,hub,protocol)) return fail(Result::Descriptor);
@@ -616,9 +659,13 @@ public:
         if (r.touched) {
             r.halted=stop();
             if (!r.halted) r.result=Result::Retain;
-            else if (done && live()) r.linkMbps=mbps(speed);
+            else if (done && live()) {
+                if (r.result==Result::DirectInput) r.directKbps=speed==hid::Low?1500:12000;
+                else r.linkMbps=mbps(speed);
+            }
         }
         if (!r.linkMbps) { r.config={}; r.details={}; }
+        if (!r.directKbps) r.directConfig=0;
         return r;
     }
 };
@@ -808,12 +855,14 @@ private:
         Probe<BoardHost> probe(*this,area,cfg,grant,cc,kind);
         probe.privateVm=bool(cfg.cbar&255u);
         if (independent) probe.highSpeed=usb2Held;
+        probe.directAllowed=independent && sourceInput && !screenInput &&
+                            kind==Link::Usb2 && wiring==Wiring::UtmiOnly;
         auto r=check(probe);
         if (r.touched && r.halted) {
             if (!mapped()) r.result=Result::Retain;
-            else if (r.linkMbps && (!live() || !coreReady() || !sample(false))) r.result=Result::Changed;
+            else if ((r.linkMbps || r.directKbps) && (!live() || !coreReady() || !sample(false))) r.result=Result::Changed;
             if (r.result==Result::Retain || r.result==Result::Changed) {
-                r.linkMbps=0; r.config={}; r.details={};
+                r.linkMbps=0; r.directKbps=0; r.directConfig=0; r.config={}; r.details={};
             }
         }
         return r;

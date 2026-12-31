@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// USB 2.0 ch. 9 & 11, HID 1.11 ch. 7 and Appendix B. Only the first
-// tier of an already configured, high-speed hub with alternate setting 0.
+// USB 2.0 ch. 9 & 11, HID 1.11 ch. 7 and Appendix B. A direct
+// LS/FS root function or the first tier of an already configured HS hub.
 // The existing address-only Probe is NOT a transport for this session.
 #pragma once
 #include "NxHubConfig.h"
@@ -99,7 +99,7 @@ struct Device {
     }
 };
 
-enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Input };
+enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Input, Unsupported };
 
 // One serialized worker. Its owner keeps the controller and hub configured
 // and independently verifies VBUS, protection, load and the current insertion.
@@ -130,6 +130,7 @@ class Session {
     unsigned parent=0,root=0,resetting=0,total=0,children=0,selection=0;
     unsigned keyReports=0,pointerReports=0;
     bool active=false,started=false,scanned=false,selfPowered=false;
+    bool direct=false;
     Failure error=Failure::None;
     uint8_t body[Device::maxBytes]{};
 
@@ -176,11 +177,12 @@ class Session {
             sink.detach(epoch,id,proto);
             --total;
         }
-        if (p.slot) { bus.close(p.slot); --children; }
+        if (p.slot && !direct) { bus.close(p.slot); --children; }
         p={};
         if (resetting==id) resetting=0;
     }
     bool isolate(unsigned id) {
+        if (direct) return fail(Failure::Unsupported);
         // A disabled port cannot answer a later address assigned to another
         // device. Never clear power or change the hub's selected alternate.
         unsigned bits,change;
@@ -190,7 +192,8 @@ class Session {
         ports[id-1].state=State::Ignored;
         return true;
     }
-    bool identify(unsigned id) {
+    template<class Bind>
+    bool identify(unsigned id,Bind bind) {
         auto &p=ports[id-1];
         const auto slot=p.slot;
         uint8_t head[8]{},identity[18]{},config[9]{};
@@ -202,12 +205,20 @@ class Session {
         if (!tx(slot,0x80,6,0x100,0,identity,sizeof identity)) return false;
         for (unsigned j=0;j<sizeof head;++j) if (head[j]!=identity[j]) return fail(Failure::Transfer);
         if (identity[17]!=1) return isolate(id);
+        if (direct) {
+            const unsigned vid=HubConfig::le16(identity+8),pid=HubConfig::le16(identity+10);
+            if (!vid || vid==0xffff || !pid || pid==0xffff) return fail(Failure::Unsupported);
+            if (!bind(vid|(pid<<16))) return fail(Failure::Power);
+            uint8_t old=255;
+            if (!tx(slot,0x80,8,0,0,&old,1) || old) return fail(Failure::Transfer);
+        }
         if (!tx(slot,0x80,6,0x200,0,config,sizeof config)) return false;
         unsigned n=Device::bytes(config);
         if (!n) return isolate(id);
         if (!tx(slot,0x80,6,0x200,0,body,n)) return false;
         auto &dev=p.device;
         if (!Device::parse(config,body,n,p.speed,dev)) return isolate(id);
+        if (direct && dev.maxMa>100) return fail(Failure::Power);
         if (!live() || !bus.configure(slot,dev.endpoints,dev.count,dev.maxMa) || !live())
             return fail(Failure::Slot);
         if (!tx(slot,0,9,dev.number,0)) return false;
@@ -215,9 +226,11 @@ class Session {
         if (!tx(slot,0x80,8,0,0,&selected,1) || selected!=dev.number) return fail(Failure::Transfer);
         for (unsigned j=0;j<dev.count;++j)
             if (!tx(slot,0x21,0x0b,0,dev.endpoints[j].interface)) return false;
-        unsigned bits,change;
-        if (!health() || !status(id,bits,change)) return false;
-        if (!usable(bits) || change || speed(bits)!=p.speed) return fail(Failure::Hub);
+        if (!direct) {
+            unsigned bits,change;
+            if (!health() || !status(id,bits,change)) return false;
+            if (!usable(bits) || change || speed(bits)!=p.speed) return fail(Failure::Hub);
+        } else selection=selected;
         for (unsigned j=0;j<dev.count;++j) {
             if (!live() || !sink.attach(epoch,id,dev.endpoints[j].protocol)) return fail(Failure::Input);
             ++p.attached; ++total;
@@ -270,7 +283,7 @@ class Session {
         case State::Addressed:
             if (!usable(bits) || change || p.speed!=speed(bits)) return fail(Failure::Hub);
             // USB 2.0 9.2.6.3: leave at least 2 ms after SET_ADDRESS.
-            return now-p.since<2 || identify(id);
+            return now-p.since<2 || identify(id,[](unsigned){return false;});
         case State::Online:
             return (usable(bits) && !change && p.speed==speed(bits)) || fail(Failure::Hub);
         case State::Ignored: break;
@@ -291,10 +304,12 @@ class Session {
                 return fail(Failure::Transfer);
             // Reject a queued report after a disconnect or reconnect, even
             // if the hub has not signalled its change bitmap to the owner.
-            unsigned bits,change;
-            if (!status(id,bits,change)) return false;
-            if ((change&1) || !(bits&1)) { retire(id); return true; }
-            if (change || !usable(bits) || speed(bits)!=p.speed) return fail(Failure::Hub);
+            if (!direct) {
+                unsigned bits,change;
+                if (!status(id,bits,change)) return false;
+                if ((change&1) || !(bits&1)) { retire(id); return true; }
+                if (change || !usable(bits) || speed(bits)!=p.speed) return fail(Failure::Hub);
+            }
             bool rollover=false;
             if (ep.protocol==Keyboard) {
                 if (data[1]) return fail(Failure::Input);
@@ -328,11 +343,36 @@ public:
         if (!boundary() || !health()) { stop(); return false; }
         return true;
     }
+    // Input index 1 identifies the only root function to the sink. It is
+    // never used as a downstream port. The transport checks the real
+    // PORTSC before and after every transfer and every delivered report.
+    template<class Bind> bool startRoot(uint64_t generation,unsigned speed,Bind bind) {
+        if (started || !generation || (speed!=Low && speed!=Full)) return false;
+        epoch=generation;
+        started=active=direct=true;
+        ports[0].slot=1;
+        ports[0].speed=speed;
+        if (!identify(1,bind)) { stop(); return false; }
+        return true;
+    }
+    unsigned configuration() const { return selection; }
+    unsigned rootMa() const { return direct?ports[0].device.maxMa:0; }
     bool poll(uint64_t nowMs) {
         if (!active) return false;
         if (nowMs<last) fail(Failure::Clock);
         if (error!=Failure::None || !live()) { stop(); return false; }
         last=nowMs;
+        if (direct) {
+            if (nowMs-checked>=100) {
+                uint8_t cfg=0;
+                if (!tx(1,0x80,8,0,0,&cfg,1) || cfg!=selection) {
+                    fail(Failure::Transfer); stop(); return false;
+                }
+                checked=nowMs;
+            }
+            if (!inputs(1) || !live()) { stop(); return false; }
+            return true;
+        }
         if (nowMs-checked>=100) {
             if (!boundary()) { stop(); return false; }
             checked=nowMs;
@@ -358,7 +398,8 @@ public:
     void stop() {
         if (!active) return;
         active=false;
-        for (unsigned id=1;id<=hub.ports;++id) retire(id);
+        if (direct) retire(1);
+        else for (unsigned id=1;id<=hub.ports;++id) retire(id);
     }
     bool running() const { return active; }
     unsigned count() const { return total; }

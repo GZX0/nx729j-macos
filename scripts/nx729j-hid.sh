@@ -3,7 +3,8 @@
 # Manual, one-shot NX729J USB2 HID test. Run immediately after the matching
 # successful audit in the same root shell. Keep the phone awake, connection
 # unchanged and HDMI disconnected. No power, role, reset or automatic retry.
-# test-otg uses a bus-powered hub. test-hub requires a 5 V powered dock.
+# test-otg accepts a bus-powered hub or one direct LS/FS boot HID
+# function rated up to 100 mA. test-hub requires a 5 V powered dock.
 # An idle pin C or D assignment can coexist with D+/D-. No AUX, PIPE,
 # QMP, display, SuperSpeed or assignment change is requested here.
 set -efu
@@ -228,7 +229,7 @@ set -- $sample
 
 result() {
     wire=$(/usr/sbin/sysctl -n kern.nxhost && printf '#') || return 1
-    printf '%s\n' "$wire" | /usr/bin/awk -v gen="$1" -v pair="$2" '
+    printf '%s\n' "$wire" | /usr/bin/awk -v gen="$1" -v pair="$2" -v otg="$otg" '
     NR==2 && $0=="#" {done=1; next}
     NR!=1 || length($0)>511 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
     $0=="host=busy" {out="pending"; next}
@@ -237,11 +238,16 @@ result() {
         if ($1=="host=running" && NF==20 && $3=="step=none" && $4=="input=0") {
             out="pending"; next
         }
-        if (NF!=26 || $1!~/^host=(hub|retry|stopped|retained)$/ || $4!="input=" pair ||
+        if (NF!=26 || $1!~/^host=(hub|direct|retry|stopped|retained)$/ || $4!="input=" pair ||
             $6!~/^page=[0-9a-f]+$/ || length($6)!=8 || $9!~/^phy=[0-9]+$/ ||
             $11!~/^reg=[0-9a-f]+$/ || length($11)!=12 || $12!~/^value=[0-9a-f]+$/ || length($12)!=14 ||
             $21!="hid=1" || $22!~/^inputs=[0-8]$/ || $24!~/^unresolved=[01]$/) exit 1
         split("host gen step input rail page dma pinned phy err reg value writes repeater xhc result completions halted mbps config hid inputs input_err unresolved kbd_reports mouse_reports",keys," ")
+        if ($1=="host=direct") {
+            if (otg!=1 || $3!="step=direct" || $16!="result=22" ||
+                ($19!="kbps=1500" && $19!="kbps=12000") || $22!~/^inputs=[12]$/) exit 1
+            keys[19]="kbps"
+        }
         for (j=1;j<=26;j++) {
             if (index($j,keys[j] "=")!=1) exit 1
             if (j==1 || j==3 || j==6 || j==11 || j==12) continue
@@ -264,6 +270,7 @@ while :; do
             # inputs counts discovered interfaces. The two report counts
             # separately record input traffic. No key or motion data here.
             case "$line" in
+                host=direct\ *' step=direct '*' rail=2 page=000 dma=2 pinned=1 '*' err=0 '*' result=22 '*' halted=1 kbps='*' config='[1-9]*' hid=1 inputs='[12]' input_err=0 unresolved=0 kbd_reports='*' mouse_reports='*) exit 0 ;;
                 host=hub\ *' step=hub '*' rail=2 page=000 dma=2 pinned=1 '*' err=0 '*' result=15 '*' halted=1 mbps=480 config='[1-9]*' hid=1 inputs='[1-8]' input_err=0 unresolved=0 kbd_reports='*' mouse_reports='*) exit 0 ;;
                 *) exit 1 ;;
             esac ;;

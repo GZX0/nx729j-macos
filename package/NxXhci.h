@@ -29,6 +29,8 @@ enum class Link { Usb2, Usb3 };
 struct Caps {
     unsigned op=0, door=0, runtime=0, ports=0, usb2=0, usb3=0, stride=0, pads=0;
     unsigned hsSlot=0, ssSlot=0, speeds=0;
+    // Bit n means the USB2 port advertises standard xHCI Speed ID n.
+    unsigned usb2Speeds=0;
     unsigned port(unsigned id) const { return op+0x400+16*(id-1); }
     unsigned ir() const { return runtime+32; }
 };
@@ -87,16 +89,21 @@ bool identify(Read read, Caps &out) {
             covered|=1u<<(port-1);
             if (major==2) {
                 if (c.usb2) return false;
-                bool hs=!psi; // standard USB2 speed IDs if PSIC is zero
+                // USB2 default IDs apply only when the PSI table is absent.
+                // Never treat an unrecognised local ID as low/full speed.
+                c.usb2Speeds=psi?0u:14u;
                 for (unsigned i=0;i<psi;++i) {
                     uint32_t speed=0;
                     if (!read(pos+16+4*i,speed) || !speed || speed==UINT32_MAX) return false;
-                    if ((speed&15)==3) {
-                        if (hs || (speed&255)!=0x23 || (speed>>16)!=480) return false;
-                        hs=true;
+                    const unsigned sid=speed&15;
+                    if (sid>=1 && sid<=3) {
+                        const unsigned expected=sid==1?0x000c0021u:
+                            sid==2?0x05dc0012u:0x01e00023u;
+                        if ((c.usb2Speeds&(1u<<sid)) || (speed&0xffff00ffu)!=expected) return false;
+                        c.usb2Speeds|=1u<<sid;
                     }
                 }
-                if (!hs) return false;
+                if (!(c.usb2Speeds&8)) return false;
                 c.usb2=port;
                 c.hsSlot=slot&31;
             } else {
@@ -155,7 +162,9 @@ struct Area {
         put(inCtx+4,3);
         put(slot,(1u<<27)|(speed<<20));
         put(slot+4,port<<16);
-        put(ep+4,((speed==3?64u:512u)<<16)|(4u<<3)|(3u<<1));
+        // For a directly attached LS/FS function start at 8 bytes and
+        // evaluate EP0 after the first eight descriptor bytes (USB 2 §9.6.1).
+        put(ep+4,((speed<=2?8u:speed==3?64u:512u)<<16)|(4u<<3)|(3u<<1));
         put(ep+8,iova(control)|1);
         put(ep+16,8);
     }

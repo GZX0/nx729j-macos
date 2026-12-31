@@ -42,7 +42,7 @@ struct Summary {
     unsigned misc, status, indications, inputs, inputError;
     unsigned keyboardReports, mouseReports;
     xhci::InputTrace trace;
-    unsigned elapsed;
+    unsigned elapsed, directKbps;
     bool hid, unresolved, observed, checked;
     nx_display_usb::Link link;
 };
@@ -429,8 +429,16 @@ public:
         report.hstep=unsigned(r.step); report.result=unsigned(r.result);
         report.commands=r.completions; report.halted=r.halted;
         if (report.dma!=2 || r.result==xhci::Result::Retain || (r.touched && !r.halted)) return Retained;
-        if (r.result!=xhci::Result::Hub || !r.halted || r.linkMbps!=480 ||
-            !r.config.number || !line() || !rails()) return Stopped;
+        if (!r.halted || r.configurationUnresolved || !line() || !rails()) return Stopped;
+        if (r.result==xhci::Result::DirectInput) {
+            if (!hidTrial || !sourcePort || screen || !r.directConfig || !r.inputs || r.inputs>2 ||
+                r.inputError || (r.directKbps!=1500 && r.directKbps!=12000)) return Stopped;
+            report.step="direct";
+            report.directKbps=r.directKbps;
+            report.config=r.directConfig;
+            return Enumerated;
+        }
+        if (r.result!=xhci::Result::Hub || r.linkMbps!=480 || !r.config.number) return Stopped;
         report.mbps=r.linkMbps;
         report.config=r.config.number;
         return Enumerated;
@@ -576,12 +584,18 @@ extern "C" int nx_host_text(char *out,size_t n) {
     const auto gen=requested;
     drop();
     const char *label=s==Idle?"idle":pending?"running":s==Retryable?"retry":s==Stopped?"stopped":
-                      s==Enumerated?"hub":"retained";
-    const int size=snprintf(out,n,"host=%s gen=%u step=%s input=%u rail=%d page=%03x dma=%d pinned=%u "
+                      s==Enumerated?(r.directKbps?"direct":"hub"):"retained";
+    // Keep the original host ABI and its format string for all other modes.
+    const int size=snprintf(out,n,r.directKbps ?
+        "host=%s gen=%u step=%s input=%u rail=%d page=%03x dma=%d pinned=%u "
+        "phy=%u err=%u reg=%08x value=%08x writes=%u repeater=%d xhc=%u result=%u "
+        "completions=%u halted=%u kbps=%u config=%u" :
+        "host=%s gen=%u step=%s input=%u rail=%d page=%03x dma=%d pinned=%u "
         "phy=%u err=%u reg=%08x value=%08x writes=%u repeater=%d xhc=%u result=%u "
         "completions=%u halted=%u mbps=%u config=%u",label,gen,r.step?r.step:"none",
         r.pair,r.rails,r.page,r.dma,unsigned(r.pinned),r.phy,r.error,r.reg,r.last,
-        r.writes,r.repeater,r.hstep,r.result,r.commands,unsigned(r.halted),r.mbps,r.config);
+        r.writes,r.repeater,r.hstep,r.result,r.commands,unsigned(r.halted),
+        r.directKbps?r.directKbps:r.mbps,r.config);
     if (!r.hid || size<0 || size_t(size)>=n) return size;
     const int extra=snprintf(out+size,n-size_t(size)," hid=1 inputs=%u input_err=%u unresolved=%u "
                              "kbd_reports=%u mouse_reports=%u",r.inputs,r.inputError,unsigned(r.unresolved),

@@ -161,14 +161,31 @@ public:
         a.put(ep+16,8);
         return true;
     }
-    bool configure(unsigned slot,const Endpoint *eps,unsigned count) {
-        unsigned port,speed,deq,last,flags;
-        if (!device(slot,2,1,port,speed,deq) || !endpoints(speed,eps,count,last,flags)) return false;
+private:
+    // Slot 1 is either the HS parent or the only device. In the latter
+    // case there is no TT, no route string and no pending downstream slot.
+    // Never derive a DMA pointer from the reported device address.
+    bool direct(unsigned speed,unsigned expected,unsigned last,unsigned &deq) const {
+        if (!layout(c.usb2) || (speed!=Low && speed!=Full) ||
+            !(c.usb2Speeds&(1u<<speed)) || !state(outCtx,expected) ||
+            a.get(outCtx)!=((last<<27)|(speed<<20)) || a.get(outCtx+4)!=(c.usb2<<16) ||
+            a.get(outCtx+8)) return false;
+        for (unsigned s=2;s<=5;++s) if (a.get(dcbaa+8*s)) return false;
+        const unsigned ep=outCtx+c.stride,cfg=a.get(ep+4);
+        deq=a.get(ep+8);
+        return (a.get(ep)&7)==1 && (cfg&0xff38)==(4u<<3) && Device::packet(speed,cfg>>16) &&
+               !a.get(ep+12) && !(deq&14) && deq-iova(control)<ringSize*16;
+    }
+    // For a root function only the unused slot-2 interrupt rings and
+    // packet buffers are borrowed. DCBAA[2] remains zero throughout.
+    bool add(unsigned slot,unsigned port,unsigned speed,const Endpoint *eps,unsigned count) {
+        unsigned last,flags;
+        if (!endpoints(speed,eps,count,last,flags)) return false;
         const unsigned ctx=inCtx+c.stride;
         begin(flags);
         a.put(ctx,(last<<27)|(speed<<20)|port);
         a.put(ctx+4,c.usb2<<16);
-        a.put(ctx+8,translator(port,speed));
+        a.put(ctx+8,port?translator(port,speed):0);
         for (unsigned i=0;i<count;++i) {
             const auto &e=eps[i];
             const unsigned ep=ctx+dci(e)*c.stride;
@@ -180,20 +197,51 @@ public:
         return true;
     }
     // Check immediately after Configure Endpoint, before any IRQ doorbell.
-    bool configured(unsigned slot,const Endpoint *eps,unsigned count) const {
-        unsigned port,speed,deq,last,flags;
-        if (!valid(slot) || !layout(c.usb2) ||
-            !endpoints((a.get(child(slot))>>20)&15,eps,count,last,flags) ||
-            !device(slot,3,last,port,speed,deq)) return false;
+    bool checked(unsigned base,unsigned slot,unsigned speed,const Endpoint *eps,unsigned count) const {
         for (unsigned i=0;i<count;++i) {
             const auto &e=eps[i];
-            const unsigned ep=child(slot)+dci(e)*c.stride;
+            const unsigned ep=base+dci(e)*c.stride;
             if ((a.get(ep)&0xffffff07)!=((exponent(speed,e.interval)<<16)|1u) ||
                 (a.get(ep+4)&0xffffff38)!=((e.packet<<16)|(7u<<3)) ||
                 a.get(ep+8)!=(iova(ring(slot,i+1))|1) || a.get(ep+12) ||
                 (a.get(ep+16)>>16)!=e.packet) return false;
         }
         return true;
+    }
+public:
+    bool configure(unsigned slot,const Endpoint *eps,unsigned count) {
+        unsigned port,speed,deq;
+        return device(slot,2,1,port,speed,deq) && add(slot,port,speed,eps,count);
+    }
+    bool configured(unsigned slot,const Endpoint *eps,unsigned count) const {
+        unsigned port,speed,deq,last,flags;
+        return valid(slot) && layout(c.usb2) &&
+            endpoints((a.get(child(slot))>>20)&15,eps,count,last,flags) &&
+            device(slot,3,last,port,speed,deq) && checked(child(slot),slot,speed,eps,count);
+    }
+    bool rootAddressed(unsigned speed,unsigned mps) const {
+        unsigned deq;
+        return direct(speed,2,1,deq) && (a.get(outCtx+c.stride+4)>>16)==mps;
+    }
+    bool rootPacket(unsigned mps) {
+        unsigned deq;
+        if (!direct(Full,2,1,deq) || !Device::packet(Full,mps) ||
+            (a.get(outCtx+c.stride+4)>>16)!=8) return false;
+        const unsigned ep=inCtx+2*c.stride;
+        begin(2);
+        a.put(ep+4,(mps<<16)|(4u<<3)|(3u<<1));
+        a.put(ep+8,deq);
+        a.put(ep+16,8);
+        return true;
+    }
+    bool rootConfigure(unsigned speed,const Endpoint *eps,unsigned count) {
+        unsigned deq;
+        return direct(speed,2,1,deq) && add(2,0,speed,eps,count);
+    }
+    bool rootConfigured(unsigned speed,const Endpoint *eps,unsigned count) const {
+        unsigned deq,last,flags;
+        return endpoints(speed,eps,count,last,flags) && direct(speed,3,last,deq) &&
+               checked(outCtx,2,speed,eps,count);
     }
 };
 } // namespace nx_usb::xhci::hid

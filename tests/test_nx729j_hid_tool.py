@@ -215,6 +215,18 @@ exit {helper_exit}
         for dp in (False,True):
             self.check(4,0,args=("test-hub",),dp=dp)
 
+    def test_direct_unit_load(self):
+        direct=(HUB.replace("host=hub","host=direct").replace("step=hub","step=direct")
+                .replace("result=15","result=22").replace("mbps=480","kbps=1500"))
+        self.assertEqual(self.check(4,0,result=direct),direct+"\n")
+        self.check(4,0,result=direct.replace("kbps=1500","kbps=12000"))
+        self.check(4,args=("test-hub",),result=direct)
+        for old,bad in (("kbps=1500","kbps=1000"),("kbps=1500","mbps=12"),("result=22","result=15"),
+                        ("step=direct","step=hub"),("halted=1","halted=0"),("unresolved=0","unresolved=1")):
+            self.check(4,result=direct.replace(old,bad))
+        for n in ("0","3","8"):
+            self.check(4,result=direct.replace("inputs=2","inputs="+n))
+
     def test_real_otg_sampler(self):
         self.assertEqual(self.check(4,0,chain=True),HUB+"\n")
 

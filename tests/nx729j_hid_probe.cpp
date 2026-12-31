@@ -617,6 +617,7 @@ static void rejected() {
         assert(reports[2]==std::vector<uint8_t>(8) && reports[3]==std::vector<uint8_t>(3));
     }
 }
+#include "nx729j_hid_root.inc"
 int main() {
     IOService provider;
     nx_usb_hid_ready(&provider);
@@ -635,5 +636,6 @@ int main() {
     rejected();
     boards();
     fourLaneDock();
+    directRootTests();
     return 0;
 }

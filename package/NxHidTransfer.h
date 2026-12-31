@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// USB2 xHC: transport for one HS single-TT hub and up to four HID children.
+// USB2 xHC: transport for a single FS/LS boot HID device or one
+// HS single-TT hub and up to four HID children.
 // No bus-master enable, port power, link mode, clock or DMA ownership here.
 // The owner keeps the same guarded window and bounds every access, including
 // the time spent polling for completions. A failed lease never resumes.
@@ -37,7 +38,8 @@ class Transport {
     Child devices[4]{};
     uint64_t epoch=0;
     unsigned root=0,tt=0,ports=0,dequeue=0,phase=1,total=0;
-    unsigned perPort;
+    unsigned perPort, directSpeed=0;
+    bool selected=false;
     bool invalid=false, releasing=false;
     unsigned lastCode=0, lastPort=0;
     bool fail() { invalid=true; return false; }
@@ -56,7 +58,8 @@ class Transport {
         // upstream port invalidates every outstanding downstream report.
         if (!read(caps.op+4,st) || (st&0x1f05) || !read(caps.port(root),p)) return fail();
         lastPort=p;
-        return ((p&0x3fff)==0xe03 && !(p&0x80fe0000)) || fail();
+        const auto expected=0x203u|((directSpeed?directSpeed:High)<<10);
+        return ((p&0x3fff)==expected && !(p&0x80fe0000)) || fail();
     }
     static unsigned slotBase(unsigned slot) { return 0x18000+(slot-2)*0x2000; }
     bool freeSlot(unsigned slot) const {
@@ -64,6 +67,7 @@ class Transport {
     }
     static unsigned dci(const Endpoint &ep) { return 2u*(ep.address&15u)+1; }
     Child *find(unsigned slot) {
+        if (directSpeed) return slot==1?devices:nullptr;
         if (slot<2 || slot>5 || !devices[slot-2].port) return nullptr;
         return devices+slot-2;
     }
@@ -160,7 +164,7 @@ class Transport {
         return door(at,0,0) && wait(at,slot,enabled);
     }
     bool allowed(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned idx,unsigned bytes) {
-        if (slot==1) {
+        if (slot==1 && !directSpeed) {
             if (type==0) return releasing && req==9 && !val && !idx && !bytes;
             if (type==0x80) return !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1));
             if (type==0xa0) return req==0 && !val && !idx && bytes==4;
@@ -174,7 +178,10 @@ class Transport {
         if (type==0x80 && req==6 && !idx && !child->n)
             return (val==0x100 && (bytes==8 || bytes==18)) ||
                    (val==0x200 && bytes>=9 && bytes<=Device::maxBytes);
+        if (directSpeed && type==0x80 && req==8) return bytes==1 && !val && !idx;
         if (!child->n) return false;
+        if (directSpeed && type==0 && req==9)
+            return !bytes && !idx && (releasing ? selected && !val : !selected && val && val<=255);
         if (type==0 && req==9) return !bytes && val && val<=255 && !idx;
         if (type==0x80 && req==8) return bytes==1 && !val && !idx;
         if (type==0x21 && req==11 && !val && !bytes)
@@ -203,6 +210,26 @@ public:
         return (healthy() && read(4,v) && (v&255)>=5 && read(caps.op+0x38,v) && (v&255)==5 &&
                 ctx.hub(root,ports,tt) && command(12,1) && ctx.hubConfigured(root,ports,tt)) || fail();
     }
+    // Continue the just-addressed slot 1. No second Enable Slot, hub
+    // descriptor, port feature or transaction translator is involved.
+    bool beginRoot(uint64_t generation,unsigned rootPort,unsigned speed,
+                   unsigned firstCommand,unsigned firstEvent) {
+        if (invalid || epoch || !mem.p || !generation || perPort!=100 ||
+            rootPort!=caps.usb2 || !rootPort || rootPort>caps.ports || caps.pads>17 ||
+            firstCommand!=3 || firstEvent>=ringSize || !ctx.rootAddressed(speed,8) ||
+            mem.get(outCtx+caps.stride+8)!=(iova(xhci::control)|1)) return fail();
+        epoch=generation; root=rootPort; directSpeed=speed;
+        devices[0].speed=speed;
+        cmd={commands,ringSize,firstCommand,1};
+        ep0={xhci::control,ringSize,0,1};
+        dequeue=firstEvent;
+        uint32_t v=0;
+        if (!healthy() || !read(4,v) || (v&255)<5 || !read(caps.op+0x38,v) || (v&255)!=5)
+            return fail();
+        clear(Contexts::child(2),0x2000);
+        return healthy();
+    }
+    bool unresolved() const { return directSpeed && selected; }
     bool live(uint64_t generation) { return (generation==epoch && healthy()) || fail(); }
     bool control(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned index,uint8_t *data,unsigned bytes) {
         if (!healthy() || !allowed(slot,type,req,val,index,bytes) || (bytes && !data)) return fail();
@@ -213,13 +240,14 @@ public:
                                   (2u<<10)|64|(bytes?3u<<16:0u),true);
         if(bytes) push(ring,iova(addr),0,bytes,(3u<<10)|(1u<<16)|4,false);
         const unsigned end=push(ring,0,0,0,(4u<<10)|32|(bytes?0u:1u<<16),false);
+        if (directSpeed && !type && req==9 && val) selected=true;
         if (!door(start,slot,1) || !wait(end,slot,nullptr,true)) return false;
         bus.fence();
         for(unsigned j=0;j<bytes;++j)data[j]=mem.p[addr+j];
         return healthy();
     }
     unsigned address(unsigned hubSlot,unsigned rootPort,unsigned port,unsigned speed,unsigned ttBits) {
-        if (!healthy() || hubSlot!=1 || rootPort!=root || !port || port>ports ||
+        if (directSpeed || !healthy() || hubSlot!=1 || rootPort!=root || !port || port>ports ||
             ttBits!=tt || speed<1 || speed>3 || !bus.power(total+100)) {fail(); return 0;}
         for(const auto &d:devices) if(d.port==port) {fail(); return 0;}
         unsigned slot=0;
@@ -235,6 +263,8 @@ public:
     }
     bool packet(unsigned slot,unsigned mps) {
         Child *ch=find(slot);
+        if (directSpeed) return (ch && !ch->n && healthy() && ctx.rootPacket(mps) &&
+            command(13,slot) && ctx.rootAddressed(Full,mps)) || fail();
         return (ch && !ch->n && ch->speed==Full && Device::packet(Full,mps) && healthy() &&
                 ctx.packet(slot,mps) && command(13,slot) && ctx.addressed(slot,root,ch->port,Full) &&
                 (mem.get(Contexts::child(slot)+caps.stride+4)>>16)==mps) || fail();
@@ -245,10 +275,14 @@ public:
         unsigned budget=total-d->ma+(ma<100?100:ma);
         if (!bus.power(budget)) return fail();
         total=budget; d->ma=ma<100?100:ma;
-        if (!ctx.configure(slot,eps,count) || !command(12,slot) || !ctx.configured(slot,eps,count)) return fail();
+        if (directSpeed) {
+            if (!ctx.rootConfigure(directSpeed,eps,count) || !command(12,1) ||
+                !ctx.rootConfigured(directSpeed,eps,count)) return fail();
+        } else if (!ctx.configure(slot,eps,count) || !command(12,slot) ||
+                   !ctx.configured(slot,eps,count)) return fail();
         for(unsigned j=0;j<count;++j) {
             d->pipes[j].ep=eps[j];
-            d->pipes[j].ring={slotBase(slot)+0x1200+0x200*j,32,0,1};
+            d->pipes[j].ring={Contexts::ring(directSpeed?2:slot,j+1),32,0,1};
         }
         d->n=count;
         return healthy();
@@ -266,7 +300,7 @@ public:
             Pipe &p=d->pipes[j];
             if (!same(p.ep,ep)) continue;
             if (p.waiting) return 0;
-            const unsigned addr=slotBase(slot)+0x1800+0x40*j;
+            const unsigned addr=Contexts::input(directSpeed?2:slot,j);
             unsigned got=0;
             if (p.completed) {
                 bus.fence();
@@ -283,7 +317,7 @@ public:
     }
     void close(unsigned slot) {
         auto *d=find(slot);
-        if (!d || !healthy() || !command(10,slot)) {fail();return;}
+        if (directSpeed || !d || !healthy() || !command(10,slot)) {fail();return;}
         bus.fence();
         mem.put(dcbaa+8*slot,0);mem.put(dcbaa+8*slot+4,0);
         total-=d->ma;
@@ -292,13 +326,15 @@ public:
         bus.fence();
     }
     bool finish() {
-        if (!healthy() || releasing || total) return fail();
+        if (!healthy() || releasing || (directSpeed ? (!selected || total!=100) : total!=0))
+            return fail();
         for(unsigned id=2;id<=5;++id) if(find(id) || !freeSlot(id)) return fail();
         releasing=true;
         uint8_t active=255;
         if (!control(1,0,9,0,0,nullptr,0) || !control(1,0x80,8,0,0,&active,1) ||
             active || !command(10,1)) return fail();
         bus.fence();
+        selected=false;
         invalid=true;
         return true;
     }
