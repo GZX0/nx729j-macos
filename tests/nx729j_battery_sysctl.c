@@ -511,7 +511,7 @@ static void test_adsp(void) {
 static int ucsi_gate, ucsi_calls;
 static int start_ucsi(int action) {
     if (!action) return ucsi_gate;
-    assert(action==5 && !uid && ucsi_gate==1);
+    assert(!uid && ((action==5 && ucsi_gate==1) || (action==6 && ucsi_gate==3)));
     ++ucsi_calls;
     ucsi_gate=2;
     return 0;
@@ -531,6 +531,15 @@ static void test_ucsi_notify(void) {
     assert(run(&nxglink_start,&write)==EINVAL && !ucsi_calls);
     assert(!run(&nxucsi_start,&write) && ucsi_calls==1);
     assert(run(&nxucsi_start,&write)==EBUSY && ucsi_calls==1);
+    value=6;
+    for (ucsi_gate=0;ucsi_gate<=4;++ucsi_gate) {
+        if (ucsi_gate!=3) assert(run(&nxucsi_start,&write)==EBUSY && ucsi_calls==1);
+    }
+    ucsi_gate=3; uid=501;
+    assert(run(&nxucsi_start,&write)==EPERM && ucsi_calls==1);
+    uid=0;
+    assert(!run(&nxucsi_start,&write) && ucsi_calls==2);
+    assert(run(&nxucsi_start,&write)==EBUSY && ucsi_calls==2);
 }
 
 int main(void) {

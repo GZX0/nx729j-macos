@@ -88,6 +88,12 @@ class Stream {
     uint64_t generation = 0;
     uint32_t cr = 0, id0 = 0, id1 = 0, id2 = 0;
     bool wire = false;
+    // A competing mapping may have valid descriptors and still not be
+    // the mapping this stream published. Keep the original ASID + PA pair
+    // and virtual aliases; sizes, SID and IOVA are fixed by walkWireTables.
+    const uint8_t *mappedData = nullptr;
+    const uint64_t *mappedTables = nullptr;
+    uint64_t mappedPa = 0, mappedTtbr = 0;
 
     bool owned() { return io.locked(generation, where); }
     bool get(uint32_t reg, uint32_t &v) {
@@ -200,6 +206,22 @@ public:
     Stream &operator=(const Stream &) = delete;
     StreamState state() const { return phase; }
 
+    // Transfer between quiescent owners of this same controller, e.g.
+    // before starting the host and again after HCHalted. Caller holds the
+    // Apps SMMU lock. Never infer a mapping from a table walk alone or
+    // reuse an old lease after an ASID/bank change. No SMMU writes here.
+    [[nodiscard]] bool verifyMapped(Owner &owner, Reservation slot, Window area, const Config &plan) {
+        return &owner == &io && phase == StreamState::Mapped && wire &&
+               generation && generation == plan.generation &&
+               slot.slot == where.slot && slot.bank == where.bank &&
+               area.data == mappedData && area.tables == mappedTables &&
+               plan.dataPa == mappedPa && plan.ttbr0 == mappedTtbr &&
+               plan.tcr == 0x803020 && plan.tcr2 == 0x38001 && plan.mair == 0xff44 &&
+               plan.sctlr == 0xc01027 && plan.cbar == 0x1f300 && plan.cba2r == 1 &&
+               owned() && wireCheck(area, plan, Route::Published) &&
+               stable() && exclusive(Route::Published) && owned();
+    }
+
     // allowWireWalk permits only the measured NX729J ATOSNS geometry.
     // It cannot turn a failed hardware translation into a software pass.
     bool attach(Reservation slot, Window area, const Config &plan, bool allowWireWalk = false) {
@@ -226,6 +248,10 @@ public:
             !same(match(), 0) || !put(match(), 0x80000000u | kSid) ||
             (wire && !wireCheck(area, plan, Route::Published)) ||
             !same(route(), where.bank) || !same(cb + 0x58, 0) || !owned()) return false;
+        mappedData = area.data;
+        mappedTables = area.tables;
+        mappedPa = plan.dataPa;
+        mappedTtbr = plan.ttbr0;
         phase = StreamState::Mapped;
         return true;
     }

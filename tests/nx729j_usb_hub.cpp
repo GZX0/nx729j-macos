@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "NxHub.h"
+#include "NxHostDma.h"
 #include "NxHostPath.h"
 #include "nx729j_usb_fixture.h"
 using namespace nx_usb::xhci;
@@ -21,6 +22,7 @@ struct Bus : WireIo {
     uint32_t regs[0x8000/4]{};
     Area mem{data};
     Config cfg{};
+    Stream<WireIo> stream{static_cast<WireIo &>(*this)};
     // Supplied by a PD dock with a two-lane DP allocation. The phone
     // remains a data host despite being the power sink.
     nx_qmp::Route path{nx_qmp::Mode::Usb3Dp2,nx_qmp::Data::Host,true,false,7,11,0x406b0000};
@@ -33,7 +35,6 @@ struct Bus : WireIo {
     Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
         assert(build(*this,window,console,cfg)==Status::Ok);
-        Stream stream(static_cast<WireIo &>(*this));
         assert(stream.attach({1,2},window,cfg,true));
         assert(stream.state()==StreamState::Mapped);
         if (fault==tablesDamaged) tables[1024+5]^=0x1000;
@@ -318,6 +319,270 @@ static void observedPaths() {
             assert(r.result==Result::Hub && r.halted && r.completions==7 &&
                    r.linkMbps==mbps(id) && r.config.selfPowered);
         }
+    }
+}
+
+// Exercise the physical register adapter separately from the message
+// decoder. Only the virtual xHC can be written and the Apps SMMU lock
+// may never span a host access, port read or wait.
+struct BoardDock : ObservedDock {
+    bool lockedNow=false, allowMap=true, allowHost=true, allowPd=true, allowQmp=true;
+    bool corruptOnStop=false, expired=false, retuned=false;
+    unsigned samples=0, grants=0, maps=0, checks=0, coreReads=0;
+    unsigned poison=0, lossAt=0;
+    uint32_t flipBits=0;
+    BoardDock(unsigned id,unsigned flip=0,unsigned mux=0) : ObservedDock(id,flip,mux?mux:1) {
+        if (!mux) {
+            before.alt={}; before.alt.listening=true;
+            before.pan.notices=before.pan.confirmed=0;
+            after=before;
+        }
+        port.repeater={"host",0x0b0e,0x80,0x80,0x40,0x40,nx_eusb2::mainline,true};
+    }
+    bool hostHeld(Window w,const Config &c,Reservation where) {
+        return allowHost && where.slot==1 && where.bank==2 && Bus::owned(w,c);
+    }
+    bool lockStream() {
+        assert(!lockedNow && !running);
+        ++maps;
+        lockedNow=allowMap;
+        return lockedNow;
+    }
+    void unlockStream() { assert(lockedNow); lockedNow=false; }
+    uint64_t nowMs() const { return 100+elapsed/1000+(expired && bells?1000:0); }
+    bool evidence(nx_host_path::Evidence &out,uint64_t &stamp) {
+        assert(!lockedNow && !running);
+        out=samples++<2?before:after;
+        stamp=nowMs();
+        return true;
+    }
+    bool contact(nx_port_live::Status &out) {
+        assert(!lockedNow && !running);
+        out=port;
+        if (retuned && bells) out.repeater.tune=nx_eusb2::vendor;
+        return true;
+    }
+    bool pdSinkHeld(uint64_t generation,const nx_host_path::Evidence &e,const nx_qmp::Contact &c) {
+        assert(!lockedNow && generation==1 && e.port.generation==11 && e.port.status==cc.status &&
+               c.misc==cc.misc && c.status==cc.status && c.generation==cc.generation);
+        if (++checks==lossAt) cable=false;
+        return cable && allowPd;
+    }
+    bool qmpHeld(uint64_t generation,const nx_qmp::Route &r,Link link) {
+        assert(!lockedNow && generation==1 && path==r && (link==Link::Usb3)==usb3);
+        ++grants;
+        return allowQmp;
+    }
+    bool readPhysical(uint64_t pa,uint32_t &v) {
+        assert(!lockedNow && pa>=0x0a600000 && pa<0x0a700000);
+        const unsigned off=unsigned(pa-0x0a600000);
+        if (off<0x8000) return Bus::load32(off,v);
+        assert(!running);
+        ++coreReads;
+        switch (off) {
+        case 0xc120: v=0x33313130; break;
+        case 0xc140: v=0x4020400a; break;
+        case 0xc110: v=0x1000; break;
+        case 0xc118: v=1; break;
+        case 0xc2c0: assert(usb3); v=0; break;
+        case 0xf8808: v=usb3?4:13; break;
+        case 0xc200: case 0xf8810: case 0xf8830: v=0; break;
+        default: assert(false); return false;
+        }
+        if (off==poison) v^=flipBits;
+        return true;
+    }
+    bool writeHost(uint64_t pa,uint32_t word) {
+        assert(!lockedNow && pa>=0x0a600000 && pa<0x0a608000);
+        const bool done=Bus::store32(unsigned(pa-0x0a600000),word);
+        if (corruptOnStop && bells && !running) at(cb+0x20)^=0x4000;
+        return done;
+    }
+    Report runBoard() {
+        BoardHost h(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,
+                    usb3?Link::Usb3:Link::Usb2);
+        const Report result=h.run();
+        const unsigned transactions=nread+nwrite+coreReads+maps;
+        assert(h.run().result==Result::Refused && transactions==nread+nwrite+coreReads+maps);
+        assert(!lockedNow && writes==15 && !result.configurationUnresolved);
+        if (result.result!=Result::Hub) assert(!result.linkMbps && !result.config.number);
+        return result;
+    }
+    void reject() {
+        const Report r=runBoard();
+        assert(r.result==Result::Refused && !r.touched && !nread && !nwrite && !bells);
+    }
+};
+
+static void boardPaths() {
+    for (unsigned id=3;id<=5;++id) for (unsigned flip=0;flip<2;++flip)
+    for (unsigned mux=0;mux<=3;++mux) {
+        BoardDock b(id,flip,mux);
+        if (id>3 && (!mux || mux==2)) { b.reject(); continue; }
+        if (!mux) b.allowQmp=false;
+        const auto r=b.runBoard();
+        assert(r.result==Result::Hub && r.halted && r.completions==7 && r.linkMbps==mbps(id) &&
+               r.config.number==3 && !r.details.ports && b.bells==7 && !b.active && !b.running);
+        assert(b.samples==4 && b.maps==2 && b.coreReads==2*(id==3?(mux?7u:8u):9u) &&
+               bool(b.grants)==bool(mux));
+    }
+    for (unsigned id=3;id<=5;++id) {
+        const unsigned mux=id==3?0u:3u;
+        for (unsigned i=0;i<22;++i) {
+            BoardDock b(id,1,mux);
+            switch (i) {
+            case 0: b.allowPd=false; break;
+            case 1: b.allowHost=false; break;
+            case 2: b.allowMap=false; break;
+            case 3: b.before.pending=true; break;
+            case 4: b.before.pan.waiting=true; break;
+            case 5: b.before.port.status=b.port.ucsi=0x402b5a44; break;
+            case 6: b.before.port.status=b.port.ucsi=0x202b5a44; break;
+            case 7: b.port.pin11^=1; break;
+            case 8: b.port.repeater.ok=0; break;
+            case 9: b.port.repeater.force=0; break;
+            case 10: b.port.repeater.value=0; break;
+            case 11: b.port.repeater.tuned=false; break;
+            case 12: b.at(0x808)=0x803f0041; break;
+            case 13: b.at(b.cb+0x20)^=0x4000; break;
+            case 14: b.at(b.cb+0x30)^=1; break;
+            case 15: tables[1024+28]^=4096; break;
+            case 16: b.cfg.ttbr0^=UINT64_C(1)<<48; b.at(b.cb+0x24)^=1u<<16; break;
+            case 17: b.elapsed=4100000; break;
+            case 18: b.before.port.status=b.port.ucsi=0x202b0000; break;
+            case 19: b.before.port.status=b.port.ucsi=0x40290000; break;
+            case 20: b.port.repeater.kind=0x0b0d; break;
+            case 21: b.port.repeater.enable=0; break;
+            }
+            b.reject();
+        }
+        const struct Invalid { unsigned reg; uint32_t mask; } invalid[]={
+            {0xc120,1},{0xc140,1},{0xc110,0x3000},{0xc110,0x800},{0xc118,1},
+            {0xc118,32},{0xc118,16},{0xc200,64},{0xc200,256},{0xc200,1u<<31},
+            {0xf8808,1},{0xf8808,1u<<8},{0xf8810,1u<<20},{0xf8810,1u<<28},{0xf8830,1u<<24},
+            {0xc2c0,1u<<17},{0xc2c0,1u<<31}
+        };
+        for (auto f:invalid) {
+            if (id==3 && f.reg==0xc2c0) continue;
+            BoardDock b(id,0,mux);
+            b.poison=f.reg; b.flipBits=f.mask;
+            b.reject();
+        }
+        {
+            BoardDock b(id,0,1);
+            b.allowQmp=false;
+            b.reject();
+        }
+        for (unsigned i=0;i<8;++i) {
+            BoardDock b(id,1,mux);
+            if (i==0) b.fault=lostWire;
+            if (i==1) b.fault=detach;
+            if (i==2) ++b.after.port.generation;
+            if (i==3) b.after.pending=true;
+            if (i==4) b.expired=true;
+            if (i==5) b.corruptOnStop=true;
+            if (i==6) ++b.after.port.sampled;
+            if (i==7) b.retuned=true;
+            const auto r=b.runBoard();
+            assert(r.touched && r.halted==(i!=0));
+            assert(r.result==((i==0 || i==5)?Result::Retain:Result::Changed));
+            assert(b.bells==((i<2 || i==4)?1u:7u));
+        }
+        // Loss of power or of the physical attachment can happen at
+        // any boundary, including final validation after Disable Slot.
+        BoardDock good(id,1,mux);
+        assert(good.runBoard().result==Result::Hub);
+        for (unsigned n=1;n<=good.checks;++n) {
+            BoardDock b(id,1,mux); b.lossAt=n;
+            const auto r=b.runBoard();
+            assert(r.result!=Result::Hub && !r.linkMbps && (!r.touched || r.halted));
+        }
+    }
+    BoardDock b(3);
+    WireIo foreign;
+    Stream<WireIo> fresh(b);
+    assert(!b.stream.verifyMapped(foreign,{1,2},window,b.cfg));
+    assert(!b.stream.verifyMapped(b,{1,3},window,b.cfg));
+    assert(!fresh.verifyMapped(b,{1,2},window,b.cfg));
+}
+
+#include "nx729j_host_wire.h"
+
+struct PrivateDock : BoardDock {
+    HostDomain<HostWire> host;
+    PrivateDock(unsigned id=3): BoardDock(id,1,id==3?0:3) { HostWire::reset(); }
+    static bool held(void *p) { return !HostWire::denied && static_cast<PrivateDock *>(p)->lease; }
+    static bool halted(void *p) { return HostWire::idle && !static_cast<PrivateDock *>(p)->running; }
+    bool publish() { return host.prepare(1,this,held,halted); }
+    bool hostHeld(Window w,const Config &c,Reservation s) { return host.owns(w,c,s); }
+    bool lockStream() { return host.lockStream(); }
+    void unlockStream() { host.unlockStream(); }
+    bool page(const void *p,Page &out) { return host.page(p,out); }
+    Report runPrivate() {
+        const auto w=host.window();
+        BoardHost h(*this,host,host.stream(),host.reservation(),w,host.config(),
+                    usb3?Link::Usb3:Link::Usb2);
+        const auto r=h.run();
+        assert(!HostWire::locked && !HostWire::frees);
+        return r;
+    }
+};
+
+static void domains() {
+    using M=HostWire;
+    for (unsigned id=3;id<=5;++id) {
+        PrivateDock b(id);
+        M::tbi=id>3;
+        assert(b.publish() && !b.publish() && b.host.ready() && b.host.retained());
+        assert(M::writes==16 && M::locks==1 && M::waits==2 && M::maps==1);
+        const auto &c=b.host.config();
+        assert(c.cbar==0x1f302 && c.sid==0x40 && c.tcr==0x80a03020 && c.ttbr0>>48==2);
+        const auto r=b.runPrivate();
+        assert(r.result==Result::Hub && r.halted && r.completions==7 && r.linkMbps==mbps(id));
+        assert(M::locks==3 && M::writes==16 && M::reg(0x804)==0x80000040);
+    }
+    for (unsigned i=0;i<12;++i) {
+        PrivateDock b;
+        if (i==0) M::idle=false;
+        if (i==1) M::unavailable=true;
+        if (i==2) M::busy=true;
+        if (i==3) M::reg(0x804)=0x80000040;
+        if (i==4) M::reg(0x804)=0x803f0041;
+        if (i==5) M::reg(0x20)^=1;
+        if (i==6) M::changed=true;
+        if (i==7) M::corrupt=true;
+        if (i==8) M::badPage=true;
+        if (i==9) for (unsigned j=1;j<61;++j) M::reg(0x80000+j*4096)=0x60;
+        if (i==10) M::reg(0x1004)=0x30000;
+        if (i==11) M::failLoad=301;
+        assert(!b.publish() && !b.publish() && !b.host.retained() && !M::writes && !M::locked &&
+               M::frees==unsigned(i!=0));
+    }
+    for (unsigned i=1;i<=18;++i) {
+        PrivateDock b;
+        if (i<=16) M::failStore=i;
+        if (i==17) M::lose=true;
+        if (i==18) M::timeout=true;
+        assert(!b.publish() && !b.publish() && b.host.retained() && !b.host.ready());
+        assert(M::writes==(i<=16?i:i==17?12u:13u) && !M::locked && !M::frees && !b.nread);
+    }
+    for (unsigned i=0;i<11;++i) {
+        PrivateDock b;
+        assert(b.publish());
+        if (i==0) M::reg(0x1004)=0x1f302; // foreign VMID alias
+        if (i==1) M::reg(0x81024)=0x20008; // foreign ASID alias
+        if (i==2) M::reg(0x810)=0x803f0041;
+        if (i==3) M::reg(M::cb+0x58)|=1;
+        if (i==4) M::reg(0xc04)=1;
+        if (i==5) M::reg(M::cb+0x10)=0x38061; // unsupported drift after publication
+        if (i==6) M::reg(M::cb+0x20)^=0x4000;
+        if (i==7) M::reg(M::cb+0x30)^=1;
+        if (i==8) M::reg(0)^=1u<<16;
+        if (i==9) tables[1024+31]^=0x1000;
+        if (i==10) M::reg(0xc10)=3; // staged bank alias
+        const auto r=b.runPrivate();
+        assert(r.result==Result::Refused && !b.nread && !b.nwrite &&
+               !b.host.ready() && b.host.retained() && b.host.status()==-24);
     }
 }
 
@@ -884,6 +1149,8 @@ static void capabilities() {
 }
 
 int main() {
+    domains();
+    boardPaths();
     observedPaths();
     capabilities();
     survey();

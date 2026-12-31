@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Single-use, polled USB2 or USB3 hub check. The default probe stops at
 // Addressed. An opt-in, externally powered test fixture can additionally
-// configure a hub and read its class descriptor. No XNU hook, regulator
-// writes, role change, downstream port power request or driver binding.
+// configure a hub and read its class descriptor. NxHostStart.cpp binds
+// only the addressed path, with no downstream port power request.
 // This object is intentionally independent of the gadget and AppleUSBXHCI.
 #pragma once
 #include "NxXhci.h"
-#include "NxQmp.h"
+#include "NxHostPath.h"
 
 namespace nx_usb::xhci {
+template<class Platform, class Mapper, class Mapping=dma::Stream<Mapper>> class BoardHost;
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
@@ -52,6 +53,7 @@ struct Report {
 // until separate SMMU teardown, including on success. Retain is irreversible.
 template<class Bus>
 class Probe {
+    template<class, class, class> friend class BoardHost;
     Bus &io;
     dma::Window w;
     dma::Config plan;
@@ -66,12 +68,17 @@ class Probe {
     HubGrant grant{};
     unsigned cursor=Area::setup(3), requestedMa=0;
     bool granted=false;
+    // Only BoardHost may supply a separate, live D+/D- grant. No fallback
+    // to it on a lost QMP lease, no configuration of the external hub.
+    bool (*highSpeed)(Bus &)=nullptr;
+    bool privateVm=false;
     using Query=Area::Query;
 
     bool fail(Result why) { r.result=why; return false; }
     bool owned() { return io.owned(w,plan); }
+    bool current() { return highSpeed ? highSpeed(io) : io.current(route,link); }
     bool live() {
-        return (owned() && io.current(route,link) && (!granted ||
+        return (owned() && current() && (!granted ||
                 grant.check(grant.owner,route,link,grant.identity,requestedMa)) && owned()) ||
                fail(Result::Changed);
     }
@@ -390,12 +397,17 @@ class Probe {
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
-        if (!contact.matches(route) || route.data!=nx_qmp::Data::Host ||
-            (link==Link::Usb3 && !route.usb3()) ||
-            !plan.generation || (link!=Link::Usb2 && link!=Link::Usb3) ||
-            plan.tcr!=0x803020 || plan.tcr2!=0x38001 || plan.mair!=0xff44 ||
-            plan.sctlr!=0xc01027 || plan.cbar!=0x1f300 || plan.cba2r!=1 ||
-            !owned() || !io.current(route,link) ||
+        if (highSpeed) {
+            if (link!=Link::Usb2 || grant.check || route.mode!=nx_qmp::Mode::None) return false;
+        } else if (!contact.matches(route) || route.data!=nx_qmp::Data::Host ||
+                   (link==Link::Usb3 && !route.usb3())) return false;
+        const bool translation=privateVm ?
+            plan.tcr==0x80a03020 && (plan.cbar&~255u)==0x1f300 && (plan.cbar&255u) :
+            plan.tcr==0x803020 && plan.cbar==0x1f300;
+        if (!plan.generation || (link!=Link::Usb2 && link!=Link::Usb3) ||
+            !translation || plan.tcr2!=0x38001 || plan.mair!=0xff44 ||
+            plan.sctlr!=0xc01027 || plan.cba2r!=1 ||
+            !owned() || !current() ||
             !dma::detail::walkWireTables(io,w,plan,plan.ttbr0) || !owned()) return false;
         r.step=Step::Capabilities;
         r.result=Result::Geometry;
@@ -454,7 +466,7 @@ public:
     Probe(const Probe &)=delete;
     Probe &operator=(const Probe &)=delete;
     Report runExternal(const HubGrant &allow) {
-        if (used || !allow.owner || !allow.check || !allow.identity || !allow.maxMa ||
+        if (used || highSpeed || !allow.owner || !allow.check || !allow.identity || !allow.maxMa ||
             route.source || ((route.status>>16)&7)!=3) return {};
         grant=allow;
         return run();
@@ -469,6 +481,168 @@ public:
             else if (done && live()) r.linkMbps=mbps(speed);
         }
         if (!r.linkMbps) { r.config={}; r.details={}; }
+        return r;
+    }
+};
+
+// NX729J sm8550.dtsi usb@a600000 and the DWC3 host range of
+// QcomDwc3.cpp. Use an already halted, exclusively owned host. Never
+// activate host mode, power a port, install a stream or configure a hub
+// from the observation path. This one-use adapter reads descriptors only.
+//
+// Platform contracts:
+//   hostHeld binds the generation, allocations, SID, CB and reserved
+//   DWC3 and QSCRATCH MMIO mappings to the original owner through HCHalted.
+//   It excludes the gadget, AppleUSBXHCI, concurrent DMA and suspend.
+//   page() rechecks the pinned allocations under this lease, without
+//   the global SMMU lock. Only verifyMapped takes the latter lock.
+//   pdSinkHeld covers independently verified power, moisture/OC protection,
+//   eUSB2 supplies, clocks/PHY and a live hardware disconnect interlock.
+//   qmpHeld additionally covers PIPE and the assigned SuperSpeed lanes.
+//   Both MMIO methods serialize revocation with each access. Clock and
+//   contact samples use the same ms epoch as nx_port_evidence. All
+//   resources stay pinned through teardown, including on any error.
+template<class Platform, class Mapper, class Mapping>
+class BoardHost {
+    friend class Probe<BoardHost>;
+    friend bool dma::detail::walkWireTables<BoardHost>(BoardHost &,dma::Window,
+                                                       const dma::Config &,uint64_t);
+    static constexpr uint64_t core=0x0a600000;
+    Platform &hw;
+    Mapper &mapper;
+    Mapping &stream;
+    dma::Reservation slot;
+    dma::Window area;
+    dma::Config cfg;
+    Link kind;
+    bool used=false, independent=false;
+    nx_host_path::Evidence insertion{};
+    nx_qmp::Route lanes{};
+    nx_qmp::Contact cc{};
+    nx_eusb2::Tune tune{};
+    uint64_t began=0, last=0;
+
+    bool retained() { return hw.hostHeld(area,cfg,slot); }
+    bool owned(dma::Window w,const dma::Config &c) {
+        return w.data==area.data && w.bytes==area.bytes && w.tables==area.tables &&
+               w.tableBytes==area.tableBytes && c.generation==cfg.generation &&
+               c.ttbr0==cfg.ttbr0 && c.dataPa==cfg.dataPa && c.sid==cfg.sid &&
+               c.iova==cfg.iova && c.bytes==cfg.bytes && c.tcr==cfg.tcr && c.tcr2==cfg.tcr2 &&
+               c.mair==cfg.mair && c.sctlr==cfg.sctlr && c.cbar==cfg.cbar &&
+               c.cba2r==cfg.cba2r && retained();
+    }
+    bool mapped() {
+        if (!retained() || !hw.lockStream()) return false;
+        const bool ok=stream.verifyMapped(mapper,slot,area,cfg);
+        hw.unlockStream();
+        return ok && retained();
+    }
+    bool page(const void *p,dma::Page &out) { return retained() && hw.page(p,out); }
+    bool load32(unsigned off,uint32_t &word) {
+        return region(off,4) && retained() && hw.readPhysical(core+off,word);
+    }
+    bool store32(unsigned off,uint32_t word) {
+        return region(off,4) && retained() && hw.writeHost(core+off,word);
+    }
+    void fence() { hw.fence(); }
+    void delayUs(unsigned us) { hw.delayUs(us); }
+    bool same(uint64_t pa,uint32_t mask,uint32_t expected) {
+        uint32_t word=0;
+        return live() && hw.readPhysical(pa,word) && word!=UINT32_MAX &&
+               (word&mask)==expected;
+    }
+    bool coreReady() {
+        // No DCTL/DSTS reads on the host side. Require PRTCAP=host,
+        // CORESOFTRESET clear, the observed NX729J core identity, both
+        // USB2 suspend quirks and no forced gadget session in QSCRATCH.
+        return same(core+0xc120,UINT32_MAX,0x33313130) &&
+               same(core+0xc140,UINT32_MAX,0x4020400a) &&
+               same(core+0xc110,0x3800,0x1000) && same(core+0xc118,0x33,1) &&
+               same(core+0xc200,(1u<<31)|(1u<<8)|(1u<<6),0) &&
+               (kind!=Link::Usb3 || same(core+0xc2c0,(1u<<31)|(1u<<17),0)) &&
+               // Do not use D+/D- under an incomplete PIPE-to-UTMI handshake.
+               (!independent || same(core+0xf8808,UINT32_MAX,13)) &&
+               (kind!=Link::Usb3 || same(core+0xf8808,0x109,0)) &&
+               same(core+0xf8810,(1u<<20)|(1u<<28),0) &&
+               same(core+0xf8830,1u<<24,0);
+    }
+    static bool hostRepeater(const nx_port_live::Repeater &r) {
+        return r.kind==0x0b0e && r.enable==0x80 && r.ok!=255 && (r.ok&0x80) &&
+               r.force==0x40 && r.value==0x40 && r.tuned &&
+               (r.tune==nx_eusb2::mainline || r.tune==nx_eusb2::vendor);
+    }
+    bool sample(bool first) {
+        nx_host_path::Evidence a{}, b{};
+        nx_port_live::Status port{};
+        uint64_t start=0, end=0;
+        if (!retained() || !hw.evidence(a,start) || a.pending || !a.port.fresh(start) ||
+            !hw.contact(port) || !hostRepeater(port.repeater) ||
+            !hw.evidence(b,end) || end<start || end-start>=1000 || start<last) return false;
+        const auto result=nx_host_path::assess(a,port,b,end);
+        const auto status=b.port.status;
+        // Only clean PD sink + USB UFP or cable+UFP. A source role can
+        // require VBUS switching; this owner has no such permission.
+        if (!result.usb2 || (kind==Link::Usb3 && !result.usb3) ||
+            ((status>>16)&31)!=11 || (status&0xffff) ||
+            (status>>29!=2 && status>>29!=4)) return false;
+        const bool plain=!b.pan.notices;
+        const auto route=nx_qmp::Route::select(b.alt,b.pan,b.port,b.pending,end);
+        if (plain ? (kind!=Link::Usb2 || result.usb3 || route.consistent()) :
+            (!route.consistent() || route.source || route.data!=nx_qmp::Data::Host)) return false;
+        if (first) {
+            began=start;
+            insertion=b;
+            lanes=route;
+            independent=plain;
+            cc=port.contact();
+            tune=port.repeater.tune;
+        } else if (plain!=independent || !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
+                   port.raw.misc!=cc.misc || port.raw.sink!=cc.sink || port.src!=cc.src ||
+                   port.raw.sm!=cc.sm || !(tune==port.repeater.tune) ||
+                   b.alt.received!=insertion.alt.received ||
+                   b.alt.pin!=insertion.alt.pin || b.alt.hpd!=insertion.alt.hpd ||
+                   b.alt.irq!=insertion.alt.irq ||
+                   b.port.generation!=cc.generation || status!=cc.status ||
+                   b.port.sampled!=insertion.port.sampled || b.port.version!=insertion.port.version ||
+                   b.pan.notices!=insertion.pan.notices) return false;
+        last=end;
+        return live();
+    }
+    bool live() {
+        const auto now=hw.nowMs();
+        if (now<last || now-began>=1000 || !insertion.port.fresh(now)) return false;
+        last=now;
+        return retained() && hw.pdSinkHeld(cfg.generation,insertion,cc) &&
+               (independent || hw.qmpHeld(cfg.generation,lanes,kind));
+    }
+    bool current(const nx_qmp::Route &r,Link link) {
+        return !independent && link==kind && lanes==r && live();
+    }
+    static bool usb2Held(BoardHost &host) {
+        return host.independent && host.kind==Link::Usb2 && host.live();
+    }
+public:
+    BoardHost(Platform &platform,Mapper &owner,Mapping &s,dma::Reservation where,
+              dma::Window w,const dma::Config &c,Link link)
+        :hw(platform),mapper(owner),stream(s),slot(where),area(w),cfg(c),kind(link) {}
+    BoardHost(const BoardHost &)=delete;
+    BoardHost &operator=(const BoardHost &)=delete;
+    [[nodiscard]] Report run() {
+        if (used) return {};
+        used=true;
+        if ((kind!=Link::Usb2 && kind!=Link::Usb3) || !cfg.generation ||
+            !mapped() || !sample(true) || !coreReady() || !live()) return {};
+        Probe<BoardHost> probe(*this,area,cfg,lanes,cc,kind);
+        probe.privateVm=bool(cfg.cbar&255u);
+        if (independent) probe.highSpeed=usb2Held;
+        auto r=probe.run();
+        if (r.touched && r.halted) {
+            if (!mapped()) r.result=Result::Retain;
+            else if (r.linkMbps && (!live() || !coreReady() || !sample(false))) r.result=Result::Changed;
+            if (r.result==Result::Retain || r.result==Result::Changed) {
+                r.linkMbps=0; r.config={}; r.details={};
+            }
+        }
         return r;
     }
 };

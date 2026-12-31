@@ -180,7 +180,13 @@ static int temp(char *s,unsigned cap) {
 static int (*nx_altmode_text)(char *, size_t);
 static int (*nx_pan_submit)(void);
 static int (*nx_pan_text)(char *, size_t);
+static int (*nx_pan_rx_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
+static int (*nx_ucsi_events_text)(char *, size_t);
+static int (*nx_host_text)(char *, size_t);
+static int (*nx_host_submit)(unsigned);
+static unsigned hostCalls;
+static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
 static int (*nx_ucsi_submit)(void);
 static int (*nx_usb_input_text)(char *, size_t);
 static int (*nx_usb_input_submit)(void);
@@ -216,6 +222,18 @@ static int run(struct registration reg, struct sysctl_req *req) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(!run(nxhost_start,&read) && run(nxhost,&read)==ENOTSUP);
+    assert(run(nxhost_start,&write)==EINVAL);
+    value=3; assert(run(nxhost_start,&write)==ENOTSUP);
+    nx_host_text=alt; nx_host_submit=submitHost;
+    uid=501; assert(run(nxhost_start,&write)==EPERM && run(nxhost,&write)==EPERM);
+    uid=0; write.newlen=1; assert(run(nxhost_start,&write)==EINVAL);
+    write.newlen=sizeof value; write.copy_error=EFAULT;
+    assert(run(nxhost_start,&write)==EFAULT && !hostCalls);
+    write.copy_error=0;
+    assert(run(nxhost_start,&write)==EAGAIN && hostCalls==1);
+    assert(!run(nxhost,&read) && hostCalls==1);
+    value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
     assert(run(nxusbrails_sample,&write)==ENOTSUP);
     nx_usb_rails_status=panel;
@@ -261,6 +279,9 @@ int main(void) {
     assert(!run(nxucsi_query,&read) && run(nxucsi_query,&write)==ENOTSUP);
     assert(run(nxucsi,&read)==ENOTSUP);
     nx_ucsi_submit=submit; nx_ucsi_text=alt;
+    assert(run(nxucsi_events,&read)==ENOTSUP);
+    nx_ucsi_events_text=alt;
+    assert(!run(nxucsi_events,&read) && run(nxucsi_events,&write)==EPERM);
     uid=501;
     assert(run(nxucsi_query,&write)==EPERM && !run(nxucsi,&read) && run(nxucsi,&write)==EPERM);
     uid=0;
@@ -299,9 +320,13 @@ int main(void) {
     value=1;
     assert(!run(nxpan_enable,&read) && run(nxpan_enable,&write)==ENOTSUP);
     assert(run(nxpan,&read)==ENOTSUP);
+    assert(run(nxpan_rx,&read)==ENOTSUP);
+    nx_pan_rx_text=alt;
     nx_pan_submit=submit; nx_pan_text=alt;
     uid=501;
     assert(run(nxpan_enable,&write)==EPERM && !run(nxpan,&read) && run(nxpan,&write)==EPERM);
+    assert(run(nxpan_rx,&write)==EPERM && !run(nxpan_rx,&read) && !strcmp(output,"alt=unknown"));
+    assert(queries==2);
     uid=0;
     write.copy_error=EFAULT;
     assert(run(nxpan_enable,&write)==EFAULT && queries==2);

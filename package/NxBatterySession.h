@@ -139,8 +139,13 @@ struct Session {
         // Backpressure on PAN_EN means nothing entered the FIFO. Do not
         // carry an unsent enable into a later cable or battery round.
         // Once accepted, the enable receipt and all PAN_ACKs must drain.
-        if (probe.pan.view.state==nx_alt::Subscription::Enabling && !probe.pan.view.waiting)
+        if (probe.pan.view.state==nx_alt::Subscription::Enabling && !probe.pan.view.waiting) {
+            // Frames seen before the enable attempt remain useful for
+            // diagnosis but cannot count towards a future ACK.
+            const auto rx=probe.pan.view.rx;
             probe.pan={};
+            probe.pan.view.rx=rx;
+        }
         return panView();
     }
     PowerSensors::View power(QcomGlink &link,unsigned requested) {
@@ -179,13 +184,14 @@ struct Session {
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
     nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt,
-                            bool enableNotifications=false, bool *lateBeforeStart=nullptr) {
+                            bool enableNotifications=false, bool *lateBeforeStart=nullptr,
+                            bool registerPort=false) {
         using namespace nx_ucsi;
         if (lateBeforeStart) *lateBeforeStart=false;
         auto &c = probe.connector;
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool alone = connectorOnly();
-        if (enableNotifications && (alone || !requested)) {
+        if ((enableNotifications || registerPort) && (alone || !requested)) {
             c.stop(nx_ucsi::Query::Link);
             return c.view;
         }
@@ -212,7 +218,7 @@ struct Session {
                 *lateBeforeStart=true;
             } else if (!c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
         } else if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
-                                 probe.power.running() || !c.start(now,enableNotifications))) c.stop(nx_ucsi::Query::Link);
+                                 probe.power.running() || !c.start(now,enableNotifications,registerPort))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
         return c.view;

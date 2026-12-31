@@ -162,7 +162,7 @@ private:
                 const auto &port = self.connector.view;
                 // A GET can confirm a disconnect without a separate
                 // notification. Only use the final, ACK-verified status.
-                const bool stale=bell==Notice::External || bell==Notice::Malformed ||
+                const bool stale=bell==Notice::External || bell==Notice::Malformed || bell==Notice::Connector ||
                                  port.invalidatesSupply(self.online);
                 if (stale) self.changed=true;
                 if (stale || bell!=Notice::None) {
@@ -172,7 +172,7 @@ private:
                 if (bell==Notice::Malformed || port.phase==nx_ucsi::View::Failed ||
                     (!outstanding && bell==Notice::None))
                     self.alt.withdraw(Alt::Frame);
-                else if (bell==Notice::External ||
+                else if (bell==Notice::External || bell==Notice::Connector ||
                          (port.phase==nx_ucsi::View::Ready && !port.sameAttachment()))
                     self.alt.withdraw(Alt::Change);
                 return;
@@ -191,15 +191,16 @@ private:
             }
             if (self.periodic && (self.input.receive(data, length, now) ||
                                   self.power.receive(data,length,now))) return;
-            if (self.alt.listening && length>=9 && detail::le32(data)==nx_alt::Subscription::owner &&
-                data[8]==0x16) {
-                if (length==32 && data[12]!=0) return; // unrelated physical port
+            if (self.alt.listening && length>=4 && detail::le32(data)==nx_alt::Subscription::owner) {
+                using Rx=nx_alt::PanRx;
+                const auto kind=self.pan.view.rx.indication(data,length,now,self.pan.active());
+                if (kind==Rx::Foreign || kind==Rx::Unknown) return;
                 self.input.invalidate();
                 self.power.invalidate();
                 self.connector.cableChanged();
                 if (self.phase==ConnectorOnly) self.changed=true;
                 const auto previous=self.alt;
-                if (self.alt.observe(data, length, now)) {
+                if (kind==Rx::Port0 && self.alt.observe(data, length, now)) {
                     // A port-0 PAN can be the first or only indication of
                     // a detach. HPD and DP lane changes alone say nothing
                     // about the power source. Do not disturb the ACK debt.
@@ -209,6 +210,8 @@ private:
                         self.changed=true;
                     self.pan.observed(now);
                 } else {
+                    // A short owner frame or an unsupported legacy event
+                    // cannot leave the old HPD, role or ACK target live.
                     self.changed=true;
                     self.alt.withdraw(Alt::Frame);
                     self.pan.malformed();

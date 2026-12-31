@@ -1,0 +1,401 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// NX729J, externally powered USB2 hub only. The hardware entry point is a
+// generation-bound root request, never a boot task, interrupt or read.
+// One worker owns the mappings. Keep published memory until next boot.
+#include <IOKit/IOLib.h>
+#include <IOKit/IODeviceMemory.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
+#include <sys/errno.h>
+#include "NxAdspOnline.h"
+#include "NxHostDma.h"
+#include "NxHostPhy.h"
+#include "NxHostRails.h"
+#include "NxHub.h"
+
+extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,nx_ucsi::View *,uint64_t *);
+extern "C" bool nx_ucsi_connection(uint32_t *,uint32_t *);
+extern "C" uint32_t nx_host_input(uint32_t);
+extern "C" bool nx_ac_awake(void);
+extern "C" bool nx_touch_supply_ready(void);
+extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
+extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t);
+
+namespace nx_usb::powered {
+namespace {
+enum State : unsigned { Idle, Queued, Running, Retryable, Stopped, Enumerated, Retained };
+unsigned state, requested, input;
+struct Summary {
+    const char *step;
+    unsigned generation, pair, writes, phy, error, hstep, result, commands, mbps, config;
+    int rails, dma, repeater;
+    unsigned page, reg, last;
+    bool halted, pinned;
+};
+Summary history{};
+unsigned snapshotLock;
+bool take() {
+    return !__atomic_exchange_n(&snapshotLock,1u,__ATOMIC_ACQUIRE);
+}
+void drop() { __atomic_store_n(&snapshotLock,0u,__ATOMIC_RELEASE); }
+
+struct Region {
+    IOMemoryMap *map=nullptr;
+    volatile uint32_t *va=nullptr;
+    bool open(uint64_t base,unsigned length,bool writable) {
+        if (map) return false;
+        auto *d=IODeviceMemory::withRange(base,length);
+        if (!d) return false;
+        map=d->map(kIOMapAnywhere|kIOMapInhibitCache|(writable?0u:unsigned(kIOMapReadOnly)));
+        d->release();
+        va=map?reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress()):nullptr;
+        return covers(*this,length);
+    }
+    void close() {
+        if (map) map->release();
+        *this={};
+    }
+};
+
+class Machine final {
+    enum Index { Arb, Config, Obs, Pin, Gcc, Power, Reset, Ref, Core, Global, Scratch, Phy, Tx, Count };
+    Region pages[Count]{};
+    br_arbiter arb{};
+    sense_detail::Channel rep{}, cc{};
+    dma::HostDma domain{};
+    nx_qmp::Contact connector{};
+    uint64_t since=0, checked=0;
+    unsigned gen=0, pair=0, op=0;
+    bool mapped=false, owner=false, invalid=false, powered=false, host=false;
+    Summary report{};
+    static constexpr uint64_t core=0xa600000;
+    static bool held(void *p) {
+        auto &s=*static_cast<Machine *>(p);
+        return s.owner && s.mapped && __atomic_load_n(&state,__ATOMIC_ACQUIRE)==Running &&
+            __atomic_load_n(&nx_acm_status[0],__ATOMIC_ACQUIRE)==0 &&
+            __atomic_load_n(&nx_wifi_dma_status,__ATOMIC_ACQUIRE)==2;
+    }
+    // Invoked under Apps SMMU lock. No other lock, sleep or ADSP call.
+    static bool halted(void *p) {
+        auto &s=*static_cast<Machine *>(p);
+        if (!held(p) || !s.clocks()) return false;
+        auto *g=s.pages[Global].va;
+        if (g[0x120/4]!=0x33313130 || g[0x140/4]!=0x4020400a) return false;
+        if (!s.host) return (g[0x110/4]&0x3800)==0x2000 && !(g[0x118/4]&0xf3) &&
+            !g[0x40c/4] && !(g[0x704/4]&0xc0000000) &&
+            (g[0x70c/4]&0x23c20000)==0xc20000;
+        if ((g[0x110/4]&0x3800)!=0x1000 || (g[0x118/4]&0x33)!=1) return false;
+        auto *x=s.pages[Core].va;
+        const unsigned op=x[0]&255;
+        return op>=32 && op<=248 && !(op&3) && op==s.op &&
+               !x[op/4] && (x[op/4+1]&0x1f05)==1;
+    }
+    bool open() {
+        // The SPMI write mapping covers one 16K page and is created
+        // only after verifying the exact repeater's EE0 APID. The
+        // only permitted offsets are the two repeater clock bits.
+        if (!pages[Arb].open(0xc400000,0x4000,false) ||
+            !pages[Config].open(0xc42c000,0x8000,false) ||
+            !pages[Obs].open(0xc440000,0x8000,true) ||
+            !pages[Pin].open(0xf108000,0x4000,false)) return false;
+        arb={pages[Arb].va,pages[Config].va+0x1000/4,0};
+        if (!sense_detail::layout(arb) || !rep.find(arb,0x7fd) || (rep.owner&7) ||
+            !cc.find(arb,sense_detail::port) || !rep.valid(arb) || !cc.valid(arb)) return false;
+        const unsigned block=unsigned(rep.apid)&~3u;
+        mapped=pages[Tx].open(0xc500000+block*BR_CHNL_APID_STRIDE,0x4000,true) &&
+            pages[Gcc].open(0x138000,0x4000,false) && pages[Power].open(0x150000,0x4000,false) &&
+            pages[Reset].open(0x110000,0x4000,true) && pages[Ref].open(0x1fd4000,0x4000,false) &&
+            pages[Core].open(core,0x8000,true) && pages[Global].open(core+0xc000,0x4000,true) &&
+            pages[Scratch].open(core+0xf8000,0x4000,true) && pages[Phy].open(0x88e0000,0x4000,true);
+        return mapped;
+    }
+    bool paths() {
+        return held(this) && sense_detail::layout(arb) && cc.valid(arb) && rep.valid(arb);
+    }
+    bool active() {
+        const auto now=nowMs();
+        if (invalid || !held(this) || now<since || now-since>=1800 ||
+            !nx_ac_awake() || !nx_touch_supply_ready() ||
+            (sheng_dp_is_active && sheng_dp_is_active()) || nx_host_input(gen)!=pair)
+            invalid=true;
+        return !invalid;
+    }
+    bool transaction(ObserverGuard &guard,int rc) {
+        if (rc==1) guard.poison();
+        if (rc || !paths()) invalid=true;
+        return !invalid;
+    }
+    bool rails() {
+        ObserverGuard guard;
+        if (!guard.ready() || !paths()) return false;
+        const auto r=hostrails::inspect(arb,[&](int apid,uint8_t reg,uint8_t *v) {
+            if (invalid || !paths() || !guard.ready()) return 2;
+            const int rc=br_read8(pages[Obs].va,&arb,apid,reg,v);
+            if (!transaction(guard,rc)) return rc?rc:2;
+            return 0;
+        });
+        report.rails=r.state; report.page=r.page;
+        if (!r.ready() || !paths() || invalid) { invalid=true; return false; }
+        checked=nowMs();
+        return true;
+    }
+    bool warm() {
+        const auto now=nowMs();
+        if (!powered || !active() || now<checked) return false;
+        // Bound the inter-sample interval even if the thread slept during
+        // a reset or while waiting for a port status change. Never vote or
+        // retry a failed read. The final read must still cover all rails.
+        return now-checked<10 || (rails() && active());
+    }
+    int pin11() {
+        return nx_dp_switch::orientation([&](unsigned off) -> uint32_t {
+            return off==0 || off==4 ? pages[Pin].va[(0x3000+off)/4] : UINT32_MAX;
+        });
+    }
+    bool line() {
+        if (!warm() || !connector.valid || pin11()!=int((connector.misc>>1)&1)) return false;
+        ObserverGuard guard;
+        uint8_t v=0;
+        if (!guard.ready() || !paths() ||
+            !transaction(guard,br_read8(pages[Obs].va,&arb,cc.apid,0x0b,&v)) || v!=connector.misc ||
+            (v&0x7d)!=0x29) invalid=true;
+        return !invalid;
+    }
+    bool clocks() {
+        Report r{};
+        auto fetch=[&](uint64_t pa,uint32_t &v){return readPhysical(pa,v);};
+        return detail::clocks(fetch,r)==0;
+    }
+    bool dock() {
+        nx_host_path::Evidence a{},b{};
+        nx_port_live::Status port{};
+        uint64_t t=0,u=0;
+        if (!evidence(a,t) || !contact(port) || !evidence(b,u) || u<t || u-t>=500 ||
+            !nx_host_path::assess(a,port,b,u).usb2 || b.pan.notices ||
+            (b.port.status!=0x402b0000 && b.port.status!=0x802b0000) ||
+            port.repeater.kind!=0xb0e || !port.repeater.tuned || port.repeater.enable!=0x80 ||
+            port.repeater.ok==255 || !(port.repeater.ok&0x80) ||
+            (!(port.repeater.tune==nx_eusb2::mainline) && !(port.repeater.tune==nx_eusb2::vendor)) ||
+            (port.repeater.force|port.repeater.value)&~0x40u) return false;
+        const auto c=port.contact();
+        if (connector.valid && (connector.misc!=c.misc || connector.sink!=c.sink ||
+            connector.sm!=c.sm || connector.status!=c.status)) return false;
+        connector=c;
+        return line();
+    }
+    bool phyRegister(uint64_t pa) {
+        if (pa<0x88e3000 || pa>0x88e3130) return false;
+        switch (pa-0x88e3000) {
+            case 0x3c: case 0x50: case 0x54: case 0x58: case 0x5c: case 0x60:
+            case 0x64: case 0x68: case 0x6c: case 0x70: case 0x78: case 0x7c:
+            case 0x94: case 0x98: case 0xb8: case 0x130: return true;
+            default: return false;
+        }
+    }
+    volatile uint32_t *reg(uint64_t pa) {
+        if (!mapped || (pa&3)) return nullptr;
+        if (pa>=0x139000 && pa<=0x13908c) return pages[Gcc].va+(pa-0x138000)/4;
+        if (pa>=0x150000 && pa<=0x15001c) return pages[Power].va+(pa-0x150000)/4;
+        if (pa==0x112000) return pages[Reset].va+0x2000/4;
+        if (pa==0x1fd5108 || pa==0x1fd5118) return pages[Ref].va+(pa-0x1fd4000)/4;
+        if (phyRegister(pa)) return pages[Phy].va+(pa-0x88e0000)/4;
+        if (pa>=core && pa<core+xhci::aperture) return pages[Core].va+(pa-core)/4;
+        if (pa>=core+0xc000 && pa<core+0xc800) return pages[Global].va+(pa-core-0xc000)/4;
+        if (pa==core+0xf8808 || pa==core+0xf8810 || pa==core+0xf8830)
+            return pages[Scratch].va+(pa-core-0xf8000)/4;
+        return nullptr;
+    }
+public:
+    static void *operator new(size_t,void *storage) noexcept { return storage; }
+    void fence() { __asm__ volatile("dsb sy" ::: "memory"); }
+    void delayUs(unsigned us) {
+        if (us>=10000 && us%1000==0) IOSleep(us/1000);
+        else IODelay(us);
+    }
+    uint64_t nowMs() {
+        uint64_t ns=0;
+        absolutetime_to_nanoseconds(mach_continuous_time(),&ns);
+        return ns/1000000;
+    }
+    bool evidence(nx_host_path::Evidence &v,uint64_t &now) {
+        return active() && nx_port_evidence(&v.alt,&v.pan,&v.port,&now) &&
+               v.port.generation==gen && !v.pan.notices;
+    }
+    bool contact(nx_port_live::Status &s) {
+        if (!active()) return false;
+        s=nx_port_live::connectedSample(nx_ucsi_connection,[&]() {
+            return nx_port_live::withDirection([&](unsigned off) -> uint32_t {
+                return off==0 || off==4 ? pages[Pin].va[(0x3000+off)/4] : UINT32_MAX;
+            },[&]() {
+                return nx_port_live::sampleMapped(arb,pages[Obs].va,[&](){return paths() && !invalid;});
+            });
+        },false);
+        return active() && s.generation==gen && s.directionMatches();
+    }
+    bool readPhysical(uint64_t pa,uint32_t &word) {
+        auto *p=reg(pa);
+        if (!p || !held(this)) return false;
+        word=*p;
+        return word!=UINT32_MAX;
+    }
+    bool writeHost(uint64_t pa,uint32_t word) {
+        auto *p=reg(pa);
+        if (!p || !held(this) || !domain.ready()) return false;
+        if (host) {
+            if (pa<core || pa>=core+xhci::aperture) return false;
+            // Teardown may only clear RS on the owned controller when
+            // the cable is gone. No fallback to a different connector.
+            if (pa==core+op && !word) {
+                if (!clocks()) return false;
+            } else if (!line()) return false;
+        } else if (!(phyRegister(pa) || pa==core+0xc110 || pa==core+0xc200 ||
+                    pa==core+0xf8808 || (pa==core+0xf8810 && !word)) || !line()) return false;
+        *p=word;
+        fence();
+        return true;
+    }
+    bool updateGcc(uint64_t pa,uint32_t clear,uint32_t set) {
+        auto *p=reg(pa);
+        return pa==0x112000 && p && (clear|set)==1 && !(clear&set) &&
+               line() && sm8550_gcc_update32(p,clear,set);
+    }
+    bool readRepeater(uint8_t address,uint8_t &v) {
+        ObserverGuard guard;
+        return guard.ready() && paths() &&
+            transaction(guard,br_read8(pages[Obs].va,&arb,rep.apid,address,&v));
+    }
+    bool writeRepeater(uint8_t address,uint8_t v) {
+        if ((address!=0xe8 && address!=0xed) || v!=0x40 || !line()) return false;
+        ObserverGuard guard;
+        return guard.ready() && paths() && transaction(guard,
+            br_write8(pages[Tx].va,rep.apid&3,address,v));
+    }
+    bool phyHeld(uint64_t ticket) { return ticket==gen && domain.ready() && active(); }
+    bool powerHeld(uint64_t ticket) { return ticket==gen && warm(); }
+    bool hostHeld(dma::Window w,const dma::Config &c,dma::Reservation r) {
+        return host && domain.owns(w,c,r);
+    }
+    bool lockStream() { return domain.lockStream(); }
+    void unlockStream() { domain.unlockStream(); }
+    bool page(const void *p,dma::Page &v) { return domain.page(p,v); }
+    bool pdSinkHeld(uint64_t g,const nx_host_path::Evidence &v,const nx_qmp::Contact &c) {
+        return g==gen && v.port.generation==gen && connector.valid && c.misc==connector.misc &&
+               c.sink==connector.sink && c.sm==connector.sm && c.status==connector.status &&
+               warm() && pin11()==int((c.misc>>1)&1);
+    }
+    // No ownership of the shared USB3/DP lanes in this USB2 operation.
+    bool qmpHeld(uint64_t,const nx_qmp::Route &,xhci::Link) { return false; }
+    State run(unsigned generation,unsigned inputGen) {
+        gen=report.generation=generation;
+        pair=report.pair=inputGen;
+        since=nowMs();
+        report.step="maps";
+        if (!open()) return Retryable;
+        owner=true;
+        report.step="rails";
+        if (!rails()) return Retryable;
+        powered=true;
+        report.step="dock";
+        if (!dock()) return Retryable;
+        report.step="handoff";
+        const auto pre=hostphy::Transition<Machine>(*this,gen).audit();
+        report.phy=pre.stage; report.error=pre.error;
+        report.reg=unsigned(pre.pa); report.last=pre.value;
+        if (pre.error || pre.stage!=hostphy::Clocks || pre.touched || !halted(this) || !line())
+            return Retryable;
+        report.step="dma";
+        const bool mappedDma=domain.prepare(gen,this,held,halted);
+        report.pinned=domain.retained();
+        report.dma=domain.status();
+        if (!mappedDma) return report.pinned?Retained:Retryable;
+        report.step="power";
+        if (!dock() || !rails() || !clocks()) return Stopped;
+        report.step="phy";
+        const auto phy=hostphy::prepare(*this,generation);
+        report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);
+        report.last=phy.value; report.writes=phy.writes; report.repeater=phy.repeater;
+        if (!phy.ready()) return phy.touched?Retained:Stopped;
+        host=true;
+        op=pages[Core].va[0]&255;
+        report.step="verify";
+        if (!halted(this) || !rails() || !dock()) return Retained;
+        report.step="hub";
+        xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
+                              domain.window(),domain.config(),xhci::Link::Usb2);
+        const auto r=probe.run();
+        report.dma=domain.status();
+        report.hstep=unsigned(r.step); report.result=unsigned(r.result);
+        report.commands=r.completions; report.halted=r.halted;
+        if (report.dma!=2 || r.result==xhci::Result::Retain || (r.touched && !r.halted)) return Retained;
+        if (r.result!=xhci::Result::Hub || !r.halted || r.linkMbps!=480 ||
+            !r.config.number || !line() || !rails()) return Stopped;
+        report.mbps=r.linkMbps;
+        report.config=r.config.number;
+        return Enumerated;
+    }
+    static void worker(void *p,wait_result_t) {
+        thread_set_thread_name(current_thread(),"nx_host");
+        __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
+        auto &s=*static_cast<Machine *>(p);
+        State done=s.run(requested,input);
+        if (done==Retryable) {
+            s.owner=false;
+            for (auto &w:s.pages) w.close();
+        }
+        while (!take()) IOSleep(1);
+        history=s.report;
+        __atomic_store_n(&state,done,__ATOMIC_RELEASE);
+        drop();
+        thread_terminate(current_thread());
+    }
+};
+} // namespace
+} // namespace nx_usb::powered
+
+extern "C" int nx_host_submit(unsigned gen) {
+    using namespace nx_usb::powered;
+    if (gen<2 || !nx_online::allowed()) return -EINVAL;
+    const unsigned token=nx_host_input(gen);
+    if (!token) return -EAGAIN;
+    if (!take()) return -EBUSY;
+    const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if ((prior!=Idle && prior!=Retryable) || gen<=requested) {
+        drop();
+        return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
+    }
+    alignas(Machine) static uint8_t storage[sizeof(Machine)];
+    const unsigned old=requested;
+    requested=gen;
+    input=token;
+    __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
+    thread_t thread=nullptr;
+    if (kernel_thread_start(Machine::worker,new(storage) Machine{},&thread)!=KERN_SUCCESS) {
+        requested=old;
+        __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
+        drop();
+        return -ENOMEM;
+    }
+    drop();
+    thread_deallocate(thread);
+    return 0;
+}
+
+extern "C" int nx_host_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"host=busy");
+    const unsigned s=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    const bool pending=s==Queued || s==Running;
+    const auto r=pending ? Summary{}:history;
+    const auto gen=requested;
+    drop();
+    const char *label=s==Idle?"idle":pending?"running":s==Retryable?"retry":s==Stopped?"stopped":
+                      s==Enumerated?"hub":"retained";
+    return snprintf(out,n,"host=%s gen=%u step=%s input=%u rail=%d page=%03x dma=%d pinned=%u "
+        "phy=%u err=%u reg=%08x value=%08x writes=%u repeater=%d xhc=%u result=%u "
+        "completions=%u halted=%u mbps=%u config=%u",label,gen,r.step?r.step:"none",
+        r.pair,r.rails,r.page,r.dma,unsigned(r.pinned),r.phy,r.error,r.reg,r.last,
+        r.writes,r.repeater,r.hstep,r.result,r.commands,unsigned(r.halted),r.mbps,r.config);
+}

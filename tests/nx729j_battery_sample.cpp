@@ -1497,6 +1497,91 @@ static void revokedWindow() {
     nxBatteryLock=nullptr; fixture=nullptr; mode=0;
     nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPowerView={};
 }
+// Distinguish a quiet PMIC from a valid notification on another port,
+// a rejected frame and an event lost after a subsequent disconnect.
+static void panHistory() {
+    mode=3;
+    nxBatteryLock=&guard;
+    for(unsigned fault=0; fault<5; ++fault) {
+        Integration s(2);
+        fixture=&s;
+        nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+        nxPanPending=nxPortPending=nxInputPending=false;
+        auto pump=[&]() {
+            s.pump();
+            nxBatteryReading=Reading::capture(s.live.report);
+            nxPortService();
+            s.pump();
+        };
+        auto remote=[&](const uint8_t *p,unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,p,n));
+            pump();
+        };
+        uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,1,3};
+        dp[20]=0xc4;
+        const uint8_t ack[16]={12,128,0,0,1,0,0,0,0x15};
+        char buf[512]{};
+        auto check=[&](const char *sought) {
+            const unsigned before=wakes;
+            const int n=nx_pan_rx_text(buf,sizeof buf);
+            assert(n>0 && !guard.held && strstr(buf,sought) && !nx_pan_rx_text(buf,size_t(n)) &&
+                   !buf[0] && before==wakes && !s.connectorPackets);
+        };
+        s.notify(initialUp); s.complete(); pump();
+        if (fault==4) {
+            // Notification before PAN_EN and receive-intent pressure
+            // during the first manual request. The retry is explicit.
+            remote(dp,32);
+            check("port0=1 early=1");
+            auto &intent=s.apps.channel[0].remote[0];
+            assert(intent.valid && !intent.busy);
+            intent.busy=1;
+            assert(!nx_pan_submit()); pump();
+            assert(!s.enables && !s.acks && !nxPanView.notices && nxPanView.state==NxPan::Off);
+            check("port0=1 early=1");
+            intent.busy=0;
+            assert(!nx_pan_submit()); pump(); remote(ack,12);
+            assert(s.enables==1 && !s.acks && !nxPanView.notices && nxPanView.state==NxPan::Listening);
+            check("port0=1 early=1");
+            remote(dp,32); remote(ack,16);
+            check("port0=2 early=1");
+            assert(s.acks==1 && nxPanView.notices==1 && nxPanView.confirmed==1);
+            continue;
+        }
+        assert(!nx_pan_submit()); pump(); remote(ack,12);
+        check("last=none");
+        dp[12]=1; remote(dp,32); dp[12]=0;
+        check("last=foreign");
+        assert(!s.acks && !nxAltReading.events && !nxPanView.notices);
+        remote(dp,32); remote(ack,16);
+        assert(s.acks==1 && nxPanView.confirmed==1 && nxAltReading.hpd);
+        check("port0=1 early=0 foreign=1 legacy=0 invalid=0");
+        check("svid=ff01 pin=4 hpd=1 irq=1");
+        if (fault==0) {
+            dp[8]=0x13; remote(dp,24);
+            check("last=legacy");
+        } else if (fault==1) {
+            remote(dp,8);
+            check("last=invalid");
+        } else if (fault==2) {
+            dp[8]=0x17; remote(dp,32);
+            check("last=other");
+            assert(nxAltReading.hpd && s.acks==1 && nxPanView.state==NxPan::Listening);
+            continue;
+        } else {
+            dp[14]=0; dp[20]=0; remote(dp,32); remote(ack,16);
+            check("svid=ff01 pin=0 hpd=0 irq=0");
+            assert(s.acks==2 && nxPanView.confirmed==2 && nxPanView.state==NxPan::Listening &&
+                   !nxAltReading.hpd && !nxAltReading.mux);
+            continue;
+        }
+        assert(!nxAltReading.hpd && !nxAltReading.mux && nxAltReading.problem==nx_alt::Sample::Frame);
+        assert(nxPanView.state==NxPan::Failed && !nxBatteryReading.publishable() && s.acks==1);
+    }
+    nxBatteryLock=nullptr; fixture=nullptr; mode=0;
+    nxBatteryReading={}; nxAltReading={}; nxPortView={}; nxInputView={}; nxPanView={};
+}
+
 // The same PMIC channel carries UCSI, power changes and PAN. Reproduce
 // cable swaps (including two frames stamped in the very same millisecond)
 // across the real GLINK FIFOs and sysctl/worker interlock.
@@ -2304,6 +2389,7 @@ int main() {
     supplyTransitionTests();
     bridge::powerSensors();
     bridge::inputs();
+    bridge::panHistory();
     bridge::insertions();
     bridge::independentConnector();
     bridge::revokedWindow();

@@ -231,7 +231,9 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 5 ? nx_power_sensor_text :
+  int (*snapshot)(char *, size_t) = arg2 == 8 ? nx_host_text :
+                                     arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
+                                     arg2 == 5 ? nx_power_sensor_text :
                                      arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
                                      arg2 == 2 ? nx_pan_text : arg2 == 1 ? nx_usb_input_text :
                                      arg2 == 0 ? nx_ucsi_text : NULL;
@@ -243,11 +245,35 @@ static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
   return SYSCTL_OUT(req, text, (size_t)n + 1);
 }
 static const char d_nx_query[] BDE_DC = "NX729J manual UCSI GET_CONNECTOR_STATUS on a live PMIC channel";
+// Explicit current connector generation, never a boolean toggle. No
+// controller or worker access during sysctl enumeration or size queries.
+static int nx_host_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2) return EINVAL;
+  if (!nx_host_submit || !nx_host_text) return ENOTSUP;
+  const int rc=nx_host_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_host[] BDE_DC = "NX729J cached powered-hub xHC result, no hotplug action";
+static const char d_nx_host_start[] BDE_DC = "NX729J USB2 powered-hub enumeration by fresh UCSI generation";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_host_action, "I", d_nx_host_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxhost, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 8,
+            nx_connector_snapshot, "A", d_nx_host);
 static const char d_nx_ucsi[] BDE_DC = "NX729J cached connector query (no role change)";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_query, "I", d_nx_query);
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_snapshot, "A", d_nx_ucsi);
+static const char d_nx_ucsi_events[] BDE_DC = "NX729J cached UCSI connector indication and ACK history";
+SYSCTL_PROC(_kern, OID_AUTO, nxucsi_events, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 7,
+            nx_connector_snapshot, "A", d_nx_ucsi_events);
 static const char d_nx_input_query[] BDE_DC = "NX729J manual USB input voltage and current GETs";
 static const char d_nx_input[] BDE_DC = "NX729J cached USB input in microvolts and signed microamps";
 SYSCTL_PROC(_kern, OID_AUTO, nxusbinput_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
@@ -266,6 +292,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_connector_query, "I", d_nx_pan_enable);
 SYSCTL_PROC(_kern, OID_AUTO, nxpan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2,
             nx_connector_snapshot, "A", d_nx_pan);
+static const char d_nx_pan_rx[] BDE_DC = "NX729J cached PAN receive history before port filtering";
+SYSCTL_PROC(_kern, OID_AUTO, nxpan_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 6,
+            nx_connector_snapshot, "A", d_nx_pan_rx);
 static const char d_nx_sensors_query[] BDE_DC = "NX729J manual SSC metadata discovery on a live ADSP (no streaming)";
 static const char d_nx_sensors[] BDE_DC = "NX729J cached SSC metadata (light, proximity, accel, gyro, mag, pressure)";
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,

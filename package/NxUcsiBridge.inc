@@ -5,7 +5,7 @@
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
 // One locked slot. Clearing a request always clears its mode as well.
-static unsigned nxPortPending; // 0 empty, 1 GET, 5 minimal notifications then GET
+static unsigned nxPortPending; // 0 empty, 1 GET, 5 basic handshake, 6 connector registration
 #if defined(NX729J_ADSP) && NX729J_ADSP
 // Protected by nxBatteryLock. Evidence that an explicit connector request
 // expired in our own queue before handing it to the GLINK query machine.
@@ -313,6 +313,15 @@ extern "C" int nx_pan_text(char *buf, size_t size) {
     return snprintf(buf, size, "pan=%s wait=%u notices=%u confirmed=%u err=%u",
                     state, unsigned(v.waiting), v.notices, v.confirmed, unsigned(v.error));
 }
+extern "C" int nx_pan_rx_text(char *buf, size_t bytes) {
+    nx_alt::PanRx rx{};
+    if (auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        rx = nxPanView.rx;
+        IOLockUnlock(lock);
+    }
+    return rx.format(buf,bytes,nxBatteryClock(),snprintf);
+}
 
 // Successful submissions wake the worker after dropping the view lock.
 // Don't issue a stale queued command after a worker stall.
@@ -345,6 +354,10 @@ static void nxPortService() {
         }
     }
 #endif
+    const bool registration=nxPortPending==nx_ucsi::Query::registerRequest;
+    if (registration && (nxPortDiagnostic || !nxPortView.events.basic || nxPortView.events.enabled ||
+        !nxBatteryReading.publishable() || !nxAltReading.listening || nxPanView.state!=NxPan::Listening ||
+        !nxPortWindow(now))) quiet=false;
     const bool take = quiet && nxPortPending && (timely ||
         (nxPortDiagnostic && gNxBattery.connectorOnly() && nxConnectorWindow(now) &&
          now>=nxPortRequestedAt && now-nxPortRequestedAt<1000));
@@ -410,7 +423,7 @@ static void nxPortService() {
 #if defined(NX729J_ADSP) && NX729J_ADSP
     bool late=false;
     auto view = gNxBattery.connector(gGlink, take, queuedAt, enableNotifications,
-                                     nxStagedBoot() ? &late : nullptr);
+                                     nxStagedBoot() ? &late : nullptr,take && registration);
 #else
     auto view = gNxBattery.connector(gGlink, take, queuedAt, enableNotifications);
 #endif
@@ -513,6 +526,28 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
 // Bracket the SPMI observation in WifiProbe with two immutable snapshots.
 // No callback into the GLINK worker, hardware reads or role change here.
 #if defined(NX729J_ADSP) && NX729J_ADSP
+// A successful GET followed by a new voltage/current pair on this exact
+// attachment. A new input request or connector event revokes the pair.
+// Neither current alone nor a historical battery report grants host mode.
+extern "C" uint32_t nx_host_input(uint32_t generation) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        p.generation==generation && p.fresh(now) && !p.error && p.events.enabled &&
+        p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
+        nxPanView.state==NxPan::Listening && nxAltReading.listening &&
+        (p.status>>29==2 || p.status>>29==4) && (p.status&0x3fffffu)==0x2b0000u &&
+        b.publishable() && b.usb==1 && i.fresh(now) && !i.error &&
+        i.sampled>p.sampled && i.uv>=4500000 && i.uv<=5500000 && i.ua>=0;
+    const uint32_t result=valid?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
+}
 extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
                                  nx_ucsi::View *port, uint64_t *at) {
     if (!alt || !pan || !port || !at) return false;
@@ -529,6 +564,18 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
     return stable;
 }
 #endif
+extern "C" int nx_ucsi_events_text(char *buf, size_t size) {
+    bool pending, diagnostic;
+    const auto v=nxPortCopy(pending,diagnostic);
+    const auto &e=v.events;
+    return snprintf(buf,size,"events gen=%u basic=%u ports=%u enabled=%u indications=%u confirmed=%u "
+                    "last_gen=%u last_status=%08x cci=%08x reads=%u bells=%u busy=%u diagnostic=%u "
+                    "features=%04x am_count=%u",
+                    v.generation,unsigned(e.basic),unsigned(e.connectors),unsigned(e.enabled),
+                    e.indications,e.confirmed,e.lastGen,e.lastStatus,v.trace.cci,v.trace.reads,
+                    v.trace.notify,unsigned(pending || v.phase==nx_ucsi::View::Running),unsigned(diagnostic),
+                    unsigned(e.features),unsigned(e.altModes));
+}
 extern "C" int nx_ucsi_text(char *buf, size_t size) {
     bool pending, diagnostic;
     unsigned window;

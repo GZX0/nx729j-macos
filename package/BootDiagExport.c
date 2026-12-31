@@ -1016,8 +1016,12 @@ extern int nx_dp_switch_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_submit(void) __attribute__((weak_import));
 extern int nx_pan_text(char *, size_t) __attribute__((weak_import));
+extern int nx_pan_rx_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
+extern int nx_ucsi_events_text(char *, size_t) __attribute__((weak_import));
+extern int nx_host_submit(unsigned) __attribute__((weak_import));
+extern int nx_host_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
 extern int nx_power_sensor_submit(unsigned) __attribute__((weak_import));
@@ -1110,6 +1114,8 @@ int nx_irq_trial(void *oidp, struct sysctl_req *req, int (*action)(int), int max
     // Explicit first-query notification handshake. No cached state
     // doubles as this command. The worker rechecks the locked queue.
     if (state != 1) return EBUSY;
+  } else if (action == nx_ucsi_start && value == 6) {
+    if (state != 3) return EBUSY;
   } else if (value != 1) return EINVAL;
   const int rc = action(value);
   return rc < 0 ? -rc : rc;
@@ -1159,7 +1165,7 @@ static int nx_ucsi_action SYSCTL_HANDLER_ARGS {
   return nx_irq_trial(oidp, req, nx_ucsi_start, 4);
 }
 static const char d_nxucsi_start[] BDE_DC =
-    "NX729J UCSI (write 1 GET or 5 first notify+GET, read 0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
+    "NX729J UCSI (write 1 GET, 5 first notify+GET, 6 register connector, read 0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_ucsi_action, "I", d_nxucsi_start);
 static const char d_nx_spi[] BDE_DC =
