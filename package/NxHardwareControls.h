@@ -208,6 +208,12 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   int value = 0;
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
+  if (arg2 == 14) {
+    if (value!=1 && value!=2) return EINVAL;
+    if (!nx_domain_submit) return ENOTSUP;
+    const int rc=nx_domain_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (arg2 == 5) {
     if (value<1 || value>8) return EINVAL;
     if (!nx_power_sensor_submit) return ENOTSUP;
@@ -231,7 +237,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 13 ? nx_hid_watch_text :
+  int (*snapshot)(char *, size_t) = arg2 == 14 ? nx_domains_text :
+                                     arg2 == 13 ? nx_hid_watch_text :
                                      arg2 == 12 ? nx_hid_diag_text : arg2 == 11 ? nx_host_audit_text :
                                      arg2 == 10 ? nx_pd_contract_text :
                                      arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
@@ -433,6 +440,12 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
 static const char d_nx_pan_cause[] BDE_DC = "NX729J cached first withdrawal of the latest port-0 PAN";
 SYSCTL_PROC(_kern, OID_AUTO, nxpan_cause, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 9,
             nx_connector_snapshot, "A", d_nx_pan_cause);
+static const char d_nx_domains_query[] BDE_DC = "NX729J read ADSP domain state once, 1 sensor, 2 audio";
+static const char d_nx_domains[] BDE_DC = "NX729J cached ADSP sensor and audio PDR replies";
+SYSCTL_PROC(_kern, OID_AUTO, nxdomains_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 14,
+            nx_connector_query, "I", d_nx_domains_query);
+SYSCTL_PROC(_kern, OID_AUTO, nxdomains, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 14,
+            nx_connector_snapshot, "A", d_nx_domains);
 static const char d_nx_sensors_query[] BDE_DC = "NX729J manual SSC metadata discovery on a live ADSP (no streaming)";
 static const char d_nx_sensors[] BDE_DC = "NX729J cached SSC metadata (light, proximity, accel, gyro, mag, pressure)";
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,

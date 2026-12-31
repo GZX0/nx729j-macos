@@ -48,7 +48,7 @@ void reset(Integration &s) {
     nxBatteryLock=nullptr;
     nxBatteryReading={};
     nxPortView={}; nxInputView={}; nxPowerView={}; nxCycles={}; nxSensorsView={};
-    nxPanView={}; nxTrialView={};
+    nxPanView={}; nxTrialView={}; nxDomainView={}; nxDomainPending=0;
     nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
     nxPortUnsent=false;
     nxHidWatch={}; nxHidQueued=false;
@@ -253,8 +253,164 @@ static void stagedPmic() {
 // The scripted PPM advertises the NX729J's single physical receptacle.
 // Use actual transport packets through GLINK, including the two distinct
 // ACK commands. None of the new status reads may enqueue a request.
+// Complete the real staged UCSI registration first. The PDR service
+// exists even without SSC. Exercise the same worker queue as a sysctl.
+static void stagedDomains(Integration &s,unsigned fault) {
+    using namespace fake_ssc;
+    gGlinkStarted=true;
+    s.host.remote_node=2;
+    SensorWire wire(s);
+    tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+    auto check=[&](const char *expected) {
+        char line[256]{};
+        const auto sent=wire.pdrQueries;
+        int n=nx_domains_text(line,sizeof line);
+        assert(n>0 && int(strlen(line))==n && strstr(line,expected) && !guard.held);
+        assert(nx_domains_text(line,n)<0 && !line[0] && !nx_domains_text(nullptr,0));
+        assert(wire.pdrQueries==sent && !s.inputs && !s.powerReads);
+    };
+    auto edge=[&]() {
+        const uint8_t usb[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,0,0,0,1,1};
+        assert(!qcom_glink_send(&s.remote,s.pmic,usb,sizeof usb));
+        pump(s);
+        assert(nxPanView.waiting && s.acks==1);
+    };
+    check("pdr=1 sensor=idle audio=idle error=0/0 closed=0/0 window_ms=5000");
+    assert(nx_domain_submit(3)==-EINVAL && nx_domain_submit(0)==-EINVAL);
+    if (fault>=19) {
+        // Never invent an SSC endpoint. Its announcement, domain registration,
+        // metadata, enable and disable all travel through the real wire code.
+        assert(nx_sensors_submit()<0);
+        auto discovery=[](void *,QcomQrtr *,uint32_t p,uint32_t node,uint32_t src,const uint8_t *,uint32_t) {
+            assert(!guard.held && p==42 && node==1 && src==0x5202);
+        };
+        assert(!qcom_qrtr_add_service(&s.dsp,400,1,42,discovery,nullptr));
+        pump(s);
+        assert(!nx_sensors_submit() && nx_domain_submit(2)<0 && !s.sensorsOpened);
+        if (fault==21) {edge(); assert(!s.sensorsOpened); return;}
+        pump(s);
+        assert(s.sensorsOpened==1 && !wire.pdrQueries);
+        s.notifySensor(initialUp); pump(s);
+        auto send=[&](const Bytes &payload,uint32_t dest=0x5202) {
+            uint8_t packet[1200];
+            auto n=qcom_qrtr_pack_client(&s.dsp,packet,sizeof packet,43,dest,payload.data,payload.n);
+            assert(n>32 && n<=sizeof packet);
+            packet[12]=42;
+            assert(!qcom_glink_send(&s.remote,wire.remote,packet,n)); pump(s);
+        };
+        send(ack(256)); send(report(fake_ssc::lookup,768,registry()));
+        for (unsigned k=0;k<6;++k) {
+            send(ack(2*k+1)); send(report(fake_ssc::lookup,768,names(k,100+k)));
+            send(ack(2*k+2)); send(report(100+k,128,props(k,k<2)));
+        }
+        assert(nxSensorsView.phase==NxSensors::Complete && nxSensorsView.eligible==63 && !trials &&
+               wire.lookups==1 && nx_domain_submit(1)<0);
+        assert(nx_trial_submit(1)==-EINVAL && nx_trial_submit(1025)<0 && nx_trial_submit(529)<0);
+        assert(!nx_trial_submit(513) && nx_trial_submit(514)<0 && nx_ucsi_start(1)<0);
+        if (fault==22) {edge(); assert(!trials); return;}
+        pump(s);
+        assert(trials==1 && !nxTrialPending && nxTrialView.uncertain && nx_domain_submit(2)<0);
+        if (fault==20) edge();
+        else send(report(100,1025,reading(0)),0x5203);
+        send(ack(1),0x5203);
+        assert(trials==2 && !nxTrialView.count && nxTrialView.phase==NxTrial::Stopping);
+        if (fault==23) {
+            tick+=1000; pump(s);
+            assert(nxTrialView.uncertain && !nxTrialView.count && nx_domain_submit(1)<0);
+            return;
+        }
+        send(ack(2),0x5203);
+        assert(trials==3 && nxTrialView.stopped && nxTrialView.closed && !nxTrialView.uncertain);
+        if (fault==20) {
+            assert(nxTrialView.phase==NxTrial::Failed && !nxTrialView.count);
+            return;
+        }
+        assert(nxTrialView.phase==NxTrial::Ready && nxTrialView.count==1 &&
+               nxTrialView.sample.xyz[0]==150250 && nx_trial_submit(514)<0);
+        return;
+    }
+    assert(nx_sensors_submit()<0 && !s.sensorsOpened && !trials);
+    if (fault==8) {
+        auto good=nxBatteryReading;
+        nxBatteryReading.deciC=421; assert(nx_domain_submit(1)<0);
+        nxBatteryReading=good; nxBatteryReading.percent=19; assert(nx_domain_submit(1)<0);
+        nxBatteryReading=good;
+        nxHidWatch.phase=nx_hid_watch::Armed; assert(nx_domain_submit(1)<0);
+        nxHidWatch={}; ++nxPortView.events.indications;
+        assert(nx_domain_submit(1)<0 && !wire.pdrQueries);
+        return;
+    }
+    assert(!nx_domain_submit(1) && !wire.pdrQueries && !s.sensorsOpened && !trials);
+    check("sensor=pending audio=idle");
+    assert(nx_domain_submit(2)<0 && nx_ucsi_start(1)<0 && nx_usb_input_submit()<0 &&
+           nx_power_sensor_submit(1)<0 && !guard.held);
+    if (fault==9) {tick+=1000; pump(s); check("sensor=idle"); assert(!wire.pdrQueries); return;}
+    if (fault==10) {edge(); assert(!wire.pdrQueries && !nxDomainPending); return;}
+    if (fault==11) {nxSmp2pPaused=true; pump(s); assert(!wire.pdrQueries); return;}
+    if (fault==12) gClients[0].count=1;
+    pump(s);
+    check("sensor=waiting");
+    if (fault==12) {
+        assert(!wire.pdrQueries);
+        gClients[0].count=0; pump(s);
+    }
+    assert(wire.pdrQueries==1 && !wire.pdrClosed && nx_ucsi_start(1)<0 && nx_domain_submit(2)<0);
+    assert(s.live.pollMs()<=20);
+    if (fault==13) {
+        edge(); check("sensor=failed"); assert(wire.pdrClosed==1); return;
+    }
+    if (fault==14) {
+        nxBatteryInterrupted(); check("sensor=failed"); assert(!wire.pdrClosed); return;
+    }
+    if (fault==15) {
+        gClients[0].count=1; s.notify(initialUp,0x5301); pump(s);
+        check("sensor=failed audio=idle error=5/0 closed=0/0"); assert(!wire.pdrClosed); return;
+    }
+    if (fault==16) {
+        s.notify(initialUp,0x5302); pump(s); check("sensor=waiting");
+        s.notify(upEvent,0x5301); pump(s); check("sensor=failed");
+        assert(!wire.pdrAcks && wire.pdrClosed==1); return;
+    }
+    if (fault==17 || fault==18) {
+        uint8_t bad[sizeof initialUp]; memcpy(bad,initialUp,sizeof bad);
+        if (fault==17) bad[10]=1;
+        else bad[20]=0x6f;
+        s.notify(bad,0x5301); pump(s); check("sensor=failed");
+        assert(wire.pdrClosed==1); return;
+    }
+    if (fault>=4 && fault<=7) {
+        s.notify(noState,0x5301); pump(s); check("sensor=waiting");
+        if (fault!=4) {
+            s.notify(sensorEvent,0x5301); pump(s); check("sensor=waiting");
+            assert(wire.pdrAcks==1 && !wire.pdrClosed);
+        }
+        if (fault==4 || fault==5) {
+            tick+=2000; pump(s); check("sensor=failed audio=idle error=2/0");
+            assert(wire.pdrClosed==1); return;
+        }
+        if (fault==7) {
+            s.notify(sensorEvent,0x5301); pump(s); check("sensor=waiting");
+        }
+        s.notify(ackOk,0x5301); pump(s);
+    } else {
+        uint8_t current[sizeof initialUp]; memcpy(current,initialUp,sizeof current);
+        if (fault==1) current[20]=0x0f;
+        if (fault==2) current[20]=0x2f;
+        if (fault==3) current[20]=0x7f;
+        s.notify(current,0x5301); pump(s);
+    }
+    check(fault==1?"sensor=down":fault==2?"sensor=early-down":fault==3?"sensor=uninitialized":"sensor=up");
+    assert(wire.pdrClosed==1 && nx_domain_submit(1)==-EALREADY && !nx_domain_submit(2));
+    pump(s); assert(wire.pdrQueries==3);
+    s.notify(initialUp,0x5302); pump(s);
+    check("audio=up error=0/0 closed=1/1 window_ms=0");
+    assert(wire.pdrClosed==3 && nx_domain_submit(2)==-EALREADY && !s.sensorsOpened && !trials);
+    tick+=30000; check("sensor=expired audio=expired");
+    nxBatteryInterrupted(); check("sensor=failed audio=failed");
+}
+
 static void registerConnector() {
-    for (unsigned fault=0;fault<32;++fault) {
+    for (unsigned fault=0;fault<56;++fault) {
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -379,6 +535,7 @@ static void registerConnector() {
                strstr(line,"indications=1 confirmed=1 last_gen=2 last_status=402b5a44") &&
                strstr(line,"features=012c am_count=3"));
         assert(s.enables==1 && !s.acks && !s.sensorsOpened);
+        if (fault>=32) {stagedDomains(s,fault-32);continue;}
         if (fault==31) {
             // The monitor keeps Pin C assigned for an extended period.
             // Do not refresh that PAN or its age with connector queries.

@@ -4,7 +4,7 @@
 #pragma once
 #include "NxBatterySample.h"
 #include "NxSensorBurst.h"
-#include "NxSensorDomain.h"
+#include "NxDomainCheck.h"
 
 namespace nx_battery {
 struct Session {
@@ -38,7 +38,7 @@ struct Session {
         return probe.connector.running() || probe.input.running() || probe.power.running() ||
                pan.state==nx_alt::Subscription::Enabling ||
                (pan.state==nx_alt::Subscription::Listening && pan.notices!=pan.confirmed) ||
-               sensors.running() || sensorPd.deferred() || burst.view.running() ? 20 : 250;
+               sensors.running() || sensorPd.deferred() || burst.view.running() || domains.running() ? 20 : 250;
     }
     nx_alt::Sample altMode() const {
         auto sample = probe.alt;
@@ -54,6 +54,7 @@ struct Session {
         probe.input.offline();
         probe.power.offline();
         probe.pan.disconnect();
+        domains.interrupt();
         sensorPd.interrupt();
         sensors.interrupt();
         burst.interrupt();
@@ -70,13 +71,28 @@ struct Session {
     PowerSensors::View powerView() const { return probe.power.view; }
     nx_qsh::Survey::View sensorView() const { return sensors.view; }
     nx_qsh::Burst::View trialView() const { return burst.view; }
+    nx_qsh::DomainCheck::View domainView() const {return domains.view;}
+    // This endpoint uses only the already identified charger_pd notifier.
+    // It does not require (or synthesize) a sensor or sound service.
+    template<class Send>
+    nx_qsh::DomainCheck::View checkDomains(QcomGlink &link,unsigned which,bool permit,Send sendNow) {
+        if (!which && !domains.running() && domains.view.sensor.phase==nx_qsh::DomainCheck::Idle &&
+            domains.view.audio.phase==nx_qsh::DomainCheck::Idle) return domains.view;
+        const auto now=clockMs ? clockMs() : 0;
+        const bool healthy=sensorLink(link,now);
+        const bool room=permit && healthy && !sensors.running() && !sensorPd.active() &&
+                        !burst.view.running() && burst.clean() && sensorWindow(link,now,domains.running());
+        domains.poll(router,pd.peerNode(),pd.peerPort(),now,healthy,room,which,sendNow);
+        return domains.view;
+    }
     // SSC is optional. It shares the router only on a separate client
     // port and must yield to every PMIC transaction, including PAN ACKs.
     template<class Send>
-    nx_qsh::Survey::View discover(QcomGlink &link, bool requested, Send nowSend) {
+    nx_qsh::Survey::View discover(QcomGlink &link, bool requested, Send nowSend, bool permit=true) {
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool healthy = sensorLink(link, now);
-        const bool window = healthy && !burst.view.running() && sensorWindow(link, now, sensors.running());
+        const bool window = permit && healthy && !domains.running() &&
+                            !burst.view.running() && sensorWindow(link, now, sensors.running());
         using Guard=nx_qsh::SensorDomain;
         using Survey=nx_qsh::Survey;
         // Do not reuse any notifier, query or trial port. No timer can
@@ -110,11 +126,12 @@ struct Session {
         return sensors.view;
     }
     template<class Send>
-    nx_qsh::Burst::View trial(QcomGlink &link, unsigned request, Send nowSend) {
+    nx_qsh::Burst::View trial(QcomGlink &link, unsigned request, Send nowSend, bool permit=true) {
         if (!request && burst.view.phase==nx_qsh::Burst::Off) return burst.view;
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool healthy = sensorLink(link, now);
-        const bool window = healthy && !sensors.running() && sensorWindow(link, now, burst.view.running());
+        const bool window = permit && healthy && !domains.running() &&
+                            !sensors.running() && sensorWindow(link, now, burst.view.running());
         return burst.poll(router, sensors, now, healthy, window, request, nowSend);
     }
     // A queued request that aged out was never sent. Do not republish
@@ -274,6 +291,7 @@ private:
     Sample sample{};
     nx_qsh::Survey sensors{};
     nx_qsh::SensorDomain sensorPd{};
+    nx_qsh::DomainCheck domains{};
     nx_qsh::Burst burst{};
     QcomQrtr *router = nullptr;
     Clock clockMs = nullptr;
@@ -316,6 +334,10 @@ private:
                         const uint8_t *data, uint32_t length) {
         auto &s = *static_cast<Session *>(ctx);
         if (s.router != q || !q->hello_received || !s.pd.peerPort()) return;
+        if (nx_qsh::DomainCheck::owns(port)) {
+            s.domains.receive(s.clockMs(),port,node,from,data,length);
+            return;
+        }
         if (port == s.sensorPd.localPort()) {
             s.sensorPd.receive(s.clockMs(),node,from,data,length);
             return;

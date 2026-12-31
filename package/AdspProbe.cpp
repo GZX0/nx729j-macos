@@ -197,6 +197,8 @@ void nxStoreBattery(const nx_battery::Reading &value) {
         nxInputView = {};
         nxPowerPending = 0;
         nxPowerView = {};
+        nxDomainPending=0;
+        nxDomainView.invalidate();
         nxSensorsPending = false;
         nxSensorsView = {};
         nxTrialWithdraw();

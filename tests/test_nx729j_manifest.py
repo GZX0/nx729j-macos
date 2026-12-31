@@ -29,7 +29,7 @@ class Manifest(unittest.TestCase):
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxWcd.h", "NxBtCommand.c",
-                         "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h"} <= sources)
+                         "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h"} <= sources)
@@ -38,6 +38,9 @@ class Manifest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
         stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
         for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text",
+                       "nxdomains_query", "nxdomains", "_nx_domain_submit", "_nx_domains_text",
+                       "nxsensors_query", "nxsensors", "_nx_sensors_submit", "_nx_sensors_text",
+                       "nxsample_query", "nxsample", "_nx_trial_submit", "_nx_trial_text",
                        "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",

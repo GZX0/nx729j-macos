@@ -1204,7 +1204,7 @@ if MACOS:
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h',
-                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',
+                                        'NxHostRails.h', 'BoardClock.h', 'BootResetCore.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',
                                         'NxHubHid.h', 'NxHidContexts.h', 'NxHidTransfer.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h', 'NxUsbSharedRails.h',
@@ -1219,7 +1219,7 @@ if MACOS:
                                         'NxPowerSensors.h',
                                         'NxBtFirmware.c', 'NxBtFirmware.h', 'NxBtCommand.c', 'NxBtStorage.h', 'NxBtSession.h', 'NxUartClock.h',
                                         'NxWifiFirmware.c', 'NxWifiFirmware.h', 'NxWifiStorage.h', 'NxWifiLoader.h', 'NxWifiLinux.c',
-                                        'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxAltMode.h', 'NxAltNotify.h',
+                                        'NxChargerPd.h', 'NxBatterySample.h', 'NxBatterySession.h', 'NxSensorDomain.h', 'NxDomainCheck.h', 'NxAltMode.h', 'NxAltNotify.h',
                                         'NxQsh.h', 'NxSensors.h', 'NxSensorSample.h', 'NxSensorBurst.h', 'NxSensorSend.inc', 'NxSensorRequest.h',
                                         'NxUcsi.h', 'NxUcsiBridge.inc', 'NxUsbInput.h', 'NxAdspWatchdog.h',
                                         'NxAdspBandwidth.h', 'NxAdspAudit.h', 'NxAdspAudit.inc', 'NxPdc3.h', 'NxSocInfo.h',

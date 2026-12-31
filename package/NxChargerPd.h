@@ -8,7 +8,7 @@
 #include "QcomQrtr.h"
 
 namespace nx_battery {
-enum class PdTarget { Charger, Sensor };
+enum class PdTarget { Charger, Sensor, Audio };
 template<PdTarget target> struct PdListener {
     static constexpr uint32_t service = 0x42, instance = (74u << 8) | 1u;
     static constexpr uint32_t down = 0x0fffffff, up = 0x1fffffff, earlyDown = 0x2fffffff, uninit = 0x7fffffff;
@@ -20,7 +20,7 @@ template<PdTarget target> struct PdListener {
     // (including BYE/DEL_SERVER) must call stop() before the next poll.
     bool begin(const QcomQrtr &router, unsigned adsp, unsigned battery, uint16_t transaction, uint64_t now, Packet &out) {
         out.length = 0;
-        if (adsp != 2 || battery != (target==PdTarget::Sensor ? 2u : 1u) ||
+        if (adsp != 2 || battery != (target==PdTarget::Charger ? 1u : 2u) ||
             bound || stopped || !transaction || !router.hello_received ||
             router.remote_count > QCOM_QRTR_MAX_REMOTE) return false;
         int match = -1;
@@ -44,6 +44,11 @@ template<PdTarget target> struct PdListener {
     uint32_t peerPort() const { return port; }
     bool failed() const { return stopped; }
     bool ackOutstanding() const { return ackPending; }
+    // For passive domain diagnostics only. A missing optional CURRENT
+    // field is not an explicit DOWN. Do not publish an unconfirmed edge.
+    uint32_t observation() const {
+        return registered && !stopped && !ackPending && currentSeen ? state : 0;
+    }
     void stop() { stopped = true; }
     unsigned outages() const { return losses; }
     bool ready(uint64_t now) {
@@ -74,6 +79,7 @@ template<PdTarget target> struct PdListener {
                 // A state change can precede the reply carrying the initial snapshot.
                 if (!seen && fields.current) {
                     state = word(fields.current);
+                    currentSeen = true;
                     confirmed = state == up;
                 }
             } else {
@@ -93,7 +99,7 @@ template<PdTarget target> struct PdListener {
                 // A reliable sensor client already queued or completed
                 // this exact acknowledgement. Do not generate another
                 // response with an already retired transaction number.
-                if (target==PdTarget::Sensor) return true;
+                if (target!=PdTarget::Charger) return true;
                 // Repeat the same ACK without extending the original deadline.
                 encode(ack, ackTx, true, id);
                 return true;
@@ -107,7 +113,7 @@ template<PdTarget target> struct PdListener {
         if (next != up) confirmed = false;
         state = next;
         indication = id;
-        seen = ackPending = true;
+        currentSeen = seen = ackPending = true;
         ackTx = ++sequence;
         ackAt = now;
         encode(ack, ackTx, true, id);
@@ -117,13 +123,16 @@ template<PdTarget target> struct PdListener {
 private:
     static constexpr char charger[] = "msm/adsp/charger_pd";
     static constexpr char sensor[] = "msm/adsp/sensor_pd";
-    static constexpr const char *path = target==PdTarget::Sensor ? sensor : charger;
-    static constexpr unsigned pathLength = (target==PdTarget::Sensor ? sizeof sensor : sizeof charger) - 1;
+    static constexpr char audio[] = "msm/adsp/audio_pd";
+    static constexpr const char *path = target==PdTarget::Sensor ? sensor :
+                                        target==PdTarget::Audio ? audio : charger;
+    static constexpr unsigned pathLength = (target==PdTarget::Sensor ? sizeof sensor :
+                                            target==PdTarget::Audio ? sizeof audio : sizeof charger) - 1;
     uint32_t node = 0, port = 0, state = uninit;
     uint64_t last = 0, registeredAt = 0, ackAt = 0;
     uint16_t listenerTx = 0, sequence = 0, ackTx = 0, indication = 0;
     unsigned losses = 0;
-    bool bound = false, stopped = false, registered = false, seen = false, confirmed = false, ackPending = false;
+    bool bound = false, stopped = false, registered = false, seen = false, confirmed = false, ackPending = false, currentSeen = false;
     struct Fields {
         const uint8_t *first, *second, *third, *current;
         uint16_t secondLength;
@@ -166,4 +175,5 @@ private:
 };
 using ChargerPd = PdListener<PdTarget::Charger>;
 using SensorPd = PdListener<PdTarget::Sensor>;
+using AudioPd = PdListener<PdTarget::Audio>;
 } // namespace nx_battery

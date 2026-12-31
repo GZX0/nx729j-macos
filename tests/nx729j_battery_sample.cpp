@@ -483,7 +483,7 @@ struct Client { const char *name="IPCRTR"; QcomGlinkChannel *glink=nullptr; unsi
 // Use an actual IPCRTR GLINK pair for all sensor traffic. The generic
 // host transport has no way to carry a sensor request in these tests.
 struct SensorWire {
-    unsigned lookups=0, listeners=0;
+    unsigned lookups=0, listeners=0, pdrQueries=0, pdrAcks=0, pdrClosed=0;
     fake_ssc::Bytes sent{};
     uint8_t apBuffer[1200*8]{}, remoteBuffer[256*8]{};
     QcomGlinkChannel *remote=nullptr;
@@ -495,7 +495,32 @@ struct SensorWire {
             if (close) assert(n>=44 && qsh_rd32(p+32)==QCOM_QRTR_DEL_CLIENT && qsh_rd32(p+36)==1);
             const auto port=qsh_rd32(p+(close?40:12));
             const auto round=fixture->sensorRound;
-            if (port==0x5202+16*round || port==0x5209+16*round) {
+            if (port==0x5301 || port==0x5302) {
+                const unsigned bit=port==0x5301?1:2;
+                if (close) {
+                    assert((t.pdrQueries&bit) && !(t.pdrClosed&bit));
+                    t.pdrClosed|=bit;
+                    return;
+                }
+                assert(n>=32+14 && qsh_rd32(p+4)==QCOM_QRTR_DATA && qsh_rd32(p+28)==21);
+                const auto *data=p+32;
+                const auto bytes=qsh_rd32(p+20);
+                const auto *path=bit==1?"msm/adsp/sensor_pd":"msm/adsp/audio_pd";
+                const unsigned len=bit==1?18:17;
+                assert(!data[0] && !data[2] && !data[4] && !data[6] && bytes+32<=n &&
+                       data[5]+7u==bytes && !(t.pdrClosed&bit));
+                if (data[3]==0x20) {
+                    assert(!(t.pdrQueries&bit) && bytes==14+len && data[1]==1 &&
+                           !memcmp(data+7,listener+7,5) && data[12]==len && !data[13] &&
+                           !memcmp(data+14,path,len));
+                    t.pdrQueries|=bit;
+                } else {
+                    assert((t.pdrQueries&bit) && !(t.pdrAcks&bit) && bytes==15+len &&
+                           data[1]==2 && data[3]==0x23 && data[7]==1 && data[8]==len && !data[9] &&
+                           !memcmp(data+10,path,len) && !memcmp(data+10+len,receipt+29,5));
+                    t.pdrAcks|=bit;
+                }
+            } else if (port==0x5202+16*round || port==0x5209+16*round) {
                 if (close) assert(++(port==0x5202+16*round?t.lookups:t.listeners)==1+round);
                 assert(!qcom_qrtr_receive(&fixture->dsp,p,n));
             } else {

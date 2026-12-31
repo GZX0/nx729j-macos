@@ -6,10 +6,10 @@
 #include "NxSensorBurst.h"
 
 namespace nx_qsh {
-class SensorDomain final {
-    using Listener=nx_battery::SensorPd;
+template<class Listener,uint32_t first,bool survey>
+class Notifier final {
     Listener listener{};
-    Listener::Packet pending{};
+    typename Listener::Packet pending{};
     bool opened=false, sent=false, online=false, retired=false, invalid=false;
     uint64_t start=0;
     unsigned notices=0;
@@ -41,8 +41,10 @@ class SensorDomain final {
     }
 
 public:
-    static constexpr uint32_t client=0x5209;
-    static_assert(client==Burst::firstPort+Count && Survey::stride>=Count+2);
+    static constexpr uint32_t client=first;
+    static_assert(survey ? client==Burst::firstPort+Count && Survey::stride>=Count+2 :
+                  client>Survey::client+(Survey::rounds-1)*Survey::stride+Count+1 &&
+                  client<QCOM_QRTR_PORT_CTRL);
     uint32_t localPort() const { return local; }
     enum State { Waiting, Up, Lost };
     bool active() const { return opened && !retired; }
@@ -50,7 +52,7 @@ public:
     void interrupt() { invalid=true; retired=true; pending={}; listener.stop(); }
     template<class Send>
     bool begin(const QcomQrtr &q,uint32_t node,uint32_t port,uint64_t now,Send send,unsigned round=0) {
-        if (opened || retired || invalid || !Survey::freePorts(q,round)) return false;
+        if (opened || retired || invalid || (survey ? !Survey::freePorts(q,round) : round!=0)) return false;
         local=client+round*Survey::stride;
         if (!correctPeer(q,node,port)) return false;
         if (!listener.begin(q,2,2,1,now,pending) || listener.peerNode()!=node ||
@@ -68,7 +70,7 @@ public:
         // is still in our local outbox. REGISTER itself may reply late.
         if (!sent || (pending.length && p && bytes>=QCOM_QMI_HEADER && p[0]==QCOM_QMI_RESPONSE &&
             p[3]==0x23 && !p[4])) { invalid=true; return; }
-        Listener::Packet ack{};
+        typename Listener::Packet ack{};
         if (!listener.receive(now,node,port,p,bytes,ack)) { invalid=true; return; }
         if (ack.length) {
             if (++notices>8) { invalid=true; return; }
@@ -92,15 +94,20 @@ public:
         if (ready) online=true;
         return online?Up:Waiting;
     }
+    uint32_t observation() const {
+        return active() && sent && !invalid && !pending.length && !listener.outages() ?
+               listener.observation() : 0;
+    }
     // The QRTR port is never reused. DEL_CLIENT is best effort and is not
     // a positive receipt for a stream disable or the notifier's shutdown.
     template<class Send>
     bool end(const QcomQrtr &q,Send send) {
         const bool close=active() && sent && correctPeer(q,listener.peerNode(),listener.peerPort());
-        const bool clean=close && online && !invalid && !pending.length &&
+        const bool clean=close && (online || (!survey && observation())) && !invalid && !pending.length &&
                          !listener.failed() && !listener.outages() && !listener.ackOutstanding();
         interrupt();
         return close && sendClient(q,local,0,nullptr,0,send)==QcomGlinkOk && clean;
     }
 };
+using SensorDomain=Notifier<nx_battery::SensorPd,0x5209,true>;
 } // namespace nx_qsh

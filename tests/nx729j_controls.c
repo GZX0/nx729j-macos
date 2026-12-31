@@ -223,6 +223,8 @@ static int (*nx_power_sensor_submit)(unsigned);
 static int (*nx_sensors_submit)(void);
 static int (*nx_sensors_text)(char *, size_t);
 static int (*nx_trial_submit)(unsigned);
+static int (*nx_domain_submit)(unsigned);
+static int (*nx_domains_text)(char *, size_t);
 static int (*nx_trial_text)(char *, size_t);
 static unsigned trial;
 static int try_one(unsigned id) { assert(!uid); trial=id; return -EBUSY; }
@@ -462,6 +464,18 @@ int main(void) {
     assert(run(nxpan_enable,&write)==EINVAL && queries==2);
     value=1;
     assert(run(nxpan_enable,&write)==EAGAIN && queries==3);
+    assert(!run(nxdomains_query,&read) && run(nxdomains_query,&write)==ENOTSUP);
+    assert(run(nxdomains,&read)==ENOTSUP && run(nxdomains,&write)==EPERM);
+    nx_domain_submit=try_one; nx_domains_text=alt;
+    uid=501;
+    assert(!run(nxdomains,&read) && run(nxdomains_query,&write)==EPERM && !trial);
+    uid=0;
+    for (value=-1;value<=4;++value) {
+        trial=0;
+        if (value==1 || value==2) assert(run(nxdomains_query,&write)==EBUSY && trial==(unsigned)value);
+        else assert(run(nxdomains_query,&write)==EINVAL && !trial);
+    }
+    value=1;
     assert(!run(nxsensors_query,&read) && run(nxsensors_query,&write)==ENOTSUP);
     assert(run(nxsensors,&read)==ENOTSUP && queries==3);
     nx_sensors_text=alt; nx_sensors_submit=submit;

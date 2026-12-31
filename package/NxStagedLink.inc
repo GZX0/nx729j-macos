@@ -33,6 +33,11 @@ static void nxStagedAbort() {
     nxPortPending = false;
     nxPortUnsent = false;
     nxPanPending = false;
+    nxDomainPending=0;
+    nxDomainView.invalidate();
+    nxSensorsPending=false;
+    nxSensorsView={};
+    nxTrialWithdraw();
     if (lock) IOLockUnlock(lock);
 }
 // Called under nxBatteryLock after nxPortService. Readiness includes a
@@ -101,6 +106,7 @@ static bool nxHidPeer() {
         !nxPortUnsent && (gate==NxComplete ||
             (gate==NxActive && nxHidWatch.phase==nx_hid_watch::PortWait)) &&
         !nxPowerPending && !nxPanPending && !nxSensorsPending && !nxTrialPending &&
+        !nxDomainPending && !nxDomainView.running() &&
         !nxTrialView.running() && nxSensorsView.phase!=NxSensors::Running &&
         nxPowerView.phase!=NxPower::View::Running;
 }
