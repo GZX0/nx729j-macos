@@ -12,6 +12,43 @@ struct Board {
     unsigned size=0, since=0, writes=0, n=0, stale=0, lost=0, dropped=0;
     bool frozen=false, mismatch=false, cable=true, tx=false, unowned=false;
     unsigned faultTx=0, channelWrites=0, shutdowns=0, lastTx=0, firstTx=0;
+    bool patternEnabled=false, running=false;
+    unsigned firstFrame=0, videoFault=0, videoSince=0, pushes=0;
+    void prepareChart() {
+        prepareLink();
+        patternEnabled=true;
+        word(chart::pixel)=0x80000000;
+        word(chart::pixel+4)=1;
+        word(chart::pixel+8)=8;
+        word(chart::pixel+12)=0xffff;
+        word(chart::pixel+16)=0xff00;
+        word(chart::p0+0x10)=0x100;
+    }
+    bool videoWrite(unsigned pa,unsigned v) {
+        using namespace nx_dp_aux::chart;
+        assert(patternEnabled && allowed(pa) && word(rbr::intf)==1 && word(rbr::cb)==1);
+        if (pa==pixel) {
+            assert(word(chart::branch)==rbr::off);
+            word(pa)=videoFault==1?v:v&~1u;
+        } else if (pa==chart::branch) {
+            if (v&1) {
+                assert(word(pixel+4)==0x2201 && word(pixel+8)==11);
+                assert(word(pixel+12)==((~(120u-11u))&65535u) && word(pixel+16)==((~120u)&65535u));
+                if (videoFault!=2) word(pa)=1;
+            } else {
+                assert(!running && !word(p0) && !(word(p0+0x10)&1));
+                if (videoFault!=3) word(pa)=rbr::off;
+            }
+        } else if (pa==irq2) {
+            assert(v && (v&~(events<<1))==0 && (word(pa)&(v>>1))==(v>>1));
+            word(pa)&=~(v>>1);
+        } else {
+            if (pa>=pixel && pa<=pixel+16) assert(word(chart::branch)==rbr::off);
+            else assert(word(chart::branch)==1);
+            word(pa)=v;
+        }
+        return true;
+    }
     void prepareLink() {
         tx=wire.allowLink=true;
         for (unsigned i=0x805c;i<=0x80a0;i+=4) word(cc+i)=0x80000000;
@@ -60,7 +97,23 @@ struct Board {
             word(pa)=v;
         } else if (pa>=link && pa<link+0x100) {
             assert(word(cb)==1 && word(intf)==1 && word(lanes+0xe4)==3);
-            if (pa==link+4 && faultTx!=6) word(link+0x40)=v<<3;
+            if (pa==link+4 && faultTx!=6) {
+                if (v==0x80) {
+                    assert(patternEnabled && !running && word(chart::branch)==1 &&
+                        word(chart::p0)==1 && word(chart::p0+0x10)==1 && word(chart::p0+0x60)==256 &&
+                        word(chart::p0+0x64)==5 && word(link+0x1c)==((1125u<<16)|2200u) &&
+                        word(link+0x28)==((1080u<<16)|1920u) && !wire.laneCtrl[2] && wire.after);
+                    assert(word(link+0x10)*12==word(link+0x18)*11);
+                    firstFrame=writes;
+                    running=true;
+                    videoSince=since;
+                    if (videoFault!=4) {word(chart::irq2)|=1; word(link+0x40)=1;}
+                } else if (v==0x100) {
+                    assert(patternEnabled && running && word(chart::branch)==1);
+                    ++pushes;
+                    if (videoFault!=5) {running=false;word(chart::irq2)|=8; word(link+0x40)=0;}
+                } else word(link+0x40)=v<<3;
+            }
             word(pa)=v;
         } else word(pa)=v;
         return true;
@@ -95,7 +148,15 @@ struct Board {
     }
     bool owned() {return !lost || writes<lost;}
     bool current() {++n;return owned() && cable && (!stale || n<stale);}
-    void delayUs(unsigned us) {since+=us;}
+    void delayUs(unsigned us) {
+        since+=us;
+        if (running && since-videoSince>=17000) {
+            videoSince=since;
+            if (videoFault!=6) word(chart::irq2)|=64;
+            if (videoFault==7) cable=false;
+            if (videoFault==8) word(rbr::link+0x40)=0;
+        }
+    }
     bool fetch(unsigned pa,unsigned &v) {
         assert(owned() && !(pa&3));
         if (remote(pa)) return wire.load(pa,v);
@@ -104,13 +165,14 @@ struct Board {
     }
     bool put(unsigned pa,unsigned v) {
         assert(owned() && !(pa&3));
-        assert((tx && rbr::allowed(pa)) || pa==branch || pa==enable || pa==enable+4 || pa==mode || pa==mode+4 ||
+        assert((patternEnabled && chart::allowed(pa)) || (tx && rbr::allowed(pa)) || pa==branch || pa==enable || pa==enable+4 || pa==mode || pa==mode+4 ||
                pa==qmp || pa==qmp+4 || pa==qmp+8 || pa==qmp+0x10 || pa==qmp+0x1c ||
                pa==qmp+0x1c40 || pa==qmp+0x20dc || pa==phy+0x18 ||
                (pa>=phy+0x20 && pa<=phy+0x44) || pa==phy+0x54 || pa==aux+0x3c ||
                pa==aux+0x40 || pa==aux+0x30 || remote(pa));
         ++writes;
         if (dropped==writes) return false;
+        if (patternEnabled && chart::allowed(pa)) return videoWrite(pa,v);
         if (tx && rbr::allowed(pa)) return channel(pa,v);
         if (remote(pa)) {
             if (pa==trans && v) {

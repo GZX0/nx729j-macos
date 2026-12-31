@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 # Explicit USB2 HID, DPTX0 AUX read or RBR test on a powered monitor.
 # train-link uses the four DP lanes. It reports synchronization only.
+# Only test-pattern may request the built-in P0 video generator.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
@@ -14,7 +15,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux|train-link' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|keep-usb2-ports|keep-pin-c-ports|refresh-pan|check-aux|probe-aux|train-link|test-pattern' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -24,6 +25,7 @@ refresh=0
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
+    test-pattern) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_pattern ;;
     train-link) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_train ;;
     check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
     test-pin-c|keep-pin-c|keep-pin-c-ports) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
@@ -194,7 +196,7 @@ aux_result() {
                         $27!="hz=0" || $28!="converter=0") exit 1
                     print; next
                 }
-                $4!=(stage=="trained"?"step=dp-rbr":"step=dp-aux") || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
+                $4!=(stage=="pattern"?"step=dp-chart":stage=="trained"?"step=dp-rbr":"step=dp-aux") || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
                 $15!="restored=1" || $16!~/^frames=[1-9][0-9]*$/ || $17!~/^ok=[1-9][0-9]*$/ ||
                 $18!~/^defer=[0-9]+$/ || substr($16,8)+0!=substr($17,4)+substr($18,7) ||
                 $19!="stat=00000008" || $21!~/^edid=(128|256|384|512)$/ ||
@@ -227,8 +229,11 @@ if [ "$aux" != 0 ]; then
         [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxaux)" = "$checked" ] ||
         stop 'Display changed after preflight.'
     /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'
-    if [ "$aux" = train-link ]; then
-        aux_result "$1" "$2" trained || {
+    if [ "$aux" = train-link ] || [ "$aux" = test-pattern ]; then
+        wanted=trained
+        if [ "$aux" = test-pattern ]; then wanted=pattern; fi
+        aux_result "$1" "$2" "$wanted" || {
+            if [ "$aux" = test-pattern ]; then read_one kern.nxdp_video >&2 || :; fi
             read_one kern.nxdp_link >&2 || :
             stop 'Training or release incomplete. Do not repeat.'
         }
@@ -245,6 +250,18 @@ if [ "$aux" != 0 ]; then
         $24!="source_idle=1" || $25!="branches=4" {exit 1}
         {print}
         END {if (NR!=1) exit 1}' || stop 'Inconsistent training status.'
+        if [ "$aux" = test-pattern ]; then
+            video=$(read_one kern.nxdp_video) || stop 'No final video result.'
+            printf '%s\n' "$video" | /usr/bin/awk -v g="$1" -v i="$2" -v link="$row" '
+            BEGIN {split(link,l," ")}
+            NR!=1 || NF!=13 || $1!="chart=sent" || $2!="gen=" g || $3!="input=" i ||
+            $4!="stage=7" || $5!=l[8] || $6!=l[9] || $7!=l[10] ||
+            $8!~/^frames=[1-9][0-9]*$/ || substr($8,8)+0<12 || $9!="ticks=120" ||
+            $10!~/^ready=[0-9a-f]+[13579bdf]$/ || $11!="events=00000049" ||
+            $12!="idle=1" || $13!="restored=1" {exit 1}
+            {print}
+            END {if (NR!=1) exit 1}' || stop 'Incomplete or inconsistent video completion.'
+        fi
     else
         aux_result "$1" "$2" read || stop 'AUX read did not complete. Do not repeat.'
     fi

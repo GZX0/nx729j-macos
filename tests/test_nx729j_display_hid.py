@@ -27,6 +27,13 @@ fake_sysctl() {
         "-w kern.nxaux_check=9") echo aux-check >> calls ;;
         "-w kern.nxaux_probe=10") echo aux-read >> calls; : > started ;;
         "-w kern.nxdp_train=10") echo train >> calls; : > started; : > training ;;
+        "-w kern.nxdp_pattern=10") echo chart >> calls; : > started; : > chart ;;
+        "-n kern.nxdp_video")
+            count=61; width=1920; idle=1
+            if [ "$fault" = badframes ]; then count=2; fi
+            if [ "$fault" = baddim ]; then width=1280; fi
+            if [ "$fault" = noidle ]; then idle=0; fi
+            echo "chart=sent gen=10 input=5 stage=7 width=$width height=1080 hz=60 frames=$count ticks=120 ready=00000001 events=00000049 idle=$idle restored=1" ;;
         "-n kern.nxdp_link")
             stable=1; remote=1
             if [ "$fault" = nolock ]; then stable=0; fi
@@ -39,6 +46,7 @@ fake_sysctl() {
                 if [ "$fault" = dirty ]; then restore=0; fi
                 label=read; step=dp-aux
                 if [ -f training ] && [ "$fault" != oldread ]; then label=trained; step=dp-rbr; fi
+                if [ -f chart ]; then label=pattern; step=dp-chart; fi
                 echo "aux=$label gen=10 input=5 step=$step stage=12 $common writes=1518 restored=$restore frames=66 ok=66 defer=0 stat=00000008 err=0 edid=256 lanes=4 rate=810000 modes=2 width=1920 height=1080 hz=60 converter=0"
             elif [ "$fault" = blocked ]; then echo "aux=blocked gen=9 input=4"
             else
@@ -57,6 +65,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxaux_check kern.nxdp_pattern kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_train kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxaux_probe kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -142,7 +151,7 @@ class DisplayHid(unittest.TestCase):
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
-                expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained"}
+                expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
                 self.assertIn(expects.get(arg,"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -161,6 +170,12 @@ class DisplayHid(unittest.TestCase):
         for fault in ("voltage","contract","stale","changed"):
             self.simulate(fault,1,"measure aux-check measure",arg="train-link")
         self.simulate("expired",1,"",arg="train-link")
+
+    def test_pattern(self):
+        self.simulate("ok",0,"measure aux-check measure chart",arg="test-pattern")
+        for fault in ("badframes","noidle","baddim","nolock","noreturn"):
+            self.simulate(fault,1,"measure aux-check measure chart",arg="test-pattern")
+        self.simulate("expired",1,"",arg="test-pattern")
 
     def test_refresh(self):
         self.simulate("ok",0,"measure measure refresh",arg="refresh-pan")

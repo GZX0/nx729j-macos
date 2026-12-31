@@ -59,6 +59,7 @@ class HostStart(unittest.TestCase):
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",
                          "ss-refuse", "ss-5", "ss-10", "ss-reverse", "ss-drop", "ss-mismatch",
                          "ss-descriptor", "ss-speed", "ss-cap",
+                         "aux-chart", "aux-chart-no-frame",
                          "aux-rbr", "aux-rbr-busy", "aux-rbr-noeq", "aux-rbr-reverse",
                          "aux-cold", "aux-warm", "aux-reverse", "aux-drop", "aux-nack",
                          "aux-rail", "aux-old", "aux-missing", "aux-contract", "aux-event",

@@ -30,5 +30,8 @@ class Aux(unittest.TestCase):
     def test_transmitter(self):
         self.replay("dp_rbr_board")
 
+    def test_pattern(self):
+        self.replay("dp_pattern")
+
     def test_transport(self):
         self.replay("dp_aux")

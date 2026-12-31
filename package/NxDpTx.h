@@ -237,6 +237,7 @@ public:
     bool stop() {
         using namespace rbr;
         if (!started) return true;
+        if (p.videoHeld || p.pixelRun) return false;
         if (!live) s.failed=s.phase;
         s.phase=TxStatus::Releasing;
         if (!p.baseIdle() || !p.routing() || !peers()) return false;

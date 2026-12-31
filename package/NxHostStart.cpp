@@ -109,7 +109,7 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super, auxOnly, auxDrive, training, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, pinC, dataOnly, super, auxOnly, auxDrive, training, chart, outlets;
     nx_dp_aux::Report auxReport{};
     bool parked=false;
     bool monitoring=false;
@@ -482,7 +482,7 @@ public:
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          pinC((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),
-         auxOnly(display>=4),auxDrive(display>=5),training(display==6),outlets(allowOutlets),previous(prior) {}
+         auxOnly(display>=4),auxDrive(display>=5),training(display==6 || display==7),chart(display==7),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. No writable USB aperture exists during either display pass.
@@ -490,7 +490,8 @@ public:
         if (!auxOnly || !mapped || (pa&3)) return nullptr;
         if (pa>=0x88e8000 && pa<0x88eb000) return pages[Combo].va+(pa-0x88e8000)/4;
         if (pa>=0xaf08000 && pa<=0xaf09000) return pages[DispClock].va+(pa-0xaf08000)/4;
-        if (pa>=0xae90000 && (pa<=0xae90400 || (training && pa<=0xae90440))) return pages[Dptx].va+(pa-0xae90000)/4;
+        if (pa>=0xae90000 && (pa<=0xae90400 || (training && pa<=0xae90440) ||
+                              (chart && (nx_dp_aux::chart::allowed(pa) || pa==0xae9107c)))) return pages[Dptx].va+(pa-0xae90000)/4;
         if (pa==0xf15a000 || pa==0xf15a004 || pa==0xf15b000 || pa==0xf15b004)
             return pages[AuxSwitch].va+(pa-0xf158000)/4;
         if (pa==0xf10b000 || pa==0xf10b004) return pages[Pin].va+(pa-0xf108000)/4;
@@ -540,7 +541,9 @@ public:
             case 0x88e9c40: case 0x88ea0dc: case 0x88eaa18: case 0x88eaa54:
             case 0xae90020: case 0xae90230: case 0xae90234: case 0xae90238:
             case 0xae9023c: case 0xae90240: case 0xae9024c: break;
-            default: if ((pa<0x88eaa20 || pa>0x88eaa44) && (!training || !nx_dp_aux::rbr::allowed(pa))) return false;
+            case 0xae90024: if (!chart || (value&~(nx_dp_aux::chart::events<<1))) return false; break;
+            default: if ((pa<0x88eaa20 || pa>0x88eaa44) && (!training || !nx_dp_aux::rbr::allowed(pa)) &&
+                         (!chart || !nx_dp_aux::chart::allowed(pa))) return false;
         }
         auto *p=displayRegister(pa);
         if (!p) return false;
@@ -571,11 +574,13 @@ public:
         const auto target=nx_dp_switch::Target::select(e.alt,e.pan,e.port,e.pending,stamp);
         if (target.generation!=gen || target.event!=report.link.event ||
             target.path!=(pin11()?nx_dp_switch::Path::Reverse:nx_dp_switch::Path::Normal)) return false;
-        report.step=training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        report.step=chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        static nx_dp_aux::VideoBank fields{};
         static nx_dp_aux::TxBank bank{};
         static nx_dp_aux::Scratch storage{};
         nx_dp_aux::Probe<Machine> probe(*this,auxReport);
-        const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr);
+        const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
+                                chart?&fields:nullptr);
         report.writes=auxReport.writes;
         report.reg=auxReport.reg; report.last=auxReport.value;
         if (!ok || !line() || !owned()) {auxReport.sink.clearResult(); return false;}
@@ -722,16 +727,17 @@ public:
 // USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
 // 4 DPTX0 preflight, 5 DPTX0 AUX only. Both exclude xHC and USB DMA.
 // Only the separate display wrappers may touch a quiescent display
-// mux. Mode 6 additionally trains a 4-lane RBR link, without xHC DMA.
+// mux. Mode 6 trains a 4-lane RBR link. Only mode 7 may additionally
+// run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
     const bool outlets=display&16;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
-    const bool auxOnly=display>=4 && display<=6,auxDrive=display==5 || display==6;
+    const bool auxOnly=display>=4 && display<=7,auxDrive=display>=5 && display<=7;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
-    if (display>6 || (dataOnly && !hid) || (super && hid) || (auxOnly && (!audit || hid))) return -EINVAL;
+    if (display>7 || (dataOnly && !hid) || (super && hid) || (auxOnly && (!audit || hid))) return -EINVAL;
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
@@ -874,6 +880,27 @@ extern "C" int nx_ss_check_submit(unsigned gen) {return nxHostQueue(gen,true,fal
 extern "C" int nx_ss_submit(unsigned gen) {return nxHostQueue(gen,false,false,3);}
 extern "C" int nx_aux_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,4);}
 extern "C" int nx_aux_submit(unsigned gen) {return nxHostQueue(gen,true,false,5);}
+extern "C" int nx_chart_submit(unsigned gen) {return nxHostQueue(gen,true,false,7);}
+extern "C" int nx_chart_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"chart=busy");
+    const auto pending=displayBusy;
+    const auto snapshot=displayHistory;
+    drop();
+    if (pending) return snprintf(out,n,"chart=running gen=%u",pending);
+    const auto &d=snapshot.result;
+    const auto &v=d.video;
+    if (!d.generation || !v.stage) return snprintf(out,n,"chart=idle");
+    const char *outcome=d.dirty?"retained":snapshot.ready && v.stage==nx_dp_aux::Video::Stopped?"sent":"blocked";
+    const int k=snprintf(out,n,
+        "chart=%s gen=%u input=%u stage=%u width=%u height=%u hz=%u frames=%u ticks=%u "
+        "ready=%08x events=%08x idle=%u restored=%u",
+        outcome,d.generation,d.input,unsigned(v.stage),d.link.width,d.link.height,d.link.hz,v.frames,v.ticks,
+        v.ready,v.flags,unsigned(v.idle),unsigned(v.restored));
+    if (k<=0 || size_t(k)>=n) {out[0]=0;return 0;}
+    return k;
+}
 extern "C" int nx_rbr_submit(unsigned gen) {return nxHostQueue(gen,true,false,6);}
 extern "C" int nx_rbr_text(char *out,size_t n) {
     using namespace nx_usb::powered;
@@ -911,6 +938,7 @@ extern "C" int nx_aux_text(char *out,size_t n) {
     const auto &s=d.sink;
     const char *label=d.dirty ? "retained" : !r.ready ? "blocked" :
                       d.stage==nx_dp_aux::Report::Qualified ? "checked":
+                      d.video.stage==nx_dp_aux::Video::Stopped ? "pattern":
                       d.link.stage==nx_dp_aux::LinkResult::Done ? "trained":"read";
     const int size=snprintf(out,n,
         "aux=%s gen=%u input=%u step=%s stage=%u rail=%d page=%03x reg=%08x value=%08x "

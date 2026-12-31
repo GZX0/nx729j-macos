@@ -83,8 +83,8 @@ static void thread_set_thread_name(thread_t t,const char *n) {
     assert(t==context && !strcmp(n,"nx_host") && reports(passive?"host=busy":"host=running"));
 }
 static void thread_terminate(thread_t t) { assert(t==context); ++exits; }
-static void IODelay(unsigned us) { elapsed+=us; }
-static void IOSleep(unsigned ms) { elapsed+=1000*ms; }
+static void IODelay(unsigned us);
+static void IOSleep(unsigned ms) { IODelay(1000*ms); }
 static uint64_t mach_continuous_time() { return epoch+elapsed/1000; }
 static void absolutetime_to_nanoseconds(uint64_t now,uint64_t *ns) { *ns=now*1000000; }
 enum { kIOMapAnywhere=1, kIOMapInhibitCache=2, kIOMapReadOnly=4 };
@@ -98,6 +98,7 @@ struct IOMemoryMap {
 };
 #include "nx729j_aux_board.h"
 static model::Board *displayModel;
+static void IODelay(unsigned us) { elapsed+=us; if (displayModel) displayModel->delayUs(us); }
 static bool displayWriting;
 static uint32_t regions[17][0x8000/4];
 static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
@@ -442,7 +443,8 @@ static void superSpeed(const char *mode) {
     assert(!revoked && !pending);
 }
 static void monitorProbe(const char *arg) {
-    const bool train=!strncmp(arg,"aux-rbr",7);
+    const bool chart=!strncmp(arg,"aux-chart",9);
+    const bool train=chart || !strncmp(arg,"aux-rbr",7);
     const bool reverse=!strcmp(arg,"aux-reverse") || !strcmp(arg,"aux-rbr-reverse");
     const bool warm=!strcmp(arg,"aux-warm");
     generation=8;
@@ -453,7 +455,8 @@ static void monitorProbe(const char *arg) {
     model::Board b(reverse,!warm);
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
     if (train) {
-        b.prepareLink();
+        if (chart) b.prepareChart(); else b.prepareLink();
+        if (!strcmp(arg,"aux-chart-no-frame")) b.videoFault=6;
         if (!strcmp(arg,"aux-rbr-busy")) b.word(0xaf08068)=1;
         if (!strcmp(arg,"aux-rbr-noeq")) b.wire.channel=AuxWire::NoAlignment;
     }
@@ -467,7 +470,7 @@ static void monitorProbe(const char *arg) {
     };
     result("aux=idle");
     assert(!nx_aux_text(nullptr,sizeof line) && !nx_aux_text(line,0));
-    assert(nx_rbr_submit(generation)==-EAGAIN && nx_aux_submit(generation)==-EAGAIN);
+    assert(nx_chart_submit(generation)==-EAGAIN && nx_rbr_submit(generation)==-EAGAIN && nx_aux_submit(generation)==-EAGAIN);
     assert(!nx_aux_check_submit(generation) && pending && nx_screen_audit_submit(generation)==-EBUSY);
     result("aux=running");
     run();
@@ -490,12 +493,23 @@ static void monitorProbe(const char *arg) {
         return;
     }
     displayWriting=true; reenter=true;
-    assert(!(train?nx_rbr_submit(generation):nx_aux_submit(generation)) && nx_host_submit(generation)==-EBUSY);
+    assert(!(chart?nx_chart_submit(generation):train?nx_rbr_submit(generation):nx_aux_submit(generation)) && nx_host_submit(generation)==-EBUSY);
     assert(nx_rbr_submit(generation)==-EBUSY && nx_aux_submit(generation)==-EBUSY);
     if (!strcmp(arg,"aux-drop")) hpd=false;
     run();
     assert(!writes && !M::writes && !M::locks && mapped==closed && !pending);
     if (!hpd) {result("aux=blocked"); assert(!fences);}
+    else if (chart) {
+        assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"restored=1"));
+        if (b.videoFault) {
+            assert(strstr(line,"chart=blocked") && !strstr(line,"chart=sent"));
+            result("aux=blocked");
+        } else {
+            assert(strstr(line,"chart=sent") && strstr(line,"ticks=120") && strstr(line,"idle=1"));
+            result("aux=pattern");result("step=dp-chart");
+        }
+        assert(b.firstFrame && b.pushes==1 && b.shutdowns==1 && !b.running);
+    }
     else if (train) {
         assert(nx_rbr_text(line,sizeof line)>0);
         if (!strcmp(arg,"aux-rbr-busy") || !strcmp(arg,"aux-rbr-noeq")) {

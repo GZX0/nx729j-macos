@@ -1045,6 +1045,8 @@ extern int nx_aux_submit(unsigned) __attribute__((weak_import));
 extern int nx_aux_text(char *, size_t) __attribute__((weak_import));
 extern int nx_rbr_submit(unsigned) __attribute__((weak_import));
 extern int nx_rbr_text(char *, size_t) __attribute__((weak_import));
+extern int nx_chart_submit(unsigned) __attribute__((weak_import));
+extern int nx_chart_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ss_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_ss_submit(unsigned) __attribute__((weak_import));
 extern int nx_screen_audit_submit(unsigned) __attribute__((weak_import));

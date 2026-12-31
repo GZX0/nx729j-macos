@@ -5,7 +5,7 @@
 // No user modes, GX/DSI, USB PIPE, VBUS or tablet mux programming.
 #pragma once
 #include "NxDpRoute.h"
-#include "NxDpTx.h"
+#include "NxDpPattern.h"
 
 namespace nx_dp_aux {
 constexpr unsigned qmp=0x088e8000, phy=qmp+0x2a00, cc=0x0af00000;
@@ -31,12 +31,14 @@ struct Report {
     Sink sink{};
     LinkResult link{};
     TxStatus tx{};
+    Video video{};
 };
 // Small reversible register journal. A completed probe owns only the
 // exact bits it changed. Never replay a saved register across a new owner.
 template<class Bus>
 class Probe {
     friend class Rbr<Probe>;
+    friend class Pattern<Probe>;
     using Switch=nx_dp_switch::Switch;
     using Target=nx_dp_switch::Target;
     struct Change {unsigned pa,mask,old,set;};
@@ -47,6 +49,7 @@ class Probe {
     Change changes[36]{};
     unsigned count=0;
     bool isolation=false, opened=false, accessed=false, changedPads=false, mainlink=false;
+    bool pixelRun=false, videoHeld=false;
     bool bad(unsigned pa,unsigned word=UINT32_MAX) {
         if (!r.reg) {r.reg=pa; r.value=word;}
         return false;
@@ -98,9 +101,11 @@ class Probe {
     bool idle() {
         if (!baseIdle()) return false;
         for (unsigned off=0x8040;off<=0x8054;off+=4) {
-            const bool on=mainlink && (off==0x8040 || off==0x8048);
+            const bool on=mainlink && (off==0x8040 || off==0x8048 || (pixelRun && off==0x8050));
             if (!match(cc+off,mask,on?1u:0x80000000u)) return false;
         }
+        if (pixelRun && (!mainlink || !match(chart::pixel,3,0) ||
+                         !match(chart::pixel+4,0x371f,0x2201))) return false;
         if (!mainlink) return true;
         return match(cc+0x8068,mask,0x80000000) && match(rbr::root,3,0) &&
             match(rbr::root+4,0x371f,0x101) && match(rbr::link,3,1) &&
@@ -203,7 +208,7 @@ class Probe {
         return true;
     }
     bool restore() {
-        if (mainlink || (r.tx.phase!=TxStatus::None && r.tx.phase!=TxStatus::Inherited &&
+        if (mainlink || pixelRun || videoHeld || (r.tx.phase!=TxStatus::None && r.tx.phase!=TxStatus::Inherited &&
                          r.tx.phase!=TxStatus::Stopped)) return false;
         if (!r.writes) return true;
         if (!bus.owned() || !idle()) return false;
@@ -221,9 +226,9 @@ class Probe {
 public:
     Probe(Bus &hw,Report &out):bus(hw),r(out) {}
     bool run(const Target &assignment,unsigned pair,bool passive,const Snapshot &prior,Scratch &storage,
-             TxBank *bank=nullptr) {
+             TxBank *bank=nullptr,VideoBank *pattern=nullptr) {
         r={}; r.generation=assignment.generation; r.input=pair; target=assignment;
-        if (!pair || (passive && bank) || !inspect()) return false;
+        if (!pair || (passive && bank) || (pattern && !bank) || !inspect()) return false;
         if (passive) {r.stage=Report::Qualified;return true;}
         if (!prior.same(r.before)) return false;
         bool success=configure();
@@ -235,7 +240,11 @@ public:
                 Rbr<Probe> source(*this,*bank,r.tx);
                 Training<Probe,Rbr<Probe>> training(transfer,source,r.link);
                 success=transfer.discover([&](const ShengDpStatusSnapshot &s,const uint8_t *d) {
-                    return training.run(s,d,[](const ShengDpTiming &){return true;});
+                    return training.run(s,d,[&](const ShengDpTiming &m){
+                        if (!pattern) return true;
+                        Pattern<Probe> output(*this,*pattern,r.video);
+                        return output.show(m);
+                    },pattern!=nullptr);
                 }) && attached();
             } else success=transfer.discover() && attached();
         }

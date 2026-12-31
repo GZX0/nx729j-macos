@@ -243,7 +243,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
+  int (*snapshot)(char *, size_t) = arg2 == 18 ? nx_chart_text :
+                                     arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
                                      arg2 == 15 ? nx_pan_refresh_text :
                                      arg2 == 14 ? nx_domains_text :
                                      arg2 == 13 ? nx_hid_watch_text :
@@ -472,6 +473,27 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdp_train, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCK
             nx_rbr_action, "I", d_nx_train);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_link, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 17,
             nx_connector_snapshot, "A", d_nx_train_status);
+// An independent explicit command. There is no conversion from a
+// passive HPD notification or a training request to a video request.
+static int nx_chart_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<3) return EINVAL;
+  if (!nx_aux_check_submit || !nx_aux_text || !nx_rbr_text || !nx_chart_submit || !nx_chart_text) return ENOTSUP;
+  const int rc=nx_chart_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_chart[] BDE_DC = "NX729J one short DP0 hardware checkerboard on a trained Pin C monitor";
+static const char d_nx_chart_status[] BDE_DC = "NX729J DP0 video completion and idle counters without display contents";
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_pattern, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_chart_action, "I", d_nx_chart);
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_video, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 18,
+            nx_connector_snapshot, "A", d_nx_chart_status);
 // Warm SuperSpeed only. No fallback to the separate USB2 path.
 static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)

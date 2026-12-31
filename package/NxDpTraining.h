@@ -17,6 +17,16 @@ struct LinkResult {
     bool pending=false;
 };
 
+inline bool chartMode(const ShengDpEdidInfo &edid,ShengDpTiming &m) {
+    // Known progressive CTA timings, in order. Never synthesize a
+    // fallback when no matching timing survived both EDID reads.
+    constexpr unsigned order[]={16,4,31,19};
+    for (auto id:order) for (const auto &entry:nx_dp_mode::codes) {
+        if (entry.vic==id && nx_dp_mode::advertised(edid,entry.timing) &&
+            nx_dp_mode::fits(entry.timing,4,162000)) {m=entry.timing; return true;}
+    }
+    return false;
+}
 template<class IO,class Tx>
 class Training {
     Transfer<IO> &auxiliary;
@@ -148,13 +158,14 @@ class Training {
 public:
     Training(Transfer<IO> &t,Tx &source,LinkResult &status):auxiliary(t),tx(source),r(status) {}
     template<class Show>
-    bool run(const ShengDpStatusSnapshot &s,const uint8_t *caps,Show show) {
+    bool run(const ShengDpStatusSnapshot &s,const uint8_t *caps,Show show,bool chart=false) {
         if (r.stage!=LinkResult::Off || touched) return false;
         r.stage=LinkResult::Timing;
         ShengDpTiming mode{};
         if (!caps || !s.dpcd_ok || !s.edid_bytes || (caps[14]&127)>4 || (caps[13]&1) ||
             s.dpcd.max_lanes!=4 || s.dpcd.max_link_rate_khz<162000 ||
-            !nx_dp_mode::pick(s.edid,4,162000,mode) || !sameSink()) return false;
+            !(chart?chartMode(s.edid,mode):nx_dp_mode::pick(s.edid,4,162000,mode)) ||
+            !sameSink()) return false;
         r.khz=162000; r.width=mode.h_active; r.height=mode.v_active; r.hz=mode.refresh_hz;
         r.stage=LinkResult::Standby;
         if (auxiliary.result.frames>188 || !save(s.dpcd)) return false;
@@ -164,6 +175,11 @@ public:
         if (ok) {
             r.stage=LinkResult::Show;
             ok=sameSink() && show(mode) && sameSink();
+            if (ok && chart) {
+                uint8_t st[6]{};
+                ok=sample(400,st) && sheng_dp_check_eq(st,4);
+                r.stable=ok;
+            }
         }
         r.receiverRestored=restore();
         r.pending=!r.receiverRestored;
