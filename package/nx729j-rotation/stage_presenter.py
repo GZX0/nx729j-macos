@@ -109,31 +109,53 @@ public:
             **{f: (HERE / f).read_text(encoding="ascii") for f in ("NativeRotation.inc", "RotationLayout.h")}}
 
 
-def stage_offscreen(directory):
-    """Stage just the desktop-independent test header and local companions."""
+def stage_public(directory):
+    """Common no-copy presenter used outside the plugin, with public Metal."""
     bundle = stage(directory)
     inc = bundle["NativeRotation.inc"]
     for kind in ("Bgra", "Half"):
         matcher = "pipeline(nx" + kind
         if inc.count(matcher) != 2:
             raise ValueError("unexpected cold or warm pipeline call")
-        inc = inc.replace(matcher, "nxCheckPipeline(nx" + kind)
-    adapter = (HERE / "OffscreenPipeline.inc").read_text(encoding="ascii")
-    return {"GpuScanoutPresenter.h": bundle["GpuScanoutPresenter.h"],
-            "GpuScanoutClient.h": bundle["GpuScanoutClient.h"],
+        inc = inc.replace(matcher, "nxPublicPipeline(nx" + kind)
+    adapter = (HERE / "MetalPipeline.inc").read_text(encoding="ascii")
+    entry = "    void prepareRotation() { nxPrepare(); }"
+    presenter = change(bundle["GpuScanoutPresenter.h"], entry, entry + """
+    bool prepareDesktop() {
+        nxPrepare();
+        return ready() && nxBgra_ && nxHalf_ && nxCodes_[0] && nxCodes_[1];
+    }
+    Result rotateDesktop(const Frame &frame, bool (*begin)(void *), void *ctx) {
+        if (!ready() || !begin || !ctx) return kBadScanout;
+        return nxRotate(frame, begin, ctx);
+    }""")
+    return {"GpuScanoutPresenter.h": presenter,
             "RotationLayout.h": bundle["RotationLayout.h"],
-            "NativeRotation.inc": adapter + "\n" + inc,
+            "NativeRotation.inc": adapter + "\n" + inc}
+
+
+def stage_offscreen(directory):
+    """Stage just the desktop-independent test header and local companions."""
+    return {**stage_public(directory), "GpuScanoutClient.h": stage(directory)["GpuScanoutClient.h"],
             "presenter_check.mm": (HERE / "presenter_check.mm").read_text(encoding="ascii")}
+
+
+def stage_desktop(directory):
+    """The launch daemon has no fixture transport, test pixels or CPU blitter."""
+    return {**stage_public(directory),
+            **{name: (HERE / name).read_text(encoding="ascii")
+               for name in ("RotationProtocol.h", "DesktopRotation.mm")}}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("adreno", type=Path)
     parser.add_argument("output", type=Path, help="new scratch directory")
-    parser.add_argument("--offscreen", action="store_true",
-                        help="only the public Metal test fixture, never package this as a plugin")
+    kind = parser.add_mutually_exclusive_group()
+    kind.add_argument("--offscreen", action="store_true", help="test without IOService access")
+    kind.add_argument("--desktop", action="store_true", help="privileged NX729J desktop worker")
     args = parser.parse_args()
-    outputs = (stage_offscreen if args.offscreen else stage)(args.adreno)
+    outputs = (stage_desktop if args.desktop else stage_offscreen if args.offscreen else stage)(args.adreno)
     args.output.mkdir(exist_ok=False)
     for name, text in outputs.items():
         path = args.output / name

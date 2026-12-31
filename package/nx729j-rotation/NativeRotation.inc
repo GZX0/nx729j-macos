@@ -28,7 +28,7 @@ id<MTLBuffer> nxTable(bool encoded) {
     return buffer;
 }
 
-Result nxRotate(const Frame &frame) {
+Result nxRotate(const Frame &frame, bool (*begin)(void *) = nullptr, void *context = nullptr) {
     const bool linear = frame.format == NGP_RGBA16F_LINEAR;
     const bool encoded = frame.format == NGP_RGBA16F_ENCODED;
     const bool half = linear || encoded;
@@ -56,6 +56,9 @@ Result nxRotate(const Frame &frame) {
     [encoder setBytes:args length:sizeof args atIndex:3];
     [encoder dispatchThreadgroups:MTLSizeMake(70, 310, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
     [encoder endEncoding];
+    // Last operation before submission. The kernel may have withdrawn
+    // this exact frame while the source was imported or commands encoded.
+    if (begin && !begin(context)) return kGpuFailed;
     [commands commit];
     [commands waitUntilCompleted];
     return commands.status == MTLCommandBufferStatusCompleted ? kOk : kGpuFailed;

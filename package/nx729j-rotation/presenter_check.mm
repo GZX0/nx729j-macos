@@ -22,6 +22,14 @@ namespace {
 using namespace gpupresent;
 constexpr size_t w=2480,h=1116,ss=4992,ds=1120;
 constexpr uint32_t guard=0xb3476c12u;
+struct Submit {
+    bool allow;
+    unsigned calls=0;
+    static bool take(void *ptr) {
+        auto &s=*static_cast<Submit *>(ptr);
+        return ++s.calls==1 && s.allow;
+    }
+};
 // Bounded local transport to check the real staged client's wait / complete
 // logic without connecting to any display, kernel or compositor object.
 struct Fixture {
@@ -102,7 +110,7 @@ static int run(id<MTLDevice> device, uint32_t *source, size_t srcBytes,
     Presenter painter(device,{output,dstBytes,4*ds,h,w});
     if (!painter.ready()) return 3;
     const uint64_t began=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    painter.prepareRotation();
+    if (!painter.prepareDesktop()) return 3;
     printf("prepare_ms=%.3f\n",(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-began)/1.e6);
     std::fill(output,output+dstBytes/4,guard);
     for (size_t i=0;i<srcBytes/4;++i) source[i]=uint32_t(i*2654435761u+(i>>8));
@@ -117,8 +125,11 @@ static int run(id<MTLDevice> device, uint32_t *source, size_t srcBytes,
         {source,(size_t)getpagesize(),4*ss,w,h,0,NGP_RGBA16F_ENCODED},
     };
     for (const auto &f:bad) if (painter.present(f)!=kBadFrame) return 4;
+    Submit stale{false};
+    if (painter.rotateDesktop({source,srcBytes,2*ss,w,h,1,NGP_BGRX8888},Submit::take,&stale)!=kGpuFailed ||
+        stale.calls!=1) return 4;
     if (!std::all_of(output,output+dstBytes/4,[](uint32_t x){return x==guard;})) return 5;
-    puts("invalid=6 rejected=6 untouched=1");
+    puts("invalid=6 rejected=6 stale=1 untouched=1");
     const uint32_t rect[]={0,0,w,h};
     std::vector<uint32_t> reference(dstBytes/4,guard);
     uint8_t table[32768];
@@ -137,7 +148,9 @@ static int run(id<MTLDevice> device, uint32_t *source, size_t srcBytes,
         if (!nxland::blit<w,h>(reference.data(),dstBytes,4*ds,source,srcBytes,4*stride,rect,rect,half,table))
             return 6;
         const uint64_t start=clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        const auto result=painter.present(frame);
+        Submit lease{true};
+        const auto result=painter.rotateDesktop(frame,Submit::take,&lease);
+        if (lease.calls!=1) return 7;
         const double ms=(clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW)-start)/1.e6;
         printf("frame=%u fmt=%u mapping=%u result=%d time_ms=%.3f\n",it,fmt,id,result,ms);
         if (result!=kOk || memcmp(output,reference.data(),dstBytes)) return 7;

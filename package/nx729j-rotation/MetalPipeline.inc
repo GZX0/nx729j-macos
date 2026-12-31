@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
-// Public Metal fixture used in a standalone process only. A normal macOS
-// application has no NativeBridge bare AIR loader. Exercise the staged
-// Presenter's real buffer imports and encoding using equivalent native-size
-// MSL, with no client or display connection and no private loader calls.
-id<MTLLibrary> nxCheckLibrary_ = nil;
-bool nxCheckPipeline(__strong id<MTLComputePipelineState> &state, bool &failed, NSString *name) {
+// Used by the standalone desktop worker and the independent offscreen check.
+// Ordinary Metal clients cannot call the plugin's internal bare AIR loader.
+id<MTLLibrary> nxLibrary_ = nil;
+bool nxPublicPipeline(__strong id<MTLComputePipelineState> &state, bool &failed, NSString *name) {
     if (state || failed) return state != nil;
     failed = true;
     const char *msl = R"msl(
@@ -25,9 +23,9 @@ kernel void nx729j_rotate_u8(device const uint *src [[buffer(0)]], device uint *
 }
 )msl";
     NSError *error = nil;
-    if (!nxCheckLibrary_)
-        nxCheckLibrary_ = [device_ newLibraryWithSource:[NSString stringWithUTF8String:msl] options:nil error:&error];
-    id<MTLFunction> f = [nxCheckLibrary_ newFunctionWithName:name];
+    if (!nxLibrary_)
+        nxLibrary_ = [device_ newLibraryWithSource:[NSString stringWithUTF8String:msl] options:nil error:&error];
+    id<MTLFunction> f = [nxLibrary_ newFunctionWithName:name];
     state = f ? [device_ newComputePipelineStateWithFunction:f error:&error] : nil;
     if (state && state.maxTotalThreadsPerThreadgroup < 128) state = nil;
     failed = !state;
