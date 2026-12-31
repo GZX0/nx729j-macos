@@ -115,8 +115,13 @@ read_ucsi() {
                     if (length(age)>4 || age+0>=4000 || (diag && ms+0==0)) exit 1
                 } else if (NF!=5+diag || $4!="err=0" || $5!~/^window_ms=/) exit 1
             }
+            # Keep older sample output usable. A new path tuple, however,
+            # requires two complete, fresh UCSI reports even outside staged mode.
+            timed=($1=="ucsi=ready" && NF==5+windows+diag && $3~/^version=(0110|0120)$/ &&
+                   $4~/^status=/ && $5~/^age_ms=(0|[1-9][0-9]*)$/ && length($5)<=11 &&
+                   substr($5,8)+0<4000)
             print (diag ? 1 : 0),(windows ? ms : "-"),substr($1,6),g,($1=="ucsi=ready" ? tolower(v) : "-"), \
-                  (staged ? substr($3,9) : "-"), (staged && $1=="ucsi=ready" ? age : "-")
+                  (staged || timed ? substr($3,9) : "-"), (timed ? substr($5,8) : "-")
         }') || fail 'Invalid UCSI report.'
     reported_mode=${parsed%% *}
     [ -z "$diagnostic" ] || [ "$diagnostic" = "$reported_mode" ] || fail 'UCSI diagnostic mode changed.'
@@ -237,25 +242,64 @@ if [ "$staged" = 1 ]; then
 fi
 read_ucsi
 [ "$phase" = ready ] && [ "$observed" = "$pair" ] || fail 'Cannot cross-check. UCSI changed or expired.'
-if [ "$staged" = 1 ]; then
-    [ "$observed_version" = "$version" ] && [ "$observed_age" -le "$age" ] ||
-        fail 'Cannot cross-check. UCSI version or sample time changed.'
+timed=0
+if [ "$observed_version" = "$version" ] && [ "$observed_age" != - ] && [ "$age" != - ] &&
+   [ "$observed_age" -le "$age" ]; then
+    timed=1
+elif [ "$staged" = 1 ]; then
+    fail 'Cannot cross-check. UCSI version or sample time changed.'
 fi
 # The ucsi= field echoes the cached word even when the PMIC disagrees.
 # Compare attachment and VBUS direction separately. A PD dock can supply
 # the phone while the phone remains the USB host, or vice versa.
-printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v gen="$generation" '
+printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v gen="$generation" -v timed="$timed" '
     function nibble(i) {return index("0123456789abcdef",substr(expected,i,1))-1}
+    function byteval(s,    hex) {
+        if (s!~/^[0-9a-f][0-9a-f]$/) return -1
+        hex="0123456789abcdef"
+        return 16*(index(hex,substr(s,1,1))-1)+index(hex,substr(s,2,1))-1
+    }
+    # Mirror nx_qmp::Contact::matches using POSIX awk. MISC[7] alone
+    # cannot identify moisture. Do not mistake source Rp for a data role.
+    function contact_ok(    misc,sm,sink,src) {
+        misc=byteval(field["misc"]); sm=byteval(field["sm"])
+        sink=byteval(field["sink"]); src=byteval(field["src"])
+        if (misc%64!=(field["cc"]=="cc2" ? 43 : 41) || int(misc/64)%2!=source ||
+            sm<=0 || sm>=64) return 0
+        if (source) return sink==0 && (src==4 || src==8 || src==36 || src==40)
+        return src==0 && (sink==2 || sink==4 || sink==8) && \
+               (mode!=4 || sink==4) && (mode!=5 || sink==2)
+    }
+    function path_ok(    path,why,hs,ss,want) {
+        if (!timed || !pin || !("ucsi_gen" in field) ||
+            field["model"]!~/^5147$/ || field["kind"]!="02ae") return 0
+        path=field["path"]; why=field["gate"]; hs=field["usb2"]; ss=field["usb3"]
+        if (field["attached"]=="yes" && !contact_ok()) return 0
+        if (path=="blocked")
+            return hs~/^0$/ && ss~/^0$/ && \
+                   why~/^(pending|ucsi|changed|no-usb|partner|power|pan|pan-ack|alt|order|mux|pmic|direction|cc)$/
+        if (field["attached"]!="yes" || why!="ok" || hs!~/^1$/ || ss!~/^[01]$/) return 0
+        want=(field["data"]=="device" ? "device" : source ? "source-host" : "pd-host")
+        # NxHostPath also vetoes power-direction and operating-mode changes.
+        if (path!=want || nibble(5)%2 || int(nibble(8)/4)%2) return 0
+        # Four-lane DP occupies all high-speed pairs, leaving USB2.
+        return ss=="1" || (field["data"]=="host" && mode==3 && int(nibble(3)/4)%2)
+    }
     function matched(ok) {
-        if (!ok) exit 1
-        printf "typec attached=%s cc=%s power=%s vbus=%s data=%s\n", \
+        if (!ok || (has_path && !path_ok())) exit 1
+        printf "typec attached=%s cc=%s power=%s vbus=%s data=%s", \
                field["attached"],field["cc"],field["power"],field["vbus"],field["data"]
+        if (has_path)
+            printf " path=%s gate=%s usb2=%s usb3=%s\nUSB path fields describe protocol candidates only.", \
+                   field["path"],field["gate"],field["usb2"],field["usb3"]
+        print ""
         exit 0
     }
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
             if ($i~/^st=/ || $i~/^vconn_oc(=|$)/ || $i=="ucsi_gen") bad=1
-            if ($i~/^(attached|cc|power|vbus|data|ucsi|ucsi_gen|in11|cc_match)=/) {
+            if ($i~/^(path|gate|usb2|usb3)(=|$)/) has_path=1
+            if ($i~/^(attached|cc|power|vbus|data|ucsi|ucsi_gen|in11|cc_match|path|gate|usb2|usb3|model|kind|misc|sm|sink|src)(=|$)/) {
                 if (split($i,p,"=")!=2 || p[1] in field) bad=1
                 field[p[1]]=p[2]
             }

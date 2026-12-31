@@ -132,6 +132,108 @@ void firstNotifications() {
     }
 }
 
+// ACK completion can be delivered after the verification READ_BUF has
+// left the host, before its reply. Only the explicit handshake can ask
+// for one additional post-notification read on each of its two legs.
+void crossedAck() {
+    using Notice=Query::Notice;
+    constexpr uint32_t busy=1u<<28;
+    auto begin=[](Fixture &f) { f.tick(1); f.read(0); };
+    auto verify=[](Fixture &f, bool get, uint32_t done, int cc, bool duplicate=false, bool early=false) {
+        f.tick(get ? 2 : 4);
+        if (cc>=0) assert(f.notify(done,unsigned(cc))==Notice::Command);
+        f.done(); f.now+=20; f.tick(1);
+        if (duplicate) assert(f.notify(done,unsigned(cc))==Notice::Command);
+        f.read(done); f.tick(3);
+        if (early) assert(f.notify(ack,unsigned(cc))==Notice::Command);
+        f.done(); f.now+=20; f.tick(1);
+    };
+    for (unsigned version=0x110; version<=0x120; version+=0x10) {
+        const uint32_t status=complete|((version==0x110 ? 9u : 11u)<<8);
+        for (int cc=1; cc<=2; ++cc) for (unsigned first=0; first<4; ++first) {
+            Fixture f(version,true);
+            begin(f);
+            for (unsigned leg=0; leg<2; ++leg) {
+                const uint32_t done=leg ? status : complete;
+                verify(f,leg,done,cc);
+                const auto sampled=f.q.view.sampled;
+                assert(f.notify(ack,cc)==Notice::Command);
+                f.tick(0);
+                f.read(first==0 ? ack : first==1 ? 0 : first==2 ? busy : done);
+                assert(f.q.running() && !f.q.view.status && !f.q.view.fresh(f.now));
+                f.now+=49; f.tick(0); ++f.now; f.tick(1);
+                f.tick(0); f.read(ack);
+                assert(f.q.view.sampled==sampled);
+                if (!leg) assert(f.q.running() && !sampled && !f.q.view.status);
+            }
+            assert(f.sent==11 && f.q.view.fresh(f.now) && f.q.view.status==0x40000000);
+            assert(f.q.view.trace.reads==7 && f.q.view.trace.notify==4 && f.q.view.generation==1);
+            // A subsequent ordinary GET must not inherit the exception.
+            assert(f.q.start(f.now)); begin(f); verify(f,true,status,cc);
+            assert(f.notify(ack,cc)==Notice::External);
+            f.read(ack); f.tick(0);
+            assert(f.q.view.phase==View::Expired && !f.q.view.status && f.sent==16);
+        }
+    }
+    for (unsigned leg=0; leg<2; ++leg) {
+        const uint32_t done=leg ? complete|(9u<<8) : complete;
+        const auto prepare=[&](Fixture &f, int cc=1, bool duplicate=false, bool early=false) {
+            begin(f);
+            if (leg) { verify(f,false,complete,cc==0 ? 0 : 1); f.read(ack); }
+            verify(f,leg,done,cc,duplicate,early);
+        };
+        const unsigned sent=leg ? 9 : 5;
+        for (unsigned fault=0; fault<9; ++fault) {
+            Fixture f(0x110,true);
+            prepare(f,fault==0 ? -1 : fault==1 ? 0 : 1, fault==2, fault==3);
+            if (fault==4) f.q.cableChanged();
+            const auto result=f.notify(fault==5 ? ack|2u : ack, fault==6 ? 2 : fault==1 ? 0 : 1,
+                                       fault==7 ? 23 : 24, fault==8 ? 1 : 2);
+            assert(result==(fault>=7 ? Notice::Malformed : Notice::External));
+            f.read(ack); f.tick(0);
+            assert(f.q.view.phase==View::Expired && !f.q.view.status && f.sent==sent);
+        }
+        for (unsigned fault=0; fault<13; ++fault) {
+            Fixture f(0x110,true);
+            prepare(f);
+            assert(f.notify(ack,1)==Notice::Command);
+            if (fault==0) assert(f.notify(ack,1)==Notice::External);
+            f.read(fault==1 ? ack|2u : ack);
+            if (fault==2) assert(f.notify(ack,1)==Notice::External);
+            if (fault<=2) { f.failed(Query::Rejected); assert(f.sent==sent); continue; }
+            if (fault==3) {
+                f.now+=50; f.tick(1,-1); f.now=10+Query::budgetMs;
+                f.tick(0); f.failed(Query::Timeout);
+                assert(f.q.view.trace.step==(leg ? 9u : 17u) && f.sent==sent);
+                continue;
+            }
+            f.now+=50; f.tick(1);
+            if (fault==4) {
+                assert(f.notify(ack,1)==Notice::External);
+                f.read(ack); f.tick(0);
+                assert(f.q.view.phase==View::Expired && !f.q.view.status);
+            } else if (fault==5) {
+                f.now=10+Query::budgetMs; f.read(ack); f.failed(Query::Timeout);
+                assert(f.q.view.trace.elapsedMs==Query::budgetMs && f.q.view.trace.step==(leg ? 10u : 18u));
+            } else if (fault==6) { f.done(); f.failed(Query::Protocol); }
+            else if (fault==7) { f.data[12]=0x20; f.read(ack); f.failed(Query::Version); }
+            else {
+                const uint32_t invalid[]={0,busy,done,ack|2u,ack|(1u<<30)};
+                f.read(invalid[fault-8]); f.failed(Query::Rejected);
+            }
+            assert(f.sent==sent+1);
+        }
+        if (leg) {
+            Fixture stale(0x110,true);
+            prepare(stale);
+            assert(stale.notify(ack,1)==Notice::Command);
+            stale.data[36]^=1; // Last byte of the prior 1.1 status changed.
+            stale.read(done); stale.failed(Query::Rejected);
+            assert(stale.sent==sent);
+        }
+    }
+}
+
 void failureTrace() {
     constexpr uint32_t done = complete | (9u<<8);
     // Fail each transmit or withhold its response. Distinguish delivery
@@ -268,6 +370,7 @@ void nubiaNotices(unsigned version, unsigned size) {
 }
 }
 int main() {
+    crossedAck();
     failureTrace();
     firstNotifications();
     // An unplug conflicts with an online PMIC reading. A stable empty

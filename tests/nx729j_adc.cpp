@@ -188,10 +188,18 @@ static void bridge() {
     assert(nx_adc_observe(out,512,nullptr)==-EINVAL);
     assert(nx_bcl_observe(out,512,nullptr)==-EINVAL);
     assert(nx_supply_observe(out,512,nullptr)==-EINVAL);
+    assert(nx_shared_rails_observe(out,512,nullptr)==-EINVAL);
     assert(nx_alarm_observe(out,512,nullptr)==-EINVAL);
     // Separate request, shared mapping lifetime. This synthetic bus
     // only has ADC pages and must receive no reads from BCL.
     opened=0; awake=touch=dma=true; nxWcnStackStarted=1;
+    assert(nx_shared_rails_observe(out,sizeof out,[](){return awake;})>0);
+    assert(strstr(out,"rails=preclaim st=-") && strstr(out," applied=0") && !active && !b.calls);
+    opened=0;
+    { nx_usb::ObserverGuard held;
+      assert(held.ready() && nx_shared_rails_observe(out,sizeof out,[](){return awake;})==-EBUSY);
+      assert(!out[0] && !active && !b.calls); }
+    opened=0;
     assert(nx_bcl_observe(out,sizeof out,[](){return awake;})>0);
     assert(!strcmp(out,"BCL st=-2 page=701 reg=00 applied=0") && opened==3 && !active && !b.calls);
     opened=0;

@@ -33,6 +33,11 @@ struct View {
         return (word & (1u<<19)) && !(word & changed);
     }
     bool sameAttachment() const { return sameAttachment(status); }
+    // A role can still be reported for a known attachment while power
+    // direction / operating mode is changing. Do not route lanes yet.
+    static constexpr bool stableForRouting(uint32_t word) {
+        return sameAttachment(word) && !(word & ((1u<<2) | (1u<<12)));
+    }
     // UCSI 1.x GET_CONNECTOR_STATUS (Linux 6.18 ucsi.h). A partner
     // can be attached without supplying us. Only withdraw an old PMIC
     // sample, never synthesize USB_ONLINE from the UCSI data role.
@@ -72,6 +77,7 @@ struct Query {
         priorCci = 0;
         noticeCc = unknownCc;
         configuring = enableNotifications;
+        bell = enableNotifications ? Bell::AwaitComplete : Bell::Disabled;
         changed = false;
         return true;
     }
@@ -111,6 +117,7 @@ struct Query {
         invalidate();
         if (!running()) return;
         if (step == Check || step == Get) view.phase = View::Expired;
+        else if (step == Verify && bell == Bell::Recheck) stop(Rejected);
         else changed = true;
     }
     // Callback returns zero for queued, -1 for backpressure. Never send
@@ -191,15 +198,24 @@ struct Query {
             else if (changed) view.phase = View::Expired;
             else { priorCci = cci; step = Get; }
         } else if (step != WaitRead && step != WaitVerify) stop(Protocol);
-        else if (!cci || cci == (1u<<28) || cci == priorCci) {
+        else if (step == WaitVerify && bell == Bell::Recheck && cci != ack) stop(Rejected);
+        else if (!cci || cci == (1u<<28) || cci == priorCci ||
+                 (step == WaitVerify && bell == Bell::Crossed && cci == ack)) {
             // WRITE_BUF confirms transport delivery. As in Linux
             // ucsi_notify_common, the other completion bit does not
             // finish our command. Poll only while the *same* previous
             // CCI is visible. Do not replay the write or reset the timer.
             if (!cci || cci == (1u<<28)) priorCci = 0;
-            else if (step == WaitVerify) {
+            else if (step == WaitVerify && cci == priorCci) {
                 for (unsigned i=0; i<bytes; ++i)
                     if (candidate[i] != p[28+i]) { stop(Rejected); return true; }
+            }
+            if (step == WaitVerify && bell == Bell::Crossed) {
+                // The read was already queued when the ACK bell arrived.
+                // Drain it, then require one *later* READ_BUF with an exact
+                // ACK. No further polls, writes or new deadline on this leg.
+                if (changed) { stop(Rejected); return true; }
+                bell = Bell::Recheck;
             }
             step = step == WaitRead ? Read : Verify;
             next = now + 50;
@@ -219,6 +235,7 @@ struct Query {
             if (changed) view.phase = View::Expired;
             else {
                 configuring = false;
+                bell = Bell::AwaitComplete;
                 view.trace.getRx = view.trace.ackRx = 0;
                 priorCci = cci;
                 step = Get;
@@ -242,23 +259,36 @@ private:
     uint8_t noticeCc = unknownCc;
     uint8_t candidate[11]{};
     bool changed = false, configuring = false;
+    // Only the explicit first-query handshake can qualify a crossed ACK.
+    // Each leg needs its own unambiguous, oriented command-complete bell.
+    enum class Bell : uint8_t { Disabled, AwaitComplete, Oriented, Closed, Crossed, Recheck };
+    Bell bell = Bell::Disabled;
     static constexpr unsigned statusBytes(unsigned version) {
         // Linux ucsi.h: the 1.2 PD_VERSION field occupies bits 70..85.
         return version == 0x120 ? 11 : 9;
     }
     bool commandNotice(uint32_t cci, uint32_t cc) {
-        // A bell can beat WRITE_BUF. The last in-flight verification read
-        // can predate a new notice, so never consume a bell in WaitVerify.
+        if (step == WaitVerify) {
+            if (changed || bell != Bell::Oriented || cci != ack || !cc || cc != noticeCc) return false;
+            bell = Bell::Crossed;
+            return true;
+        }
+        if (bell == Bell::Recheck) return false;
         const bool get = step==WaitGet || step==Read || step==WaitRead;
         const bool confirm = step==WaitAck || step==Verify;
         if (!get && !confirm) return false;
         // Keep legacy empty doorbells. A17 reports completion bits and may
         // include the GET length. Any simultaneous connector indication,
         // error, or wrong command phase invalidates the cable snapshot.
-        if (!cci) return !cc;
+        if (!cci) {
+            if (bell != Bell::Disabled) bell = Bell::Closed;
+            return !cc;
+        }
         if (get ? (cci!=complete && (configuring || cci!=(complete | (statusBytes(view.version)<<8)))) : cci!=ack)
             return false;
         if (noticeCc!=unknownCc && noticeCc!=cc) return false;
+        if (bell != Bell::Disabled)
+            bell = get && cc && bell == Bell::AwaitComplete ? Bell::Oriented : Bell::Closed;
         noticeCc=uint8_t(cc);
         return true;
     }

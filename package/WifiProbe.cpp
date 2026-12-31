@@ -31,6 +31,7 @@
 #include "NxUsbSense.h"
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
+#include "NxHostPath.h"
 #include "NxScpq.h"
 #include "NxAcSync.h"
 #include "NxAdc.h"
@@ -49,6 +50,8 @@ extern "C" ifnet_t sheng_ethernet_ifnet(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" bool qcom_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
 extern "C" bool nx_ucsi_connection(uint32_t *, uint32_t *) __attribute__((weak_import));
+extern "C" bool nx_port_evidence(nx_alt::Sample *, nx_alt::Subscription::View *,
+                                  nx_ucsi::View *, uint64_t *) __attribute__((weak_import));
 extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
@@ -2479,6 +2482,11 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     Window core{}, config{}, observer{}, direction{};
     constexpr IOOptionBits ro = kIOMapInhibitCache | kIOMapReadOnly;
     nx_port_live::Status port{};
+    nx_host_path::Evidence before{}, after{};
+    uint64_t began=0, ended=0;
+    const auto evidence=[](nx_host_path::Evidence &e,uint64_t &at) {
+        e.pending=!nx_port_evidence || !nx_port_evidence(&e.alt,&e.pan,&e.port,&at);
+    };
     const auto mapped=[&](Window &w,uint64_t pa,unsigned bytes,IOOptionBits mode) {
         return ready() && mapWindow(w,pa,bytes,mode) && nx_usb::covers(w,bytes) && ready();
     };
@@ -2496,6 +2504,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
             if (!check || (off && off!=4) || !ready() || !nx_touch_supply_ready()) return UINT32_MAX;
             return direction.va[off/4];
         };
+        evidence(before,began);
         port = nx_port_live::connectedSample([](uint32_t *generation, uint32_t *status) {
             if (nx_ucsi_connection) return nx_ucsi_connection(generation, status);
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
@@ -2504,13 +2513,24 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
                 return nx_port_live::sampleMapped(arb, observer.va, ready);
             });
         }, sheng_dp_is_active && sheng_dp_is_active());
+        evidence(after,ended);
     }
     release(direction);
     release(observer);
     release(config);
     release(core);
     if (!ready()) return 0;
-    return nx_port_live::format(text, capacity, port, snprintf);
+    const int n=nx_port_live::format(text, capacity, port, snprintf);
+    if (n<=0 || port.state!=2 || !nx_port_evidence) return n;
+    // This observation cannot authorize host mode. Recheck the same
+    // generation and PAN event on both sides of the PMIC transaction.
+    if (ended<began || ended-began>=1000) after.pending=true;
+    const auto result=nx_host_path::assess(before,port,after,ended);
+    const unsigned room=capacity-unsigned(n);
+    const int added=snprintf(text+n,room," path=%s gate=%s usb2=%u usb3=%u",
+                             result.path,result.reason,unsigned(result.usb2),unsigned(result.usb3));
+    if (added<=0 || unsigned(added)>=room) {text[0]=0; return -1;}
+    return n+added;
 }
 
 #include "NxBeforeClaim.h"
@@ -2604,6 +2624,10 @@ extern "C" void nx_fan_lpg(nx_fan::Lpg *out) {
 }
 
 #include "NxAdcBridge.inc"
+
+extern "C" int nx_usb_rails_status(char *text,unsigned capacity) {
+    return nx_before_claim::run(text,capacity,nx_shared_rails_observe);
+}
 
 extern "C" int nx_battery_request(int) __attribute__((weak_import));
 extern "C" int nx_ac_notify(int) __attribute__((weak_import));

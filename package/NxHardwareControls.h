@@ -17,6 +17,45 @@ static unsigned nx_hw_busy;
 // asynchronous Bluetooth audit has an independent snapshot and no age.
 static uint64_t nx_hw_generation, nx_hw_started[NX_LAST_READ];
 
+// Separate, historical pre-claim observation. It must never masquerade
+// as current supply telemetry or renumber the 18 existing probe slots.
+static char nx_rails_cache[NX_REPORT_SIZE];
+static int nx_rails_sample SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value = 0;
+  const int auth = unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen != sizeof value) return EINVAL;
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 1) return EINVAL;
+  if (!nx_usb_rails_status) return ENOTSUP;
+  if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+  nx_rails_cache[0] = 0;
+  const int n = nx_usb_rails_status(nx_rails_cache, NX_REPORT_SIZE);
+  const int ok = n > 0 && n < NX_REPORT_SIZE;
+  nx_rails_cache[ok ? n : 0] = 0;
+  __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
+  if (n == -EBUSY || n == -ENOTSUP || n == -EINVAL || n == -EOVERFLOW) return -n;
+  return ok ? 0 : EIO;
+}
+static int nx_rails_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (__atomic_exchange_n(&nx_hw_busy, 1u, __ATOMIC_ACQUIRE)) return EBUSY;
+  char text[NX_REPORT_SIZE];
+  const size_t n = strlcpy(text, nx_rails_cache, sizeof text);
+  __atomic_store_n(&nx_hw_busy, 0u, __ATOMIC_RELEASE);
+  if (!n || n >= sizeof text) return ENOENT;
+  return SYSCTL_OUT(req, text, n+1);
+}
+static const char d_nx_rails_sample[] BDE_DC = "One pre-claim eUSB2 shared rail observation, write 1";
+static const char d_nx_rails_cache[] BDE_DC = "Cached L15B and S6G selectors, not an ownership grant";
+SYSCTL_PROC(_kern, OID_AUTO, nxusbrails_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_rails_sample, "I", d_nx_rails_sample);
+SYSCTL_PROC(_kern, OID_AUTO, nxusbrails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_rails_snapshot, "A", d_nx_rails_cache);
+
 // Independent of nxprobe. Writing 1 requests one measurement, never a
 // desired AC value. Do not hold the hardware lease across user copyout.
 static int nx_ac_action SYSCTL_HANDLER_ARGS {

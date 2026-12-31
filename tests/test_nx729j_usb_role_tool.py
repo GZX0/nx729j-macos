@@ -23,6 +23,11 @@ TRACE = (" step=18 elapsed_ms=4000 cci=10000000 get_rx=1 ack_rx=1 reads=20 notif
          " bell_type=00000002 bell_cci=20000000")
 CURRENT = PORT + " in11=0 cc_match=1"
 PROBE = "-w kern.nxprobe=2"
+PATH_READY = NEW.replace("402b004d", "402b0000")
+PATH_PORT = (CURRENT.replace("402b004d", "402b0000") +
+             " ucsi_gen=6 model=5147 kind=02ae misc=a9 sm=39 sink=02 src=00")
+PATH_OK = " path=pd-host gate=ok usb2=1 usb3=1"
+PATH_BLOCKED = " path=blocked gate=pan-ack usb2=0 usb3=0"
 
 
 @unittest.skipUnless(SHELL, "requires POSIX sh")
@@ -229,6 +234,65 @@ fake_sysctl() {
                                     first=sample, after=sample, port=port + f" in11={pin} cc_match=1")
             self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
             self.assertIn(f"Snapshots agree on UCSI gen={previous+1}", p.stdout)
+
+    def test_path_candidates_and_older_kernel(self):
+        source = PATH_PORT.replace("power=sink", "power=source").replace(
+            "misc=a9", "misc=69").replace("sink=02 src=00", "sink=00 src=28")
+        for word, port, path in (
+                ("402b0000", CURRENT.replace("402b004d", "402b0000"), ""),
+                ("402b0000", PATH_PORT, PATH_OK),
+                ("402b0000", PATH_PORT, PATH_BLOCKED),
+                ("402b0004", PATH_PORT, PATH_BLOCKED.replace("pan-ack", "changed")),
+                ("406b0000", PATH_PORT, PATH_OK.replace("usb3=1", "usb3=0")),
+                ("802b0000", PATH_PORT.replace("cc1", "cc2").replace("in11=0", "in11=1").replace(
+                    "misc=a9", "misc=ab").replace("sm=39", "sm=19"), PATH_OK),
+                ("202d0000", PATH_PORT.replace("data=host", "data=device"), PATH_OK.replace("pd-host", "device")),
+                ("203b0000", source.replace("data=host", "data=device"), PATH_OK.replace("pd-host", "device")),
+                ("40390000", source, PATH_OK.replace("pd-host", "source-host"))):
+            ready = PATH_READY.replace("402b0000", word)
+            with self.subTest(word=word, path=path):
+                p, writes = self.staged(first=ready, after=ready, port=port.replace("402b0000", word)+path)
+                self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+                self.assertIn("enumeration remains unverified", p.stdout)
+                if path:
+                    self.assertIn(path+"\n", p.stdout)
+                    self.assertIn("protocol candidates only", p.stdout)
+                else:
+                    self.assertNotIn("path=", p.stdout)
+
+    def test_path_rejects_bad_tuple_without_echo_or_retry(self):
+        for path in (PATH_OK[:-1], PATH_OK[:-7], " path", " gate=ok", " usb2=1", " usb3=1",
+                     PATH_OK+" usb2=1", PATH_OK.replace("pd-host","source-host"),
+                     PATH_OK.replace("pd-host","device"), PATH_OK.replace("pd-host","UNVERIFIED"),
+                     PATH_OK.replace("usb2=1","usb2=0"), PATH_OK.replace("usb3=1","usb3=0"),
+                     PATH_OK.replace("usb3=1","usb3=01"), PATH_OK.replace("gate=ok","gate=pan"),
+                     PATH_BLOCKED.replace("pan-ack","UNVERIFIED"), PATH_BLOCKED.replace("pan-ack","ok"),
+                     PATH_BLOCKED.replace("usb2=0","usb2=1"), PATH_BLOCKED.replace("usb3=0","usb3=1")):
+            with self.subTest(path=path):
+                p, writes = self.staged(first=PATH_READY, after=PATH_READY, port=PATH_PORT+path)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+
+    def test_path_rejects_mixed_generations_or_contact(self):
+        for old, new in ((" ucsi_gen=6",""), ("ucsi_gen=6","ucsi_gen=5"), ("model=5147","model=05147"),
+                         ("kind=02ae","kind=02af"), ("misc=a9","misc=ab"), ("misc=a9","misc=69"),
+                         ("misc=a9","misc=ad"), ("misc=a9","misc=zz"), ("sm=39","sm=00"),
+                         ("sm=39","sm=c0"), ("src=00","src=04"), ("sink=02","sink=06"),
+                         (" src=00",""), ("sink=02","sink=02 sink=02"), ("402b0000","402b1000"),
+                         ("402b0000","402b004d")):
+            ready = PATH_READY.replace(old, new)
+            with self.subTest(old=old, new=new):
+                p, writes = self.staged(first=ready, after=ready, port=PATH_PORT.replace(old,new)+PATH_OK)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+
+    def test_path_unstaged_requires_fresh_bracketing_reports(self):
+        for after, rc in ((PATH_READY,0), (PATH_READY.replace("age_ms=1","age_ms=0"),1),
+                          (PATH_READY.replace("0120","0110"),1), (PATH_READY.replace("age_ms=1","age_ms=4000"),1),
+                          (PATH_READY.replace(" age_ms=1",""),1)):
+            with self.subTest(after=after):
+                p, writes = self.run_tool("sample", first=PATH_READY, after=after, port=PATH_PORT+PATH_OK)
+                self.assertEqual((p.returncode, writes), (rc, [QUERY, PROBE]), p.stderr)
+                self.assertEqual(PATH_OK in p.stdout, rc==0)
 
     def test_staged_gates_and_window_fail_before_write(self):
         bad = [dict(initial="ucsi=idle gen=5"), dict(uid_answer="501"), dict(platform_name="Linux"),

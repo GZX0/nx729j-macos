@@ -78,6 +78,7 @@ HARDWARE_QUERIES = {
     "glink-start": "/usr/sbin/sysctl -n kern.nxglink_start",
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
+    "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
     # Two read-only bookends around one PMIC cache and four registry
     # counts. The remote command never returns device names or serials.
     "usb-link": r"""/bin/sh -c '
@@ -1304,9 +1305,66 @@ def _usb_link(data):
                         data_role = "device"
                     if partner in (2,4) and (source or mode == 3) and fields[b"data"] == b"host":
                         data_role = "host"
+            names = (b"path", b"gate", b"usb2", b"usb3")
+            if any(name in fields for name in names):
+                path, why, hs, ss = (fields.get(name) for name in names)
+                if path == b"blocked":
+                    if (why not in (b"pending", b"ucsi", b"changed", b"no-usb", b"partner", b"power",
+                                    b"pan", b"pan-ack", b"alt", b"order", b"mux", b"pmic", b"direction", b"cc")
+                            or hs != b"0" or ss != b"0"):
+                        raise ValueError(error)
+                    result.append("cached_path=blocked gate=" + why.decode())
+                elif (path not in (b"device", b"pd-host", b"source-host") or why != b"ok" or
+                      hs != b"1" or ss not in (b"0", b"1")):
+                    raise ValueError(error)
+                elif data_role == "unknown":
+                    result.append("path_candidate=unverified")
+                else:
+                    expected = b"device" if data_role == "device" else b"source-host" if source else b"pd-host"
+                    if path != expected or status & 0x1004 or (ss == b"0" and
+                            (data_role != "host" or mode != 3 or not status & (1 << 22))):
+                        raise ValueError(error)
+                    result.append(f"path_candidate={path.decode()} usb2=1 usb3={int(ss)}")
     result += [f"matched_data_role={data_role}",
                "registered xhci=%d controllers=%d devices=%d interfaces=%d" % tuple(rows)]
     return "\n".join(result)
+
+
+def _usb_rails(data):
+    """Cached regulator selectors only. No claim about present voltage or ownership."""
+    error = "Invalid pre-claim USB rail snapshot. Raw output withheld."
+    rail = rb"([0-9a-f]{4})/([0-9a-f]{2})/([0-9a-f]{2})/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})"
+    m = re.fullmatch(rb"rails=preclaim st=(2|-[1-9]) page=(000|1cf|6aa) l15b=" + rail +
+                     rb" s6g=" + rail + rb" applied=0\n?", data)
+    if not m:
+        raise ValueError(error)
+    state, page = int(m[1]), int(m[2], 16)
+    if (page == 0) != (state in (2, -1)):
+        raise ValueError(error)
+    # The driver copies both selector pairs only after the second
+    # stable pass, then checks the parent before checking the child.
+    failure = None
+    for idx, kind, ppid in ((8, 0x1c11, 0x6aa), (3, 0x04ae, 0x1cf)):
+        code, status, enable = (int(m[i], 16) for i in range(idx, idx+3))
+        requested, valid = int(m[idx+3]), int(m[idx+4])
+        if max(requested, valid) > 65535:
+            raise ValueError(error)
+        if -7 <= state <= -1:
+            if requested or valid or (state in (-1, -2) and (code or status or enable)):
+                raise ValueError(error)
+            continue
+        if code != kind or status & 0xe0 != 0x80 or enable != 0x80:
+            raise ValueError(error)
+        in_range = valid == 1800 if ppid == 0x1cf else 1800 <= valid <= 2000 and valid % 8 == 0
+        if failure is None:
+            if requested != valid:
+                failure = (-9, ppid)
+            elif not in_range:
+                failure = (-8, ppid)
+    if (state in (2, -8, -9)) and (failure or (2, 0)) != (state, page):
+        raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii") + "\nselectors=" + (
+        "stable" if state == 2 else "unverified") + " ownership=unknown"
 
 
 def _io_preview(data):
@@ -1434,6 +1492,8 @@ def hardware_report(data, mode):
         return _cache_report(data)
     if mode == "io-plan":
         return _io_preview(data)
+    if mode == "usb-rails":
+        return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
     if mode == "adsp-load":

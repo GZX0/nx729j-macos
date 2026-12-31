@@ -52,6 +52,10 @@ void notifications() {
     assert(!c.get().routed());
     c=Cable(); c.port.sampled=98;
     assert(!c.get().routed());
+    c.port.sampled=99; assert(!c.get().routed());
+    c=Cable(); c.port.status|=1u<<2; assert(!c.get().routed());
+    c=Cable(); c.port.status|=1u<<12; assert(!c.get().routed());
+    c=Cable();
     c.port.sampled=100; c.port.generation=0;
     assert(!c.get().routed());
     c.a.mux=0;

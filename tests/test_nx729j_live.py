@@ -780,6 +780,17 @@ class HardwareReports(unittest.TestCase):
                   "matched_data_role=host\nregistered xhci=0 controllers=0 devices=0 interfaces=0")
         self.check_cache("usb-link",query,one,expected)
         report=lambda x:live["hardware_report"](x,"usb-link")
+        path=b" path=pd-host gate=ok usb2=1 usb3=1"
+        self.assertIn("path_candidate=pd-host usb2=1 usb3=1",report(one.replace(port,port+path)))
+        self.assertIn("path_candidate=unverified",report(one.replace(port,port+path).replace(
+            b"ucsi_gen=6",b"ucsi_gen=5")))
+        stopped=b" path=blocked gate=pan-ack usb2=0 usb3=0"
+        self.assertIn("cached_path=blocked gate=pan-ack",report(one.replace(port,port+stopped)))
+        for bad in (path[:-1],path[:-7],path.replace(b"pd-host",b"device"),path.replace(b"pd-host",b"source-host"),
+                    path.replace(b"usb3=1",b"usb3=0"),stopped.replace(b"pan-ack",b"other"),
+                    stopped.replace(b"usb2=0",b"usb2=1"),stopped+path):
+            with self.assertRaises(ValueError):
+                report(one.replace(port,port+bad))
         for change in (b"ucsi_gen=5",b"",b"ucsi_gen=6 vconn_oc=1"):
             self.assertIn("matched_data_role=unknown",report(one.replace(b"ucsi_gen=6",change).replace(b" \n",b"\n")))
         for f,t in [(b"in11=1",b"in11=0"),(b"power=sink",b"power=source"),(b"cc_match=1",b"cc_match=na"),
@@ -835,6 +846,32 @@ class HardwareReports(unittest.TestCase):
                 fault(bad)
         with self.assertRaises(ValueError):
             fault(failure+trace,failure+trace.replace(b"4002",b"4003"))
+
+    def test_preclaim_usb_selectors_are_not_a_power_grant(self):
+        valid=b"rails=preclaim st=2 page=000 l15b=04ae/80/80/1800/1800 s6g=1c11/80/80/1864/1864 applied=0"
+        self.check_cache("usb-rails","/usr/sbin/sysctl -n kern.nxusbrails",valid,
+                         valid.decode()+"\nselectors=stable ownership=unknown")
+        report=lambda x:live["hardware_report"](x,"usb-rails")
+        self.assertIn("selectors=unverified",report(valid.replace(b"2 page=000",b"-9 page=6aa")
+                      .replace(b"1864/1864",b"1860/1864")))
+        layout = b"rails=preclaim st=-1 page=000 l15b=0000/00/00/0/0 s6g=0000/00/00/0/0 applied=0"
+        early = valid.replace(b"1800/1800", b"0/0").replace(b"1864/1864", b"0/0")
+        for case in (layout, layout.replace(b"-1 page=000", b"-2 page=6aa"),
+                     early.replace(b"2 page=000", b"-7 page=1cf"),
+                     valid.replace(b"2 page=000", b"-8 page=1cf").replace(b"1800", b"1750"),
+                     valid.replace(b"2 page=000", b"-8 page=6aa").replace(b"1864", b"1860")):
+            self.assertIn("selectors=unverified", report(case))
+        for bad in (valid+b" extra",valid+b"\n\n",valid.replace(b"applied=0",b"applied=1"),
+                    valid.replace(b"2 page=000", b"-3 page=1cf"),
+                    valid.replace(b"2 page=000", b"-9 page=1cf"),
+                    valid.replace(b"2 page=000", b"-8 page=1cf").replace(b"1864", b"1860"),
+                    early.replace(b"2 page=000", b"-7 page=000"),
+                    layout.replace(b"0000/", b"04ae/"),
+                    valid.replace(b"1800/1800",b"1801/1800"),valid.replace(b"1864",b"1860"),
+                    valid.replace(b"04ae",b"04af"),valid.replace(b"page=000",b"page=1cf"),
+                    valid.replace(b"/80/",b"/a0/"),valid.replace(b"1864",b"99999")):
+            with self.assertRaises(ValueError):
+                report(bad)
 
     def test_io_plan_legacy_and_detailed(self):
         header = (b"io=preview vrm=3b bcm=7f xo=1 mx=7 cx=5 mmcx=1/1/3/4 "

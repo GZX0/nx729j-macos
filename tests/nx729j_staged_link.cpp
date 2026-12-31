@@ -213,8 +213,125 @@ static void stagedPmic() {
     }
 }
 
+// Exercise a direct PC followed by a powered dock, without creating a
+// second PMIC owner. A passive indication cannot be turned into a role.
+static void stagedPan() {
+    for (unsigned fault=0;fault<16;++fault) {
+        Integration s(2);
+        reset(s);
+        nxGlinkState=NxActive;
+        nxBatteryLock=&guard;
+        s.notify(initialUp); s.complete(); pump(s);
+        nx_alt::Sample alt{};
+        NxPan::View pan{};
+        nx_ucsi::View port{};
+        uint64_t at=0;
+        auto snapshot=[&]() {return nx_port_evidence(&alt,&pan,&port,&at);};
+        assert(!snapshot() && nx_pan_submit()<0);
+        auto remote=[&](const uint8_t *p,unsigned n) {
+            assert(!qcom_glink_send(&s.remote,s.pmic,p,n)); pump(s);
+        };
+        auto get=[&](uint32_t status) {
+            assert(!nx_ucsi_start(1) && nx_pan_submit()<0 && !snapshot());
+            pump(s);
+            uint8_t read[64]={0x0b,0x80,0,0,1,0,0,0,0x11,0,0,0,0x10,1};
+            const uint8_t write[16]={0x0b,0x80,0,0,1,0,0,0,0x12};
+            remote(read,sizeof read);
+            remote(write,sizeof write); tick+=20; pump(s);
+            read[17]=9; read[19]=0x80;
+            for (unsigned i=0;i<4;++i) read[28+i]=uint8_t(status>>(8*i));
+            remote(read,sizeof read);
+            remote(write,sizeof write); tick+=20; pump(s);
+            read[17]=0; read[19]=0x20;
+            remote(read,sizeof read);
+            assert(nx_ucsi_start(0)==NxComplete && snapshot() && port.status==status && at==tick);
+        };
+        get(0x20290000);
+        assert(!s.enables && !s.acks && !pan.notices && !alt.events && !nxPanPending);
+        if (fault==1) tick=4000;
+        if (fault==2) nxPortDiagnostic=true;
+        if (fault==3) nxExpectedPort++;
+        if (fault>=1 && fault<=3) {
+            assert(nx_pan_submit()<0 && !nxPanPending); pump(s);
+            assert(!s.enables); continue;
+        }
+        if (fault==11) {
+            nxBatteryReading.status=0;
+            assert(nx_pan_submit()<0 && !nxPanPending);
+            pump(s); assert(!s.enables);
+        }
+        assert(!nx_pan_submit() && nxPanPending && !snapshot() && !s.enables);
+        assert(nx_pan_submit()<0 && nx_ucsi_start(1)<0 && nx_usb_input_submit()<0);
+        if (fault==4) tick+=1000;
+        if (fault==5) nxSmp2pPaused=true;
+        if (fault==6) nxStagedAbort();
+        if (fault==9) workerDelay=1000;
+        if (fault==10) {
+            auto &intent=s.apps.channel[0].remote[0];
+            assert(intent.valid && !intent.busy);
+            intent.busy=1; pump(s);
+            assert(!s.enables && nxPanView.state==NxPan::Off);
+            intent.busy=0; tick+=1000;
+        }
+        if (fault==11) {
+            nxBatteryReading.status=0;
+            nxPortService(); s.pump();
+            assert(!s.enables && !nxPanPending); continue;
+        }
+        pump(s);
+        if ((fault>=4 && fault<=6) || fault==9 || fault==10) {
+            assert(!s.enables && !nxPanPending); continue;
+        }
+        assert(s.enables==1 && !snapshot() && nx_ucsi_start(1)<0);
+        uint8_t response[16]={0x0c,0x80,0,0,1,0,0,0,0x15};
+        if (fault==7) response[12]=1;
+        if (fault==8) tick+=NxPan::timeoutMs;
+        remote(response,sizeof response);
+        if (fault==7 || fault==8) {
+            assert(nxPanView.state==NxPan::Failed && nx_pan_submit()<0 && nx_ucsi_start(1)<0);
+            assert(!snapshot() && !s.acks && s.enables==1); continue;
+        }
+        assert(snapshot() && pan.state==NxPan::Listening && nx_pan_submit()<0);
+        const uint8_t usb[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,0,0,0,1,1};
+        remote(usb,sizeof usb);
+        assert(!snapshot() && s.acks==1 && nx_ucsi_start(1)<0 && nx_power_sensor_submit(8)<0);
+        remote(response,sizeof response);
+        assert(!snapshot() && pan.confirmed==1 && pan.notices==1 && !pan.waiting);
+        ++tick;
+        get(0x402b0000);
+        const auto route=nx_qmp::Route::select(alt,pan,port,false,at);
+        assert(route.consistent() && route.data==nx_qmp::Data::Host && !route.source &&
+               route.reverse && route.usb3() && route.generation==2 && route.event==1);
+        assert(s.enables==1 && s.acks==1 && s.connectorPackets==10 && !s.inputs && !s.powerReads);
+        if (fault>=12) {
+            ++tick;
+            // Queue against a settled view, then receive another same-
+            // direction event in poll(), before the worker takes the slot.
+            if (fault==13) assert(!nx_usb_input_submit());
+            else if (fault==14) assert(!nx_power_sensor_submit(8));
+            else assert(!nx_ucsi_start(1));
+            if (fault==15) {
+                remote(response,sizeof response); // unsolicited PAN reply
+                assert(nxPanView.state==NxPan::Failed && nx_ucsi_start(0)==NxFailed);
+                assert(s.acks==1 && s.connectorPackets==10 && !s.inputs && !s.powerReads);
+                continue;
+            }
+            remote(usb,sizeof usb);
+            assert(nxPanView.waiting && s.acks==2 && nx_ucsi_start(0)==NxComplete &&
+                   nx_ucsi_start(1)<0 && !snapshot() && !nxPortPending && !nxPortView.status &&
+                   nxPortView.generation==2 && s.connectorPackets==10 && !s.inputs && !s.powerReads);
+            remote(response,sizeof response);
+            assert(!snapshot() && pan.confirmed==2 && pan.notices==2 && !pan.waiting &&
+                   s.connectorPackets==10 && !s.inputs && !s.powerReads);
+            ++tick;
+            get(0x402b0000);
+            assert(s.connectorPackets==15 && port.generation==3 && alt.events==2);
+        }
+    }
+}
+
 static void connector() {
-    for (unsigned fault=0;fault<6;++fault) {
+    for (unsigned fault=0;fault<7;++fault) {
         Integration s(2);
         reset(s);
         staged=false;
@@ -242,8 +359,9 @@ static void connector() {
         assert(!s.connectorPackets && nxPortPending && wakes==1);
         if (fault==1) tick+=1000;
         if (fault==2) nxStagedAbort();
+        if (fault==6) workerDelay=1000;
         pump(s);
-        if (fault==1) {
+        if (fault==1 || fault==6) {
             assert(nx_ucsi_start(0)==1 && !s.connectorPackets && !nxPortPending && !nxPortUnsent);
             pump(s);
             assert(nx_ucsi_start(0)==1 && !s.connectorPackets && !nxPortView.generation);
@@ -322,5 +440,6 @@ int main() {
     bridge::boundaries();
     bridge::missedWindowFaults();
     bridge::stagedPmic();
+    bridge::stagedPan();
     bridge::connector();
 }

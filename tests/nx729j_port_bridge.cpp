@@ -88,6 +88,26 @@ static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
 #define br_read8_status dock
 #include "NxTypeC.h"
 #undef br_read8_status
+#include "NxHostPath.h"
+static unsigned evidenceStep, evidenceFault;
+static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View *pan,
+                                  nx_ucsi::View *port,uint64_t *at) {
+    const bool second=samples==16;
+    if (evidenceFault) {
+        assert(samples==0 || second);
+        assert(evidenceStep++==unsigned(second));
+    }
+    *at=second?300:290;
+    alt->received=100; alt->listening=true; alt->events=1;
+    alt->mux=1; alt->orientation=1;
+    pan->state=nx_alt::Subscription::Listening; pan->notices=pan->confirmed=1;
+    *port={nx_ucsi::View::Ready,42,0x406b0000,0x110,0,200};
+    if (second && evidenceFault==1) ++alt->events;
+    if (second && evidenceFault==2) ++port->generation;
+    if (second && evidenceFault==3) *at=289;
+    if (second && evidenceFault==4) *at=1290;
+    return !(second && evidenceFault==5);
+};
 uint32_t nx_usb::ObserverGuard::state=0;
 #include "nx_port_impl.inc"
 
@@ -127,7 +147,23 @@ int main() {
         else assert(requested==4);
         assert(samples==16 && rc>0 && strstr(line,"power=sink vbus=present"));
         assert(strstr(line,fault==Ok ? "data=host" : "data=unknown"));
+        assert(strstr(line,fault==Ok ? " path=pd-host gate=ok usb2=1 usb3=1" : " path=blocked gate="));
         assert(strstr(line,(fault==Ok || fault==Offline) ? "in11=1 cc_match=1" :
                            fault==Reversed ? "in11=0 cc_match=0" : "in11=na cc_match=na"));
     }
+    fault=Ok; awake=true; nx_ac_awake=+[](){return awake;};
+    pin[0]=pin[1]=1;
+    for (evidenceFault=1;evidenceFault<=5;++evidenceFault) {
+        requested=samples=evidenceStep=0;
+        char line[512]={};
+        const int n=nx_port_status(line,sizeof line);
+        assert(n>0 && evidenceStep==2 && !mapped && strstr(line," path=blocked gate="));
+        assert(strstr(line," usb2=0 usb3=0"));
+        requested=samples=evidenceStep=0;
+        assert(nx_port_status(line,unsigned(n))<0 && !line[0] && !mapped);
+    }
+    nx_port_evidence=nullptr;
+    requested=samples=0;
+    char legacy[512]{};
+    assert(nx_port_status(legacy,sizeof legacy)>0 && !strstr(legacy," path="));
 }

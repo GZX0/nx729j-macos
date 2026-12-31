@@ -75,6 +75,7 @@ static int (*nx_adc_status)(char *, unsigned);
 static int (*nx_soc_status)(char *, unsigned);
 static int (*nx_bcl_status)(char *, unsigned);
 static int (*nx_supply_status)(char *, unsigned);
+static int (*nx_usb_rails_status)(char *, unsigned);
 static int (*nx_alarm_status)(char *, unsigned);
 static unsigned alarmReads;
 static int sampleAlarm(char *s,unsigned cap) {
@@ -215,6 +216,23 @@ static int run(struct registration reg, struct sysctl_req *req) {
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
+    assert(run(nxusbrails_sample,&write)==ENOTSUP);
+    nx_usb_rails_status=panel;
+    uid=501;
+    assert(run(nxusbrails_sample,&write)==EPERM && run(nxusbrails,&write)==EPERM);
+    uid=0;
+    value=2;
+    assert(run(nxusbrails_sample,&write)==EINVAL && !panelReads);
+    value=1; nx_hw_busy=1;
+    assert(run(nxusbrails_sample,&write)==EBUSY && run(nxusbrails,&read)==EBUSY);
+    nx_hw_busy=0;
+    assert(!run(nxusbrails_sample,&write) && !run(nxusbrails,&read) && !strcmp(output,"DSI0"));
+    assert(panelReads==1 && nx_hw_generation==0);
+    shortReport=-EBUSY;
+    assert(run(nxusbrails_sample,&write)==EBUSY && run(nxusbrails,&read)==ENOENT);
+    assert(panelReads==2 && !nx_hw_busy);
+    shortReport=panelReads=0;
     assert(run(nxacsync,&write)==ENOTSUP);
     nx_ac_sync=acSync;
     uid=501;

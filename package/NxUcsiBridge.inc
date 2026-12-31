@@ -11,7 +11,11 @@ static unsigned nxPortPending; // 0 empty, 1 GET, 5 minimal notifications then G
 // expired in our own queue before handing it to the GLINK query machine.
 // Do not infer this from an idle transport or the absence of a response.
 static bool nxPortUnsent;
-namespace { static bool nxStagedPmicReady(bool dequeue); }
+namespace {
+static bool nxStagedPmicReady(bool dequeue);
+static bool nxStagedPanReady(bool dequeue);
+static bool nxStagedYieldToPan(const nx_alt::Subscription::View &pan);
+}
 #endif
 // A short worker heartbeat after a first-round battery timeout permits
 // an explicit UCSI query only. Never infer a role for the PHY from it.
@@ -123,10 +127,11 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     // Acquire the published worker before reading its immutable mode.
     if (nx_battery_request(0) != 3) return -ENOTSUP;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    // Only the existing fixed PMIC GETs can share the staged worker.
-    // UCSI still owns its separate gate. PAN and SSC remain unavailable.
+    // UCSI still owns its separate gate. PAN additionally requires
+    // a successful UCSI transaction. SSC remains unavailable.
     const bool staged = nxStagedBoot();
-    if (staged && kind!=NxManual::Current && kind!=NxManual::Power) return -ENOTSUP;
+    if (staged && kind!=NxManual::Current && kind!=NxManual::Power &&
+        kind!=NxManual::Notifications) return -ENOTSUP;
 #endif
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
@@ -135,10 +140,12 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     int rc = 0;
     const bool input = kind == NxManual::Current;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (staged && !nxStagedPmicReady(false)) rc = -ENOTSUP;
+    if (staged && (kind==NxManual::Notifications ? !nxStagedPanReady(false) :
+                                                   !nxStagedPmicReady(false))) rc = -ENOTSUP;
     else
 #endif
-    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial || kind == NxManual::Power)) rc = -EBUSY;
+    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial || kind == NxManual::Power ||
+                     kind == NxManual::Current)) rc = -EBUSY;
     else if (kind == NxManual::Power) {
         const unsigned field=request;
         if (!NxPower::bit(field)) rc=-EINVAL;
@@ -321,11 +328,28 @@ static void nxPortService() {
     const bool timely = nxBatteryReading.phase == nx_battery::Sample::Complete &&
                         now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const uint64_t queuedAt = nxPortRequestedAt;
-    const bool take = nxPortPending && (timely ||
+    bool quiet = true;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    // GLINK may already have received a new port-0 event since the
+    // sysctl caller saw the previous, fully acknowledged notification.
+    // Only this worker may inspect the live subscription. Do not block
+    // maintenance of requests which were already submitted to the wire.
+    if (nxStagedBoot() && (nxPortPending || nxInputPending || nxPowerPending || nxPanPending)) {
+        const auto live = gNxBattery.panView();
+        quiet = live.state==nxPanView.state && live.state!=NxPan::Failed &&
+                live.state!=NxPan::Enabling && !live.error && !live.waiting &&
+                live.notices==live.confirmed && live.notices==nxPanView.notices;
+        if (!quiet) {
+            if (nxPortPending && nxStagedYieldToPan(live)) nxPortPending=0;
+            nxPanView=live;
+        }
+    }
+#endif
+    const bool take = quiet && nxPortPending && (timely ||
         (nxPortDiagnostic && gNxBattery.connectorOnly() && nxConnectorWindow(now) &&
          now>=nxPortRequestedAt && now-nxPortRequestedAt<1000));
     const bool enableNotifications = take && nxPortPending == nx_ucsi::Query::notifyRequest;
-    bool pmic = timely;
+    bool pmic = quiet && timely;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     if (pmic && (nxInputPending || nxPowerPending) && nxStagedBoot())
         pmic = nxStagedPmicReady(true);
@@ -333,7 +357,10 @@ static void nxPortService() {
     const bool takeInput = nxInputPending && pmic;
     const unsigned power = pmic ? nxPowerPending : 0;
     const unsigned expiredPower = pmic ? 0 : nxPowerPending;
-    const bool takePan = nxPanPending && timely;
+    bool takePan = nxPanPending && quiet && timely;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (takePan && nxStagedBoot()) takePan = nxStagedPanReady(true);
+#endif
     const bool takeSensors = nxSensorsPending && timely;
     const unsigned trial = timely ? nxTrialPending : 0;
     const bool newTrial = nxTrialPending != 0;
@@ -379,8 +406,14 @@ static void nxPortService() {
     nxPortPending = nxInputPending = nxPanPending = nxSensorsPending = false;
     IOLockUnlock(lock);
     gNxBattery.expireQueued(expiredPort,expiredInput,newTrial,expiredPower);
-    auto pan = gNxBattery.notifications(gGlink, takePan);
+    auto pan = gNxBattery.notifications(gGlink, takePan, queuedAt);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    bool late=false;
+    auto view = gNxBattery.connector(gGlink, take, queuedAt, enableNotifications,
+                                     nxStagedBoot() ? &late : nullptr);
+#else
     auto view = gNxBattery.connector(gGlink, take, queuedAt, enableNotifications);
+#endif
     auto input = gNxBattery.input(gGlink, takeInput);
     auto powerView = gNxBattery.power(gGlink,power);
     auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
@@ -389,6 +422,10 @@ static void nxPortService() {
     IOLockLock(lock);
     nxPortDiagnostic = gNxBattery.connectorOnly();
     nxPortVerifiedAt = now;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (late && take && !nxPortPending && !nxPortView.error && nxPortRequestedAt==queuedAt)
+        nxPortUnsent=true;
+#endif
     if (nxBatteryReading.phase == nx_battery::Sample::Stopped) {
         if (!nxPortDiagnostic) view = {};
         input = {}; alt = {}; pan = {}; sensors = {}; powerView = {};
@@ -473,6 +510,25 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
     *status = v.status;
     return true;
 }
+// Bracket the SPMI observation in WifiProbe with two immutable snapshots.
+// No callback into the GLINK worker, hardware reads or role change here.
+#if defined(NX729J_ADSP) && NX729J_ADSP
+extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
+                                 nx_ucsi::View *port, uint64_t *at) {
+    if (!alt || !pan || !port || !at) return false;
+    auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
+    if (!lock) return false;
+    IOLockLock(lock);
+    *at = nxBatteryClock();
+    *alt = nxAltReading;
+    *pan = nxPanView;
+    *port = nxPortView;
+    const bool stable = nxStagedBoot() && nxStagedPmicReady(false) &&
+                        !nxManualBusy(true) && port->fresh(*at);
+    IOLockUnlock(lock);
+    return stable;
+}
+#endif
 extern "C" int nx_ucsi_text(char *buf, size_t size) {
     bool pending, diagnostic;
     unsigned window;
