@@ -383,8 +383,8 @@ static void test_previous(void) {
 }
 
 static void test_stages(void) {
-    const struct registration *regs[] = {&nxpdc_enable, &nxadsp_start, &nxglink_start, &nxucsi_start};
-    int (**hooks[])(int) = {&nx_pdc_enable, &nx_adsp_start, &nx_glink_start, &nx_ucsi_start};
+    const struct registration *regs[] = {&nxpdc_enable, &nxglink_start, &nxucsi_start};
+    int (**hooks[])(int) = {&nx_pdc_enable, &nx_glink_start, &nx_ucsi_start};
     const int starts = command.starts;
     for (size_t i = 0; i < sizeof regs / sizeof regs[0]; ++i) {
         const struct registration *reg = regs[i];
@@ -420,12 +420,101 @@ static void test_stages(void) {
     }
 }
 
+static struct {
+    int state, queries, calls, mode, result;
+} adsp;
+static int start_adsp(int mode) {
+    if (!mode) { ++adsp.queries; return adsp.state; }
+    assert(!uid && adsp.state == 1 && (mode == 1 || mode == 2));
+    ++adsp.calls;
+    adsp.mode = mode;
+    if (!adsp.result) adsp.state = 2;
+    return adsp.result;
+}
+
+static void test_adsp(void) {
+    const int starts = command.starts, requests = ipcc.requests;
+    const int copies = command.copies;
+    int value = 2;
+    struct sysctl_req read = {0}, write = {.newptr = &value, .newlen = sizeof value};
+    assert(nxadsp_start.flags == (CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED));
+    assert(!strcmp(nxadsp_start.format, "I"));
+    uid = 0;
+    assert(run(&nxadsp_start, &read) == ENOTSUP && run(&nxadsp_start, &write) == ENOTSUP);
+    nx_adsp_start = start_adsp;
+    uid = 501;
+    for (value = 1; value <= 2; ++value) assert(run(&nxadsp_start, &write) == EPERM);
+    uid = 0;
+    value = 2;
+    const size_t sizes[] = {0, 1, sizeof value - 1, sizeof value + 1, (size_t)-1};
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; ++i) {
+        write.newlen = sizes[i];
+        assert(run(&nxadsp_start, &write) == EINVAL);
+    }
+    write.newlen = sizeof value;
+    assert(!adsp.queries && command.copies == copies);
+    for (int bad = -1; bad <= 5; bad += 6) {
+        adsp.state = bad;
+        assert(run(&nxadsp_start, &read) == EIO && run(&nxadsp_start, &write) == EIO);
+    }
+    assert(command.copies == copies);
+    for (adsp.state = 0; adsp.state <= 4; ++adsp.state) {
+        uid = 501;
+        assert(!run(&nxadsp_start, &read) && read.old_value == adsp.state);
+        uid = 0;
+        // In particular, reading the busy state (2) must never authorize mode 2.
+        write.copy_error = ENOMEM;
+        assert(run(&nxadsp_start, &write) == ENOMEM);
+        write.copy_error = 0;
+        write.copyin_error = EFAULT;
+        assert(run(&nxadsp_start, &write) == EFAULT);
+        write.copyin_error = 0;
+        if (!adsp.state) assert(run(&nxadsp_start, &write) == EBUSY);
+        if (adsp.state > 1) assert(run(&nxadsp_start, &write) == EALREADY);
+    }
+    adsp.state = 1;
+    const int invalid[] = {INT_MIN, -1, 0, 3, 4, INT_MAX};
+    for (size_t i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
+        value = invalid[i];
+        assert(run(&nxadsp_start, &write) == EINVAL);
+    }
+    assert(!adsp.calls);
+    // Exercise the other IRQ registrations with the ADSP hook present.
+    // Their armed state does not grant the ADSP-only command.
+    const struct registration *others[] = {
+        &nxipcc_claim, &nxpdc_parent, &nxpdc_pin, &nxpdc_spi, &nxpdc_enable, &nxglink_start, &nxucsi_start
+    };
+    nx_ipcc_claim = nx_pdc_parent = nx_pdc_pin = nx_pdc_spi = claim;
+    nx_pdc_enable = nx_glink_start = nx_ucsi_start = claim;
+    ipcc.state = 1;
+    value = 2;
+    for (size_t i = 0; i < sizeof others / sizeof *others; ++i)
+        assert(run(others[i], &write) == EINVAL && !adsp.calls);
+    const int queries = ipcc.queries;
+    for (int mode = 1; mode <= 2; ++mode) {
+        adsp.state = 1;
+        value = mode;
+        const int calls = adsp.calls;
+        adsp.result = -EBUSY;
+        assert(run(&nxadsp_start, &write) == EBUSY && adsp.calls == calls + 1);
+        assert(write.old_value == 1 && adsp.mode == mode);
+        adsp.result = 0;
+        assert(!run(&nxadsp_start, &write) && adsp.calls == calls + 2);
+        assert(write.old_value == 1 && adsp.mode == mode);
+        assert(!run(&nxadsp_start, &read) && read.old_value == 2);
+        for (value = 1; value <= 2; ++value)
+            assert(run(&nxadsp_start, &write) == EALREADY && adsp.calls == calls + 2);
+    }
+    assert(ipcc.requests == requests && ipcc.queries == queries && command.starts == starts);
+}
+
 int main(void) {
     test_start();
     test_ipcc();
     test_parent();
     test_spi();
     test_stages();
+    test_adsp();
     test_publish();
     test_previous();
     return 0;

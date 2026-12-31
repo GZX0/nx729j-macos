@@ -374,6 +374,62 @@ static void boardIo() {
             assert(!strcmp(check.l15bFirst.label(),n<3?keys[n]:"other") && check.l15bFirst.offset==delta);
         }
     }
+    const auto sameAddress=[&](const char *expected) {
+        check.inspect(db,sizeof db);
+        assert(check.check[key]==RailCheck::Alias && !(check.vrm&(1u<<key)));
+        char line[80];
+        assert(check.l15bFirst.describe(line,sizeof line,snprintf)==int(strlen(expected)));
+        assert(!strcmp(line,expected));
+    };
+    // The clock allowlist is limited to SM8550. A zero offset or equal
+    // metadata never grants access to the regulator.
+    put32(entry(5)+16,0x40020);
+    for (char n='0';n<='9';++n) {
+        char clock[8]="clka1";
+        clock[4]=n;
+        memcpy(db+entry(5),clock,sizeof clock);
+        check.inspect(db,sizeof db);
+        bool known=n!='0' && n!='5' && n!='9';
+        assert(!strcmp(check.l15bFirst.label(),known?clock:"other") && check.check[key]==RailCheck::Alias);
+    }
+    db[entry(5)+4]='1'; db[entry(5)+7]='x';
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/4:1/equal");
+    memcpy(db+entry(5),"private!",8);
+    reads=0;
+    assert(!nxAdspResources(inv,true) && !nxio_plan(&req));
+    assert(strstr(req.text,"vrm_check=005001 l15b_first=other@0 l15b_aux=4:1/4:1/equal\n"));
+    assert(!strstr(req.text,"private") && reads==kCmdDbSize/4);
+    const size_t stop=size_t(strstr(req.text," l15b_aux")-req.text);
+    assert(nx_io_plan_text(req.text,stop+10)==-EOVERFLOW && !req.text[0] && reads==kCmdDbSize/4);
+    put16(entry(5)+22,16*key);
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/4:1/shared");
+    put16(entry(5)+22,16*5);
+    db[base+16*5+3]=1;
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/4:1/diff");
+    db[base+16*5+3]=0;
+    db[base+16*5]=0xae;
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/4:e/diff");
+    db[base+16*5]=1;
+    put16(entry(5)+20,0);
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/0:-/opaque");
+    put16(entry(5)+20,9);
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/9:1/diff");
+    put16(entry(key)+20,9);
+    sameAddress(" l15b_first=other@0 l15b_aux=9:1/9:1/opaque");
+    put16(entry(key)+20,4);
+    put16(entry(5)+20,0xffff); put16(entry(5)+22,0xffff);
+    sameAddress(" l15b_first=other@0 l15b_aux=na");
+    put16(entry(5)+20,4); put16(entry(5)+22,16*5);
+    // Same table, peer before target. An ambiguous target suppresses
+    // the comparison even though the first peer still blocks L15B.
+    uint8_t before[24];
+    memcpy(before,db+entry(1),sizeof before);
+    memcpy(db+entry(1),db+entry(5),sizeof before);
+    sameAddress(" l15b_first=other@0 l15b_aux=4:1/4:1/equal");
+    memcpy(db+entry(5),db+entry(key),sizeof before);
+    sameAddress(" l15b_first=other@0 l15b_aux=na");
+    memcpy(db+entry(1),before,sizeof before);
+    put16(entry(5)+22,16*5);
     memset(db+entry(5),0,8); memcpy(db+entry(5),rails[5],6);
     db[entry(5)+7]=1; put32(entry(5)+16,0x40024);
     check.inspect(db,sizeof db);

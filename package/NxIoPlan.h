@@ -34,18 +34,74 @@ struct RailPeer {
     unsigned offset=0;
     char name[7]{};
     bool cross=false;
+    struct Aux {
+        uint16_t bytes=0;
+        char kind='-';
+    } target{}, alias{};
+    enum class Match : uint8_t { Unavailable, Opaque, Shared, Equal, Different };
+    Match match=Match::Unavailable;
     void capture(const uint8_t *key,unsigned slave,uint32_t address) {
         *this={};
         offset=address&15u;
         cross=slave!=nx_wcn::Vrm || address>>16!=nx_wcn::Vrm;
+        // Linux v6.18 clk-rpmh.c: sm8550_rpmh_clocks selects exactly
+        // these seven clka names on the VRM slave. Require zero padding.
+        const bool clock=key[0]=='c' && key[1]=='l' && key[2]=='k' && key[3]=='a' &&
+                         ((key[4]>='1' && key[4]<='4') || (key[4]>='6' && key[4]<='8')) &&
+                         !key[5] && !key[6] && !key[7];
         const bool regulator=(key[0]=='l' && key[1]=='d' && key[2]=='o') ||
                              (key[0]=='s' && key[1]=='m' && key[2]=='p') ||
                              (key[0]=='b' && key[1]=='o' && key[2]=='b');
-        if (cross || !regulator || key[3]<'a' || key[3]>'z' || key[4]<'1' || key[4]>'9' ||
-            (key[5] && (key[5]<'0' || key[5]>'9')) || key[6] || key[7]) return;
+        const bool rail=regulator && key[3]>='a' && key[3]<='z' && key[4]>='1' && key[4]<='9' &&
+                        (!key[5] || (key[5]>='0' && key[5]<='9')) && !key[6] && !key[7];
+        if (cross || (!clock && !rail)) return;
         for (unsigned i=0;i<6;++i) name[i]=char(key[i]);
     }
+    // Only compare zero-offset peers in the same VRM directory. Search
+    // the copy again because the peer may appear before ldob15. A failed
+    // comparison never changes the original Alias rejection.
+    void compare(const uint8_t *db,size_t bytes,const uint8_t *slave,const uint8_t *peer) {
+        using nx_wcn::word;
+        if (cross || offset) return;
+        const unsigned start=144u+word(slave+2),count=word(slave+6),base=144u+word(slave+4);
+        if (start>bytes || count>(bytes-start)/24 || base<start+count*24) return;
+        const uint8_t *found=nullptr;
+        for (unsigned i=0;i<count;++i) {
+            const auto *e=db+start+24*i;
+            constexpr char key[8]="ldob15";
+            unsigned n=0;
+            while (n<8 && e[n]==uint8_t(key[n])) ++n;
+            if (n!=8) continue;
+            if (found || word(e+16)!=word(peer+16) || word(e+18)!=word(peer+18)) return;
+            found=e;
+        }
+        if (!found) return;
+        const auto aux=[&](const uint8_t *e,Aux &out) -> const uint8_t * {
+            const unsigned at=base+word(e+22);
+            out.bytes=word(e+20);
+            if (at>bytes || out.bytes>bytes-at) return nullptr;
+            if (out.bytes>=4) out.kind="0123456789abcdef"[db[at]&15u];
+            return db+at;
+        };
+        const auto *a=aux(found,target),*b=aux(peer,alias);
+        if (!a || !b) return;
+        match=Match::Opaque;
+        if (target.bytes<4 || alias.bytes<4) return;
+        if (target.bytes!=alias.bytes) {match=Match::Different;return;}
+        if (a==b) {match=Match::Shared;return;}
+        if (target.bytes>8) return;
+        match=Match::Equal;
+        for (unsigned i=0;i<target.bytes;++i) if (a[i]!=b[i]) {match=Match::Different;break;}
+    }
     const char *label() const { return cross ? "cross" : name[0] ? name : "other"; }
+    template<class Print> int describe(char *buf,size_t size,Print print) const {
+        if (cross || offset) return print(buf,size," l15b_first=%s@%x",label(),offset);
+        if (match==Match::Unavailable) return print(buf,size," l15b_first=%s@0 l15b_aux=na",label());
+        const char *relation=match==Match::Shared ? "shared" : match==Match::Equal ? "equal" :
+                             match==Match::Different ? "diff" : "opaque";
+        return print(buf,size," l15b_first=%s@0 l15b_aux=%u:%c/%u:%c/%s",label(),
+                     unsigned(target.bytes),target.kind,unsigned(alias.bytes),alias.kind,relation);
+    }
 };
 struct Record {
     const uint8_t *data=nullptr;
@@ -86,7 +142,10 @@ struct Record {
                 }
                 if (!same && ((addr^r.address)&mask)) continue;
                 if (!same) {
-                    if (peer && type==nx_wcn::Vrm) peer->capture(e,word(slave),addr);
+                    if (peer && type==nx_wcn::Vrm) {
+                        peer->capture(e,word(slave),addr);
+                        peer->compare(db,bytes,slave,e);
+                    }
                     return reject(RailCheck::Alias);
                 }
                 if (one.data || addr!=r.address) return reject(RailCheck::Duplicate);

@@ -31,6 +31,7 @@ typedef struct {
     int state;
     void (*kick)(void *context);
     void *context;
+    uint32_t posted_bytes; /* last send's pre-kick readback, not an acknowledgement */
 } QcomQmp;
 
 void qcom_qmp_init(QcomQmp *q, volatile uint32_t *ram, uint32_t ram_bytes, void (*kick)(void *), void *context);

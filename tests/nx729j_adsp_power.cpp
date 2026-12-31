@@ -60,6 +60,8 @@ int32_t native_adsp_stats[16];
 unsigned writes, clears, enables, ipccError, rscError, attaches, kicks, waits;
 unsigned masked, ipccId, ipccClears, shutdowns, pasError, stopped[2], releases, smemReads;
 unsigned ipccCfg, cfgReads, cfgFlipAt, recvReads, queued;
+static unsigned cfgDriftAt;
+static void (*duringConfig)(), (*afterGate)();
 unsigned cfgWrites, cfgFailure;
 #if NX729J_ADSP
 static unsigned installed, unmasked, rearms, delayedReads, delays, triggers;
@@ -94,6 +96,7 @@ uint32_t rd(const Window &w, uint64_t at) {
     if (&w == &gIpcc) {
         if (at == QCOM_IPCC_CONFIG) {
             if (++cfgReads == cfgFlipAt) ipccCfg ^= 1;
+            if (duringConfig && cfgReads == cfgDriftAt) duringConfig();
             return ipccCfg;
         }
         assert(at == QCOM_IPCC_RECV_ID);
@@ -188,15 +191,17 @@ void unmap(Window &w) {
     (void)w;
 #endif
 }
-static char gateLog[192], ipccLog[192], exitLog[192], receiptLog[192], routeLog[192];
+static char gateLog[192], ipccLog[192], exitLog[192], receiptLog[192], routeLog[192], loadLog[192];
 void IOLog(const char *fmt, ...) {
     char *row = strstr(fmt, "NXADSP gate ") ? gateLog : strstr(fmt, "NXADSP ipcc ") ? ipccLog :
-                strstr(fmt, "NXADSP receipt ") ? receiptLog : strstr(fmt, "NXADSP route ") ? routeLog : exitLog;
+                strstr(fmt, "NXADSP receipt ") ? receiptLog : strstr(fmt, "NXADSP route ") ? routeLog :
+                strstr(fmt, "NXADSP load ") ? loadLog : exitLog;
     va_list ap;
     va_start(ap, fmt);
     const int n = vsnprintf(row, sizeof gateLog, fmt, ap);
     va_end(ap);
     assert(n > 0 && n < int(sizeof gateLog));
+    if (row==gateLog && afterGate) afterGate();
 }
 bool scmOk(bool success) { return success; }
 bool scm(unsigned command, unsigned args, unsigned pas, unsigned b, unsigned c) {
@@ -239,8 +244,14 @@ auto armcpu_spi_mask = maskSpi;
 unsigned blockedIrq, badAttach, badFlags;
 static unsigned routeErrorId, routeErrorBits, wdogError;
 static unsigned irqReads, changeAt, invalidAt, routeAt;
+static void (*onRescan)();
 static bool attachEdge;
 int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
+    if (onRescan) {
+        auto event = onRescan;
+        onRescan = nullptr;
+        event();
+    }
     const unsigned bit = id == 37 ? 1u : id == 261 ? 2u : 4u;
     *flags = installed & bit ? ((id == 518 ? 0x71u : 0x61u) | ((unmasked & bit) ? 2u : 0u)) :
              id == blockedIrq ? 0x22u : 0x20u;
@@ -253,6 +264,8 @@ int armcpu_nx_adsp_irq(uint32_t id, uint32_t *flags, uint64_t *route) {
 static unsigned enableFail;
 static void (*callbacks[3])(void *);
 static unsigned transfers, transferFault, maskedFlags;
+extern uint32_t nxIpccAcks, nxIpccAopAcks, nxIpccEmpty;
+extern bool nxVoteInFlight;
 int armcpu_nx_ipcc_receipt(void (*cb)(void *), int (*action)(void *, bool), void *ctx, uint32_t (*detail)[5]) {
     assert(cb == callbacks[1] && installed == 7 && unmasked == 7 && waits == 6);
     assert(routeErrorId == 261 && routeErrorBits == 4 && ++transfers == 1);
@@ -271,8 +284,14 @@ int armcpu_nx_ipcc_receipt(void (*cb)(void *), int (*action)(void *, bool), void
                     dist->disturb(4);
                     if (transferFault==12) ipccId=0x30002;
                 } else if (!rc) {
-                    assert(ipccClears==1 && ipccId==QCOM_IPCC_NONE);
-                    IpccCall::pending() &= ~0x20u;
+                    assert(ipccId==QCOM_IPCC_NONE);
+                    if (ipccClears) {
+                        assert(ipccClears==1);
+                        IpccCall::pending() &= ~0x20u;
+                    } else {
+                        // No ACK may be modelled on an empty receipt.
+                        assert(recvReads==2 && !(IpccCall::pending() & 0x20u));
+                    }
                     dist->disturb(2);
                 }
                 return rc;
@@ -308,12 +327,22 @@ int armcpu_nx_ipcc_receipt(void (*cb)(void *), int (*action)(void *, bool), void
     if (transferFault == 17) { trace[1] = 3; return -4; }
     if (transferFault == 18) return action(ctx, false) ? -5 : 0;
     if (transferFault == 19) ++native_adsp_stats[2];
+    if (transferFault == 20) ipccId = 0; // an AOP notification after a NONE read
+    if (transferFault == 21) ++nxIpccEmpty;
+    if (transferFault == 22) nxVoteInFlight = true;
     if (action(ctx, true)) { trace[1] = 7; return -5; }
     assert(ipccId == QCOM_IPCC_NONE);
     if (transferFault == 8) return -6;
     unmasked |= 2;
     if (transferFault != 9) routeErrorBits = 0;
     if (transferFault == 10) levelWord ^= 1;
+    if (transferFault == 23) onRescan=[] { ++native_adsp_stats[2]; };
+    if (transferFault == 24) onRescan=[] { ++nxIpccAcks; ++nxIpccAopAcks; };
+    if (transferFault == 25) onRescan=[] { mailbox[16]=QCOM_QMP_MESSAGE; };
+    if (transferFault == 26) onRescan=[] { ++nxIpccEmpty; };
+    if (transferFault == 27) onRescan=[] { ipccCfg |= 1; };
+    if (transferFault == 28) invalidAt=irqReads+5; // second full scan, IPCC
+    if (transferFault == 29) routeAt=irqReads+5;
     trace[0] = 5;
     trace[3] = 0x63;
     return 0;
@@ -362,7 +391,14 @@ int attach(uint32_t spi, bool edge, void (*callback)(void *), void *, uint32_t *
 auto armcpu_spi_attach = attach;
 constexpr int kIOReturnNotReady = -10, kMillisecondScale = 1000000;
 static void (*duringWait)();
+static void (*lateDelivery)();
+static unsigned settledWaits;
 void IOSleep(unsigned ms) {
+    if (waits==6 && ms==2) {
+        assert(++settledWaits==1);
+        if (lateDelivery) lateDelivery();
+        return;
+    }
     assert(waits < 6 && ms == (1u << waits) && duringWait);
     ++waits;
     duringWait();
@@ -425,9 +461,14 @@ void reset() {
     masked = ipccClears = shutdowns = pasError = releases = smemReads = 0;
     lateCallback = nullptr;
     duringWait = nullptr;
+    lateDelivery=nullptr;
+    settledWaits=0;
+    loadLog[0]=0;
     gateLog[0] = ipccLog[0] = exitLog[0] = receiptLog[0] = routeLog[0] = 0;
     ipccId = QCOM_IPCC_NONE;
     ipccCfg = cfgReads = cfgFlipAt = recvReads = queued = 0;
+    cfgDriftAt=0;
+    duringConfig=afterGate=nullptr;
     cfgWrites = cfgFailure = 0;
     nxCompleted = 0;
     failWrite = badReg = 0;
@@ -453,6 +494,7 @@ void reset() {
     nxIpccTrial = 0;
     nxStagedState=0;
     nxStagedClaim=false;
+    nxAdaptiveClaim=false;
     assert(!spiWindow);
     levelWord=0xffffffbf;
     nxIpccTrialMode = UINT32_MAX;
@@ -471,6 +513,9 @@ void reset() {
     irqReads = changeAt = invalidAt = routeAt = 0;
     nxIpccPhase = nxIpccAcks = 0;
     nxIpccAopAcks = nxIpccEmpty = transfers = transferFault = 0;
+    nxLoadAopBase = UINT32_MAX;
+    nxReceiptPublished=0;
+    onRescan = nullptr;
     maskedFlags = 0x65;
     nxIpccFault = 0;
     pdcMaps = pdcFail = pdcChange = 0;
@@ -725,7 +770,13 @@ void finalIrqs() {
     assert(nxBlockedSpi == 37 && masked == 3 && !recvReads && !ipccClears);
 }
 void pendingAop() {
-    const auto prepare = [] {
+    char snapshot[192];
+    reset();
+    assert(nxLoadSummary(snapshot,sizeof snapshot)>0 && !strcmp(snapshot,"load v=2 mode=0 receipt=none"));
+    assert(nxLoadSummary(nullptr,0)==-EINVAL && !recvReads && !cfgReads);
+    nxReceiptPublished=1;
+    assert(nxLoadSummary(snapshot,sizeof snapshot)==-EBUSY && !snapshot[0]);
+    const auto prepare = [](bool load = false) {
         reset();
         pdcVersion = 0x30000;
         pdcConfig = 6;
@@ -737,7 +788,18 @@ void pendingAop() {
         nxStagedClaim = true;
         nxIpccTrial = 2;
         nxCompleted = native_adsp_stats[0] = StLoaded;
-        for (unsigned i=0; i<3; ++i) { ipccId=0; ipccIrq(nullptr); }
+        for (unsigned i=0; i<3; ++i) {
+            if (load && i==2) {
+                ack=true;
+                assert(!sendLoadState() && nxLoadAopBase==2 && waits==1 && kicks==1 && !mailbox[16]);
+                assert(!strcmp(reinterpret_cast<char *>(mailbox+17),
+                               "{class: image, res: load_state, name: adsp, val: on}"));
+                waits=kicks=0;
+                ack=false;
+            }
+            ipccId=0;
+            ipccIrq(nullptr);
+        }
         assert(nxIpccAopAcks==3 && nxIpccAcks==3 && native_adsp_stats[2]==3);
         ipccId=0;
         recvReads=ipccClears=0;
@@ -749,6 +811,7 @@ void pendingAop() {
     assert(nxFinalIrqs() && transfers==1 && ipccClears==1 && recvReads==3);
     assert(!writes && !kicks && !shutdowns && !masked && unmasked==7);
     assert(strstr(receiptLog,"rc=0 irq=3/3 empty=0 aop=4 id=ffffffff wrote=1"));
+    assert(nxLoadSummary(snapshot,sizeof snapshot)>0 && strstr(snapshot,"gate=pass post=63 delta=0"));
     assert(strstr(routeLog,"phase=5 why=0 line=261 flags=63 masked=65 reads=3"));
     assert(strstr(gateLog,"first=2 id=0 flags=63/67/73 waits=6 last=0 id=0 flags=63/63/73 ack=3/4"));
     prepare();
@@ -756,8 +819,7 @@ void pendingAop() {
     assert(nxFinalIrqs() && transfers==1 && ipccClears==1 && recvReads==3);
     assert(strstr(routeLog,"phase=5 why=0 line=261 flags=63 masked=61 reads=3"));
     assert(nxIpccAcks==4 && nxIpccAopAcks==4 && unmasked==7 && !writes && !kicks && !shutdowns);
-    // A stable deasserted sample has no authority without the same
-    // known ID on both sides of the ArmCpu recheck.
+    // A deasserted sample and NONE alone lack a completed transaction.
     for (unsigned n=0; n<6; ++n) {
         prepare();
         maskedFlags=0x61;
@@ -769,10 +831,146 @@ void pendingAop() {
         if (n==5) ++native_adsp_stats[2];
         assert(!nxFinalIrqs() && recvReads==unsigned(n<4) && !ipccClears && nxIpccAcks==3);
         assert(unmasked==5 && !writes && !kicks && !shutdowns);
-        if (!n) assert(strstr(routeLog,"masked=61 reads=1"));
+        if (!n) assert(strstr(routeLog,"masked=61 reads=1") && strstr(receiptLog,"rc=-17 "));
     }
     constexpr unsigned samples[]={0x61u, 0x65u};
+    // Replay 7736e9d: three interrupts, three AOP ACKs, live 67,
+    // disabled 61 and a confirmed empty mailbox. No fourth ACK.
+    auto drained = [&] {
+        prepare(true);
+        ipccId=QCOM_IPCC_NONE;
+        maskedFlags=0x61;
+    };
+    drained();
+    assert(nxFinalIrqs() && transfers==1 && waits==6 && unmasked==7 && !masked);
+    assert(!ipccClears && recvReads==2 && nxIpccAcks==3 && nxIpccAopAcks==3);
+    assert(!writes && !kicks && !shutdowns && !nxIpccEmpty && native_adsp_stats[2]==3);
+    assert(strstr(routeLog,"phase=5 why=0 line=261 flags=63 masked=61 reads=2"));
+    assert(strstr(receiptLog,"rc=0 irq=3/3 empty=0 aop=3 id=ffffffff wrote=0"));
+    assert(strstr(gateLog,"flags=63/63/73 ack=3/3"));
+    assert(strstr(loadLog,"mode=1 base=2 posted=1 completed=1"));
+    const unsigned lastConfig=cfgReads;
+    drained();
+    NxAopReceipt stale{3,3};
+    assert(nxCheckFinalIrqs(stale));
+    ipccIrq(nullptr);
+    assert(!nxFinishReceipt(stale,true) && !ipccClears);
+    assert(nxLoadSummary(snapshot,sizeof snapshot)>0 && strstr(snapshot,"empty=0 gate=stop post=63 delta=5"));
+    assert(!nxFinishReceipt(stale,true));
+    for (unsigned n=0; n<5; ++n) {
+        drained();
+        if (n==0) afterGate=[] { ipccId=0; ipccIrq(nullptr); };
+        if (n==1) afterGate=[] { ipccIrq(nullptr); };
+        if (n==2) afterGate=[] { nxBlockSpi(kSpiRsc); };
+        cfgDriftAt=lastConfig;
+        if (n==3) duringConfig=[] { ++nxIpccEmpty; };
+        if (n==4) duringConfig=[] { ++nxIpccAopAcks; };
+        assert(!nxFinalIrqs() && transfers==1 && waits==6 && !writes && !kicks && !shutdowns);
+        assert(nxLoadSummary(snapshot,sizeof snapshot)>0 && strstr(snapshot,"empty=0 gate=stop post=63"));
+        if (n==1) assert(strstr(snapshot,"delta=5"));
+        assert(strstr(receiptLog,"wrote=0") && ipccClears==unsigned(n==0));
+        if (n>=3) assert(cfgReads==lastConfig);
+    }
+    constexpr unsigned drainFaults[]={1,2,3,4,5,6,8,9,10,11,12,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29};
+    for (unsigned n : drainFaults) {
+        drained();
+        transferFault=n;
+        assert(!nxFinalIrqs() && transfers==1 && waits==6 && !ipccClears && recvReads<=2);
+        assert(!kicks && !writes && !shutdowns);
+        if (n==20) assert(ipccId==0 && recvReads==2 && nxIpccAcks==3);
+        if (n>=23) assert(!onRescan && recvReads==2);
+    }
+    for (unsigned n=0; n<6; ++n) {
+        drained();
+        if (n==0) maskedFlags=0x65;
+        if (n==1) nxLoadAopBase=3;
+        if (n==2) nxLoadAopBase=4;
+        if (n==3) {ack=true; assert(!sendLoadState(false));}
+        if (n==4) {ack=false; assert(sendLoadState()==-60); mailbox[16]=0; gQmp.state=QcomQmpOpen;}
+        if (n==5) {mailbox[16]=1; assert(sendLoadState()==QcomQmpBusy); mailbox[16]=0;}
+        if (n>=3) assert(nxLoadAopBase==UINT32_MAX);
+        waits=kicks=0;
+        assert(!nxFinalIrqs() && !ipccClears && recvReads==1 && unmasked==5 && nxIpccAcks==3);
+        assert(strstr(receiptLog,!n ? "rc=-5 " : n<3 ? "rc=-16 " : "rc=-17 "));
+    }
 #ifdef NX_IPCC_PAIR
+    // The polled path is an explicit choice within the same binary.
+    // All IRQs here predate the request. Only an observed full post
+    // followed by a real QMP completion and two NONEs can qualify.
+    for (unsigned n=0; n<15; ++n) {
+        GicModel::IpccCall gic;
+        prepare();
+        ack=true;
+        nxAdaptiveClaim=n!=1;
+        assert(!sendLoadState() && nxLoadAopBase==3 && gQmp.posted_bytes==QCOM_QMP_MESSAGE);
+        assert(!mailbox[16] && waits==1 && kicks==1);
+        waits=kicks=0;
+        ipccId=QCOM_IPCC_NONE;
+        gic.setup();
+        gic.hide=n!=2;
+        dist=&gic;
+        if (n==3) gQmp.posted_bytes=0;
+        if (n==4) gQmp.posted_bytes=QCOM_QMP_MESSAGE-1;
+        if (n==5) ++nxIpccEmpty;
+        if (n==6) ++nxLoadAopBase;
+        if (n==7) mailbox[16]=1;
+        if (n==8) { gic.phase=3; gic.fault=8; }
+        if (n==9) transferFault=12;
+        if (n==10) lateDelivery=[] { ipccIrq(nullptr); };
+        if (n==11) lateDelivery=[] { ipccId=0; ipccIrq(nullptr); };
+        if (n==12) lateDelivery=[] { routeErrorBits=4; };
+        if (n==13) lateDelivery=[] { mailbox[16]=QCOM_QMP_MESSAGE; };
+        if (n==14) lateDelivery=[] { nxWatchdogIrq(nullptr); };
+        assert(nxFinalIrqs()==(n==0) && waits==6 && !writes && !kicks && !shutdowns);
+        assert(ipccClears==unsigned(n==11) && transfers==unsigned(n!=7));
+        assert(settledWaits==unsigned(n==0 || n>=10));
+        if (!n) {
+            assert(nxIpccAopAcks==3 && nxIpccAcks==3 && recvReads==2);
+            assert(strstr(loadLog,"mode=2 base=3 posted=1 completed=1"));
+            assert(strstr(receiptLog,"rc=0 irq=3/3 empty=0 aop=3 id=ffffffff wrote=0"));
+            const auto reads=cfgReads;
+            const int size=nxLoadSummary(snapshot,sizeof snapshot);
+            assert(size>0 && !strcmp(snapshot,"load v=2 mode=2 receipt=0 phase=5 why=0 line=261 flags=63"
+                                    " masked=61 reads=2 wrote=0 base=3 posted=1 irq=3 aop=3 empty=0"
+                                    " gate=pass post=63 delta=0"));
+            assert(nxLoadSummary(snapshot,size)==-EOVERFLOW && !snapshot[0]);
+            assert(nxLoadSummary(snapshot,size+1)==size && cfgReads==reads && recvReads==2);
+            assert(!ipccClears && !writes && !kicks);
+        }
+        if (n==1 || n==6) assert(strstr(receiptLog,"rc=-16 "));
+        if (n==3 || n==4) assert(strstr(receiptLog,"rc=-18 "));
+        if (n==8) assert(!GicModel::IpccCall::enabled());
+        if (n>=10) {
+            assert(nxLoadSummary(snapshot,sizeof snapshot)>0 && strstr(snapshot,"receipt=0 ") &&
+                   strstr(snapshot,"empty=0 gate=stop "));
+            if (n==10) assert(strstr(snapshot,"delta=5"));
+            if (n==11) assert(strstr(snapshot,"delta=3"));
+            if (n==12) assert(strstr(snapshot,"post=67 delta=0"));
+        }
+        dist=nullptr;
+    }
+    // Use the actual ArmCpu transfer with its lock and mocked GIC.
+    for (unsigned n=0; n<8; ++n) {
+        GicModel::IpccCall gic;
+        drained();
+        gic.setup();
+        dist=&gic;
+        gic.hide=n!=1;
+        gic.rwp=5;
+        if (n==2) { gic.phase=4; gic.fault=8; }  // pending during confirmation
+        if (n==3) { gic.phase=4; gic.fault=16; } // racing dispatch
+        if (n==4) { gic.phase=2; gic.fault=8; }  // reassert before unmask
+        if (n==5) { gic.phase=3; gic.fault=8; }  // reassert after unmask
+        if (n==6) transferFault=12;               // unexpected LPASS event
+        if (n==7) { gic.phase=3; gic.fault=31; } // affinity drift
+        assert(nxFinalIrqs()==(n==0) && transfers==1 && waits==6);
+        assert(!ipccClears && nxIpccAcks==3 && nxIpccAopAcks==3 && !writes && !kicks && !shutdowns);
+        assert(recvReads==((n>=1 && n<=3) ? 1u : 2u));
+        assert(unmasked==(n ? 5u : 7u));
+        if (!n) assert(strstr(gateLog,"flags=63/63/73 ack=3/3"));
+        if (n==5) assert(strstr(routeLog,"phase=5 why=3 line=261 flags=67 masked=61 reads=2"));
+        dist=nullptr;
+    }
     // Pre-mask 63/67/73, three AOP deliveries, inactive 261. Model both
     // possible disabled levels. A stable level alone cannot pass the gate.
     for (unsigned route : samples) {
@@ -878,6 +1076,8 @@ void pendingAop() {
         if (n==18) nxIpccTrial=0;
         if (n==19) duringWait=[] { if (waits==2) routeErrorBits=8; else routeErrorBits=4; };
         assert(!nxFinalIrqs() && waits==6 && transfers==unsigned(n<3) && !writes && !ipccClears && !kicks);
+        if (n==9) assert(nxLoadSummary(snapshot,sizeof snapshot)>0 &&
+                        strstr(snapshot,"irq=3 aop=2 empty=0 gate=stop post=0 delta=0"));
         assert(recvReads==unsigned(n<3));
     }
     // Never write load_state to an old, truncated or unacknowledged

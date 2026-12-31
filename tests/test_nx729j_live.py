@@ -653,6 +653,28 @@ class HardwareReports(unittest.TestCase):
     def test_adsp_cache_only_over_ssh(self):
         self.check_cache("adsp", "/usr/sbin/sysctl -n kern.nxadsp", self.irq + self.drv2)
 
+    def test_adsp_load_cache_only_over_ssh(self):
+        polled = (b"load v=2 mode=2 receipt=0 phase=5 why=0 line=261 flags=63 masked=61"
+                  b" reads=2 wrote=0 base=3 posted=1 irq=3 aop=3 empty=0 gate=pass post=63 delta=0")
+        for good in (b"load v=2 mode=0 receipt=none", polled,
+                     polled.replace(b"mode=2", b"mode=1").replace(b"base=3", b"base=2"),
+                     polled.replace(b"2 wrote=0", b"3 wrote=1").replace(b"masked=61", b"masked=65"),
+                     polled.replace(b"gate=pass post=63 delta=0", b"gate=stop post=63 delta=5"),
+                     polled.replace(b"gate=pass post=63", b"gate=stop post=67"),
+                     polled.replace(b"receipt=0", b"receipt=-18").replace(b"posted=1", b"posted=0")
+                           .replace(b"gate=pass", b"gate=stop")):
+            self.check_cache("adsp-load", "/usr/sbin/sysctl -n kern.nxload", good)
+        for bad in (polled + b" private", polled + b"\n" + polled,
+                    *(polled.replace(a, b) for a, b in (
+                        (b"mode=2", b"mode=1"), (b"masked=61", b"masked=65"), (b"posted=1", b"posted=0"),
+                        (b"reads=2", b"reads=1"), (b"wrote=0", b"wrote=1"), (b"flags=63", b"flags=67"),
+                        (b"empty=0", b"empty=1"), (b"base=3", b"base=4"), (b"irq=3", b"irq=4"),
+                        (b"delta=0", b"delta=8"), (b"delta=0", b"delta=5"),
+                        (b"post=63", b"post=67"), (b"receipt=0", b"receipt=-5"),
+                        (b"base=3", b"base=4294967296"), (b"line=261", b"line=518")))):
+            with self.assertRaisesRegex(ValueError, "Unexpected ADSP load"):
+                live["hardware_report"](bad, "adsp-load")
+
     def test_ipcc_standalone_cache_only(self):
         self.assertNotIn("nxipcc_claim", live["HARDWARE_QUERIES"]["snapshot"])
         for state, name in enumerate(("idle", "claiming", "reserved_masked", "quarantined")):
@@ -821,7 +843,7 @@ class HardwareReports(unittest.TestCase):
     def test_io_plan_l15b_peer_stays_blocked(self):
         prefix = (b"io=preview vrm=3b bcm=38 xo=1 mx=7 cx=5 mmcx=1/1/3/4 "
                   b"baseline=unknown applied=0 vrm_check=005000 l15b_first=")
-        for peer in (b"smpg6@4", b"bobb1@8", b"ldob10@0", b"other@c", b"cross@f"):
+        for peer in (b"smpg6@4", b"bobb1@8", b"ldob10@0", b"other@c", b"cross@f", b"other@0"):
             raw = prefix + peer
             self.assertEqual(live["hardware_report"](raw+b"\n","io-plan"), raw.decode() +
                              "\nrail_checks L15B=alias (metadata only, power unknown)")
@@ -834,6 +856,40 @@ class HardwareReports(unittest.TestCase):
                 prefix.replace(b" vrm_check=005000",b"")+b"other@4"]:
             with self.assertRaisesRegex(ValueError, "withheld"):
                 live["hardware_report"](value,"io-plan")
+
+    def test_io_plan_zero_offset_metadata(self):
+        prefix = (b"io=preview vrm=3b bcm=38 xo=1 mx=7 cx=5 mmcx=1/1/3/4 "
+                  b"baseline=unknown applied=0 vrm_check=005000 l15b_first=")
+        for value in (b"na", b"4:1/4:1/equal", b"4:1/4:1/shared", b"4:1/4:1/diff",
+                      b"4:1/4:e/diff", b"4:1/8:1/diff", b"8:a/8:a/equal",
+                      b"4:1/0:-/opaque", b"3:-/1:-/opaque", b"9:1/9:1/opaque",
+                      b"65535:f/65535:f/shared"):
+            for label in (b"other", b"clka1", b"clka4", b"clka6", b"clka8"):
+                raw = prefix + label + b"@0 l15b_aux=" + value
+                self.assertEqual(live["hardware_report"](raw, "io-plan"), raw.decode() +
+                                 "\nrail_checks L15B=alias (metadata only, power unknown)")
+        good = b"other@0 l15b_aux=4:1/4:1/equal"
+        # Upper bound with every numeric slot at its widest, even for
+        # fixed-mask links. Leave space for SYSCTL_OUT's terminating NUL.
+        longest = (prefix.replace(b"38", b"7f").replace(b"mx=7 cx=5", b"mx=15 cx=15")
+                   .replace(b"1/1/3/4", b"15/15/15/15") +
+                   b"ldob10@0 l15b_aux=65535:f/65535:f/shared\n")
+        links = (b"SN2", b"SN0", b"SH1", b"SH0", b"MC0", b"ACV", b"CN0")
+        self.assertLess(len(longest + b" ".join(link + b"@255=16383/16383,16383/16383"
+                                                for link in links)), 384)
+        fixed = {b"SH1": b"0/1,0/1", b"ACV": b"0/8,0/8", b"CN0": b"1/1,1/1"}
+        full = longest + b" ".join(link + b"@255=" + fixed.get(link, b"16383/16383,16383/16383")
+                                   for link in links)
+        self.assertIn("L15B=alias", live["hardware_report"](full, "io-plan"))
+        bad = [good.replace(b"other@0", name) for name in
+               (b"clka0@0", b"clka5@0", b"clka9@0", b"other@4", b"cross@0", b"private@0")]
+        bad += [b"other@0 l15b_aux=" + value for value in
+                (b"4:1/4:2/equal", b"8:1/4:1/shared", b"4:1/4:f/shared", b"0:-/4:1/diff",
+                 b"3:3/3:3/equal", b"4:1/4:-/opaque", b"04:1/4:1/equal", b"4:1/4:1/opaque",
+                 b"65536:a/4:1/diff", b"9:1/9:1/equal", b"9:1/9:1/diff", b"private", b"na extra")]
+        for peer in bad:
+            with self.assertRaisesRegex(ValueError, "withheld"):
+                live["hardware_report"](prefix + peer, "io-plan")
 
     def test_online_stage_queries(self):
         for name, good in (("pdc-enable", "uncertain"), ("adsp-start", "smp2p_ready"),
@@ -1265,6 +1321,18 @@ class HardwareReports(unittest.TestCase):
                               (b" applied", b" mon_ma=0 applied"), (b"applied=0", b"applied=1")):
             with self.assertRaisesRegex(ValueError, "Unexpected BCL"):
                 live["hardware_report"](row.replace(before, after), "bcl")
+
+    def test_bcl_enabled_bit_is_only_valid_on_observed_board(self):
+        old = b"BCL st=-5 page=747 reg=04 observed=0902 rev=04/02 param=47/00 applied=0"
+        new = old.replace(b" applied", b" monitor_en=1 applied")
+        for data in (old, new, new.replace(b"en=1", b"en=0")):
+            self.assertEqual(live["hardware_report"](data + b"\n", "bcl"), data.decode())
+        for before, after in ((b"47/00", b"47/01"), (b"47/00", b"05/00"), (b"04/02", b"04/01"),
+                              (b"04/02", b"05/02"), (b"0902", b"0d12"), (b"747", b"701"),
+                              (b"en=1", b"en=2"), (b"en=1", b"en=01"), (b"en=1", b"en=1 mon_mv=1"),
+                              (b"en=1", b"en=1 monitor_en=0"), (b"applied=0", b"applied=1")):
+            with self.assertRaisesRegex(ValueError, "Unexpected BCL"):
+                live["hardware_report"](new.replace(before, after), "bcl")
 
     def test_uart14_clock_snapshot(self):
         prefix = b"bt: state=done transport=2 files=46 check=0 errno=0 radio=untouched "

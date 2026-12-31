@@ -21,8 +21,13 @@ class BatterySysctl(unittest.TestCase):
         self.assertIn("extern int nx_pdc_parent(int) __attribute__((weak_import));", source[auth:start])
         self.assertIn("extern int nx_pdc_pin(int) __attribute__((weak_import));", source[auth:start])
         self.assertIn("extern int nx_pdc_spi(int) __attribute__((weak_import));", source[auth:start])
-        for action in ("nx_pdc_enable", "nx_adsp_start", "nx_glink_start", "nx_ucsi_start"):
+        for stage, action in (("enable", "nx_pdc_enable"), ("adsp", "nx_adsp_start"),
+                              ("glink", "nx_glink_start"), ("ucsi", "nx_ucsi_start")):
             self.assertIn(f"extern int {action}(int) __attribute__((weak_import));", source[auth:start])
+            # Match the fixed stage-to-driver mapping used by the kernel link audit.
+            wrapper = source.index(f"static int nx_{stage}_action SYSCTL_HANDLER_ARGS", start)
+            body = source[wrapper:source.index("\n}", wrapper)]
+            self.assertIn(f"return nx_irq_trial(oidp, req, {action}, 4);", body)
         # Keep the real authorization checks and registrations. Weak imports
         # are optional function pointers in the harness, including on Windows.
         fragment = (source[auth:source.index("\n}", auth) + 2] + "\n"

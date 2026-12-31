@@ -15,20 +15,30 @@ constexpr uint8_t off[count]={4,5,4,5,1,0,0x46,0x0e,0x76,0x86,0x86,0x76,0x0e,0x4
 // On an unknown peripheral only TYPE and SUBTYPE may be accessed.
 constexpr unsigned rejected[]={0,1,2,3,17,16,18,19};
 constexpr unsigned shortCount=sizeof rejected / sizeof *rejected;
-// Exact post-boot 0902 pair on the SID 7 PM8550B. The revision and
-// parameters below are synthetic. No monitor or control register is legal.
-constexpr uint8_t metaOff[]={4,5,4,5,5,4,1,0,14,15,15,14,0,1,4,5,4,5};
-constexpr unsigned metaCount=sizeof metaOff;
+// Only the exact 7736e9d signature may continue after the first 18 reads.
+constexpr unsigned metaCount=18;
+constexpr uint8_t metaOff[]={4,5,4,5,5,4,1,0,14,15,15,14,0,1,4,5,4,5,
+                             0x46,0x46,15,14,0,1,4,5,4,5};
+constexpr unsigned qualifiedCount=sizeof metaOff;
 constexpr char on[]="BCL st=2 rev=04/02 ctl=80 cap=01 v=50/50 i=fa/fa mon_mv=3986 mon_ma=-562 applied=0";
 struct Bus {
     uint32_t core[0x3000/4]{},cfg[0x4000/4]{};
     br_arbiter arb{core,cfg,0};
     uint8_t data[count]={0x51,0x47,0x0d,0x12,4,2,0x80,1,80,250,250,80,1,0x80,2,4,0x0d,0x12,0x51,0x47};
-    unsigned calls=0, fail=count, stop=count+1, change=count, mode=0, target=0, readsV=0, readsI=0;
+    unsigned calls=0, fail=qualifiedCount, stop=qualifiedCount+1, change=qualifiedCount, mode=0, target=0;
+    unsigned readsV=0, readsI=0, readsEn=0;
     int code=2;
     bool mismatch=false;
     bool metadata=false;
-    uint8_t meta[metaCount]={0x51,0x47,9,2,2,9,4,1,5,0,0,5,1,4,9,2,0x51,0x47};
+    bool monitor=false;
+    uint8_t meta[qualifiedCount]={0x51,0x47,9,2,2,9,4,1,5,0,0,5,1,4,9,2,0x51,0x47};
+    void qualified(uint8_t control=0x80) {
+        metadata=monitor=true;
+        meta[7]=meta[12]=2;
+        meta[8]=meta[11]=0x47;
+        meta[18]=meta[19]=control;
+        memcpy(meta+20,meta+10,8);
+    }
     void reject(uint8_t type=0x21,uint8_t subtype=0x42) {
         data[2]=data[16]=type;
         data[3]=data[17]=subtype;
@@ -50,11 +60,12 @@ struct Bus {
     }
     int read(int id,uint8_t reg,uint8_t *dst) {
         nx_usb::ObserverGuard guard;
-        assert(!guard.ready() && dst && calls<count);
+        assert(!guard.ready() && dst && calls<(monitor?qualifiedCount:count));
         unsigned n=calls++;
         if (metadata) {
             if (meta[6]<4 && n>=8) n+=4;
-            assert(n<metaCount && reg==metaOff[n] && id==ids[n<2 || n>=metaCount-2?0:1]);
+            assert(n<(monitor?qualifiedCount:metaCount) && reg==metaOff[n]);
+            assert(id==ids[n<2 || n==16 || n==17 || n>=26 ? 0 : 1]);
         } else if (mismatch) { assert(n<shortCount); n=rejected[n]; }
         else if (!(data[6]&128) && n>=7) n+=6;
         else if ((data[6]&128) && (data[4]>=4?!(data[7]&1):!data[7])) {
@@ -65,7 +76,7 @@ struct Bus {
             assert(n<count && id==ids[n<2 || n>=18?0:1]);
             assert(reg==(off[n]==14 && data[4]<4 ? 0x72 : off[n]));
         }
-        readsV+=reg==0x76; readsI+=reg==0x86;
+        readsV+=reg==0x76; readsI+=reg==0x86; readsEn+=reg==0x46;
         if (calls-1==fail) return code;
         *dst=metadata?meta[n]:data[n];
         if (calls-1==change) {
@@ -77,17 +88,19 @@ struct Bus {
         return 0;
     }
     S run() {
-        calls=readsV=readsI=0;
+        calls=readsV=readsI=readsEn=0;
         return nx_bcl::sample(arb,[&](int id,uint8_t reg,uint8_t *dst){return read(id,reg,dst);},
                               [&](){return calls<stop;});
     }
 };
 void bad(S s,int expected,unsigned observed=0) {
     assert(s.state==expected && !s.validI() && !s.validV());
+    assert(s.monitorEn==-1);
     assert(!s.major && !s.minor && !s.ctl && !s.cap && !s.i[0] && !s.i[1] && !s.v[0] && !s.v[1]);
     if (observed!=0x0902) assert(!s.idMajor && !s.idMinor && !s.param1 && !s.param2);
     char out[128];
     assert(s.format(out,sizeof out,snprintf)>0 && !strstr(out,"mon_") && strstr(out,"applied=0"));
+    assert(!strstr(out,"monitor_en="));
     assert(s.observed==observed && (strstr(out,"observed=")!=nullptr)==(observed!=0));
 }
 void good() {
@@ -205,6 +218,51 @@ void board() {
         assert(b.calls==shortCount);
     }
 }
+void monitorEnable() {
+    for (unsigned ctl=0;ctl<255;++ctl) {
+        Bus b; b.qualified(uint8_t(ctl));
+        auto s=b.run();
+        assert(s.boardSignature() && s.state==S::Identity && s.monitorEn==int(ctl>>7));
+        assert(!s.validV() && !s.validI() && !s.hasVoltage() && !s.ctl && !s.cap);
+        assert(b.calls==qualifiedCount && b.readsEn==2 && !b.readsV && !b.readsI);
+        char out[128];
+        assert(s.format(out,sizeof out,snprintf)>0);
+        assert(!strcmp(out,ctl&0x80 ?
+            "BCL st=-5 page=747 reg=04 observed=0902 rev=04/02 param=47/00 monitor_en=1 applied=0" :
+            "BCL st=-5 page=747 reg=04 observed=0902 rev=04/02 param=47/00 monitor_en=0 applied=0"));
+        assert(s.format(out,strlen(out),snprintf)<0 && !*out);
+        s.param2=1;
+        assert(s.format(out,sizeof out,snprintf)>0 && !strstr(out,"monitor_en="));
+    }
+    // Vary exactly one identification field, with matching reverse reads.
+    for (unsigned k=6;k<=9;++k) {
+        Bus b; b.qualified(); b.monitor=false;
+        b.meta[k]^=1; b.meta[19-k]=b.meta[k];
+        bad(b.run(),S::Identity,0x0902);
+        assert(b.calls==metaCount && !b.readsEn);
+    }
+    for (unsigned n=0;n<qualifiedCount;++n) {
+        Bus d; d.qualified(); d.fail=n; bad(d.run(),S::Denied); assert(d.calls==n+1);
+        Bus x; x.qualified(); x.stop=n; bad(x.run(),S::Busy); assert(x.calls==n);
+        for (unsigned m=0;m<4;++m) for (unsigned j=0;j<2;++j) {
+            Bus y; y.qualified(); y.change=n; y.mode=m; y.target=j;
+            bad(y.run(),S::Changed);
+            if (m!=3) assert(y.calls==n+1);
+            assert(y.readsEn==(n<18?0u:n==18?1u:2u));
+        }
+        if (n>=10 && n!=18) {
+            Bus b; b.qualified(); b.meta[n]^=1;
+            bad(b.run(),n==16 || n==17 || n>=26 ? S::Identity : S::Changed);
+            assert(b.calls==n+1);
+        }
+    }
+    Bus end; end.qualified(); end.stop=qualifiedCount; bad(end.run(),S::Busy);
+    for (unsigned n=18;n<=19;++n) {
+        Bus b; b.qualified(); b.meta[n]=255; bad(b.run(),S::Invalid); assert(b.calls==n+1);
+    }
+    Bus changed; changed.qualified(); changed.meta[19]=0; bad(changed.run(),S::Changed);
+    assert(changed.calls==20);
+}
 void unknown() {
     for (unsigned i=0;i<2;++i) {
         Bus b; b.reject(i?0x0d:0x21);
@@ -242,10 +300,11 @@ void unknown() {
 int main(int argc,char **argv) {
     if (argc==2) {
         Bus b; b.fail=unsigned(atoi(argv[1])); b.code=1;
-        if (b.fail>=count+shortCount) { b.fail-=count+shortCount; assert(b.fail<metaCount); b.metadata=true; }
+        if (b.fail>=count+shortCount+metaCount) { b.fail-=count+shortCount+metaCount; b.qualified(); }
+        else if (b.fail>=count+shortCount) { b.fail-=count+shortCount; assert(b.fail<metaCount); b.metadata=true; }
         else if (b.fail>=count) { b.fail-=count; assert(b.fail<shortCount); b.reject(); }
-        assert(b.fail<count); bad(b.run(),S::Timeout); assert(b.calls==b.fail+1);
+        assert(b.fail<(b.monitor?qualifiedCount:count)); bad(b.run(),S::Timeout); assert(b.calls==b.fail+1);
         bad(b.run(),S::Busy); assert(!b.calls);
         nx_usb::ObserverGuard g; assert(!g.ready());
-    } else { good(); faults(); unknown(); board(); }
+    } else { good(); faults(); unknown(); board(); monitorEnable(); }
 }

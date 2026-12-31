@@ -272,7 +272,10 @@ static bool blocked;
 bool nxBlocked() { return blocked; }
 static uint32_t nxIpccAcks;
 bool nxIpccExplicit() { return awake && !blocked; }
-bool nxServiceReceipt(uint32_t, uint32_t) { abort(); }
+struct NxAopReceipt { uint32_t before, interrupts, post = 0; };
+bool nxServiceReceipt(NxAopReceipt &, bool &) { abort(); }
+bool nxFinishReceipt(const NxAopReceipt &, bool passed) { return passed; }
+bool nxRecheckDrained(uint32_t, uint32_t) { abort(); }
 extern "C" int nx_ipcc_claim(int);
 extern "C" int nx_pdc_parent(int);
 extern "C" int nx_pdc_pin(int);
@@ -1315,6 +1318,7 @@ static void standaloneMailbox() {
         nxEnableTrial=bankGuards=bankFault=bankMaps=bankWrites=0;
         nxStagedState=0;
         nxStagedClaim=false;
+        nxAdaptiveClaim=false;
         spiMapped=spiGuarded=false;
         fullNeighbor=0;
         nxPinPrevious={};
@@ -1652,10 +1656,12 @@ static void standaloneMailbox() {
         assert(nxPinVeto==bool(i) && nx_battery_request(0)==4);
     }
     // Staged ADSP handoff cases.
+    for (int mode=1;mode<=2;++mode)
     for (unsigned fault=0;fault<10;++fault) {
         enabledFixture();
         onlineDatabase(true);
-        assert(nx_adsp_start(0)==1 && nx_adsp_start(2)==-EINVAL);
+        assert(nx_adsp_start(0)==1 && nx_adsp_start(3)==-EINVAL && nx_adsp_start(-1)==-EINVAL);
+        assert(!nxAdaptiveClaim);
         assert(nx_battery_request(1)==-EALREADY);
         if (fault==1) now+=30000000000ull;
         if (fault==2) pendingOnReserve=true;
@@ -1666,16 +1672,19 @@ static void standaloneMailbox() {
         if (fault==7) claimResult=-EBUSY;
         if (fault==8) rejectThread=true;
         if (fault==9) noMemory=true;
-        const int rc=nx_adsp_start(1);
+        const int rc=nx_adsp_start(mode);
+        assert(nxAdaptiveClaim==((!fault || fault>=7) && mode==2));
         assert(!nxAuditBusy && !tcsReads && bankWrites==1 && spiWrites==1);
         if (!fault) {
             assert(!rc && claims==1 && routers==1 && threads==1 && nxStagedBoot());
             assert(nx_adsp_start(0)==2 && nx_battery_request(0)==3);
+            assert(nx_adsp_start(3-mode)==-EALREADY && nxAdaptiveClaim==(mode==2));
             nxStagedResult(true);
             assert(nx_adsp_start(0)==3);
             nxStagedResult(false);
             nxStagedResult(true);
             assert(nx_adsp_start(0)==4 && nx_adsp_start(1)==-EALREADY);
+            assert(nx_adsp_start(2)==-EALREADY);
         } else {
             assert(rc<0 && nx_battery_request(0)==4);
             assert(claims==unsigned(fault==7 || fault==8) && threads==unsigned(fault==8));

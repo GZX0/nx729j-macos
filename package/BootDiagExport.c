@@ -1024,6 +1024,20 @@ extern int nx_power_sensor_text(char *, size_t) __attribute__((weak_import));
 extern int nx_sensors_submit(void) __attribute__((weak_import));
 extern int nx_sensors_text(char *, size_t) __attribute__((weak_import));
 extern int nx_rpc_text(char *, size_t) __attribute__((weak_import));
+extern int nx_load_text(char *, size_t) __attribute__((weak_import));
+static int nx_load_snapshot SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_load_text) return ENOTSUP;
+  char text[192] = {0};
+  const int n = nx_load_text(text, sizeof text);
+  if (n == -EBUSY) return EBUSY;
+  if (n <= 0 || (size_t)n >= sizeof text || text[n]) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_load[] BDE_DC = "NX729J cached ADSP load receipt v2, no live MMIO";
+SYSCTL_PROC(_kern, OID_AUTO, nxload, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_load_snapshot, "A", d_nx_load);
 static int nx_rpc_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (req->newptr) return EPERM;
@@ -1073,18 +1087,26 @@ static const char d_nx_bat_start[] BDE_DC = "Manual NX729J battery sample (0 off
 SYSCTL_PROC(_kern, OID_AUTO, nxbat_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_start, "I", d_nx_bat_start);
 
-// IRQ controls are cached reads. They never implicitly chain writes.
-static int nx_irq_trial(void *oidp, struct sysctl_req *req, int (*action)(int), int maximum) {
+// Inline each fixed target so the kernel has direct calls from the registered
+// handlers. A read returns the cached stage and never grants a command.
+static inline __attribute__((always_inline))
+int nx_irq_trial(void *oidp, struct sysctl_req *req, int (*action)(int), int maximum) {
   if (!action) return ENOTSUP;
   const int auth = unixnu_require_root(req);
   if (auth) return auth;
   if (req->newptr && req->newlen != sizeof(int)) return EINVAL;
-  int value = action(0);
-  if (value < 0 || value > maximum) return EIO;
+  const int state = action(0);
+  if (state < 0 || state > maximum) return EIO;
+  int value = state;
   const int error = sysctl_handle_int(oidp, &value, 0, req);
   if (error || !req->newptr) return error;
-  if (value != 1) return EINVAL;
-  const int rc = action(1);
+  if (action == nx_adsp_start) {
+    if (value != 1 && value != 2) return EINVAL;
+    // A busy read also returns 2. Only an explicit write while armed may
+    // start one attempt. The driver rechecks and claims it atomically.
+    if (state != 1) return state ? EALREADY : EBUSY;
+  } else if (value != 1) return EINVAL;
+  const int rc = action(value);
   return rc < 0 ? -rc : rc;
 }
 static int nx_ipcc_action SYSCTL_HANDLER_ARGS {
@@ -1116,7 +1138,7 @@ static int nx_adsp_action SYSCTL_HANDLER_ARGS {
   return nx_irq_trial(oidp, req, nx_adsp_start, 4);
 }
 static const char d_nxadsp_start[] BDE_DC =
-    "NX729J manual ADSP to SMP2P READY (0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
+    "NX729J manual ADSP to SMP2P READY (write 1 standard or 2 adaptive, read 0 unavailable, 1 armed, 2 busy, 3 complete, 4 failed)";
 SYSCTL_PROC(_kern, OID_AUTO, nxadsp_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_adsp_action, "I", d_nxadsp_start);
 static int nx_glink_action SYSCTL_HANDLER_ARGS {
