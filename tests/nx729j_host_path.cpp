@@ -239,6 +239,35 @@ void physical() {
     pc.cc.raw.sink=4;
     reject(pc.get(),"cc");
 }
+
+void displayIrq() {
+    Fixture dock(2,3,false,0,3,0x44);
+    auto &e=dock.e;
+    const auto before=e;
+    const auto old=nx_qmp::Route::select(e.alt,e.pan,e.port,false,now);
+    assert(e.port.status==0x406b0000 && old.consistent() && old.usb3() && old.lanes()==2);
+    uint8_t pulse[32]={12,128,0,0, 2,0,0,0, 0x16,0,1,255, 0,0,3};
+    pulse[20]=0xc4;
+    assert(e.alt.observe(pulse,sizeof pulse,now));
+    ++e.pan.notices;
+    assert(e.alt.carryDpIrq(before.alt));
+    reject(dock.get(),"pan-ack");
+    ++e.pan.confirmed;
+    // A bracket straddling any PAN is still rejected. A new bracket
+    // with the same GET after the ACK can identify the very same dock.
+    reject(assess(before,dock.cc,e,now),"changed");
+    const auto r=dock.get();
+    assert(!strcmp(r.path,"pd-host") && r.usb2 && r.usb3);
+    const auto plan=nx_qmp::Route::select(e.alt,e.pan,e.port,false,now);
+    assert(plan.consistent() && plan.generation==old.generation && plan.event!=old.event);
+    reject(dock.get(e.port.sampled+4000),"ucsi");
+    auto shifted=e;
+    ++shifted.alt.irqSince;
+    reject(assess(e,dock.cc,shifted,now),"changed");
+    e.port.sampled=before.alt.received;
+    reject(dock.get(),"order");
+    assert(!nx_qmp::Route::select(e.alt,e.pan,e.port,false,now).consistent());
+}
 } // namespace
 
 int main() {
@@ -246,5 +275,6 @@ int main() {
     quietPort();
     stale();
     physical();
+    displayIrq();
     return 0;
 }

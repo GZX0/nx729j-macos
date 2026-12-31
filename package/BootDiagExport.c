@@ -1017,6 +1017,7 @@ extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_submit(void) __attribute__((weak_import));
 extern int nx_pan_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_rx_text(char *, size_t) __attribute__((weak_import));
+extern int nx_pan_cause_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_events_text(char *, size_t) __attribute__((weak_import));

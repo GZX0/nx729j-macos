@@ -231,7 +231,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 8 ? nx_host_text :
+  int (*snapshot)(char *, size_t) = arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
                                      arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
                                      arg2 == 5 ? nx_power_sensor_text :
                                      arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
@@ -295,6 +295,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
 static const char d_nx_pan_rx[] BDE_DC = "NX729J cached PAN receive history before port filtering";
 SYSCTL_PROC(_kern, OID_AUTO, nxpan_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 6,
             nx_connector_snapshot, "A", d_nx_pan_rx);
+static const char d_nx_pan_cause[] BDE_DC = "NX729J cached first withdrawal of the latest port-0 PAN";
+SYSCTL_PROC(_kern, OID_AUTO, nxpan_cause, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 9,
+            nx_connector_snapshot, "A", d_nx_pan_cause);
 static const char d_nx_sensors_query[] BDE_DC = "NX729J manual SSC metadata discovery on a live ADSP (no streaming)";
 static const char d_nx_sensors[] BDE_DC = "NX729J cached SSC metadata (light, proximity, accel, gyro, mag, pressure)";
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,

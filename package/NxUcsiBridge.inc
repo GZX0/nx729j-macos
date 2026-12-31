@@ -29,6 +29,7 @@ static NxPower::View nxPowerView{};
 static unsigned nxPowerPending;
 using NxPan = nx_alt::Subscription;
 static NxPan::View nxPanView{};
+static nx_battery::PanCause nxPanCause{};
 static bool nxPanPending;
 using NxSensors = nx_qsh::Survey;
 static NxSensors::View nxSensorsView{};
@@ -83,6 +84,7 @@ static void nxBatteryInterrupted() {
     nxTrialPending = 0;
     nxTrialView = gNxBattery.trialView();
     nxAltReading = {};
+    nxPanCause = {};
     nxBatteryReading = nx_battery::Reading::capture(gNxBattery.report);
     IOLockUnlock(lock);
 }
@@ -322,6 +324,27 @@ extern "C" int nx_pan_rx_text(char *buf, size_t bytes) {
     }
     return rx.format(buf,bytes,nxBatteryClock(),snprintf);
 }
+// The first invalidator of this exact PAN. Unlike the query trace this
+// includes asynchronous doorbells between GETs. Never issues a request.
+extern "C" int nx_pan_cause_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return 0;
+    nx_battery::PanCause c{};
+    unsigned events=0;
+    if (auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        if (nxAltReading.listening && nxAltReading.events) {
+            events=nxAltReading.events;
+            c=nxPanCause;
+        }
+        IOLockUnlock(lock);
+    }
+    const int n=snprintf(buf,bytes,
+        "pan_cause=1 events=%u reason=%s delay_ms=%u gen=%u in_flight=%u "
+        "cci=%08x cc=%d status=%08x err=%u",
+        events,c.name(),c.delayMs,c.generation,unsigned(c.inFlight),c.cci,c.cc,c.status,c.error);
+    if (n<=0 || size_t(n)>=bytes) { buf[0]=0; return 0; }
+    return n;
+}
 
 // Successful submissions wake the worker after dropping the view lock.
 // Don't issue a stale queued command after a worker stall.
@@ -338,6 +361,7 @@ static void nxPortService() {
                         now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const uint64_t queuedAt = nxPortRequestedAt;
     bool quiet = true;
+    bool yielded = false;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     // GLINK may already have received a new port-0 event since the
     // sysctl caller saw the previous, fully acknowledged notification.
@@ -349,7 +373,10 @@ static void nxPortService() {
                 live.state!=NxPan::Enabling && !live.error && !live.waiting &&
                 live.notices==live.confirmed && live.notices==nxPanView.notices;
         if (!quiet) {
-            if (nxPortPending && nxStagedYieldToPan(live)) nxPortPending=0;
+            if (nxPortPending && nxStagedYieldToPan(live)) {
+                nxPortPending=0;
+                yielded=true;
+            }
             nxPanView=live;
         }
     }
@@ -418,7 +445,9 @@ static void nxPortService() {
     }
     nxPortPending = nxInputPending = nxPanPending = nxSensorsPending = false;
     IOLockUnlock(lock);
-    gNxBattery.expireQueued(expiredPort,expiredInput,newTrial,expiredPower);
+    // A retained HPD IRQ may have left the worker's old GET intact.
+    // A request yielded before dispatch must never republish that role.
+    gNxBattery.expireQueued(expiredPort || yielded,expiredInput,newTrial,expiredPower);
     auto pan = gNxBattery.notifications(gGlink, takePan, queuedAt);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     bool late=false;
@@ -432,6 +461,7 @@ static void nxPortService() {
     auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
     auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
     auto alt = gNxBattery.altMode();
+    const auto cause = gNxBattery.panCause();
     IOLockLock(lock);
     nxPortDiagnostic = gNxBattery.connectorOnly();
     nxPortVerifiedAt = now;
@@ -447,6 +477,7 @@ static void nxPortService() {
     }
     // Publish carrier changes and the invalidated role/current together.
     nxAltReading = alt;
+    nxPanCause = cause;
     nxPanView = pan;
     nxPortView = view;
     nxInputView = input;
@@ -496,7 +527,8 @@ extern "C" int nx_usb_input_text(char *buf, size_t size) {
                     v.generation, v.uv, v.ua, unsigned(now-v.sampled), window);
 }
 
-static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *window=nullptr) {
+static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *window=nullptr,
+                               bool requirePanAck=false) {
     pending = false;
     diagnostic = false;
     if (window) *window = 0;
@@ -505,7 +537,8 @@ static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *windo
     const auto now = nxBatteryClock();
     IOLockLock(lock);
     auto view = nxPortView;
-    pending = nxPortPending;
+    pending = nxPortPending || (requirePanAck && (nxPanView.state==NxPan::Failed ||
+               nxPanView.waiting || nxPanView.notices!=nxPanView.confirmed));
     if (window) *window = nxConnectorWindow(now);
     diagnostic = nxPortDiagnostic;
     if (diagnostic && !nxConnectorWindow(now)) view = {};
@@ -517,7 +550,7 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
     if (status) *status = 0;
     if (!generation || !status || generation==status) return false;
     bool pending, diagnostic;
-    const auto v = nxPortCopy(pending,diagnostic);
+    const auto v = nxPortCopy(pending,diagnostic,nullptr,true);
     if (pending || diagnostic || !v.fresh(nxBatteryClock())) return false;
     *generation = v.generation;
     *status = v.status;
@@ -540,8 +573,7 @@ extern "C" uint32_t nx_host_input(uint32_t generation) {
     const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
         p.generation==generation && p.fresh(now) && !p.error && p.events.enabled &&
         p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
-        nxPanView.state==NxPan::Listening && nxAltReading.listening &&
-        (p.status>>29==2 || p.status>>29==4) && (p.status&0x3fffffu)==0x2b0000u &&
+        nx_qmp::idlePoweredUsb2(nxAltReading,nxPanView,p,now) &&
         b.publishable() && b.usb==1 && i.fresh(now) && !i.error &&
         i.sampled>p.sampled && i.uv>=4500000 && i.uv<=5500000 && i.ua>=0;
     const uint32_t result=valid?i.generation:0;

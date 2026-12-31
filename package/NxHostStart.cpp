@@ -173,8 +173,8 @@ class Machine final {
         nx_port_live::Status port{};
         uint64_t t=0,u=0;
         if (!evidence(a,t) || !contact(port) || !evidence(b,u) || u<t || u-t>=500 ||
-            !nx_host_path::assess(a,port,b,u).usb2 || b.pan.notices ||
-            (b.port.status!=0x402b0000 && b.port.status!=0x802b0000) ||
+            !nx_host_path::assess(a,port,b,u).usb2 ||
+            !nx_qmp::idlePoweredUsb2(b.alt,b.pan,b.port,u) ||
             port.repeater.kind!=0xb0e || !port.repeater.tuned || port.repeater.enable!=0x80 ||
             port.repeater.ok==255 || !(port.repeater.ok&0x80) ||
             (!(port.repeater.tune==nx_eusb2::mainline) && !(port.repeater.tune==nx_eusb2::vendor)) ||
@@ -221,7 +221,7 @@ public:
     }
     bool evidence(nx_host_path::Evidence &v,uint64_t &now) {
         return active() && nx_port_evidence(&v.alt,&v.pan,&v.port,&now) &&
-               v.port.generation==gen && !v.pan.notices;
+               v.port.generation==gen && nx_qmp::idlePoweredUsb2(v.alt,v.pan,v.port,now);
     }
     bool contact(nx_port_live::Status &s) {
         if (!active()) return false;
@@ -323,7 +323,8 @@ public:
         if (!halted(this) || !rails() || !dock()) return Retained;
         report.step="hub";
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
-                              domain.window(),domain.config(),xhci::Link::Usb2);
+                              domain.window(),domain.config(),xhci::Link::Usb2,
+                              xhci::Wiring::UtmiOnly);
         const auto r=probe.run();
         report.dma=domain.status();
         report.hstep=unsigned(r.step); report.result=unsigned(r.result);

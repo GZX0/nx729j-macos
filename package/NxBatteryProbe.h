@@ -10,6 +10,31 @@
 #include "QcomGlink.h"
 
 namespace nx_battery {
+// First withdrawal of the current port-0 PAN, for diagnosis only. Receive
+// order is authoritative even for multiple frames at the same millisecond.
+// Never replay a PAN or use this as evidence for the mux, role or power.
+struct PanCause {
+    enum Source : uint8_t { None, UsbChange, UsbFrame, PanFrame, UcsiBell,
+                            UcsiRead, UcsiStatus, UcsiFrame, UcsiFailure };
+    Source source = None;
+    bool inFlight = false;
+    int cc = -1;
+    uint32_t delayMs = 0, generation = 0, cci = 0, status = 0, error = 0;
+    const char *name() const {
+        switch (source) {
+            case UsbChange: return "usb-change";
+            case UsbFrame: return "usb-frame";
+            case PanFrame: return "pan-frame";
+            case UcsiBell: return "ucsi-bell";
+            case UcsiRead: return "ucsi-read";
+            case UcsiStatus: return "ucsi-status";
+            case UcsiFrame: return "ucsi-frame";
+            case UcsiFailure: return "ucsi-failure";
+            default: return "none";
+        }
+    }
+};
+
 struct Probe {
     enum Phase : unsigned { Off, Opening, NeedCapacity, WaitCapacity, NeedUsb, WaitUsb, Done, Stopped,
                             NeedDetail, WaitDetail, ConnectorOnly };
@@ -19,6 +44,7 @@ struct Probe {
     bool connected() const { return channel && channel->up; }
     bool supplyChanged() const { return changed; }
     nx_alt::Sample alt{};
+    PanCause cause{};
     nx_alt::Subscription pan{};
     nx_ucsi::Query connector{};
     UsbInput input{};
@@ -27,13 +53,15 @@ struct Probe {
     // Independent GLINK owner. Service ACKs across battery refreshes but
     // do not start a subscription from a refresh or unsolicited traffic.
     void servicePan(QcomGlink &link, uint64_t now) {
+        const bool active=pan.active();
         if (!periodic || !connected() || link.broken || phase == Stopped) {
             pan.disconnect();
-            return;
+        } else {
+            pan.tick(now, [&](const uint8_t *msg, unsigned n) {
+                return qcom_glink_send(&link, channel, msg, n);
+            });
         }
-        pan.tick(now, [&](const uint8_t *msg, unsigned n) {
-            return qcom_glink_send(&link, channel, msg, n);
-        });
+        if (active && !pan.active() && alt.irqChain) invalidatePort();
     }
 
     void servicePower(QcomGlink &link, uint64_t now) {
@@ -82,7 +110,7 @@ struct Probe {
             return qcom_glink_send(&link, channel, msg, n);
         });
         if (started && connector.view.phase == nx_ucsi::View::Failed)
-            alt.withdraw(nx_alt::Sample::Frame);
+            withdrawAlt(nx_alt::Sample::Frame, PanCause::UcsiFailure, now, true);
     }
 
     bool start(QcomGlink &link, unsigned adsp, unsigned battery, uint64_t (*now)() = nullptr) {
@@ -128,6 +156,27 @@ struct Probe {
     }
 
 private:
+    void invalidatePort() {
+        input.invalidate();
+        power.invalidate();
+        connector.cableChanged();
+        if (phase==ConnectorOnly) changed=true;
+    }
+    void withdrawAlt(nx_alt::Sample::Problem why, PanCause::Source source, uint64_t now,
+                     bool inFlight, uint32_t cci=0, int cc=-1) {
+        if (alt.events && alt.problem==nx_alt::Sample::None) {
+            cause.source=source;
+            cause.inFlight=inFlight;
+            cause.delayMs=now>=alt.received && now-alt.received<UINT32_MAX ?
+                          uint32_t(now-alt.received) : UINT32_MAX;
+            cause.generation=connector.view.generation;
+            cause.cci=cci;
+            cause.cc=cc;
+            if (source==PanCause::UcsiStatus) cause.status=connector.view.status;
+            if (source==PanCause::UcsiFailure) cause.error=connector.view.error;
+        }
+        alt.withdraw(why);
+    }
     uint64_t (*altClock)() = nullptr;
     bool periodic = false, changed = false;
     Query detailQuery = Query::Status;
@@ -153,7 +202,13 @@ private:
         if (!data) return;
         if (self.altClock && self.phase != Stopped) {
             const auto now = self.altClock();
-            if (self.pan.response(data, length, now)) return;
+            const bool subscribed=self.pan.active();
+            if (self.pan.response(data, length, now)) {
+                // A retained GET is conditional on a healthy subscription.
+                // A failed PAN ACK also retires the worker's cached role.
+                if (subscribed && !self.pan.active() && self.alt.irqChain) self.invalidatePort();
+                return;
+            }
             using Notice = nx_ucsi::Query::Notice;
             using Alt = nx_alt::Sample;
             const bool outstanding = self.connector.running();
@@ -171,10 +226,18 @@ private:
                 }
                 if (bell==Notice::Malformed || port.phase==nx_ucsi::View::Failed ||
                     (!outstanding && bell==Notice::None))
-                    self.alt.withdraw(Alt::Frame);
-                else if (bell==Notice::External || bell==Notice::Connector ||
-                         (port.phase==nx_ucsi::View::Ready && !port.sameAttachment()))
-                    self.alt.withdraw(Alt::Change);
+                    self.withdrawAlt(Alt::Frame, port.phase==nx_ucsi::View::Failed ?
+                                     PanCause::UcsiFailure : PanCause::UcsiFrame,now,outstanding);
+                else if (bell==Notice::External || bell==Notice::Connector) {
+                    // A well-formed late bell is external even when the last
+                    // GET is complete. Its CCI is absent from the query trace.
+                    const bool notification=length==24 && detail::le32(data+8)==0x13;
+                    if (notification)
+                        self.withdrawAlt(Alt::Change,PanCause::UcsiBell,now,outstanding,
+                                         detail::le32(data+12),int(detail::le32(data+16)));
+                    else self.withdrawAlt(Alt::Change,PanCause::UcsiRead,now,outstanding,port.trace.cci);
+                } else if (outstanding && port.phase==nx_ucsi::View::Ready && !port.sameAttachment())
+                    self.withdrawAlt(Alt::Change,PanCause::UcsiStatus,now,true,port.trace.cci);
                 return;
             }
             // A new USB supply report can arrive independently of PAN
@@ -184,7 +247,9 @@ private:
             if (length>=12 && detail::le32(data)==owner && detail::le32(data+8)==7 &&
                 (length==12 || data[12]==0x32)) {
                 self.changed=true;
-                self.alt.withdraw(length==16 && detail::le32(data+4)==2 ? Alt::Change : Alt::Frame);
+                const bool valid=length==16 && detail::le32(data+4)==2;
+                self.withdrawAlt(valid ? Alt::Change : Alt::Frame,
+                                 valid ? PanCause::UsbChange : PanCause::UsbFrame,now,outstanding);
                 self.input.invalidate();
                 self.connector.cableChanged();
                 return;
@@ -195,12 +260,21 @@ private:
                 using Rx=nx_alt::PanRx;
                 const auto kind=self.pan.view.rx.indication(data,length,now,self.pan.active());
                 if (kind==Rx::Foreign || kind==Rx::Unknown) return;
-                self.input.invalidate();
-                self.power.invalidate();
-                self.connector.cableChanged();
-                if (self.phase==ConnectorOnly) self.changed=true;
                 const auto previous=self.alt;
                 if (kind==Rx::Port0 && self.alt.observe(data, length, now)) {
+                    self.cause={};
+                    // A display may assert HPD IRQ repeatedly with the
+                    // same mux. Count and ACK each frame, but preserve the
+                    // original GET timestamp and any in-flight transaction
+                    // only across a fully acknowledged, uninterrupted run.
+                    using Pan=nx_alt::Subscription;
+                    const auto &p=self.pan.view;
+                    const bool settled=self.phase!=ConnectorOnly && p.state==Pan::Listening &&
+                        !p.error && !p.waiting && p.notices && p.notices==p.confirmed &&
+                        p.notices==previous.events;
+                    self.pan.observed(now);
+                    if (settled && p.state==Pan::Listening && p.notices==self.alt.events &&
+                        self.alt.carryDpIrq(previous)) return;
                     // A port-0 PAN can be the first or only indication of
                     // a detach. HPD and DP lane changes alone say nothing
                     // about the power source. Do not disturb the ACK debt.
@@ -208,14 +282,14 @@ private:
                         (previous.events && previous.problem==Alt::None &&
                          (!previous.mux || previous.orientation!=self.alt.orientation)))
                         self.changed=true;
-                    self.pan.observed(now);
                 } else {
                     // A short owner frame or an unsupported legacy event
                     // cannot leave the old HPD, role or ACK target live.
                     self.changed=true;
-                    self.alt.withdraw(Alt::Frame);
+                    self.withdrawAlt(Alt::Frame,PanCause::PanFrame,now,outstanding);
                     self.pan.malformed();
                 }
+                self.invalidatePort();
                 return;
             }
         }

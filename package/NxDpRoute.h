@@ -58,7 +58,7 @@ struct Target {
         if (a.svid!=0xff01 || a.orientation>1 || a.irq>1 || a.hpd>1 || (a.irq && !a.hpd) ||
             !((a.mux==2 && (a.pin==3 || a.pin==5)) || (a.mux==3 && (a.pin==4 || a.pin==6))))
             return {Path::Unknown,"assignment"};
-        if (pending || !port.fresh(now) || !port.generation || port.error || port.sampled<=a.received ||
+        if (pending || !port.fresh(now) || !port.generation || port.error || !a.confirmedBy(port.sampled,now) ||
             (port.version!=0x110 && port.version!=0x120)) return {Path::Unknown,"ucsi"};
         // UCSI 1.x GET_CONNECTOR_STATUS. An Alt Mode only adapter need
         // not also advertise a USB peripheral. A powered hub may be a

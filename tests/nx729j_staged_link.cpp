@@ -313,6 +313,44 @@ static void registerConnector() {
                strstr(line,"indications=1 confirmed=1 last_gen=2 last_status=402b5a44") &&
                strstr(line,"features=012c am_count=3"));
         assert(s.enables==1 && !s.acks && !s.sensorsOpened);
+        if (fault==12) {
+            // 2aaa477 powered dock. The old connector ACK cannot revive
+            // a PAN revoked by a later partner change (0x0800).
+            uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,3};
+            dp[20]=0xc4;
+            auto interrupt=[&]() {
+                ++tick; send(dp,sizeof dp); send(response,sizeof response);
+                assert(nxPanView.confirmed==nxAltReading.events && !nxPanView.waiting);
+            };
+            interrupt();
+            assert(!nxPortView.status && !nxAltReading.problem);
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack|2); command(0x10012);
+            read(status|2,0x406b0800); command(0x30004); read(ack);
+            tick+=100; pump(s); command(0x10012);
+            read(status,0x406b0000); command(0x20004); read(ack);
+            assert(nx_ucsi_start(0)==3 && nxPortView.generation==3 && nxPortView.status==0x406b0000 &&
+                   nxPortView.events.lastStatus==0x406b0800 && nxPortView.events.confirmed==2);
+            assert(nxAltReading.problem==nx_alt::Sample::Change &&
+                   nx_pan_cause_text(line,sizeof line)>0 &&
+                   strstr(line,"events=1 reason=ucsi-read") &&
+                   strstr(line,"gen=3 in_flight=1 cci=20000002"));
+            interrupt();
+            assert(!nxAltReading.irqChain && !nxPortView.status &&
+                   nx_pan_cause_text(line,sizeof line)>0 && strstr(line,"events=2 reason=none"));
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+            read(status,0x406b0000); command(0x20004); read(ack);
+            interrupt();
+            assert(nxAltReading.irqChain && nxPortView.generation==4 && nxPortView.status==0x406b0000);
+            // The next GET is queued but has not left the worker. Yielding
+            // to another IRQ must not re-publish generation 4's role.
+            const unsigned packets=s.connectorPackets;
+            assert(!nx_ucsi_start(1));
+            interrupt();
+            assert(nx_ucsi_start(0)==3 && nxAltReading.irqChain && !nxPortPending &&
+                   nxPortView.generation==4 && !nxPortView.status && s.connectorPackets==packets);
+        }
         // Acknowledged changes invalidate the previous USB supply. Wait
         // for the normal refresh, perform a new GET, then two *later*
         // input measurements as on the phone. Never reuse an older pair.
@@ -334,6 +372,25 @@ static void registerConnector() {
             nxInputView=measured; nxPortView.status=0x202b0000; assert(!nx_host_input(3));
             nxPortView.status=0x402b5a44; assert(!nx_host_input(3));
             nxPortView.status=0x402b0000; assert(nx_host_input(3)==1);
+            const auto oldPan=nxPanView;
+            const auto oldAlt=nxAltReading;
+            nxPanView.notices=nxPanView.confirmed=271;
+            nxAltReading.events=271;
+            nxAltReading.received=nxPortView.sampled-10;
+            nxAltReading.orientation=0; nxAltReading.svid=0xff01;
+            nxAltReading.mux=3; nxAltReading.pin=4;
+            nxPortView.status=0x406b0000;
+            assert(nx_host_input(3)==1);
+            nxInputView.uv=8502000; nxInputView.ua=1541000;
+            assert(!nx_host_input(3)); // Real reading from the charged PD dock.
+            nxInputView=measured;
+            nxAltReading.hpd=1; assert(!nx_host_input(3));
+            nxAltReading.hpd=0; nxAltReading.irq=1; assert(!nx_host_input(3));
+            nxAltReading.irq=0; --nxPanView.confirmed; assert(!nx_host_input(3));
+            ++nxPanView.confirmed; nxPortView.status=0x406b0800; assert(!nx_host_input(3));
+            nxPortView.status=0x406b0000; nxAltReading.received=nxPortView.sampled;
+            assert(!nx_host_input(3));
+            nxPanView=oldPan; nxAltReading=oldAlt; nxPortView.status=0x402b0000;
             tick+=4000; assert(!nx_host_input(3));
         }
     }

@@ -1,6 +1,6 @@
 # NX729J 带电 Hub 验收顺序
 
-本轮使用 [2aaa477](https://github.com/GZX0/nx729j-macos/tree/2aaa47742ad32e858b126765edd56b5f70e5b765) 的 [构建 52928820891](https://github.com/GZX0/nx729j-macos/actions/runs/52928820891)。[上一次实测](nx729j-online-2c4d9ee.md)来自 2c4d9ee。当前没有新版的真机结论。
+本轮使用 [2aaa477](https://github.com/GZX0/nx729j-macos/tree/2aaa47742ad32e858b126765edd56b5f70e5b765) 的 [构建 52928820891](https://github.com/GZX0/nx729j-macos/actions/runs/52928820891)。[上一次实测](nx729j-online-2c4d9ee.md)来自 2c4d9ee。[本次实测](nx729j-online-2aaa477.md)确认手机的主机角色及显示器热插拔，未启动 xHCI。
 
 ## 本轮能回答的问题
 

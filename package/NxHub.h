@@ -9,6 +9,7 @@
 #include "NxHostPath.h"
 
 namespace nx_usb::xhci {
+enum class Wiring { Routed, UtmiOnly };
 template<class Platform, class Mapper, class Mapping=dma::Stream<Mapper>> class BoardHost;
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
@@ -515,6 +516,7 @@ class BoardHost {
     dma::Window area;
     dma::Config cfg;
     Link kind;
+    Wiring wiring;
     bool used=false, independent=false;
     nx_host_path::Evidence insertion{};
     nx_qmp::Route lanes{};
@@ -589,14 +591,19 @@ class BoardHost {
         const auto route=nx_qmp::Route::select(b.alt,b.pan,b.port,b.pending,end);
         if (plain ? (kind!=Link::Usb2 || result.usb3 || route.consistent()) :
             (!route.consistent() || route.source || route.data!=nx_qmp::Data::Host)) return false;
+        // Opt in only under a board owner that keeps the UTMI clock
+        // selected, locks the live connector and never touches QMP.
+        const bool dedicated=wiring==Wiring::UtmiOnly;
+        if (dedicated && (kind!=Link::Usb2 ||
+            !nx_qmp::idlePoweredUsb2(b.alt,b.pan,b.port,end))) return false;
         if (first) {
             began=start;
             insertion=b;
             lanes=route;
-            independent=plain;
+            independent=plain || dedicated;
             cc=port.contact();
             tune=port.repeater.tune;
-        } else if (plain!=independent || !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
+        } else if ((plain || dedicated)!=independent || !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
                    port.raw.misc!=cc.misc || port.raw.sink!=cc.sink || port.src!=cc.src ||
                    port.raw.sm!=cc.sm || !(tune==port.repeater.tune) ||
                    b.alt.received!=insertion.alt.received ||
@@ -612,6 +619,8 @@ class BoardHost {
         const auto now=hw.nowMs();
         if (now<last || now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
+        if (wiring==Wiring::UtmiOnly &&
+            !nx_qmp::idlePoweredUsb2(insertion.alt,insertion.pan,insertion.port,now)) return false;
         return retained() && hw.pdSinkHeld(cfg.generation,insertion,cc) &&
                (independent || hw.qmpHeld(cfg.generation,lanes,kind));
     }
@@ -623,8 +632,8 @@ class BoardHost {
     }
 public:
     BoardHost(Platform &platform,Mapper &owner,Mapping &s,dma::Reservation where,
-              dma::Window w,const dma::Config &c,Link link)
-        :hw(platform),mapper(owner),stream(s),slot(where),area(w),cfg(c),kind(link) {}
+              dma::Window w,const dma::Config &c,Link link,Wiring path=Wiring::Routed)
+        :hw(platform),mapper(owner),stream(s),slot(where),area(w),cfg(c),kind(link),wiring(path) {}
     BoardHost(const BoardHost &)=delete;
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
@@ -632,7 +641,10 @@ public:
         used=true;
         if ((kind!=Link::Usb2 && kind!=Link::Usb3) || !cfg.generation ||
             !mapped() || !sample(true) || !coreReady() || !live()) return {};
-        Probe<BoardHost> probe(*this,area,cfg,lanes,cc,kind);
+        // Keep the DP evidence for lifetime checks. Do not pass the
+        // protocol's SS lane plan as an xHC resource grant.
+        const auto grant=independent ? nx_qmp::Route{} : lanes;
+        Probe<BoardHost> probe(*this,area,cfg,grant,cc,kind);
         probe.privateVm=bool(cfg.cbar&255u);
         if (independent) probe.highSpeed=usb2Held;
         auto r=probe.run();

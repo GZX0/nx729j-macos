@@ -181,6 +181,7 @@ static int (*nx_altmode_text)(char *, size_t);
 static int (*nx_pan_submit)(void);
 static int (*nx_pan_text)(char *, size_t);
 static int (*nx_pan_rx_text)(char *, size_t);
+static int (*nx_pan_cause_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_events_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
@@ -326,6 +327,9 @@ int main(void) {
     uid=501;
     assert(run(nxpan_enable,&write)==EPERM && !run(nxpan,&read) && run(nxpan,&write)==EPERM);
     assert(run(nxpan_rx,&write)==EPERM && !run(nxpan_rx,&read) && !strcmp(output,"alt=unknown"));
+    assert(run(nxpan_cause,&read)==ENOTSUP);
+    nx_pan_cause_text=alt;
+    assert(run(nxpan_cause,&write)==EPERM && !run(nxpan_cause,&read) && !strcmp(output,"alt=unknown"));
     assert(queries==2);
     uid=0;
     write.copy_error=EFAULT;

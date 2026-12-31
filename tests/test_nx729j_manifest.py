@@ -36,7 +36,8 @@ class Manifest(unittest.TestCase):
         self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
         stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
-        for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text"):
+        for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text",
+                       "nxpan_cause", "_nx_pan_cause_text"):
             self.assertIn("b'" + symbol + "\\0'", stage)
         self.assertTrue({"NxWcnPower.h", "NxBtFifo.h",
                          "NxAccessoryBus.h", "NxAdcConvert.h", "NxFanFeedback.h",

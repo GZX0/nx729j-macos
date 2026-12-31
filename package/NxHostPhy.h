@@ -60,11 +60,11 @@ class Transition {
         if (!live() || !hw.evidence(a,begin) || begin<last || a.pending ||
             !a.port.fresh(begin) || !hw.contact(cc) || !hw.evidence(b,end) ||
             end<begin || !live() || end>last) return fail(Stale);
-        // Single powered UFP or cable+UFP. With an Alt Mode grant the
-        // shared PIPE mux must remain under the separate QMP owner.
+        // A dock may retain its pin D assignment with HDMI unplugged.
+        // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if ((p.status!=0x402b0000 && p.status!=0x802b0000) ||
-            b.pan.notices || !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
+        if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
+            !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
         const auto t=cc.contact();
         if (insertion.generation) {
             if (insertion.generation!=p.generation || insertion.status!=p.status ||

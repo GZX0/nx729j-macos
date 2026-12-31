@@ -13,6 +13,7 @@ extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 static unsigned generation=2, pairId=33, negotiated=0x402b0000;
+static bool idleDock=false, hpd=false, missingAck=false;
 static bool bootOk=true, createFails=false, reenter=true, unplug=false, rejectRepeater=false;
 static unsigned created, exits, released, mapped, closed, failMap, calls, writes, fences;
 static unsigned elapsed;
@@ -143,6 +144,13 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
     assert(!M::locked);
     *a={}; a->listening=true;
     *pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,0,0,false};
+    if (idleDock) {
+        uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,3};
+        dp[20]=hpd ? 0x44 : 4;
+        assert(a->observe(dp,sizeof dp,epoch-100));
+        a->events=271;
+        pan->notices=271; pan->confirmed=missingAck?270:271;
+    }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
     *ms=mach_continuous_time(); return true;
 }
@@ -218,6 +226,13 @@ int main(int argc,char **argv) {
         createFails=true; assert(nx_host_submit(generation)==-ENOMEM && reports("host=retry"));
         createFails=false;
         negotiated=0x402b5a44; retry("step=dock"); negotiated=0x402b0000;
+        idleDock=true;
+        retry("step=dock"); // DP pin D but the GET still lacks ALT.
+        negotiated=0x406b0000;
+        hpd=true; retry("step=dock"); hpd=false;
+        missingAck=true; retry("step=dock"); missingAck=false;
+        negotiated=0x406b0800; retry("step=dock");
+        idleDock=false; negotiated=0x402b0000;
         power=false; retry("step=dock"); power=true;
         bytes[4][0x46]=0; retry("step=rails"); bytes[4][0x46]=0x80;
         word(0xa60c40c)=4; retry("step=handoff"); word(0xa60c40c)=0;
@@ -228,6 +243,11 @@ int main(int argc,char **argv) {
         return 0;
     }
     const bool refused=!strcmp(argv[1],"store");
+    if (!strcmp(argv[1],"dp-idle")) {
+        idleDock=true;
+        negotiated=0x406b0000;
+        bytes[1][0xb]=0x29;
+    }
     if (refused) M::failStore=15;
     unplug=!strcmp(argv[1],"unplug");
     rejectRepeater=!strcmp(argv[1],"phy");
@@ -243,7 +263,7 @@ int main(int argc,char **argv) {
     } else {
         // Deliberately invalid xHC capability data. Endpoint operations
         // have their own model. Check we reached the real BoardHost gate.
-        assert(!strcmp(argv[1],"geometry") && reports("host=stopped") &&
+        assert((idleDock || !strcmp(argv[1],"geometry")) && reports("host=stopped") &&
                reports("step=hub") && reports("result=1 ") && reports("completions=0") &&
                reports("mbps=0") && M::locks==2 && writes==2 && fences);
     }

@@ -30,7 +30,8 @@ inline Result blocked(const char *reason) { return {"blocked", reason, false, fa
 // the untouched sample on a live channel, never an expired or withdrawn
 // event, even if a counter has been reset.
 inline bool noAltEvent(const nx_alt::Sample &a) {
-    return a.listening && !a.events && !a.received && a.problem == nx_alt::Sample::None &&
+    return a.listening && !a.events && !a.received && !a.irqChain && !a.irqSince &&
+           a.problem == nx_alt::Sample::None &&
            a.orientation == 2 && !a.mux && !a.svid && !a.pin && !a.hpd && !a.irq;
 }
 
@@ -92,9 +93,10 @@ inline Result assess(const Evidence &before, const nx_port_live::Status &cc,
     // Some port notifications can precede subscription. Compare the PAN
     // counters and event serials separately, never assume equal origins.
     if (a.events != b.events || a.received != b.received ||
+        a.irqChain != b.irqChain || a.irqSince != b.irqSince ||
         a.orientation != b.orientation || a.mux != b.mux || a.svid != b.svid ||
         a.pin != b.pin || a.hpd != b.hpd || a.irq != b.irq) return blocked("changed");
-    if (p.sampled <= a.received) return blocked("order");
+    if (!a.confirmedBy(p.sampled,now)) return blocked("order");
     const auto route = nx_qmp::Route::select(a, pan, p, false, now);
     if (!route.consistent() || route.data == nx_qmp::Data::None) return blocked("mux");
     if (cc.pin11 != int(route.reverse)) return blocked("direction");
