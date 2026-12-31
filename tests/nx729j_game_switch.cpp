@@ -77,6 +77,7 @@ static void IOSleep(unsigned ms) {
     if (action == 5) regs[0].words[1] = ~0u;
 }
 #define NX_BEFORE_CLAIM_TEST 1
+#define NX_RUNTIME_PADS_TEST 1
 #include "../package/NxTsens.h"
 static bool awakeBeforeClaim() { return granted && !asleep && !native_thermal_info[0]; }
 static unsigned fanReads;
@@ -93,6 +94,14 @@ extern "C" int nx_adsp_before_claim(char *text, unsigned size, nx_before_claim::
     const int n=reader(text,size,awakeBeforeClaim);
     if (!awakeBeforeClaim()) { text[0]=0; return -EBUSY; }
     return n;
+}
+static bool padLive;
+static unsigned padCalls,padChecks,padLoseAt;
+static bool runtimeReady() { return padLive && ++padChecks!=padLoseAt; }
+extern "C" int nx_adsp_observe_pads(char *s,unsigned n,nx_before_claim::Reader fn) {
+    ++padCalls;
+    if (!padLive) return -EBUSY;
+    return fn(s,n,runtimeReady);
 }
 
 static void reset() {
@@ -368,6 +377,15 @@ static void adcQuery() {
     assert(nx_buses_status(text,sizeof text)>0 && attempts==4 && opened==14 && !live && !refs);
     reset(); badBusArg=3; buses=true; granted=false;
     assert(nx_buses_status(text,sizeof text)==-EBUSY && !*text && !opened && attempts==5);
+    padLive=true; padCalls=0;
+    assert(run()==-EBUSY && !*text && !opened && !padCalls); // No ADC access.
+    assert(nx_buses_status(text,sizeof text)>0 && opened==14 && padCalls==1 && !refs && !live);
+    for (padLoseAt=1;padLoseAt<=55;++padLoseAt) {
+        reset(); badBusArg=3; buses=true; padChecks=0;
+        assert(nx_buses_status(text,sizeof text)==-EBUSY && !*text && !live && !refs);
+        assert(padChecks==padLoseAt && opened==(padLoseAt<=14 ? padLoseAt-1 : 14));
+    }
+    padLive=false;
     online=false;
     reset();
 }

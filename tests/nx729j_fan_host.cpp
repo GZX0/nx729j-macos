@@ -369,10 +369,43 @@ static void records() {
         " pmgpio9=2 subtype=13 ctrl=00/00/04/00/00/01/80 func1=0 route_match=0"
         " l16b=2 ldo_sub=93 status=03 en_ctl=00 request_mv=2800 ready=0 shared=1 applied=0"));
 }
+static void bracketOwner() {
+    struct HeldPin : Pin {
+        uint32_t read(unsigned off) const {
+            if (bus.reads<3) return Pin::read(off);
+            // Exactly one CONFIG check after the LPG observation.
+            assert(!off && bus.reads++==3 && !bus.closed);
+            return bus.last;
+        }
+    };
+    char text[256];
+    auto run=[&](unsigned end,bool revoke,bool change=false) {
+        bus={true,expected,1,change ? 0x801u : expected};
+        bool allowed=true;
+        auto ready=[&] { return allowed; };
+        auto observer=[&](Lpg *lpg,decltype(ready) ok) {
+            assert(!change && ok() && bus.reads==3 && !bus.closed);
+            bus.last=end;
+            allowed=!revoke;
+            *lpg={Lpg::Mapping,0x101};
+            return 0;
+        };
+        const int n=observe<HeldPin>(text,sizeof text,ready,observer);
+        assert(bus.closed==1 && bus.reads==(revoke || change ? 3u : 4u));
+        return n;
+    };
+    assert(run(expected,false)>0 && strstr(text,"level=1") && strstr(text,"lpg=-2"));
+    assert(run(0x801,false)>0 && strstr(text,"st=changed") && strstr(text,"level=na") && !strstr(text,"lpg="));
+    assert(run(0x801,false,true)>0 && strstr(text,"st=changed") && !strstr(text,"lpg="));
+    assert(run(~0u,false)==-EIO && !*text);
+    assert(run(0x801,true)==-EBUSY && !*text);
+}
+
 int main(int argc, char **) {
     if (argc==4) { records(); return 0; }
     if (argc>2) { checkSupply(); return 0; }
     if (argc>1) { checkRoute(); return 0; }
+    bracketOwner();
     checkLpg();
     assert((tb_pin_cfg(0, 7) | 3u) == expected);
     check({false, 0, 0, 0}, 0, nullptr);

@@ -503,6 +503,15 @@ int sheng_fw_read(void *handle, uint64_t at, void *to, size_t size) {
 void sheng_fw_close(void *) { assert(mode == 2 ? opens > closes : opens == closes + 1); ++closes; }
 void nxStagedWorker() { abort(); }
 void nxStagedAbort() { nxStagedResult(false); }
+// The GLINK worker lives in its own harness. Reproduce only its atomic
+// status and watchdog admission here, never a request or transport.
+constexpr unsigned NxComplete=3;
+static unsigned nxGlinkState;
+static bool linkHealthy;
+static unsigned nxLinkRead(const unsigned &word) { return word; }
+static bool nxLinkLive() {
+    return nxStagedBoot() && linkHealthy && !nxBlocked() && nxAuditAwake() && nx_touch_supply_ready();
+}
 #include "NxSurvey.inc"
 
 // Actual startup loop and SMP2P parser. Only time and the inbound
@@ -1040,6 +1049,75 @@ static void beforeClaimTests() {
     assert(run()==6 && !strcmp(text,"cached") && beforeClaimCalls==8);
     assert(!nxAuditBusy && !nxIpccTrial && !maps && !threads && !claims);
 }
+static unsigned boardFault,boardVisits;
+static int boardReader(char *text,unsigned size,bool (*ready)()) {
+    assert(nxAuditBusy && ready() && nxOnlineState==3);
+    ++boardVisits;
+    char other[128];
+    assert(nx_adsp_before_claim(other,sizeof other,beforeClaimReader)==-EBUSY && !*other);
+    assert(nx_adsp_observe_pads(other,sizeof other,boardReader)==-EBUSY && !*other);
+    assert(nx_soc_status(other,sizeof other)==-EBUSY && !*other);
+    assert(nx_adsp_status(other,sizeof other)==-EBUSY && !*other);
+    switch (boardFault) {
+        case 1: nxOnlineState=4; break;
+        case 2: nxStagedState=4; break;
+        case 3: nxStagedClaim=false; break;
+        case 4: nxGlinkState=4; break;
+        case 5: linkHealthy=false; break;
+        case 6: blocked=true; break;
+        case 7: thermalBusy=true; break;
+        case 8: awake=false; break;
+        case 9: touchSeen=false; break;
+        case 10: return -EIO;
+        case 11: return int(size);
+        case 12: text[1]='!'; return 1;
+    }
+    assert(ready()==!boardFault);
+    return snprintf(text,size,"pads");
+}
+static void boardTests(unsigned total) {
+    char text[192];
+    const unsigned initial=maps;
+    auto pads=[&]() { return nx_adsp_observe_pads(text,sizeof text,boardReader); };
+    auto reset=[]() {
+        nxOnlineState=nxStagedState=nxGlinkState=3;
+        nxStagedClaim=linkHealthy=awake=touchSeen=true;
+        blocked=thermalBusy=false;
+        native_adsp_stats[0]=StReady;
+    };
+    assert(!nxStagedClaim && !nxStagedState && !native_adsp_stats[0]);
+    assert(nx_adsp_observe_pads(nullptr,0,boardReader)==-EINVAL);
+    assert(nx_adsp_observe_pads(text,sizeof text,nullptr)==-EINVAL);
+    reset();
+    if (nx_online::digit("nx-panel",4)) {
+        assert(pads()==4 && !strcmp(text,"pads") && boardVisits==1);
+        for (boardFault=1;boardFault<=12;++boardFault) {
+            assert(pads()==(boardFault<10?-EBUSY:boardFault==10?-EIO:-EOVERFLOW));
+            assert(!*text && !nxAuditBusy && boardVisits==boardFault+1);
+            if (boardFault<10) {
+                assert(pads()==-EBUSY && !*text && boardVisits==boardFault+1);
+                assert(nx_soc_status(text,sizeof text)==-EBUSY && !*text);
+            }
+            reset();
+        }
+        assert(initial==maps);
+        for (unsigned i=1;i<=total;++i) {
+            socReads=0; sleepAt=i;
+            assert(nx_soc_status(text,sizeof text)==-EBUSY && !*text && socReads==i);
+            assert(maps==releases && !nxAuditBusy);
+            awake=true;
+        }
+        sleepAt=0;
+        assert(nx_soc_status(text,sizeof text)>0 && strstr(text,"hw=11 ver=65536 sub=0 mtp=0"));
+    } else {
+        assert(pads()==-EBUSY && !*text && !boardVisits);
+        assert(nx_soc_status(text,sizeof text)==-EBUSY && !*text && initial==maps);
+    }
+    native_adsp_stats[0]=0;
+    nxOnlineState=1;
+    nxStagedState=nxGlinkState=0;
+    nxStagedClaim=linkHealthy=false;
+}
 static void socTests() {
     char report[192];
     const unsigned irq=auditCalls, pins=pdcReads, beforeRsc=auditReads;
@@ -1084,6 +1162,7 @@ static void socTests() {
     assert(nx_soc_status(report,3)==-EOVERFLOW);
     smem[payload+13]=11;
     assert(nx_soc_status(report,sizeof report)>0 && strstr(report,"hw=11 ver=65536 sub=0 mtp=0"));
+    boardTests(total);
     assert(!nxAuditBusy && maps==releases && irq==auditCalls && pins==pdcReads && beforeRsc==auditReads);
     assert(!claims && !threads && !routers && !allocated && !opens && !tcsReads);
     memcpy(smem,backup,sizeof smem);

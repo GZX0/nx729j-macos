@@ -86,11 +86,13 @@ struct Snapshot {
             if (!(enabled[c] & (1u << s))) continue;
             for (unsigned n = 0; n < THERMAL_READ_TRIES; ++n) {
                 const uint32_t word = tm.read(THERMAL_TM_STATUS + 4u * s);
-                // A floating bus can look like a valid -0.1 C. Unlike the
-                // legacy sampler, never trust repeated invalid readings.
-                if (word == ~0u || !(word & THERMAL_STATUS_VALID)) continue;
+                // Retry only a conversion whose VALID bit is still clear.
+                // A floating bus can look like a valid -0.1 C. Do not let
+                // a later cool read conceal a bus fault or VALID overrange.
+                if (word == ~0u) break;
+                if (!(word & THERMAL_STATUS_VALID)) continue;
                 const int32_t dC = thermal_status_mc(word) / 100;
-                if (dC < -400 || dC > 1500) continue;
+                if (dC < -400 || dC > 1500) break;
                 values[s] = dC;
                 seen |= 1u << s;
                 if ((word >> THERMAL_STATUS_FLAGS_SHIFT) & 0x1cu) flags |= 1u << s;
@@ -184,14 +186,7 @@ extern "C" int nx_fan_status(char *text, unsigned size) {
 #ifdef KERNEL
         if (!nx_fan_lpg_observe) return -ENOTSUP;
 #endif
-        if (!ready()) return -EBUSY;
-        const auto pin=nx_fan::sample<nx_tsens::Region>();
-        if (!ready()) return -EBUSY;
-        if (pin.state==nx_fan::State::Invalid) return -EIO;
-        nx_fan::Lpg lpg{};
-        if (const int rc=nx_fan_lpg_observe(&lpg,ready)) return rc;
-        if (!ready()) return -EBUSY;
-        return pin.report(s,cap,{},lpg);
+        return nx_fan::observe<nx_tsens::Region>(s,cap,ready,nx_fan_lpg_observe);
     });
     if (leased!=-ENOTSUP && leased!=-EBUSY) return leased;
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
@@ -298,7 +293,7 @@ extern "C" int nx_buses_status(char *text, unsigned size) {
     text[0] = 0;
     if (!nx_tsens::passiveProfile()) {
         if (!nx_tsens::profile()) return -ENOTSUP;
-        return nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+        return nx_before_claim::runPads(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
             return nx_pads::snapshot<nx_tsens::Region>(s,cap,[&]() {
                 return !ready() || native_thermal_info[0] || readSleeping();
             });

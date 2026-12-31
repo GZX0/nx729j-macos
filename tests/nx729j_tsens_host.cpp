@@ -75,6 +75,7 @@ static void setup() {
 struct CheckedWindow {
     bool control = false;
     static unsigned count, ctrlReads;
+    static uint32_t early;
     static bool change;
     bool open(uint64_t pa) {
         assert(pa == 0xc224000 || pa == 0xc273000);
@@ -90,10 +91,11 @@ struct CheckedWindow {
         }
         assert(offset == 0xa0 + 4*8);
         ++count;
-        return count == 3 ? word(603) : 500;
+        return count == 3 ? word(603) : early;
     }
 };
 unsigned CheckedWindow::count, CheckedWindow::ctrlReads;
+uint32_t CheckedWindow::early=500;
 bool CheckedWindow::change;
 
 struct SwitchWindow {
@@ -270,5 +272,17 @@ int main() {
         assert(CheckedWindow::count == 3 && CheckedWindow::ctrlReads == 2);
         assert(snap.valid[2] == (k ? 0u : 0x100u));
         assert(snap.hottest[THERMAL_GROUP_GPU] == (k ? THERMAL_NONE : 603));
+    }
+    // A bad transaction or a VALID out-of-range result is not the same
+    // as a pending conversion. Never retry it into a lower "ok" value.
+    const uint32_t faults[]={~0u,word(-401),word(1501),word(1501)|(1u<<19)};
+    for (uint32_t bad:faults) {
+        nx_tsens::Snapshot snap;
+        CheckedWindow::count=CheckedWindow::ctrlReads=0;
+        CheckedWindow::change=false;
+        CheckedWindow::early=bad;
+        snap.sample<CheckedWindow>(2);
+        assert(CheckedWindow::count==1 && CheckedWindow::ctrlReads==2);
+        assert(!snap.valid[2] && snap.hottest[THERMAL_GROUP_GPU]==THERMAL_NONE);
     }
 }

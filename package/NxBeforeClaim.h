@@ -30,4 +30,24 @@ inline int run(char *text, unsigned capacity, Reader reader) {
     return -ENOTSUP;
 #endif
 }
+
+// Only passive TLMM and GCC observations can cross the claim boundary.
+// SPMI, IRQ, rail and other readers must continue to use run() above.
+#if defined(KERNEL)
+extern "C" int nx_adsp_observe_pads(char *, unsigned, Reader) __attribute__((weak_import));
+#elif defined(NX_RUNTIME_PADS_TEST)
+extern "C" int nx_adsp_observe_pads(char *, unsigned, Reader);
+#endif
+inline int runPads(char *text, unsigned capacity, Reader reader) {
+    const int rc=run(text,capacity,reader);
+#if defined(KERNEL) || defined(NX_RUNTIME_PADS_TEST)
+    if (rc!=-EBUSY) return rc;
+#ifdef KERNEL
+    if (!nx_adsp_observe_pads) return rc;
+#endif
+    return nx_adsp_observe_pads(text,capacity,reader);
+#else
+    return rc;
+#endif
+}
 } // namespace nx_before_claim
