@@ -181,12 +181,29 @@ static int (*nx_altmode_text)(char *, size_t);
 static int (*nx_pan_submit)(void);
 static int (*nx_pan_text)(char *, size_t);
 static int (*nx_pan_rx_text)(char *, size_t);
+static int (*nx_pan_cause_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_events_text)(char *, size_t);
+static int (*nx_pd_contract_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
 static unsigned hostCalls;
 static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
+static int (*nx_host_audit_submit)(unsigned);
+static int (*nx_host_audit_text)(char *, size_t);
+static unsigned auditCalls, auditReads, auditGen;
+static int submitAudit(unsigned gen) {
+    assert(!uid && gen>=2);
+    ++auditCalls; auditGen=gen;
+    return gen==2 ? 0 : -EBUSY;
+}
+static int auditText(char *s, size_t cap) {
+    assert(cap==512);
+    ++auditReads;
+    if (shortReport) return shortReport;
+    memcpy(s,"audit=idle",10);
+    return 10;
+}
 static int (*nx_ucsi_submit)(void);
 static int (*nx_usb_input_text)(char *, size_t);
 static int (*nx_usb_input_submit)(void);
@@ -219,6 +236,46 @@ static int run(struct registration reg, struct sysctl_req *req) {
     assert(*reg.desc && (reg.flags & CTLFLAG_LOCKED));
     return reg.fn(NULL,NULL,reg.arg,req);
 }
+static void checkHostAudit(void) {
+    int value=3;
+    struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(nxhost_audit.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
+    assert(nxhost_audit_start.flags==(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED));
+    assert(!run(nxhost_audit_start,&read) && run(nxhost_audit,&read)==ENOTSUP);
+    assert(run(nxhost_audit_start,&write)==ENOTSUP);
+    nx_host_audit_submit=submitAudit;
+    assert(run(nxhost_audit_start,&write)==ENOTSUP);
+    nx_host_audit_submit=NULL; nx_host_audit_text=auditText;
+    assert(run(nxhost_audit_start,&write)==ENOTSUP);
+    nx_host_audit_submit=submitAudit;
+    assert(!auditCalls && !auditReads && hostCalls==1);
+    uid=501;
+    assert(run(nxhost_audit_start,&write)==EPERM && run(nxhost_audit,&write)==EPERM);
+    assert(!run(nxhost_audit_start,&read) && !auditReads && !auditCalls);
+    assert(!run(nxhost_audit,&read) && !strcmp(output,"audit=idle") && auditReads==1);
+    uid=0;
+    assert(run(nxhost_audit,&write)==EPERM && auditReads==1);
+    for (value=-1;value<2;++value) assert(run(nxhost_audit_start,&write)==EINVAL);
+    write.newlen=sizeof value+1;
+    assert(run(nxhost_audit_start,&write)==EINVAL);
+    write.newlen=1;
+    assert(run(nxhost_audit_start,&write)==EINVAL);
+    write.newlen=sizeof value; write.copy_error=EFAULT;
+    assert(run(nxhost_audit_start,&write)==EFAULT && !auditCalls && auditReads==1);
+    write.copy_error=0;
+    assert(!run(nxhost_audit_start,&write) && auditCalls==1 && auditGen==2);
+    value=3;
+    assert(run(nxhost_audit_start,&write)==EBUSY && auditCalls==2 && auditGen==3);
+    assert(auditReads==1 && hostCalls==1);
+    shortReport=512;
+    assert(run(nxhost_audit,&read)==EOVERFLOW);
+    shortReport=0; read.copy_error=EFAULT;
+    assert(run(nxhost_audit,&read)==EFAULT);
+    read.copy_error=0;
+    assert(!run(nxhost,&read) && !strcmp(output,"alt=unknown"));
+    assert(run(nxhost_start,&write)==EAGAIN && hostCalls==2);
+    assert(auditReads==3 && auditCalls==2 && !queries && !nx_hw_generation);
+}
 int main(void) {
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
@@ -233,6 +290,7 @@ int main(void) {
     write.copy_error=0;
     assert(run(nxhost_start,&write)==EAGAIN && hostCalls==1);
     assert(!run(nxhost,&read) && hostCalls==1);
+    checkHostAudit();
     value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
     assert(run(nxusbrails_sample,&write)==ENOTSUP);
@@ -282,7 +340,11 @@ int main(void) {
     assert(run(nxucsi_events,&read)==ENOTSUP);
     nx_ucsi_events_text=alt;
     assert(!run(nxucsi_events,&read) && run(nxucsi_events,&write)==EPERM);
+    assert(run(nxpd_contract,&read)==ENOTSUP && run(nxpd_contract,&write)==EPERM);
+    nx_pd_contract_text=alt;
     uid=501;
+    assert(!run(nxpd_contract,&read) && !strcmp(output,"alt=unknown") &&
+           run(nxpd_contract,&write)==EPERM && !queries);
     assert(run(nxucsi_query,&write)==EPERM && !run(nxucsi,&read) && run(nxucsi,&write)==EPERM);
     uid=0;
     write.newlen=1;
@@ -326,6 +388,9 @@ int main(void) {
     uid=501;
     assert(run(nxpan_enable,&write)==EPERM && !run(nxpan,&read) && run(nxpan,&write)==EPERM);
     assert(run(nxpan_rx,&write)==EPERM && !run(nxpan_rx,&read) && !strcmp(output,"alt=unknown"));
+    assert(run(nxpan_cause,&read)==ENOTSUP);
+    nx_pan_cause_text=alt;
+    assert(run(nxpan_cause,&write)==EPERM && !run(nxpan_cause,&read) && !strcmp(output,"alt=unknown"));
     assert(queries==2);
     uid=0;
     write.copy_error=EFAULT;

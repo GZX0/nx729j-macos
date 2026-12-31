@@ -84,6 +84,7 @@ static bool nxStagedYieldToPan(const NxPan::View &pan) {
         pan.error || pan.notices<=nxPanView.notices || pan.notices<=pan.confirmed) return false;
     nxPortView.phase=nx_ucsi::View::Expired;
     nxPortView.status=0;
+    nxPortView.contract={};
     nxExpectedPort=nxPortView.generation;
     nxLinkSet(nxUcsiState,NxComplete);
     return true;

@@ -41,7 +41,7 @@ struct Route {
         if (!a.fresh(now) || pending || a.orientation>1 || !a.mux || a.mux>3 ||
             pan.state!=Pan::Listening || pan.waiting || pan.error!=Pan::None ||
             !pan.notices || pan.notices!=pan.confirmed || !p.fresh(now) ||
-            !p.generation || p.error || !nx_ucsi::View::stableForRouting(p.status) || p.sampled<=a.received ||
+            !p.generation || p.error || !nx_ucsi::View::stableForRouting(p.status) || !a.confirmedBy(p.sampled,now) ||
             (p.version!=0x110 && p.version!=0x120)) return {};
         const uint32_t s=p.status;
         const bool usb=s&(1u<<21), source=s&(1u<<20);
@@ -58,6 +58,26 @@ struct Route {
         return r.consistent()?r:Route{};
     }
 };
+
+// NX729J 2aaa477, generation 4: unplugging HDMI lowered HPD but did not
+// remove the USB-C dock's DP pin D assignment. D+/D- are independent of
+// those lanes. This is only eligibility for the isolated UTMI operation.
+// It never authorizes changing PIPE, QMP, AUX, VBUS, PD or a power rail.
+inline bool idlePoweredUsb2(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                           const nx_ucsi::View &p,uint64_t now) {
+    using Pan=nx_alt::Subscription;
+    if (!p.fresh(now) || !p.generation || p.error || (p.version!=0x110 && p.version!=0x120) ||
+        pan.state!=Pan::Listening || pan.error!=Pan::None || pan.waiting ||
+        pan.notices!=pan.confirmed || !a.listening || a.problem!=nx_alt::Sample::None ||
+        a.hpd || a.irq || a.irqChain || a.irqSince) return false;
+    if (!pan.notices)
+        return (p.status==0x402b0000 || p.status==0x802b0000) &&
+               !a.events && !a.received && a.orientation==2 && !a.mux && !a.svid && !a.pin;
+    if (p.status!=0x406b0000 || a.mux!=3 || a.pin!=4 || a.svid!=0xff01 ||
+        !a.received || a.received>=p.sampled) return false;
+    const auto r=Route::select(a,pan,p,false,now);
+    return r.mode==Mode::Usb3Dp2 && r.data==Data::Host && !r.source && r.consistent();
+}
 
 // Reconcile independently sampled CC termination with a bracketed UCSI
 // generation. Reject VCONN overcurrent, unsettled CC, absent VBUS,

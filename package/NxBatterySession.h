@@ -45,6 +45,7 @@ struct Session {
         sample.listening = sample.listening && probe.connected() && timed() && probe.phase != Probe::Stopped;
         return sample;
     }
+    PanCause panCause() const { return probe.cause; }
     // ADSP worker only. This never sends or resets a channel. UCSI has
     // no request ID, so a partially sent command cannot be retried.
     nx_ucsi::View interrupted() {
@@ -61,6 +62,7 @@ struct Session {
         c.invalidate();
         const bool listening = probe.alt.listening;
         probe.alt = {};
+        probe.cause = {};
         probe.alt.listening = listening;
         return c.view.phase == nx_ucsi::View::Failed ? c.view : nx_ucsi::View{};
     }

@@ -1588,7 +1588,10 @@ static void panHistory() {
 static void insertions() {
     mode=3;
     nxBatteryLock=&guard;
-    for (unsigned fault=0;fault<24;++fault) {
+    enum : unsigned { DuringGet=24, DuringAck, AfterGet, Owed, Flipped, Reassigned, ChangedMux,
+                      HpdLow, Detached, SameTime, BadAck, UsbFirst, BellFirst, PanFirstUsb,
+                      PanFirstBell, CaseCount };
+    for (unsigned fault=0;fault<CaseCount;++fault) {
         Integration s(2);
         fixture=&s;
         nxBatteryReading={};
@@ -1623,6 +1626,13 @@ static void insertions() {
             };
             const unsigned cc=fault%3;
             constexpr uint32_t done=0x80000900, confirmed=0x20000000;
+            auto interrupt=[&]() {
+                ++tick;
+                remote(dp,32);
+                assert(nxPanView.waiting && nxPanView.confirmed==1 && nxAltReading.irqChain);
+                remote(ack,16);
+                assert(!nxPanView.waiting && nxPanView.confirmed==2);
+            };
             assert(!nx_ucsi_submit()); pump();
             remote(read,64);
             if (disturb==4) ring(done|2,cc); // completion plus connector 1
@@ -1630,6 +1640,7 @@ static void insertions() {
             else if (disturb==8) ring(done,3);
             else ring(done,cc);
             remote(sent,16);
+            if (before && fault==DuringGet) interrupt();
             if (disturb==1) remote(usb,16);
             if (disturb==2) remote(bell,23);
             tick+=20; pump();
@@ -1637,6 +1648,7 @@ static void insertions() {
             for(unsigned i=0;i<4;++i) read[28+i]=uint8_t(status>>(8*i));
             remote(read,64);
             remote(sent,16);
+            if (before && fault==DuringAck) interrupt();
             if (disturb==6) ring(done,cc); // GET in ACK phase
             else if (disturb==7) ring(confirmed,cc==1 ? 2 : 1);
             else ring(confirmed,cc);
@@ -1649,6 +1661,12 @@ static void insertions() {
         char buf[512]{};
         auto check=[&](const char *word) {
             assert(nx_altmode_text(buf,sizeof buf)>0 && strstr(buf,word) && !guard.held);
+        };
+        auto cause=[&](const char *word) {
+            const unsigned before=wakes;
+            const int n=nx_pan_cause_text(buf,sizeof buf);
+            assert(n>0 && strstr(buf,word) && !nx_pan_cause_text(buf,size_t(n)) &&
+                   !buf[0] && !nx_pan_cause_text(nullptr,0) && wakes==before && !guard.held);
         };
         s.notify(initialUp); s.complete();
         nxBatteryReading=Reading::capture(s.live.report); pump();
@@ -1664,6 +1682,82 @@ static void insertions() {
         dp[12]=1; remote(dp,32); dp[12]=0;
         usb[12]=0x30; remote(usb,16); usb[12]=0x32;
         check("aux_target=reverse gate=hpd");
+        if (fault>=UsbFirst) {
+            // Both records in one GLINK poll, same monotonic millisecond.
+            // Already-revoked PANs stay invalid until a *new* complete PAN.
+            const bool supply=fault==UsbFirst || fault==PanFirstUsb;
+            const bool panFirst=fault==PanFirstUsb || fault==PanFirstBell;
+            bell[12]=2; bell[16]=1;
+            auto enqueue=[&](bool pan) {
+                assert(!qcom_glink_send(&s.remote,s.pmic,pan ? dp : supply ? usb : bell,
+                                        pan ? 32 : supply ? 16 : 24));
+            };
+            enqueue(panFirst); enqueue(!panFirst); pump();
+            assert(nxAltReading.events==2 && nxAltReading.received==tick && s.acks==2 &&
+                   !nxAltReading.irqChain && !nxBatteryReading.publishable());
+            remote(ack,16);
+            assert(!nx_ucsi_connection(&gen,&value) && nxPanView.confirmed==2);
+            if (panFirst) {
+                check("reason=change");
+                const char *first=supply ? "events=2 reason=usb-change delay_ms=0 gen=1 in_flight=0" :
+                    "events=2 reason=ucsi-bell delay_ms=0 gen=1 in_flight=0 cci=00000002 cc=1";
+                cause(first);
+                ++tick;
+                remote(supply ? bell : usb,supply ? 24 : 16);
+                cause(first); // do not replace the first invalidator
+                remote(dp,32); remote(ack,16);
+                cause("events=3 reason=none");
+            } else cause("events=2 reason=none");
+            check("alt=dp");
+            check("gate=ucsi");
+            assert(s.connectorPackets==5 && !nxBatteryReading.publishable());
+            continue;
+        }
+        if (fault>=DuringGet) {
+            if (fault==DuringGet || fault==DuringAck) {
+                query(host);
+                assert(nx_ucsi_connection(&gen,&value) && gen==2 && value==host &&
+                       s.connectorPackets==10 && s.acks==2 && nxAltReading.events==2);
+                check("qmp_plan=usb3-dp2 usb_data=host qmp_gen=2");
+                continue;
+            }
+            const uint64_t original=nxPortView.sampled;
+            remote(dp,32);
+            assert(nxAltReading.irqChain && nxAltReading.events==2 && nxPanView.waiting &&
+                   !nx_ucsi_connection(&gen,&value) && !gen && !value);
+            check("gate=ack");
+            if (fault==Owed) { ++tick; remote(dp,32); }
+            if (fault==BadAck) ack[12]=1;
+            remote(ack,16);
+            if (fault==BadAck) {
+                assert(nxPanView.state==NxPan::Failed && !nxPortView.status &&
+                       !nx_ucsi_connection(&gen,&value));
+                check("gate=ack");
+                continue;
+            }
+            if (fault==Owed) remote(ack,16);
+            else {
+                assert(nx_ucsi_connection(&gen,&value) && gen==1 && value==host);
+                check("qmp_plan=usb3-dp2 usb_data=host qmp_gen=1");
+                if (fault!=SameTime) ++tick;
+                if (fault==Flipped) dp[13]=0;
+                if (fault==Reassigned) dp[20]=0xc6;
+                if (fault==ChangedMux) {dp[14]=2; dp[20]=0xc3;}
+                if (fault==HpdLow) dp[20]=4;
+                if (fault==Detached) {dp[14]=0; dp[20]=0;}
+                remote(dp,32); remote(ack,16);
+            }
+            assert(s.acks==3 && nxPanView.confirmed==3 && s.connectorPackets==5);
+            if (fault==AfterGet) {
+                assert(nxAltReading.irqChain && nxPortView.sampled==original &&
+                       nx_ucsi_connection(&gen,&value) && gen==1 && value==host);
+                check("qmp_plan=usb3-dp2 usb_data=host qmp_gen=1");
+                tick=original+nx_ucsi::View::validMs;
+                check("gate=ucsi");
+            } else assert(!nxAltReading.irqChain && !nxPortView.status);
+            assert(!nx_ucsi_connection(&gen,&value));
+            continue;
+        }
         if (fault==0) remote(usb,16);
         if (fault==1) remote(bell,24);
         if (fault==2) remote(dp,31);
@@ -1703,6 +1797,11 @@ static void insertions() {
         const bool broken=fault==2 || fault==3 || fault==17;
         check(broken || fault==4 || fault==5 || fault==7 || fault==18 || fault==23 ? "reason=frame" : "reason=change");
         assert(!strstr(buf,"qmp_plan=") && !strstr(buf,"aux_target="));
+        if (broken) cause("events=1 reason=pan-frame");
+        if (fault==4 || fault==7 || fault==18 || fault==23) cause("reason=ucsi-frame");
+        if (fault==5) cause("reason=usb-frame");
+        if (fault==6) cause("reason=usb-change delay_ms=40 gen=2 in_flight=1");
+        if (fault==11) cause("reason=ucsi-status delay_ms=80 gen=2 in_flight=1 cci=20000000 cc=-1 status=406b0800");
         assert(nxAltReading.events==1 && nxAltReading.received==0 &&
                nxAltReading.orientation==2 && !nxAltReading.mux && !nxAltReading.pin &&
                !nxAltReading.hpd && !nxAltReading.irq && !nxAltReading.svid);

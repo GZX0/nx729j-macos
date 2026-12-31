@@ -54,7 +54,7 @@ void reset(Integration &s) {
     nxTrialPending=nxPowerPending=nxExpectedPort=0;
     opens=pass=wakes=nxGlinkState=nxUcsiState=0;
     nxPortRequestedAt=nxPortVerifiedAt=0;
-    assert(!guard.held && !s.connectorPackets);
+    assert(!nx_host_audit_input(1) && !guard.held && !s.connectorPackets);
 }
 
 static void pump(Integration &s) {
@@ -219,7 +219,7 @@ static void stagedPmic() {
 // Use actual transport packets through GLINK, including the two distinct
 // ACK commands. None of the new status reads may enqueue a request.
 static void registerConnector() {
-    for (unsigned fault=0;fault<13;++fault) {
+    for (unsigned fault=0;fault<17;++fault) {
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -239,12 +239,35 @@ static void registerConnector() {
             frame[32]=uint8_t(ports);
             if (ports) {
                 frame[33]=0x2c; frame[34]=0x01; frame[36]=3;
+                frame[37]=0xff; // reserved, not part of the adjacent BCD version
+                frame[38]=0x20; frame[39]=0x01; frame[40]=0x10; frame[41]=0x03;
+                frame[42]=0x20; frame[43]=0x02;
+            } else if ((cci&~2u)==0x80000900) {
+                // Distinct change-bearing and clean payloads. The first
+                // status response cannot become the post-ACK snapshot.
+                frame[32]=cci&2 ? 0x5a : 0x7b;
+                frame[33]=0x56; frame[34]=0x34; frame[35]=0x12;
+                frame[36]=cci&2 ? 0xfd : 0xfe;
             }
             send(frame,sizeof frame);
         };
-        auto command=[&](uint32_t ctrl) {
+        auto cached=[&](const char *expected,bool payload=false) {
+            char data[256];
+            const unsigned packets=s.connectorPackets,w=wakes;
+            const int n=nx_pd_contract_text(data,sizeof data);
+            assert(n>0 && size_t(n)==strlen(data) && strstr(data,expected));
+            assert(bool(strstr(data," rdo="))==payload && bool(strstr(data," bc="))==payload);
+            assert(!strstr(data," uv=") && !strstr(data," ua=") && !strstr(data,"1234565a"));
+            assert(!nx_pd_contract_text(data,size_t(n)) && !data[0]);
+            assert(!nx_pd_contract_text(data,0) && !nx_pd_contract_text(nullptr,1));
+            assert(!guard.held && packets==s.connectorPackets && wakes==w);
+        };
+        auto checkCommand=[&](uint32_t ctrl) {
             assert(s.connectorBytes==64 && s.connectorPacket[8]==0x12);
             for(unsigned i=0;i<4;++i) assert(s.connectorPacket[20+i]==uint8_t(ctrl>>(8*i)));
+        };
+        auto command=[&](uint32_t ctrl) {
+            checkCommand(ctrl);
             send(write,sizeof write); tick+=20; pump(s);
         };
         constexpr uint32_t ack=0x20000000,done=0x80000000,status=done|0x900;
@@ -253,21 +276,23 @@ static void registerConnector() {
         read(0); command(0x80010005); read(done); command(0x20004); read(ack);
         command(0x10012); read(status,0x202b0000); command(0x20004); read(ack);
         assert(nxPortView.events.basic && !nxPortView.events.enabled && nx_ucsi_start(6)<0);
+        cached("rdo=1234567b bc=2 cap_gen=0",true);
         assert(!nx_pan_submit()); pump(s);
         const uint8_t response[16]={0x0c,0x80,0,0,1,0,0,0,0x15};
         send(response,sizeof response);
         assert(nx_ucsi_start(0)==3 && nxPanView.state==NxPan::Listening);
         assert(!nx_ucsi_start(6) && nxPortPending==6 && nx_ucsi_start(6)==-EBUSY);
+        cached("pd_cache=pending");
         pump(s); read(ack);
         command(6);
-        read(done|(fault==1 ? 0x0f00 : 0x1000),0,fault==2 ? 2 : 1);
-        assert(!nxPortView.events.features && !nxPortView.events.altModes);
+        read(done|(fault==1 ? 0x0f00 : 0x1000),0x00404144,fault==2 ? 2 : 1);
+        assert(!nxPortView.events.features && !nxPortView.events.altModes && !nxPortView.events.capGen);
         if (fault==1) {assert(nxPortView.error==nx_ucsi::Query::Rejected);continue;}
         command(0x20004); read(ack);
         if (fault==2) {assert(!nxPortView.events.enabled && nx_ucsi_start(0)==4);continue;}
         command(0xdbe70005);
         if (fault==3) {read(done|4); assert(nx_ucsi_start(0)==4);continue;}
-        const unsigned ci=fault==4 || fault>=10 ? 0 : 2;
+        const unsigned ci=fault==4 || (fault>=10 && fault<=12) ? 0 : 2;
         const uint8_t bell[24]={0x0b,0x80,0,0,2,0,0,0,0x13,0,0,0,2,0,0,0,1};
         read(done|ci); command(0x20004); read(ack|ci);
         assert(nxPortView.events.enabled && !nxPortView.events.confirmed);
@@ -279,7 +304,7 @@ static void registerConnector() {
         if (fault==10 || fault==11) {
             command(0x20004); read(ack);
             assert(!nxPortView.status && !nxPortView.fresh(tick) &&
-                   !nxPortView.events.confirmed && !nx_host_input(2));
+                   !nxPortView.events.confirmed && !nx_host_input(2) && !nx_host_audit_input(2));
             continue;
         }
         command(ci || fault==12 ? 0x30004 : 0x20004);
@@ -292,6 +317,7 @@ static void registerConnector() {
             continue;
         }
         assert(!nxPortView.status && !nxPortView.fresh(tick) && nxPortView.events.confirmed==1);
+        cached("pd_cache=running");
         const unsigned sent=s.connectorPackets;
         tick+=99; pump(s); assert(sent==s.connectorPackets);
         ++tick; pump(s); command(0x10012);
@@ -307,34 +333,191 @@ static void registerConnector() {
                nxPortView.events.lastStatus==0x402b5a44 && nxPortView.events.indications==1);
         assert(nxPortView.status==(fault==9 ? 0x402b5a44u : 0x402b0000u));
         assert(nxPortView.sameAttachment()==(fault!=9));
+        cached("rdo=1234567b bc=2 cap_gen=2 attributes=00404144 ports=1 features=012c "
+               "am_count=3 bc_ver=0120 pd_ver=0310 typec_ver=0220",true);
         assert(nx_ucsi_start(6)<0 && !nxPortPending && nxBatteryReading.phase!=Sample::Complete);
         char line[256];
         assert(nx_ucsi_events_text(line,sizeof line)>0 && strstr(line,"basic=1 ports=1 enabled=1") &&
                strstr(line,"indications=1 confirmed=1 last_gen=2 last_status=402b5a44") &&
                strstr(line,"features=012c am_count=3"));
         assert(s.enables==1 && !s.acks && !s.sensorsOpened);
+        if (fault>=13) {
+            // USB-A reinsertion, gen 5. The ACK+port doorbell can arrive
+            // on either side of the WRITE_BUF receipt. Only a new GET can
+            // tell us whether a second connector change is still pending.
+            const bool beforeReceipt=fault<15, secondChange=(fault%2)==0;
+            auto notify=[&](uint32_t cci) {
+                uint8_t b[sizeof bell]; memcpy(b,bell,sizeof b);
+                for (unsigned i=0;i<4;++i) b[12+i]=uint8_t(cci>>(8*i));
+                send(b,sizeof b);
+            };
+            auto followUp=[&]() {
+                assert(nx_ucsi_start(0)==2 && !nxPortView.status && !nxPortView.fresh(tick) &&
+                       !nxPortView.contract.generation && !nx_host_input(5) && !nx_host_audit_input(5));
+                cached("pd_cache=running");
+                const unsigned packets=s.connectorPackets;
+                tick+=99; pump(s); assert(s.connectorPackets==packets);
+                ++tick; pump(s); assert(s.connectorPackets==packets+1);
+                command(0x10012);
+            };
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            for (unsigned gen=3;gen<5;++gen) {
+                assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+                read(status,0x202b0000); command(0x20004); read(ack);
+                assert(nx_ucsi_start(0)==3 && nxPortView.generation==gen);
+            }
+            const unsigned start=s.connectorPackets;
+            assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+            notify(2); notify(status|2); read(status|2,0x202b5a44);
+            checkCommand(0x30004);
+            if (beforeReceipt) notify(ack|2);
+            send(write,sizeof write);
+            if (!beforeReceipt) notify(ack|2);
+            tick+=20; pump(s); read(ack|2);
+            const auto &trace=nxPortView.trace;
+            assert(trace.notify==3 && trace.reads==3 && trace.bellType==2 &&
+                   trace.bellCci==(ack|2) && trace.cci==(ack|2));
+            assert(nxPortView.events.indications==2 && nxPortView.events.confirmed==2);
+            followUp();
+            if (secondChange) {
+                read(status|2,0x202b0800); command(0x30004); read(ack);
+                followUp();
+            }
+            read(status,0x202b0000); command(0x20004);
+            assert(!nxPortView.status && !nxPortView.contract.generation);
+            read(ack);
+            const auto &events=nxPortView.events;
+            assert(s.connectorPackets==start+(secondChange ? 13u : 9u));
+            assert(events.indications==2u+secondChange && events.confirmed==events.indications &&
+                   events.lastGen==5 && events.lastStatus==(secondChange ? 0x202b0800u : 0x202b5a44u));
+            assert(nx_ucsi_start(0)==3 && nxPortView.generation==5 && nxPortView.version==0x110 &&
+                   nxPortView.status==0x202b0000 && nxPortView.fresh(tick));
+            cached("rdo=1234567b bc=2 cap_gen=2",true);
+            continue;
+        }
+        if (fault==12) {
+            // 2aaa477 powered dock. The old connector ACK cannot revive
+            // a PAN revoked by a later partner change (0x0800).
+            uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,3};
+            dp[20]=0xc4;
+            auto interrupt=[&]() {
+                ++tick; send(dp,sizeof dp); send(response,sizeof response);
+                assert(nxPanView.confirmed==nxAltReading.events && !nxPanView.waiting);
+            };
+            interrupt();
+            assert(!nxPortView.status && !nxAltReading.problem);
+            cached("pd_cache=expired");
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack|2); command(0x10012);
+            read(status|2,0x406b0800); command(0x30004); read(ack);
+            tick+=100; pump(s); command(0x10012);
+            read(status,0x406b0000); command(0x20004); read(ack);
+            assert(nx_ucsi_start(0)==3 && nxPortView.generation==3 && nxPortView.status==0x406b0000 &&
+                   nxPortView.events.lastStatus==0x406b0800 && nxPortView.events.confirmed==2);
+            assert(nxAltReading.problem==nx_alt::Sample::Change &&
+                   nx_pan_cause_text(line,sizeof line)>0 &&
+                   strstr(line,"events=1 reason=ucsi-read") &&
+                   strstr(line,"gen=3 in_flight=1 cci=20000002"));
+            interrupt();
+            assert(!nxAltReading.irqChain && !nxPortView.status &&
+                   nx_pan_cause_text(line,sizeof line)>0 && strstr(line,"events=2 reason=none"));
+            tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+            read(status,0x406b0000); command(0x20004); read(ack);
+            interrupt();
+            assert(nxAltReading.irqChain && nxPortView.generation==4 && nxPortView.status==0x406b0000);
+            // The next GET is queued but has not left the worker. Yielding
+            // to another IRQ must not re-publish generation 4's role.
+            const unsigned packets=s.connectorPackets;
+            assert(!nx_ucsi_start(1));
+            interrupt();
+            assert(nx_ucsi_start(0)==3 && nxAltReading.irqChain && !nxPortPending &&
+                   nxPortView.generation==4 && !nxPortView.status && s.connectorPackets==packets);
+            cached("pd_cache=expired");
+        }
         // Acknowledged changes invalidate the previous USB supply. Wait
         // for the normal refresh, perform a new GET, then two *later*
         // input measurements as on the phone. Never reuse an older pair.
         if (!fault) {
-            assert(!nx_host_input(2));
+            assert(!nx_host_input(2) && !nx_host_audit_input(2));
             tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
-            assert(nxBatteryReading.publishable() && !nx_host_input(2));
+            assert(nxBatteryReading.publishable() && !nx_host_input(2) && !nx_host_audit_input(2));
             assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
             read(status,0x402b0000); command(0x20004); read(ack);
-            assert(nxPortView.generation==3 && nxPortView.events.enabled && !nx_host_input(3));
+            const auto denied=[]() {assert(!nx_host_input(3) && !nx_host_audit_input(3) && !guard.held);};
+            assert(nxPortView.generation==3 && nxPortView.events.enabled);
+            denied();
+            cached("pd_cache=ready gen=3 version=0110 status=402b0000 age_ms=20 "
+                   "rdo=1234567b bc=2 cap_gen=2",true);
+            nxPanView.waiting=true;
+            cached("pd_cache=pending");
+            nxPanView.waiting=false;
+            --nxPortView.contract.generation;
+            cached("pd_cache=unavailable");
+            ++nxPortView.contract.generation;
             assert(!nx_usb_input_submit()); pump(s);
-            s.property(1,4802000,true); pump(s); assert(!nx_host_input(3));
+            s.property(1,4802000,true); pump(s); denied();
             s.property(3,1044000,true); pump(s);
             assert(nx_host_input(3)==1 && !nx_host_input(2));
+            assert(nx_host_audit_input(3)==1 && !nx_host_audit_input(2) && !nx_host_audit_input(0));
             const auto measured=nxInputView;
-            nxInputView.uv=5600000; assert(!nx_host_input(3));
-            nxInputView=measured; nxInputView.ua=-1; assert(!nx_host_input(3));
-            nxInputView=measured; nxInputView.sampled=nxPortView.sampled; assert(!nx_host_input(3));
-            nxInputView=measured; nxPortView.status=0x202b0000; assert(!nx_host_input(3));
-            nxPortView.status=0x402b5a44; assert(!nx_host_input(3));
-            nxPortView.status=0x402b0000; assert(nx_host_input(3)==1);
-            tick+=4000; assert(!nx_host_input(3));
+            const auto packets=s.connectorPackets, w=wakes, inputs=s.inputs;
+            constexpr int limits[]={4499999,4500000,5500000,5500001,5600000,8502000,9500000,9500001};
+            nxInputView.ua=0;
+            for (const auto uv:limits) {
+                nxInputView.uv=uv;
+                assert(nx_host_input(3)==unsigned(uv>=4500000 && uv<=5500000));
+                assert(nx_host_audit_input(3)==unsigned(uv>=4500000 && uv<=9500000));
+            }
+            nxInputView=measured; nxInputView.ua=-1; denied();
+            nxInputView=measured; nxInputView.sampled=nxPortView.sampled; denied();
+            nxInputView=measured; nxInputView.sampled=tick+1; denied();
+            nxInputView=measured; nxInputView.phase=NxInputView::Expired; denied();
+            nxInputView=measured; nxInputView.error=1; denied();
+            nxInputView=measured; nxInputView.generation=0; denied();
+            nxInputView=measured; nxPortView.status=0x202b0000; denied();
+            nxPortView.status=0x402b5a44; denied();
+            nxPortView.status=0x402b0000; assert(nx_host_input(3)==1 && nx_host_audit_input(3)==1);
+            assert(!guard.held && s.connectorPackets==packets && s.inputs==inputs && wakes==w);
+
+            // A new request withdraws the prior pair immediately. Deliver
+            // the actual high-voltage dock values over the simulated wire.
+            assert(!nx_usb_input_submit()); denied(); pump(s);
+            s.property(1,8502000,true); pump(s); denied();
+            s.property(3,1541000,true); pump(s);
+            assert(!nx_host_input(3) && nx_host_audit_input(3)==2);
+            const auto pd=nxInputView;
+            nxInputView.ua=-1; denied(); nxInputView=pd;
+            nxPortDiagnostic=true; denied(); nxPortDiagnostic=false;
+            nxPortPending=1; denied(); nxPortPending=0;
+            nxPortView.events.enabled=false; denied(); nxPortView.events.enabled=true;
+            ++nxPortView.events.indications; denied(); --nxPortView.events.indications;
+            nxPanView.waiting=true; denied(); nxPanView.waiting=false;
+            const auto battery=nxBatteryReading;
+            nxBatteryReading.usb=0; denied(); nxBatteryReading=battery;
+            nxBatteryReading.sampledMs=tick+1; denied(); nxBatteryReading=battery;
+            assert(!nx_host_input(3) && nx_host_audit_input(3)==2);
+            const auto oldPan=nxPanView;
+            const auto oldAlt=nxAltReading;
+            nxPanView.notices=nxPanView.confirmed=271;
+            nxAltReading.events=271;
+            nxAltReading.received=nxPortView.sampled-10;
+            nxAltReading.orientation=0; nxAltReading.svid=0xff01;
+            nxAltReading.mux=3; nxAltReading.pin=4;
+            nxPortView.status=0x406b0000;
+            assert(!nx_host_input(3) && nx_host_audit_input(3)==2);
+            nxInputView=measured;
+            assert(nx_host_input(3)==1 && nx_host_audit_input(3)==1);
+            nxAltReading.hpd=1; denied();
+            nxAltReading.hpd=0; nxAltReading.irq=1; denied();
+            nxAltReading.irq=0; --nxPanView.confirmed; denied();
+            ++nxPanView.confirmed; nxPortView.status=0x406b0800; denied();
+            nxPortView.status=0x406b0000; nxAltReading.received=nxPortView.sampled;
+            denied();
+            nxPanView=oldPan; nxAltReading=oldAlt; nxPortView.status=0x402b0000;
+            nxInputView=pd;
+            tick+=4000; denied();
+            cached("pd_cache=expired");
         }
     }
 }

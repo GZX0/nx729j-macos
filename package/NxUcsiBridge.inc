@@ -29,6 +29,7 @@ static NxPower::View nxPowerView{};
 static unsigned nxPowerPending;
 using NxPan = nx_alt::Subscription;
 static NxPan::View nxPanView{};
+static nx_battery::PanCause nxPanCause{};
 static bool nxPanPending;
 using NxSensors = nx_qsh::Survey;
 static NxSensors::View nxSensorsView{};
@@ -83,6 +84,7 @@ static void nxBatteryInterrupted() {
     nxTrialPending = 0;
     nxTrialView = gNxBattery.trialView();
     nxAltReading = {};
+    nxPanCause = {};
     nxBatteryReading = nx_battery::Reading::capture(gNxBattery.report);
     IOLockUnlock(lock);
 }
@@ -322,6 +324,27 @@ extern "C" int nx_pan_rx_text(char *buf, size_t bytes) {
     }
     return rx.format(buf,bytes,nxBatteryClock(),snprintf);
 }
+// The first invalidator of this exact PAN. Unlike the query trace this
+// includes asynchronous doorbells between GETs. Never issues a request.
+extern "C" int nx_pan_cause_text(char *buf, size_t bytes) {
+    if (!buf || !bytes) return 0;
+    nx_battery::PanCause c{};
+    unsigned events=0;
+    if (auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        if (nxAltReading.listening && nxAltReading.events) {
+            events=nxAltReading.events;
+            c=nxPanCause;
+        }
+        IOLockUnlock(lock);
+    }
+    const int n=snprintf(buf,bytes,
+        "pan_cause=1 events=%u reason=%s delay_ms=%u gen=%u in_flight=%u "
+        "cci=%08x cc=%d status=%08x err=%u",
+        events,c.name(),c.delayMs,c.generation,unsigned(c.inFlight),c.cci,c.cc,c.status,c.error);
+    if (n<=0 || size_t(n)>=bytes) { buf[0]=0; return 0; }
+    return n;
+}
 
 // Successful submissions wake the worker after dropping the view lock.
 // Don't issue a stale queued command after a worker stall.
@@ -338,6 +361,7 @@ static void nxPortService() {
                         now >= nxPortRequestedAt && now - nxPortRequestedAt < 1000;
     const uint64_t queuedAt = nxPortRequestedAt;
     bool quiet = true;
+    bool yielded = false;
 #if defined(NX729J_ADSP) && NX729J_ADSP
     // GLINK may already have received a new port-0 event since the
     // sysctl caller saw the previous, fully acknowledged notification.
@@ -349,7 +373,10 @@ static void nxPortService() {
                 live.state!=NxPan::Enabling && !live.error && !live.waiting &&
                 live.notices==live.confirmed && live.notices==nxPanView.notices;
         if (!quiet) {
-            if (nxPortPending && nxStagedYieldToPan(live)) nxPortPending=0;
+            if (nxPortPending && nxStagedYieldToPan(live)) {
+                nxPortPending=0;
+                yielded=true;
+            }
             nxPanView=live;
         }
     }
@@ -411,14 +438,19 @@ static void nxPortService() {
         }
     }
     nxTrialPending = 0;
-    if (take) nxPortView.phase = nx_ucsi::View::Running;
+    if (take) {
+        nxPortView.phase = nx_ucsi::View::Running;
+        nxPortView.contract = {};
+    }
     if (takeInput) {
         nxInputView.phase = NxInputView::Running;
         if (nxInputView.generation != UINT32_MAX) ++nxInputView.generation;
     }
     nxPortPending = nxInputPending = nxPanPending = nxSensorsPending = false;
     IOLockUnlock(lock);
-    gNxBattery.expireQueued(expiredPort,expiredInput,newTrial,expiredPower);
+    // A retained HPD IRQ may have left the worker's old GET intact.
+    // A request yielded before dispatch must never republish that role.
+    gNxBattery.expireQueued(expiredPort || yielded,expiredInput,newTrial,expiredPower);
     auto pan = gNxBattery.notifications(gGlink, takePan, queuedAt);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     bool late=false;
@@ -432,6 +464,7 @@ static void nxPortService() {
     auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
     auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
     auto alt = gNxBattery.altMode();
+    const auto cause = gNxBattery.panCause();
     IOLockLock(lock);
     nxPortDiagnostic = gNxBattery.connectorOnly();
     nxPortVerifiedAt = now;
@@ -447,6 +480,7 @@ static void nxPortService() {
     }
     // Publish carrier changes and the invalidated role/current together.
     nxAltReading = alt;
+    nxPanCause = cause;
     nxPanView = pan;
     nxPortView = view;
     nxInputView = input;
@@ -496,7 +530,8 @@ extern "C" int nx_usb_input_text(char *buf, size_t size) {
                     v.generation, v.uv, v.ua, unsigned(now-v.sampled), window);
 }
 
-static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *window=nullptr) {
+static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *window=nullptr,
+                               bool requirePanAck=false) {
     pending = false;
     diagnostic = false;
     if (window) *window = 0;
@@ -505,7 +540,8 @@ static nx_ucsi::View nxPortCopy(bool &pending, bool &diagnostic, unsigned *windo
     const auto now = nxBatteryClock();
     IOLockLock(lock);
     auto view = nxPortView;
-    pending = nxPortPending;
+    pending = nxPortPending || (requirePanAck && (nxPanView.state==NxPan::Failed ||
+               nxPanView.waiting || nxPanView.notices!=nxPanView.confirmed));
     if (window) *window = nxConnectorWindow(now);
     diagnostic = nxPortDiagnostic;
     if (diagnostic && !nxConnectorWindow(now)) view = {};
@@ -517,7 +553,7 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
     if (status) *status = 0;
     if (!generation || !status || generation==status) return false;
     bool pending, diagnostic;
-    const auto v = nxPortCopy(pending,diagnostic);
+    const auto v = nxPortCopy(pending,diagnostic,nullptr,true);
     if (pending || diagnostic || !v.fresh(nxBatteryClock())) return false;
     *generation = v.generation;
     *status = v.status;
@@ -529,7 +565,11 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
 // A successful GET followed by a new voltage/current pair on this exact
 // attachment. A new input request or connector event revokes the pair.
 // Neither current alone nor a historical battery report grants host mode.
-extern "C" uint32_t nx_host_input(uint32_t generation) {
+template<bool audit>
+static uint32_t nxHostInputGeneration(uint32_t generation) {
+    // Separate compile-time limits. No caller can select a voltage range
+    // through a request or substitute a cached RDO for the measured pair.
+    constexpr int32_t maxUv=audit ? 9500000 : 5500000;
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock || !generation) return 0;
     IOLockLock(lock);
@@ -540,13 +580,20 @@ extern "C" uint32_t nx_host_input(uint32_t generation) {
     const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
         p.generation==generation && p.fresh(now) && !p.error && p.events.enabled &&
         p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
-        nxPanView.state==NxPan::Listening && nxAltReading.listening &&
-        (p.status>>29==2 || p.status>>29==4) && (p.status&0x3fffffu)==0x2b0000u &&
+        nx_qmp::idlePoweredUsb2(nxAltReading,nxPanView,p,now) &&
         b.publishable() && b.usb==1 && i.fresh(now) && !i.error &&
-        i.sampled>p.sampled && i.uv>=4500000 && i.uv<=5500000 && i.ua>=0;
+        i.sampled>p.sampled && i.uv>=4500000 && i.uv<=maxUv && i.ua>=0;
     const uint32_t result=valid?i.generation:0;
     IOLockUnlock(lock);
     return result;
+}
+extern "C" uint32_t nx_host_input(uint32_t generation) {
+    return nxHostInputGeneration<false>(generation);
+}
+// Passive audit only. A powered dock measured at 8502000 uV may be
+// inspected, but remains ineligible for the live host operation.
+extern "C" uint32_t nx_host_audit_input(uint32_t generation) {
+    return nxHostInputGeneration<true>(generation);
 }
 extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
                                  nx_ucsi::View *port, uint64_t *at) {
@@ -575,6 +622,40 @@ extern "C" int nx_ucsi_events_text(char *buf, size_t size) {
                     e.indications,e.confirmed,e.lastGen,e.lastStatus,v.trace.cci,v.trace.reads,
                     v.trace.notify,unsigned(pending || v.phase==nx_ucsi::View::Running),unsigned(diagnostic),
                     unsigned(e.features),unsigned(e.altModes));
+}
+// Cached protocol fields, never an authorization or a voltage estimate.
+// The connector sample and its registration come from one locked copy.
+// A read must not enqueue a GET, request PDOs, or touch the PMIC.
+extern "C" int nx_pd_contract_text(char *buf, size_t size) {
+    if (!buf || !size) return 0;
+    bool pending, diagnostic;
+    const auto v=nxPortCopy(pending,diagnostic,nullptr,true);
+    const auto now=nxBatteryClock();
+    const auto &e=v.events;
+    const bool valid=!pending && !diagnostic && v.fresh(now) && !v.error &&
+                     v.generation && v.contract.generation==v.generation &&
+                     (v.version==0x110 || v.version==0x120);
+    int n;
+    if (!valid) {
+        const char *state=pending ? "pending" : diagnostic ? "diagnostic" :
+                          v.fresh(now) ? "unavailable" : v.name(now);
+        n=snprintf(buf,size,"pd_cache=%s gen=%u version=%04x err=%u",state,v.generation,v.version,v.error);
+    } else {
+        const bool cap=e.enabled && e.connectors==1 && e.capGen && e.capGen<=v.generation;
+        n=snprintf(buf,size,"pd_cache=ready gen=%u version=%04x status=%08x age_ms=%u "
+                   "rdo=%08x bc=%u cap_gen=%u",v.generation,v.version,v.status,
+                   unsigned(now-v.sampled),v.contract.rdo,unsigned(v.contract.bc),cap ? e.capGen : 0u);
+        if (cap && n>0 && size_t(n)<size) {
+            const int more=snprintf(buf+n,size-size_t(n)," attributes=%08x ports=%u features=%04x "
+                                    "am_count=%u bc_ver=%04x pd_ver=%04x typec_ver=%04x",
+                                    e.attributes,unsigned(e.connectors),unsigned(e.features),unsigned(e.altModes),
+                                    unsigned(e.bcVersion),unsigned(e.pdVersion),unsigned(e.typecVersion));
+            if (more<=0 || size_t(more)>=size-size_t(n)) { buf[0]=0; return 0; }
+            n+=more;
+        }
+    }
+    if (n<=0 || size_t(n)>=size) { buf[0]=0; return 0; }
+    return n;
 }
 extern "C" int nx_ucsi_text(char *buf, size_t size) {
     bool pending, diagnostic;

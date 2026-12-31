@@ -398,9 +398,9 @@ struct BoardDock : ObservedDock {
         if (corruptOnStop && bells && !running) at(cb+0x20)^=0x4000;
         return done;
     }
-    Report runBoard() {
+    Report runBoard(Wiring wiring=Wiring::Routed) {
         BoardHost h(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,
-                    usb3?Link::Usb3:Link::Usb2);
+                    usb3?Link::Usb3:Link::Usb2,wiring);
         const Report result=h.run();
         const unsigned transactions=nread+nwrite+coreReads+maps;
         assert(h.run().result==Result::Refused && transactions==nread+nwrite+coreReads+maps);
@@ -415,6 +415,30 @@ struct BoardDock : ObservedDock {
 };
 
 static void boardPaths() {
+    // The same powered dock before and after unplugging HDMI. No PIPE
+    // grant even though the DP assignment also advertises SuperSpeed.
+    for (unsigned flip=0;flip<2;++flip) for (unsigned i=0;i<10;++i) {
+        BoardDock b(i==6?4:3,flip,3);
+        b.allowQmp=false;
+        b.before.alt.hpd=0;
+        switch (i) {
+        case 1: b.before.alt.hpd=1; break;
+        case 2: b.before.alt.irq=1; break;
+        case 3: b.before.alt.pin=6; break;
+        case 4: b.before.pan.confirmed=1; break;
+        case 5: b.before.alt.received=b.before.port.sampled; break;
+        case 7: b.before.alt.orientation^=1; break;
+        case 8: b.before.port.status=b.port.ucsi=0x406b0800; break;
+        case 9: b.before.alt.problem=nx_alt::Sample::Change; break;
+        }
+        b.after=b.before;
+        const auto r=b.runBoard(Wiring::UtmiOnly);
+        assert(!b.grants);
+        if (!i)
+            assert(r.result==Result::Hub && r.halted && r.linkMbps==480 && r.completions==7 &&
+                   b.bells==7 && !r.details.ports && !b.running && b.coreReads==16);
+        else assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite && !b.bells);
+    }
     for (unsigned id=3;id<=5;++id) for (unsigned flip=0;flip<2;++flip)
     for (unsigned mux=0;mux<=3;++mux) {
         BoardDock b(id,flip,mux);

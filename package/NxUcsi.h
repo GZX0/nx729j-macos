@@ -26,7 +26,18 @@ struct View {
         uint32_t indications = 0, confirmed = 0, lastStatus = 0, lastGen = 0;
         uint16_t features = 0;
         uint8_t altModes = 0;
+        // The PPM capabilities describe this registration, not the
+        // current partner. Subsequent GETs retain the original generation.
+        uint32_t capGen = 0, attributes = 0;
+        uint16_t bcVersion = 0, pdVersion = 0, typecVersion = 0;
     } events{};
+    // UCSI 1.1/1.2 GET_CONNECTOR_STATUS bits 32..63 and 64..65.
+    // A raw request data object without a matching source PDO does not
+    // identify negotiated VBUS, a port limit, or any safe hardware action.
+    struct Contract {
+        uint32_t generation = 0, rdo = 0;
+        uint8_t bc = 0;
+    } contract{};
     static constexpr uint64_t validMs = 4000;
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
@@ -90,7 +101,7 @@ struct Query {
         priorCci = 0;
         noticeCc = unknownCc;
         leg = registerPort ? Capability : enableNotifications ? Basic : Status;
-        portHint = eventSeen = ackEvent = false;
+        portHint = eventSeen = ackEvent = ackPortBell = followed = false;
         bell = enableNotifications || registerPort || session.enabled ? Bell::AwaitComplete : Bell::Disabled;
         changed = false;
         return true;
@@ -110,10 +121,15 @@ struct Query {
         }
         view.phase = View::Failed;
         view.status = 0;
+        view.contract = {};
         view.error = error;
     }
     void invalidate() {
-        if (view.phase == View::Ready) { view.phase = View::Expired; view.status = 0; }
+        if (view.phase == View::Ready) {
+            view.phase = View::Expired;
+            view.status = 0;
+            view.contract = {};
+        }
     }
     // Only for a missed local scheduling window on a healthy link. Check
     // has sent nothing. Get has consumed the idle READ_BUF response but
@@ -199,11 +215,21 @@ struct Query {
                                 !(raw & (1u<<28)) && leg!=Confirm;
             // A doorbell invalidates old observations. It never earns
             // ACK_CONNECTOR_CHANGE by itself. Require the actual READ_BUF.
-            const bool ours = live && valid && (portBell && raw==2 ? true :
-                              commandNotice(portBell ? raw & ~2u : raw,word(p+16)));
+            const uint32_t cc=valid ? word(p+16) : 0;
+            // A bare port indication is not a completion bell. It can
+            // still invalidate an observed CC direction during an ACK.
+            const bool ours = live && valid && (portBell && raw==2 ?
+                              (!cc || !noticeCc || noticeCc==unknownCc || noticeCc==cc) :
+                              commandNotice(portBell ? raw & ~2u : raw,cc));
             if (notice) *notice = !valid ? Notice::Malformed : !ours ? Notice::External :
                                   portBell ? Notice::Connector : Notice::Command;
             if (ours && portBell) {
+                // Only an ACK notification for the outstanding combined
+                // ACK can corroborate a simultaneous new change on port 1.
+                // A prior leg's bell, or a bare port hint, cannot do that.
+                if (leg==Status && ackEvent && raw==(ack|2u) &&
+                    (step==WaitAck || step==Verify || step==WaitVerify))
+                    ackPortBell=true;
                 // The GET payload has already been sampled. A new bell
                 // cannot authorize an ACK for it or revive that sample.
                 if (leg==Status && step>=Ack && !ackEvent) cableChanged();
@@ -238,7 +264,15 @@ struct Query {
         if (indication) {
             portHint=false;
             if (notice) *notice=Notice::Connector;
-            if (ackEvent && step==WaitVerify && cci==ack) {
+            // ACK_COMPLETE and CONNECTOR_CHANGE are independent (A17
+            // USB-A reinsertion, CCI 20000002 in both notify and READ_BUF).
+            // Only accept this shape once, for our registered connector.
+            // This does not acknowledge the next change or publish status.
+            if (ackEvent && step==WaitVerify && cci==ack &&
+                (!ackPortBell || followed || changed || leg!=Status ||
+                 !view.events.basic || view.events.connectors!=1 ||
+                 view.events.indications==UINT32_MAX ||
+                 view.events.indications!=view.events.confirmed+1u)) {
                 stop(Rejected);
                 return true;
             }
@@ -293,10 +327,15 @@ struct Query {
             view.events.connectors=candidate[4];
             if (candidate[4]!=1) stop(Rejected);
             else {
-                // Linux ucsi.h: packed GET_CAPABILITY, offsets 5 and 8.
-                // PPM support only. No attached partner or HPD implied.
+                // Linux ucsi.h: packed 16-byte GET_CAPABILITY. Do not
+                // interpret PPM version fields as a partner's PD revision.
+                view.events.capGen=view.generation;
+                view.events.attributes=word(candidate);
                 view.events.features=uint16_t(candidate[5] | (candidate[6]<<8));
                 view.events.altModes=candidate[8];
+                view.events.bcVersion=uint16_t(candidate[10] | (candidate[11]<<8));
+                view.events.pdVersion=uint16_t(candidate[12] | (candidate[13]<<8));
+                view.events.typecVersion=uint16_t(candidate[14] | (candidate[15]<<8));
                 beginLeg(Register);
             }
         } else if (leg==Basic || leg==Register) {
@@ -310,12 +349,20 @@ struct Query {
             // Discard the change-bearing sample. The same bounded request
             // must receive a separate post-ACK GET and its own ACK.
             eventSeen=false;
-            beginLeg(Confirm);
+            // If the new GET still reports an indication, it earns its
+            // own connector ACK. If it has cleared, only ACK the command.
+            // No replay of the preceding ACK, no renewal of the deadline.
+            followed=indication;
+            beginLeg(followed ? Status : Confirm);
             next=now+100;
         }
         else {
             view.phase = changed ? View::Expired : View::Ready;
             view.status = changed ? 0 : word(candidate);
+            // Publish only the status whose own ACK was verified. In
+            // particular, never expose the pre-ACK change indication or
+            // bytes left in READ_BUF by the preceding capability query.
+            if (!changed) view.contract={view.generation,word(candidate+4),uint8_t(candidate[8]&3)};
         }
         return true;
     }
@@ -334,6 +381,7 @@ private:
     Leg leg=Status;
     uint32_t lockedVersion=0;
     bool changed=false, eventSeen=false, ackEvent=false, portHint=false;
+    bool ackPortBell=false, followed=false;
     bool tracking() const { return leg==Register || view.events.enabled; }
     bool configuring() const { return leg!=Status && leg!=Confirm; }
     unsigned length(unsigned version) const {
@@ -341,7 +389,7 @@ private:
     }
     void beginLeg(Leg nextLeg) {
         leg=nextLeg;
-        ackEvent=false;
+        ackEvent=ackPortBell=false;
         view.sampled=0;
         bell=Bell::AwaitComplete;
         view.trace.getRx=view.trace.ackRx=0;

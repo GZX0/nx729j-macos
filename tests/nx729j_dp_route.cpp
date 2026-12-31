@@ -63,6 +63,87 @@ void notifications() {
     assert(decode(true,1,false,0)==Path::Isolated && decode(true,0,false,0)==Path::Unknown);
 }
 
+// A stable DP dock generates HPD service interrupts at roughly one-second
+// intervals. An IRQ must not move a GET to a different insertion or relabel
+// a pre-HPD query. This exercises the parser without the GLINK transport.
+void irqOrder() {
+    using Sample=nx_alt::Sample;
+    auto pulse=[](Cable &c,uint64_t at,unsigned flags,unsigned direction=0,unsigned pin=4) {
+        uint8_t msg[32]={12,128,0,0, 2,0,0,0, 0x16,0,1,255};
+        msg[13]=uint8_t(direction);
+        msg[14]=pin==3 || pin==5 ? 2 : 3;
+        msg[20]=uint8_t(flags|pin);
+        const auto prev=c.a;
+        assert(c.a.observe(msg,sizeof msg,at));
+        ++c.pan.notices;
+        return c.a.carryDpIrq(prev);
+    };
+    for (unsigned flip=0;flip<2;++flip) for (unsigned pin=3;pin<=6;++pin) {
+        Cable c(flip,pin);
+        for (unsigned i=0;i<3;++i) {
+            const unsigned at=1100+i*1000;
+            assert(pulse(c,at,i==1?64:192,flip,pin));
+            assert(c.a.events==2+i && c.a.received==at && c.a.irqSince==99);
+            assert(!c.get(at).routed()); // newest PAN still owes an ACK
+            ++c.pan.confirmed;
+            const auto route=c.get(at);
+            assert(route.routed() && route.event==2+i && route.generation==1);
+            assert(route.hpd && route.irq==(i!=1));
+            const unsigned invalid[]={98u,99u,at,at+1};
+            for (unsigned bad : invalid) {
+                auto t=c;
+                t.port.sampled=bad;
+                assert(!t.get(at).routed());
+            }
+            auto newer=c;
+            newer.port.sampled=at+1;
+            assert(newer.get(at+1).routed());
+        }
+        assert(c.get(4099).routed() && !c.get(4100).routed());
+        // A falling HPD destroys the chain even on the same DP pin.
+        assert(!pulse(c,3200,0,flip,pin));
+        ++c.pan.confirmed;
+        assert(!c.a.irqChain && !c.a.irqSince && !c.get(3200).routed());
+        assert(!pulse(c,3300,192,flip,pin));
+        ++c.pan.confirmed;
+        assert(!c.get(3300).routed());
+        c.port.sampled=3301;
+        assert(c.get(3301).routed());
+    }
+    for (unsigned i=0;i<12;++i) {
+        Cable c(0,4);
+        unsigned at=200, flags=192, dir=0, pin=4;
+        switch (i) {
+            case 0: at=99; break; // same millisecond
+            case 1: at=98; break;
+            case 2: at=30099; break; // stale
+            case 3: dir=1; break;
+            case 4: pin=6; break; // same mux, different assignment
+            case 5: pin=3; break;
+            case 6: flags=64; break; // no IRQ asserted on either side
+            case 7: flags=128; break;
+            case 8: c.a.withdraw(Sample::Change); break;
+            case 9: c.a.withdraw(Sample::Frame); break;
+            case 10: c.a.events=UINT32_MAX; break;
+            case 11: c.a.hpd=0; break;
+        }
+        assert(!pulse(c,at,flags,dir,pin) && !c.a.irqChain && !c.a.irqSince);
+    }
+    Cable c(0,4);
+    assert(pulse(c,30098,192));
+    ++c.pan.confirmed;
+    c.port.sampled=30000;
+    assert(c.get(30098).routed() && !c.get(30099).routed());
+    assert(!pulse(c,30099,192)); // new frame must earn a fresh GET
+    ++c.pan.confirmed;
+    assert(!c.get(30100).routed());
+    c.port.sampled=30100;
+    assert(c.get(30100).routed());
+    assert(pulse(c,30101,192));
+    c.a.withdraw(Sample::Change);
+    assert(!c.a.irqChain && !c.a.irqSince && !c.a.confirmedBy(30100,30101));
+}
+
 struct Bus {
     uint32_t cfg[2]={0x200,0x1a03}, val[2]={2,0};
     uint32_t in11=1, cfg11=1;
@@ -166,4 +247,4 @@ void switches() {
     assert(s.set(x,a,[](const Target &){return false;})==Switch::Stale && x.val[0]==2);
 }
 }
-int main() {notifications(); switches();}
+int main() {notifications(); irqOrder(); switches();}

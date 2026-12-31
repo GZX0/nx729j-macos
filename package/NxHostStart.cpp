@@ -18,6 +18,7 @@
 extern "C" bool nx_port_evidence(nx_alt::Sample *,nx_alt::Subscription::View *,nx_ucsi::View *,uint64_t *);
 extern "C" bool nx_ucsi_connection(uint32_t *,uint32_t *);
 extern "C" uint32_t nx_host_input(uint32_t);
+extern "C" uint32_t nx_host_audit_input(uint32_t);
 extern "C" bool nx_ac_awake(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
@@ -26,7 +27,7 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t);
 namespace nx_usb::powered {
 namespace {
 enum State : unsigned { Idle, Queued, Running, Retryable, Stopped, Enumerated, Retained };
-unsigned state, requested, input;
+unsigned state, requested;
 struct Summary {
     const char *step;
     unsigned generation, pair, writes, phy, error, hstep, result, commands, mbps, config;
@@ -35,6 +36,12 @@ struct Summary {
     bool halted, pinned;
 };
 Summary history{};
+// Share the one worker and generation barrier. A completed audit consumes
+// its measurement, never changes the published controller state and never
+// becomes a grant for a later host request.
+Summary auditHistory{};
+unsigned auditing;
+bool auditPassed;
 unsigned snapshotLock;
 bool take() {
     return !__atomic_exchange_n(&snapshotLock,1u,__ATOMIC_ACQUIRE);
@@ -70,6 +77,8 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
+    bool auditOnly=false;
+    unsigned previous=Idle;
     static constexpr uint64_t core=0xa600000;
     static bool held(void *p) {
         auto &s=*static_cast<Machine *>(p);
@@ -104,11 +113,14 @@ class Machine final {
         if (!sense_detail::layout(arb) || !rep.find(arb,0x7fd) || (rep.owner&7) ||
             !cc.find(arb,sense_detail::port) || !rep.valid(arb) || !cc.valid(arb)) return false;
         const unsigned block=unsigned(rep.apid)&~3u;
-        mapped=pages[Tx].open(0xc500000+block*BR_CHNL_APID_STRIDE,0x4000,true) &&
+        // The SPMI observer needs to send read commands. For an audit all
+        // other mappings are read-only. Omit the channel writer, the xHC
+        // aperture and the USB2 PHY altogether.
+        mapped=(auditOnly || pages[Tx].open(0xc500000+block*BR_CHNL_APID_STRIDE,0x4000,true)) &&
             pages[Gcc].open(0x138000,0x4000,false) && pages[Power].open(0x150000,0x4000,false) &&
-            pages[Reset].open(0x110000,0x4000,true) && pages[Ref].open(0x1fd4000,0x4000,false) &&
-            pages[Core].open(core,0x8000,true) && pages[Global].open(core+0xc000,0x4000,true) &&
-            pages[Scratch].open(core+0xf8000,0x4000,true) && pages[Phy].open(0x88e0000,0x4000,true);
+            pages[Reset].open(0x110000,0x4000,!auditOnly) && pages[Ref].open(0x1fd4000,0x4000,false) &&
+            (auditOnly || pages[Core].open(core,0x8000,true)) && pages[Global].open(core+0xc000,0x4000,!auditOnly) &&
+            pages[Scratch].open(core+0xf8000,0x4000,!auditOnly) && (auditOnly || pages[Phy].open(0x88e0000,0x4000,true));
         return mapped;
     }
     bool paths() {
@@ -118,7 +130,8 @@ class Machine final {
         const auto now=nowMs();
         if (invalid || !held(this) || now<since || now-since>=1800 ||
             !nx_ac_awake() || !nx_touch_supply_ready() ||
-            (sheng_dp_is_active && sheng_dp_is_active()) || nx_host_input(gen)!=pair)
+            (sheng_dp_is_active && sheng_dp_is_active()) ||
+            (auditOnly ? nx_host_audit_input(gen) : nx_host_input(gen))!=pair)
             invalid=true;
         return !invalid;
     }
@@ -173,8 +186,8 @@ class Machine final {
         nx_port_live::Status port{};
         uint64_t t=0,u=0;
         if (!evidence(a,t) || !contact(port) || !evidence(b,u) || u<t || u-t>=500 ||
-            !nx_host_path::assess(a,port,b,u).usb2 || b.pan.notices ||
-            (b.port.status!=0x402b0000 && b.port.status!=0x802b0000) ||
+            !nx_host_path::assess(a,port,b,u).usb2 ||
+            !nx_qmp::idlePoweredUsb2(b.alt,b.pan,b.port,u) ||
             port.repeater.kind!=0xb0e || !port.repeater.tuned || port.repeater.enable!=0x80 ||
             port.repeater.ok==255 || !(port.repeater.ok&0x80) ||
             (!(port.repeater.tune==nx_eusb2::mainline) && !(port.repeater.tune==nx_eusb2::vendor)) ||
@@ -200,8 +213,8 @@ class Machine final {
         if (pa>=0x150000 && pa<=0x15001c) return pages[Power].va+(pa-0x150000)/4;
         if (pa==0x112000) return pages[Reset].va+0x2000/4;
         if (pa==0x1fd5108 || pa==0x1fd5118) return pages[Ref].va+(pa-0x1fd4000)/4;
-        if (phyRegister(pa)) return pages[Phy].va+(pa-0x88e0000)/4;
-        if (pa>=core && pa<core+xhci::aperture) return pages[Core].va+(pa-core)/4;
+        if (!auditOnly && phyRegister(pa)) return pages[Phy].va+(pa-0x88e0000)/4;
+        if (!auditOnly && pa>=core && pa<core+xhci::aperture) return pages[Core].va+(pa-core)/4;
         if (pa>=core+0xc000 && pa<core+0xc800) return pages[Global].va+(pa-core-0xc000)/4;
         if (pa==core+0xf8808 || pa==core+0xf8810 || pa==core+0xf8830)
             return pages[Scratch].va+(pa-core-0xf8000)/4;
@@ -221,7 +234,7 @@ public:
     }
     bool evidence(nx_host_path::Evidence &v,uint64_t &now) {
         return active() && nx_port_evidence(&v.alt,&v.pan,&v.port,&now) &&
-               v.port.generation==gen && !v.pan.notices;
+               v.port.generation==gen && nx_qmp::idlePoweredUsb2(v.alt,v.pan,v.port,now);
     }
     bool contact(nx_port_live::Status &s) {
         if (!active()) return false;
@@ -241,6 +254,7 @@ public:
         return word!=UINT32_MAX;
     }
     bool writeHost(uint64_t pa,uint32_t word) {
+        if (auditOnly) return false;
         auto *p=reg(pa);
         if (!p || !held(this) || !domain.ready()) return false;
         if (host) {
@@ -257,6 +271,7 @@ public:
         return true;
     }
     bool updateGcc(uint64_t pa,uint32_t clear,uint32_t set) {
+        if (auditOnly) return false;
         auto *p=reg(pa);
         return pa==0x112000 && p && (clear|set)==1 && !(clear&set) &&
                line() && sm8550_gcc_update32(p,clear,set);
@@ -267,6 +282,7 @@ public:
             transaction(guard,br_read8(pages[Obs].va,&arb,rep.apid,address,&v));
     }
     bool writeRepeater(uint8_t address,uint8_t v) {
+        if (auditOnly) return false;
         if ((address!=0xe8 && address!=0xed) || v!=0x40 || !line()) return false;
         ObserverGuard guard;
         return guard.ready() && paths() && transaction(guard,
@@ -287,24 +303,28 @@ public:
     }
     // No ownership of the shared USB3/DP lanes in this USB2 operation.
     bool qmpHeld(uint64_t,const nx_qmp::Route &,xhci::Link) { return false; }
-    State run(unsigned generation,unsigned inputGen) {
-        gen=report.generation=generation;
-        pair=report.pair=inputGen;
+    Machine(unsigned generation,unsigned inputGen,bool passive,unsigned prior)
+        :gen(generation),pair(inputGen),auditOnly(passive),previous(prior) {}
+    bool inspect() {
+        report.generation=gen;
+        report.pair=pair;
         since=nowMs();
         report.step="maps";
-        if (!open()) return Retryable;
+        if (!open()) return false;
         owner=true;
         report.step="rails";
-        if (!rails()) return Retryable;
+        if ((auditOnly && !active()) || !rails()) return false;
         powered=true;
         report.step="dock";
-        if (!dock()) return Retryable;
+        if (!dock()) return false;
         report.step="handoff";
         const auto pre=hostphy::Transition<Machine>(*this,gen).audit();
         report.phy=pre.stage; report.error=pre.error;
         report.reg=unsigned(pre.pa); report.last=pre.value;
-        if (pre.error || pre.stage!=hostphy::Clocks || pre.touched || !halted(this) || !line())
-            return Retryable;
+        return !pre.error && pre.stage==hostphy::Clocks && !pre.touched && halted(this) && line();
+    }
+    State run() {
+        if (auditOnly || !inspect()) return Retryable;
         report.step="dma";
         const bool mappedDma=domain.prepare(gen,this,held,halted);
         report.pinned=domain.retained();
@@ -313,7 +333,7 @@ public:
         report.step="power";
         if (!dock() || !rails() || !clocks()) return Stopped;
         report.step="phy";
-        const auto phy=hostphy::prepare(*this,generation);
+        const auto phy=hostphy::prepare(*this,gen);
         report.phy=phy.stage; report.error=phy.error; report.reg=unsigned(phy.pa);
         report.last=phy.value; report.writes=phy.writes; report.repeater=phy.repeater;
         if (!phy.ready()) return phy.touched?Retained:Stopped;
@@ -323,7 +343,8 @@ public:
         if (!halted(this) || !rails() || !dock()) return Retained;
         report.step="hub";
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
-                              domain.window(),domain.config(),xhci::Link::Usb2);
+                              domain.window(),domain.config(),xhci::Link::Usb2,
+                              xhci::Wiring::UtmiOnly);
         const auto r=probe.run();
         report.dma=domain.status();
         report.hstep=unsigned(r.step); report.result=unsigned(r.result);
@@ -339,13 +360,18 @@ public:
         thread_set_thread_name(current_thread(),"nx_host");
         __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
         auto &s=*static_cast<Machine *>(p);
-        State done=s.run(requested,input);
-        if (done==Retryable) {
+        const bool pass=s.auditOnly && s.inspect();
+        const unsigned done=s.auditOnly ? s.previous : unsigned(s.run());
+        if (s.auditOnly || done==Retryable) {
             s.owner=false;
             for (auto &w:s.pages) w.close();
         }
         while (!take()) IOSleep(1);
-        history=s.report;
+        if (s.auditOnly) {
+            auditHistory=s.report;
+            auditPassed=pass;
+            auditing=0;
+        } else history=s.report;
         __atomic_store_n(&state,done,__ATOMIC_RELEASE);
         drop();
         thread_terminate(current_thread());
@@ -354,25 +380,26 @@ public:
 } // namespace
 } // namespace nx_usb::powered
 
-extern "C" int nx_host_submit(unsigned gen) {
+static int nxHostQueue(unsigned gen,bool audit) {
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
-    const unsigned token=nx_host_input(gen);
+    const unsigned token=audit ? nx_host_audit_input(gen) : nx_host_input(gen);
     if (!token) return -EAGAIN;
     if (!take()) return -EBUSY;
     const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
-    if ((prior!=Idle && prior!=Retryable) || gen<=requested) {
+    if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation) {
         drop();
         return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
     }
     alignas(Machine) static uint8_t storage[sizeof(Machine)];
     const unsigned old=requested;
-    requested=gen;
-    input=token;
+    if (audit) auditing=gen;
+    else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::worker,new(storage) Machine{},&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,prior),&thread)!=KERN_SUCCESS) {
         requested=old;
+        auditing=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
         drop();
         return -ENOMEM;
@@ -382,10 +409,28 @@ extern "C" int nx_host_submit(unsigned gen) {
     return 0;
 }
 
+extern "C" int nx_host_submit(unsigned gen) { return nxHostQueue(gen,false); }
+extern "C" int nx_host_audit_submit(unsigned gen) { return nxHostQueue(gen,true); }
+extern "C" int nx_host_audit_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"audit=busy");
+    const unsigned active=auditing;
+    const auto r=auditHistory;
+    const bool pass=auditPassed;
+    drop();
+    if (active) return snprintf(out,n,"audit=running gen=%u",active);
+    if (!r.generation) return snprintf(out,n,"audit=idle");
+    return snprintf(out,n,"audit=%s gen=%u input=%u step=%s rail=%d page=%03x phy=%u err=%u "
+        "reg=%08x value=%08x writes=%u dma=%d",pass?"pass":"blocked",r.generation,r.pair,
+        r.step,r.rails,r.page,r.phy,r.error,r.reg,r.last,r.writes,r.dma);
+}
+
 extern "C" int nx_host_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;
     if (!take()) return snprintf(out,n,"host=busy");
+    if (auditing) { drop(); return snprintf(out,n,"host=busy"); }
     const unsigned s=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     const bool pending=s==Queued || s==Running;
     const auto r=pending ? Summary{}:history;

@@ -887,6 +887,17 @@ static int nx_wcn_status SYSCTL_HANDLER_ARGS {
 static const char d_wcn[] BDE_DC = "NX729J Wi-Fi startup state";
 SYSCTL_PROC(_kern, OID_AUTO, wcn, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_wcn_status, "A", d_wcn);
+extern int nx_wifi_adsp_ready(void) __attribute__((weak_import));
+static int nx_wcn_ready SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_wifi_adsp_ready) return ENOTSUP;
+  const int value = nx_wifi_adsp_ready();
+  return SYSCTL_OUT(req, &value, sizeof value);
+}
+static const char d_wcn_ready[] BDE_DC = "NX729J Wi-Fi prerequisites for a new ADSP claim";
+SYSCTL_PROC(_kern, OID_AUTO, nxwcn_ready, CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_wcn_ready, "I", d_wcn_ready);
 #endif
 extern char native_wifi_note[128][112] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_note_n __attribute__((weak_import));
@@ -1017,11 +1028,15 @@ extern int nx_altmode_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_submit(void) __attribute__((weak_import));
 extern int nx_pan_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pan_rx_text(char *, size_t) __attribute__((weak_import));
+extern int nx_pan_cause_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_submit(void) __attribute__((weak_import));
 extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_events_text(char *, size_t) __attribute__((weak_import));
+extern int nx_pd_contract_text(char *, size_t) __attribute__((weak_import));
 extern int nx_host_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_text(char *, size_t) __attribute__((weak_import));
+extern int nx_host_audit_submit(unsigned) __attribute__((weak_import));
+extern int nx_host_audit_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
 extern int nx_power_sensor_submit(unsigned) __attribute__((weak_import));

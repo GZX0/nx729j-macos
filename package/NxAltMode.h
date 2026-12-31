@@ -15,12 +15,19 @@ struct Sample {
     uint8_t orientation = 2, mux = 0, pin = 0, hpd = 0, irq = 0;
     bool listening = false;
     enum Problem : uint8_t { None, Mux, Svid, Orientation, Assignment, Irq, Change, Frame } problem = None;
+    // Keep the most recent interrupt separate from the HPD/assignment
+    // transition which still needs a later GET_CONNECTOR_STATUS. Zero is
+    // a valid timestamp, including the first millisecond of a test.
+    bool irqChain = false;
+    uint64_t irqSince = 0;
 
     // Do not synthesize another PAN event or extend its lifetime. Only a
     // new, complete notification can restore an old insertion's polarity.
     void withdraw(Problem why) {
         if (!events) return;
         problem = why;
+        irqChain = false;
+        irqSince = 0;
         svid = mux = pin = hpd = irq = 0;
         orientation = 2;
     }
@@ -55,6 +62,8 @@ struct Sample {
         // or wrap to zero (reserved for no-events) and hide a detach.
         events = events == UINT32_MAX ? 1u : events + 1u;
         received = now;
+        irqChain = false;
+        irqSince = 0;
         if (problem != None) {
             withdraw(problem);
             return true;
@@ -72,6 +81,32 @@ struct Sample {
         return listening && events && now >= received && now - received < freshnessMs;
     }
     bool fresh(uint64_t now) const { return problem == None && recent(now); }
+    // The GLINK owner calls this once, after accepting the new PAN and
+    // verifying that its predecessor was already acknowledged. HPD IRQ
+    // pulses (including a return to IRQ=0) are DP service requests. Keep
+    // the original GET ordering only across a continuous high HPD, never
+    // a detach, a new lane assignment, an ordinary repeat or a stale PAN.
+    // Each interrupt keeps its own event serial, timestamp and ACK debt.
+    bool carryDpIrq(const Sample &previous) {
+        if (irqChain || !fresh(received) || !previous.fresh(received) ||
+            previous.events==UINT32_MAX || events!=previous.events+1 ||
+            received<=previous.received || hpd!=1 || previous.hpd!=1 ||
+            (irq|previous.irq)!=1 || orientation>1 || orientation!=previous.orientation ||
+            svid!=0xff01 || svid!=previous.svid || mux!=previous.mux || pin!=previous.pin ||
+            !((mux==2 && (pin==3 || pin==5)) || (mux==3 && (pin==4 || pin==6)))) return false;
+        const uint64_t anchor=previous.irqChain ? previous.irqSince : previous.received;
+        if (anchor>previous.received || received-anchor>=freshnessMs) return false;
+        irqSince=anchor;
+        irqChain=true;
+        return true;
+    }
+    // Callers also require a fresh, confirmed UCSI result and all PAN
+    // acknowledgements. Never advance or renew a connector sample here.
+    bool confirmedBy(uint64_t sampled,uint64_t now) const {
+        if (!fresh(now) || sampled>now) return false;
+        if (sampled>received) return true;
+        return irqChain && irqSince<sampled && sampled<received && now-irqSince<freshnessMs;
+    }
     const char *state(uint64_t now) const {
         if (!listening) return "offline";
         if (!events) return "no-events";

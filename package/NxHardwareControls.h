@@ -231,7 +231,9 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 8 ? nx_host_text :
+  int (*snapshot)(char *, size_t) = arg2 == 11 ? nx_host_audit_text :
+                                     arg2 == 10 ? nx_pd_contract_text :
+                                     arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
                                      arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
                                      arg2 == 5 ? nx_power_sensor_text :
                                      arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
@@ -266,6 +268,27 @@ SYSCTL_PROC(_kern, OID_AUTO, nxhost_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_host_action, "I", d_nx_host_start);
 SYSCTL_PROC(_kern, OID_AUTO, nxhost, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 8,
             nx_connector_snapshot, "A", d_nx_host);
+// Separate entry point. A missing audit provider must never fall back to
+// the host controller, even for the same valid connector generation.
+static int nx_host_audit_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2) return EINVAL;
+  if (!nx_host_audit_submit || !nx_host_audit_text) return ENOTSUP;
+  const int rc=nx_host_audit_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
+static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_host_audit_action, "I", d_nx_host_audit_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 11,
+            nx_connector_snapshot, "A", d_nx_host_audit);
 static const char d_nx_ucsi[] BDE_DC = "NX729J cached connector query (no role change)";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_query, "I", d_nx_query);
@@ -274,6 +297,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxucsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKE
 static const char d_nx_ucsi_events[] BDE_DC = "NX729J cached UCSI connector indication and ACK history";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_events, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 7,
             nx_connector_snapshot, "A", d_nx_ucsi_events);
+static const char d_nx_pd_contract[] BDE_DC = "NX729J cached UCSI RDO, BC status and PPM capability fields";
+SYSCTL_PROC(_kern, OID_AUTO, nxpd_contract, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 10,
+            nx_connector_snapshot, "A", d_nx_pd_contract);
 static const char d_nx_input_query[] BDE_DC = "NX729J manual USB input voltage and current GETs";
 static const char d_nx_input[] BDE_DC = "NX729J cached USB input in microvolts and signed microamps";
 SYSCTL_PROC(_kern, OID_AUTO, nxusbinput_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
@@ -295,6 +321,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED
 static const char d_nx_pan_rx[] BDE_DC = "NX729J cached PAN receive history before port filtering";
 SYSCTL_PROC(_kern, OID_AUTO, nxpan_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 6,
             nx_connector_snapshot, "A", d_nx_pan_rx);
+static const char d_nx_pan_cause[] BDE_DC = "NX729J cached first withdrawal of the latest port-0 PAN";
+SYSCTL_PROC(_kern, OID_AUTO, nxpan_cause, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 9,
+            nx_connector_snapshot, "A", d_nx_pan_cause);
 static const char d_nx_sensors_query[] BDE_DC = "NX729J manual SSC metadata discovery on a live ADSP (no streaming)";
 static const char d_nx_sensors[] BDE_DC = "NX729J cached SSC metadata (light, proximity, accel, gyro, mag, pressure)";
 SYSCTL_PROC(_kern, OID_AUTO, nxsensors_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,

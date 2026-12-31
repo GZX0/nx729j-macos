@@ -311,6 +311,18 @@ fake_sysctl() {
                 p, writes = self.staged(first=ready, after=ready, port=USB2_PORT.replace(old, new))
                 self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
 
+    def test_acknowledged_bc_never_implies_device(self):
+        ready = PATH_READY.replace("402b0000", "002a0000")
+        obs = (PATH_PORT.replace("402b0000", "002a0000").replace("data=host","data=unknown") +
+               " dp=inactive" + PATH_BLOCKED.replace("pan-ack","partner"))
+        for old,new in (("partner","partner"), ("partner","pending"), ("cc1","cc2"),
+                        ("usb2=0","usb2=1"), ("data=unknown","data=device"), ("sm=39","sm=39 spmi=00000009"),
+                        ("ucsi_gen=6","ucsi_gen=5"), ("partner","ucsi"), ("sm=39","sm=c3")):
+            p,writes=self.staged(first=ready,after=ready,port=obs.replace(old,new))
+            self.assertEqual((p.returncode,writes),(1,[STAGED,PROBE]))
+            self.assertEqual("BC input detected" in p.stderr, new in ("partner","pending"), p.stderr)
+            self.assertNotIn("data=device", p.stdout)
+
     def test_latched_change_reports_only_the_ucsi_partner(self):
         # Two actual 1.1 observations. A dock and a PC both supplied VBUS.
         # The physical samples agree, but neither status can establish a role.

@@ -60,11 +60,11 @@ class Transition {
         if (!live() || !hw.evidence(a,begin) || begin<last || a.pending ||
             !a.port.fresh(begin) || !hw.contact(cc) || !hw.evidence(b,end) ||
             end<begin || !live() || end>last) return fail(Stale);
-        // Single powered UFP or cable+UFP. With an Alt Mode grant the
-        // shared PIPE mux must remain under the separate QMP owner.
+        // A dock may retain its pin D assignment with HDMI unplugged.
+        // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if ((p.status!=0x402b0000 && p.status!=0x802b0000) ||
-            b.pan.notices || !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
+        if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
+            !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
         const auto t=cc.contact();
         if (insertion.generation) {
             if (insertion.generation!=p.generation || insertion.status!=p.status ||
@@ -105,7 +105,7 @@ class Transition {
         nx_usb::Report r{};
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
         if (nx_usb::detail::clocks(load,r)) return fail(Power);
-        uint32_t m,u;
+        uint32_t m,u,div;
         if (!expect(gcc+0x3902c,1,0) || !read(gcc+0x39030,m)) return false;
         // gcc-sm8550.c, ftbl_gcc_usb30_prim_master_clk_src: GPLL0
         // 600 MHz / 2.5, / 3, / 4.5 or GPLL0-even / 4.5, 19.2 MHz XO.
@@ -113,9 +113,17 @@ class Transition {
         const unsigned root=m&0x371f;
         if (root!=0x104 && root!=0x105 && root!=0x108 && root!=0x608) return fail(Power);
         if (!initial && master!=m) return fail(Stale);
+        // sm8550.dtsi assigns 19.2 MHz to MOCK_UTMI. The 19.2 MHz
+        // bi_tcxo_div2 root feeds a separate, read-only GCC post-divider
+        // (gcc-sm8550.c, clk_regmap_div_ro_ops, divisor = [3:0] + 1).
+        // Bracket the root sample at each handoff. Never program the divider.
+        if (!read(gcc+0x3905c,div)) return false;
+        if (div&15u) return fail(initial ? Power : Stale);
         if (!expect(gcc+0x39044,1,0) || !read(gcc+0x39048,u)) return false;
         if (u&0x371e) return fail(Power);
         if (!initial && mock!=u) return fail(Stale);
+        if (!expect(gcc+0x39044,1,0) || !read(gcc+0x3905c,div)) return false;
+        if (div&15u) return fail(Stale);
         master=m; mock=u;
         return true;
     }

@@ -34,6 +34,11 @@ def stage(ctx, kernel, payload):
             b'NXWDT t=', b'NXMON t=', b'NXRUN ms=', b'NXLOG ms=', b'NXFRAME valid=', b'NXDISP kext=',
             b'NXWAIT step=', b'after_x2=', b'NXPANEL AppleDisplay', b'AppleDisplay\0',
             b'nxhost_start\0', b'nxhost\0', b'nxucsi_events\0', b'nxpan_rx\0',
+            b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',
+            b'_nx_host_audit_input\0', b'_nx_host_audit_text\0',
+            b'nxpan_cause\0', b'_nx_pan_cause_text\0',
+            b'nxpd_contract\0', b'_nx_pd_contract_text\0',
+            b'nxwcn_ready\0', b'_nx_wifi_adsp_ready\0',
             b'host=%s gen=%u step=%s', b'NX729J USB2 powered-hub enumeration',
             b'_nx_host_submit\0', b'_nx_host_input\0', b'_nx_host_text\0')):
         raise ValueError("kernel does not match this installation or diagnostic build")

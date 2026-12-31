@@ -215,28 +215,59 @@ inline Status sample(const br_arbiter &arb, Read read) {
     return result;
 }
 
-// EE0 interactive observer only. Use the validated channel's saved PPID
-// and the exact status from br_wait_status. Neither needs a second access.
+// One EE0 observation. Use the validated channel's saved PPID and the
+// exact status from br_wait_status. Neither needs a second access.
+namespace detail {
 template<class Ready>
-inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
+inline Status mappedOnce(const br_arbiter &arb, volatile uint32_t *observer, Ready &ready, bool &dropped) {
+    dropped = false;
     if (!ready()) return {};
     int failedApid = -1;
     uint8_t failedReg = 0;
     uint32_t failure = 0;
-    bool stopped = false;
+    bool stopped = false, completedDrop = false;
     auto s = sample(arb, [&](int apid, uint8_t reg, uint8_t *out) {
         // A lost readiness check is not a timed-out hardware transaction.
         // Stop issuing commands, including during the optional repeater read.
         if (!ready()) { stopped = true; return 2; }
         const int rc = br_read8_status(observer, &arb, apid, reg, out, &failure);
-        if (rc) { failedApid = apid; failedReg = reg; }
+        if (rc) {
+            failedApid = apid;
+            failedReg = reg;
+            // Linux a79543c drivers/spmi/spmi-pmic-arb.c, v7 uses
+            // check_chnl_status_v1. Require exactly DONE | DROPPED.
+            completedDrop = rc == 2 && failure == 0x09;
+        }
         return rc;
     });
     if (stopped || !ready()) return {};
     s.failedApid = failedApid;
     s.failedReg = failedReg;
     s.failedStatus = failure;
+    dropped = completedDrop;
     return s;
+}
+} // namespace detail
+
+// The powered-host check always gets a single attempt.
+template<class Ready>
+inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
+    bool dropped;
+    return detail::mappedOnce(arb, observer, ready, dropped);
+}
+
+// Desktop diagnostics only. These two non-destructive reads were dropped
+// on NX729J. Discard the entire observation, including any completed CC
+// pair. Reacquire the observer and rediscover the APIDs before starting
+// at REVID again. The caller brackets both attempts with the same GPIO,
+// UCSI and PAN freshness checks. Never retry a byte inside a sample.
+template<class Ready>
+inline Status sampleInteractive(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
+    bool dropped;
+    const auto first = detail::mappedOnce(arb, observer, ready, dropped);
+    if (!dropped || !((first.failedPpid == 0x72b && first.failedReg == 0x0b) ||
+                      (first.failedPpid == 0x7fd && first.failedReg == 0x46))) return first;
+    return detail::mappedOnce(arb, observer, ready, dropped);
 }
 
 // Optional snapshots from qcom_ucsi_connection and sheng_dp_is_active.

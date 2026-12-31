@@ -56,7 +56,7 @@ snapshot() {
         gen=uint(2,"gen",max); basic=uint(3,"basic",1); ports=uint(4,"ports",255)
         enabled=uint(5,"enabled",1); seen=uint(6,"indications",max); confirmed=uint(7,"confirmed",max)
         last=uint(8,"last_gen",max); raw=hexword(9,"last_status",8); cci=hexword(10,"cci",8)
-        reads=uint(11,"reads",max); uint(12,"bells",max)
+        reads=uint(11,"reads",max); bells=uint(12,"bells",max)
         busy=uint(13,"busy",1); diagnostic=uint(14,"diagnostic",1)
         # Newer builds also publish the PPM feature word and the
         # advertised Alt Mode count. Neither grants a mux or data role.
@@ -112,8 +112,11 @@ snapshot() {
             # GET may preserve that proof, but must have its own final ACK.
             if (gen==max || enabled || ports || seen || window<1500 || reads<(gen==1 ? 5 : 3)) exit 1
         } else {
-            if (gen!=previous+1 || ver!=version || !enabled || ports!=1 || seen>1 ||
-                (seen && (last!=gen || substr(raw,5,1)~/[89a-f]/)) || reads<(seen ? 9 : 7)) exit 1
+            # A second event needs ACK+port-1 corroboration and a
+            # separate status/ACK round before the final clean sample.
+            if (gen!=previous+1 || ver!=version || !enabled || ports!=1 || seen>2 ||
+                (seen==2 && !bells) || (seen && (last!=gen || substr(raw,5,1)~/[89a-f]/)) ||
+                reads<7+2*seen) exit 1
         }
         next
     }

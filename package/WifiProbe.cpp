@@ -2510,7 +2510,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
             return nx_port_live::withDirection(pin,[&]() {
-                return nx_port_live::sampleMapped(arb, observer.va, ready);
+                return nx_port_live::sampleInteractive(arb, observer.va, ready);
             });
         }, sheng_dp_is_active && sheng_dp_is_active());
         evidence(after,ended);
@@ -2688,10 +2688,10 @@ static int nxWcnSeal(const volatile uint32_t *rsc, nx_wcn::Drv2Handoff &handoff)
     return 0;
 }
 
-// Thread context only. The Wi-Fi data path continues over PCIe MSI 141.
-// All failures before sealing are retryable without any register writes.
-extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *handoff) {
-    if (!handoff || !nx_online::allowed()) return -EINVAL;
+// Thread context only. Take the station snapshot before acquiring gWcnLock.
+// Keep the readiness query and the real handoff on the same admission path.
+static int nxWcnPrerequisites(IOLock *&lock) {
+    if (!nx_online::allowed()) return -EINVAL;
     if (!__atomic_load_n(&nxWcnStackStarted, __ATOMIC_ACQUIRE) || !nx_touch_supply_ready() ||
         !nx_wcn_dma::ready() || native_wifi_stats[0] != 17 || native_wifi_stats[15] != 0x110717cb ||
         native_wifi_stats[20] != 0x3f || !(native_wifi_pon[9] & (1u << 31)) ||
@@ -2703,8 +2703,28 @@ extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *handoff) {
     const char *name = ifp ? ifnet_name(ifp) : nullptr;
     if (!name || strcmp(name, "en") || ifnet_unit(ifp) != 0 || !(ifnet_flags(ifp) & IFF_UP)) return -EAGAIN;
     if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return -ENXIO;
-    IOLock *lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
-    if (!lock) return -EAGAIN;
+    lock = __atomic_load_n(&gWcnLock, __ATOMIC_ACQUIRE);
+    return lock ? 0 : -EAGAIN;
+}
+
+// A hint before the one-shot ADSP request. Never create a lock, map DRV2,
+// publish an observation, reserve a vote or seal the handoff on a read.
+extern "C" int nx_wifi_adsp_ready(void) {
+    IOLock *lock = nullptr;
+    if (nxWcnPrerequisites(lock)) return 0;
+    IOLockLock(lock);
+    const bool ready = !nxWcnSealed && gWcnOwners == (1u << SHENG_WCN_WLAN);
+    IOLockUnlock(lock);
+    return ready ? 1 : 0;
+}
+
+// The Wi-Fi data path continues over PCIe MSI 141. Recheck even if the
+// readiness query just succeeded. Only nxWcnSeal validates live DRV2.
+extern "C" int nx_wifi_adsp_claim(nx_wcn::Drv2Handoff *handoff) {
+    if (!handoff) return -EINVAL;
+    IOLock *lock = nullptr;
+    const int prerequisites = nxWcnPrerequisites(lock);
+    if (prerequisites) return prerequisites;
     Window rsc{};
     if (!mapWindow(rsc, kRscDrv, 0x2000, kIOMapInhibitCache | kIOMapReadOnly)) {
         release(rsc);
