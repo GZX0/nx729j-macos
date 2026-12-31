@@ -59,9 +59,9 @@ struct Route {
     }
 };
 
-// NX729J 2aaa477, generation 4: unplugging HDMI lowered HPD but did not
-// remove the USB-C dock's DP pin D assignment. D+/D- are independent of
-// those lanes. This is only eligibility for the isolated UTMI operation.
+// NX729J docks: Pin D (2aaa477) and Pin C (27867a2) retain an assignment
+// at HPD low. D+/D- are independent of both lane plans. Recheck a fresh
+// acknowledged assignment, not the last observed wire packet.
 // It never authorizes changing PIPE, QMP, AUX, VBUS, PD or a power rail.
 inline bool idlePoweredUsb2(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
                            const nx_ucsi::View &p,uint64_t now) {
@@ -73,10 +73,11 @@ inline bool idlePoweredUsb2(const nx_alt::Sample &a,const nx_alt::Subscription::
     if (!pan.notices)
         return (p.status==0x402b0000 || p.status==0x802b0000) &&
                !a.events && !a.received && a.orientation==2 && !a.mux && !a.svid && !a.pin;
-    if (p.status!=0x406b0000 || a.mux!=3 || a.pin!=4 || a.svid!=0xff01 ||
+    const bool four=a.mux==2 && a.pin==3, two=a.mux==3 && a.pin==4;
+    if (p.status!=0x406b0000 || (!four && !two) || a.svid!=0xff01 ||
         !a.received || a.received>=p.sampled) return false;
     const auto r=Route::select(a,pan,p,false,now);
-    return r.mode==Mode::Usb3Dp2 && r.data==Data::Host && !r.source && r.consistent();
+    return r.mode==(four ? Mode::Dp4 : Mode::Usb3Dp2) && r.data==Data::Host && !r.source && r.consistent();
 }
 
 // Reconcile independently sampled CC termination with a bracketed UCSI

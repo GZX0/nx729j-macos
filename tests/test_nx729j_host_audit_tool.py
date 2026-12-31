@@ -17,6 +17,8 @@ PASS = ("audit=pass gen=3 input=2 step=handoff rail=2 page=000 phy=2 err=0 "
         "reg=0a60c1a0 value=3138302a writes=0 dma=0")
 BLOCKED = ("audit=blocked gen=3 input=2 step=rails rail=-3 page=701 phy=0 err=0 "
            "reg=00000000 value=00000000 writes=0 dma=0")
+SOURCE_PAIR = "sample gen=3 input=2 status=403d0000 uv=5084000 ua=0 port_ms=112 input_ms=6 host_request=0"
+SOURCE_PASS = PASS.replace("phy=2","phy=3")+" otg=cc2"
 GATE = "-n kern.nxhost_audit_start"
 READ = "-n kern.nxhost_audit"
 WRITE = "-w kern.nxhost_audit_start=3"
@@ -30,7 +32,7 @@ fake_stat() {
     case "$3" in
         .) echo "$dir_mode" ;;
         ./nx729j-host-audit.sh) echo "$audit_mode" ;;
-        ./nx729j-host.sh) echo "$sample_mode" ;;
+        ./nx729j-host.sh|./nx729j-otg.sh) echo "$sample_mode" ;;
         *) echo unexpected >&3; exit 93 ;;
     esac
 }
@@ -88,13 +90,17 @@ class AuditTool(unittest.TestCase):
             script.write_bytes((MOCK+src).encode("ascii"))
             if not missing:
                 helper = HELPER + "printf '%s\\n' " + shlex.quote(sample) + f"\nexit {helper_exit}\n"
-                (folder / "nx729j-host.sh").write_bytes(helper.encode("ascii"))
+                if args==("audit-otg",):
+                    helper = helper.replace("nx729j-host.sh","nx729j-otg.sh").replace("sample-input","source-sense")
+                    (folder / "nx729j-otg.sh").write_bytes(helper.encode("ascii"))
+                else:
+                    (folder / "nx729j-host.sh").write_bytes(helper.encode("ascii"))
             proc = subprocess.run([SH, "audit kit/"+script.name, *args], text=True, capture_output=True,
                                   timeout=15, cwd=temp, env=dict(os.environ, **env))
         self.assertNotIn("unexpected", proc.stderr)
         self.assertNotIn("UNVERIFIED", proc.stdout)
         trace = proc.stderr.splitlines()
-        actual = [s for s in trace if s.startswith("-w ") or s == "sample-input"]
+        actual = [s for s in trace if s.startswith("-w ") or s in ("sample-input","source-sense")]
         self.assertEqual((proc.returncode, actual), (code, calls), proc.stderr)
         return proc
 
@@ -129,6 +135,33 @@ class AuditTool(unittest.TestCase):
                                  [READ]*(1+int(case.get("delay", "0"))))
         p = self.check(1, ["sample-input", WRITE], result=BLOCKED)
         self.assertEqual(p.stdout, BLOCKED+"\n")
+
+    def test_source_audit(self):
+        def check(code,calls,**kw):
+            opts = dict(args=("audit-otg",),sample=SOURCE_PAIR,result=SOURCE_PASS)
+            opts.update(kw)
+            return self.check(code,calls,**opts)
+        calls=["source-sense",WRITE]
+        for direction in ("cc1","cc2"):
+            row=SOURCE_PASS.replace("cc2",direction)
+            p=check(0,calls,result=row,delay="2")
+            self.assertEqual(p.stdout,row+"\n")
+        p=check(1,calls,result=BLOCKED+" otg=unknown")
+        self.assertEqual(p.stdout,BLOCKED+" otg=unknown\n")
+        old=SOURCE_PASS.replace("gen=3 input=2","gen=2 input=1")
+        self.check(0,["sample-input",WRITE],prior=old)
+        check(0,calls,prior=old.replace(" otg=cc2",""))
+        for invalid in (dict(missing=True),dict(sample_mode="0:666"),dict(prior=old+" otg=cc1")):
+            check(1,[],**invalid)
+        for sample in (SAMPLE, SOURCE_PAIR+"\n", SOURCE_PAIR+"\n"+SAMPLE.splitlines()[1],
+                       SOURCE_PAIR.replace("5084000","5500001"),SOURCE_PAIR.replace("5084000","4499999"),
+                       SOURCE_PAIR.replace("ua=0","ua=1"),SOURCE_PAIR.replace("403d0000","403d5804"),
+                       SOURCE_PAIR.replace("403d0000","406b0000"),SOURCE_PAIR.replace("_ms=6","_ms=112")):
+            check(1,["source-sense"],sample=sample)
+        for row in (PASS,BLOCKED,SOURCE_PASS+" otg=cc2",SOURCE_PASS.replace("cc2","unknown"),
+                    SOURCE_PASS.replace("phy=3","phy=1"),SOURCE_PASS.replace("cc2","cc3")):
+            self.assertEqual(check(1,calls,result=row).stdout,"")
+        self.check(1,["sample-input",WRITE],result=SOURCE_PASS)
 
     def test_no_request_after_bad_sample(self):
         line, cache = SAMPLE.splitlines()

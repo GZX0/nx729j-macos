@@ -1,0 +1,199 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// xHCI 1.1 4.6.5-7, 6.2.2-3. See Linux 6.18.66 xhci.c
+// (xhci_update_hub_device, xhci_check_ep0_maxpacket) and xhci-mem.c.
+#pragma once
+#include "NxXhci.h"
+#include "NxHubHid.h"
+
+namespace nx_usb::xhci::hid {
+// One serialized owner, one high speed hub on slot 1 with alternate 0
+// (single TT). The caller initializes the rings, serializes use of inCtx,
+// provides DMA barriers and retires a DCBAA entry only after Disable Slot.
+// All addresses below are offsets from the same existing 128 KiB aperture.
+class Contexts {
+    Area a;
+    Caps c;
+    static constexpr unsigned first=0x18000, step=0x2000, hubBit=1u<<26;
+    static constexpr bool valid(unsigned slot) { return slot>=2 && slot<=5; }
+    static constexpr bool tt(unsigned bits) { return bits && bits<=32 && !(bits%8); }
+    static constexpr unsigned translator(unsigned port,unsigned speed) {
+        return speed==High ? 0 : 1u|(port<<8);
+    }
+    static constexpr unsigned dci(const Endpoint &e) { return 2*(e.address&15)+1; }
+    static unsigned exponent(unsigned speed,unsigned interval) {
+        if (speed==High) return interval-1;
+        // FS/LS bInterval counts frames; round down to a power of two
+        // and express in microframes (eight per frame).
+        unsigned n=3;
+        while ((interval>>=1)!=0) ++n;
+        return n;
+    }
+    static bool endpoints(unsigned speed,const Endpoint *eps,unsigned count,
+                          unsigned &last,unsigned &flags) {
+        if (!eps || !count || count>2) return false;
+        last=1; flags=1;
+        for (unsigned i=0;i<count;++i) {
+            const auto &e=eps[i];
+            if (e.interface>=8 || (e.protocol!=Keyboard && e.protocol!=Mouse) ||
+                e.address<0x81 || e.address>0x8f || e.packet<(e.protocol==Keyboard?8u:3u) ||
+                e.packet>(speed==Low?8u:64u) || !e.interval ||
+                e.interval>(speed==High?16u:255u) ||
+                (i && (e.interface==eps[0].interface || e.protocol==eps[0].protocol ||
+                       e.address==eps[0].address))) return false;
+            const unsigned id=dci(e);
+            if (id>last) last=id;
+            flags|=1u<<id;
+        }
+        return true;
+    }
+    void clear(unsigned base,unsigned size) {
+        for (unsigned i=0;i<size;i+=4) a.put(base+i,0);
+    }
+    void begin(unsigned flags) {
+        clear(inCtx,33*c.stride);
+        a.put(inCtx+4,flags);
+    }
+    bool layout(unsigned root) const {
+        if (!a.p || (c.stride!=32 && c.stride!=64) || c.pads>17 || !root ||
+            root!=c.usb2 || root>c.ports || c.ports>2 ||
+            a.get(dcbaa+8)!=iova(outCtx) || a.get(dcbaa+12)) return false;
+        for (unsigned i=2;i<=5;++i) {
+            const unsigned lo=a.get(dcbaa+8*i);
+            if ((lo && lo!=iova(child(i))) || a.get(dcbaa+8*i+4)) return false;
+        }
+        return true;
+    }
+    bool state(unsigned base,unsigned expected) const {
+        const unsigned word=a.get(base+12),addr=word&255;
+        return (word>>27)==expected && addr && addr<=127;
+    }
+    bool parent(unsigned root,unsigned ports,unsigned bits,bool enabled) const {
+        if (!layout(root) || !ports || ports>15 || !tt(bits) || !state(outCtx,3)) return false;
+        const unsigned info=a.get(outCtx),id=info>>27;
+        if (id<3 || !(id&1) || (info&0x7ffffffu)!=((High<<20)|(enabled?hubBit:0u)) ||
+            a.get(outCtx+4)!=((root<<16)|(enabled?ports<<24:0u)) ||
+            a.get(outCtx+8)!=(enabled?(bits/8-1)<<16:0u) ||
+            (a.get(outCtx+c.stride)&7)!=1) return false;
+        const unsigned ep=outCtx+c.stride*id;
+        return (a.get(ep)&7)==1 && (a.get(ep+4)&0x38)==(7u<<3) &&
+               a.get(ep+8)==(iova(parked)|1u) && !a.get(ep+12);
+    }
+    // Never dereference a controller-supplied pointer. EP0 may have moved
+    // since Address Device; only accept this slot's TRBs and the DCS bit.
+    bool device(unsigned slot,unsigned expected,unsigned last,unsigned &port,
+                unsigned &speed,unsigned &dequeue) const {
+        if (!valid(slot) || !layout(c.usb2) || !a.get(dcbaa+8*slot)) return false;
+        const unsigned ports=a.get(outCtx+4)>>24,bits=8*(1+((a.get(outCtx+8)>>16)&3));
+        if (!hubConfigured(c.usb2,ports,bits)) return false;
+        const unsigned base=child(slot),info=a.get(base),ep=base+c.stride;
+        port=info&15; speed=(info>>20)&15;
+        if (!state(base,expected) || !port || port>ports || speed<Full || speed>High ||
+            info!=((last<<27)|(speed<<20)|port) || a.get(base+4)!=(c.usb2<<16) ||
+            a.get(base+8)!=translator(port,speed)) return false;
+        const unsigned cfg=a.get(ep+4);
+        dequeue=a.get(ep+8);
+        return (a.get(ep)&7)==1 && (cfg&0xff38)==(4u<<3) && Device::packet(speed,cfg>>16) &&
+               !a.get(ep+12) && !(dequeue&14) && dequeue-iova(ring(slot,0))<0x200;
+    }
+public:
+    static_assert(scratch+17*dma::kPage==first && first+4*step==dma::kBytes &&
+                  32*64==0x800 && Device::maxBytes<=0x200, "HID DMA layout");
+    Contexts(Area area,Caps caps) : a(area),c(caps) {}
+    // Invalid indices produce an out-of-aperture sentinel, never slot 1.
+    static constexpr unsigned child(unsigned slot) {
+        return valid(slot)?first+step*(slot-2):dma::kBytes;
+    }
+    static constexpr unsigned ring(unsigned slot,unsigned index) {
+        return valid(slot) && index<=2 ? child(slot)+0x1000+index*0x200 : dma::kBytes;
+    }
+    static constexpr unsigned data(unsigned slot) {
+        return valid(slot)?child(slot)+0x1600:dma::kBytes;
+    }
+    static constexpr unsigned input(unsigned slot,unsigned index) {
+        return valid(slot) && index<2 ? child(slot)+0x1800+index*64 : dma::kBytes;
+    }
+    // Configure Endpoint, slot context only. Keep the parked interrupt
+    // endpoint and the root control ring active and unchanged.
+    bool hub(unsigned root,unsigned ports,unsigned bits) {
+        if (!parent(root,ports,bits,false)) return false;
+        const unsigned ctx=inCtx+c.stride;
+        begin(1);
+        a.put(ctx,a.get(outCtx)|hubBit);
+        a.put(ctx+4,(root<<16)|(ports<<24));
+        a.put(ctx+8,(bits/8-1)<<16);
+        return true;
+    }
+    bool hubConfigured(unsigned root,unsigned ports,unsigned bits) const {
+        return parent(root,ports,bits,true);
+    }
+    bool address(unsigned slot,unsigned root,unsigned port,unsigned speed,unsigned bits) {
+        if (!valid(slot) || !layout(root) || !port || speed<Full || speed>High ||
+            a.get(dcbaa+slot*8)) return false;
+        const unsigned ports=a.get(outCtx+4)>>24;
+        if (port>ports || !hubConfigured(root,ports,bits)) return false;
+        for (unsigned i=2;i<=5;++i)
+            if (a.get(dcbaa+8*i) && (a.get(child(i))&0xfffff)==port) return false;
+        const unsigned ctx=inCtx+c.stride,ep=ctx+c.stride,mps=speed==High?64:8;
+        begin(3);
+        a.put(ctx,(1u<<27)|(speed<<20)|port);
+        a.put(ctx+4,root<<16);
+        a.put(ctx+8,translator(port,speed));
+        a.put(ep+4,(mps<<16)|(4u<<3)|(3u<<1));
+        a.put(ep+8,iova(ring(slot,0))|1);
+        a.put(ep+16,8);
+        clear(child(slot),32*c.stride);
+        a.put(dcbaa+slot*8,iova(child(slot)));
+        return true;
+    }
+    bool addressed(unsigned slot,unsigned root,unsigned port,unsigned speed) const {
+        unsigned route,rate,deq;
+        return root==c.usb2 && device(slot,2,1,route,rate,deq) && route==port && rate==speed;
+    }
+    // Evaluate Context, EP0 only. Rebuild clean input fields, dropping the
+    // output endpoint state and retaining the validated dequeue position.
+    bool packet(unsigned slot,unsigned mps) {
+        unsigned port,speed,deq;
+        if (!device(slot,2,1,port,speed,deq) || !Device::packet(speed,mps)) return false;
+        const unsigned ep=inCtx+2*c.stride;
+        begin(2);
+        a.put(ep+4,(mps<<16)|(4u<<3)|(3u<<1));
+        a.put(ep+8,deq);
+        a.put(ep+16,8);
+        return true;
+    }
+    bool configure(unsigned slot,const Endpoint *eps,unsigned count) {
+        unsigned port,speed,deq,last,flags;
+        if (!device(slot,2,1,port,speed,deq) || !endpoints(speed,eps,count,last,flags)) return false;
+        const unsigned ctx=inCtx+c.stride;
+        begin(flags);
+        a.put(ctx,(last<<27)|(speed<<20)|port);
+        a.put(ctx+4,c.usb2<<16);
+        a.put(ctx+8,translator(port,speed));
+        for (unsigned i=0;i<count;++i) {
+            const auto &e=eps[i];
+            const unsigned ep=ctx+dci(e)*c.stride;
+            a.put(ep,exponent(speed,e.interval)<<16);
+            a.put(ep+4,(e.packet<<16)|(7u<<3)|(3u<<1));
+            a.put(ep+8,iova(ring(slot,i+1))|1);
+            a.put(ep+16,(e.packet<<16)|e.packet);
+        }
+        return true;
+    }
+    // Check immediately after Configure Endpoint, before any IRQ doorbell.
+    bool configured(unsigned slot,const Endpoint *eps,unsigned count) const {
+        unsigned port,speed,deq,last,flags;
+        if (!valid(slot) || !layout(c.usb2) ||
+            !endpoints((a.get(child(slot))>>20)&15,eps,count,last,flags) ||
+            !device(slot,3,last,port,speed,deq)) return false;
+        for (unsigned i=0;i<count;++i) {
+            const auto &e=eps[i];
+            const unsigned ep=child(slot)+dci(e)*c.stride;
+            if ((a.get(ep)&0xffffff07)!=((exponent(speed,e.interval)<<16)|1u) ||
+                (a.get(ep+4)&0xffffff38)!=((e.packet<<16)|(7u<<3)) ||
+                a.get(ep+8)!=(iova(ring(slot,i+1))|1) || a.get(ep+12) ||
+                (a.get(ep+16)>>16)!=e.packet) return false;
+        }
+        return true;
+    }
+};
+} // namespace nx_usb::xhci::hid

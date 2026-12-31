@@ -231,7 +231,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 11 ? nx_host_audit_text :
+  int (*snapshot)(char *, size_t) = arg2 == 12 ? nx_hid_diag_text : arg2 == 11 ? nx_host_audit_text :
                                      arg2 == 10 ? nx_pd_contract_text :
                                      arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
                                      arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
@@ -250,7 +250,7 @@ static const char d_nx_query[] BDE_DC = "NX729J manual UCSI GET_CONNECTOR_STATUS
 // Explicit current connector generation, never a boolean toggle. No
 // controller or worker access during sysctl enumeration or size queries.
 static int nx_host_action SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
+#pragma unused(arg1)
   int value=0;
   const int auth=unixnu_require_root(req);
   if (auth) return auth;
@@ -258,12 +258,19 @@ static int nx_host_action SYSCTL_HANDLER_ARGS {
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
   if (value<2) return EINVAL;
-  if (!nx_host_submit || !nx_host_text) return ENOTSUP;
-  const int rc=nx_host_submit((unsigned)value);
+  int (*submit)(unsigned)=arg2==1 ? nx_hid_submit : arg2==0 ? nx_host_submit : NULL;
+  if (!submit || !nx_host_text) return ENOTSUP;
+  const int rc=submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
 static const char d_nx_host[] BDE_DC = "NX729J cached powered-hub xHC result, no hotplug action";
 static const char d_nx_host_start[] BDE_DC = "NX729J USB2 powered-hub enumeration by fresh UCSI generation";
+static const char d_nx_hid_start[] BDE_DC = "NX729J bounded USB2 HID test after an independent port audit";
+static const char d_nx_hid_diag[] BDE_DC = "NX729J cached USB2 port and hub status without input payloads";
+SYSCTL_PROC(_kern, OID_AUTO, nxhid_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 12,
+            nx_connector_snapshot, "A", d_nx_hid_diag);
+SYSCTL_PROC(_kern, OID_AUTO, nxhid_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_host_action, "I", d_nx_hid_start);
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_host_action, "I", d_nx_host_start);
 SYSCTL_PROC(_kern, OID_AUTO, nxhost, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 8,

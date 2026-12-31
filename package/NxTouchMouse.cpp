@@ -196,3 +196,9 @@ extern "C" void nx_touch_mouse_cancel(void) {
 // selected at boot is instantiated and attached to IOHIDResource.
 #include "NxTouchScreen.inc"
 #include "NxSideKeys.inc"
+
+#ifdef KERNEL
+// Register the keyboard/mouse class with the same IOHIDFamily batch.
+// A child is created only after a live host has bound a boot interface.
+#include "NxUsbHidDevice.h"
+#endif

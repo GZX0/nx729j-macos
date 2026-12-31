@@ -1,0 +1,345 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// USB 2.0 ch. 9 & 11, HID 1.11 ch. 7 and Appendix B. Only the first
+// tier of an already configured, high-speed hub with alternate setting 0.
+// The existing address-only Probe is NOT a transport for this session.
+#pragma once
+#include "NxHubConfig.h"
+
+namespace nx_usb::xhci::hid {
+enum : unsigned { Keyboard=1, Mouse=2, Full=1, Low=2, High=3 };
+struct Endpoint {
+    unsigned interface=0, protocol=0, address=0, packet=0, interval=0;
+};
+struct Device {
+    static constexpr unsigned maxBytes=512;
+    unsigned number=0, maxMa=0, count=0;
+    Endpoint endpoints[2]{};
+    static bool packet(unsigned speed,unsigned size) {
+        if (speed==High) return size==64;
+        if (speed==Low) return size==8;
+        return speed==Full && (size==8 || size==16 || size==32 || size==64);
+    }
+    static unsigned bytes(const uint8_t (&h)[9]) {
+        unsigned n=HubConfig::le16(h+2);
+        return h[0]==9 && h[1]==2 && n>=34 && n<=maxBytes && h[4] && h[4]<=8 &&
+               h[5] && (h[7]&0x9f)==0x80 && h[8]<=250 ? n:0;
+    }
+    // A boot keyboard and mouse may share a receiver. Accept other HID
+    // interfaces but never bind their endpoints or parse arbitrary reports.
+    static bool parse(const uint8_t (&header)[9],const uint8_t *p,unsigned n,
+                      unsigned speed,Device &out) {
+        out={};
+        if (!p || !n || n!=bytes(header) || speed<Full || speed>High) return false;
+        for (unsigned j=0;j<9;++j) if (header[j]!=p[j]) return false;
+        Device dev{};
+        dev.number=p[5]; dev.maxMa=2u*p[8];
+        unsigned pos=9,interfaces=0,protocols=0;
+        uint32_t addresses=0;
+        for (unsigned j=0;j<header[4];++j) {
+            if (n-pos<9) return false;
+            const auto *i=p+pos;
+            if (i[0]!=9 || i[1]!=4 || i[2]>=header[4] || (interfaces&(1u<<i[2])) ||
+                i[3] || !i[4] || i[4]>2 || i[5]!=3 || i[6]>1 ||
+                (i[6] && i[7]!=Keyboard && i[7]!=Mouse)) return false;
+            interfaces|=1u<<i[2]; pos+=9;
+            if (n-pos<9) return false;
+            const auto *h=p+pos;
+            if (h[1]!=0x21 || h[0]>n-pos || h[0]!=6+3*h[5] || !h[5] ||
+                h[6]!=0x22 || !HubConfig::le16(h+7)) return false;
+            pos+=h[0];
+            Endpoint input{};
+            for (unsigned k=0;k<i[4];++k) {
+                if (n-pos<7) return false;
+                const auto *e=p+pos;
+                const unsigned mps=HubConfig::le16(e+4),id=e[2]&15;
+                const bool in=e[2]&128;
+                const auto bit=1u<<(id+(in?16:0));
+                if (e[0]!=7 || e[1]!=5 || (e[2]&0x70) || !id || e[3]!=3 ||
+                    (addresses&bit) || !mps || mps>(speed==Low?8u:64u) ||
+                    !e[6] || (speed==High && e[6]>16)) return false;
+                addresses|=bit;
+                if (in) {
+                    if (input.address) return false;
+                    input={i[2],i[7],e[2],mps,e[6]};
+                }
+                pos+=7;
+            }
+            if (!i[6]) continue;
+            if ((protocols&(1u<<i[7])) || dev.count>=2 ||
+                input.packet<(i[7]==Keyboard?8u:3u)) return false;
+            protocols|=1u<<i[7]; dev.endpoints[dev.count++]=input;
+        }
+        if (pos!=n || !dev.count) return false;
+        out=dev; return true;
+    }
+};
+
+enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Input };
+
+// One serialized worker. Its owner keeps the controller and hub configured
+// and independently verifies VBUS, protection, load and the current insertion.
+// live(generation) must include that grant, not just a cached CC indication.
+// Each transfer must also enforce it in the transport. control() checks exact
+// IN lengths. address() reserves a fresh slot with EP0=8 (64 at HS) and
+// sets the root, one-hop route and TT. packet() evaluates an updated EP0.
+// configure() reserves the declared load and interrupt endpoints before
+// SET_CONFIGURATION. interrupt() never blocks: pending=0, failure<0, else
+// returns a completed report length. close() must retire pending transfers and
+// release the budget, even after revocation; never reuse unconfirmed DMA.
+// No request here switches VBUS, a supply role or a hub's PORT_POWER.
+template<class Transport,class Sink>
+class Session {
+    enum class State { Empty, Debounce, Resetting, Recovery, Addressed, Online, Ignored };
+    static constexpr unsigned maxPorts=15, maxChildren=4;
+    struct Port {
+        State state=State::Empty;
+        unsigned slot=0,speed=0,attached=0;
+        uint64_t since=0;
+        Device device{};
+    };
+    Transport &bus;
+    Sink &sink;
+    Port ports[maxPorts]{};
+    HubDetails hub{};
+    uint64_t epoch=0,last=0,scan=0,checked=0;
+    unsigned parent=0,root=0,resetting=0,total=0,children=0,selection=0;
+    unsigned keyReports=0,pointerReports=0;
+    bool active=false,started=false,scanned=false,selfPowered=false;
+    Failure error=Failure::None;
+    uint8_t body[Device::maxBytes]{};
+
+    bool fail(Failure why) { if (error==Failure::None) error=why; return false; }
+    bool live() { return (active && bus.live(epoch)) || fail(Failure::Lease); }
+    bool tx(unsigned slot,unsigned type,unsigned req,unsigned value,unsigned index,
+            uint8_t *p=nullptr,unsigned n=0) {
+        if (!live()) return false;
+        return bus.control(slot,type,req,value,index,p,n) ? live() : fail(Failure::Transfer);
+    }
+    bool health() {
+        uint8_t s[4]{};
+        if (!tx(parent,0xa0,0,0,0,s,4)) return false;
+        return !(s[0]|s[1]|s[2]|s[3]) || fail(Failure::Power);
+    }
+    // Standard device status and the actual configuration complement the
+    // hub-class change latches. Never infer a live supply from the descriptor.
+    bool boundary() {
+        uint8_t state[2]{},cfg=0;
+        if (!tx(parent,0x80,0,0,0,state,2)) return false;
+        if (state[1] || (state[0]&0xfc) || bool(state[0]&1)!=selfPowered) return fail(Failure::Power);
+        if (!tx(parent,0x80,8,0,0,&cfg,1)) return false;
+        return cfg==selection || fail(Failure::Hub);
+    }
+    bool status(unsigned id,unsigned &bits,unsigned &change) {
+        uint8_t s[4]{};
+        if (!tx(parent,0xa3,0,0,id,s,4)) return false;
+        bits=HubConfig::le16(s); change=HubConfig::le16(s+2);
+        auto state=hub.port(id,High,bits|(change<<16));
+        if (state==HubDetails::State::Fault) return fail(Failure::Power);
+        if (state!=HubDetails::State::Ok || (bits&0x1800) || (change&0x24)) return fail(Failure::Hub);
+        return true;
+    }
+    static unsigned speed(unsigned bits) {
+        return bits&0x200 ? Low : bits&0x400 ? High : Full;
+    }
+    static bool usable(unsigned bits) { return (bits&0x117)==0x103; }
+    void retire(unsigned id) {
+        Port &p=ports[id-1];
+        uint8_t up[8]{};
+        for (unsigned j=0;j<p.attached;++j) {
+            unsigned proto=p.device.endpoints[j].protocol;
+            (void)sink.report(epoch,id,proto,up,proto==Keyboard?8u:3u);
+            sink.detach(epoch,id,proto);
+            --total;
+        }
+        if (p.slot) { bus.close(p.slot); --children; }
+        p={};
+        if (resetting==id) resetting=0;
+    }
+    bool isolate(unsigned id) {
+        // A disabled port cannot answer a later address assigned to another
+        // device. Never clear power or change the hub's selected alternate.
+        unsigned bits,change;
+        if (!status(id,bits,change)) return false;
+        if (change || !usable(bits) || !tx(parent,0x23,1,1,id)) return fail(Failure::Hub);
+        retire(id);
+        ports[id-1].state=State::Ignored;
+        return true;
+    }
+    bool identify(unsigned id) {
+        auto &p=ports[id-1];
+        const auto slot=p.slot;
+        uint8_t head[8]{},identity[18]{},config[9]{};
+        if (!tx(slot,0x80,6,0x100,0,head,sizeof head)) return false;
+        if (head[0]!=18 || head[1]!=1 || !Device::packet(p.speed,head[7]) ||
+            (head[4] && !(head[4]==0xef && head[5]==2 && head[6]==1))) return isolate(id);
+        if (p.speed==Full && head[7]!=8 &&
+            (!live() || !bus.packet(slot,head[7]) || !live())) return fail(Failure::Slot);
+        if (!tx(slot,0x80,6,0x100,0,identity,sizeof identity)) return false;
+        for (unsigned j=0;j<sizeof head;++j) if (head[j]!=identity[j]) return fail(Failure::Transfer);
+        if (identity[17]!=1) return isolate(id);
+        if (!tx(slot,0x80,6,0x200,0,config,sizeof config)) return false;
+        unsigned n=Device::bytes(config);
+        if (!n) return isolate(id);
+        if (!tx(slot,0x80,6,0x200,0,body,n)) return false;
+        auto &dev=p.device;
+        if (!Device::parse(config,body,n,p.speed,dev)) return isolate(id);
+        if (!live() || !bus.configure(slot,dev.endpoints,dev.count,dev.maxMa) || !live())
+            return fail(Failure::Slot);
+        if (!tx(slot,0,9,dev.number,0)) return false;
+        uint8_t selected=0;
+        if (!tx(slot,0x80,8,0,0,&selected,1) || selected!=dev.number) return fail(Failure::Transfer);
+        for (unsigned j=0;j<dev.count;++j)
+            if (!tx(slot,0x21,0x0b,0,dev.endpoints[j].interface)) return false;
+        unsigned bits,change;
+        if (!health() || !status(id,bits,change)) return false;
+        if (!usable(bits) || change || speed(bits)!=p.speed) return fail(Failure::Hub);
+        for (unsigned j=0;j<dev.count;++j) {
+            if (!live() || !sink.attach(epoch,id,dev.endpoints[j].protocol)) return fail(Failure::Input);
+            ++p.attached; ++total;
+        }
+        p.state=State::Online;
+        return live();
+    }
+    bool inspect(unsigned id,uint64_t now) {
+        Port &p=ports[id-1];
+        unsigned bits,change;
+        if (!status(id,bits,change)) return false;
+        if (change&1 || !(bits&1)) {
+            retire(id);
+            if ((change&1) && !tx(parent,0x23,1,16,id)) return false;
+            if ((change&2) && !tx(parent,0x23,1,17,id)) return false;
+            if ((change&16) && !tx(parent,0x23,1,20,id)) return false;
+            // A new connection must still be stable for 100 ms.
+            if (bits&1) { p.state=State::Debounce; p.since=now; }
+            return true;
+        }
+        if (p.state==State::Ignored) return !(bits&2) || fail(Failure::Hub);
+        if (!(bits&0x100) || (bits&4)) return fail(Failure::Power);
+        if ((change&2) && !tx(parent,0x23,1,17,id)) return false;
+        switch (p.state) {
+        case State::Empty:
+            if ((change&16) && !tx(parent,0x23,1,20,id)) return false;
+            if (bits&16) return fail(Failure::Reset);
+            p.state=State::Debounce; p.since=now; return true;
+        case State::Debounce:
+            if (change || (bits&16)) return fail(Failure::Reset);
+            if (now-p.since<100 || resetting || children>=maxChildren) return true;
+            if (!tx(parent,0x23,3,4,id)) return false;
+            resetting=id; p.state=State::Resetting; p.since=now; return true;
+        case State::Resetting:
+            if (now-p.since>500) return fail(Failure::Reset);
+            if ((bits&16) || !(change&16)) return true;
+            if (!usable(bits) || !tx(parent,0x23,1,20,id)) return fail(Failure::Reset);
+            p.speed=speed(bits); p.state=State::Recovery; p.since=now; return true;
+        case State::Recovery: {
+            if (!usable(bits) || change || p.speed!=speed(bits)) return fail(Failure::Reset);
+            if (now-p.since<10) return true;
+            if (!live()) return false;
+            const auto slot=bus.address(parent,root,id,p.speed,hub.ttBits);
+            if (!slot || slot>255 || slot==parent) return fail(Failure::Slot);
+            for (unsigned j=0;j<hub.ports;++j) if (ports[j].slot==slot) return fail(Failure::Slot);
+            p.slot=slot; ++children;
+            p.state=State::Addressed; p.since=now; resetting=0;
+            return live();
+        }
+        case State::Addressed:
+            if (!usable(bits) || change || p.speed!=speed(bits)) return fail(Failure::Hub);
+            // USB 2.0 9.2.6.3: leave at least 2 ms after SET_ADDRESS.
+            return now-p.since<2 || identify(id);
+        case State::Online:
+            return (usable(bits) && !change && p.speed==speed(bits)) || fail(Failure::Hub);
+        case State::Ignored: break;
+        }
+        return fail(Failure::Hub);
+    }
+    bool inputs(unsigned id) {
+        auto &p=ports[id-1];
+        for (unsigned j=0;j<p.attached;++j) {
+            const auto &ep=p.device.endpoints[j];
+            uint8_t data[64]{};
+            if (!live()) return false;
+            int n=bus.interrupt(p.slot,ep,data,sizeof data);
+            if (!live()) return false;
+            if (!n) continue;
+            unsigned size=ep.protocol==Keyboard?8u:3u;
+            if (n<0 || unsigned(n)<size || unsigned(n)>ep.packet || (ep.protocol==Keyboard && n!=8))
+                return fail(Failure::Transfer);
+            // Reject a queued report after a disconnect or reconnect, even
+            // if the hub has not signalled its change bitmap to the owner.
+            unsigned bits,change;
+            if (!status(id,bits,change)) return false;
+            if ((change&1) || !(bits&1)) { retire(id); return true; }
+            if (change || !usable(bits) || speed(bits)!=p.speed) return fail(Failure::Hub);
+            bool rollover=false;
+            if (ep.protocol==Keyboard) {
+                if (data[1]) return fail(Failure::Input);
+                for (unsigned k=2;k<8;++k) if (data[k] && data[k]<4) {
+                    rollover=true;
+                    for (unsigned i=0;i<8;++i) data[i]=0;
+                    break;
+                }
+            } else data[0]&=7;
+            if (!live() || !sink.report(epoch,id,ep.protocol,data,size)) return fail(Failure::Input);
+            // Count successfully delivered device reports only. Never log
+            // bytes, synthetic releases on detach or rollover recovery.
+            auto &reports=ep.protocol==Keyboard?keyReports:pointerReports;
+            if (!rollover && reports!=UINT32_MAX) ++reports;
+        }
+        return true;
+    }
+public:
+    Session(Transport &transport,Sink &input):bus(transport),sink(input) {}
+    Session(const Session &)=delete;
+    Session &operator=(const Session &)=delete;
+    bool start(uint64_t generation,unsigned hubSlot,unsigned rootPort,
+               const HubConfig &cfg,const HubDetails &details) {
+        if (started || !generation || !hubSlot || hubSlot>255 || !rootPort || rootPort>255 ||
+            !details.ports || details.ports>maxPorts || !details.ttBits || details.ttBits>32 ||
+            details.ttBits%8 || !cfg.number || cfg.number>255 || cfg.protocol<1 || cfg.protocol>2 ||
+            cfg.payload<1u+details.ports/8 || cfg.payload>cfg.packet) return false;
+        epoch=generation; parent=hubSlot; root=rootPort; hub=details;
+        selection=cfg.number; selfPowered=cfg.selfPowered;
+        started=active=true;
+        if (!boundary() || !health()) { stop(); return false; }
+        return true;
+    }
+    bool poll(uint64_t nowMs) {
+        if (!active) return false;
+        if (nowMs<last) fail(Failure::Clock);
+        if (error!=Failure::None || !live()) { stop(); return false; }
+        last=nowMs;
+        if (nowMs-checked>=100) {
+            if (!boundary()) { stop(); return false; }
+            checked=nowMs;
+        }
+        // Avoid continuous EP0 traffic while idle. Transfers still consult
+        // the per-port change latch before any report reaches the sink.
+        unsigned interval=100;
+        for (unsigned j=0;j<hub.ports;++j) {
+            auto state=ports[j].state;
+            if (state!=State::Empty && state!=State::Online && state!=State::Ignored) interval=10;
+        }
+        if (!scanned || nowMs-scan>=interval) {
+            scanned=true; scan=nowMs;
+            if (!health()) { stop(); return false; }
+            for (unsigned id=1;id<=hub.ports;++id)
+                if (!inspect(id,nowMs)) { stop(); return false; }
+        }
+        for (unsigned id=1;id<=hub.ports;++id)
+            if (ports[id-1].state==State::Online && !inputs(id)) { stop(); return false; }
+        if (!live()) { stop(); return false; }
+        return true;
+    }
+    void stop() {
+        if (!active) return;
+        active=false;
+        for (unsigned id=1;id<=hub.ports;++id) retire(id);
+    }
+    bool running() const { return active; }
+    unsigned count() const { return total; }
+    const HubDetails &snapshot() const { return hub; }
+    unsigned keyboardReports() const { return keyReports; }
+    unsigned mouseReports() const { return pointerReports; }
+    Failure failure() const { return error; }
+};
+} // namespace nx_usb::xhci::hid

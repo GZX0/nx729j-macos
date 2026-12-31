@@ -530,7 +530,10 @@ for hid_object in hid_objects:
     hid_found = object_symbols(hid_raw)
     vtables = [n for n, _, k in hid_found if n.startswith('__ZTV') and k != 1 and '9MetaClassE' not in n]
     if hid_object.stem == 'NxTouchMouse':
-        for vt in ('__ZTV12NxTouchMouse', '__ZTV13NxTouchScreen', '__ZTV10NxSideKeys'):
+        for fn in ('ready', 'attach', 'report', 'detach', 'revoke'):
+            require(any(n == '_nx_usb_hid_' + fn and k != 1 for n, _, k in hid_found),
+                    f'NX729J missing USB input bridge {fn}')
+        for vt in ('__ZTV12NxTouchMouse', '__ZTV13NxTouchScreen', '__ZTV10NxSideKeys', '__ZTV12NxUsbBootHid'):
             require(vt in vtables, f'NX729J missing IOHIDDevice vtable {vt}')
         require(any(n == '__GLOBAL__sub_I_NxTouchMouse.cpp' and k != 1 for n, _, k in hid_found),
                 'NX729J deferred input class initializer')
@@ -1201,7 +1204,8 @@ if MACOS:
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h',
-                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h')]
+                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h',
+                                        'NxHubHid.h', 'NxHidContexts.h', 'NxHidTransfer.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h', 'NxUsbSharedRails.h',
                                         'NxTypeC.h', 'NxHostPath.h', 'NxScpq.h', 'NxAcSync.h', 'NxAdc.h', 'NxBcl.h', 'NxPmicAlarm.h', 'NxAdcBridge.inc',
@@ -1222,6 +1226,7 @@ if MACOS:
                                         'NxBeforeClaim.h',
                                         'NxAdspActivity.h', 'NxPdcDirect.inc', 'NxStagedLink.inc',
                                         'NxTouchMouse.h', 'NxTouchMouse.cpp', 'NxTouchMouseStart.cpp',
+                                        'NxUsbHid.h', 'NxUsbHidDevice.h',
                                         'NxTouchScreen.inc', 'NxScreenReport.h', 'NxTouch.inc', 'NxGoodix.h',
                                         'NxSideKeys.inc', 'NxKeyFilter.h', 'NxButtonPoll.inc', 'ButtonProbe.cpp')]
     if not USE_UPSTREAM_QCOM_DEVAUTH:

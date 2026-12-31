@@ -33,7 +33,8 @@ INPUT = "usb_input=idle gen=0 err=0 window_ms=2900"
 PAIR = "usb_input=ready gen=1 uv=5010000 ua=0 age_ms=12 window_ms=2400"
 
 # Direct PC connection on 2aaa477. The role is unknown despite the USB
-# capability bit. The input measurement and DFP case below are synthetic.
+# capability bit. 27867a2 also saw BC with a DFP (202a5004 -> 202a0000).
+# Input measurements and the 202b case below are synthetic.
 PC_EVENTS = ("events gen=2 basic=1 ports=1 enabled=1 indications=1 confirmed=1 last_gen=2 last_status=002a5004"
              " cci=20000000 reads=9 bells=9 busy=0 diagnostic=0 features=0000 am_count=2")
 PC_AFTER = PC_EVENTS.replace("events gen=2", "events gen=3").replace("reads=9 bells=9", "reads=3 bells=2")
@@ -173,7 +174,7 @@ class HostTool(unittest.TestCase):
         self.assertIn("uv=5010000 ua=0",result.stdout)
 
     def test_sample_pc_only_reads_input(self):
-        for status, history in (("002a0000", "002a5004"), ("202b0000", "202b5a44")):
+        for status, history in (("002a0000", "002a5004"), ("202a0000", "202a5004"), ("202b0000", "202b5a44")):
             with self.subTest(status=status):
                 get = PC_GET.replace("002a0000", status)
                 p = self.check(0, WRITES[:2], "sample-pc-input", deny="-n kern.nxpd_contract",
@@ -185,6 +186,37 @@ class HostTool(unittest.TestCase):
                 self.assertEqual(p.stderr.splitlines().count(SNAP), 3)
                 for mode in ("sample-input", "staged-hub"):
                     self.check(1, WRITES[:1], mode, get=get)
+
+    def test_bc_dfp_measurement_requires_stable_matching_history(self):
+        # Start with an unexpired generation 2 registration, then GET generation 3.
+        pd = "pd_cache=ready gen=3 version=0110 status=202a0000 age_ms=301 rdo=00000000 bc=2"
+        pc = dict(pre=PC_EVENTS.replace("002a", "202a"), after=PC_AFTER.replace("002a", "202a"),
+                  prev=PC_GET.replace("002a", "202a").replace("gen=3", "gen=2"),
+                  get=PC_GET.replace("002a", "202a"), check=PC_CHECK.replace("002a", "202a"), contract=pd)
+        p = self.check(0, WRITES[:2], "sample-pc-input", **pc)
+        self.assertIn("status=202a0000 uv=5010000 ua=0 port_ms=300 input_ms=12 host_request=0\n"
+                      "pd_cache=ready gen=3 rdo=00000000 bc=2\n", p.stdout)
+        for word in ("202a5004", "202a8000", "002a0000", "202b0000", "402b0000"):
+            with self.subTest(word=word):
+                self.check(1, WRITES[:1], "sample-pc-input", **dict(pc, get=pc["get"].replace("202a0000", word)))
+        self.check(1, WRITES[:2], "sample-pc-input", **dict(pc, check=PC_CHECK))
+        self.check(1, [], "sample-pc-input", **dict(pc, pre=pc["pre"].replace("202a5004", "202a8004")))
+        self.check(1, DP_WRITES[:1], "staged-dp-idle", get=DP_GET.replace("406b", "202a"))
+
+    def test_pc_replug_after_two_changes(self):
+        # 27867a2 saw 002a on replug, then a separate DFP change in GET 6.
+        # The phone paired the input only after a settled GET 7 and a fresh GET 8.
+        event = ("events gen=7 basic=1 ports=1 enabled=1 indications=5 confirmed=5 "
+                 "last_gen=6 last_status=202a0800 cci=20000000 reads=3 bells=2 "
+                 "busy=0 diagnostic=0 features=0000 am_count=2")
+        port = "ucsi=ready gen=8 version=0110 status=202a0000 age_ms=160 window_ms=4238"
+        p = self.check(0, WRITES[:2], "sample-pc-input", pre=event,
+                       after=event.replace("gen=7", "gen=8"), prev=PREV.replace("gen=2", "gen=7"),
+                       get=port.replace("age_ms=160", "age_ms=90"), check=port,
+                       pair="usb_input=ready gen=1 uv=4870000 ua=831000 age_ms=16 window_ms=4238",
+                       contract="pd_cache=ready gen=8 version=0110 status=202a0000 age_ms=190 rdo=00000000 bc=0")
+        self.assertEqual(p.stdout, "sample gen=8 input=1 status=202a0000 uv=4870000 ua=831000 "
+                         "port_ms=160 input_ms=16 host_request=0\npd_cache=ready gen=8 rdo=00000000 bc=0\n")
 
     def test_sample_pc_requires_prior_registration_and_no_pan(self):
         for case in (dict(user_id="501"), dict(pre=EVENTS), dict(pan=DP_PAN), dict(pan_end=DP_PAN),
@@ -201,7 +233,7 @@ class HostTool(unittest.TestCase):
                                    "indications=2 confirmed=2 last_gen=3").replace("reads=3","reads=5")
         cases = [dict(after=changed), dict(pan1=DP_PAN), dict(get=PC_GET.replace("ms=100", "ms=2000"))]
         cases += [dict(get=PC_GET.replace("002a0000", status))
-                  for status in ("002a5004", "202b0000", "002b0000", "402b0000", "406b0000", "802b0000")]
+                  for status in ("002a5004", "202a0000", "202b0000", "002b0000", "402b0000", "406b0000", "802b0000")]
         for case in cases:
             with self.subTest(case=case):
                 self.check(1, WRITES[:1], "sample-pc-input", **case)

@@ -6,6 +6,9 @@
 #include <mach/kmod.h>
 #include <pexpert/pexpert.h>
 #include "NxTouchMouse.h"
+#ifdef KERNEL
+#include "NxUsbHid.h"
+#endif
 
 extern kmod_info_t g_kernel_kmod_info;
 extern "C" void nx_touch_mouse_static_init(void) __asm__("__GLOBAL__sub_I_NxTouchMouse.cpp");
@@ -23,6 +26,11 @@ extern "C" int nx_touch_mouse_start(IOService *resource) {
     if (!handle) return kIOReturnNoMemory;
     nx_touch_mouse_static_init();
     if (OSMetaClass::postModLoad(handle)) return kIOReturnNotReady;
+#ifdef KERNEL
+    // Retain the shared IOHIDResource once. No bus access or USB device
+    // creation on this thread, even if USB is physically connected.
+    nx_usb_hid_ready(resource);
+#endif
     if (enable == 1) return nx_touch_mouse_attach(resource);
     const int status = nx_screen_attach(resource);
     unsigned keys = 0;

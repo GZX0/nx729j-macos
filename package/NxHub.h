@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Single-use, polled USB2 or USB3 hub check. The default probe stops at
 // Addressed. An opt-in, externally powered test fixture can additionally
-// configure a hub and read its class descriptor. NxHostStart.cpp binds
-// only the addressed path, with no downstream port power request.
+// configure a hub and read its class descriptor. A separate USB2 HID
+// transaction uses only ports that are already powered.
 // This object is intentionally independent of the gadget and AppleUSBXHCI.
 #pragma once
 #include "NxXhci.h"
 #include "NxHostPath.h"
+#include "NxHidTransfer.h"
+#include "NxOtgContact.h"
 
 namespace nx_usb::xhci {
 enum class Wiring { Routed, UtmiOnly };
@@ -18,7 +20,8 @@ enum class Result {
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
                   ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
-                  HubBody, HubStatus, PortStatus, Release, Deconfigure, BosHeader, BosBody };
+                  HubBody, HubStatus, PortStatus, Release, Deconfigure, BosHeader, BosBody,
+                  HubContext, Input };
 // Opt-in only. check() is a live platform grant, never inferred from VID/PID,
 // a USB descriptor, a PD contract or a read of VBUS. It must also cover the
 // possibility that a hub switches on its sockets automatically on configuration.
@@ -31,6 +34,12 @@ struct HubGrant {
     unsigned maxMa=0;
     bool (*check)(const void *,const nx_qmp::Route &,Link,uint32_t,unsigned)=nullptr;
 };
+// Cached non-identifying evidence only. The reader never touches MMIO,
+// descriptors, DMA addresses, USB strings or keyboard/mouse payloads.
+struct InputTrace {
+    unsigned portsc=0,code=0,ports=0,powered=0,connected=0,enabled=0,changed=0;
+    unsigned controllerMa=0,budgetMa=0,powerGoodMs=0;
+};
 struct Report {
     Result result=Result::Refused;
     Step step=Step::Lease;
@@ -39,6 +48,9 @@ struct Report {
     HubConfig config{};
     HubDetails details{};
     bool configurationUnresolved=false;
+    unsigned inputs=0, inputError=0;
+    unsigned keyboardReports=0, mouseReports=0;
+    InputTrace trace{};
 };
 
 // owned(window,plan) checks the SAME controller, SID, ASID, active SMMU
@@ -69,6 +81,8 @@ class Probe {
     HubGrant grant{};
     unsigned cursor=Area::setup(3), requestedMa=0;
     bool granted=false;
+    void *inputOwner=nullptr;
+    bool (*inputRun)(Probe &,void *,HubConfig,uint32_t)=nullptr;
     // Only BoardHost may supply a separate, live D+/D- grant. No fallback
     // to it on a lost QMP lease, no configuration of the external hub.
     bool (*highSpeed)(Bus &)=nullptr;
@@ -86,6 +100,7 @@ class Probe {
     bool get(unsigned reg, uint32_t &word) {
         if (!live()) return false;
         if (!region(reg,4) || !io.load32(reg,word) || word==UINT32_MAX) return fail(Result::Access);
+        if (inputRun && root && reg==caps.port(root)) r.trace.portsc=word;
         return live();
     }
     bool set(unsigned reg, uint32_t word) {
@@ -98,12 +113,13 @@ class Probe {
         uint32_t word=0;
         return get(reg,word) && ((word&mask)==expected || fail(Result::Busy));
     }
-    // DWC3 integration writes upper before lower with ordered MMIO, like
-    // QcomDwc3. All device-visible pointers have a zero upper half.
+    // DWC3 write-64-hi-lo-quirk applies only to ERSTBA. The remaining
+    // pointers use xhci_write_64's low/high order (Linux xhci-mem.c).
     bool pair(unsigned reg, uint32_t low, uint32_t readMask=UINT32_MAX) {
-        if (!set(reg+4,0)) return false;
+        const bool table=reg==caps.ir()+16;
+        if (!set(table?reg+4:reg,table?0:low)) return false;
         io.fence();
-        return set(reg,low) && same(reg,low&readMask,readMask) && same(reg+4,0);
+        return set(table?reg:reg+4,table?low:0) && same(reg,low&readMask,readMask) && same(reg+4,0);
     }
     bool commandRing() {
         if (!pair(caps.op+0x18,iova(commands)|1,14)) return false;
@@ -148,10 +164,11 @@ class Probe {
         if (!live()) return false;
         mem.init(caps);
         io.fence();
-        if (!stopped() || !set(op+0x38,1) || !same(op+0x38,1) ||
+        const unsigned slots=inputRun?5:1;
+        if (!stopped() || !set(op+0x38,slots) || !same(op+0x38,slots) ||
             !pair(op+0x30,iova(dcbaa)) || !commandRing() ||
-            !set(ir+8,1) || !same(ir+8,1) || !pair(ir+24,iova(events)) ||
-            !pair(ir+16,iova(erst)) || !same(ir,0,3)) return false;
+            !set(ir+8,1) || !same(ir+8,1) || !pair(ir+16,iova(erst)) ||
+            !pair(ir+24,iova(events)) || !same(ir,0,3)) return false;
         r.step=Step::Start;
         io.fence();
         if (!set(op,1) || !same(op,1)) return false;
@@ -225,6 +242,7 @@ class Probe {
             io.fence(); // device published the event cycle bit last
             const uint32_t a=mem.get(off), b=mem.get(off+4), c=mem.get(off+8), d=mem.get(off+12);
             const unsigned type=(d>>10)&63;
+            if (inputRun) r.trace.code=c>>24;
             if (!(d&1) || (c>>24)!=1) return fail(Result::Completion);
             if (type==34) {
                 const unsigned id=a>>24;
@@ -280,7 +298,7 @@ class Probe {
         r.step=step;
         if (!live()) return false;
         const unsigned off=cursor;
-        if (!granted || !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
+        if ((!granted && !inputRun) || !mem.query(cursor,q,arg,bytes,speed)) return fail(Result::Configuration);
         if (q==Query::Enable) r.configurationUnresolved=true;
         if (!submit(off,true,1,bytes?32:16)) return false;
         io.fence();
@@ -395,6 +413,106 @@ class Probe {
         r.details=details;
         return true;
     }
+    // Hand the same DMA window and cursors to the HID worker. Do not
+    // reinitialise a running controller, recycle slots across insertions or
+    // issue any class PORT_POWER requests. Every doorbell checks the owner.
+    template<class Owner> struct InputBus {
+        Probe &p;
+        Owner &owner;
+        uint32_t id;
+        unsigned base;
+        bool external;
+        bool live(uint64_t g) { return g==p.plan.generation && p.live(); }
+        bool power(unsigned ma) {
+            return ma<=500 && base<=500-ma && owner.permit(id,base+ma,external);
+        }
+        void fence() { p.io.fence(); }
+        bool load32(unsigned off,uint32_t &v) { return p.get(off,v); }
+        bool store32(unsigned off,uint32_t v) { return p.set(off,v); }
+        void delayUs(unsigned us) { p.io.delayUs(us); }
+    };
+    template<class Owner>
+    bool inputs(Owner &owner,HubConfig cfg,uint32_t id) {
+        r.step=Step::Budget;
+        if (speed!=3 || !cfg.protocol || cfg.protocol>2 || !(id&65535) ||
+            (id&65535)==65535 || !active(Step::Budget,0) ||
+            !query(Step::Budget,Query::Power,0,2)) return false;
+        const unsigned supply=mem.get(buffer)&65535;
+        if (supply>1 || (supply && !cfg.selfPowered)) return fail(Result::Power);
+        // Dual-powered products can report bus power in the default state.
+        // A change after configuration is never a grant to draw more.
+        cfg.selfPowered=bool(supply);
+        if (!owner.permit(id,500,cfg.selfPowered) || !live()) return fail(Result::Power);
+        const unsigned addr=mem.get(outCtx+12)&255;
+        if (!mem.interrupt(caps,root,speed,cfg)) return fail(Result::Configuration);
+        if (!command(Step::Configure,12,1,iova(inCtx),1u<<24)) return false;
+        io.fence();
+        if (!mem.configured(caps,root,speed,cfg,addr)) return fail(Result::Configuration);
+        if (!owner.permit(id,500,cfg.selfPowered) || !query(Step::Select,Query::Enable,cfg.number,0) ||
+            !active(Step::Select,cfg.number) || !query(Step::Select,Query::Power,0,2)) return false;
+        if ((mem.get(buffer)&65535)!=supply) return fail(Result::Power);
+        uint8_t first[9]{},body[HubDetails::maxBytes]{};
+        if (!query(Step::HubHeader,Query::Hub,0,sizeof first,first)) return false;
+        const unsigned n=HubDetails::size(first,sizeof first,speed);
+        if (n<sizeof first || n>sizeof body || first[2]>15) return fail(Result::Class);
+        if (n>sizeof first) {
+            if (!query(Step::HubBody,Query::Hub,0,n,body)) return false;
+            for (unsigned j=0;j<sizeof first;++j) if (first[j]!=body[j]) return fail(Result::Class);
+        }
+        auto &details=r.details;
+        if (!HubDetails::parse(n>sizeof first?body:first,n,speed,cfg,details) ||
+            !details.ttBits) return fail(Result::Class);
+        if (!healthyHub()) return false;
+        const unsigned base=cfg.maxMa>details.controllerMa?cfg.maxMa:details.controllerMa;
+        r.trace.ports=details.ports;
+        r.trace.controllerMa=details.controllerMa;
+        r.trace.budgetMa=cfg.maxMa;
+        r.trace.powerGoodMs=details.powerGoodMs;
+        if (!cfg.selfPowered && (details.ports>4 || base+100*details.ports>500))
+            return fail(Result::Power);
+        for (unsigned left=details.powerGoodMs;left;) {
+            const unsigned chunk=left>=10?10:left;
+            if (!delay(chunk*1000)) return false;
+            left-=chunk;
+        }
+        r.step=Step::HubContext;
+        InputBus<Owner> bus{*this,owner,id,base,cfg.selfPowered};
+        hid::Transport<InputBus<Owner>> tx(bus,mem,caps,cfg.selfPowered?500:100);
+        if (!tx.begin(plan.generation,1,root,details.ttBits,cmd,next,(cursor-control)/16,details.ports)) {
+            r.trace.code=tx.completion();
+            return fail(Result::Configuration);
+        }
+        r.step=Step::Input;
+        hid::Session<decltype(tx),decltype(owner.sink)> session(tx,owner.sink);
+        bool ok=session.start(plan.generation,1,root,cfg,details);
+        const auto startMs=owner.nowMs();
+        while (ok && owner.more()) {
+            const auto now=owner.nowMs();
+            if (now<startMs) { ok=false; break; }
+            if (now-startMs>=800) break;
+            ok=session.poll(now);
+            if (r.inputs<session.count()) r.inputs=session.count();
+            if (ok && !delay(2000)) ok=false;
+        }
+        session.stop();
+        const auto &snapshot=session.snapshot();
+        r.trace.powered=snapshot.powered; r.trace.connected=snapshot.connected;
+        r.trace.enabled=snapshot.enabled; r.trace.changed=snapshot.changed;
+        r.trace.code=tx.completion();
+        r.trace.portsc=tx.portStatus();
+        r.keyboardReports=session.keyboardReports();
+        r.mouseReports=session.mouseReports();
+        r.inputError=unsigned(session.failure());
+        if (!ok || !tx.live(plan.generation)) return fail(Result::Changed);
+        // EP0 and command cursors now belong to the wrapping transport.
+        // Do not issue the old single-use Disable Slot at a stale offset.
+        if (!tx.finish()) {
+            r.trace.code=tx.completion();
+            return fail(Result::Controller);
+        }
+        r.configurationUnresolved=false;
+        return true;
+    }
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
@@ -415,6 +533,10 @@ class Probe {
         if (!identify([&](unsigned reg,uint32_t &v){return get(reg,v);},caps)) return false;
         root=link==Link::Usb3?caps.usb3:caps.usb2;
         if (!root) return false;
+        if (inputRun) {
+            uint32_t slots=0;
+            if (caps.pads>17 || !get(4,slots) || (slots&255)<5) return fail(Result::Geometry);
+        }
         const unsigned slotType=link==Link::Usb3?caps.ssSlot:caps.hsSlot;
         r.step=Step::Stopped;
         if (!stopped() || !start() || !preparePort() ||
@@ -436,6 +558,12 @@ class Probe {
             if (!bytes || bytes>sizeof body) return fail(Result::Descriptor);
             if (!descriptor(Step::ConfigBody,2,bytes,body)) return false;
             if (!HubConfig::parse(header,body,bytes,speed,protocol,config)) return fail(Result::Descriptor);
+            if (inputRun) {
+                if (!inputRun(*this,inputOwner,config,identity)) return false;
+                r.config=config;
+                r.result=Result::Hub;
+                return true;
+            }
             if (grant.check && !survey(config,identity)) return false;
         }
         if (!command(Step::Disable,10,1,0,1u<<24)) return false;
@@ -466,6 +594,14 @@ public:
         : io(b), w(area), plan(cfg), route(expected), contact(cc), link(kind), mem{area.data} {}
     Probe(const Probe &)=delete;
     Probe &operator=(const Probe &)=delete;
+    template<class Owner> Report runHid(Owner &owner) {
+        if (used || link!=Link::Usb2 || grant.check) return {};
+        inputOwner=&owner;
+        inputRun=[](Probe &p,void *ctx,HubConfig cfg,uint32_t id) {
+            return p.inputs(*static_cast<Owner *>(ctx),cfg,id);
+        };
+        return run();
+    }
     Report runExternal(const HubGrant &allow) {
         if (used || highSpeed || !allow.owner || !allow.check || !allow.identity || !allow.maxMa ||
             route.source || ((route.status>>16)&7)!=3) return {};
@@ -517,7 +653,7 @@ class BoardHost {
     dma::Config cfg;
     Link kind;
     Wiring wiring;
-    bool used=false, independent=false;
+    bool used=false, independent=false, sourceInput=false;
     nx_host_path::Evidence insertion{};
     nx_qmp::Route lanes{};
     nx_qmp::Contact cc{};
@@ -582,9 +718,12 @@ class BoardHost {
             !hw.evidence(b,end) || end<start || end-start>=1000 || start<last) return false;
         const auto result=nx_host_path::assess(a,port,b,end);
         const auto status=b.port.status;
-        // Only clean PD sink + USB UFP or cable+UFP. A source role can
-        // require VBUS switching; this owner has no such permission.
-        if (!result.usb2 || (kind==Link::Usb3 && !result.usb3) ||
+        // Never switch VBUS. Only the explicit input path can consume
+        // independently verified, firmware-managed source power.
+        if (sourceInput) {
+            if (wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
+                !nx_otg::sourceContact(a,port,b,end)) return false;
+        } else if (!result.usb2 || (kind==Link::Usb3 && !result.usb3) ||
             ((status>>16)&31)!=11 || (status&0xffff) ||
             (status>>29!=2 && status>>29!=4)) return false;
         const bool plain=!b.pan.notices;
@@ -594,7 +733,7 @@ class BoardHost {
         // Opt in only under a board owner that keeps the UTMI clock
         // selected, locks the live connector and never touches QMP.
         const bool dedicated=wiring==Wiring::UtmiOnly;
-        if (dedicated && (kind!=Link::Usb2 ||
+        if (!sourceInput && dedicated && (kind!=Link::Usb2 ||
             !nx_qmp::idlePoweredUsb2(b.alt,b.pan,b.port,end))) return false;
         if (first) {
             began=start;
@@ -619,7 +758,9 @@ class BoardHost {
         const auto now=hw.nowMs();
         if (now<last || now-began>=1000 || !insertion.port.fresh(now)) return false;
         last=now;
-        if (wiring==Wiring::UtmiOnly &&
+        if (sourceInput && (!nx_otg::settled(insertion.port,now) ||
+            !nx_otg::quiet(insertion.alt,insertion.pan))) return false;
+        if (!sourceInput && wiring==Wiring::UtmiOnly &&
             !nx_qmp::idlePoweredUsb2(insertion.alt,insertion.pan,insertion.port,now)) return false;
         return retained() && hw.pdSinkHeld(cfg.generation,insertion,cc) &&
                (independent || hw.qmpHeld(cfg.generation,lanes,kind));
@@ -637,6 +778,15 @@ public:
     BoardHost(const BoardHost &)=delete;
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
+        return execute([](Probe<BoardHost> &probe){return probe.run();});
+    }
+    template<class Owner> [[nodiscard]] Report runHid(Owner &owner,bool source) {
+        if (used || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};
+        sourceInput=source;
+        return execute([&](Probe<BoardHost> &probe){return probe.runHid(owner);});
+    }
+private:
+    template<class Check> Report execute(Check check) {
         if (used) return {};
         used=true;
         if ((kind!=Link::Usb2 && kind!=Link::Usb3) || !cfg.generation ||
@@ -647,7 +797,7 @@ public:
         Probe<BoardHost> probe(*this,area,cfg,grant,cc,kind);
         probe.privateVm=bool(cfg.cbar&255u);
         if (independent) probe.highSpeed=usb2Held;
-        auto r=probe.run();
+        auto r=check(probe);
         if (r.touched && r.halted) {
             if (!mapped()) r.result=Result::Retain;
             else if (r.linkMbps && (!live() || !coreReady() || !sample(false))) r.result=Result::Changed;

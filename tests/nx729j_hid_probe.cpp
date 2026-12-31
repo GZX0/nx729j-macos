@@ -1,0 +1,588 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// A single controller from VBUS grant and Address Device through the real
+// boot HID adapter. Reuse the old hub and child xHC models in sequence;
+// every transfer still passes through a doorbell and its event ring.
+#include "MockHid.h"
+#include "NxUsbHidDevice.h"
+#include "NxHub.h"
+#include "NxHidTransfer.h"
+#include "NxHostDma.h"
+#include "nx729j_usb_fixture.h"
+#include <string.h>
+
+namespace upstream {
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wreturn-type"
+#define main runStandaloneHubTests
+#include "nx729j_usb_hub.cpp"
+#undef main
+#pragma GCC diagnostic pop
+}
+namespace downstream {
+#define main runStandaloneTransferTests
+#include "nx729j_hid_transfer.cpp"
+#undef main
+}
+
+using namespace nx_usb::xhci;
+// Observe actual MMIO order, independently of the final register values.
+// The DWC3 high-before-low quirk applies to ERSTBA alone.
+struct PointerOrder {
+    unsigned index=0,barrier=0,completed=0;
+    bool high=false;
+    void observe(unsigned offset,unsigned value,unsigned fences,unsigned slots) {
+        constexpr unsigned op=upstream::Bus::op, ir=upstream::Bus::ir;
+        const unsigned expected[][2]={
+            {op+0x38,slots}, {op+0x30,iova(dcbaa)}, {op+0x34,0},
+            {op+0x18,iova(commands)|1}, {op+0x1c,0},
+            {ir+8,1}, {ir+20,0}, {ir+16,iova(erst)},
+            {ir+24,iova(events)}, {ir+28,0}, {op,1}
+        };
+        if (index<sizeof expected/sizeof *expected) {
+            assert(offset==expected[index][0] && value==expected[index][1]);
+            if (index==2 || index==4 || index==7 || index==9) assert(fences>barrier);
+            barrier=fences;
+            ++index;
+        } else if (high) {
+            assert(offset==ir+28 && !value && fences>barrier);
+            ++completed;high=false;
+        } else if (offset==ir+24) {
+            assert(value==(iova(events+16*((completed+1)%256))|8));
+            barrier=fences;high=true;
+        } else {
+            assert(offset!=ir+28 && offset!=ir+20 && offset!=ir+16 && offset!=ir+8);
+            assert(offset!=op+0x18 && offset!=op+0x1c && offset!=op+0x30 && offset!=op+0x34);
+        }
+    }
+    void finish(unsigned events) const {
+        assert(index==11 && !high && completed && completed==events);
+    }
+};
+
+struct InputHub : upstream::Dock {
+    downstream::Model children;
+    PointerOrder order{};
+    bool handoff=false,disabled=false,external=true,dirty=false,dropDuringSettle=false;
+    unsigned peak=0,passes=0,settle=5,settled=0,atRevoke=0;
+    InputHub(unsigned stride,upstream::Defect fault=upstream::Defect::None)
+        : Dock(3,2,fault,stride),children(stride) {
+        external=fault!=upstream::Defect::BusPowered && fault!=upstream::Defect::NoPower;
+        children.ttBits=32;
+        children.attach(1,hid::Keyboard,hid::Low);
+        children.attach(2,hid::Mouse,hid::Full);
+        children.device[1].packet(0x81,8,2,0,4);
+        children.device[2].packet(0x82,3,1,11,0xf9);
+    }
+    void delayUs(unsigned us) {
+        Bus::delayUs(us);
+        if (snapshots && !handoff) {
+            settled+=us;
+            if (dropDuringSettle) cable=false;
+        }
+    }
+    // Dock checks the original one-slot layout. This entry additionally
+    // enables four downstream slots, all with empty contexts at startup.
+    bool startController() {
+        assert(!running && lease && cable && barriers && reg(op+0x38)==5);
+        assert(reg(op+0x30)==iova(dcbaa) && reg(op+0x18)==(iova(commands)|1));
+        assert(reg(ir+8)==1 && reg(ir+16)==iova(erst) && reg(ir+24)==iova(events));
+        for (unsigned id=2;id<=5;++id) assert(!mem.get(dcbaa+8*id) && !mem.get(dcbaa+8*id+4));
+        reg(op)=1;reg(op+4)=0;running=true;
+        return ++nwrite!=badWrite;
+    }
+    void adopt() {
+        assert(active && running && sets==1 && !releases && classReads==1 && snapshots==1);
+        assert(settled>=settle*2000);
+        assert(devConfig==3 && reg(ir+24)==iova(events+16*event));
+        assert(nextCmd==commands+4*16 && offset>=control && offset<control+4096 && !(offset&15));
+        children.command.init(commands,256,(nextCmd-commands)/16);
+        children.slot[1].ep0.init(control,256,(offset-control)/16);
+        children.produced=children.consumed=event;
+        children.selection=devConfig;
+        children.deviceStatus=external;
+        handoff=true;
+    }
+    bool controllerWrite(unsigned off,uint32_t value) {
+        assert(lease && cable && running && active && !disabled && barriers);
+        ++nwrite;
+        children.fence();
+        // Preserve the real producer positions and all of the earlier
+        // completions. No empty-ring shortcut between the two models.
+        memcpy(children.data,data,sizeof children.data);
+        const auto cmd=children.command.base+16*children.command.position;
+        auto &ep0=children.slot[1].ep0;
+        if (off==db+4 && mem.get(ep0.base+16*ep0.position)==0x900) {
+            assert(value==1 && !releases && devConfig==3 && !reg(op+4));
+            for (unsigned id=2;id<=5;++id) assert(!children.slot[id].enabled);
+            const auto setup=ep0.take(children.mem),status=ep0.take(children.mem);
+            assert(!mem.get(setup+4) && mem.get(setup+8)==8 && (mem.get(setup+12)&~1u)==0x840);
+            assert(!mem.get(status) && !mem.get(status+4) && !mem.get(status+8));
+            assert((mem.get(status+12)&~1u)==0x11020);
+            children.selection=devConfig=0;
+            ++releases;
+            children.event(status,1,1);
+        } else if (off==db && mem.get(cmd+12)==((1u<<24)|(10u<<10)|1u)) {
+            assert(releases==1 && !devConfig);
+            assert(!value && !mem.get(cmd) && !mem.get(cmd+4) && !mem.get(cmd+8));
+            for (unsigned id=2;id<=5;++id)
+                assert(!children.slot[id].enabled && !mem.get(dcbaa+8*id));
+            assert(children.command.take(children.mem)==cmd);
+            children.event(cmd,1,0);
+            disabled=true;
+        } else {
+            assert(children.store32(off,value));
+        }
+        memcpy(data,children.data,sizeof children.data);
+        return nwrite!=badWrite;
+    }
+    bool store32(unsigned off,uint32_t value) {
+        order.observe(off,value,barriers,5);
+        if (off==op && value) return startController();
+        if (!handoff && off==db && snapshots==1) adopt();
+        if (handoff && (off==ir+24 || off==ir+28)) {
+            // ERDP can acknowledge the last Disable Slot command.
+            assert(lease && cable && running && active && barriers);
+            ++nwrite;
+            children.fence();
+            assert(children.store32(off,value));
+            if (off==ir+24) reg(off)=value&~8u;
+            return nwrite!=badWrite;
+        }
+        if (handoff && off!=op) return controllerWrite(off,value);
+        const unsigned before=offset;
+        // The legacy powered-dock test requires a grant before seeing
+        // even the two read-only status queries. Here they precede permit.
+        const bool preflight=off==db+4 && bells>=6 && !checked;
+        if (preflight) { assert(mem.get(offset)==0x880 || mem.get(offset)==0x80);++checked; }
+        const bool ok=Dock::store32(off,value);
+        if (preflight) --checked;
+        if (off==db+4 && before!=offset) {
+            const auto request=mem.get(before);
+            if (request==0x80 && !external) data[buffer]=0;
+            if (request==0xa0 && dirty) mem.put(dcbaa+16,iova(downstream::Model::map(2)));
+            // Two removable ports. Retain the dock's 32-bit TT think time.
+            if (request==0x290006a0) {
+                data[buffer+5]=uint8_t(settle);data[buffer+7]=0;
+            }
+        }
+        return ok;
+    }
+};
+
+struct Worker {
+    InputHub &bus;
+    nx_usb_hid::Sink sink{};
+    unsigned limit=500,revokeMs=0;
+    bool reversed=false;
+    unsigned baseMs=0;
+    bool permit(uint32_t vidpid,unsigned totalMa,bool selfPowered) {
+        assert(vidpid==0x55010042 && bus.lease && bus.cable);
+        if (totalMa>bus.peak) bus.peak=totalMa;
+        ++bus.checked;
+        if (revokeMs && nowMs()>=revokeMs) {
+            if (!bus.atRevoke) bus.atRevoke=bus.nwrite;
+            return false;
+        }
+        return selfPowered==bus.external && totalMa<=limit;
+    }
+    uint64_t nowMs() const { return reversed && bus.passes ? 0 : baseMs+bus.elapsed/1000; }
+    bool more() {
+        assert(++bus.passes<2000);
+        return nowMs()<baseMs+680;
+    }
+};
+// SM8550 board owner. The PMIC reports a stable source with VBUS_DETECT
+// clear on the bus-powered unit. Only explicit USB2 HID may use that
+// combination, with the separate, fresh and live power measurements.
+struct Handset : InputHub {
+    nx_host_path::Evidence before{},after{};
+    nx_port_live::Status pins{};
+    nx_battery::Reading battery{6,87,0,2,8350000,-372000,306,90,93};
+    nx_battery::UsbInput::View input{nx_battery::UsbInput::View::Ready,2,0,5084000,0,98};
+    bool locked=false,permitHost=true,permitPower=true,flipOnExit=false;
+    unsigned maps=0,reads=0,checks=0,revoke=0,cut=0,clockBase=100;
+    Handset(bool source,unsigned flip,bool pinC=false)
+        :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None) {
+        before.pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,0,0,false};
+        before.alt.listening=true;
+        if (pinC) {
+            // A powered dock assigned DP pin C (four lanes), HPD low.
+            // Reproduce the three acknowledged PANs before the later GET.
+            assert(!source);
+            clockBase=50000;
+            uint8_t notice[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,uint8_t(flip),2};
+            notice[20]=3;
+            for (unsigned i=0;i<3;++i) assert(before.alt.observe(notice,sizeof notice,clockBase-12+i));
+            before.pan.notices=before.pan.confirmed=3;
+        }
+        const auto status=source?nx_otg::sourceWord:pinC?0x406b0000u:0x402b0000u;
+        const auto gen=uint32_t(cfg.generation);
+        before.port={nx_ucsi::View::Ready,gen,status,0x110,0,clockBase-4};
+        before.port.events={true,true,1,6,6,status|0x5804,gen};
+        before.port.contract={gen,0,0};
+        after=before;
+        pins=nx_port_live::connectedSample([&](uint32_t *g,uint32_t *s) {
+            *g=gen;*s=status;return true;
+        },[&] {
+            return nx_port_live::withDirection([&](unsigned off){return off?flip:1u;},[&] {
+                return nx_port_live::decode({2,0x5147,0x02ae,2,source?0u:2u,source?0xb9u:pinC?0x19u:0x39u,
+                                             (source?0xc9u:0xa9u)|(flip<<1)},source?8:0);
+            });
+        },false);
+        pins.repeater={"host",0x0b0e,0x80,0x80,0x40,0x40,nx_eusb2::mainline,true};
+        cc=pins.contact();
+        assert(cc.valid && cc.status==status && cc.generation==gen && bool((cc.misc>>1)&1)==bool(flip));
+        assert(nx_otg::sourceContact(before,pins,after,nowMs())==source);
+        if (source) assert(!cc.matchesAttachment(gen,status,flip));
+        else assert(nx_host_path::assess(before,pins,after,nowMs()).usb2);
+        if (pinC) {
+            const auto &a=before.alt;
+            const auto route=nx_qmp::Route::select(a,before.pan,before.port,false,nowMs());
+            assert(a.events==3 && a.pin==3 && a.mux==2 && a.svid==0xff01 && !a.hpd && !a.irq);
+            assert(cc.sm==0x19 && cc.sink==2 && cc.misc==(flip?0xab:0xa9));
+            assert(route.consistent() && route.mode==nx_qmp::Mode::Dp4 && route.lanes()==4);
+            assert(route.reverse==bool(flip) && route.data==nx_qmp::Data::Host && !route.source);
+            assert(!route.usb3() && !nx_host_path::assess(before,pins,after,nowMs()).usb3);
+        }
+    }
+    bool hostHeld(Window w,const Config &c,Reservation where) {
+        return permitHost && where.slot==1 && where.bank==2 && owned(w,c);
+    }
+    bool lockStream() {
+        assert(!locked && !running);
+        ++maps;locked=true;return true;
+    }
+    void unlockStream() { assert(locked);locked=false; }
+    uint64_t nowMs() const { return clockBase+elapsed/1000; }
+    bool evidence(nx_host_path::Evidence &out,uint64_t &stamp) {
+        assert(!locked && !running);
+        out=reads++<2?before:after;
+        stamp=nowMs();return true;
+    }
+    bool contact(nx_port_live::Status &out) {
+        assert(!locked && !running);
+        out=pins;
+        if (flipOnExit && bells) out.pin11^=1;
+        return true;
+    }
+    bool pdSinkHeld(uint64_t generation,const nx_host_path::Evidence &e,const nx_qmp::Contact &c) {
+        assert(!locked && generation==cfg.generation && e.port.generation==generation);
+        assert(c.status==e.port.status && c.generation==generation && c.misc==cc.misc);
+        ++checks;
+        if (revoke && nowMs()>=revoke) {
+            if (!cut) cut=nwrite;
+            permitPower=false;
+        }
+        if (!external && (nx_otg::inspect(e.port,input,battery,nowMs())!=nx_otg::Observation::Near5V ||
+            input.uv<4750000 || input.uv>5250000)) return false;
+        return permitPower && cable;
+    }
+    bool qmpHeld(uint64_t,const nx_qmp::Route &,Link) { assert(false);return false; }
+    bool readPhysical(uint64_t pa,uint32_t &v) {
+        assert(!locked && pa>=0xa600000 && pa<0xa700000);
+        const auto off=unsigned(pa-0xa600000);
+        if (off<0x8000) return load32(off,v);
+        assert(!running);
+        switch (off) {
+        case 0xc120:v=0x33313130;break;
+        case 0xc140:v=0x4020400a;break;
+        case 0xc110:v=0x1000;break;
+        case 0xc118:v=1;break;
+        case 0xf8808:v=13;break;
+        case 0xc200:case 0xf8810:case 0xf8830:v=0;break;
+        default:assert(false);return false;
+        }
+        return true;
+    }
+    bool writeHost(uint64_t pa,uint32_t value) {
+        assert(!locked && pa>=0xa600000 && pa<0xa608000);
+        if (!permitPower) assert(pa==0xa600000+op && !value);
+        return store32(unsigned(pa-0xa600000),value);
+    }
+    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false) {
+        Worker worker{*this};
+        worker.baseMs=clockBase;
+        BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,link,wiring);
+        auto result=normal?board.run():board.runHid(worker,source);
+        assert(!locked && !running && writes==15);
+        if (result.touched) {
+            auto count=nread+nwrite;
+            assert(board.runHid(worker,source).result==Result::Refused && count==nread+nwrite);
+            assert(result.halted && maps==2);
+            if (bells) order.finish(handoff?children.consumed:event);
+            else assert(result.result==Result::Changed && order.index==11 && !order.high &&
+                        !event && !order.completed);
+        }
+        return result;
+    }
+    void refuse(bool source=true,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false) {
+        const auto r=trial(source,wiring,link,normal);
+        assert(r.result==Result::Refused && !r.touched && !r.inputs);
+        assert(!nread && !nwrite && !bells && !handoff && !sets && !children.interrupts);
+    }
+};
+static void fourLaneDock() {
+    for (unsigned flip=0;flip<2;++flip) {
+        {
+            Handset b(false,flip,true);
+            reports.clear();
+            const auto r=b.trial(false);
+            assert(r.result==Result::Hub && r.halted && r.linkMbps==480 && r.inputs==2);
+            assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+            assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+        }
+        Handset(false,flip,true).refuse(true);
+        Handset(false,flip,true).refuse(false,Wiring::UtmiOnly,Link::Usb3);
+        Handset(false,flip,true).refuse(false,Wiring::Routed,Link::Usb3,true);
+        for (unsigned fault=0;fault<12;++fault) {
+            Handset b(false,flip,true);
+            auto &a=b.before.alt;
+            switch (fault) {
+                case 0:a.hpd=1;break;
+                case 1:a.irq=1;break;
+                case 2:a.hpd=a.irq=1;break;
+                case 3:a.irqChain=true;a.irqSince=a.received-1;break;
+                case 4:a.received=b.nowMs()-nx_alt::Sample::freshnessMs;break;
+                case 5:a.received=b.before.port.sampled;break;
+                case 6:a.orientation^=1;break;
+                case 7:a.pin=5;break;
+                case 8:a.svid=0;break;
+                case 9:--b.before.pan.confirmed;break;
+                case 10:b.before.port.sampled=b.nowMs()-nx_ucsi::View::validMs;break;
+                case 11:b.before.pending=true;break;
+            }
+            b.refuse(false);
+        }
+        {
+            // HPD raised between the two board snapshots: the final
+            // result must not certify an unchanged connection.
+            Handset b(false,flip,true);
+            b.after.alt.hpd=1;
+            const auto r=b.trial(false);
+            assert(r.halted && r.result==Result::Changed && !r.linkMbps && !r.config.number);
+        }
+        {
+            // PAN ages out during the USB2 root-port debounce.
+            Handset b(false,flip,true);
+            b.before.alt.received=b.nowMs()-nx_alt::Sample::freshnessMs+50;
+            const auto r=b.trial(false);
+            assert(r.halted && r.result==Result::Changed && !r.linkMbps && !r.inputs);
+            assert(!b.resets && !b.handoff && !b.sets);
+        }
+    }
+    assert(liveObjects==1);
+}
+static void boards() {
+    for (unsigned flip=0;flip<2;++flip) {
+        for (bool source:{false,true}) {
+            Handset b(source,flip);
+            reports.clear();
+            auto r=b.trial(source);
+            assert(r.result==Result::Hub && r.inputs==2 && r.linkMbps==480);
+            assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+            assert(b.checks && b.reads==4 && b.disabled && b.releases==1 && !r.configurationUnresolved);
+        }
+        Handset(false,flip).refuse(true);
+        Handset(true,flip).refuse(false);
+        Handset(true,flip).refuse(true,Wiring::Routed);
+        Handset(true,flip).refuse(true,Wiring::UtmiOnly,Link::Usb3);
+        Handset(true,flip).refuse(false,Wiring::UtmiOnly,Link::Usb2,true);
+        for (unsigned fault=0;fault<18;++fault) {
+            Handset b(true,flip);
+            switch (fault) {
+                case 0:b.pins.pin11^=1;break;
+                case 1:b.pins.raw.misc|=4;break;
+                case 2:b.pins.raw.misc|=0x10;break;
+                case 3:b.pins.raw.misc|=0x20;break;
+                case 4:b.before.port.contract.rdo=1;break;
+                case 5:--b.before.port.events.confirmed;break;
+                case 6:b.before.alt.hpd=1;break;
+                case 7:b.before.pan.notices=b.before.pan.confirmed=1;break;
+                case 8:b.pins.repeater.force=0;break;
+                case 9:b.permitHost=false;break;
+                case 10:b.permitPower=false;break;
+                case 11:b.input.uv=4749999;break;
+                case 12:b.input.uv=5250001;break;
+                case 13:b.input.ua=1;break;
+                case 14:b.input.sampled=b.before.port.sampled;break;
+                case 15:b.battery.usb=1;break;
+                case 16:b.before.pending=true;break;
+                case 17:b.pins.src=4;break;
+            }
+            b.refuse();
+        }
+    }
+    {
+        Handset b(true,0);b.revoke=510;
+        const auto r=b.trial(true);
+        assert(r.result==Result::Changed && !r.linkMbps && r.inputs==2 && r.configurationUnresolved);
+        assert(b.cut && b.nwrite==b.cut+1 && !b.disabled && !b.releases);
+    }
+    {
+        Handset b(true,1);b.flipOnExit=true;
+        const auto r=b.trial(true);
+        assert(r.result==Result::Changed && !r.linkMbps && b.disabled && !r.config.number);
+    }
+    assert(liveObjects==1);
+}
+static Report run(InputHub &bus,Worker &worker) {
+    Probe probe(bus,window,bus.cfg,bus.path,bus.cc,Link::Usb2);
+    auto r=probe.runHid(worker);
+    assert(!bus.running && !probe.run().touched);
+    bus.order.finish(bus.handoff ? bus.children.consumed : bus.event);
+    return r;
+}
+struct Compatibility : upstream::Dock {
+    using upstream::Dock::Dock;
+    PointerOrder order{};
+    bool store32(unsigned off,uint32_t value) {
+        order.observe(off,value,barriers,1);
+        return Dock::store32(off,value);
+    }
+    void check() {
+        Probe p(*this,window,cfg,path,cc,usb3?Link::Usb3:Link::Usb2);
+        const auto r=p.runExternal({this,0x55010042,usb3?400u:100u,verify});
+        assert(r.result==Result::Hub && r.halted && !r.inputs && !r.configurationUnresolved);
+        assert(sets==1 && releases==1 && !active);
+        order.finish(event);
+    }
+};
+struct AddressOnly : upstream::Bus {
+    using upstream::Bus::Bus;
+    PointerOrder order{};
+    bool store32(unsigned off,uint32_t value) {
+        order.observe(off,value,barriers,1);
+        return Bus::store32(off,value);
+    }
+    void check() {
+        Probe p(*this,window,cfg,path,cc,usb3?Link::Usb3:Link::Usb2);
+        const auto r=p.run();
+        assert(r.result==Result::Hub && r.halted && r.completions==7 && !r.inputs && !active);
+        order.finish(event);
+    }
+};
+static void input(unsigned stride,upstream::Defect mode,unsigned settle) {
+    InputHub bus(stride,mode);
+    bus.settle=settle;
+    Worker worker{bus};
+    const auto ended=terminatedServices;
+    reports.clear();
+    auto r=run(bus,worker);
+    assert(r.result==Result::Hub && r.halted && r.inputs==2 && r.linkMbps==480);
+    assert(r.trace.portsc==0xe03 && r.trace.ports>=2 && (r.trace.powered&6)==6 &&
+           (r.trace.connected&6)==6 && (r.trace.enabled&6)==6 && r.trace.code==1);
+    assert(r.keyboardReports==1 && r.mouseReports==1);
+    assert(!r.configurationUnresolved && !r.inputError && bus.peak==500 && bus.releases==1);
+    assert(bus.handoff && bus.disabled && bus.children.assigned==2 && bus.children.closes==2);
+    assert(bus.children.markedHub==1 && bus.children.configs==2 && bus.children.resets==2);
+    assert(bus.children.consumed==bus.children.produced);
+    assert(terminatedServices==ended+2 && liveObjects==1 && reports.size()==4);
+    assert(reports[0]==std::vector<uint8_t>({2,0,4,0,0,0,0,0}));
+    assert(reports[1]==std::vector<uint8_t>({1,11,0xf9}));
+    assert(reports[2]==std::vector<uint8_t>(8) && reports[3]==std::vector<uint8_t>(3));
+}
+static void idle() {
+    for (unsigned mode=0;mode<3;++mode) {
+        InputHub bus(64);
+        Worker worker{bus};
+        // Selecting boot protocol does not generate an input. Detaching
+        // each endpoint does synthesize an all-up report in the sink.
+        if (!(mode&1)) bus.children.device[1].ep=0;
+        if (!(mode&2)) bus.children.device[2].ep=0;
+        reports.clear();
+        auto r=run(bus,worker);
+        assert(r.result==Result::Hub && r.halted && r.inputs==2 && !r.inputError);
+        assert(r.keyboardReports==(mode&1) && r.mouseReports==(mode>>1));
+        assert(reports.size()==(mode?3u:2u) && liveObjects==1);
+    }
+}
+static void rejected() {
+    using upstream::Defect;
+    reports.clear();
+    for (auto fault:{Defect::AlreadySet,Defect::BadContext,Defect::LostPower,Defect::BadConfig,
+                     Defect::HubOcp,Defect::WrongType,Defect::BadStatus}) {
+        InputHub bus(64,fault);
+        Worker worker{bus};
+        const auto r=run(bus,worker);
+        assert(r.result!=Result::Hub && r.halted && !r.inputs && !bus.handoff);
+        assert(r.configurationUnresolved==bool(bus.sets));
+    }
+    {
+        InputHub bus(32);
+        Worker worker{bus};
+        worker.limit=499;
+        auto r=run(bus,worker);
+        assert(r.halted && r.result==Result::Power && !bus.sets && !bus.handoff);
+    }
+    {
+        InputHub bus(32);
+        Worker worker{bus};
+        worker.reversed=true;
+        auto r=run(bus,worker);
+        assert(r.halted && r.result!=Result::Hub && bus.handoff && !r.inputs);
+        assert(!bus.children.resets && !bus.releases);
+    }
+    {
+        InputHub bus(32);
+        Worker worker{bus};
+        bus.dirty=true;
+        auto r=run(bus,worker);
+        assert(r.halted && r.result==Result::Configuration && !bus.handoff);
+        assert(r.configurationUnresolved && !bus.releases);
+    }
+    {
+        InputHub bus(64);
+        Worker worker{bus};
+        bus.settle=255;bus.dropDuringSettle=true;
+        auto r=run(bus,worker);
+        assert(r.halted && r.result==Result::Changed && r.configurationUnresolved);
+        assert(!bus.handoff && bus.settled<=10000 && !bus.releases);
+    }
+    {
+        InputHub bus(64,Defect::BusPowered);
+        Worker worker{bus};
+        bus.ports=5;
+        auto r=run(bus,worker);
+        assert(r.result==Result::Power && r.halted && !bus.handoff && !r.inputs);
+    }
+    {
+        InputHub bus(64,Defect::BusPowered);
+        Worker worker{bus};
+        bus.children.device[1].cfg[8]=51; // 102 mA on a 100 mA port
+        auto r=run(bus,worker);
+        assert(r.halted && r.result!=Result::Hub && bus.handoff && !r.inputs);
+        assert(!bus.children.configs && !bus.children.device[1].features);
+    }
+    assert(reports.empty() && liveObjects==1);
+    {
+        InputHub bus(64);
+        Worker worker{bus};
+        worker.revokeMs=400;
+        const auto ended=terminatedServices;
+        auto r=run(bus,worker);
+        assert(r.halted && r.result!=Result::Hub && r.inputs==2 && r.configurationUnresolved);
+        assert(r.keyboardReports==1 && r.mouseReports==1);
+        assert(!bus.disabled && !bus.releases && bus.atRevoke && bus.nwrite==bus.atRevoke+1);
+        assert(liveObjects==1 && terminatedServices==ended+2 && reports.size()==4);
+        assert(reports[2]==std::vector<uint8_t>(8) && reports[3]==std::vector<uint8_t>(3));
+    }
+}
+int main() {
+    IOService provider;
+    nx_usb_hid_ready(&provider);
+    for (auto stride:{32u,64u}) {
+        for (unsigned speed=3;speed<=5;++speed) {
+            AddressOnly(upstream::ok,speed,false,stride).check();
+            Compatibility(speed,3,upstream::Defect::None,stride).check();
+        }
+        input(stride,upstream::Defect::None,5);
+        input(stride,upstream::Defect::BusPowered,25);
+        // The descriptor permits a local supply, but currently has none.
+        input(stride,upstream::Defect::NoPower,19);
+    }
+    idle();
+    rejected();
+    boards();
+    fourLaneDock();
+    return 0;
+}
