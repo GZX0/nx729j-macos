@@ -15,7 +15,7 @@ void IOLockUnlock(IOLock *l) { assert(l->held); l->held=false; }
 
 struct Hardware {
     bool irq, running, detach, rawLow;
-    unsigned timeouts, writes, starts, left, right;
+    unsigned timeouts, writes, starts, left, right, fmt, op, fill;
 } hw;
 void irqEnable(bool on) { hw.irq=on; }
 static auto vblankPointer=&irqEnable;
@@ -27,8 +27,13 @@ void wr32(uintptr_t base,uint32_t offset,uint32_t value) {
     ++hw.writes;
     if (base!=gDp->mdss.va) return;
     if (offset==SHENG_DPU_INTF0) hw.running=value!=0;
+    if (offset==SHENG_DPU_INTF0+0x90) assert(value==0x213f);
     if (offset==SHENG_DPU_DMA4+0x14) hw.left=value;
     if (offset==SHENG_DPU_DMA5+0x14) hw.right=value;
+    if (offset==SHENG_DPU_DMA4+0x30) hw.fmt=value;
+    if (offset==SHENG_DPU_DMA4+0x38) hw.op=value;
+    if (offset==SHENG_DPU_DMA4+0x3c) hw.fill=value;
+    assert(offset!=SHENG_DPU_DMA4+0x44 && offset!=SHENG_DPU_DMA5+0x44);
 }
 uint32_t rd32(uintptr_t base,uint32_t offset) {
     if (base==gDp->mdss.va) return 0;
@@ -226,6 +231,9 @@ int main() {
     s.sink_count=1;
     assert(sheng_dp_is_ready() && before==hw.writes && hw.running && hw.irq && !d.drops);
     assert(sheng_dp_dpu_flip(0x20000000,7680,1920,1080,false) && s.dpu_flips==1);
+    assert(hw.fmt==0x237ff && hw.op==0x80000000 && hw.fill==0xff000000);
+    assert(sheng_dp_dpu_flip(0x20000000,7680,1920,1080,true));
+    assert(hw.fmt==0x4237ff && hw.op==0x80000000 && hw.fill==0xff000000);
     assert(hw.left==0x20000000 && !hw.right);
     assert(d.setDigitalOutMode(200,2001)==0);
     assert(d.published==2 && d.armed==2 && d.drops==1 && hw.starts==2);

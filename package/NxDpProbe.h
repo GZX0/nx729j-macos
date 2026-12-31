@@ -241,10 +241,11 @@ public:
     Probe(Bus &hw,Report &out):bus(hw),r(out) {}
     bool run(const Target &assignment,unsigned pair,bool passive,const Snapshot &prior,Scratch &storage,
              TxBank *bank=nullptr,VideoBank *pattern=nullptr,unsigned independent=0,
-             const Sink *expected=nullptr) {
+             const Sink *expected=nullptr,Feed *feed=nullptr) {
         r={}; r.generation=assignment.generation; r.input=pair; target=assignment;
         r.before.utmi=independent;
-        if (!pair || (passive && bank) || ((expected || pattern) && !bank) || !inspect()) return false;
+        if (!pair || (passive && bank) || ((expected || pattern) && !bank) ||
+            (feed && (!pattern || !feed->valid())) || !inspect()) return false;
         if (passive) {r.stage=Report::Qualified;return true;}
         if (!prior.same(r.before)) return false;
         bool success=configure();
@@ -263,7 +264,7 @@ public:
                     return training.run(s,d,[&](const ShengDpTiming &m){
                         if (!pattern) return true;
                         Pattern<Probe> output(*this,*pattern,r.video);
-                        return output.show(m);
+                        return output.show(m,feed);
                     },pattern!=nullptr,r.before.count);
                 },target.service,r.before.count) && attached();
             } else success=transfer.discover(target.service,r.before.count) && attached();

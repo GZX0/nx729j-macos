@@ -13,6 +13,7 @@ struct Board {
     bool frozen=false, mismatch=false, cable=true, tx=false, unowned=false;
     unsigned faultTx=0, channelWrites=0, shutdowns=0, lastTx=0, firstTx=0;
     bool patternEnabled=false, running=false;
+    bool externalPlane=false,fetching=false;
     unsigned firstFrame=0, videoFault=0, videoSince=0, pushes=0;
     void prepareChart() {
         prepareLink();
@@ -105,9 +106,14 @@ struct Board {
                     const bool rev=word(tlmm+11*4096+4);
                     assert((word(link+8)&0x30)==(split?0x10u:0x30u) && (word(link+0x44)&31)==(split?8u:5u));
                     assert(word(a+0x54)==(split && !rev?0x15u:0x3fu) && word(b+0x54)==(split && rev?0x15u:0x3fu));
+                    if (externalPlane) {
+                        assert(fetching && !word(chart::p0) && word(chart::p0+0x10)==0x100 &&
+                            !word(chart::p0+0x60) && (word(chart::p0+0x14)&16) &&
+                            word(chart::p0+0x88)==((word(link)>>8)&1));
+                    } else assert(!fetching && word(chart::p0)==1 && word(chart::p0+0x10)==1 &&
+                                  word(chart::p0+0x60)==256 && word(chart::p0+0x64)==5);
                     assert(patternEnabled && !running && word(chart::branch)==1 &&
-                        word(chart::p0)==1 && word(chart::p0+0x10)==1 && word(chart::p0+0x60)==256 &&
-                        word(chart::p0+0x64)==5 && word(link+0x1c)==(split?((750u<<16)|1650u):((1125u<<16)|2200u)) &&
+                        word(link+0x1c)==(split?((750u<<16)|1650u):((1125u<<16)|2200u)) &&
                         word(link+0x28)==(split?((720u<<16)|1280u):((1080u<<16)|1920u)) && !wire.laneCtrl[2] && wire.after);
                     assert(word(link+0x10)*(split?24:12)==word(link+0x18)*11);
                     firstFrame=writes;

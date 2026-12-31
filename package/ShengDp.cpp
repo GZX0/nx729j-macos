@@ -1134,10 +1134,19 @@ void dpDpuProgramSspp(ShengDpState *st, uint32_t dmaBase, uint32_t sx, uint32_t 
     wr32(m, dmaBase + 0x010u, outX);        // OUT_XY (shared pair X for SM8550 DPU_MIXER_SOURCESPLIT)
     wr32(m, dmaBase + 0x014u, iova);        // SRC0_ADDR
     wr32(m, dmaBase + 0x024u, stride);      // SRC_YSTRIDE0
+#ifdef NX729J_PANEL
+    // On DPU 9.0 the fill bit is in SRC_FORMAT. SRC_OP_MODE[22]
+    // is deinterlace and 0x44 configures UBWC, not the fill colour.
+    wr32(m, dmaBase + 0x030u, 0x000237ffu | (solidBlack ? 1u << 22 : 0u));
+    wr32(m, dmaBase + 0x034u, 0x03020001u);
+    wr32(m, dmaBase + 0x038u, 0x80000000u);
+    wr32(m, dmaBase + 0x03cu, 0xff000000u);
+#else
     wr32(m, dmaBase + 0x030u, 0x000237ffu); // SRC_FORMAT: BGRA8888 (matches NativeDpuLayers)
     wr32(m, dmaBase + 0x034u, 0x03020001u); // SRC_UNPACK_PATTERN: BGRA
     wr32(m, dmaBase + 0x038u, solidBlack ? 0x80400000u : 0x80000000u); // SRC_OP_MODE
     wr32(m, dmaBase + 0x044u, 0u);          // SRC_CONSTANT_COLOR (black)
+#endif
     wr32(m, dmaBase + 0x048u, fetchCfg);
     wr32(m, dmaBase + 0x060u, dangerLut);
     wr32(m, dmaBase + 0x064u, safeLut);
@@ -1294,7 +1303,11 @@ bool dpDpuStartLocked(ShengDpState *st, const ShengDpTiming &mode, uint32_t iova
     wr32(m, SHENG_DPU_INTF0 + 0x050u, plan.pol_ctl);
     wr32(m, SHENG_DPU_INTF0 + 0x0a8u, 3u); // INTF_FRAME_LINE_COUNT_EN
     wr32(m, SHENG_DPU_INTF0 + 0x004u, (1u << 29) | (1u << 30)); // INTF_CONFIG (ACTIVE_H_EN | ACTIVE_V_EN)
+#ifdef NX729J_PANEL
+    wr32(m, SHENG_DPU_INTF0 + 0x090u, 0x213fu);     // DPU 9.0 BPC8=3
+#else
     wr32(m, SHENG_DPU_INTF0 + 0x090u, 0x2100u);     // INTF_PANEL_FORMAT (8bpc RGB)
+#endif
     wr32(m, SHENG_DPU_INTF0 + 0x060u, 0x00000011u); // INTF_CONFIG2 (DATA_HCTL_EN | DATABUS_WIDEN)
     wr32(m, SHENG_DPU_INTF0 + 0x064u, plan.disp_hctl);
     wr32(m, SHENG_DPU_INTF0 + 0x068u, 0u);
@@ -1380,7 +1393,9 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
 #endif
     const bool dual = st->dpuDual;
     const uint32_t sliceL = dual ? (w / 2u) : w;
+#ifndef NX729J_PANEL
     const uint32_t op = solidBlack ? 0x80400000u : 0x80000000u;
+#endif
 
     auto prog = [&](uint32_t d, uint32_t sx, uint32_t outX, uint32_t sw) {
         wr32(m, d + 0x000u, (h << 16) | sw);
@@ -1389,10 +1404,17 @@ bool dpDpuFlipLocked(ShengDpState *st, uint32_t iova, uint32_t stride,
         wr32(m, d + 0x010u, outX);
         wr32(m, d + 0x014u, iova);
         wr32(m, d + 0x024u, stride);
+#ifdef NX729J_PANEL
+        wr32(m, d + 0x030u, 0x000237ffu | (solidBlack ? 1u << 22 : 0u));
+        wr32(m, d + 0x034u, 0x03020001u);
+        wr32(m, d + 0x038u, 0x80000000u);
+        wr32(m, d + 0x03cu, 0xff000000u);
+#else
         wr32(m, d + 0x030u, 0x000237ffu);
         wr32(m, d + 0x034u, 0x03020001u);
         wr32(m, d + 0x038u, op);
         wr32(m, d + 0x044u, 0u);
+#endif
     };
     prog(SHENG_DPU_DMA4, 0u, 0u, sliceL);
     uint32_t flush = SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;

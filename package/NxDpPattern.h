@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// DPTX0 P0 built-in checkerboard. Linux v6.18.66 msm/dp/dp_panel.c,
-// dp_ctrl.c, dispcc-sm8550.c and clk-rcg2.c. No pixel buffers, DPU,
-// memory clients, audio, automated compliance or user-supplied modes.
+// DPTX0 P0 setup. Linux v6.18.66 msm/dp/dp_panel.c, dp_ctrl.c,
+// dispcc-sm8550.c and clk-rcg2.c. The default source is the internal
+// checkerboard. A separate board-owned feed can supply real pixels.
 #pragma once
 #include "NxDpTx.h"
 namespace nx_dp_aux {
@@ -15,7 +15,7 @@ inline bool allowed(unsigned pa) {
     if (pa>=pixel && pa<=pixel+16) return true;
     if (pa>=p0+0x10 && pa<=p0+0x50) return true;
     switch (pa) {
-        case p0: case p0+0x58: case p0+0x60: case p0+0x64:
+        case p0: case p0+0x58: case p0+0x60: case p0+0x64: case p0+0x88:
         case branch: case irq2: case lnk+0x10: case lnk+0x18: case lnk+0x1c:
         case lnk+0x20: case lnk+0x24: case lnk+0x28: case lnk+0x30:
         case lnk+0x34: case lnk+0x4c: return true;
@@ -66,6 +66,15 @@ struct Video {
 struct VideoBank {
     TxBank::Record fields[40]{};
 };
+// The board owns all plane buffers and clocks. This interface cannot
+// accept a mode, pointer or physical address from the control plane.
+struct Feed {
+    void *context=nullptr;
+    bool (*begin)(void *,const ShengDpTiming &)=nullptr;
+    bool (*tick)(void *,unsigned)=nullptr;
+    bool (*end)(void *)=nullptr;
+    bool valid() const {return context && begin && tick && end;}
+};
 template<class Port>
 class Pattern {
     Port &p;
@@ -74,6 +83,8 @@ class Pattern {
     chart::Plan plan{};
     unsigned n=0,rootWrites=0;
     bool clockOn=false,started=false,command=false;
+    Feed *input=nullptr;
+    bool engaged=false;
     bool check(unsigned pa,unsigned field,unsigned expected) {return p.match(pa,field,expected);}
     bool local() {
         return p.mainlink && p.baseIdle() && p.routing() &&
@@ -142,17 +153,23 @@ class Pattern {
     bool configure() {
         using namespace chart;
         r.stage=Video::Program;
-        unsigned intf=0;
+        unsigned intf=0,main=0;
         if (!current() || !check(p0,UINT32_MAX,0) || !check(p0+0x10,1,0) ||
             !check(p0+0x60,UINT32_MAX,0) || !check(p0+0x7c,UINT32_MAX,0) ||
-            !p.get(p0+0x14,intf)) return false;
-        // DPTX0 P0 local BIST drives the timing engine. No frame
-        // addresses or scanout registers can be supplied by the caller.
-        return set(lnk+0x10,plan.mvid) && set(lnk+0x18,plan.nvid) &&
+            !p.get(p0+0x14,intf) || !p.get(lnk,main)) return false;
+        if (!(set(lnk+0x10,plan.mvid) && set(lnk+0x18,plan.nvid) &&
             set(lnk+0x1c,(plan.vt<<16)|plan.ht) && set(lnk+0x20,(plan.vstart<<16)|plan.hstart) &&
             set(lnk+0x24,plan.sync) && set(lnk+0x28,plan.active) &&
             set(lnk+0x30,plan.valid) && set(lnk+0x4c,plan.tu) && set(lnk+0x34,plan.valid2) &&
-            set(p0+0x14,intf|16) && set(p0+0x18,(plan.ht<<16)|(plan.sync&65535)) &&
+            set(p0+0x14,intf|16))) return false;
+        if (input) {
+            // Real INTF0 pixels, no BIST and no second timing engine.
+            unsigned v=0;
+            return p.get(p0+0x10,v) && !(v&1) && set(p0+0x10,v|0x100) &&
+                   set(p0+0x88,(main>>8)&1u) && check(p0,UINT32_MAX,0) &&
+                   check(p0+0x60,UINT32_MAX,0);
+        }
+        return set(p0+0x18,(plan.ht<<16)|(plan.sync&65535)) &&
             set(p0+0x1c,plan.vt*plan.ht) && set(p0+0x20,0) && set(p0+0x24,(plan.sync>>16)*plan.ht) &&
             set(p0+0x28,0) && set(p0+0x2c,plan.startY) && set(p0+0x30,0) &&
             set(p0+0x34,plan.endY) && set(p0+0x38,0) && set(p0+0x3c,0) && set(p0+0x40,0) &&
@@ -173,10 +190,14 @@ class Pattern {
         r.flags|=word;
         return true;
     }
-    bool play() {
+    bool play(const ShengDpTiming &t) {
         using namespace chart;
         r.stage=Video::Play;
         if (!current() || !check(irq2,UINT32_MAX,0)) return false;
+        if (input) {
+            engaged=true;
+            if (!input->begin(input->context,t) || !current() || !check(irq2,UINT32_MAX,0)) return false;
+        }
         command=true;
         if (!p.put(lnk+4,0x80)) return false;
         for (unsigned i=0;i<100;++i) {
@@ -192,6 +213,7 @@ class Pattern {
         for (unsigned i=1;i<=120;++i) {
             p.delayUs(10000);
             if (!current() || !p.get(lnk+0x40,r.ready) || !(r.ready&1) || !collect(false)) return false;
+            if (input && !input->tick(input->context,i)) return false;
             r.ticks=i;
             if (!(i%10)) {
                 if (r.frames==last) return false;
@@ -201,7 +223,7 @@ class Pattern {
         r.sent=r.frames>=12;
         return r.sent;
     }
-    bool stop() {
+    bool stopVideo() {
         using namespace chart;
         if (!started) return true;
         if (!local()) return false;
@@ -221,6 +243,15 @@ class Pattern {
             }
             if (!p.put(lnk+4,0) || !check(lnk+4,UINT32_MAX,0)) return false;
         }
+        return true;
+    }
+    bool stop() {
+        using namespace chart;
+        const bool quiet=stopVideo();
+        // Even after HPD loss stop the local fetch engine if we retain
+        // ownership. Never turn off PIXEL0 beneath a running INTF0.
+        if (engaged && !input->end(input->context)) return false;
+        if (!quiet || !started) return quiet;
         if (clockOn) {
             unsigned v=0;
             if (!p.get(branch,v)) return false;
@@ -237,9 +268,11 @@ class Pattern {
     }
 public:
     Pattern(Port &port,VideoBank &storage,Video &status):p(port),bank(storage),r(status) {}
-    bool show(const ShengDpTiming &t) {
+    bool show(const ShengDpTiming &t,Feed *source=nullptr) {
+        if (source && !source->valid()) return false;
+        input=source;
         r.stage=Video::Timing;
-        const bool ok=plan.select(t,p.r.before.count) && enable() && configure() && play();
+        const bool ok=plan.select(t,p.r.before.count) && enable() && configure() && play(t);
         r.restored=stop();
         if (!r.restored) p.videoHeld=true;
         if (!ok || !r.restored || !r.idle || !current()) return false;
