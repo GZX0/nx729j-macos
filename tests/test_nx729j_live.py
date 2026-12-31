@@ -831,6 +831,9 @@ class HardwareReports(unittest.TestCase):
         report=lambda x:live["hardware_report"](x,"usb-link")
         path=b" path=pd-host gate=ok usb2=1 usb3=1"
         self.assertIn("path_candidate=pd-host usb2=1 usb3=1",report(one.replace(port,port+path)))
+        dp=one.replace(port,port+path[:-1]+b"0").replace(b"402b0000",b"406b0000")
+        suffix=b" dp_sig=high dp_pin=c dp_dpair=independent dp_ss=occupied"
+        self.assertEqual(report(dp),report(dp.replace(b"usb3=0",b"usb3=0"+suffix)))
         self.assertIn("path_candidate=unverified",report(one.replace(port,port+path).replace(
             b"ucsi_gen=6",b"ucsi_gen=5")))
         stopped=b" path=blocked gate=pan-ack usb2=0 usb3=0"

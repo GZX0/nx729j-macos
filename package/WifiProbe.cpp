@@ -32,6 +32,7 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxHostPath.h"
+#include "NxDpUsbEvidence.h"
 #include "NxScpq.h"
 #include "NxAcSync.h"
 #include "NxAdc.h"
@@ -2530,7 +2531,13 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     const int added=snprintf(text+n,room," path=%s gate=%s usb2=%u usb3=%u",
                              result.path,result.reason,unsigned(result.usb2),unsigned(result.usb3));
     if (added<=0 || unsigned(added)>=room) {text[0]=0; return -1;}
-    return n+added;
+    if (!nx_dp_usb::relevant(before.alt) && !nx_dp_usb::relevant(after.alt) &&
+        !nx_dp_usb::withdrawn(after,port)) return n+added;
+    const auto report=nx_dp_usb::inspect(before,port,after,ended);
+    const unsigned left=room-unsigned(added);
+    const int extra=report.format(text+n+added,left,snprintf);
+    if (extra<=0 || unsigned(extra)>=left) {text[0]=0; return -1;}
+    return n+added+extra;
 }
 
 #include "NxBeforeClaim.h"

@@ -220,7 +220,10 @@ exit {helper_exit}
 
     def test_real_pd_sampler_without_expiry_delay(self):
         for pin in ("c","d"):
+            cc=PD_CC if pin=="c" else PD_CC.replace("usb3=0","usb3=1")
+            lanes="occupied" if pin=="c" else "shared"
             self.check(4,0,args=("test-hub",),dp=pin,chain=True,
+                       cc=cc+f" dp_sig=low dp_pin={pin} dp_dpair=independent dp_ss={lanes}",
                        next_alt=(PIN_C if pin=="c" else PIN_D).replace("gen=15","gen=16").replace("1440","1900"))
 
     def test_pin_c_stale_or_mixed_records(self):

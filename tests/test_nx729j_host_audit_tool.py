@@ -136,6 +136,14 @@ class AuditTool(unittest.TestCase):
         p = self.check(1, ["sample-input", WRITE], result=BLOCKED)
         self.assertEqual(p.stdout, BLOCKED+"\n")
 
+    def test_display_observation_is_only_a_serial_baseline(self):
+        observed = PASS.replace("audit=pass","audit=observed").replace("phy=2","phy=3")+" display=cc1"
+        old = observed.replace("gen=3 input=2","gen=2 input=1")
+        self.check(0, ["sample-input", WRITE], prior=old)
+        self.check(1, [], prior=old.replace("audit=observed","audit=pass"))
+        self.check(1, ["sample-input", WRITE], result=observed)
+        self.check(1, ["sample-input"], prior=observed)
+
     def test_source_audit(self):
         def check(code,calls,**kw):
             opts = dict(args=("audit-otg",),sample=SOURCE_PAIR,result=SOURCE_PASS)

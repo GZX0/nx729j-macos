@@ -6,6 +6,7 @@
 #include "NxUsbHandoff.h"
 #include "NxHostPath.h"
 #include "NxOtgContact.h"
+#include "NxDisplayUsb.h"
 
 namespace nx_usb::hostphy {
 enum Stage : unsigned { Initial, Connection, Handoff, Clocks, Repeater, Reset, Analog,
@@ -54,7 +55,7 @@ class Transition {
         last=now;
         return true;
     }
-    bool contact(bool sourceAudit=false) {
+    bool contact(bool sourceAudit=false,bool displayAudit=false) {
         nx_host_path::Evidence a{},b{};
         nx_port_live::Status cc{};
         uint64_t begin=0,end=0;
@@ -64,7 +65,10 @@ class Transition {
         // A dock may retain its pin D assignment with HDMI unplugged.
         // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if (sourceAudit || sourceHid) {
+        if (displayAudit) {
+            if (!auditOnly || sourceAudit || sourceHid ||
+                !nx_display_usb::contact(a,cc,b,last)) return fail(Stale);
+        } else if (sourceAudit || sourceHid) {
             if ((sourceAudit!=auditOnly) || !nx_otg::sourceContact(a,cc,b,last)) return fail(Stale);
         } else if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
                    !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
@@ -132,7 +136,12 @@ class Transition {
     }
     bool handoff() {
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
-        const auto r=nx_usb::sample(load);
+        nx_usb::detail::ClockFault first{};
+        const auto r=nx_usb::sample(load,auditOnly ? &first : nullptr);
+        if (auditOnly && r.state==nx_usb::ClocksUnavailable && first.pa) {
+            out.pa=first.pa; out.value=first.value;
+            return fail(Power);
+        }
         // DEVCTRLHLT, RX FIFO empty, idle, no save/restore or DCNRD.
         if (r.state!=nx_usb::Halted || r.id!=0x33313130 || r.hw!=0x4020400a ||
             (r.dev&0xc0000000) || (r.status&0x23c20000)!=0xc20000) return fail(Busy);
@@ -244,16 +253,16 @@ public:
     Transition &operator=(const Transition &)=delete;
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
-    Report audit(bool sourceAudit=false) {
+    Report audit(bool sourceAudit=false,bool displayAudit=false) {
         if (out.stage!=Initial) { fail(Busy); return out; }
         auditOnly=true;
         since=last=hw.nowMs();
         out.stage=Connection;
-        if (!contact(sourceAudit)) return out;
+        if (!contact(sourceAudit,displayAudit)) return out;
         out.stage=Handoff;
         if (!handoff()) return out;
         out.stage=Clocks;
-        if (!clocks(true) || !contact(sourceAudit)) return out;
+        if (!clocks(true) || !contact(sourceAudit,displayAudit)) return out;
         return out;
     }
     // Only a dedicated USB2 input owner can select this path. Its

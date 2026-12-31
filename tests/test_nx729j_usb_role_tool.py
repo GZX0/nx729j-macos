@@ -246,6 +246,8 @@ fake_sysctl() {
                 ("402b0000", PATH_PORT, PATH_BLOCKED),
                 ("402b0004", PATH_PORT, PATH_BLOCKED.replace("pan-ack", "changed")),
                 ("406b0000", PATH_PORT, PATH_OK.replace("usb3=1", "usb3=0")),
+                ("406b0000", PATH_PORT, PATH_OK.replace("usb3=1", "usb3=0") +
+                 " dp_sig=high dp_pin=c dp_dpair=independent dp_ss=occupied"),
                 ("802b0000", PATH_PORT.replace("cc1", "cc2").replace("in11=0", "in11=1").replace(
                     "misc=a9", "misc=ab").replace("sm=39", "sm=19"), PATH_OK),
                 ("202d0000", PATH_PORT.replace("data=host", "data=device"), PATH_OK.replace("pd-host", "device")),
@@ -257,7 +259,7 @@ fake_sysctl() {
                 self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
                 self.assertIn("enumeration remains unverified", p.stdout)
                 if path:
-                    self.assertIn(path+"\n", p.stdout)
+                    self.assertIn(path.partition(" dp_sig=")[0]+"\n", p.stdout)
                     self.assertIn("protocol candidates only", p.stdout)
                 else:
                     self.assertNotIn("path=", p.stdout)

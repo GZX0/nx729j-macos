@@ -290,10 +290,28 @@ static int nx_host_audit_action SYSCTL_HANDLER_ARGS {
   const int rc=nx_host_audit_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+// Distinct weak call target. A missing display provider must never
+// fall back to an audit which could grant a later HID operation.
+static int nx_screen_audit_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2) return EINVAL;
+  if (!nx_screen_audit_submit || !nx_host_audit_text) return ENOTSUP;
+  const int rc=nx_screen_audit_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_host_audit_action, "I", d_nx_host_audit_start);
+static const char d_nx_screen_audit[] BDE_DC = "NX729J powered display USB2 observation only, no host grant";
+SYSCTL_PROC(_kern, OID_AUTO, nxscreen_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_screen_audit_action, "I", d_nx_screen_audit);
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 11,
             nx_connector_snapshot, "A", d_nx_host_audit);
 static const char d_nx_ucsi[] BDE_DC = "NX729J cached connector query (no role change)";

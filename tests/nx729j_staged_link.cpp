@@ -519,6 +519,47 @@ static void registerConnector() {
             // battery + GET + USBIN pair with a bus-powered hub. None
             // of these readings may authorize a live host request.
             const auto original=nxPortView;
+            // fbbecf0 one-cable display, after the change-bearing GET.
+            // The display observation never grants HID or host DMA.
+            nxPortView.status=0x406b0000;
+            nxPortView.trace.cci=0x20000000;
+            nxPortView.events={true,true,1,6,6,0x406b0a44,2};
+            nxPortView.events.capGen=2;
+            nxPortView.contract={3,0x1304b12c,2};
+            nxPanView.notices=nxPanView.confirmed=9;
+            nxAltReading.events=9;
+            nxAltReading.received=nxPortView.sampled-10;
+            nxAltReading.mux=2; nxAltReading.pin=3; nxAltReading.orientation=0;
+            nxAltReading.hpd=1; nxAltReading.svid=0xff01;
+            nxBatteryReading={6,100,1,1,8745000,0,328,
+                              nxPortView.sampled-200,nxPortView.sampled-10};
+            nxInputView=measured;
+            nxInputView.uv=4797000; nxInputView.ua=766000;
+            const auto screenSample=[](bool allowed) {
+                assert(nx_screen_audit_input(3)==unsigned(allowed) && !guard.held);
+                assert(!nx_screen_audit_input(4) && !nx_screen_audit_input(2));
+                assert(!nx_hid_input(3) && !nx_host_input(3) && !nx_host_audit_input(3));
+            };
+            screenSample(true);
+            nxAltReading.withdraw(nx_alt::Sample::Change);
+            screenSample(true);
+            for (const auto uv:limits) {
+                nxInputView.uv=uv; screenSample(uv>=4500000 && uv<=9500000);
+            }
+            nxInputView.uv=4652000; screenSample(true);
+            ++nxPanView.notices; screenSample(false); --nxPanView.notices;
+            nxPanView.waiting=true; screenSample(false); nxPanView.waiting=false;
+            nxInputPending=true; screenSample(false); nxInputPending=false;
+            nxPortPending=1; screenSample(false); nxPortPending=0;
+            nxPortView.trace.cci=0x20000002; screenSample(false); nxPortView.trace.cci=0x20000000;
+            ++nxPortView.events.lastGen; screenSample(false); --nxPortView.events.lastGen;
+            ++nxPortView.events.indications; screenSample(false); --nxPortView.events.indications;
+            nxPortView.status|=4; screenSample(false); nxPortView.status&=~4u;
+            nxPortView.contract.rdo=0; screenSample(false); nxPortView.contract.rdo=0x1304b12c;
+            nxBatteryReading.deciC=421; screenSample(false); nxBatteryReading.deciC=328;
+            nxInputView.sampled=nxPortView.sampled; screenSample(false);
+            nxPanView=oldPan; nxAltReading=oldAlt; nxBatteryReading=battery;
+            nxPortView=original;
             nxPortView.status=0x403d0000;
             nxPortView.events.lastStatus=0x403d5804;
             nxPortView.contract={3,0,0};

@@ -192,6 +192,7 @@ static int (*nx_hid_diag_text)(char *,size_t);
 static unsigned hostCalls;
 static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
 static int (*nx_host_audit_submit)(unsigned);
+static int (*nx_screen_audit_submit)(unsigned);
 static int (*nx_host_audit_text)(char *, size_t);
 static unsigned auditCalls, auditReads, auditGen;
 static int submitAudit(unsigned gen) {
@@ -277,6 +278,17 @@ static void checkHostAudit(void) {
     assert(!run(nxhost,&read) && !strcmp(output,"alt=unknown"));
     assert(run(nxhost_start,&write)==EAGAIN && hostCalls==2);
     assert(auditReads==3 && auditCalls==2 && !queries && !nx_hw_generation);
+    assert(!run(nxscreen_audit_start,&read) && run(nxscreen_audit_start,&write)==ENOTSUP);
+    nx_host_audit_submit=NULL;
+    nx_screen_audit_submit=submitAudit;
+    uid=501;
+    assert(run(nxscreen_audit_start,&write)==EPERM);
+    uid=0;
+    value=1;
+    assert(run(nxscreen_audit_start,&write)==EINVAL);
+    value=3;
+    assert(run(nxscreen_audit_start,&write)==EBUSY && auditCalls==3 && hostCalls==2);
+    assert(run(nxhost_audit_start,&write)==ENOTSUP);
 }
 int main(void) {
     int value=1;

@@ -45,7 +45,7 @@ class HostStart(unittest.TestCase):
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
-            for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit",
+            for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)

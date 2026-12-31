@@ -39,6 +39,7 @@ def stage(ctx, kernel, payload):
             b'_nx_usb_hid_ready\0', b'_nx_usb_hid_report\0', b'_nx_usb_hid_revoke\0',
             b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',
             b'_nx_host_audit_input\0', b'_nx_host_audit_text\0',
+            b'nxscreen_audit_start\0', b'_nx_screen_audit_input\0', b'_nx_screen_audit_submit\0',
             b'nxpan_cause\0', b'_nx_pan_cause_text\0',
             b'nxpd_contract\0', b'_nx_pd_contract_text\0',
             b'nxwcn_ready\0', b'_nx_wifi_adsp_ready\0',

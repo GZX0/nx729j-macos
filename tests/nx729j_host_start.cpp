@@ -13,6 +13,8 @@ extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
+extern "C" int nx_screen_audit_submit(unsigned);
+static bool screenFixture, withdrawn;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage;
 static unsigned flipAfter;
@@ -189,6 +191,14 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         pan->notices=a->events; pan->confirmed=pan->notices-unsigned(missingAck);
     }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
+    if (screenFixture) {
+        a->mux=2; a->pin=3; a->orientation=unsigned(word(0xf10b004)&1);
+        if (withdrawn) a->withdraw(nx_alt::Sample::Change);
+        port->trace.cci=0x20000000;
+        port->events={true,true,1,6,6,0x406b0a44,generation-1};
+        port->events.capGen=2;
+        port->contract={generation,0x1304b12c,2};
+    }
     if (negotiated==nx_otg::sourceWord) {
         port->events={true,true,1,9,9,0x403d5804,generation-1};
         port->contract={generation,0,0};
@@ -209,6 +219,10 @@ extern "C" uint32_t nx_host_input(uint32_t g) {
 extern "C" uint32_t nx_host_audit_input(uint32_t g) {
     assert(!M::locked);
     return g==generation ? pairId : 0;
+}
+extern "C" uint32_t nx_screen_audit_input(uint32_t g) {
+    assert(!M::locked);
+    return screenFixture && g==generation ? pairId : 0;
 }
 extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
 extern "C" bool nx_ac_awake() { return power; }
@@ -324,6 +338,49 @@ int main(int argc,char **argv) {
             // stop without writing any controller register.
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         }
+        return 0;
+    }
+    if (!strcmp(argv[1],"screen")) {
+        generation=8;
+        passive=idleDock=hpd=screenFixture=true;
+        bytes[1][0xa]=0x19;
+        assert(nx_screen_audit_submit(generation)==-EAGAIN && !pending);
+        negotiated=0x406b0000;
+        auto check=[](const char *state,const char *suffix,bool lost=false) {
+            reenter=true;
+            const auto start=mapped;
+            assert(!nx_screen_audit_submit(generation) && auditResult("audit=running"));
+            assert(nx_screen_audit_submit(generation)==-EBUSY);
+            if (lost) ++pairId;
+            run();
+            assert(auditResult(state) && auditResult(suffix) && auditResult("writes=0 dma=0"));
+            assert(reports("host=idle gen=0") && closed==mapped && mapped-start<=10);
+            assert(!M::writes && !M::locks && !writes && !fences && !pending);
+            assert(nx_screen_audit_submit(generation)==-EALREADY);
+            ++generation; ++pairId;
+            // Even a clean observation must not replace a normal HID audit.
+            assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+        };
+        check("audit=observed","display=cc1");
+        withdrawn=true;
+        check("audit=observed","display=cc1");
+        word(0xf10b004)=1;
+        check("audit=blocked","display=unknown");
+        bytes[1][0xb]=0xab;
+        check("audit=observed","display=cc2");
+        missingAck=true; check("audit=blocked","step=dock"); missingAck=false;
+        check("audit=blocked","step=rails",true);
+        word(0x15001c)=0;
+        word(0x139060)=0;
+        check("audit=blocked","reg=0015001c value=00000000");
+        word(0x15001c)=0x10000;
+        check("audit=blocked","reg=00139060 value=00000000");
+        word(0x139060)=1;
+        word(0x1fd5108)=0;
+        check("audit=blocked","reg=01fd5108 value=00000000");
+        word(0x1fd5108)=1;
+        word(0x13905c)=2;
+        check("audit=blocked","reg=0013905c value=00000002");
         return 0;
     }
     if (!strcmp(argv[1],"audit")) {

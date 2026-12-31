@@ -2,6 +2,7 @@
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
 #include "NxQmp.h"
+#include "NxDisplayUsb.h"
 #include "NxOtgSense.h"
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
@@ -628,6 +629,27 @@ extern "C" uint32_t nx_hid_input(uint32_t generation) {
 // inspected, but remains ineligible for the live host operation.
 extern "C" uint32_t nx_host_audit_input(uint32_t generation) {
     return nxHostInputGeneration<true>(generation);
+}
+// Dedicated telemetry only. A high, expired or withdrawn HPD indication
+// must never masquerade as an idle DP mux for nx_hid_input or nx_host_input.
+extern "C" uint32_t nx_screen_audit_input(uint32_t generation) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        p.generation==generation && nx_display_usb::port(nxAltReading,nxPanView,p,now) &&
+        b.phase==6 && b.publishable() && b.usb==1 && b.completedMs &&
+        b.completedMs<=p.sampled && p.sampled-b.completedMs<5000 &&
+        b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+        i.fresh(now) && !i.error && i.sampled>p.sampled &&
+        i.uv>=4500000 && i.uv<=9500000 && i.ua>=0 && i.ua<INT32_MAX;
+    const uint32_t result=valid?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
 }
 extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
                                  nx_ucsi::View *port, uint64_t *at) {

@@ -1204,11 +1204,11 @@ if MACOS:
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h',
-                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h',
+                                        'NxHostRails.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h',
                                         'NxHubHid.h', 'NxHidContexts.h', 'NxHidTransfer.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
                                         'NxUsbDma.h', 'NxUsbWire.h', 'NxUsbSelect.h', 'NxUsbObserver.h', 'NxUsbSense.h', 'NxEusb2.h', 'NxUsbSharedRails.h',
-                                        'NxTypeC.h', 'NxHostPath.h', 'NxScpq.h', 'NxAcSync.h', 'NxAdc.h', 'NxBcl.h', 'NxPmicAlarm.h', 'NxAdcBridge.inc',
+                                        'NxTypeC.h', 'NxHostPath.h', 'NxDpUsbEvidence.h', 'NxScpq.h', 'NxAcSync.h', 'NxAdc.h', 'NxBcl.h', 'NxPmicAlarm.h', 'NxAdcBridge.inc',
                                         'NxPanel.h', 'NxPanelCore.h', 'NxSlider.h', 'NxTsens.h', 'NxFanSense.h', 'NxFanPwm.h', 'NxGameSwitch.h',
                                         'NxAccessoryPads.h', 'NxAudio.h', 'NxWcd.h', 'NxDpSwitch.h', 'NxDpRoute.h', 'NxDpMode.h', 'NxQmp.h', 'NxIoPlan.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',

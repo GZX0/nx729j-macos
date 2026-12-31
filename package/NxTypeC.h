@@ -256,8 +256,9 @@ inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer, R
     return detail::mappedOnce(arb, observer, ready, dropped);
 }
 
-// Desktop diagnostics only. These two non-destructive reads were dropped
-// on NX729J. Discard the entire observation, including any completed CC
+// Desktop diagnostics only. The fbbecf0 powered display also dropped
+// RPTR_PERPH_TYPE (7fd:04), before the existing enable read (7fd:46).
+// Discard the entire observation, including any completed CC
 // pair. Reacquire the observer and rediscover the APIDs before starting
 // at REVID again. The caller brackets both attempts with the same GPIO,
 // UCSI and PAN freshness checks. Never retry a byte inside a sample.
@@ -266,7 +267,8 @@ inline Status sampleInteractive(const br_arbiter &arb, volatile uint32_t *observ
     bool dropped;
     const auto first = detail::mappedOnce(arb, observer, ready, dropped);
     if (!dropped || !((first.failedPpid == 0x72b && first.failedReg == 0x0b) ||
-                      (first.failedPpid == 0x7fd && first.failedReg == 0x46))) return first;
+                      (first.failedPpid == 0x7fd &&
+                       (first.failedReg == 0x04 || first.failedReg == 0x46)))) return first;
     return detail::mappedOnce(arb, observer, ready, dropped);
 }
 

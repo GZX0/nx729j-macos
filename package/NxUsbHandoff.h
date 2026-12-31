@@ -15,12 +15,21 @@ enum : int32_t {
 };
 
 namespace detail {
+// Preserve the first clock blocker on the original pass. The last read
+// often points at a healthy PIPE mux even when the domain is off.
+struct ClockFault {
+    uint64_t pa=0;
+    uint32_t value=0;
+    void note(uint64_t address,uint32_t word) {
+        if (!pa) { pa=address; value=word; }
+    }
+};
 // GCC offsets from gcc-sm8550.c and the pinned QcomDwc3. The first five
 // CLK_OFF bits use the same order as NxWcnSnapshot.h. Bits 5..7 are PHY
 // AUX, PHY COM AUX and PIPE. Bits 9:8 and 11:10 retain the two CFG_GDSCR
 // completion fields (USB30 and PHY). Only 2 means fully powered up.
 template<class Read>
-inline int32_t clocks(Read &read, Report &r) {
+inline int32_t clocks(Read &read, Report &r, ClockFault *fault=nullptr) {
     constexpr uint64_t gcc = 0x100000;
     constexpr uint32_t branches[] = {0x39018, 0x39088, 0x3908c, 0x39028, 0x39024,
                                      0x39060, 0x39064, 0x39068};
@@ -28,22 +37,29 @@ inline int32_t clocks(Read &read, Report &r) {
     uint32_t usb = 0, phy = 0, word = 0;
     if (!read(gcc + 0x39008, usb) || !read(gcc + 0x5001c, phy)) return ReadFailed;
     r.off = ((usb >> 15) & 3u) << 8 | ((phy >> 15) & 3u) << 10;
+    if (fault && (r.off&0x300)!=0x200) fault->note(gcc+0x39008,usb);
+    if (fault && (r.off&0xc00)!=0x800) fault->note(gcc+0x5001c,phy);
     for (unsigned i = 0; i < 4; ++i) {
         if (!read(gcc + resets[i], word)) return ReadFailed;
         r.reset |= (word & 1u) << i;
+        if (fault && (word&1)) fault->note(gcc+resets[i],word);
     }
     for (unsigned i = 0; i < 8; ++i) {
         if (!read(gcc + branches[i], word)) return ReadFailed;
         r.off |= (word >> 31) << i;
         if (i >= 5) r.pipe |= (word & 1u) << (i - 5);
+        if (fault && ((word>>31) || (i>=5 && !(word&1)))) fault->note(gcc+branches[i],word);
     }
     if (!read(gcc + 0x3906c, word)) return ReadFailed;
     r.pipe |= (word & 3u) << 8; // [9:8] PIPE mux, [2:0] PHY branch enables
+    if (fault && (word&3)) fault->note(gcc+0x3906c,word);
     if (r.off != 0xa00 || r.reset || r.pipe != 7) return ClocksUnavailable;
     if (!read(0x1fd5108, word)) return ReadFailed;
+    if (fault && (!(word&1) || word==UINT32_MAX)) fault->note(0x1fd5108,word);
     if (word == UINT32_MAX) return ClocksUnavailable;
     r.ref = word & 1u;
     if (!read(0x1fd5118, word)) return ReadFailed;
+    if (fault && (!(word&1) || word==UINT32_MAX)) fault->note(0x1fd5118,word);
     r.ref |= (word & 1u) << 1;
     if (word == UINT32_MAX || r.ref != 3) return ClocksUnavailable;
     return 0;
@@ -74,11 +90,11 @@ inline int32_t core(Read &read, Report &r) {
 // Require two complete clock checks before touching the controller, then
 // recheck around the second sample. No retries after a failed access.
 template<class Read>
-Report sample(Read read) {
+Report sample(Read read, detail::ClockFault *fault=nullptr) {
     Report r{};
     for (unsigned pass = 0; pass < 4; ++pass) {
         Report next{};
-        next.state = detail::clocks(read, next);
+        next.state = detail::clocks(read, next, fault);
         if (next.state) return next;
         if (pass == 0 || pass == 3) continue;
         next.state = detail::core(read, next);
