@@ -231,7 +231,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
+  int (*snapshot)(char *, size_t) = arg2 == 10 ? nx_pd_contract_text :
+                                     arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
                                      arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
                                      arg2 == 5 ? nx_power_sensor_text :
                                      arg2 == 4 ? nx_trial_text : arg2 == 3 ? nx_sensors_text :
@@ -274,6 +275,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxucsi, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKE
 static const char d_nx_ucsi_events[] BDE_DC = "NX729J cached UCSI connector indication and ACK history";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_events, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 7,
             nx_connector_snapshot, "A", d_nx_ucsi_events);
+static const char d_nx_pd_contract[] BDE_DC = "NX729J cached UCSI RDO, BC status and PPM capability fields";
+SYSCTL_PROC(_kern, OID_AUTO, nxpd_contract, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 10,
+            nx_connector_snapshot, "A", d_nx_pd_contract);
 static const char d_nx_input_query[] BDE_DC = "NX729J manual USB input voltage and current GETs";
 static const char d_nx_input[] BDE_DC = "NX729J cached USB input in microvolts and signed microamps";
 SYSCTL_PROC(_kern, OID_AUTO, nxusbinput_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,

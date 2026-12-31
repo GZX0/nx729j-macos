@@ -21,6 +21,13 @@ class HostStart(unittest.TestCase):
                            if not s.startswith(("#include <", 'extern "C" bool sheng_dp_is_active(')))
         self.assertEqual(source.count('__asm__ volatile("dsb sy" ::: "memory");'), 1)
         source = source.replace('__asm__ volatile("dsb sy" ::: "memory");', 'barrier();')
+        # Keep the real volatile store and its guards. Model xHC side effects
+        # even when the written value is unchanged (e.g. a zero doorbell).
+        self.assertEqual(source.count('*p=word;'), 1)
+        source = source.replace('*p=word;', '*p=word; if (host) xhcWrite(pa,word);')
+        hub = (ROOT / "tests/nx729j_usb_hub.cpp").read_text(encoding="utf-8")
+        bus_end = hub.index("\n};", hub.index("struct Bus : WireIo {")) + 3
+        controller = hub[hub.index("enum Fault {"):bus_end] + "\n"
         # HostMemory allocation is separately executed in test_nx729j_host_memory.
         # Keep the actual SMMU domain and use the same I/O model as BoardHost.
         domain = (kit / "NxHostDma.h").read_text(encoding="utf-8")
@@ -29,6 +36,7 @@ class HostStart(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             folder = Path(tmp)
             (folder / "entry.cpp").write_text(source, encoding="utf-8")
+            (folder / "xhc.inc").write_text(controller, encoding="utf-8")
             (folder / "NxHostDma.h").write_text(domain, encoding="utf-8")
             exe = folder / ("worker.exe" if os.name == "nt" else "worker")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
@@ -37,6 +45,7 @@ class HostStart(unittest.TestCase):
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
-            for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle"):
+            for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle",
+                         "hub", "hub-dp-idle", "hub-changed", "hub-hpd"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)

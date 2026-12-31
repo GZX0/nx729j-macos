@@ -4,17 +4,21 @@
 # dock empty and connected throughout. staged-hub requires no PAN at all.
 # staged-dp-idle is for an acknowledged pin D dock with HPD low. It also
 # probes only USB2 D+/D-. No QMP, AUX, video or SuperSpeed enable here.
+# sample-input pairs one connector GET with one USB input measurement
+# and stops before the host request, including on an older 2aaa477 boot.
 # No ADSP start, notification setup, VBUS request, role change or retry.
 set -efu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-host.sh [status|staged-hub|staged-dp-idle]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
 [ "$#" -le 1 ] || usage
+measure=0
 case "${1-status}" in
     status) /usr/sbin/sysctl -n kern.nxhost kern.nxucsi_events kern.nxucsi kern.nxusbinput kern.nxpan
         exit 0 ;;
+    sample-input) dp=0; alt_key= ; measure=1 ;;
     staged-hub) dp=0; alt_key= ;;
     staged-dp-idle) dp=1; alt_key=kern.nxalt ;;
     *) usage ;;
@@ -29,7 +33,7 @@ snapshot() {
     rows=$(/usr/sbin/sysctl -n kern.nxhost kern.nxadsp_start kern.nxglink_start \
         kern.nxucsi_events kern.nxucsi_start kern.nxpan $alt_key kern.nxbat kern.nxucsi \
         kern.nxusbinput $alt_key kern.nxpan kern.nxucsi_start kern.nxucsi_events 2>/dev/null && printf '#') || return 1
-    printf '%s\n' "$rows" | awk -v dp="$dp" -v phase="$1" -v prior="${2-}" '
+    printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v phase="$1" -v prior="${2-}" '
     function val(i,k) {
         if (index($i,k "=")!=1) exit 1
         return substr($i,length(k)+2)
@@ -101,12 +105,12 @@ snapshot() {
         events=$0; next
     }
     row==6 || row==10 {
-        if (!dp) {
+        if (!dp && !sample) {
             if ($0!="pan=listening wait=0 notices=0 confirmed=0 err=0") exit 1
         } else {
             if (NF!=5 || $1!="pan=listening" || $2!="wait=0" || $5!="err=0") exit 1
             count=uint(3,"notices",max-1)
-            if (!count || count!=uint(4,"confirmed",max) ||
+            if ((!sample && !count) || count!=uint(4,"confirmed",max) ||
                 (row==10 && count!=notices) || (phase!="before" && count!=b[11])) exit 1
             notices=count
         }
@@ -129,7 +133,7 @@ snapshot() {
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
-            (dp ? status!="406b0000" : status!~/^[48]02b0000$/))) exit 1
+            (sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/))) exit 1
         if (phase=="handoff" && (status!=b[9] || age<b[10] || seen!=b[6])) exit 1
         next
     }
@@ -140,7 +144,8 @@ snapshot() {
             v=sint(3,"uv"); a=sint(4,"ua"); ms=uint(5,"age_ms",3999)
         } else if (NF!=4 || $1!~/^usb_input=(idle|expired)$/ || $3!="err=0") exit 1
         if (phase=="handoff") {
-            if ($1!="usb_input=ready" || pair!=b[3]+1 || ms>=age || v<4500000 || v>5500000 || a<0) exit 1
+            if ($1!="usb_input=ready" || pair!=b[3]+1 || ms>=age || v<=0) exit 1
+            if (!sample && (v<4500000 || v>5500000 || a<0)) exit 1
         } else if (pair==max || (phase=="get" && (pair!=b[3] || win<500 || window<500))) exit 1
         next
     }
@@ -148,7 +153,11 @@ snapshot() {
     END {
         if (!done || NR!=13+2*dp || row!=12) exit 1
         if (phase=="before" && (window<1500 || win<1500)) {print "wait"; exit}
-        if (phase=="handoff") {printf "%.0f %.0f\n",gen,pair; exit}
+        if (phase=="handoff") {
+            if (sample) printf "%.0f %.0f %s %.0f %.0f %u %u\n",gen,pair,status,v,a,age,ms
+            else printf "%.0f %.0f\n",gen,pair
+            exit
+        }
         printf "%.0f %.0f %.0f %s %s %.0f %.0f %s %s %u %.0f %s %u\n", \
             phase=="get" ? gen-1 : gen,host,pair,version,caps,seen,last,raw,status ? status : "-",age, \
             notices,dp ? direction : "-",stamp
@@ -201,6 +210,25 @@ while :; do
     left=$((left-1))
     sleep 0.10
 done
+if [ "$measure" = 1 ]; then
+    # No live route is inferred here. PAN may be older than 30 seconds.
+    # Print only the measured pair. Never estimate VBUS from a raw RDO.
+    pair=$(snapshot handoff "$conn") || stop 'Missing or mismatched dock input sample.'
+    set -- $pair
+    [ "$#" = 7 ] || stop 'Invalid measurement.'
+    printf 'sample gen=%s input=%s status=%s uv=%s ua=%s port_ms=%s input_ms=%s host_request=0\n' "$@"
+    # 2aaa477 lacks this optional cache. Never repeat a GET to populate it.
+    if contract=$(/usr/sbin/sysctl -n kern.nxpd_contract 2>/dev/null); then
+        printf '%s\n' "$contract" | awk -v g="$1" -v s="$3" '
+            NR==1 && $1=="pd_cache=ready" && $2==("gen=" g) && $3~/^version=01[12]0$/ &&
+            $4==("status=" s) && $5~/^age_ms=[0-9]+$/ && substr($5,8)+0<4000 &&
+            $6~/^rdo=[a-f0-9]+$/ && length($6)==12 && $7~/^bc=[0-3]$/ {r=$6 " " $7}
+            END {if (NR==1 && r!="") print "pd_cache=ready gen=" g " " r; else print "pd_cache=unmatched"}'
+    else
+        echo pd_cache=unavailable
+    fi
+    exit 0
+fi
 pair=$(snapshot handoff "$conn") || stop 'No fresh 4.50-5.50 V nonnegative input on the same connector.'
 set -- $pair
 [ "$#" = 2 ] || stop 'Invalid handoff.'

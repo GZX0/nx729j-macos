@@ -133,10 +133,30 @@ static void barrier() {
     if ((word(0xa60c110)&0x3800)==0x1000) word(0xa60c118)=0x7e800001;
 }
 static auto sheng_dp_is_active=+[](){return false;};
+static void xhcWrite(uint64_t pa,uint32_t v);
 #define br_read8_status observation
 #define br_read8 observation
 #define br_write8 repeater
 #include "entry.cpp"
+
+// Use the same xHC and DMA bytes as the controller tests, but let the
+// real worker install its own mapping, drive the PHY and ring each bell.
+namespace worker_xhc {
+using namespace nx_usb::xhci;
+#include "xhc.inc"
+}
+static worker_xhc::Bus *controller;
+static bool raiseHpd;
+static void xhcWrite(uint64_t pa,uint32_t v) {
+    assert(controller && !M::locked && M::writes==16);
+    assert(pa>=bases[9] && pa<bases[9]+sizes[9] && word(unsigned(pa))==v);
+    controller->barriers=fences;
+    controller->elapsed=elapsed;
+    assert(controller->store32(unsigned(pa-bases[9]),v));
+    memcpy(regions[9],controller->regs,sizeof controller->regs);
+    // The link changes after the final descriptor, before revalidation.
+    if (raiseHpd && controller->bells==7) hpd=true;
+}
 
 uint32_t nx_usb::ObserverGuard::state=0;
 extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *pan,
@@ -148,8 +168,8 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,3};
         dp[20]=hpd ? 0x44 : 4;
         assert(a->observe(dp,sizeof dp,epoch-100));
-        a->events=271;
-        pan->notices=271; pan->confirmed=missingAck?270:271;
+        a->events=271+unsigned(raiseHpd && hpd);
+        pan->notices=a->events; pan->confirmed=pan->notices-unsigned(missingAck);
     }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
     *ms=mach_continuous_time(); return true;
@@ -209,6 +229,30 @@ static void retry(const char *step) {
     assert(mapped==closed && !M::writes && nx_host_submit(generation)==-EALREADY);
     ++generation;
 }
+static void hub(bool changed) {
+    worker_xhc::Bus bus(changed?worker_xhc::changedConfig:worker_xhc::ok,3);
+    controller=&bus;
+    static_assert(sizeof regions[9]==sizeof bus.regs);
+    memcpy(regions[9],bus.regs,sizeof bus.regs);
+    queue(); run();
+    controller=nullptr;
+    assert(reports("pinned=1") && !M::frees && mapped==13 && !closed);
+    assert(M::writes==16 && M::locks==3 && writes==2 && elapsed<1800000);
+    assert(bus.resets==1 && !bus.running);
+    if (changed) {
+        assert(bus.bells==6 && reports("host=stopped") &&
+               reports("result=13 completions=6 halted=1 mbps=0 config=0"));
+    } else if (raiseHpd) {
+        assert(hpd && bus.bells==7 && !bus.active && reports("host=stopped") &&
+               reports("result=4 completions=7 halted=1 mbps=0 config=0"));
+    } else {
+        assert(bus.bells==7 && !bus.active &&
+               reports("host=hub gen=2 step=hub input=33 rail=2 page=000 dma=2 pinned=1") &&
+               reports("result=15 completions=7 halted=1 mbps=480 config=3"));
+    }
+    ++generation;
+    assert(nx_host_submit(generation)==-EALREADY && !pending && !closed);
+}
 int main(int argc,char **argv) {
     assert(argc==2);
     setup();
@@ -243,10 +287,17 @@ int main(int argc,char **argv) {
         return 0;
     }
     const bool refused=!strcmp(argv[1],"store");
-    if (!strcmp(argv[1],"dp-idle")) {
+    const bool changed=!strcmp(argv[1],"hub-changed");
+    raiseHpd=!strcmp(argv[1],"hub-hpd");
+    const bool dpHub=raiseHpd || !strcmp(argv[1],"hub-dp-idle");
+    if (!strcmp(argv[1],"dp-idle") || dpHub) {
         idleDock=true;
         negotiated=0x406b0000;
         bytes[1][0xb]=0x29;
+    }
+    if (changed || !strcmp(argv[1],"hub") || dpHub) {
+        hub(changed);
+        return 0;
     }
     if (refused) M::failStore=15;
     unplug=!strcmp(argv[1],"unplug");
@@ -261,8 +312,7 @@ int main(int argc,char **argv) {
     } else if (rejectRepeater) {
         assert(reports("host=retained") && reports("step=phy") && writes==1 && !fences);
     } else {
-        // Deliberately invalid xHC capability data. Endpoint operations
-        // have their own model. Check we reached the real BoardHost gate.
+        // Deliberately invalid xHC capability data, before any xHC writes.
         assert((idleDock || !strcmp(argv[1],"geometry")) && reports("host=stopped") &&
                reports("step=hub") && reports("result=1 ") && reports("completions=0") &&
                reports("mbps=0") && M::locks==2 && writes==2 && fences);

@@ -64,10 +64,37 @@ struct Fixture {
     }
     void failed(Query::Error error) {
         assert(q.view.phase==View::Failed && q.view.error==error && !q.view.status);
+        assert(!q.view.contract.generation && !q.view.contract.rdo && !q.view.contract.bc);
         assert(!q.start(now+10));
         tick(0);
     }
 };
+
+void rawStatus() {
+    for (unsigned v=0x110;v<=0x120;v+=0x10) for (unsigned bc=0;bc<4;++bc) {
+        Fixture f(v);
+        const auto &record=f.q.view.contract;
+        const unsigned size=v==0x110 ? 9 : 11;
+        f.get();
+        f.data[30]=0x6b;
+        f.data[32]=0x78; f.data[33]=0x56; f.data[34]=0x34; f.data[35]=0x92;
+        f.data[36]=uint8_t(0xfc|bc); // other bits include 1.2 PD version
+        f.data[37]=0xfe; f.data[38]=0xf1;
+        f.read(complete|(size<<8));
+        assert(!record.generation && !record.rdo && !record.bc);
+        f.verify();
+        assert(!record.generation && !record.rdo && !record.bc);
+        memset(f.data+32,0,7); // the ACK buffer carries no status payload
+        f.read(ack);
+        assert(f.sent==5 && f.q.view.fresh(f.now) && record.generation==1 &&
+               record.rdo==0x92345678 && record.bc==bc);
+        if (bc==1) f.q.stop(Query::Link);
+        else if (bc==2) f.q.cableChanged();
+        else if (bc==3) assert(f.q.start(f.now));
+        else f.notify();
+        assert(!record.generation && !record.rdo && !record.bc);
+    }
+}
 
 void firstNotifications() {
     using Notice=Query::Notice;
@@ -370,6 +397,7 @@ void nubiaNotices(unsigned version, unsigned size) {
 }
 }
 int main() {
+    rawStatus();
     crossedAck();
     failureTrace();
     firstNotifications();
@@ -551,7 +579,8 @@ int main() {
             f.tick(3); event(); f.done(); event(); f.now+=20;
             f.tick(1); event(); f.read(ack); event();
         }
-        assert(f.q.view.phase==View::Expired && !f.q.view.status && !f.q.view.fresh(f.now));
+        assert(f.q.view.phase==View::Expired && !f.q.view.status && !f.q.view.fresh(f.now) &&
+               !f.q.view.contract.generation);
         assert(f.sent==(edge==0 ? 0u : edge<=2 ? 1u : 5u));
         assert(f.q.start(f.now) && f.q.view.generation==2);
     }

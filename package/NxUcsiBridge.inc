@@ -438,7 +438,10 @@ static void nxPortService() {
         }
     }
     nxTrialPending = 0;
-    if (take) nxPortView.phase = nx_ucsi::View::Running;
+    if (take) {
+        nxPortView.phase = nx_ucsi::View::Running;
+        nxPortView.contract = {};
+    }
     if (takeInput) {
         nxInputView.phase = NxInputView::Running;
         if (nxInputView.generation != UINT32_MAX) ++nxInputView.generation;
@@ -607,6 +610,40 @@ extern "C" int nx_ucsi_events_text(char *buf, size_t size) {
                     e.indications,e.confirmed,e.lastGen,e.lastStatus,v.trace.cci,v.trace.reads,
                     v.trace.notify,unsigned(pending || v.phase==nx_ucsi::View::Running),unsigned(diagnostic),
                     unsigned(e.features),unsigned(e.altModes));
+}
+// Cached protocol fields, never an authorization or a voltage estimate.
+// The connector sample and its registration come from one locked copy.
+// A read must not enqueue a GET, request PDOs, or touch the PMIC.
+extern "C" int nx_pd_contract_text(char *buf, size_t size) {
+    if (!buf || !size) return 0;
+    bool pending, diagnostic;
+    const auto v=nxPortCopy(pending,diagnostic,nullptr,true);
+    const auto now=nxBatteryClock();
+    const auto &e=v.events;
+    const bool valid=!pending && !diagnostic && v.fresh(now) && !v.error &&
+                     v.generation && v.contract.generation==v.generation &&
+                     (v.version==0x110 || v.version==0x120);
+    int n;
+    if (!valid) {
+        const char *state=pending ? "pending" : diagnostic ? "diagnostic" :
+                          v.fresh(now) ? "unavailable" : v.name(now);
+        n=snprintf(buf,size,"pd_cache=%s gen=%u version=%04x err=%u",state,v.generation,v.version,v.error);
+    } else {
+        const bool cap=e.enabled && e.connectors==1 && e.capGen && e.capGen<=v.generation;
+        n=snprintf(buf,size,"pd_cache=ready gen=%u version=%04x status=%08x age_ms=%u "
+                   "rdo=%08x bc=%u cap_gen=%u",v.generation,v.version,v.status,
+                   unsigned(now-v.sampled),v.contract.rdo,unsigned(v.contract.bc),cap ? e.capGen : 0u);
+        if (cap && n>0 && size_t(n)<size) {
+            const int more=snprintf(buf+n,size-size_t(n)," attributes=%08x ports=%u features=%04x "
+                                    "am_count=%u bc_ver=%04x pd_ver=%04x typec_ver=%04x",
+                                    e.attributes,unsigned(e.connectors),unsigned(e.features),unsigned(e.altModes),
+                                    unsigned(e.bcVersion),unsigned(e.pdVersion),unsigned(e.typecVersion));
+            if (more<=0 || size_t(more)>=size-size_t(n)) { buf[0]=0; return 0; }
+            n+=more;
+        }
+    }
+    if (n<=0 || size_t(n)>=size) { buf[0]=0; return 0; }
+    return n;
 }
 extern "C" int nx_ucsi_text(char *buf, size_t size) {
     bool pending, diagnostic;

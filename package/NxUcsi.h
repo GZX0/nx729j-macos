@@ -26,7 +26,18 @@ struct View {
         uint32_t indications = 0, confirmed = 0, lastStatus = 0, lastGen = 0;
         uint16_t features = 0;
         uint8_t altModes = 0;
+        // The PPM capabilities describe this registration, not the
+        // current partner. Subsequent GETs retain the original generation.
+        uint32_t capGen = 0, attributes = 0;
+        uint16_t bcVersion = 0, pdVersion = 0, typecVersion = 0;
     } events{};
+    // UCSI 1.1/1.2 GET_CONNECTOR_STATUS bits 32..63 and 64..65.
+    // A raw request data object without a matching source PDO does not
+    // identify negotiated VBUS, a port limit, or any safe hardware action.
+    struct Contract {
+        uint32_t generation = 0, rdo = 0;
+        uint8_t bc = 0;
+    } contract{};
     static constexpr uint64_t validMs = 4000;
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
@@ -110,10 +121,15 @@ struct Query {
         }
         view.phase = View::Failed;
         view.status = 0;
+        view.contract = {};
         view.error = error;
     }
     void invalidate() {
-        if (view.phase == View::Ready) { view.phase = View::Expired; view.status = 0; }
+        if (view.phase == View::Ready) {
+            view.phase = View::Expired;
+            view.status = 0;
+            view.contract = {};
+        }
     }
     // Only for a missed local scheduling window on a healthy link. Check
     // has sent nothing. Get has consumed the idle READ_BUF response but
@@ -293,10 +309,15 @@ struct Query {
             view.events.connectors=candidate[4];
             if (candidate[4]!=1) stop(Rejected);
             else {
-                // Linux ucsi.h: packed GET_CAPABILITY, offsets 5 and 8.
-                // PPM support only. No attached partner or HPD implied.
+                // Linux ucsi.h: packed 16-byte GET_CAPABILITY. Do not
+                // interpret PPM version fields as a partner's PD revision.
+                view.events.capGen=view.generation;
+                view.events.attributes=word(candidate);
                 view.events.features=uint16_t(candidate[5] | (candidate[6]<<8));
                 view.events.altModes=candidate[8];
+                view.events.bcVersion=uint16_t(candidate[10] | (candidate[11]<<8));
+                view.events.pdVersion=uint16_t(candidate[12] | (candidate[13]<<8));
+                view.events.typecVersion=uint16_t(candidate[14] | (candidate[15]<<8));
                 beginLeg(Register);
             }
         } else if (leg==Basic || leg==Register) {
@@ -316,6 +337,10 @@ struct Query {
         else {
             view.phase = changed ? View::Expired : View::Ready;
             view.status = changed ? 0 : word(candidate);
+            // Publish only the status whose own ACK was verified. In
+            // particular, never expose the pre-ACK change indication or
+            // bytes left in READ_BUF by the preceding capability query.
+            if (!changed) view.contract={view.generation,word(candidate+4),uint8_t(candidate[8]&3)};
         }
         return true;
     }

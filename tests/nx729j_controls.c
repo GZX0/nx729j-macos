@@ -184,6 +184,7 @@ static int (*nx_pan_rx_text)(char *, size_t);
 static int (*nx_pan_cause_text)(char *, size_t);
 static int (*nx_ucsi_text)(char *, size_t);
 static int (*nx_ucsi_events_text)(char *, size_t);
+static int (*nx_pd_contract_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
 static unsigned hostCalls;
@@ -283,7 +284,11 @@ int main(void) {
     assert(run(nxucsi_events,&read)==ENOTSUP);
     nx_ucsi_events_text=alt;
     assert(!run(nxucsi_events,&read) && run(nxucsi_events,&write)==EPERM);
+    assert(run(nxpd_contract,&read)==ENOTSUP && run(nxpd_contract,&write)==EPERM);
+    nx_pd_contract_text=alt;
     uid=501;
+    assert(!run(nxpd_contract,&read) && !strcmp(output,"alt=unknown") &&
+           run(nxpd_contract,&write)==EPERM && !queries);
     assert(run(nxucsi_query,&write)==EPERM && !run(nxucsi,&read) && run(nxucsi,&write)==EPERM);
     uid=0;
     write.newlen=1;

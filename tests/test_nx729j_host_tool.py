@@ -91,6 +91,7 @@ fake_sysctl() {
         '-n kern.nxusbinput')
             if [ "$waited" -lt "$delay" ]; then echo 'usb_input=running gen=1 err=0 window_ms=0'
             else echo "$pair"; fi ;;
+        '-n kern.nxpd_contract') printf '%s\n' "$contract" ;;
         "-w kern.nxhost_start=$target") stage=3; waited=0 ;;
         '-n kern.nxhost')
             if [ "$waited" -lt "$delay" ]; then echo "host=running gen=$target step=none"
@@ -137,6 +138,29 @@ class HostTool(unittest.TestCase):
             self.assertIn(IDLE, p.stdout)
         for args in (("",), ("start",), ("staged-hub", "2")):
             self.check(2, [], *args)
+
+    def test_sample_dock_never_submits_host_or_requires_a_new_pan(self):
+        sample = PAIR.replace("5010000 ua=0", "8502000 ua=1541000")
+        pd = ("pd_cache=ready gen=3 version=0110 status=406b0000 age_ms=308 "
+              "rdo=12340000 bc=2 cap_gen=2")
+        kwargs = dict(pan=DP_PAN, get=GET.replace("402b", "406b"), check=CHECK.replace("402b", "406b"),
+                      pair=sample, contract=pd)
+        result = self.check(0, WRITES[:2], "sample-input", **kwargs)
+        self.assertIn("status=406b0000 uv=8502000 ua=1541000 port_ms=300 input_ms=12 host_request=0",result.stdout)
+        self.assertIn("pd_cache=ready gen=3 rdo=12340000 bc=2",result.stdout)
+        result = self.check(0, WRITES[:2], "sample-input", deny="-n kern.nxpd_contract", **kwargs)
+        self.assertIn("pd_cache=unavailable",result.stdout)
+        for old in [pd.replace("gen=3","gen=2"),pd.replace("406b","402b"),pd.replace("308","4000"),pd+"\nUNVERIFIED"]:
+            result=self.check(0, WRITES[:2], "sample-input", **dict(kwargs,contract=old))
+            self.assertIn("pd_cache=unmatched",result.stdout)
+        for bad in [dict(pair=sample.replace("gen=1","gen=2")), dict(pair=sample.replace("ms=12","ms=300")),
+                    dict(pan2=DP_PAN.replace("271","272")),dict(check=CHECK)]:
+            result=self.check(1, WRITES[:2], "sample-input", **{**kwargs,**bad})
+            self.assertEqual(result.stdout,"")
+        self.check(1, [], "sample-input", user_id="501", **kwargs)
+        self.check(1, [], "sample-input", **dict(kwargs,pan=DP_PAN.replace("confirmed=271","confirmed=270")))
+        result = self.check(0, WRITES[:2], "sample-input", contract=pd)
+        self.assertIn("uv=5010000 ua=0",result.stdout)
 
     def test_get_voltage_and_generation_bound_handoff(self):
         for case in (dict(), dict(delay="2", after=ACK),
