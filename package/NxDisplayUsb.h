@@ -126,12 +126,17 @@ struct Link {
                 p.events.lastGen,p.events.lastStatus,p.events.capGen,p.contract.bc,
                 unsigned(v.alt.irq)|(unsigned(v.alt.irqChain)<<1),v.alt.irqSince};
     }
-    bool follows(const Link &prior,uint64_t now) const {
-        return prior.received && prior.received==received && prior.sampled<sampled &&
-            now>=sampled && now-prior.sampled<nx_ucsi::View::validMs &&
+    // Identity alone is not a time-limited grant. Only compare it
+    // across operations that each perform their own two fresh GETs.
+    bool sameAttachment(const Link &prior) const {
+        return prior.received && prior.received==received &&
             event==prior.event && notices==prior.notices && rdo==prior.rdo &&
             lastGen==prior.lastGen && lastStatus==prior.lastStatus &&
             capGen==prior.capGen && bc==prior.bc && irq==prior.irq && irqSince==prior.irqSince;
+    }
+    bool follows(const Link &prior,uint64_t now) const {
+        return prior.sampled<sampled && now>=sampled && now-prior.sampled<nx_ucsi::View::validMs &&
+               sameAttachment(prior);
     }
 };
 

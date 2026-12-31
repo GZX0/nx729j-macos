@@ -17,6 +17,14 @@ struct Sink {
     unsigned edid=0, count=0, rate=0, lanes=0, modes=0, width=0, height=0, hz=0;
     Error error=None;
     bool converter=false;
+    // Compare only the already public receiver capabilities. Never
+    // retain EDID strings or serials across independent operations.
+    bool matches(const Sink &prior) const {
+        return !error && !prior.error && edid && modes && edid==prior.edid &&
+               count==prior.count && rate==prior.rate && lanes==prior.lanes &&
+               modes==prior.modes && width==prior.width && height==prior.height &&
+               hz==prior.hz && converter==prior.converter;
+    }
     void clearResult() {
         edid=count=rate=lanes=modes=width=height=hz=0;
         converter=false;

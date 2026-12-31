@@ -76,7 +76,33 @@ struct DisplayResult {
 };
 DisplayResult displayHistory{};
 unsigned displayBusy;
-bool displayAttempted;
+// A clean, fully restored operation may be followed by a strictly
+// higher stage on this same attachment. A failed drive is terminal
+// even if the local register journal succeeded. This is a restriction
+// on subsequent requests, never a replacement for a fresh preflight.
+struct DisplaySteps {
+    unsigned level=0, indications=0;
+    nx_display_usb::Link link{};
+    nx_dp_aux::Snapshot before{};
+    nx_dp_aux::Sink sink{};
+    bool permits(unsigned op,const nx_display_usb::Link &next,unsigned notices,unsigned reverse) const {
+        return !level || (level<7 && (op==4 || op>level) && reverse==before.direction &&
+               notices==indications && next.sampled>link.sampled && next.sameAttachment(link));
+    }
+    void complete(bool pass,unsigned op,const Summary &p,const nx_dp_aux::Report &d) {
+        level=7;
+        if (!pass || op>=7 || d.dirty || !d.restored || d.link.pending ||
+            d.stage!=nx_dp_aux::Report::Complete || !d.writes ||
+            d.sink.error || !d.sink.edid || !d.sink.modes) return;
+        if (op==6 && (d.link.stage!=nx_dp_aux::LinkResult::Done || !d.link.stable ||
+                     !d.link.sourceRestored || !d.link.receiverRestored)) return;
+        link=p.link;
+        indications=p.indications;
+        before=d.before;
+        sink=d.sink;
+        level=op;
+    }
+} displaySteps{};
 unsigned snapshotLock;
 bool take() {
     return !__atomic_exchange_n(&snapshotLock,1u,__ATOMIC_ACQUIRE);
@@ -594,10 +620,14 @@ public:
         nx_dp_aux::Probe<Machine> probe(*this,auxReport);
         const auto &usb=report.displayClock;
         const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
-                                chart?&fields:nullptr,usb.independent()?usb.choice:0);
+                                chart?&fields:nullptr,usb.independent()?usb.choice:0,
+                                auxDrive && displaySteps.level?&displaySteps.sink:nullptr);
         report.writes=auxReport.writes;
         report.reg=auxReport.reg; report.last=auxReport.value;
-        if (!ok || !line() || !owned()) {auxReport.sink.clearResult(); return false;}
+        if (!ok || !line() || !owned() ||
+            (displaySteps.level && !displaySteps.before.same(auxReport.before))) {
+            auxReport.sink.clearResult(); return false;
+        }
         return true;
     }
     bool inspect() {
@@ -730,7 +760,7 @@ public:
                 s.auxReport.input=s.pair;
                 displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass};
                 displayBusy=0;
-                if (s.auxDrive) displayAttempted=true;
+                if (s.auxDrive) displaySteps.complete(pass,s.chart?7:s.training?6:5,s.report,s.auxReport);
                 if (s.auxReport.dirty) {
                     history=s.report;
                     history.step="dp-retained";
@@ -794,7 +824,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     nx_display_usb::Link link{};
     uint64_t at=0;
     unsigned indications=0,reverse=0;
-    if (trial) {
+    if (trial || auxOnly) {
         nx_host_path::Evidence e{};
         if (!nx_port_evidence(&e.alt,&e.pan,&e.port,&at) || e.port.generation!=gen ||
             !(dataOnly ? nx_display_usb::quietData(e.alt,e.pan,e.port,at) :
@@ -817,7 +847,9 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         return -EAGAIN;
     }
     const bool qualifiedDisplay=dataOnly ? auditHistory.dedicated : auditHistory.checked;
-    if (auxOnly && (requested || displayAttempted)) {drop();return -EALREADY;}
+    if (auxOnly && (requested || !displaySteps.permits(display,link,indications,reverse))) {
+        drop();return -EALREADY;
+    }
     if (auxDrive && (!displayHistory.ready || !auditHistory.display ||
         displayHistory.result.stage!=nx_dp_aux::Report::Qualified ||
         displayHistory.result.generation!=auditHistory.generation ||

@@ -69,6 +69,7 @@ class HostStart(unittest.TestCase):
                          "aux-rbr-utmi", "aux-chart-utmi-xo", "aux-utmi-changed",
                          "aux-utmi-deny-scratch", "aux-utmi-deny-divider", "aux-utmi-deny-active",
                          "aux-utmi-deny-live", "aux-utmi-deny-live-xo",
+                         "aux-advance", "aux-advance-utmi", "aux-advance-caps", "aux-advance-fail",
                          "aux-rail", "aux-old", "aux-missing", "aux-contract", "aux-event",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):

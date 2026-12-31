@@ -477,6 +477,7 @@ static void monitorProbe(const char *arg) {
     const bool warm=strstr(arg,"-warm")!=nullptr;
     const bool deny=strstr(arg,"-deny")!=nullptr;
     const bool changed=strstr(arg,"-changed")!=nullptr;
+    const bool advance=!strncmp(arg,"aux-advance",11);
     generation=8;
     passive=idleDock=hpd=screenFixture=screenMode=true;
     negotiated=0x406b0000;
@@ -494,6 +495,7 @@ static void monitorProbe(const char *arg) {
         if (strstr(arg,"-divider")) word(0x13905c)=1;
         if (strstr(arg,"-active")) word(0xa60c704)|=0x80000000;
     }
+    if (advance) b.prepareChart();
     if (train) {
         if (chart) b.prepareChart(); else b.prepareLink();
         if (!strcmp(arg,"aux-chart-no-frame")) b.videoFault=6;
@@ -591,6 +593,50 @@ static void monitorProbe(const char *arg) {
     }
     assert(reports("host=idle") && !M::writes);
     ++generation; ++pairId; hpd=true;
+    if (!b.wire.serviceAt && !b.wire.fault && !changed && !chart &&
+        !strstr(arg,"-drop") && !strstr(arg,"-busy") && !strstr(arg,"-noeq")) {
+        // No new generation can directly reuse a restored stage.
+        epoch+=5000;
+        assert(nx_chart_submit(generation)<0 && !pending);
+        changeContract=true;
+        assert(nx_aux_check_submit(generation)<0 && !pending);
+        changeContract=false;changePan=true;
+        assert(nx_aux_check_submit(generation)<0 && !pending);
+        changePan=false;
+        if (!advance) return;
+        for (unsigned stage=6;stage<=7;++stage) {
+            displayWriting=false;
+            const auto before=fences;
+            assert(!nx_aux_check_submit(generation) && pending);
+            run();
+            result("aux=checked");result("writes=0");
+            assert(before==fences && !M::writes);
+            ++generation;++pairId;epoch+=100;
+            assert(nx_aux_submit(generation)<0 && !pending);
+            if (stage==7) assert(nx_rbr_submit(generation)<0 && !pending);
+            displayWriting=true;
+            if (strstr(arg,"-caps")) b.wire.lanes=2;
+            if (strstr(arg,"-fail")) b.wire.channel=AuxWire::NoAlignment;
+            assert(!(stage==6?nx_rbr_submit(generation):nx_chart_submit(generation)));
+            run();
+            assert(before<fences && !M::writes && !M::locks && mapped==closed);
+            ++generation;++pairId;epoch+=100;
+            if (strstr(arg,"-caps") || strstr(arg,"-fail")) {
+                result("aux=blocked");
+                if (strstr(arg,"-caps")) {
+                    // AUX bias also uses the DP PHY power register.
+                    // The link must not begin any DPCD configuration.
+                    result("err=8 edid=0");
+                    assert(!b.wire.linkReads && !b.wire.linkWrites &&
+                           !b.shutdowns && !b.firstFrame);
+                }
+                break;
+            }
+            result(stage==6?"aux=trained":"aux=pattern");
+            result("restored=1");
+            assert(b.shutdowns==stage-5 && b.pushes==stage-6);
+        }
+    }
     assert(nx_aux_check_submit(generation)<0 && !pending);
 }
 
