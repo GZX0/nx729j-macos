@@ -14,10 +14,11 @@ constexpr unsigned clock=cc+0x8058, mask=0x80000001u;
 static_assert(phy==SHENG_QMP_PHY_BASE+SHENG_QMP_DP_PHY_OFF &&
               clock==SHENG_DISPCC_BASE+SHENG_DISPCC_DPTX0_AUX_CBCR);
 struct Snapshot {
-    unsigned gpio[2]{}, ctl[2]{}, version=0, branch=0, direction=0;
+    unsigned gpio[2]{}, ctl[2]{}, version=0, branch=0, direction=0, utmi=0;
     bool cold=false, parked=false, service=false;
+    bool pipeOff() const {return parked || utmi==3 || utmi==0x203;}
     bool same(const Snapshot &s) const {
-        return service==s.service && version==s.version && branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
+        return utmi==s.utmi && service==s.service && version==s.version && branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
                 gpio[0]==s.gpio[0] && gpio[1]==s.gpio[1] && ctl[0]==s.ctl[0] && ctl[1]==s.ctl[1];
     }
 };
@@ -93,8 +94,8 @@ class Probe {
             !match(0x139000,1,r.before.parked?1u:0u) || !match(0x150000,1,0) || !match(0x150008,1,0) ||
             !match(0x1fd5108,1,1) || !match(0x1fd5118,1,1) ||
             !match(0x139060,mask,1) || !match(0x139064,mask,1) ||
-            !match(0x139068,mask,r.before.parked?0x80000000u:1u) ||
-            (!r.before.parked && !match(0x13906c,3,0))) return false;
+            !match(0x139068,mask,r.before.pipeOff()?0x80000000u:1u) ||
+            (!r.before.parked && !match(0x13906c,3,r.before.utmi>>8))) return false;
         // Only a pre-existing 19.2 MHz bi_tcxo root, no reparenting.
         return match(cc+0x81bc,1,0) && match(cc+0x81c0,0x371e,0);
     }
@@ -121,9 +122,12 @@ class Probe {
         r.stage=Report::Resources;
         unsigned resetWord=0;
         if (!get(0x139000,resetWord)) return false;
-        // Parked core: never read DWC3. A running PIPE is accepted only
-        // with an already quiescent DWC3 and inherited DP-only routing.
+        // Parked core: never read DWC3. Otherwise the board must have
+        // verified the halted DWC3, including the inherited QSCRATCH
+        // and UTMI clocks. A running PIPE requires warm DP-only routing.
         r.before.parked=resetWord&1;
+        const auto u=r.before.utmi;
+        if (u && (r.before.parked || (u!=3 && u!=0x203 && u!=7 && u!=0x207))) return false;
         r.before.service=target.service;
         if (!target.hpd || (target.irq && !target.service) || target.lanes!=4 || !target.routed() ||
             !target.event || target.generation!=r.generation || !r.generation ||
@@ -150,7 +154,7 @@ class Probe {
             !match(qmp+0x1c00,1,1)) return false;
         s.cold=reset&1;
         if (s.cold) {
-            if (!s.parked) return bad(qmp+4,reset);
+            if (!s.pipeOff()) return bad(qmp+4,reset);
             if (!match(qmp,3,0) || !match(qmp+0x1c,15,15) || !match(qmp+0xc,3,0)) return false;
         } else if (!routing()) return false;
         r.stage=Report::Controller;
@@ -227,8 +231,9 @@ class Probe {
 public:
     Probe(Bus &hw,Report &out):bus(hw),r(out) {}
     bool run(const Target &assignment,unsigned pair,bool passive,const Snapshot &prior,Scratch &storage,
-             TxBank *bank=nullptr,VideoBank *pattern=nullptr) {
+             TxBank *bank=nullptr,VideoBank *pattern=nullptr,unsigned independent=0) {
         r={}; r.generation=assignment.generation; r.input=pair; target=assignment;
+        r.before.utmi=independent;
         if (!pair || (passive && bank) || (pattern && !bank) || !inspect()) return false;
         if (passive) {r.stage=Report::Qualified;return true;}
         if (!prior.same(r.before)) return false;

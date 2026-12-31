@@ -277,7 +277,7 @@ public:
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
     Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false,bool aux=false) {
-        if (aux && (!displayAudit || sourceAudit || inheritedPipe || independent)) {fail(Busy);return out;}
+        if (aux && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
         if (out.stage!=Initial) { fail(Busy); return out; }
         if (independent && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
         allowIndependent=independent;

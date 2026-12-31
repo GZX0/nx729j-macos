@@ -473,7 +473,10 @@ static void monitorProbe(const char *arg) {
     irqChain=!strcmp(arg,"aux-chain");
     const bool train=chart || !strncmp(arg,"aux-rbr",7);
     const bool reverse=!strcmp(arg,"aux-reverse") || !strcmp(arg,"aux-rbr-reverse");
-    const bool warm=!strcmp(arg,"aux-warm");
+    const bool utmi=strstr(arg,"-utmi")!=nullptr;
+    const bool warm=strstr(arg,"-warm")!=nullptr;
+    const bool deny=strstr(arg,"-deny")!=nullptr;
+    const bool changed=strstr(arg,"-changed")!=nullptr;
     generation=8;
     passive=idleDock=hpd=screenFixture=screenMode=true;
     negotiated=0x406b0000;
@@ -483,6 +486,14 @@ static void monitorProbe(const char *arg) {
     if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
     if (!strcmp(arg,"aux-rbr-irq-second")) b.wire.serviceAt=2;
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
+    if (utmi) {
+        b.word(0x139000)=0;
+        b.word(0x139068)=strstr(arg,"-live")?1:0x80000000;
+        b.word(0x13906c)=strstr(arg,"-xo")?2:0;
+        word(0xa6f8808)=strstr(arg,"-scratch")?4:13;
+        if (strstr(arg,"-divider")) word(0x13905c)=1;
+        if (strstr(arg,"-active")) word(0xa60c704)|=0x80000000;
+    }
     if (train) {
         if (chart) b.prepareChart(); else b.prepareLink();
         if (!strcmp(arg,"aux-chart-no-frame")) b.videoFault=6;
@@ -506,6 +517,11 @@ static void monitorProbe(const char *arg) {
     assert(!M::locks && !M::writes && !fences && !b.writes && mapped==closed);
     assert(nx_aux_submit(generation)<0 && !pending);
     ++generation; ++pairId; epoch+=100;
+    if (deny) {
+        result("aux=blocked");
+        assert(nx_chart_submit(generation)<0 && !pending && !fences && !M::writes);
+        return;
+    }
     if (!strcmp(arg,"aux-rail") || !strcmp(arg,"aux-missing")) {
         result("aux=blocked");
         result(!strcmp(arg,"aux-rail")?"page=5c3":"reg=0f15a004");
@@ -530,9 +546,12 @@ static void monitorProbe(const char *arg) {
     assert(!(chart?nx_chart_submit(generation):train?nx_rbr_submit(generation):nx_aux_submit(generation)) && nx_host_submit(generation)==-EBUSY);
     assert(nx_rbr_submit(generation)==-EBUSY && nx_aux_submit(generation)==-EBUSY);
     if (!strcmp(arg,"aux-drop")) hpd=false;
+    if (changed) b.word(0x13906c)=word(0x13906c)=2;
     run();
     assert(!writes && !M::writes && !M::locks && mapped==closed && !pending);
-    if (!hpd) {result("aux=blocked"); assert(!fences);}
+    if (utmi) assert(word(0xa6f8808)==13 && word(0x13906c)==b.word(0x13906c) &&
+                     word(0x139068)==b.word(0x139068) && !word(0x139000));
+    if (!hpd || changed) {result("aux=blocked"); assert(!fences);}
     else if (b.wire.serviceAt) {
         assert(b.wire.serviceReads==b.wire.serviceAt && !b.wire.linkWrites && !b.firstFrame);
         result("aux=blocked");result("restored=1");result("err=10 edid=0");

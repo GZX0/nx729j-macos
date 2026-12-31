@@ -267,7 +267,9 @@ class Machine final {
     bool clocks() {
         Report r{};
         auto fetch=[&](uint64_t pa,uint32_t &v){return readPhysical(pa,v);};
-        return detail::clocks(fetch,r,nullptr,report.displayClock.independent()?&report.displayClock:nullptr)==0;
+        const bool retained=report.displayClock.independent() ||
+                            (auxOnly && !parked && report.displayClock.choice==0);
+        return detail::clocks(fetch,r,nullptr,retained?&report.displayClock:nullptr)==0;
     }
     bool dock() {
         nx_host_path::Evidence a{},b{};
@@ -535,7 +537,9 @@ public:
         return pa<0x2000000 && readPhysical(pa,v);
     }
     bool put(unsigned pa,unsigned value) {
-        if (!auxDrive || !owned()) return false;
+        // Even during local teardown, never touch a shared combo after
+        // losing the halted core or its inherited independent UTMI route.
+        if (!auxDrive || !owned() || (!parked && !halted(this))) return false;
         // Dedicated board allowlist, in addition to the controller policy.
         switch (pa) {
             case 0xf15a000: case 0xf15b000: if (value!=1 && value!=0x201) return false; break;
@@ -564,7 +568,8 @@ public:
         // A core held in reset must never be dereferenced. A live core
         // needs the same clocks and device-side halt as a USB handoff.
         if (!parked) {
-            const auto state=hostphy::Transition<Machine>(*this,gen).audit(false,true,false,true);
+            const auto state=hostphy::Transition<Machine>(*this,gen).audit(false,true,true,true);
+            report.displayClock=state.display;
             report.phy=state.stage; report.error=state.error; report.reg=unsigned(state.pa);
             report.last=state.value;
             if (state.error || state.stage!=hostphy::Clocks || state.touched || !halted(this)) return false;
@@ -587,8 +592,9 @@ public:
         static nx_dp_aux::TxBank bank{};
         static nx_dp_aux::Scratch storage{};
         nx_dp_aux::Probe<Machine> probe(*this,auxReport);
+        const auto &usb=report.displayClock;
         const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
-                                chart?&fields:nullptr);
+                                chart?&fields:nullptr,usb.independent()?usb.choice:0);
         report.writes=auxReport.writes;
         report.reg=auxReport.reg; report.last=auxReport.value;
         if (!ok || !line() || !owned()) {auxReport.sink.clearResult(); return false;}

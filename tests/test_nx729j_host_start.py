@@ -65,6 +65,10 @@ class HostStart(unittest.TestCase):
                          "aux-chain", "aux-rbr-irq-first", "aux-rbr-irq-second",
                          "aux-rbr", "aux-rbr-busy", "aux-rbr-noeq", "aux-rbr-reverse",
                          "aux-cold", "aux-warm", "aux-reverse", "aux-drop", "aux-nack",
+                         "aux-utmi", "aux-utmi-xo", "aux-utmi-warm", "aux-utmi-warm-xo-live",
+                         "aux-rbr-utmi", "aux-chart-utmi-xo", "aux-utmi-changed",
+                         "aux-utmi-deny-scratch", "aux-utmi-deny-divider", "aux-utmi-deny-active",
+                         "aux-utmi-deny-live", "aux-utmi-deny-live-xo",
                          "aux-rail", "aux-old", "aux-missing", "aux-contract", "aux-event",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):
