@@ -322,7 +322,49 @@ static void testDescriptors() {
     assert(!Device::parse(hdr,c.cfg,hdr[2],Low,d));
     assert(!Device::packet(Low,16) && !Device::packet(High,8));
 }
+static void testAssociations() {
+    Child c;
+    c.initReceiver();
+    Device d;
+    const auto parse=[&]() {
+        uint8_t header[9]; memcpy(header,c.cfg,sizeof header);
+        return Device::parse(header,c.cfg,c.cfg[2],c.speed,d);
+    };
+    assert(parse() && d.number==1 && d.maxMa==100 && d.count==2);
+    assert(d.endpoints[0].interface==1 && d.endpoints[0].protocol==Mouse && d.endpoints[0].address==0x82);
+    assert(d.endpoints[1].interface==2 && d.endpoints[1].protocol==Keyboard && d.endpoints[1].address==0x81);
+    const struct {unsigned at; uint8_t value;} broken[]={
+        {12,1},{13,0},{14,8},{14,9},{18,6},{20,0x82},{21,2},{27,0x81},{27,6},{28,1},
+        {32,7},{33,0x0a},{34,0},{34,2},{35,0},{35,1},{35,4},{36,0xff},{37,1},{38,1},
+        {42,2},{67,3},{92,1},{95,0xff},{110,0x85},{110,0x82}
+    };
+    for (auto change:broken) {
+        const auto old=c.cfg[change.at];
+        c.cfg[change.at]=change.value;
+        assert(!parse() && !d.count && !d.number);
+        c.cfg[change.at]=old;
+    }
+    const auto n=c.cfg[2];
+    for (unsigned length=34;length<n;++length) {
+        c.cfg[2]=uint8_t(length);
+        assert(!parse() && !d.count);
+    }
+    c.cfg[2]=n;
+    // A well-formed vendor interface with boot-looking protocol numbers
+    // cannot become a keyboard even when no real boot interface remains.
+    c.cfg[46]=c.cfg[71]=0;
+    assert(!parse() && !d.count);
+    c.initReceiver();
+    // Both variants also occur independently on composite peripherals.
+    memmove(c.cfg+32,c.cfg+40,c.cfg[2]-40); c.cfg[2]-=8;
+    assert(parse() && d.count==2);
+    c.initReceiver();
+    memmove(c.cfg+9,c.cfg+32,c.cfg[2]-32); c.cfg[2]-=23;
+    --c.cfg[4]; --c.cfg[11]; --c.cfg[19]; --c.cfg[44]; --c.cfg[69];
+    assert(parse() && d.count==2 && d.endpoints[0].interface==0);
+}
 int main() {
     testInputs();testReceiver();testErrors();testBounds();testSupply();testDescriptors();
+    testAssociations();
     return 0;
 }

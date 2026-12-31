@@ -24,8 +24,9 @@ struct Device {
         return h[0]==9 && h[1]==2 && n>=34 && n<=maxBytes && h[4] && h[4]<=8 &&
                h[5] && (h[7]&0x9f)==0x80 && h[8]<=250 ? n:0;
     }
-    // A boot keyboard and mouse may share a receiver. Accept other HID
-    // interfaces but never bind their endpoints or parse arbitrary reports.
+    // A boot keyboard and mouse may share a receiver. Validate the whole
+    // configuration, including unused endpoint addresses and bMaxPower.
+    // Never allocate a pipe or send class requests to auxiliary interfaces.
     static bool parse(const uint8_t (&header)[9],const uint8_t *p,unsigned n,
                       unsigned speed,Device &out) {
         out={};
@@ -34,19 +35,39 @@ struct Device {
         Device dev{};
         dev.number=p[5]; dev.maxMa=2u*p[8];
         unsigned pos=9,interfaces=0,protocols=0;
+        unsigned grouped=0,next=0;
         uint32_t addresses=0;
         for (unsigned j=0;j<header[4];++j) {
+            // USB 2.0 IAD ECN. Accept a contiguous HID function only.
+            // The association does not confer boot protocol on a member.
+            if (n-pos>=2 && p[pos+1]==0x0b) {
+                const auto *a=p+pos;
+                if (grouped || n-pos<8 || a[0]!=8 || a[3]<2 ||
+                    a[2]+a[3]>header[4] || j+a[3]>header[4] ||
+                    a[4]!=3 || a[5] || a[6]) return false;
+                next=a[2]; grouped=a[3]; pos+=8;
+            }
             if (n-pos<9) return false;
             const auto *i=p+pos;
+            // Some receivers expose a separate vendor interrupt pair.
+            // Allow no class descriptors, alternates, bulk or isochronous
+            // endpoints on this sibling. SET_CONFIGURATION is device-wide.
+            const bool vendor=i[5]==0xff;
             if (i[0]!=9 || i[1]!=4 || i[2]>=header[4] || (interfaces&(1u<<i[2])) ||
-                i[3] || !i[4] || i[4]>2 || i[5]!=3 || i[6]>1 ||
-                (i[6] && i[7]!=Keyboard && i[7]!=Mouse)) return false;
+                i[3] || !i[4] || i[4]>2) return false;
+            if (grouped) {
+                if (vendor || i[2]!=next) return false;
+                ++next; --grouped;
+            }
             interfaces|=1u<<i[2]; pos+=9;
-            if (n-pos<9) return false;
-            const auto *h=p+pos;
-            if (h[1]!=0x21 || h[0]>n-pos || h[0]!=6+3*h[5] || !h[5] ||
-                h[6]!=0x22 || !HubConfig::le16(h+7)) return false;
-            pos+=h[0];
+            if (!vendor) {
+                if (i[5]!=3 || i[6]>1 || (i[6] && i[7]!=Keyboard && i[7]!=Mouse) ||
+                    n-pos<9) return false;
+                const auto *h=p+pos;
+                if (h[1]!=0x21 || h[0]>n-pos || h[0]!=6+3*h[5] || !h[5] ||
+                    h[6]!=0x22 || !HubConfig::le16(h+7)) return false;
+                pos+=h[0];
+            }
             Endpoint input{};
             for (unsigned k=0;k<i[4];++k) {
                 if (n-pos<7) return false;
@@ -63,6 +84,10 @@ struct Device {
                     input={i[2],i[7],e[2],mps,e[6]};
                 }
                 pos+=7;
+            }
+            if (vendor) {
+                if (!input.address) return false;
+                continue;
             }
             if (!i[6]) continue;
             if ((protocols&(1u<<i[7])) || dev.count>=2 ||

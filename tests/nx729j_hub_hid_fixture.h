@@ -23,20 +23,43 @@ static HubDetails hub(unsigned n) {
 struct Child {
     unsigned speed=Low,mps=8,slot=0,features=0;
     unsigned key=0,mouse=0;
-    uint8_t cfg[64]{},input[8]{};
+    uint8_t cfg[128]{},input[8]{};
+    unsigned bootCount=0,interfaceIds[2]{},endpoints[2]{};
+    bool association=false;
     int size=0;
     unsigned ep=0;
     void init(unsigned protocols,unsigned rate=Low) {
         speed=rate; mps=rate==Low?8:rate==Full?16:64;
         uint8_t h[]{9,2,9,0,0,1,0,0x80,25};
         memcpy(cfg,h,9);
+        bootCount=0; association=false;
         for (unsigned p=1;p<=2;++p) if (p&protocols) {
+            interfaceIds[bootCount]=cfg[4];
+            endpoints[bootCount++]=0x80+p;
             uint8_t i[]{9,4,cfg[4],0,1,3,1,uint8_t(p),0,9,0x21,0x11,1,0,1,0x22,63,0,
                         7,5,uint8_t(0x80+p),3,8,0,10};
             memcpy(cfg+cfg[2],i,sizeof i);
             cfg[2]+=sizeof i;
             ++cfg[4];
         }
+    }
+    void initReceiver() {
+        // Synthetic full-speed receiver. Vendor interrupt pair, then a
+        // HID association with boot mouse, boot keyboard and media keys.
+        // The two selected interfaces are deliberately in reverse DCI order.
+        const uint8_t body[]={
+            9,2,115,0,4,1,0,0x80,50,
+            9,4,0,0,2,0xff,1,1,0, 7,5,0x05,3,32,0,1, 7,5,0x85,3,32,0,1,
+            8,0x0b,1,3,3,0,0,0,
+            9,4,1,0,1,3,1,2,0, 9,0x21,0x11,1,0,1,0x22,49,0, 7,5,0x82,3,8,0,10,
+            9,4,2,0,1,3,1,1,0, 9,0x21,0x11,1,0,1,0x22,63,0, 7,5,0x81,3,8,0,10,
+            9,4,3,0,1,3,0,0,0, 9,0x21,0x11,1,0,1,0x22,74,0, 7,5,0x83,3,16,0,10
+        };
+        static_assert(sizeof body==115 && sizeof body<=sizeof cfg,"receiver configuration");
+        memcpy(cfg,body,sizeof body);
+        speed=Full; mps=16; association=true;
+        bootCount=2; interfaceIds[0]=1; interfaceIds[1]=2;
+        endpoints[0]=0x82; endpoints[1]=0x81;
     }
     void packet(unsigned endpoint,int length,unsigned a,unsigned b=0,unsigned c=0) {
         ep=endpoint;size=length;

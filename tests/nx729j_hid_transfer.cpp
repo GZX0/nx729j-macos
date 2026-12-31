@@ -175,12 +175,15 @@ struct Model {
                             assert(!mem.get(ep+12) && (ring&1));
                             assert((mem.get(ep+4)&0xffff0038)==((8u<<16)|(7u<<3)));
                             assert((mem.get(ep+16)>>16)==8);
-                            assert(ring==(iova(dst+0x1200+0x200*found)|1));
-                            s.in[found].init(dst+0x1200+0x200*found,32);s.dci[found]=dci;
+                            unsigned pipe=0;
+                            while (pipe<child.bootCount && 2*(child.endpoints[pipe]&15)+1!=dci) ++pipe;
+                            assert(pipe<child.bootCount && !s.dci[pipe]);
+                            assert(ring==(iova(dst+0x1200+0x200*pipe)|1));
+                            s.in[pipe].init(dst+0x1200+0x200*pipe,32);s.dci[pipe]=dci;
                             copy(actual,ep);mem.put(actual,mem.get(actual)|1);
                             ++found;
                         }
-                        assert(found && found==child.cfg[4]);++configs;
+                        assert(found && found==child.bootCount);++configs;
                     }
                     copy(dst,in);mem.put(dst+12,(3u<<27)|id);
                 }
@@ -219,7 +222,8 @@ struct Model {
         auto &d=device[slot[slotId].port];
         if (type==0x80 && req==6) {
             assert(!index);
-            const uint8_t dev[]{18,1,0,2,0,0,0,uint8_t(d.mps),1,2,3,4,0,1,0,0,0,1};
+            uint8_t dev[]{18,1,0,2,0,0,0,uint8_t(d.mps),1,2,3,4,0,1,0,0,0,1};
+            if (d.association) { dev[4]=0xef; dev[5]=2; dev[6]=1; }
             if (value==0x100) assert(len==8 || len==18);
             else assert(value==0x200 && (len==9 || len==d.cfg[2]));
             memcpy(data+out,value==0x100?dev:d.cfg,len);
@@ -230,8 +234,8 @@ struct Model {
             assert(req==8 && !index && !value && len==1 && d.features==1);data[out]=1;
         } else {
             assert(type==0x21 && req==11 && !len && !value && index<d.cfg[4]);
-            assert(d.features==1); ++d.features;
-            if (d.cfg[4]==2 && index==0) d.features=1;
+            assert(d.features && d.features<=d.bootCount && d.interfaceIds[d.features-1]==index);
+            ++d.features;
         }
     }
     void ep0(unsigned id) {
@@ -366,6 +370,42 @@ static void receiver() {
     assert(!f.s.poll(230) && !f.s.count() && f.sink.closed==2);
     assert(!f.sink.key[2] && !f.sink.mouse[0] && f.hw.writes==writes);
 }
+static void mixedReceiver(unsigned stride) {
+    Setup f(stride);
+    f.hw.attach(1,3,Full);
+    auto &d=f.hw.device[1];
+    d.initReceiver();
+    assert(f.launch() && f.s.count()==2 && f.hw.configs==1 && f.hw.ma==100);
+    assert(d.features==3 && d.slot==2 && f.hw.interrupts==2);
+    assert(f.hw.slot[2].dci[0]==5 && f.hw.slot[2].dci[1]==3);
+    f.hw.report(1,0x81,8,0x02,0,4);
+    f.hw.report(1,0x82,4,1,0xfe,2);
+    assert(f.s.poll(221) && f.sink.key[2]==4 && f.sink.mouse[0]==1);
+    // A silent mouse still has its original button down. Press and
+    // release the modifier separately without losing the drag.
+    f.hw.report(1,0x81,8,0);
+    assert(f.s.poll(255) && !f.sink.key[0] && f.sink.mouse[0]==1);
+    f.hw.report(1,0x82,3,1,5,6);
+    assert(f.s.poll(259) && f.sink.mouse[0]==1 && f.sink.mouse[1]==5);
+    f.hw.report(1,0x82,3,0);
+    assert(f.s.poll(263) && !f.sink.mouse[0] && f.s.mouseReports()==3 && f.s.keyboardReports()==2);
+    f.s.stop();
+    assert(f.hw.closes==1 && f.sink.closed==2);
+}
+static void invalidReceiver() {
+    Setup f;
+    f.hw.attach(1,3,Full);
+    auto &d=f.hw.device[1];
+    d.initReceiver();
+    d.cfg[27]=0x81; // Vendor IN aliases the keyboard IN.
+    f.hw.attach(2,Mouse);
+    assert(f.launch() && f.s.count()==1 && f.sink.open[2][Mouse]);
+    assert(!d.slot && !d.features && f.hw.assigned==2 && f.hw.configs==1 && f.hw.closes==1);
+    assert(!(f.hw.inserted[1]&2) && (f.hw.inserted[1]&0x100));
+    f.hw.report(2,0x82,3,0,3,4);
+    assert(f.s.poll(221) && f.sink.mouse[1]==3 && f.sink.mouse[2]==4);
+    f.s.stop();
+}
 static void crossing() {
     // Exercise a Link TRB between Setup/Data and Data/Status, and advance
     // both command and event rings while the initial hub command is live.
@@ -493,5 +533,6 @@ static void lateFaults() {
 }
 int main() {
     transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
+    mixedReceiver(32);mixedReceiver(64);invalidReceiver();
     return 0;
 }
