@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "NxHub.h"
+#include "NxHostPath.h"
 #include "nx729j_usb_fixture.h"
 using namespace nx_usb::xhci;
 
@@ -235,6 +236,70 @@ struct Bus : WireIo {
     }
 };
 
+// Drive the existing virtual xHC through the board's real notification,
+// role and CC decoders. The independent fixture lease and stream are
+// still required. No cached text is converted into a controller grant.
+struct ObservedDock : Bus {
+    nx_host_path::Evidence before{}, after{};
+    nx_port_live::Status port{};
+    bool changeAtDoorbell=false;
+    ObservedDock(unsigned id,unsigned flip,unsigned mux) : Bus(ok,id) {
+        before.pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,2,2,false};
+        before.alt.listening=true;
+        uint8_t notice[32]={12,128,0,0,2,0,0,0,0x16};
+        notice[13]=uint8_t(flip);
+        notice[14]=uint8_t(mux);
+        if (mux!=1) {
+            notice[10]=1; notice[11]=255;
+            notice[20]=uint8_t(mux==2 ? 0x43 : 0x44);
+        }
+        assert(before.alt.observe(notice,sizeof notice,90));
+        before.port={nx_ucsi::View::Ready,11,mux==1?0x402b0000u:0x406b0000u,0x110,0,96};
+        after=before;
+        port=nx_port_live::connectedSample([&](uint32_t *g,uint32_t *s) {
+            *g=before.port.generation; *s=before.port.status; return true;
+        },[&]() {
+            return nx_port_live::withDirection([&](unsigned off) {return off?flip:1u;},[&]() {
+                return nx_port_live::decode({2,0x5147,0x02ae,2,2,0x39,0xa9u|(flip<<1)});
+            });
+        },false);
+        path=nx_qmp::Route::select(before.alt,before.pan,before.port,false,100);
+        cc=port.contact();
+        assert(cc.matches(path) && path.data==nx_qmp::Data::Host && !path.source);
+    }
+    bool current(const nx_qmp::Route &r,Link link) {
+        if (!Bus::current(r,link)) return false;
+        if (changeAtDoorbell && bells) after.alt.events=2;
+        const auto candidate=nx_host_path::assess(before,port,after,100+elapsed/1000);
+        return link==Link::Usb2 ? candidate.usb2 : candidate.usb3;
+    }
+    Report check() {
+        Probe p(*this,window,cfg,path,cc,usb3?Link::Usb3:Link::Usb2);
+        return p.run();
+    }
+};
+
+static void observedPaths() {
+    for (unsigned flip=0;flip<2;++flip) for (unsigned mux=1;mux<=3;++mux)
+    for (unsigned id=3;id<=5;++id) for (unsigned fault=0;fault<6;++fault) {
+        ObservedDock b(id,flip,mux);
+        if (fault==1) ++b.after.port.generation;
+        if (fault==2) b.after.pan.waiting=true;
+        if (fault==3) b.port.pin11^=1;
+        if (fault==4) b.changeAtDoorbell=true;
+        if (fault==5) b.lease=false;
+        const auto r=b.check();
+        if ((mux==2 && id!=3) || (fault && fault!=4)) {
+            assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite);
+        } else if (fault==4) {
+            assert(r.result==Result::Changed && b.bells==1 && r.halted && !r.linkMbps);
+        } else {
+            assert(r.result==Result::Hub && r.halted && r.completions==7 &&
+                   r.linkMbps==mbps(id) && r.config.selfPowered);
+        }
+    }
+}
+
 static void faults(unsigned id) {
     const struct Case { Fault f; Result expected; } cases[]={
         {missingLease,Result::Refused}, {stale,Result::Refused}, {tablet,Result::Refused},
@@ -296,7 +361,7 @@ static void faults(unsigned id) {
         b.cc={33,0x40390000,0x69,0,8,0x20,true};
         assert(b.run().result==Result::Hub);
     }
-    for (unsigned n=0;n<7;++n) {
+    for (unsigned n=0;n<9;++n) {
         Bus b(ok,id);
         if (n==0) ++b.cc.generation;
         if (n==1) b.path.event=0;
@@ -305,6 +370,7 @@ static void faults(unsigned id) {
         if (n==4) b.cc.misc|=4;
         if (n==5) b.path.data=nx_qmp::Data::Device;
         if (n==6) b.cc.valid=false;
+        if (n==7 || n==8) b.cc.status=b.path.status|=(1u<<(n==7?2:12));
         assert(b.run().result==Result::Refused && !b.nread && !b.nwrite);
     }
     for (unsigned i=1;i<=good.nread;++i) {
@@ -797,6 +863,7 @@ static void capabilities() {
 }
 
 int main() {
+    observedPaths();
     capabilities();
     survey();
     descriptors();

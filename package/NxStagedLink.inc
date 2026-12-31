@@ -29,6 +29,7 @@ static void nxStagedAbort() {
     nxLinkSet(nxUcsiState, NxFailed);
     nxPortPending = false;
     nxPortUnsent = false;
+    nxPanPending = false;
     if (lock) IOLockUnlock(lock);
 }
 // Called under nxBatteryLock after nxPortService. Readiness includes a
@@ -37,7 +38,54 @@ static void nxStagedAbort() {
 static bool nxCanReadPort(uint64_t now) {
     return nxPortView.phase != nx_ucsi::View::Offline &&
            nxPortView.phase != nx_ucsi::View::Failed &&
+           nxPanView.state != NxPan::Failed &&
            nxPortView.generation != UINT32_MAX && !nxManualBusy(true) && nxConnectorWindow(now);
+}
+// Under nxBatteryLock. The sysctl side only reads published state. A
+// pending property GET can itself move Available to Waiting before the
+// worker runs. Only that worker may inspect the negotiated peer directly.
+static bool nxStagedPmicReady(bool dequeue) {
+    if (!nxLinkLive() || nxLinkRead(nxGlinkState)!=NxComplete || nxPortDiagnostic ||
+        nxPortPending || nxPortUnsent || nxPortView.error || nxPanView.state==NxPan::Failed ||
+        nxPanView.waiting || nxPanView.notices!=nxPanView.confirmed ||
+        nxBatteryReading.phase!=nx_battery::Sample::Complete) return false;
+    if (dequeue && (!gGlink.version_agreed || gGlink.broken || nxSmp2pPaused ||
+                    (gSlave & (kReady | kFatal))!=kReady)) return false;
+    const auto gate=nxLinkRead(nxUcsiState);
+    if (!nxPortView.generation)
+        return nxPortView.phase==nx_ucsi::View::Idle && (gate==NxAvailable || (dequeue && gate==NxWaiting));
+    // A timeout or a withdrawn transaction must not authorize more
+    // traffic via a different interface. A stale role is never used.
+    return gate==NxComplete && nxPortView.generation==nxExpectedPort &&
+           (nxPortView.phase==nx_ucsi::View::Ready || nxPortView.phase==nx_ucsi::View::Expired);
+}
+// Port 0 notifications are a separate, opt-in PMIC owner. A completed
+// UCSI generation establishes a working transport, never an enduring
+// role. Each accepted event still invalidates the old connection.
+static bool nxStagedPanReady(bool dequeue) {
+    return nxLinkRead(nxUcsiState)==NxComplete && nxExpectedPort &&
+           nxPortView.generation==nxExpectedPort && nxAltReading.listening &&
+           nxPanView.state==NxPan::Off && nxBatteryReading.publishable() &&
+           nxStagedPmicReady(dequeue);
+}
+// Worker only, under nxBatteryLock, before handing any request to
+// Session::connector. The old carrier has already been withdrawn by
+// the receive callback. Restore only the previous completed transaction
+// number. No role survives, and no manual request can pass the ACK debt.
+static bool nxStagedYieldToPan(const NxPan::View &pan) {
+    if (nxPortPending!=1 || nxPortDiagnostic || nxLinkRead(nxUcsiState)!=NxActive ||
+        nxLinkRead(nxGlinkState)!=NxComplete || !nxLinkLive() || !gGlink.version_agreed ||
+        gGlink.broken || nxSmp2pPaused || (gSlave & (kReady | kFatal))!=kReady ||
+        !nxExpectedPort || !nxPortView.generation || nxPortView.generation!=nxExpectedPort-1 ||
+        nxPortView.error || (nxPortView.phase!=nx_ucsi::View::Ready &&
+                             nxPortView.phase!=nx_ucsi::View::Expired) ||
+        nxPanView.state!=NxPan::Listening || pan.state!=NxPan::Listening ||
+        pan.error || pan.notices<=nxPanView.notices || pan.notices<=pan.confirmed) return false;
+    nxPortView.phase=nx_ucsi::View::Expired;
+    nxPortView.status=0;
+    nxExpectedPort=nxPortView.generation;
+    nxLinkSet(nxUcsiState,NxComplete);
+    return true;
 }
 static void nxStagedProgress(uint64_t now) {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
@@ -119,7 +167,8 @@ extern "C" int nx_glink_start(int request) {
 }
 extern "C" int nx_ucsi_start(int request) {
     if (!request) return int(nxLinkRead(nxUcsiState));
-    if (request != 1) return -EINVAL;
+    const bool notify = request == int(nx_ucsi::Query::notifyRequest);
+    if (request != 1 && !notify) return -EINVAL;
     if (!nxLinkLive()) return -ENOTSUP;
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -EAGAIN;
@@ -131,13 +180,16 @@ extern "C" int nx_ucsi_start(int request) {
     else if (state == NxActive) rc = -EBUSY;
     else if (nxLinkRead(nxGlinkState) != NxComplete ||
              (state != NxAvailable && state != NxComplete) || !nxCanReadPort(now)) rc = -EAGAIN;
+    else if (notify && (state != NxAvailable || nxPortDiagnostic || nxPortView.generation ||
+                        nxPortView.phase != nx_ucsi::View::Idle || nxPortView.version ||
+                        nxPortView.error || !nxPortWindow(now))) rc = -ENOTSUP;
     else {
         // Matching the next generation prevents reuse of a prior status
         // when a queued command is withdrawn before it goes on the wire.
         nxExpectedPort = nxPortView.generation + 1;
         nxPortRequestedAt = now;
         nxPortUnsent = false;
-        nxPortPending = true;
+        nxPortPending = unsigned(request);
         nxLinkSet(nxUcsiState, NxActive);
     }
     IOLockUnlock(lock);

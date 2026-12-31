@@ -23,7 +23,7 @@ struct Route {
     bool consistent() const {
         if (!event || !generation || (!usb3() && mode!=Mode::Dp4)) return false;
         const unsigned power=(status>>16)&7, peer=status>>29;
-        if (!nx_ucsi::View::sameAttachment(status) || !power || power>5 ||
+        if (!nx_ucsi::View::stableForRouting(status) || !power || power>5 ||
             bool(status&(1u<<20))!=source) return false;
         if (lanes() && (!(status&(1u<<22)) || power!=3 || (peer!=2 && peer!=4))) return false;
         if (!(status&(1u<<21))) return lanes() && data==Data::None;
@@ -41,7 +41,7 @@ struct Route {
         if (!a.fresh(now) || pending || a.orientation>1 || !a.mux || a.mux>3 ||
             pan.state!=Pan::Listening || pan.waiting || pan.error!=Pan::None ||
             !pan.notices || pan.notices!=pan.confirmed || !p.fresh(now) ||
-            !p.generation || p.error || !p.sameAttachment() || p.sampled<a.received ||
+            !p.generation || p.error || !nx_ucsi::View::stableForRouting(p.status) || p.sampled<=a.received ||
             (p.version!=0x110 && p.version!=0x120)) return {};
         const uint32_t s=p.status;
         const bool usb=s&(1u<<21), source=s&(1u<<20);

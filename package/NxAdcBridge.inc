@@ -2,6 +2,7 @@
 // Included once in WifiProbe.cpp next to the existing shared EE0 accessors.
 // ThermalProbe supplies the board and awake checks. Only the requested
 // observation runs. This path never programs a peripheral.
+#include "NxUsbSharedRails.h"
 template<class Sample>
 static int nx_monitor_call(bool (*awake)(void),Sample sample) {
     if (!awake) return -EINVAL;
@@ -62,6 +63,34 @@ extern "C" int nx_supply_observe(char *text,unsigned size,bool (*awake)(void)) {
         return nx_scpq::supply(arb,read,ready);
     });
 }
+static int nx_shared_rails_observe(char *text,unsigned size,bool (*awake)(void)) {
+    if (!text || size<2 || !awake) return -EINVAL;
+    text[0]=0;
+    using Rails=nx_usb::SharedRails;
+    Rails rails{};
+    const int rc=nx_monitor_call(awake,[&](const br_arbiter &arb,auto read,auto ready) {
+        nx_usb::ObserverGuard guard;
+        if (!guard.ready() || !ready()) return -EBUSY;
+        bool lost=false;
+        rails=nx_usb::readSharedRails(arb,[&](int apid,unsigned reg,uint8_t *v) {
+            if (lost || !ready()) { lost=true; return 2; }
+            const int status=read(apid,uint8_t(reg),v);
+            if (!ready()) lost=true;
+            return status ? status : (lost ? 2 : 0);
+        });
+        if (rails.state==Rails::TimedOut) guard.poison();
+        return lost || !ready() ? -EBUSY : 0;
+    });
+    if (rc) return rc;
+    const auto &l=rails.l15b, &s=rails.s6g;
+    const int n=snprintf(text,size,
+        "rails=preclaim st=%d page=%03x l15b=%04x/%02x/%02x/%u/%u s6g=%04x/%02x/%02x/%u/%u applied=0",
+        int(rails.state),rails.page,l.kind,l.status,l.enable,l.requested,l.applied,
+        s.kind,s.status,s.enable,s.requested,s.applied);
+    if (n<=0 || unsigned(n)>=size) {text[0]=0; return -EOVERFLOW;}
+    return n;
+}
+
 // This one-shot check never feeds nxInputCache or publishes an AC change.
 extern "C" int nx_scpq_before_claim(char *text,unsigned size,bool (*awake)(void)) {
     return nx_monitor_observe(text,size,awake,[](const br_arbiter &arb,auto read,auto ready) {

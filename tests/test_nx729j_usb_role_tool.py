@@ -13,10 +13,21 @@ READY = "ucsi=ready gen=6 version=0120 status=402b004d age_ms=1"
 PORT = "typec st=2 attached=yes cc=cc1 power=sink vbus=present data=host ucsi=1/402b004d"
 QUERY = "-w kern.nxucsi_query=1"
 STAGED = "-w kern.nxucsi_start=1"
+NOTIFY = "-w kern.nxucsi_start=5"
 IDLE = "ucsi=idle gen=5 version=0000 err=0 window_ms=4000"
 NEW = READY + " window_ms=3000"
+INITIAL = IDLE.replace("gen=5", "gen=0")
+FRESH = NEW.replace("gen=6", "gen=1")
+FAILED = "ucsi=failed gen=1 version=0110 err=2 window_ms=900"
+TRACE = (" step=18 elapsed_ms=4000 cci=10000000 get_rx=1 ack_rx=1 reads=20 notify=2"
+         " bell_type=00000002 bell_cci=20000000")
 CURRENT = PORT + " in11=0 cc_match=1"
 PROBE = "-w kern.nxprobe=2"
+PATH_READY = NEW.replace("402b004d", "402b0000")
+PATH_PORT = (CURRENT.replace("402b004d", "402b0000") +
+             " ucsi_gen=6 model=5147 kind=02ae misc=a9 sm=39 sink=02 src=00")
+PATH_OK = " path=pd-host gate=ok usb2=1 usb3=1"
+PATH_BLOCKED = " path=blocked gate=pan-ack usb2=0 usb3=0"
 
 
 @unittest.skipUnless(SHELL, "requires POSIX sh")
@@ -66,7 +77,7 @@ fake_sysctl() {
                     esac ;;
             esac ;;
         '-n kern.nxucsi_query'|'-n kern.nxprobe') [ "$deny" != "$2" ] || return 1; echo 0 ;;
-        '-w kern.nxucsi_start=1') echo "$*" >&2; stage=first; [ "$deny" != staged ] ;;
+        '-w kern.nxucsi_start=1'|'-w kern.nxucsi_start=5') echo "$*" >&2; stage=first; [ "$deny" != staged ] ;;
         '-w kern.nxucsi_query=1') echo "$*" >&2; stage=first; [ "$deny" != query ] ;;
         '-w kern.nxprobe=2') echo "$*" >&2; stage=after; [ "$deny" != probe ] ;;
         *) echo unexpected >&2; exit 94 ;;
@@ -92,11 +103,17 @@ fake_sysctl() {
         case.update(changes)
         return self.run_tool("staged-sample", **case)
 
+    def notify(self, **changes):
+        case = dict(initial=INITIAL, next_window=INITIAL, first=FRESH, second=FRESH, third=FRESH,
+                    after=FRESH, port=CURRENT + " ucsi_gen=1")
+        case.update(changes)
+        return self.run_tool("staged-notify", **case)
+
     def test_default_cache_and_explicit_allowed_commands(self):
         subprocess.run([SHELL, "-n"], input=SOURCE, text=True, check=True)
         writes = [line.split("sysctl ", 1)[1].split(" >", 1)[0] for line in SOURCE.splitlines()
                   if "sysctl -w" in line]
-        self.assertEqual(writes, [STAGED, QUERY, PROBE])
+        self.assertEqual(writes, [NOTIFY, STAGED, QUERY, PROBE])
         for args in ((), ("status",)):
             p, writes = self.run_tool(*args, initial="absent", uid_answer="501")
             self.assertEqual((p.returncode, writes), (0, []))
@@ -105,9 +122,89 @@ fake_sysctl() {
             self.assertIn("cached kern.nxalt alt=offline", p.stdout)
             self.assertIn("cached kern.nxpan pan=offline", p.stdout)
             self.assertIn("cached kern.nxdpsw DPSW st=partial aux_latch=isolated applied=0", p.stdout)
-        for args in (("sample", "again"), ("",), ("start",)):
+        for args in (("sample", "again"), ("",), ("start",), ("staged-notify", "again"), ("notify",)):
             p, writes = self.run_tool(*args)
             self.assertEqual((p.returncode, writes), (2, []))
+
+    def test_notify_requires_first_idle_nondiagnostic_window(self):
+        for case in (dict(), dict(deny="kern.nxucsi_query"), dict(initial=INITIAL.replace("4000", "499")),
+                     dict(port=CURRENT+" ucsi_gen=1 unused=UNVERIFIED"),
+                     dict(recheck=INITIAL.replace("4000", "500")),
+                     dict(first_gate="2", first=INITIAL.replace("idle", "pending")),
+                     dict(first_gate="2", first=INITIAL.replace("idle", "running").replace("gen=0", "gen=1"))):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes), (0, [NOTIFY, PROBE]), p.stderr)
+                self.assertIn("typec attached=yes cc=cc1 power=sink vbus=present data=host", p.stdout)
+                self.assertNotIn("UNVERIFIED", p.stdout)
+                self.assertIn("Snapshots agree on UCSI gen=1 status=402b004d", p.stdout)
+        # Identical prerequisites never implicitly opt the older mode in.
+        p, writes = self.staged(initial=INITIAL, first=FRESH, after=FRESH)
+        self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+
+    def test_notify_refuses_wrong_session_even_if_it_changes_during_preflight(self):
+        bad = [dict(uid_answer="501"), dict(platform_name="Linux"), dict(deny="kern.nxprobe"),
+               dict(adsp="1"), dict(glink="2"), dict(recheck=INITIAL.replace("4000", "499")),
+               dict(initial=INITIAL.replace("4000", "0"), next_window=INITIAL.replace("idle", "expired"))]
+        bad += [dict(before_gate=g) for g in ("0", "2", "3", "4", "01", "1\n1")]
+        for report in (IDLE, FRESH.replace("gen=1", "gen=0"), INITIAL.replace("0000", "0110"),
+                       INITIAL.replace("idle", "expired"), INITIAL.replace("idle", "pending"),
+                       INITIAL.replace("4000", "750") + " diagnostic=1", INITIAL.replace("err=0", "err=1")):
+            bad.extend([dict(initial=report), dict(recheck=report)])
+        for case in bad:
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [], ""), p.stderr)
+
+    def test_notify_never_retries_or_falls_back(self):
+        pending = INITIAL.replace("idle", "pending")
+        for case in (dict(deny="staged"), dict(first_gate="1"), dict(first_gate="4", first=pending),
+                     dict(first_gate="2", first=pending, last_gate="1"),
+                     dict(first_gate="2", first=pending, last_gate="2", second=pending, third=pending),
+                     dict(first_gate="3", first=pending), dict(first=NEW),
+                     dict(first=FRESH.replace("3000", "990")+" diagnostic=1")):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+        for case in (dict(after_gate="4"), dict(after=NEW), dict(port=CURRENT+" ucsi_gen=2"),
+                     dict(port=CURRENT+"\nUNVERIFIED"), dict(after=FRESH+" UNVERIFIED")):
+            with self.subTest(case=case):
+                p, writes = self.notify(**case)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY, PROBE], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+
+    def test_staged_failure_is_validated_with_or_without_trace(self):
+        # The report can be published just before or after the staged gate.
+        for suffix, gate in (("", "4"), (TRACE, "2"), (TRACE, "4"), (TRACE.replace("step=18", "step=0"), "4"),
+                             (TRACE.replace("step=18", "step=11").replace("4000", "4294967295"), "4")):
+            with self.subTest(suffix=suffix, gate=gate):
+                p, writes = self.notify(first_gate=gate, first=FAILED+suffix)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+                self.assertIn("gen=1 version=0110 err=2 (timeout)" + suffix, p.stderr)
+                self.assertIn("No retry sent", p.stderr)
+        p, writes = self.staged(first_gate="2", first=IDLE.replace("idle", "pending"), last_gate="4",
+                                second=FAILED.replace("gen=1", "gen=6")+TRACE.replace("step=18", "step=6"))
+        self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED], ""), p.stderr)
+        self.assertIn("err=2 (timeout) step=6", p.stderr)
+        p, writes = self.staged(initial=INITIAL.replace("4000","800")+" diagnostic=1", first_gate="4",
+                                first=FAILED+TRACE+" diagnostic=1")
+        self.assertEqual((p.returncode, writes), (1, [STAGED]), p.stderr)
+        self.assertIn("err=2 (timeout)"+TRACE, p.stderr)
+
+    def test_staged_rejects_malformed_failure_without_echo(self):
+        valid = FAILED+TRACE
+        bad = [valid+" UNVERIFIED", valid+"\nUNVERIFIED", valid+" step=18", valid.rsplit(" ", 1)[0]]
+        bad += [valid.replace(a, b) for a,b in (("err=2", "err=0"), ("err=2", "err=8"), ("gen=1", "gen=2"),
+                ("step=18", "step=19"), ("step=18", "step=01"), ("4000", "4294967296"),
+                ("cci=10000000", "cci=UNVERIFIED"), ("get_rx=1","get_rx=2"), ("ack_rx=1", "ack_rx=01"),
+                ("reads=20", "reads=-1"), ("notify=2", "notify=4294967296"),
+                ("bell_type=00000002", "bell_type=0"), ("bell_cci=20000000", "bell_cci=aaaaaaaaa"))]
+        for report in bad:
+            with self.subTest(report=report):
+                p, writes = self.notify(first_gate="4", first=report)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [NOTIFY], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+                self.assertNotIn("err=", p.stderr)
 
     def test_staged_first_and_later_samples(self):
         pending = IDLE.replace("idle", "pending")
@@ -137,6 +234,65 @@ fake_sysctl() {
                                     first=sample, after=sample, port=port + f" in11={pin} cc_match=1")
             self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
             self.assertIn(f"Snapshots agree on UCSI gen={previous+1}", p.stdout)
+
+    def test_path_candidates_and_older_kernel(self):
+        source = PATH_PORT.replace("power=sink", "power=source").replace(
+            "misc=a9", "misc=69").replace("sink=02 src=00", "sink=00 src=28")
+        for word, port, path in (
+                ("402b0000", CURRENT.replace("402b004d", "402b0000"), ""),
+                ("402b0000", PATH_PORT, PATH_OK),
+                ("402b0000", PATH_PORT, PATH_BLOCKED),
+                ("402b0004", PATH_PORT, PATH_BLOCKED.replace("pan-ack", "changed")),
+                ("406b0000", PATH_PORT, PATH_OK.replace("usb3=1", "usb3=0")),
+                ("802b0000", PATH_PORT.replace("cc1", "cc2").replace("in11=0", "in11=1").replace(
+                    "misc=a9", "misc=ab").replace("sm=39", "sm=19"), PATH_OK),
+                ("202d0000", PATH_PORT.replace("data=host", "data=device"), PATH_OK.replace("pd-host", "device")),
+                ("203b0000", source.replace("data=host", "data=device"), PATH_OK.replace("pd-host", "device")),
+                ("40390000", source, PATH_OK.replace("pd-host", "source-host"))):
+            ready = PATH_READY.replace("402b0000", word)
+            with self.subTest(word=word, path=path):
+                p, writes = self.staged(first=ready, after=ready, port=port.replace("402b0000", word)+path)
+                self.assertEqual((p.returncode, writes), (0, [STAGED, PROBE]), p.stderr)
+                self.assertIn("enumeration remains unverified", p.stdout)
+                if path:
+                    self.assertIn(path+"\n", p.stdout)
+                    self.assertIn("protocol candidates only", p.stdout)
+                else:
+                    self.assertNotIn("path=", p.stdout)
+
+    def test_path_rejects_bad_tuple_without_echo_or_retry(self):
+        for path in (PATH_OK[:-1], PATH_OK[:-7], " path", " gate=ok", " usb2=1", " usb3=1",
+                     PATH_OK+" usb2=1", PATH_OK.replace("pd-host","source-host"),
+                     PATH_OK.replace("pd-host","device"), PATH_OK.replace("pd-host","UNVERIFIED"),
+                     PATH_OK.replace("usb2=1","usb2=0"), PATH_OK.replace("usb3=1","usb3=0"),
+                     PATH_OK.replace("usb3=1","usb3=01"), PATH_OK.replace("gate=ok","gate=pan"),
+                     PATH_BLOCKED.replace("pan-ack","UNVERIFIED"), PATH_BLOCKED.replace("pan-ack","ok"),
+                     PATH_BLOCKED.replace("usb2=0","usb2=1"), PATH_BLOCKED.replace("usb3=0","usb3=1")):
+            with self.subTest(path=path):
+                p, writes = self.staged(first=PATH_READY, after=PATH_READY, port=PATH_PORT+path)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+                self.assertNotIn("UNVERIFIED", p.stderr)
+
+    def test_path_rejects_mixed_generations_or_contact(self):
+        for old, new in ((" ucsi_gen=6",""), ("ucsi_gen=6","ucsi_gen=5"), ("model=5147","model=05147"),
+                         ("kind=02ae","kind=02af"), ("misc=a9","misc=ab"), ("misc=a9","misc=69"),
+                         ("misc=a9","misc=ad"), ("misc=a9","misc=zz"), ("sm=39","sm=00"),
+                         ("sm=39","sm=c0"), ("src=00","src=04"), ("sink=02","sink=06"),
+                         (" src=00",""), ("sink=02","sink=02 sink=02"), ("402b0000","402b1000"),
+                         ("402b0000","402b004d")):
+            ready = PATH_READY.replace(old, new)
+            with self.subTest(old=old, new=new):
+                p, writes = self.staged(first=ready, after=ready, port=PATH_PORT.replace(old,new)+PATH_OK)
+                self.assertEqual((p.returncode, writes, p.stdout), (1, [STAGED, PROBE], ""), p.stderr)
+
+    def test_path_unstaged_requires_fresh_bracketing_reports(self):
+        for after, rc in ((PATH_READY,0), (PATH_READY.replace("age_ms=1","age_ms=0"),1),
+                          (PATH_READY.replace("0120","0110"),1), (PATH_READY.replace("age_ms=1","age_ms=4000"),1),
+                          (PATH_READY.replace(" age_ms=1",""),1)):
+            with self.subTest(after=after):
+                p, writes = self.run_tool("sample", first=PATH_READY, after=after, port=PATH_PORT+PATH_OK)
+                self.assertEqual((p.returncode, writes), (rc, [QUERY, PROBE]), p.stderr)
+                self.assertEqual(PATH_OK in p.stdout, rc==0)
 
     def test_staged_gates_and_window_fail_before_write(self):
         bad = [dict(initial="ucsi=idle gen=5"), dict(uid_answer="501"), dict(platform_name="Linux"),

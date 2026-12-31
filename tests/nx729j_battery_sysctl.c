@@ -508,6 +508,31 @@ static void test_adsp(void) {
     assert(ipcc.requests == requests && ipcc.queries == queries && command.starts == starts);
 }
 
+static int ucsi_gate, ucsi_calls;
+static int start_ucsi(int action) {
+    if (!action) return ucsi_gate;
+    assert(action==5 && !uid && ucsi_gate==1);
+    ++ucsi_calls;
+    ucsi_gate=2;
+    return 0;
+}
+static void test_ucsi_notify(void) {
+    nx_ucsi_start=start_ucsi;
+    int value=5;
+    struct sysctl_req write={.newptr=&value,.newlen=sizeof value};
+    uid=501;
+    ucsi_gate=1;
+    assert(run(&nxucsi_start,&write)==EPERM && !ucsi_calls);
+    uid=0;
+    for (ucsi_gate=0;ucsi_gate<=4;++ucsi_gate) {
+        if (ucsi_gate!=1) assert(run(&nxucsi_start,&write)==EBUSY && !ucsi_calls);
+    }
+    ucsi_gate=1;
+    assert(run(&nxglink_start,&write)==EINVAL && !ucsi_calls);
+    assert(!run(&nxucsi_start,&write) && ucsi_calls==1);
+    assert(run(&nxucsi_start,&write)==EBUSY && ucsi_calls==1);
+}
+
 int main(void) {
     test_start();
     test_ipcc();
@@ -515,6 +540,7 @@ int main(void) {
     test_spi();
     test_stages();
     test_adsp();
+    test_ucsi_notify();
     test_publish();
     test_previous();
     return 0;

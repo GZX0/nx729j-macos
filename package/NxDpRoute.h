@@ -58,14 +58,14 @@ struct Target {
         if (a.svid!=0xff01 || a.orientation>1 || a.irq>1 || a.hpd>1 || (a.irq && !a.hpd) ||
             !((a.mux==2 && (a.pin==3 || a.pin==5)) || (a.mux==3 && (a.pin==4 || a.pin==6))))
             return {Path::Unknown,"assignment"};
-        if (pending || !port.fresh(now) || !port.generation || port.error || port.sampled<a.received ||
+        if (pending || !port.fresh(now) || !port.generation || port.error || port.sampled<=a.received ||
             (port.version!=0x110 && port.version!=0x120)) return {Path::Unknown,"ucsi"};
         // UCSI 1.x GET_CONNECTOR_STATUS. An Alt Mode only adapter need
         // not also advertise a USB peripheral. A powered hub may be a
         // power source and a data UFP, so don't require a power direction.
         const uint32_t s=port.status;
         const unsigned peer=s>>29;
-        if (!port.sameAttachment() || !(s & (1u<<22)) ||
+        if (!nx_ucsi::View::stableForRouting(s) || !(s & (1u<<22)) ||
             ((s>>16)&7u)!=3 || (peer!=2 && peer!=4)) return {Path::Unknown,"partner"};
         return {a.orientation ? Path::Reverse : Path::Normal,a.hpd ? "hpd" : "hpd-low",
                 a.events,port.generation,uint8_t(a.mux==2 ? 4 : 2),bool(a.hpd),bool(a.irq)};

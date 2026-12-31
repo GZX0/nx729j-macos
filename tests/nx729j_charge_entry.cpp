@@ -106,6 +106,16 @@ int main() {
         return rc;
     };
     nxInputCache.value=4001;
+    grant=false;
+    assert(nx_usb_rails_status(line,sizeof line)==-EBUSY && !opened && !bus.calls);
+    grant=true;
+    assert(nx_usb_rails_status(line,sizeof line)>0 && !maps && !bus.calls);
+    assert(strstr(line,"rails=preclaim st=-") && strstr(line," applied=0") && nxInputCache.value==4001);
+    opened=0;
+    assert(nx_usb_rails_status(line,8)==-EOVERFLOW && !line[0] && !maps);
+    profile=0;
+    assert(nx_usb_rails_status(line,sizeof line)==-ENOTSUP && !line[0]);
+    profile=1;
     assert(sample()>0 && strstr(line,"SCPQ st=2") && bus.calls==total && grants==1);
     assert(sample(8)==-EOVERFLOW && bus.calls==total);
     for (unsigned i=0;i<5;++i) {

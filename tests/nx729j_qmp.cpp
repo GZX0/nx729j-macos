@@ -51,6 +51,9 @@ void routes() {
     assert(d.get(4100).usb3() && !d.get(4101).usb3() && !d.get(102,true).usb3());
     assert(!strcmp(d.get().name(),"usb3-dp2") && !strcmp(d.get().role(),"host"));
     d.p.sampled=99; assert(!d.get().usb3());
+    d.p.sampled=100; assert(!d.get().usb3());
+    d=Dock{}; d.p.status|=1u<<2; assert(!d.get().usb3());
+    d=Dock{}; d.p.status|=1u<<12; assert(!d.get().usb3());
     d=Dock{}; d.pan.waiting=true; assert(!d.get().usb3());
     d=Dock{}; d.pan.confirmed=1; assert(!d.get().usb3());
     d=Dock{}; d.a.problem=nx_alt::Sample::Orientation; assert(!d.get().usb3());

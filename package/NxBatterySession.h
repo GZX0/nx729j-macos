@@ -124,17 +124,23 @@ struct Session {
         if (power) probe.power.queuedExpired(power);
     }
     nx_alt::Subscription::View panView() const { return probe.pan.view; }
-    nx_alt::Subscription::View notifications(QcomGlink &link, bool requested) {
+    nx_alt::Subscription::View notifications(QcomGlink &link, bool requested, uint64_t queuedAt) {
         const uint64_t now = clockMs ? clockMs() : 0;
         if (!timed() || !clockMs || !pd.ready(now) || !probe.connected() || link.broken) {
             probe.pan.disconnect();
             return panView();
         }
-        if (requested && !sensors.running() && !burst.view.running() && windowValid(link, now) &&
+        if (requested && now>=queuedAt && now-queuedAt<1000 &&
+            !sensors.running() && !burst.view.running() && windowValid(link, now) &&
             !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
             sample.serviceAge(now) < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
             probe.pan.start(now);
         probe.servicePan(link, now);
+        // Backpressure on PAN_EN means nothing entered the FIFO. Do not
+        // carry an unsent enable into a later cable or battery round.
+        // Once accepted, the enable receipt and all PAN_ACKs must drain.
+        if (probe.pan.view.state==nx_alt::Subscription::Enabling && !probe.pan.view.waiting)
+            probe.pan={};
         return panView();
     }
     PowerSensors::View power(QcomGlink &link,unsigned requested) {
@@ -172,11 +178,17 @@ struct Session {
     }
     // Called only on the ADSP worker, after poll(true). A GET and its
     // confirmation must fit strictly before the next battery refresh.
-    nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt) {
+    nx_ucsi::View connector(QcomGlink &link, bool requested, uint64_t queuedAt,
+                            bool enableNotifications=false, bool *lateBeforeStart=nullptr) {
         using namespace nx_ucsi;
+        if (lateBeforeStart) *lateBeforeStart=false;
         auto &c = probe.connector;
         const uint64_t now = clockMs ? clockMs() : 0;
         const bool alone = connectorOnly();
+        if (enableNotifications && (alone || !requested)) {
+            c.stop(nx_ucsi::Query::Link);
+            return c.view;
+        }
         if (alone && !checkConnectorLink(link, now)) return {};
         const bool changed = alone && probe.takeDiagnosticChange();
         if (!alone && (requested || c.running()) && (!sensorLink(link, now) || !router->hello_received)) {
@@ -192,9 +204,15 @@ struct Session {
         // after dropping the sysctl lock. Do not arm a late request.
         if (requested && (changed || now < queuedAt || now-queuedAt >= 1000 ||
                           (!alone && sample.serviceAge(now) >= Sample::refreshMs - nx_ucsi::Query::budgetMs))) {
-            if (!c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
+            if (!changed && now>=queuedAt && now-queuedAt>=1000 && !c.running() &&
+                c.view.phase!=View::Failed && lateBeforeStart) {
+                // This generation never started. Keep the prior version
+                // and generation for reporting, never its data role.
+                c.invalidate();
+                *lateBeforeStart=true;
+            } else if (!c.expireUnsent()) c.stop(nx_ucsi::Query::Link);
         } else if (requested && (sensors.running() || burst.view.running() || probe.input.running() ||
-                                 probe.power.running() || !c.start(now))) c.stop(nx_ucsi::Query::Link);
+                                 probe.power.running() || !c.start(now,enableNotifications))) c.stop(nx_ucsi::Query::Link);
         probe.serviceConnector(link, now);
         if (c.view.phase == View::Offline) c.view.phase = View::Idle;
         return c.view;

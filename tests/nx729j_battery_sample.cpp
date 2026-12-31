@@ -1993,10 +1993,10 @@ static void missedWindow() {
 static void test() {
     Integration s(2);
     fixture=&s;
-    char report[128]{};
+    char report[512]{};
     auto check=[&](const char *prefix) {
         int n=nx_ucsi_text(report,sizeof report);
-        assert(n>0 && !strncmp(report,prefix,strlen(prefix)) && !guard.held);
+        assert(n>0 && size_t(n)<sizeof report && !strncmp(report,prefix,strlen(prefix)) && !guard.held);
     };
     check("ucsi=offline gen=0");
     assert(nx_ucsi_submit()==-ENOTSUP);
@@ -2057,6 +2057,7 @@ static void test() {
     tick+=50; pump(); expect(7,0);
     response(64,0x20000000);
     check("ucsi=ready gen=1 version=0110 status=402b0000 age_ms=300");
+    assert(!strstr(report," step="));
     assert(nx_ucsi_connection(&generation,&status) && generation==1 && status==0x402b0000);
     uint8_t notice[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff};
     notice[12]=1; // Ignore an unrelated port, including its detach.
@@ -2081,9 +2082,34 @@ static void test() {
     pump(); expect(8,0);
     tick+=nx_ucsi::Query::budgetMs;
     pump();
-    check("ucsi=failed gen=2");
+    const auto timeout="ucsi=failed gen=2 version=0000 err=2 window_ms=1000 "
+                       "step=2 elapsed_ms=4000 cci=00000000 get_rx=0 ack_rx=0 reads=0 notify=0 "
+                       "bell_type=00000000 bell_cci=00000000";
+    check(timeout);
+    assert(!strcmp(report,timeout) && !nx_ucsi_connection(&generation,&status) && !generation && !status);
     response(64,0);
+    check(timeout);
     assert(nx_ucsi_submit()==-EIO && s.gets==12 && s.connectorPackets==8);
+    // Use the full-width counters and the optional diagnostic suffix in
+    // the production-sized sysctl buffer. This remains a cached read.
+    const auto savedPort=nxPortView;
+    const auto savedPhase=nxBatteryReading.phase;
+    const auto savedAt=nxPortVerifiedAt;
+    nxPortDiagnostic=true;
+    nxPortVerifiedAt=tick;
+    nxBatteryReading.phase=Sample::Stopped;
+    nxPortView.generation=UINT32_MAX;
+    nxPortView.version=0x120;
+    nxPortView.trace={10,UINT32_MAX,UINT32_MAX,1,1,UINT32_MAX,UINT32_MAX,UINT32_MAX,UINT32_MAX};
+    const auto full="ucsi=failed gen=4294967295 version=0120 err=2 window_ms=1000 "
+                    "step=10 elapsed_ms=4294967295 cci=ffffffff get_rx=1 ack_rx=1 "
+                    "reads=4294967295 notify=4294967295 bell_type=ffffffff bell_cci=ffffffff diagnostic=1";
+    check(full);
+    assert(!strcmp(report,full) && s.connectorPackets==8);
+    nxPortDiagnostic=false;
+    nxPortVerifiedAt=savedAt;
+    nxBatteryReading.phase=savedPhase;
+    nxPortView=savedPort;
     tick=2*Sample::refreshMs;
     s.pump();
     assert(s.gets==13 && !s.apps.broken && !s.remote.broken && !guard.held);
