@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Explicit, short USB2 trial on a powered monitor with its own hub.
+# Explicit USB2 HID trial or independent DPTX0 AUX read on a powered monitor.
+# The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
 # Never called by the passive observer, battery service or an HPD callback.
@@ -10,13 +11,15 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|refresh-pan' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|refresh-pan|check-aux|probe-aux' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
+aux=0
 refresh=0
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
+    check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
     test-pin-c|keep-pin-c) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
     test-usb2|keep-usb2) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
     *) usage ;;
@@ -162,6 +165,45 @@ if [ "$refresh" = 1 ]; then
     done
 fi
 
+# Cached local result only. Check the exact response for this generation.
+# No EDID bytes, serial numbers or sink strings are printed or saved.
+aux_result() {
+    left=32
+    while :; do
+        row=$(read_one kern.nxaux) || return 1
+        case "$row" in
+            aux=busy|"aux=running gen=$1") ;;
+            *)
+                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" '
+                NF!=28 || $1!="aux=" stage || $2!="gen=" g || $3!="input=" i ||
+                $6!="rail=2" || $7!="page=000" || $8!="reg=00000000" || $9!="value=00000000" ||
+                $10!~/^cold=[01]$/ || $11!~/^parked=[01]$/ ||
+                $12!="reverse=" (side=="cc2"?1:0) || $13!~/^hw=1[0-9a-f]+$/ || length($13)!=11 ||
+                $20!="err=0" {exit 1}
+                stage=="checked" {
+                    if ($4!="step=dp-check" || $5!="stage=5" || $14!="writes=0" ||
+                        $15!="restored=0" || $16!="frames=0" || $17!="ok=0" || $18!="defer=0" ||
+                        $19!="stat=00000000" || $21!="edid=0" || $22!="lanes=0" ||
+                        $23!="rate=0" || $24!="modes=0" || $25!="width=0" || $26!="height=0" ||
+                        $27!="hz=0" || $28!="converter=0") exit 1
+                    print; next
+                }
+                $4!="step=dp-aux" || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
+                $15!="restored=1" || $16!~/^frames=[1-9][0-9]*$/ || $17!~/^ok=[1-9][0-9]*$/ ||
+                $18!~/^defer=[0-9]+$/ || substr($16,8)+0!=substr($17,4)+substr($18,7) ||
+                $19!="stat=00000008" || $21!~/^edid=(128|256|384|512)$/ ||
+                $22!~/^lanes=[124]$/ || $23!~/^rate=(162|270|540|810)000$/ ||
+                $24!~/^modes=[1-9][0-9]*$/ || $25!~/^width=[1-9][0-9]*$/ ||
+                $26!~/^height=[1-9][0-9]*$/ || $27!~/^hz=[1-9][0-9]*$/ ||
+                $28!~/^converter=[01]$/ {exit 1}
+                {print}' || { printf '%s\n' "$row" >&2; return 1; }
+                return 0 ;;
+        esac
+        [ "$left" -gt 0 ] || return 1
+        left=$((left-1)); /bin/sleep 0.10
+    done
+}
+
 tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
 side=${tag%% *}
 first=$(measure) || stop 'First PD and USB input pair rejected.'
@@ -169,6 +211,19 @@ set -- $first
 g=$1; p=$2; pd=$3
 [ "$(signal "$g")" = "$tag" ] || stop 'Display changed before preflight.'
 /usr/sbin/sysctl -w "kern.$preflight=$g" >/dev/null || stop 'Preflight rejected.'
+if [ "$aux" != 0 ]; then
+    checked=$(aux_result "$g" "$p" checked) || stop 'DPTX0 preflight did not pass.'
+    printf '%s\n' "$checked"
+    [ "$aux" = probe-aux ] || exit 0
+    second=$(measure) || stop 'Second display pair rejected.'
+    set -- $second
+    [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
+        [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxaux)" = "$checked" ] ||
+        stop 'Display changed after preflight.'
+    /usr/sbin/sysctl -w "kern.nxaux_probe=$1" >/dev/null || stop 'AUX request rejected.'
+    aux_result "$1" "$2" read || stop 'AUX read did not complete. Do not repeat.'
+    exit 0
+fi
 left=15
 while :; do
     checked=$(read_one kern.nxhost_audit) || stop 'Invalid preflight response.'

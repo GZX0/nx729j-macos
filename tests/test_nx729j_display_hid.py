@@ -22,6 +22,18 @@ fake_sysctl() {
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$*" in
+        "-w kern.nxaux_check=9") echo aux-check >> calls ;;
+        "-w kern.nxaux_probe=10") echo aux-read >> calls; : > started ;;
+        "-n kern.nxaux")
+            common="rail=2 page=000 reg=00000000 value=00000000 cold=1 parked=1 reverse=0 hw=10020000"
+            if [ -f started ]; then
+                restore=1
+                if [ "$fault" = dirty ]; then restore=0; fi
+                echo "aux=read gen=10 input=5 step=dp-aux stage=12 $common writes=1518 restored=$restore frames=66 ok=66 defer=0 stat=00000008 err=0 edid=256 lanes=4 rate=810000 modes=2 width=1920 height=1080 hz=60 converter=0"
+            elif [ "$fault" = blocked ]; then echo "aux=blocked gen=9 input=4"
+            else
+                echo "aux=checked gen=9 input=4 step=dp-check stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
+            fi ;;
         "-n kern.nxpan_refresh_info")
             if [ -f refreshed ]; then
                 serial=6
@@ -35,6 +47,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxaux_check kern.nxaux_probe kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdpair_check kern.nxdpair_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
             x=5
@@ -118,7 +131,17 @@ class DisplayHid(unittest.TestCase):
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
-                self.assertIn("alt=dp-hpd-low" if arg=="refresh-pan" else "inputs=2",p.stdout)
+                expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920"}
+                self.assertIn(expects.get(arg,"inputs=2"),p.stdout)
+
+    def test_aux(self):
+        self.simulate("ok",0,"measure aux-check",arg="check-aux")
+        self.simulate("blocked",1,"measure aux-check",arg="probe-aux")
+        self.simulate("ok",0,"measure aux-check measure aux-read",arg="probe-aux")
+        self.simulate("dirty",1,"measure aux-check measure aux-read",arg="probe-aux")
+        for fault in ("voltage","contract","stale","changed"):
+            self.simulate(fault,1,"measure aux-check measure",arg="probe-aux")
+        self.simulate("expired",1,"",arg="probe-aux")
 
     def test_refresh(self):
         self.simulate("ok",0,"measure measure refresh",arg="refresh-pan")

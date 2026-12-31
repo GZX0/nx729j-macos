@@ -96,13 +96,16 @@ struct IOMemoryMap {
     unsigned getLength() { return length; }
     void release() { assert(owned && !M::locked && !M::writes); owned=false; ++closed; }
 };
-static uint32_t regions[14][0x8000/4];
+#include "nx729j_aux_board.h"
+static model::Board *displayModel;
+static bool displayWriting;
+static uint32_t regions[17][0x8000/4];
 static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
-    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000};
+    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000,0xf158000,0xaf08000,0xae90000};
 static constexpr unsigned sizes[]={0x4000,0x8000,0x8000,0x4000,0x4000,0x4000,0x4000,
-                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000,0x4000};
+                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000};
 static uint32_t &word(unsigned pa) {
-    for (unsigned i=0;i<14;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
+    for (unsigned i=0;i<17;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
     assert(false); return regions[0][0];
 }
 struct IODeviceMemory {
@@ -116,16 +119,16 @@ struct IODeviceMemory {
             assert(nx_host_submit(generation)==(highVoltage?-EAGAIN:-EBUSY) &&
                    reports(passive?"host=busy":"host=running"));
         }
-        for (unsigned i=0;i<14;++i) if (base==bases[i]) {
+        for (unsigned i=0;i<17;++i) if (base==bases[i]) {
             assert(n==sizes[i]); dev.index=i; return &dev;
         }
         assert(false); return nullptr;
     }
     IOMemoryMap *map(unsigned mode) {
-        static IOMemoryMap pages[14];
+        static IOMemoryMap pages[17];
         assert(!passive || (index!=4 && index!=9 && index!=12));
-        const bool ro=passive ? index!=2 : index==0 || index==1 || index==3 || index==5 || index==6 || index==8 || index==13;
-        assert(index!=13 || superFixture);
+        const bool ro=passive ? index!=2 && !(displayWriting && index>=13) : index==0 || index==1 || index==3 || index==5 || index==6 || index==8 || index==13;
+        assert(index<13 || (index==13 && superFixture) || displayModel);
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
         pages[index]={regions[index],sizes[index],true};
@@ -144,7 +147,7 @@ static void railCmd(volatile uint32_t *channel,uint32_t cmd) {
     const auto apid=offset/(BR_OBS_APID_STRIDE/4);
     const uint8_t reg=(cmd>>4)&255;
     const unsigned width=(cmd&7)+1;
-    assert(apid>=3 && apid<(superFixture?9:8) && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
+    assert(apid>=3 && apid<((superFixture || displayModel)?9:8) && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
     assert((reg==4 && width==2) || (reg==0x40 && width==4) ||
            ((reg==8 || reg==0x46) && width==1));
     uint32_t value=0;
@@ -179,6 +182,7 @@ static int repeater(volatile uint32_t *window,int id,uint8_t addr,uint8_t v) {
 }
 static void barrier() {
     ++fences;
+    if (displayModel) {assert(displayWriting && !M::locked && !M::writes);return;}
     assert(!M::locked && M::writes==16 && !unplug);
     if ((word(0xa60c110)&0x3800)==0x1000) word(0xa60c118)=0x7e800001;
 }
@@ -437,6 +441,66 @@ static void superSpeed(const char *mode) {
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
     assert(!revoked && !pending);
 }
+static void monitorProbe(const char *arg) {
+    const bool reverse=!strcmp(arg,"aux-reverse");
+    const bool warm=!strcmp(arg,"aux-warm");
+    generation=8;
+    passive=idleDock=hpd=screenFixture=screenMode=true;
+    negotiated=0x406b0000;
+    bytes[1][0xa]=0x19;
+    if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
+    model::Board b(reverse,!warm);
+    if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
+    displayModel=&b;
+    for (unsigned i=0;i<b.size;++i) word(b.regs[i].addr)=b.regs[i].value;
+    if (!strcmp(arg,"aux-rail")) bytes[8][0x40]=bytes[8][0x42]=128;
+    if (!strcmp(arg,"aux-nack")) b.wire.fault=AuxWire::Nack;
+    if (!strcmp(arg,"aux-missing")) b.word(0xf15a004)=0;
+    auto result=[](const char *what) {
+        assert(nx_aux_text(line,sizeof line)>0 && strstr(line,what));
+    };
+    result("aux=idle");
+    assert(!nx_aux_text(nullptr,sizeof line) && !nx_aux_text(line,0));
+    assert(nx_aux_submit(generation)==-EAGAIN);
+    assert(!nx_aux_check_submit(generation) && pending && nx_screen_audit_submit(generation)==-EBUSY);
+    result("aux=running");
+    run();
+    assert(!M::locks && !M::writes && !fences && !b.writes && mapped==closed);
+    assert(nx_aux_submit(generation)<0 && !pending);
+    ++generation; ++pairId; epoch+=100;
+    if (!strcmp(arg,"aux-rail") || !strcmp(arg,"aux-missing")) {
+        result("aux=blocked");
+        result(!strcmp(arg,"aux-rail")?"page=5c3":"reg=0f15a004");
+        assert(nx_aux_submit(generation)<0 && !pending);
+        return;
+    }
+    result("aux=checked");result("writes=0");
+    assert(nx_screen_hid_submit(generation)<0 && !pending);
+    if (!strcmp(arg,"aux-event")) changePan=true;
+    if (!strcmp(arg,"aux-contract")) changeContract=true;
+    if (!strcmp(arg,"aux-old")) epoch+=4000;
+    if (changePan || changeContract || epoch>=9000) {
+        assert(nx_aux_submit(generation)<0 && !pending && !fences);
+        return;
+    }
+    displayWriting=true; reenter=true;
+    assert(!nx_aux_submit(generation) && nx_host_submit(generation)==-EBUSY);
+    if (!strcmp(arg,"aux-drop")) hpd=false;
+    run();
+    assert(!writes && !M::writes && !M::locks && mapped==closed && !pending);
+    if (!hpd) {result("aux=blocked"); assert(!fences);}
+    else if (b.wire.fault==AuxWire::Nack) {result("aux=blocked");result("restored=1");result("edid=0");}
+    else {
+        result("aux=read");
+        result("restored=1");result("edid=256");result("width=1920 height=1080 hz=60");
+        assert(b.wire.commands==66 && b.writes && fences==b.writes);
+        assert(!nx_aux_text(line,32) && !line[0]);
+    }
+    assert(reports("host=idle") && !M::writes);
+    ++generation; ++pairId; hpd=true;
+    assert(nx_aux_check_submit(generation)<0 && !pending);
+}
+
 int main(int argc,char **argv) {
     assert(argc==2);
     setup();
@@ -447,6 +511,7 @@ int main(int argc,char **argv) {
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (!strncmp(argv[1],"aux-",4)) {monitorProbe(argv[1]);return 0;}
     if (!strncmp(argv[1],"ss-",3)) { superSpeed(argv[1]);return 0; }
     if (!strncmp(argv[1],"hid-",4)) {
         assert(nx_hid_diag_text(line,sizeof line)==8 && !strcmp(line,"hid=idle"));

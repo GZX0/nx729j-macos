@@ -25,6 +25,13 @@ class HostStart(unittest.TestCase):
         # even when the written value is unchanged (e.g. a zero doorbell).
         self.assertEqual(source.count('*p=word;'), 1)
         source = source.replace('*p=word;', '*p=word; if (host) xhcWrite(pa,word);')
+        # Run the new AUX worker through the same real aperture and ownership checks.
+        # Only the MMIO side effects and return values belong to the sink model.
+        self.assertEqual(source.count("if (auto *p=displayRegister(pa)) {"), 1)
+        source=source.replace("if (auto *p=displayRegister(pa)) {",
+             "if (auto *p=displayRegister(pa)) { if (displayModel) return displayModel->fetch(pa,v);")
+        self.assertEqual(source.count("*p=value;"),1)
+        source=source.replace("*p=value;", "*p=value; if (displayModel && !displayModel->put(pa,value)) return false;")
         hub = (ROOT / "tests/nx729j_usb_hub.cpp").read_text(encoding="utf-8")
         bus_end = hub.index("\n};", hub.index("struct Bus : WireIo {")) + 3
         controller = hub[hub.index("enum Fault {"):bus_end] + "\n"
@@ -51,6 +58,8 @@ class HostStart(unittest.TestCase):
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",
                          "ss-refuse", "ss-5", "ss-10", "ss-reverse", "ss-drop", "ss-mismatch",
                          "ss-descriptor", "ss-speed", "ss-cap",
+                         "aux-cold", "aux-warm", "aux-reverse", "aux-drop", "aux-nack",
+                         "aux-rail", "aux-old", "aux-missing", "aux-contract", "aux-event",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):
                     subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)

@@ -119,7 +119,7 @@ struct Switch {
     // Optional first use for the phone's inherited *inputs*. An existing
     // output lease is insufficient. ownsIsolation() must separately hold
     // exclusive board authority for both direction changes, stable switch
-    // power, no other pad users and idle DP/AUX. No live owner yet. Never
+    // power, no other pad users and idle lanes with no AUX packets. Never
     // call from the read-only diagnostic. A low EN_N could be a firmware
     // connection or external drive. Do not disturb it, even with a lease.
     template<class Bus, class Current>

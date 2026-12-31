@@ -43,7 +43,7 @@ using IOByteCount = uint64_t;
 using vm_offset_t = uintptr_t;
 enum { kIODirectionInOut=3, kIOMemoryPhysicallyContiguous=16, kIOMemoryMapperNone=32,
        kIOReturnSuccess=0, PAGE_SIZE=16384, PAGE_SHIFT=14 };
-void bzero(void *, size_t);
+extern "C" void bzero(void *, size_t);
 """,
     "IOKit/IOBufferMemoryDescriptor.h": """
 struct IOBufferMemoryDescriptor {

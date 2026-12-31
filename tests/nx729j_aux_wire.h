@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#pragma once
+#include <assert.h>
+#include "NxDpAux.h"
+struct AuxWire {
+    enum Fault { Ok, Timeout, Lost, Index, Nack, Defer, Repeat, Busy, Truncated, Drop, Refused,
+                 Changed, WrongCount, Checksum, InvalidCaps, Fifo, Mask, Side, Cable, DeferredBoth };
+    Fault fault=Ok;
+    unsigned calls=0, stopAt=0, queued=0, rxPos=0, left=0, irqs=0, status=0, go=0, elapsed=0;
+    unsigned n=0, caps=0, reads=0, writes=0, addr=0, clear=0, segment=0, commands=0;
+    unsigned attempt=0;
+    bool extended=false;
+    uint8_t tx[5]{}, rx[16]{}, image[512]{};
+    static void checksum(uint8_t *v) {
+        v[127]=0;
+        for (unsigned i=0;i<127;++i) v[127]=uint8_t(v[127]-v[i]);
+    }
+    AuxWire() {
+        memset(image+1,255,6);
+        image[18]=1;image[19]=4;image[20]=0x82;image[126]=1;
+        const uint8_t cta[]={2,3,17,0,0x44,97,95,16,4,0x67,3,12,0,16,0,0,33};
+        memcpy(image+128,cta,sizeof cta);
+        checksum(image);checksum(image+128);
+    }
+    bool attached() {
+        ++calls;
+        return (!stopAt || calls<stopAt) && !(fault==Lost && commands==3);
+    }
+    void delayUs(unsigned us) {elapsed+=us;}
+    void submit(unsigned flags) {
+        assert(!go && !status && queued>=4 && clear==3);
+        ++commands; clear=0;
+        go=flags;
+        const unsigned a=(unsigned(tx[0]&15)<<16)|(unsigned(tx[1])<<8)|tx[2];
+        const bool reading=(tx[0]&0x10)!=0;
+        n=tx[3]+1;
+        assert(n<=16 && queued==(reading?4u:5u));
+        memset(rx,0,sizeof rx);
+        if (flags==0x200) {
+            assert(reading);
+            if (a==0 || a==0x2200) {
+                assert(n==15 && (!a || extended));
+                ++caps;
+                rx[0]=0x14;rx[1]=30;rx[2]=0xc4;rx[3]=0x80;
+                if (extended && !a) rx[14]=128;
+                if (fault==InvalidCaps) rx[2]=0x83;
+                if (fault==Changed && caps>=2) rx[1]=20;
+            } else assert(false);
+        } else if (flags==0xb00) {
+            assert(!reading && n==1 && (a==0x30 || a==0x50));
+            if (a==0x30) {assert(tx[4]==1);segment=1;}
+            else {assert(!(tx[4]&15));addr=tx[4];}
+            ++writes;
+        } else {
+            assert(flags==0x300 && reading && n==16 && a==0x50 && writes>reads);
+            // Model a sink which resets the segment pointer with STOP.
+            memcpy(rx,image+segment*256+addr,16); ++reads; segment=0;
+            if (fault==Checksum && reads==1) rx[4]^=1;
+            if (fault==Side && reads==17) rx[6]^=4;
+        }
+        queued=0;
+        status=SHENG_DP_INTR_AUX_DONE;
+        if (commands==1) switch (fault) {
+            case Timeout: status=0;break;
+            case Nack: status|=SHENG_DP_INTR_NACK_DEFER;break;
+            case WrongCount: status|=SHENG_DP_INTR_WRONG_CNT;break;
+            case Refused: status=SHENG_DP_INTR_I2C_DEFER;break;
+            default: break;
+        }
+        if (flags==0x300 && (fault==Repeat || (fault==Defer && reads==2) || fault==DeferredBoth)) {
+            status=SHENG_DP_INTR_I2C_DEFER;
+            if (fault==DeferredBoth) status|=SHENG_DP_INTR_AUX_DONE;
+            addr=0;
+        }
+    }
+    bool load(unsigned pa,unsigned &v) {
+        using namespace nx_dp_aux;
+        if (!attached()) return false;
+        switch (pa) {
+            case irq: v=fault==Mask ? SHENG_DP_INTR_AUX_DONE<<2 : status;return true;
+            case trans: v=fault==Busy ? 0x200 : go;return true;
+            case aux+0xbc: v=0; return true;
+            case fifo:
+                if (fault==Fifo) return false;
+                if (!rxPos++) {v=0;return true;}
+                assert(rxPos-2<n);
+                v=(unsigned(rx[rxPos-2])<<8)|((rxPos-2)<<16);
+                if (fault==Index && rxPos==2) v|=1<<16;
+                if (fault==Truncated && rxPos==n+1) return false;
+                return true;
+            default: assert(false);return false;
+        }
+    }
+    bool store(unsigned pa,unsigned value) {
+        using namespace nx_dp_aux;
+        if (!attached()) return false;
+        switch (pa) {
+            case irq: assert(value==(status<<1)); status=0; ++irqs; return true;
+            case fifo:
+                if (value==0x80000001u) {rxPos=0;return true;}
+                assert(queued<5 && (value&~0xff00u)==(queued?0u:0x80000000u));
+                tx[queued++]=uint8_t(value>>8); return true;
+            case trans:
+                if (value) submit(value);
+                else go=0;
+                return true;
+            case aux+0x4c:
+                assert(clear<3 && value==(clear==0?31u:clear==1?159u:0u)); ++clear;
+                return fault!=Drop;
+            default: assert(false);return false;
+        }
+    }
+};
