@@ -41,6 +41,7 @@ struct HubGrant {
 struct InputTrace {
     unsigned portsc=0,code=0,ports=0,powered=0,connected=0,enabled=0,changed=0;
     unsigned controllerMa=0,budgetMa=0,powerGoodMs=0;
+    unsigned secondary=0,behind=0,wheels=0;
 };
 struct Report {
     Result result=Result::Refused;
@@ -547,6 +548,8 @@ class Probe {
         r.trace.enabled=snapshot.enabled; r.trace.changed=snapshot.changed;
         r.trace.code=tx.completion();
         r.trace.portsc=tx.portStatus();
+        r.trace.secondary=session.secondaryPorts(); r.trace.behind=session.secondaryInputs();
+        r.trace.wheels=session.wheels();
         r.keyboardReports=session.keyboardReports();
         r.mouseReports=session.mouseReports();
         r.inputError=unsigned(session.failure());

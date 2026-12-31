@@ -97,12 +97,12 @@ struct Child {
     }
 };
 struct Sink {
-    bool open[8][3]{};
+    bool open[32][3]{};
     uint8_t key[8]{},mouse[3]{};
     unsigned failAttach=0,calls=0,reports=0,closed=0;
     bool failed=false;
     bool attach(uint64_t generation,unsigned id,unsigned proto) {
-        assert(generation==123 && id>0 && id<8 && (proto==1 || proto==2) && !open[id][proto]);
+        assert(generation==123 && id>0 && id<32 && id!=16 && (proto==1 || proto==2) && !open[id][proto]);
         if (++calls==failAttach) return false;
         open[id][proto]=true;return true;
     }

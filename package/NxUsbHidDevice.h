@@ -195,7 +195,8 @@ struct Entry {
 static Entry children[LastPort][2];
 static IOService *provider;
 static Entry *lookup(uint64_t gen,unsigned port,unsigned protocol) {
-    return gen && port && port<=LastPort && (protocol==Keyboard || protocol==Mouse || protocol==Wheel)
+    // 1..15 belong to the dock. 17..31 are the secondary hub sockets.
+    return gen && port && port!=16 && port<=LastPort && (protocol==Keyboard || protocol==Mouse || protocol==Wheel)
         ? &children[port-1][protocol==Keyboard?0:1] : nullptr;
 }
 } // namespace nx_usb_hid

@@ -828,10 +828,14 @@ extern "C" int nx_hid_diag_text(char *out,size_t n) {
     if (s==Queued || s==Running) return snprintf(out,n,"hid=busy");
     if (!r.hid) return snprintf(out,n,"hid=idle");
     const auto &t=r.trace;
-    return snprintf(out,n,"hid=done gen=%u elapsed_ms=%u portsc=%08x completion=%u ports=%u "
+    const int size=snprintf(out,n,"hid=done gen=%u elapsed_ms=%u portsc=%08x completion=%u ports=%u "
         "powered=%08x connected=%08x enabled=%08x changed=%08x hub_ma=%u config_ma=%u power_good_ms=%u",
         r.generation,r.elapsed,t.portsc,t.code,t.ports,t.powered,t.connected,t.enabled,t.changed,
         t.controllerMa,t.budgetMa,t.powerGoodMs);
+    if (size<0 || size_t(size)>=n || !(t.secondary || t.behind || t.wheels)) return size;
+    const int extra=snprintf(out+size,n-size_t(size)," sub_ports=%u sub_inputs=%u wheels=%u",
+        t.secondary,t.behind,t.wheels);
+    return extra<0?extra:size+extra;
 }
 extern "C" int nx_dpair_check_submit(unsigned gen) { return nxHostQueue(gen,true,true,2); }
 extern "C" int nx_dpair_submit(unsigned gen) { return nxHostQueue(gen,false,true,2); }

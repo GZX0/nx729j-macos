@@ -46,8 +46,29 @@ struct Model {
     Caps caps{};
     Ring command{};
     Slot slot[6]{};
-    unsigned inserted[8]{},changes[8]{};
-    Child device[8]{};
+    unsigned inserted[24]{},changes[24]{};
+    Child device[24]{};
+    // 1..7 are first tier sockets, 9..23 are behind the extra hub.
+    unsigned bridge=0,downPorts=0,downSelected=0,downSupply=1,downFlags=0,downMa=30;
+    unsigned downGood=5,downTt=24,parkedHubs=0,markedDown=0,bridgeSlot=0;
+    bool shortHub=false,badChildAddress=false,badTranslator=false;
+    unsigned torn[6]{},ntorn=0;
+    void secondHub(unsigned at,unsigned count,bool multi=false) {
+        assert(at && at<=nports && count && count<=15);
+        bridge=at;downPorts=count;downSelected=0;
+        inserted[at]=0x101;changes[at]=1;
+        auto &d=device[at];d={};d.speed=High;d.mps=64;
+        const uint8_t cfg[]={
+            9,2,uint8_t(multi?41:25),0,1,4,0,0xc0,15,
+            9,4,0,0,1,9,0,1,0,7,5,0x83,3,2,0,12,
+            9,4,0,1,1,9,0,2,0,7,5,0x83,3,2,0,12
+        };
+        memcpy(d.cfg,cfg,sizeof cfg);
+        for (unsigned j=1;j<=count;++j) {
+            inserted[8+j]=0x100;
+            changes[8+j]=0;
+        }
+    }
     unsigned nports=2,produced=0,consumed=0,delay=0,writes=0,fences=0,interrupts=0;
     unsigned closes=0,configs=0,resets=0,markedHub=0,evaluates=0,assigned=0,ma=0;
     unsigned limit=500,deviceStatus=1,selection=1,hubStatus=0,erdpFence=0,ttBits=8;
@@ -87,7 +108,7 @@ struct Model {
         return true;
     }
     void attach(unsigned id,unsigned protocol,unsigned speed=Low) {
-        assert(id>0 && id<=nports);
+        assert((id>0 && id<=nports) || (id>8 && id<=8+downPorts));
         inserted[id]=0x101;changes[id]=1;
         device[id]={};device[id].init(protocol,speed);
     }
@@ -128,6 +149,11 @@ struct Model {
             const unsigned dst=map(id),in=inCtx+stride;
             if (type==10) {
                 assert(id>1 && !mem.get(off));
+                if (s.port==bridge && bridge) {
+                    for (unsigned j=2;j<=5;++j) assert(!slot[j].enabled || slot[j].port<=8);
+                    bridgeSlot=downSelected=0;
+                }
+                if (ntorn<6) torn[ntorn++]=s.port;
                 if (s.port) device[s.port].slot=0;
                 s={};++closes;
             } else {
@@ -137,13 +163,19 @@ struct Model {
                 if (type==11) {
                     assert(!(ctrl&(1u<<9)) && adds==3 && id>1 && markedHub==1);
                     const unsigned route=mem.get(in)&0xfffff;
-                    assert(route && route<=nports && inserted[route]&2);
-                    auto &child=device[route];
+                    const bool nested=route>15;
+                    const unsigned local=nested?route>>4:route;
+                    if (nested) assert(bridge && (route&15)==bridge && markedDown && bridgeSlot &&
+                                      local<=downPorts && downSelected==4);
+                    else assert(route && route<=nports);
+                    const auto physical=nested?8+local:local;
+                    assert(inserted[physical]&2);
+                    auto &child=device[physical];
                     const unsigned rate=child.speed;
                     assert(((mem.get(in)>>20)&15)==rate && mem.get(in+4)==(1u<<16));
-                    if (rate!=High) assert((mem.get(in+8)&65535)==(1|(route<<8)));
+                    if (rate!=High) assert(mem.get(in+8)==((nested?bridgeSlot:1)|(local<<8)));
                     else assert(!mem.get(in+8));
-                    assert(!child.slot);child.slot=id;s.port=route;
+                    assert(!child.slot);child.slot=id;s.port=physical;
                     const unsigned ep0=in+stride;
                     assert((mem.get(ep0+4)>>16)==(rate==High?64u:8u));
                     assert((mem.get(ep0+4)&63)==38 && !mem.get(ep0+12));
@@ -151,6 +183,7 @@ struct Model {
                     s.ep0.init(dst+0x1000,32);
                     copy(dst,in);mem.put(dst+12,(2u<<27)|id);
                     copy(dst+stride,ep0);mem.put(dst+stride,1);++assigned;
+                    if (nested && badChildAddress) mem.put(dst+8,1|(local<<8));
                 } else if (type==13) {
                     assert(id>1 && adds==2);
                     const auto bytes=mem.get(in+stride+4)&0xffff0000;
@@ -165,6 +198,24 @@ struct Model {
                         assert((mem.get(in+4)>>24)==nports);
                         assert(((mem.get(in+8)>>16)&3)==ttBits/8-1);
                         ++markedHub;
+                    } else if (s.port==bridge && bridge) {
+                        assert((mem.get(in)&0xfffff)==bridge);
+                        if (adds==1) {
+                            assert(parkedHubs && downSelected && id==bridgeSlot);
+                            assert(mem.get(in)==((7u<<27)|(1u<<26)|(3u<<20)|bridge));
+                            assert(mem.get(in+4)==((1u<<16)|(downPorts<<24)));
+                            assert(mem.get(in+8)==((downTt/8-1)<<16));
+                            ++markedDown;
+                        } else {
+                            assert(adds==129 && !downSelected && !bridgeSlot);
+                            const auto ep=in+7*stride,actual=dst+7*stride;
+                            assert(mem.get(ep)==(11u<<16) && mem.get(ep+4)==((2u<<16)|62));
+                            assert(mem.get(ep+8)==(iova(dst+0x1200)|1));
+                            assert(mem.get(dst+0x1200+31*16)==iova(dst+0x1200));
+                            assert(mem.get(dst+0x1200+31*16+12)==((6u<<10)|3));
+                            copy(actual,ep);mem.put(actual,mem.get(actual)|1);
+                            bridgeSlot=id; ++parkedHubs;
+                        }
                     } else {
                         auto &child=device[s.port];
                         unsigned found=0;
@@ -186,12 +237,13 @@ struct Model {
                         assert(found && found==child.bootCount);++configs;
                     }
                     copy(dst,in);mem.put(dst+12,(3u<<27)|id);
+                    if (id==bridgeSlot && adds==1 && badTranslator) mem.put(dst+8,0);
                 }
             }
         }
         event(off,id,0);
     }
-    void portCommand(unsigned type,unsigned req,unsigned feature,unsigned id,unsigned len,unsigned out) {
+    void portCommand(unsigned type,unsigned req,unsigned feature,unsigned id,unsigned len,unsigned out,bool below=false) {
         if (type==0x80) {
             assert(!id && !feature && ((!req && len==2) || (req==8 && len==1)));
             mem.put(out,req?selection:deviceStatus);return;
@@ -200,7 +252,8 @@ struct Model {
             assert(!id && !req && !feature && len==4);
             mem.put(out,hubStatus);return;
         }
-        assert(id && id<=nports);
+        assert(id && id<=(below?downPorts:nports));
+        if (below) { assert(downSelected && markedDown);id+=8; }
         auto &status=inserted[id],&change=changes[id];
         if (type==0xa3) {
             assert(!req && !feature && len==4);
@@ -224,9 +277,26 @@ struct Model {
             assert(!index);
             uint8_t dev[]{18,1,0,2,0,0,0,uint8_t(d.mps),1,2,3,4,0,1,0,0,0,1};
             if (d.association) { dev[4]=0xef; dev[5]=2; dev[6]=1; }
+            if (bridge && slot[slotId].port==bridge) {dev[4]=9;dev[6]=d.cfg[2]==41?2:1;}
             if (value==0x100) assert(len==8 || len==18);
             else assert(value==0x200 && (len==9 || len==d.cfg[2]));
             memcpy(data+out,value==0x100?dev:d.cfg,len);
+        } else if (bridge && slot[slotId].port==bridge) {
+            if (type==0x80) {
+                assert(!value && !index && ((!req && len==2) || (req==8 && len==1)));
+                mem.put(out,req?downSelected:downSupply);
+            } else if (!type) {
+                assert(req==9 && value==4 && !index && !len && !downSelected && parkedHubs);
+                downSelected=value;
+            } else if (type==0xa0) {
+                assert(downSelected && !index);
+                if (!req) { assert(!value && len==4);mem.put(out,downFlags);return; }
+                assert(req==6 && value==0x2900 && (len==9 || (len==11 && downPorts>=8)));
+                const uint8_t h[]={uint8_t(downPorts<8?9:11),0x29,uint8_t(downPorts),
+                    uint8_t(9|((downTt/8-1)<<5)),0,uint8_t(downGood),uint8_t(downMa),0,0xff,0xff,0xff};
+                memcpy(data+out,h,len);
+                if (shortHub && len==11) ++data[out+5];
+            } else portCommand(type,req,value,index,len,out,true);
         } else if (type==0x81) {
             assert(req==6 && value==0x2200 && d.features);
             d.descriptor(index,len,data+out);
@@ -536,6 +606,78 @@ static void lateFaults() {
         assert(!f.s.keyboardReports() && !f.s.mouseReports());
     }
 }
+static void subordinate(unsigned stride,unsigned port,bool multi) {
+    Setup f(stride,4,11,15);
+    f.hw.attach(1,Keyboard,Low);
+    f.hw.secondHub(2,port,multi);
+    f.hw.attach(8+port,Mouse,Full);
+    assert(f.launch());
+    for (unsigned t=230;t<=600;t+=10) assert(f.s.poll(t));
+    assert(f.s.count()==2 && f.sink.open[1][Keyboard] && f.sink.open[16+port][Mouse]);
+    assert(f.hw.markedDown==1 && f.hw.bridgeSlot==3 && f.hw.assigned==3);
+    assert(f.s.secondaryPorts()==port && f.s.secondaryInputs()==1 && !f.s.wheels());
+    f.hw.report(8+port,0x82,3,1,6,7);
+    assert(f.s.poll(601) && f.sink.mouse[0]==1);
+    // Do not leak a stale frame after a second-tier change. A disconnect
+    // at the dock level closes the child before freeing its TT.
+    f.hw.report(8+port,0x82,3,1,6,7);
+    f.hw.unplug(8+port);
+    assert(f.s.poll(602) && f.s.count()==1 && !f.sink.mouse[0] && !f.sink.open[16+port][Mouse]);
+    f.hw.attach(8+port,Keyboard,Low);
+    for (unsigned t=610;t<=900;t+=10) assert(f.s.poll(t));
+    assert(f.s.count()==2 && f.sink.open[16+port][Keyboard] && f.s.secondaryInputs()==2);
+    f.hw.unplug(2);
+    assert(f.s.poll(1100) && f.s.count()==1 && !f.sink.open[16+port][Keyboard]);
+    assert(f.hw.closes==3 && !f.hw.bridgeSlot && f.hw.torn[1]==8+port && f.hw.torn[2]==2);
+    f.hw.secondHub(2,2);
+    f.hw.attach(9,Mouse,High);
+    for (unsigned t=1110;t<=1650;t+=10) assert(f.s.poll(t));
+    assert(f.s.count()==2 && f.hw.bridgeSlot==3 && f.sink.open[17][Mouse] && f.s.secondaryInputs()==3);
+    f.s.stop();
+    assert(!f.s.count() && f.hw.closes==6 && f.hw.torn[5]==2);
+    assert(f.tx.live(Model::generation) && !f.hw.ma);
+}
+static void badHubs() {
+    for (unsigned error=0;error<11;++error) {
+        Setup f;
+        f.hw.secondHub(1,8);
+        f.hw.attach(9,Keyboard,Low);
+        switch (error) {
+        case 0:f.hw.device[1].cfg[7]=0x80;break;
+        case 1:f.hw.device[1].cfg[8]=51;break;
+        case 2:f.hw.downSupply=0;break;
+        case 3:f.hw.shortHub=true;break;
+        case 4:f.hw.downMa=101;break;
+        case 5:f.hw.downFlags=2;break;
+        case 6:f.hw.badChildAddress=true;break;
+        case 7:f.hw.badTranslator=true;break;
+        case 8:f.hw.device[9].cfg[8]=51;break;
+        case 9:f.hw.changes[10]=8;break;
+        case 10:f.hw.limit=199;break;
+        }
+        bool ok=f.launch();
+        for (unsigned t=230;ok && t<=700;t+=10) ok=f.s.poll(t);
+        assert(!f.s.count() && !f.sink.calls && !f.sink.reports);
+        if (error<=2) assert(ok && !f.hw.parkedHubs && !f.hw.downSelected && f.hw.closes==1);
+        else assert(!ok);
+        f.s.stop();
+    }
+    for (unsigned error=0;error<4;++error) {
+        Setup f;
+        f.hw.secondHub(1,1);
+        f.hw.attach(9,Mouse,Full);
+        assert(f.launch());
+        for (unsigned t=230;t<=600;t+=10) assert(f.s.poll(t));
+        assert(f.s.count()==1);
+        f.hw.report(9,0x82,3,1,1,2);
+        if (error==0) f.hw.unplug(1);
+        if (error==1) f.hw.changes[1]=1;
+        if (error==2) f.hw.downSupply=0;
+        if (error==3) f.hw.downFlags=1;
+        assert(!f.s.poll(error<2?601:720));
+        assert(f.sink.reports==1 && !f.s.mouseReports() && !f.s.count() && !f.sink.mouse[0]);
+    }
+}
 static void reportBoundaries() {
     for (unsigned i=0;i<6;++i) {
         Setup f;
@@ -557,6 +699,7 @@ static void reportBoundaries() {
     }
 }
 int main() {
+    subordinate(32,1,false);subordinate(64,7,true);subordinate(64,15,false);badHubs();
     transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
     mixedReceiver(32);mixedReceiver(64);invalidReceiver();reportBoundaries();
     return 0;

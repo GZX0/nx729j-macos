@@ -14,7 +14,7 @@ extern "C" void nx_usb_hid_detach(uint64_t generation, unsigned port, unsigned p
 extern "C" void nx_usb_hid_revoke(uint64_t generation);
 
 namespace nx_usb_hid {
-enum : unsigned { Keyboard = 1, Mouse = 2, Wheel = 4, LastPort = 15 };
+enum : unsigned { Keyboard = 1, Mouse = 2, Wheel = 4, LastPort = 31 };
 
 // No IOService, report memory or DMA address crosses the worker boundary.
 // Revoke all children before releasing the hub session, also on errors.

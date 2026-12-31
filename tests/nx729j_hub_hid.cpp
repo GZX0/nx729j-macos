@@ -32,6 +32,8 @@ struct Bus {
         if (fault==Fault::StopDuringAddress) valid=false;
         return child[id].slot=id+1;
     }
+    bool branch(unsigned,const HubConfig &) { assert(false);return false; }
+    bool translator(unsigned,const HubDetails &) { assert(false);return false; }
     bool packet(unsigned slot,unsigned mps) {
         auto &d=child[slot-1];
         assert(valid && slot==d.slot && d.speed==Full && mps==16);

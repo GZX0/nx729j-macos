@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // USB2 xHC: transport for a single FS/LS boot HID device or one
-// HS single-TT hub and up to four HID children.
+// HS single-TT hub and four more slots shared by HID and one HS subhub.
 // No bus-master enable, port power, link mode, clock or DMA ownership here.
 // The owner keeps the same guarded window and bounds every access, including
 // the time spent polling for completions. A failed lease never resumes.
@@ -39,6 +39,8 @@ class Transport {
     uint64_t epoch=0;
     unsigned root=0,tt=0,ports=0,dequeue=0,phase=1,total=0;
     unsigned perPort, directSpeed=0;
+    unsigned forkSlot=0,forkRoute=0,forkPorts=0,forkBits=0,forkConfig=0;
+    bool forkSelected=false;
     bool selected=false;
     bool invalid=false, releasing=false;
     unsigned lastCode=0, lastPort=0;
@@ -69,7 +71,7 @@ class Transport {
     Child *find(unsigned slot) {
         if (directSpeed) return slot==1?devices:nullptr;
         if (slot<2 || slot>5 || !devices[slot-2].port) return nullptr;
-        return devices+slot-2;
+        return &devices[slot-2];
     }
     static bool same(const Endpoint &a,const Endpoint &b) {
         return a.address==b.address && a.protocol==b.protocol && a.packet==b.packet &&
@@ -163,18 +165,36 @@ class Transport {
         unsigned at=push(cmd,arg,0,0,(kind<<10)|(slot<<24)|(kind==9?caps.hsSlot<<16:0),true);
         return door(at,0,0) && wait(at,slot,enabled);
     }
+    static bool portRequest(unsigned numPorts,unsigned type,unsigned req,unsigned val,unsigned idx,unsigned bytes) {
+        if (!idx || idx>numPorts) return false;
+        if (type==0xa3) return req==0 && !val && bytes==4;
+        return type==0x23 && !bytes && ((req==3 && val==4) ||
+               (req==1 && (val==1 || val==16 || val==17 || val==20)));
+    }
     bool allowed(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned idx,unsigned bytes) {
         if (slot==1 && !directSpeed) {
             if (type==0) return releasing && req==9 && !val && !idx && !bytes;
             if (type==0x80) return !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1));
             if (type==0xa0) return req==0 && !val && !idx && bytes==4;
-            if (!idx || idx>ports) return false;
-            if (type==0xa3) return req==0 && !val && bytes==4;
-            return type==0x23 && !bytes && ((req==3 && val==4) ||
-                   (req==1 && (val==1 || val==16 || val==17 || val==20)));
+            return portRequest(ports,type,req,val,idx,bytes);
         }
         auto *child=find(slot);
         if (!child) return false;
+        if (forkSlot && slot==forkSlot) {
+            if (type==0x80) return !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1));
+            if (type==0 && !forkSelected && req==9 && val==forkConfig && !idx && !bytes) {
+                forkSelected=true;
+                return true;
+            }
+            if (!forkSelected) return false;
+            if (type==0xa0 && !idx) {
+                if (!req) return !val && bytes==4;
+                return !forkPorts && req==6 && val==0x2900 && (bytes==9 || bytes==11);
+            }
+            return portRequest(forkPorts,type,req,val,idx,bytes);
+        }
+        if (child->speed==High && !child->n && !directSpeed && child->port<=15 &&
+            type==0x80 && !val && !idx && ((!req && bytes==2) || (req==8 && bytes==1))) return true;
         if (type==0x80 && req==6 && !idx && !child->n)
             return (val==0x100 && (bytes==8 || bytes==18)) ||
                    (val==0x200 && bytes>=9 && bytes<=Device::maxBytes);
@@ -258,8 +278,12 @@ public:
         return healthy();
     }
     unsigned address(unsigned hubSlot,unsigned rootPort,unsigned port,unsigned speed,unsigned ttBits) {
-        if (directSpeed || !healthy() || hubSlot!=1 || rootPort!=root || !port || port>ports ||
-            ttBits!=tt || speed<1 || speed>3 || !bus.power(total+100)) {fail(); return 0;}
+        const bool below=forkSlot && hubSlot==forkSlot;
+        if (directSpeed || !healthy() || (!below && hubSlot!=1) || rootPort!=root || !port ||
+            port>(below?forkPorts:ports) || ttBits!=(below?forkBits:tt) ||
+            speed<1 || speed>3 || !bus.power(total+100) ||
+            (below && !ctx.branchConfigured())) {fail(); return 0;}
+        if (below) port=forkRoute|(port<<4);
         for(const auto &d:devices) if(d.port==port) {fail(); return 0;}
         unsigned slot=0;
         if(!command(9,0,&slot)) return 0;
@@ -268,9 +292,28 @@ public:
         d.port=port; d.speed=speed; d.ma=100; total+=100;
         clear(slotBase(slot),0x2000);
         d.ep0={slotBase(slot)+0x1000,32,0,1};
-        if (!ctx.address(slot,root,port,speed,tt) || !command(11,slot) ||
+        if (!ctx.address(slot,root,port,speed,ttBits) || !command(11,slot) ||
             !ctx.addressed(slot,root,port,speed)) {fail();return 0;}
         return slot;
+    }
+    bool branch(unsigned slot,const HubConfig &cfg) {
+        auto *d=find(slot);
+        // The device was reserved as one unit load during Address Device.
+        // The second tier must be externally powered and stay within that
+        // reservation. Downstream HID loads are still charged to the total.
+        if (!d || d->speed!=High || d->n || d->ma!=100 || d->port>15 ||
+            directSpeed || perPort!=500 || forkSlot || !healthy() ||
+            !ctx.prepareBranch(slot,d->port,cfg) || !command(12,slot) || !ctx.branchParked())
+            return fail();
+        forkSlot=slot; forkRoute=d->port; forkConfig=cfg.number;
+        return healthy();
+    }
+    bool translator(unsigned slot,const HubDetails &details) {
+        if (!forkSlot || slot!=forkSlot || !forkSelected || forkPorts || !healthy() ||
+            !ctx.markBranch(slot,details.ports,details.ttBits) || !command(12,slot) ||
+            !ctx.branchConfigured()) return fail();
+        forkPorts=details.ports; forkBits=details.ttBits;
+        return healthy();
     }
     bool packet(unsigned slot,unsigned mps) {
         Child *ch=find(slot);
@@ -282,7 +325,8 @@ public:
     }
     bool configure(unsigned slot,const Endpoint *eps,unsigned count,unsigned ma) {
         Child *d=find(slot);
-        if (!d || d->n || !eps || !count || count>2 || ma>perPort || !healthy()) return fail();
+        if (!d || d->n || !eps || !count || count>2 || ma>perPort || (d->port>15 && ma>100) ||
+            slot==forkSlot || !healthy()) return fail();
         unsigned budget=total-d->ma+(ma<100?100:ma);
         if (!bus.power(budget)) return fail();
         total=budget; d->ma=ma<100?100:ma;
@@ -328,9 +372,16 @@ public:
     }
     void close(unsigned slot) {
         auto *d=find(slot);
-        if (directSpeed || !d || !healthy() || !command(10,slot)) {fail();return;}
+        if (directSpeed || !d || !healthy()) {fail();return;}
+        if (slot==forkSlot) for (const auto &child:devices) if (child.port>15) {fail();return;}
+        if (!command(10,slot)) {fail();return;}
         bus.fence();
         mem.put(dcbaa+8*slot,0);mem.put(dcbaa+8*slot+4,0);
+        if (slot==forkSlot) {
+            if (!ctx.forgetBranch(slot)) {fail();return;}
+            forkSlot=forkRoute=forkPorts=forkConfig=forkBits=0;
+            forkSelected=false;
+        }
         total-=d->ma;
         clear(slotBase(slot),0x2000);
         *d={};

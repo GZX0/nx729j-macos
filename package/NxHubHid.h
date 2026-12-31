@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // USB 2.0 ch. 9 & 11, HID 1.11 ch. 7 and Appendix B. A direct
-// LS/FS root function or the first tier of an already configured HS hub.
+// LS/FS root function or a configured HS hub, optionally containing one
+// additional self-powered HS hub with its own transaction translator.
 // The existing address-only Probe is NOT a transport for this session.
 #pragma once
 #include "NxHubConfig.h"
@@ -109,7 +110,8 @@ enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Inpu
 // live(generation) must include that grant, not just a cached CC indication.
 // Each transfer must also enforce it in the transport. control() checks exact
 // IN lengths. address() reserves a fresh slot with EP0=8 (64 at HS) and
-// sets the root, one-hop route and TT. packet() evaluates an updated EP0.
+// sets the root, validated route and nearest TT. packet() updates EP0.
+// branch() parks a hub endpoint, translator() installs the checked TT.
 // configure() reserves the declared load and interrupt endpoints before
 // SET_CONFIGURATION. interrupt() never blocks: pending=0, failure<0, else
 // returns a completed report length. close() must retire pending transfers and
@@ -117,22 +119,46 @@ enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Inpu
 // No request here switches VBUS, a supply role or a hub's PORT_POWER.
 template<class Transport,class Sink>
 class Session {
-    enum class State { Empty, Debounce, Resetting, Recovery, Addressed, Online, Ignored };
-    static constexpr unsigned maxPorts=15, maxChildren=4;
-    struct Port {
-        State state=State::Empty;
-        unsigned slot=0,speed=0,attached=0;
-        uint64_t since=0;
+    enum class State : uint8_t { Empty, Debounce, Resetting, Recovery, Addressed, Online, Hub, Ignored };
+    static constexpr unsigned maxPorts=15, maxChildren=4, tier=16;
+    // Only addressed functions consume descriptor storage. Keep debounce
+    // timers for all sockets without allocating 30 copies of the context.
+    struct Node {
+        unsigned slot=0;
         Device device{};
         Pointer pointer{};
         unsigned format(const Endpoint &ep) const {
             return ep.protocol==Mouse && pointer.active()?unsigned(Wheel):ep.protocol;
         }
     };
+    struct Port {
+        uint64_t since=0;
+        Node *node=nullptr;
+        uint8_t slot=0,speed=0,attached=0;
+        State state=State::Empty;
+    };
+    struct Branch {
+        HubDetails hub{};
+        unsigned upstream=0,slot=0,config=0;
+        uint64_t since=0;
+    } fork{};
     Transport &bus;
     Sink &sink;
-    Port ports[maxPorts]{};
+    Node nodes[maxChildren]{};
+    Port ports[tier+maxPorts]{};
     HubDetails hub{};
+    unsigned forkSeen=0,forkInputs=0,extraMice=0;
+    static unsigned socket(unsigned id) { return id>tier?id-tier:id; }
+    unsigned through(unsigned id) const { return id>tier?fork.slot:parent; }
+    bool reserve(Port &p,unsigned slot) {
+        if (!slot || slot>255 || slot==parent || p.node) return fail(Failure::Slot);
+        for (const auto &n:nodes) if (n.slot==slot) return fail(Failure::Slot);
+        for (auto &n:nodes) if (!n.slot) {
+            n.slot=slot; p.slot=uint8_t(slot); p.node=&n;
+            return true;
+        }
+        return fail(Failure::Slot);
+    }
     uint64_t epoch=0,last=0,scan=0,checked=0;
     unsigned parent=0,root=0,resetting=0,total=0,children=0,selection=0;
     unsigned keyReports=0,pointerReports=0;
@@ -148,25 +174,26 @@ class Session {
         if (!live()) return false;
         return bus.control(slot,type,req,value,index,p,n) ? live() : fail(Failure::Transfer);
     }
-    bool health() {
+    bool health(unsigned id=1) {
         uint8_t s[4]{};
-        if (!tx(parent,0xa0,0,0,0,s,4)) return false;
+        if (!tx(through(id),0xa0,0,0,0,s,4)) return false;
         return !(s[0]|s[1]|s[2]|s[3]) || fail(Failure::Power);
     }
     // Standard device status and the actual configuration complement the
     // hub-class change latches. Never infer a live supply from the descriptor.
-    bool boundary() {
+    bool boundary(unsigned id=1) {
         uint8_t state[2]{},cfg=0;
-        if (!tx(parent,0x80,0,0,0,state,2)) return false;
-        if (state[1] || (state[0]&0xfc) || bool(state[0]&1)!=selfPowered) return fail(Failure::Power);
-        if (!tx(parent,0x80,8,0,0,&cfg,1)) return false;
-        return cfg==selection || fail(Failure::Hub);
+        if (!tx(through(id),0x80,0,0,0,state,2)) return false;
+        if (state[1] || (state[0]&0xfc) || bool(state[0]&1)!=(id>tier || selfPowered))
+            return fail(Failure::Power);
+        if (!tx(through(id),0x80,8,0,0,&cfg,1)) return false;
+        return cfg==(id>tier?fork.config:selection) || fail(Failure::Hub);
     }
     bool status(unsigned id,unsigned &bits,unsigned &change) {
         uint8_t s[4]{};
-        if (!tx(parent,0xa3,0,0,id,s,4)) return false;
+        if (!tx(through(id),0xa3,0,0,socket(id),s,4)) return false;
         bits=HubConfig::le16(s); change=HubConfig::le16(s+2);
-        auto state=hub.port(id,High,bits|(change<<16));
+        auto state=(id>tier?fork.hub:hub).port(socket(id),High,bits|(change<<16));
         if (state==HubDetails::State::Fault) return fail(Failure::Power);
         if (state!=HubDetails::State::Ok || (bits&0x1800) || (change&0x24)) return fail(Failure::Hub);
         return true;
@@ -175,18 +202,34 @@ class Session {
         return bits&0x200 ? Low : bits&0x400 ? High : Full;
     }
     static bool usable(unsigned bits) { return (bits&0x117)==0x103; }
-    void retire(unsigned id) {
+    void discard(unsigned id) {
         Port &p=ports[id-1];
         uint8_t up[8]{};
         for (unsigned j=0;j<p.attached;++j) {
-            unsigned proto=p.format(p.device.endpoints[j]);
+            unsigned proto=p.node->format(p.node->device.endpoints[j]);
             (void)sink.report(epoch,id,proto,up,proto==Keyboard?8u:proto==Wheel?4u:3u);
             sink.detach(epoch,id,proto);
             --total;
         }
         if (p.slot && !direct) { bus.close(p.slot); --children; }
+        if (p.node) *p.node={};
         p={};
         if (resetting==id) resetting=0;
+    }
+    void retire(unsigned id) {
+        if (id==fork.upstream) {
+            for (unsigned j=1;j<=fork.hub.ports;++j) discard(tier+j);
+            fork={};
+        }
+        discard(id);
+    }
+    bool feature(unsigned id,unsigned req,unsigned value) {
+        return tx(through(id),0x23,req,value,socket(id));
+    }
+    bool bridgeHeld() {
+        unsigned bits,change;
+        return (fork.slot && status(fork.upstream,bits,change) && !change && usable(bits) &&
+            speed(bits)==High) || fail(Failure::Hub);
     }
     bool isolate(unsigned id) {
         if (direct) return fail(Failure::Unsupported);
@@ -194,9 +237,47 @@ class Session {
         // device. Never clear power or change the hub's selected alternate.
         unsigned bits,change;
         if (!status(id,bits,change)) return false;
-        if (change || !usable(bits) || !tx(parent,0x23,1,1,id)) return fail(Failure::Hub);
+        if (change || !usable(bits) || !feature(id,1,1)) return fail(Failure::Hub);
         retire(id);
         ports[id-1].state=State::Ignored;
+        return true;
+    }
+    // Only a self-powered HS hub on an independently self-powered HS
+    // dock may become the second tier. Its alternate remains at zero.
+    // Do not enable a port switch or change the Type-C power policy.
+    bool addBranch(unsigned id,unsigned protocol,const uint8_t (&cfg)[9]) {
+        auto &p=ports[id-1];
+        const auto slot=p.slot;
+        if (direct || !selfPowered || fork.slot || id>maxPorts || p.speed!=High ||
+            (protocol!=1 && protocol!=2)) return isolate(id);
+        const auto n=HubConfig::size(cfg,High,protocol);
+        if (!n) return isolate(id);
+        if (!tx(slot,0x80,6,0x200,0,body,n)) return false;
+        HubConfig c;
+        if (!HubConfig::parse(cfg,body,n,High,protocol,c) || !c.selfPowered || c.maxMa>100)
+            return isolate(id);
+        uint8_t state[2]{},old=255;
+        if (!tx(slot,0x80,8,0,0,&old,1) || old || !tx(slot,0x80,0,0,0,state,2))
+            return fail(Failure::Transfer);
+        if (state[0]!=1 || state[1]) return isolate(id);
+        if (!live() || !bus.branch(slot,c) || !live()) return fail(Failure::Slot);
+        fork.slot=slot; fork.upstream=id; fork.config=c.number;
+        if (!bridgeHeld() || !tx(slot,0,9,c.number,0) || !boundary(tier+1)) return false;
+        uint8_t header[9]{};
+        if (!tx(slot,0xa0,6,0x2900,0,header,9)) return false;
+        const auto count=HubDetails::size(header,9,High);
+        if (count<9 || count>11 || header[2]>maxPorts) return fail(Failure::Hub);
+        if (count!=9) {
+            if (!tx(slot,0xa0,6,0x2900,0,body,count)) return false;
+            for (unsigned k=0;k<9;++k) if (body[k]!=header[k]) return fail(Failure::Hub);
+        }
+        if (!HubDetails::parse(count==9?header:body,count,High,c,fork.hub) ||
+            !fork.hub.ttBits || fork.hub.controllerMa>100) return fail(Failure::Hub);
+        if (!health(tier+1) || !bridgeHeld() || !live() ||
+            !bus.translator(slot,fork.hub) || !live()) return fail(Failure::Slot);
+        p.state=State::Hub;
+        fork.since=last;
+        forkSeen=fork.hub.ports;
         return true;
     }
     template<class Bind>
@@ -205,8 +286,10 @@ class Session {
         const auto slot=p.slot;
         uint8_t head[8]{},identity[18]{},config[9]{};
         if (!tx(slot,0x80,6,0x100,0,head,sizeof head)) return false;
+        const bool more=!direct && id<=maxPorts && !fork.slot && selfPowered && p.speed==High &&
+            head[4]==9 && head[5]<=1 && (head[6]==1 || head[6]==2);
         if (head[0]!=18 || head[1]!=1 || !Device::packet(p.speed,head[7]) ||
-            (head[4] && !(head[4]==0xef && head[5]==2 && head[6]==1))) return isolate(id);
+            (head[4] && !more && !(head[4]==0xef && head[5]==2 && head[6]==1))) return isolate(id);
         if (p.speed==Full && head[7]!=8 &&
             (!live() || !bus.packet(slot,head[7]) || !live())) return fail(Failure::Slot);
         if (!tx(slot,0x80,6,0x100,0,identity,sizeof identity)) return false;
@@ -220,12 +303,13 @@ class Session {
             if (!tx(slot,0x80,8,0,0,&old,1) || old) return fail(Failure::Transfer);
         }
         if (!tx(slot,0x80,6,0x200,0,config,sizeof config)) return false;
+        if (more) return addBranch(id,head[6],config);
         unsigned n=Device::bytes(config);
         if (!n) return isolate(id);
         if (!tx(slot,0x80,6,0x200,0,body,n)) return false;
-        auto &dev=p.device;
+        auto &dev=p.node->device;
         if (!Device::parse(config,body,n,p.speed,dev)) return isolate(id);
-        if (direct && dev.maxMa>100) return fail(Failure::Power);
+        if ((direct || id>tier) && dev.maxMa>100) return fail(Failure::Power);
         if (!live() || !bus.configure(slot,dev.endpoints,dev.count,dev.maxMa) || !live())
             return fail(Failure::Slot);
         if (!tx(slot,0,9,dev.number,0)) return false;
@@ -237,17 +321,19 @@ class Session {
             if (ep.protocol==Mouse && Pointer::candidate(ep.reportBytes,ep.packet)) {
                 static_assert(Pointer::maxBytes<=Device::maxBytes,"bounded descriptor scratch");
                 if (!tx(slot,0x81,6,0x2200,ep.interface,body,ep.reportBytes)) return false;
-                useReport=p.pointer.parse(body,ep.reportBytes,ep.packet);
+                useReport=p.node->pointer.parse(body,ep.reportBytes,ep.packet);
             }
             if (!tx(slot,0x21,0x0b,unsigned(useReport),ep.interface)) return false;
         }
         if (!direct) {
             unsigned bits,change;
-            if (!health() || !status(id,bits,change)) return false;
+            if ((id>tier && !bridgeHeld()) || !health(id) || !status(id,bits,change)) return false;
             if (!usable(bits) || change || speed(bits)!=p.speed) return fail(Failure::Hub);
         } else selection=selected;
         for (unsigned j=0;j<dev.count;++j) {
-            if (!live() || !sink.attach(epoch,id,p.format(dev.endpoints[j]))) return fail(Failure::Input);
+            if (!live() || !sink.attach(epoch,id,p.node->format(dev.endpoints[j]))) return fail(Failure::Input);
+            if (id>tier && forkInputs<UINT32_MAX) ++forkInputs;
+            if (p.node->format(dev.endpoints[j])==Wheel && extraMice<UINT32_MAX) ++extraMice;
             ++p.attached; ++total;
         }
         p.state=State::Online;
@@ -259,39 +345,39 @@ class Session {
         if (!status(id,bits,change)) return false;
         if (change&1 || !(bits&1)) {
             retire(id);
-            if ((change&1) && !tx(parent,0x23,1,16,id)) return false;
-            if ((change&2) && !tx(parent,0x23,1,17,id)) return false;
-            if ((change&16) && !tx(parent,0x23,1,20,id)) return false;
+            if ((change&1) && !feature(id,1,16)) return false;
+            if ((change&2) && !feature(id,1,17)) return false;
+            if ((change&16) && !feature(id,1,20)) return false;
             // A new connection must still be stable for 100 ms.
             if (bits&1) { p.state=State::Debounce; p.since=now; }
             return true;
         }
         if (p.state==State::Ignored) return !(bits&2) || fail(Failure::Hub);
         if (!(bits&0x100) || (bits&4)) return fail(Failure::Power);
-        if ((change&2) && !tx(parent,0x23,1,17,id)) return false;
+        if ((change&2) && !feature(id,1,17)) return false;
         switch (p.state) {
         case State::Empty:
-            if ((change&16) && !tx(parent,0x23,1,20,id)) return false;
+            if ((change&16) && !feature(id,1,20)) return false;
             if (bits&16) return fail(Failure::Reset);
             p.state=State::Debounce; p.since=now; return true;
         case State::Debounce:
             if (change || (bits&16)) return fail(Failure::Reset);
             if (now-p.since<100 || resetting || children>=maxChildren) return true;
-            if (!tx(parent,0x23,3,4,id)) return false;
+            if (!feature(id,3,4)) return false;
             resetting=id; p.state=State::Resetting; p.since=now; return true;
         case State::Resetting:
             if (now-p.since>500) return fail(Failure::Reset);
             if ((bits&16) || !(change&16)) return true;
-            if (!usable(bits) || !tx(parent,0x23,1,20,id)) return fail(Failure::Reset);
+            if (!usable(bits) || !feature(id,1,20)) return fail(Failure::Reset);
             p.speed=speed(bits); p.state=State::Recovery; p.since=now; return true;
         case State::Recovery: {
             if (!usable(bits) || change || p.speed!=speed(bits)) return fail(Failure::Reset);
             if (now-p.since<10) return true;
             if (!live()) return false;
-            const auto slot=bus.address(parent,root,id,p.speed,hub.ttBits);
-            if (!slot || slot>255 || slot==parent) return fail(Failure::Slot);
-            for (unsigned j=0;j<hub.ports;++j) if (ports[j].slot==slot) return fail(Failure::Slot);
-            p.slot=slot; ++children;
+            if (id>tier && !bridgeHeld()) return false;
+            const auto slot=bus.address(through(id),root,socket(id),p.speed,(id>tier?fork.hub:hub).ttBits);
+            if (!reserve(p,slot)) return false;
+            ++children;
             p.state=State::Addressed; p.since=now; resetting=0;
             return live();
         }
@@ -299,7 +385,7 @@ class Session {
             if (!usable(bits) || change || p.speed!=speed(bits)) return fail(Failure::Hub);
             // USB 2.0 9.2.6.3: leave at least 2 ms after SET_ADDRESS.
             return now-p.since<2 || identify(id,[](unsigned){return false;});
-        case State::Online:
+        case State::Online: case State::Hub:
             return (usable(bits) && !change && p.speed==speed(bits)) || fail(Failure::Hub);
         case State::Ignored: break;
         }
@@ -308,7 +394,7 @@ class Session {
     bool inputs(unsigned id) {
         auto &p=ports[id-1];
         for (unsigned j=0;j<p.attached;++j) {
-            const auto &ep=p.device.endpoints[j];
+            const auto &ep=p.node->device.endpoints[j];
             uint8_t data[64]{};
             if (!live()) return false;
             int n=bus.interrupt(p.slot,ep,data,sizeof data);
@@ -324,6 +410,7 @@ class Session {
                 if (!status(id,bits,change)) return false;
                 if ((change&1) || !(bits&1)) { retire(id); return true; }
                 if (change || !usable(bits) || speed(bits)!=p.speed) return fail(Failure::Hub);
+                if (id>tier && !bridgeHeld()) return false;
             }
             bool rollover=false;
             if (ep.protocol==Keyboard) {
@@ -333,13 +420,13 @@ class Session {
                     for (unsigned i=0;i<8;++i) data[i]=0;
                     break;
                 }
-            } else if (p.pointer.active()) {
+            } else if (p.node->pointer.active()) {
                 uint8_t frame[4]{};
-                if (!p.pointer.decode(data,unsigned(n),frame)) return fail(Failure::Input);
+                if (!p.node->pointer.decode(data,unsigned(n),frame)) return fail(Failure::Input);
                 for (unsigned k=0;k<4;++k) data[k]=frame[k];
                 size=4;
             } else data[0]&=7;
-            if (!live() || !sink.report(epoch,id,p.format(ep),data,size)) return fail(Failure::Input);
+            if (!live() || !sink.report(epoch,id,p.node->format(ep),data,size)) return fail(Failure::Input);
             // Count successfully delivered device reports only. Never log
             // bytes, synthetic releases on detach or rollover recovery.
             auto &reports=ep.protocol==Keyboard?keyReports:pointerReports;
@@ -370,13 +457,13 @@ public:
         if (started || !generation || (speed!=Low && speed!=Full)) return false;
         epoch=generation;
         started=active=direct=true;
-        ports[0].slot=1;
+        if (!reserve(ports[0],1)) { stop(); return false; }
         ports[0].speed=speed;
         if (!identify(1,bind)) { stop(); return false; }
         return true;
     }
     unsigned configuration() const { return selection; }
-    unsigned rootMa() const { return direct?ports[0].device.maxMa:0; }
+    unsigned rootMa() const { return direct && ports[0].node?ports[0].node->device.maxMa:0; }
     bool poll(uint64_t nowMs) {
         if (!active) return false;
         if (nowMs<last) fail(Failure::Clock);
@@ -400,17 +487,24 @@ public:
         // Avoid continuous EP0 traffic while idle. Transfers still consult
         // the per-port change latch before any report reaches the sink.
         unsigned interval=100;
-        for (unsigned j=0;j<hub.ports;++j) {
-            auto state=ports[j].state;
-            if (state!=State::Empty && state!=State::Online && state!=State::Ignored) interval=10;
+        for (const auto &p:ports) {
+            auto state=p.state;
+            if (state!=State::Empty && state!=State::Online && state!=State::Ignored &&
+                state!=State::Hub) interval=10;
         }
+        if (fork.slot && nowMs-fork.since<=fork.hub.powerGoodMs+100u) interval=10;
         if (!scanned || nowMs-scan>=interval) {
             scanned=true; scan=nowMs;
             if (!health()) { stop(); return false; }
             for (unsigned id=1;id<=hub.ports;++id)
                 if (!inspect(id,nowMs)) { stop(); return false; }
+            if (fork.slot && nowMs-fork.since>=fork.hub.powerGoodMs) {
+                if (!bridgeHeld() || !boundary(tier+1) || !health(tier+1)) { stop(); return false; }
+                for (unsigned j=1;j<=fork.hub.ports;++j)
+                    if (!inspect(tier+j,nowMs)) { stop(); return false; }
+            }
         }
-        for (unsigned id=1;id<=hub.ports;++id)
+        for (unsigned id=1;id<=tier+maxPorts;++id)
             if (ports[id-1].state==State::Online && !inputs(id)) { stop(); return false; }
         if (!live()) { stop(); return false; }
         return true;
@@ -423,6 +517,9 @@ public:
     }
     bool running() const { return active; }
     unsigned count() const { return total; }
+    unsigned secondaryPorts() const { return forkSeen; }
+    unsigned secondaryInputs() const { return forkInputs; }
+    unsigned wheels() const { return extraMice; }
     const HubDetails &snapshot() const { return hub; }
     unsigned keyboardReports() const { return keyReports; }
     unsigned mouseReports() const { return pointerReports; }

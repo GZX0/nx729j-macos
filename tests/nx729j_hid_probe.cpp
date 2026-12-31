@@ -621,6 +621,30 @@ static void mixedInput(unsigned stride) {
     assert(reports[0]==std::vector<uint8_t>({1,9,0xf9}));
     assert(reports[1]==std::vector<uint8_t>(3) && reports[2]==std::vector<uint8_t>(8));
 }
+static void cascadedInput(unsigned stride) {
+    for (unsigned secondary:{1u,2u}) {
+        InputHub bus(stride);
+        Worker worker{bus};
+        bus.children.secondHub(secondary,4,true);
+        bus.children.attach(9,hid::Keyboard,hid::Low);
+        bus.children.attach(12,hid::Mouse,hid::Full);
+        bus.children.device[9].packet(0x81,8,2,0,5);
+        auto &mouse=bus.children.device[12];
+        mouse.wheel();
+        mouse.packet(0x82,5,7,0x10,3);
+        mouse.input[3]=0xf8;mouse.input[4]=1;
+        reports.clear();
+        const auto r=run(bus,worker);
+        assert(r.result==Result::Hub && r.halted && r.inputs==3 && !r.inputError && !r.configurationUnresolved);
+        assert(r.keyboardReports==secondary && r.mouseReports==3-secondary && r.trace.secondary==4);
+        assert(r.trace.behind==2 && r.trace.wheels==1 && bus.children.markedDown==1);
+        assert(bus.children.assigned==4 && bus.children.closes==4 && bus.peak<=500);
+        assert(bus.disabled && bus.releases==1 && reports.size()==6 && liveObjects==1);
+        assert(reports[1]==std::vector<uint8_t>({2,0,5,0,0,0,0,0}));
+        assert(reports[2]==std::vector<uint8_t>({16,3,0xf8,1}));
+        for (unsigned j=3;j<6;++j) for (auto v:reports[j]) assert(!v);
+    }
+}
 static void wheelInput(unsigned stride) {
     for (unsigned failure=0;failure<4;++failure) {
         InputHub bus(stride,upstream::Defect::BusPowered);
@@ -748,6 +772,7 @@ int main() {
         input(stride,upstream::Defect::BusPowered,25);
         mixedInput(stride);
         wheelInput(stride);
+        cascadedInput(stride);
         // The descriptor permits a local supply, but currently has none.
         input(stride,upstream::Defect::NoPower,19);
     }
