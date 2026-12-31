@@ -113,7 +113,9 @@ fake_sysctl() {
 }
 """
 SAMPLE = r"""
-[ "$#" = 1 ] && [ "$1" = sample-input ] && [ -z "$fault" ] || exit 93
+[ -z "$fault" ] || exit 93
+if [ -f one ]; then [ "$*" = "sample-follow 9 4" ] || exit 93
+else [ "$*" = sample-first ] || exit 93; fi
 read problem < mode
 echo measure >> calls
 rdo=12340000

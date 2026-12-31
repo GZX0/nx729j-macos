@@ -45,7 +45,7 @@ fi
 # The companion helper obtains a fresh GET and input pair, never a host
 # launch. A raw contract only binds two measurements, never proves VBUS.
 capture() {
-    rows=$(/bin/sh ./nx729j-host.sh sample-input) || return 1
+    rows=$(/bin/sh ./nx729j-host.sh "$@") || return 1
     printf '%s\n' "$rows" | /usr/bin/awk '
     function val(i,k,min,max,  v) {
         if(index($i,k "=")!=1) exit 1
@@ -79,7 +79,7 @@ wait_for() {
     done
     return 1
 }
-pair=$(capture) || stop 'Need a fresh 5 V powered USB-only data host and matching contract.'
+pair=$(capture sample-first) || stop 'Need a fresh 5 V powered USB-only data host and matching contract.'
 set -- $pair
 [ "$#" = 3 ] || stop 'Invalid pair.'
 gen=$1; input=$2; sig=$3
@@ -92,7 +92,7 @@ printf '%s\n' "$line" | /usr/bin/awk -v g="$gen" -v i="$input" '
     END {if (NR!=1 || !ok) exit 1}' || stop 'No inherited PIPE. Read status.'
 printf '%s\n' "$line"
 [ "$action" != audit ] || exit 0
-pair=$(capture) || stop 'Second measurement failed.'
+pair=$(capture sample-follow "$gen" "$input") || stop 'Second measurement failed.'
 set -- $pair
 [ "$#" = 3 ] && [ "$1" = "$((gen+1))" ] && [ "$2" = "$((input+1))" ] &&
     [ "$3" = "$sig" ] || stop 'Dock or measurement changed.'

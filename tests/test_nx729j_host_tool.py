@@ -150,6 +150,31 @@ class HostTool(unittest.TestCase):
         for args in (("",), ("start",), ("staged-hub", "2")):
             self.check(2, [], *args)
 
+    def test_adjacent_measurements(self):
+        wide = dict(prev=PREV.replace("3000","3940"), in0=INPUT.replace("2900","3930"))
+        self.check(0,WRITES[:2],"sample-first",**wide)
+        self.check(1,[],"sample-first",in0=wide["in0"])
+        self.check(1,[],"sample-first",prev=wide["prev"])
+        self.check(2,[],"sample-follow")
+        self.check(2,[],"sample-follow","2","03")
+        self.check(2,[],"sample-follow","2","3\\n")
+        self.check(2,[],"sample-follow","-1","3")
+        args=("sample-follow","2","3")
+        old=GET.replace("gen=3","gen=2")
+        inp=PAIR.replace("gen=1","gen=3")
+        follow=dict(prev=old,in0=inp,pair=PAIR.replace("gen=1","gen=4"))
+        self.check(0,WRITES[:2],*args,**follow)
+        for bad in [dict(prev=PREV),dict(in0=INPUT),dict(in0=PAIR),
+                    dict(prev=old.replace("age_ms=100","age_ms=2500")),
+                    dict(prev=old.replace("2800","1499")),
+                    dict(in0=inp.replace("2400","1499")),
+                    dict(in0=inp.replace("5010000","4734000")),
+                    dict(in0=inp.replace("ms=12","ms=100"))]:
+            result=self.check(1,[],*args,**{**follow,**bad})
+            self.assertEqual(result.stderr.splitlines().count(SNAP),1)
+        stale=self.check(1,[],*args,refresh="1",**follow)
+        self.assertNotIn(SNAP,stale.stderr)
+
     def test_sample_dock_never_submits_host_or_requires_a_new_pan(self):
         sample = PAIR.replace("5010000 ua=0", "8502000 ua=1541000")
         pd = ("pd_cache=ready gen=3 version=0110 status=406b0000 age_ms=308 "

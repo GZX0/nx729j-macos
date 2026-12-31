@@ -98,7 +98,7 @@ signal() {
     END {if (!done || NR!=7 || !tag) exit 1; print tag}'
 }
 measure() {
-    rows=$(/usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh ./nx729j-host.sh sample-input &&
+    rows=$(/usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh ./nx729j-host.sh "$@" &&
            printf '#') || return 1
     printf '%s\n' "$rows" | /usr/bin/awk '
     function get(i,key,lo,hi,  v) {
@@ -139,10 +139,10 @@ if [ "$refresh" = 1 ]; then
         "pan_refresh=idle gen=0 base=0 notices="*|"pan_refresh=ready gen="*) ;;
         *) stop 'Refresh already issued, pending, or unavailable.' ;;
     esac
-    first=$(measure) || stop 'First display pair rejected.'
+    first=$(measure sample-first) || stop 'First display pair rejected.'
     set -- $first
     g=$1; p=$2; pd=$3
-    second=$(measure) || stop 'Second display pair rejected.'
+    second=$(measure sample-follow "$g" "$p") || stop 'Second display pair rejected.'
     set -- $second
     [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] ||
         stop 'Attachment or generation changed.'
@@ -215,7 +215,7 @@ aux_result() {
 
 tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
 side=${tag%% *}
-first=$(measure) || stop 'First PD and USB input pair rejected.'
+first=$(measure sample-first) || stop 'First PD and USB input pair rejected.'
 set -- $first
 g=$1; p=$2; pd=$3
 [ "$(signal "$g")" = "$tag" ] || stop 'Display changed before preflight.'
@@ -224,7 +224,7 @@ if [ "$aux" != 0 ]; then
     checked=$(aux_result "$g" "$p" checked) || stop 'DPTX0 preflight did not pass.'
     printf '%s\n' "$checked"
     [ "$aux" != check-aux ] || exit 0
-    second=$(measure) || stop 'Second display pair rejected.'
+    second=$(measure sample-follow "$g" "$p") || stop 'Second display pair rejected.'
     set -- $second
     [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
         [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxaux)" = "$checked" ] ||
@@ -287,7 +287,7 @@ while :; do
     left=$((left-1)); /bin/sleep 0.10
 done
 
-second=$(measure) || stop 'Second PD and USB input pair rejected.'
+second=$(measure sample-follow "$g" "$p") || stop 'Second PD and USB input pair rejected.'
 set -- $second
 [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
     [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||

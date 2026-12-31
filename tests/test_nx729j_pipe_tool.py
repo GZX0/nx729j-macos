@@ -15,7 +15,8 @@ test_id() { echo 0; }
 test_stat() { echo "$trust"; }
 test_sleep() { echo unexpected >> actions; exit 82; }
 test_sh() {
-    [ "$*" = "./nx729j-host.sh sample-input" ] || { echo unexpected >> actions; exit 82; }
+    if [ -f measured ]; then want="sample-follow 9 5"; else want=sample-first; fi
+    [ "$*" = "./nx729j-host.sh $want" ] || { echo unexpected >> actions; exit 82; }
     echo measure >> actions
     if [ -f measured ]; then cat second; else : > measured; cat first; fi
 }

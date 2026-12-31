@@ -15,14 +15,26 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-pc-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
-[ "$#" -le 1 ] || usage
+usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-first|sample-follow GEN INPUT|sample-pc-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
+prior_g=0; prior_i=0; reserve=1500
+if [ "${1-}" = sample-follow ]; then
+    [ "$#" = 3 ] || usage
+    for n in "$2" "$3"; do
+        case "$n" in ''|0*|*[!0-9]*) usage ;; esac
+        [ "${#n}" -le 10 ] || usage
+    done
+    prior_g=$2; prior_i=$3
+else
+    [ "$#" -le 1 ] || usage
+fi
 measure=0
 pc=0
 case "${1-status}" in
     status) /usr/sbin/sysctl -n kern.nxhost kern.nxucsi_events kern.nxucsi kern.nxusbinput kern.nxpan
         exit 0 ;;
     sample-input) dp=0; alt_key= ; measure=1 ;;
+    sample-first) dp=0; alt_key= ; measure=1; reserve=3600 ;;
+    sample-follow) dp=0; alt_key= ; measure=1 ;;
     sample-pc-input) dp=0; alt_key= ; measure=1; pc=1 ;;
     staged-hub) dp=0; alt_key= ;;
     staged-dp-idle) dp=1; alt_key=kern.nxalt ;;
@@ -38,7 +50,8 @@ snapshot() {
     rows=$(/usr/sbin/sysctl -n kern.nxhost kern.nxadsp_start kern.nxglink_start \
         kern.nxucsi_events kern.nxucsi_start kern.nxpan $alt_key kern.nxbat kern.nxucsi \
         kern.nxusbinput $alt_key kern.nxpan kern.nxucsi_start kern.nxucsi_events 2>/dev/null && printf '#') || return 1
-    printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v pc="$pc" -v phase="$1" -v prior="${2-}" '
+    printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v pc="$pc" -v phase="$1" -v prior="${2-}" \
+        -v previous="$prior_g" -v previous_input="$prior_i" -v reserve="$reserve" '
     function val(i,k) {
         if (index($i,k "=")!=1) exit 1
         return substr($i,length(k)+2)
@@ -139,6 +152,8 @@ snapshot() {
             status=word(4,"status",8); age=uint(5,"age_ms",3999)
             if (pc && (status!~/^(002a|202a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
+        if (phase=="before" && previous && (gen!=previous || $1!="ucsi=ready" ||
+            age>=2500 || status!~/^([48]02b|406b)0000$/)) exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
@@ -152,6 +167,8 @@ snapshot() {
             if (!pair || NF!=6) exit 1
             v=sint(3,"uv"); a=sint(4,"ua"); ms=uint(5,"age_ms",3999)
         } else if (NF!=4 || $1!~/^usb_input=(idle|expired)$/ || $3!="err=0") exit 1
+        if (phase=="before" && previous && (pair!=previous_input || $1!="usb_input=ready" ||
+            ms>=age || v<4750000 || v>5250000 || a<0)) exit 1
         if (phase=="handoff") {
             if ($1!="usb_input=ready" || pair!=b[3]+1 || ms>=age || v<=0) exit 1
             if (!sample && (v<4500000 || v>5500000 || a<0)) exit 1
@@ -161,7 +178,7 @@ snapshot() {
     row==12 {if ($0!=events) exit 1; next}
     END {
         if (!done || NR!=13+2*dp || row!=12) exit 1
-        if (phase=="before" && (window<1500 || win<1500)) {print "wait"; exit}
+        if (phase=="before" && (window<reserve || win<reserve)) {print "wait"; exit}
         if (phase=="handoff") {
             if (sample) printf "%.0f %.0f %s %.0f %.0f %u %u\n",gen,pair,status,v,a,age,ms
             else printf "%.0f %.0f\n",gen,pair
@@ -181,6 +198,10 @@ snapshot() {
 # Do not derive a baseline from those rows. Wait for a complete new round.
 # No commands are sent in this loop or any other polling loop.
 left=12
+# A paired request must fit in one admission window. Wait for the
+# first pair only. A second GET in the next battery cycle would outlive
+# the first UCSI sample and could never qualify this operation.
+if [ "$prior_g" != 0 ]; then left=0; fi
 while :; do
     batrow=$(/usr/sbin/sysctl -n kern.nxbat) || stop 'Battery cache unavailable.'
     case "$batrow" in
