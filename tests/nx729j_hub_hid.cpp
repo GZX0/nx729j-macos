@@ -161,6 +161,27 @@ struct Fixture {
     }
 };
 
+static void testLateInput() {
+    for (unsigned mode=0;mode<4;++mode) {
+        Fixture f;
+        auto cfg=config();
+        auto h=hub(2);
+        if (mode==1) {cfg.selfPowered=false;f.bus.deviceStatus=0;}
+        if (mode==2) h.fixed=2;
+        f.bus.bits[1]=mode==3?0:0x100;
+        assert(f.s.start(123,1,2,cfg,h) && !f.s.waitingForInput());
+        assert(f.tick(0) && f.s.waitingForInput()==(mode==0));
+        if (!mode) {
+            assert(f.tick(3200) && f.s.waitingForInput() && !f.s.count());
+            f.bus.add(1,Keyboard);
+            assert(f.tick(3300) && !f.s.waitingForInput());
+            for (unsigned t=3310;t<=3580;t+=10) assert(f.tick(t));
+            assert(f.s.count()==1 && !f.s.waitingForInput());
+        }
+        f.stopped();
+        assert(!f.s.waitingForInput());
+    }
+}
 static void testInputs() {
     Fixture f;
     f.bus.add(1,Keyboard);
@@ -422,6 +443,7 @@ static void testPointer() {
     assert(!p.parse(boot,sizeof boot,8) && !p.active());
 }
 int main() {
+    testLateInput();
     testInputs();testReceiver();testErrors();testBounds();testSupply();testDescriptors();
     testAssociations();testPointer();
     return 0;

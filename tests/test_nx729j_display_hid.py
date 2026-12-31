@@ -14,7 +14,7 @@ MOCK = r"""
 fake_uname() { echo Darwin; }
 fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
-fake_sleep() { exit 89; }
+fake_sleep() { [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89; }
 fake_sysctl() {
     n=8
     token=4
@@ -94,6 +94,11 @@ fake_sysctl() {
         "-n kern.nxhid_watch")
             if [ -f started ]; then
                 r=2
+                if [ "$fault" = late ] && [ ! -f inserted ]; then
+                    : > inserted
+                    echo "watch=live root=10 input=5 mode=$token port=12 pair=7 rounds=2 stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+                    return 0
+                fi
                 if [ "$fault" = serial ]; then r=3; fi
                 echo "watch=live root=10 input=5 mode=$token port=12 pair=7 rounds=$r stop=0 reason=0 inputs=2 kbd_reports=0 mouse_reports=4"
                 if [ "$fault" = extra ]; then echo stale; fi
@@ -200,6 +205,7 @@ class DisplayHid(unittest.TestCase):
         for arg,check,start in (("keep-usb2","pair-check","pair-trial"),("keep-pin-c","preflight","trial")):
             pre=f"measure {check} measure"
             self.simulate("ok",0,f"{pre} arm {start}",arg=arg)
+            self.simulate("late",0,f"{pre} arm {start}",arg=arg)
             self.simulate("wrong",1,pre+" arm",arg=arg)
             self.simulate("voltage",1,pre,arg=arg)
             for fault in ("serial","extra"):

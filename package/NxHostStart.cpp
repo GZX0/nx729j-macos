@@ -478,14 +478,14 @@ public:
             (sourcePort || selfPowered) && warm() && connector.valid &&
             pin11()==int((connector.misc>>1)&1);
     }
-    // May extend only an already enumerated USB2 boot device. Never
-    // acquire new DMA pages or an SS/DP route during the session.
+    // Only extend a configured input or a verified empty socket on an
+    // externally powered hub. No new DMA pages, SS or DP route.
     static int heartbeat(Machine &s,unsigned count,unsigned keys,unsigned mouse) {
         if (!s.hidTrial || s.auditOnly || !s.host || !s.active()) return -1;
         if (!s.watching) {
             const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.pinC ? nx_hid_watch::PinC :
                             s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
-            if (!count || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
+            if ((!count && s.sourcePort) || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
             s.watching=true;
         }
         const auto now=s.nowMs();
@@ -496,7 +496,7 @@ public:
             s.verified=now;
             nx_hid_watch_report(s.gen,count,keys,mouse);
         }
-        // Keep a live hub available for a brief keyboard/mouse swap.
+        // Bound the initial wait and any later keyboard/mouse swap.
         if (count) s.vacant=0;
         else if (!s.vacant) s.vacant=now;
         const int rc=nx_hid_watch_live(s.gen);

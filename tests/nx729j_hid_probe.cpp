@@ -202,7 +202,8 @@ struct Handset : InputHub {
     nx_battery::Reading battery{6,87,0,2,8350000,-372000,306,90,93};
     nx_battery::UsbInput::View input{nx_battery::UsbInput::View::Ready,2,0,5084000,0,98};
     bool locked=false,permitHost=true,permitPower=true,flipOnExit=false;
-    unsigned duration=0,heartbeatCount=0,failAt=0;
+    unsigned duration=0,heartbeatCount=0,failAt=0,insertAt=0;
+    bool insertedLate=false;
     void delayUs(unsigned us) {
         if (!duration || !handoff) { InputHub::delayUs(us); return; }
         assert(lease && us && us<=10000);
@@ -210,7 +211,17 @@ struct Handset : InputHub {
         assert(elapsed<(duration+1000)*1000);
     }
     static int pulse(Handset &bus,unsigned count,unsigned keys,unsigned mouse) {
-        assert(bus.running && !bus.locked && bus.handoff && count && count<=2);
+        assert(bus.running && !bus.locked && bus.handoff && (count || bus.insertAt) && count<=2);
+        if (bus.insertAt && !bus.insertedLate) {
+            assert(!count && !keys && !mouse && !bus.children.interrupts);
+            if (bus.elapsed/1000>=bus.insertAt) {
+                bus.insertedLate=true;
+                bus.children.attach(1,hid::Keyboard,hid::Low);
+                bus.children.attach(2,hid::Mouse,hid::Full);
+                bus.children.device[1].packet(0x81,8,2,0,4);
+                bus.children.device[2].packet(0x82,3,1,11,0xf9);
+            }
+        }
         ++bus.heartbeatCount;
         if (bus.elapsed/1000>=bus.duration) {
             assert(keys==1 && mouse==1);
@@ -474,7 +485,7 @@ static void dualDock() {
             Dual(speed,flip,Dual::Fault(issue)).exercise(speed);
 }
 static void streamedInput() {
-    for (unsigned flip=0;flip<=1;++flip) for (unsigned mode=0;mode<4;++mode) {
+    for (unsigned flip=0;flip<=1;++flip) for (unsigned mode=0;mode<5;++mode) {
         Handset b(false,flip,true,true);
         b.before.alt.received=b.before.port.sampled-30000;
         b.before.alt.hpd=0;
@@ -484,12 +495,17 @@ static void streamedInput() {
         if (mode==1) b.failAt=3000;
         if (mode==2) b.failAt=3500;
         if (mode==3) b.revoke=b.clockBase+5500;
+        if (mode==4) {
+            b.insertAt=3500;
+            b.children.unplug(1); b.children.unplug(2);
+        }
         reports.clear();
         const auto r=b.trial(false,Wiring::UtmiOnly,Link::Usb2,false,false,true);
         assert(b.heartbeatCount>500 && r.touched && r.halted && liveObjects==1);
         assert(reports.size()==4 && reports[2]==std::vector<uint8_t>(8) &&
                reports[3]==std::vector<uint8_t>(3));
-        if (!mode) {
+        if (!mode || mode==4) {
+            assert(b.insertedLate==(mode==4));
             assert(r.result==Result::Hub && r.linkMbps==480 && r.inputs==2);
             assert(!r.configurationUnresolved && b.disabled && b.releases==1);
             assert(b.elapsed>=12500000 && b.children.consumed>512);

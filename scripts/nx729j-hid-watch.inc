@@ -13,6 +13,7 @@ watch_arm() {
 }
 watch_observe() {
     left=60
+    empty=0
     while [ "$left" -gt 0 ]; do
         state=$(/usr/sbin/sysctl -n kern.nxhid_watch && printf '#') || return 1
         line=$(printf '%s\n' "$state" | /usr/bin/awk -v g="$1" -v p="$2" -v m="$3" '
@@ -30,9 +31,16 @@ watch_observe() {
                 if (num(5,"port")!=g+r || num(6,"pair")!=p+r || count>8 || ($1=="watch=armed" && (count || r))) exit 1
                 num(11,"kbd_reports"); num(12,"mouse_reports")
                 if (r>=2 && count) out=$0
+                else if (r && !count && m!=2) out="empty"
             }
             END {if (!done || NR!=2) exit 1; print out?out:"waiting"}') || return 1
-        if [ "$line" != waiting ]; then
+        if [ "$line" = empty ]; then
+            if [ "$empty" = 0 ]; then
+                empty=1
+                left=130
+                printf '%s\n' 'Hub running. Waiting for a keyboard or mouse.' >&2
+            fi
+        elif [ "$line" != waiting ]; then
             printf '%s\n' "$line"
             return 0
         fi

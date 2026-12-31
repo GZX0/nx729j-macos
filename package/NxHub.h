@@ -552,7 +552,7 @@ class Probe {
             if (!sustained && now-startMs>=800) break;
             ok=session.poll(now);
             if (r.inputs<session.count()) r.inputs=session.count();
-            if (ok && keepInput && (session.count() || sustained)) {
+            if (ok && keepInput && (session.count() || sustained || session.waitingForInput())) {
                 const int decision=keepInput(io,session.count(),session.keyboardReports(),session.mouseReports());
                 if (decision<0 || (sustained && !decision)) { ok=false; break; }
                 if (decision==2) break;

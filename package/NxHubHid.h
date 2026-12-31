@@ -605,6 +605,20 @@ public:
     }
     bool running() const { return active && !closing; }
     unsigned count() const { return total; }
+    // Let an explicitly renewed, self-powered hub wait briefly for
+    // its first keyboard. Only a fully scanned, powered, removable
+    // socket counts. Neither an internal function nor a half-complete
+    // reset is a reason to retain the controller past the short test.
+    bool waitingForInput() const {
+        if (!running() || direct || !selfPowered || total || !scanned || resetting ||
+            primarySwitch.waiting || secondarySwitch.waiting || error!=Failure::None) return false;
+        for (const auto &p:ports)
+            if (p.state!=State::Empty && p.state!=State::Ignored && p.state!=State::Hub) return false;
+        const auto freePort=[](const HubDetails &h) {
+            return (h.powered & ~(h.connected|h.enabled|h.changed|h.fixed))!=0;
+        };
+        return freePort(hub) || (fork.slot && freePort(fork.hub));
+    }
     uint32_t switchesIssued() const { return issued; }
     uint32_t switchesPending() const { return raised; }
     unsigned secondaryPorts() const { return forkSeen; }

@@ -241,8 +241,8 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
     IOLockUnlock(lock);
     return rc;
 }
-// Called only after a real Boot HID endpoint is configured by the
-// board worker. A missing or expired opt-in leaves the short test intact.
+// Called after the board worker configures an input or validates an
+// empty, externally powered hub socket. No opt-in leaves the short test intact.
 extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock) return false;
