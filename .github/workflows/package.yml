@@ -227,6 +227,16 @@ jobs:
             echo 'Set repository secret UNIXNU_UNIQUE_CHIP_ID: the platform seed of the device, 8 hex digits.' >&2
             exit 1
           fi
+      - name: Test the rotation handoff and build the signed arm64 worker
+        if: inputs.target == 'kernel'
+        run: |
+          export NX729J_GOP_SOURCE="$GITHUB_WORKSPACE/UniXNU/drivers/GopFramebuffer"
+          export NX729J_METAL_SOURCE="$GITHUB_WORKSPACE/UniXNU/drivers/AdrenoMetal"
+          export CXX=/usr/bin/clang++
+          python3 -B -m unittest discover -s device/tests -p test_nx729j_rotation.py -v
+          python3 -B device/scripts/build-nx729j-rotation.py UniXNU/drivers "$RUNNER_TEMP/nx729j-rotate"
+          set -o pipefail
+          zstd -3 -c "$RUNNER_TEMP/nx729j-rotate" | age -r "$AGE_RECIPIENT" -o nx729j-rotate.zst.age
       - name: fetch inputs
         working-directory: UniXNU
         run: |
@@ -309,6 +319,14 @@ jobs:
           compression-level: 0
           if-no-files-found: error
           path: kernel.zst.age
+      - uses: actions/upload-artifact@v4
+        if: inputs.target == 'kernel'
+        with:
+          name: nx729j-rotation
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: nx729j-rotate.zst.age
       - name: Verify UFS menu, boot transport and root policy inputs
         if: inputs.target != 'kernel'
         run: |
