@@ -293,6 +293,7 @@ struct Integration : Registry {
     unsigned inputs=0, lastInput=0;
     unsigned powerReads=0, powerOp=0, powerId=0;
     unsigned enables=0, acks=0;
+    bool expectRefresh=false;
     Fifo out, in;
     QcomGlink apps{}, remote{};
     QcomGlinkChannel *pmic;
@@ -338,10 +339,10 @@ struct Integration : Registry {
         auto &s = *static_cast<Integration *>(ctx);
         if (n && data[0]==0x0c) {
             uint8_t expected[24]={0x0c,0x80,0,0,1,0,0,0,0x15};
-            expected[12]=s.enables ? 0x11 : 0x10;
+            expected[12]=s.enables && !s.expectRefresh ? 0x11 : 0x10;
             assert(s.mode==2 && n==24 && !memcmp(data,expected,n));
-            if (s.enables) ++s.acks;
-            else ++s.enables;
+            if (expected[12]==0x11) ++s.acks;
+            else { ++s.enables; s.expectRefresh=false; }
             return;
         }
         if (n && data[0]==0x0b) {

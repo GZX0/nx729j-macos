@@ -10,11 +10,13 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2|keep-pin-c|keep-usb2|refresh-pan' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
+refresh=0
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
+    refresh-pan) refresh=1 ;;
     test-pin-c|keep-pin-c) watch_mode=4; independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
     test-usb2|keep-usb2) watch_mode=3; independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
     *) usage ;;
@@ -116,6 +118,49 @@ read_one() {
     {exit 1}
     END {if (!done || NR!=2 || !line) exit 1; print line}'
 }
+
+# Re-request the existing port-0 subscription only. Never send a second
+# enable on failure. A successful receipt is distinct from a new notice.
+if [ "$refresh" = 1 ]; then
+    state=$(read_one kern.nxpan_refresh_info) || stop 'Refresh provider unavailable.'
+    case "$state" in
+        "pan_refresh=idle gen=0 base=0 notices="*|"pan_refresh=ready gen="*) ;;
+        *) stop 'Refresh already issued, pending, or unavailable.' ;;
+    esac
+    first=$(measure) || stop 'First display pair rejected.'
+    set -- $first
+    g=$1; p=$2; pd=$3
+    second=$(measure) || stop 'Second display pair rejected.'
+    set -- $second
+    [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] ||
+        stop 'Attachment or generation changed.'
+    state=$(read_one kern.nxpan_refresh_info) || stop 'Refresh state unavailable.'
+    case "$state" in
+        "pan_refresh=ready gen=$1 base=0 notices="*) base=${state##*=} ;;
+        *) stop 'Display not qualified for refresh.' ;;
+    esac
+    case "$base" in ''|0*|*[!0-9]*) stop 'Invalid notice serial.' ;; esac
+    /usr/sbin/sysctl -w "kern.nxpan_refresh=$1" >/dev/null || stop 'Refresh rejected. No retry.'
+    left=64
+    while :; do
+        state=$(read_one kern.nxpan_refresh_info) || stop 'Refresh observation lost.'
+        case "$state" in
+            "pan_refresh=notified gen=0 base=$base notices="*)
+                serial=${state##*=}
+                case "$serial" in ''|0*|*[!0-9]*) stop 'Invalid serial.' ;; esac
+                [ "$serial" -gt "$base" ] || stop 'No new notification.'
+                printf '%s\n' "$state"
+                # This can be a detach or a low HPD as well. Observe it,
+                # never start another command, PHY, or controller here.
+                read_one kern.nxalt || stop 'New notification unavailable.'
+                exit 0 ;;
+            "pan_refresh=pending "*|"pan_refresh=enabling "*|"pan_refresh=acking "*|"pan_refresh=quiet "*) ;;
+            *) stop "No new PAN evidence. $state" ;;
+        esac
+        [ "$left" -gt 0 ] || stop "No confirmed notification in this window. $state"
+        left=$((left-1)); /bin/sleep 0.10
+    done
+fi
 
 tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
 side=${tag%% *}

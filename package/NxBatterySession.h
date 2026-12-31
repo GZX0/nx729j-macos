@@ -143,7 +143,8 @@ struct Session {
         if (power) probe.power.queuedExpired(power);
     }
     nx_alt::Subscription::View panView() const { return probe.pan.view; }
-    nx_alt::Subscription::View notifications(QcomGlink &link, bool requested, uint64_t queuedAt) {
+    nx_alt::Subscription::View notifications(QcomGlink &link, bool requested, uint64_t queuedAt,
+                                             unsigned refresh=0) {
         const uint64_t now = clockMs ? clockMs() : 0;
         if (!timed() || !clockMs || !pd.ready(now) || !probe.connected() || link.broken) {
             probe.pan.disconnect();
@@ -152,18 +153,23 @@ struct Session {
         if (requested && now>=queuedAt && now-queuedAt<1000 &&
             !sensors.running() && !burst.view.running() && windowValid(link, now) &&
             !probe.connector.running() && !probe.input.running() && !probe.power.running() &&
-            sample.serviceAge(now) < Sample::refreshMs - nx_alt::Subscription::timeoutMs)
-            probe.pan.start(now);
+            sample.serviceAge(now) < Sample::refreshMs - nx_alt::Subscription::timeoutMs) {
+            if (!refresh) probe.pan.start(now);
+            else if (!domains.running() && !sensorPd.active() && !sensorPd.deferred() &&
+                     !probe.supplyChanged() && sensorLink(link,now) && router->hello_received &&
+                     probe.connector.view.generation==refresh && probe.connector.view.fresh(now) &&
+                     probe.input.view.fresh(now) && probe.input.view.sampled>probe.connector.view.sampled)
+                probe.pan.refresh(now);
+        }
         probe.servicePan(link, now);
         // Backpressure on PAN_EN means nothing entered the FIFO. Do not
         // carry an unsent enable into a later cable or battery round.
         // Once accepted, the enable receipt and all PAN_ACKs must drain.
-        if (probe.pan.view.state==nx_alt::Subscription::Enabling && !probe.pan.view.waiting) {
-            // Frames seen before the enable attempt remain useful for
-            // diagnosis but cannot count towards a future ACK.
-            const auto rx=probe.pan.view.rx;
-            probe.pan={};
-            probe.pan.view.rx=rx;
+        probe.pan.unsent();
+        if (refresh && probe.pan.view.refreshBase && probe.pan.view.state==nx_alt::Subscription::Enabling) {
+            // This is not a cable change. Retire both measurements now.
+            probe.connector.invalidate();
+            probe.input.invalidate();
         }
         return panView();
     }

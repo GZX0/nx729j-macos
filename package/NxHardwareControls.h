@@ -208,6 +208,12 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
   int value = 0;
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
+  if (arg2 == 15) {
+    if (value<1) return EINVAL;
+    if (!nx_pan_refresh_submit) return ENOTSUP;
+    const int rc=nx_pan_refresh_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (arg2 == 14) {
     if (value!=1 && value!=2) return EINVAL;
     if (!nx_domain_submit) return ENOTSUP;
@@ -237,7 +243,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 14 ? nx_domains_text :
+  int (*snapshot)(char *, size_t) = arg2 == 15 ? nx_pan_refresh_text :
+                                     arg2 == 14 ? nx_domains_text :
                                      arg2 == 13 ? nx_hid_watch_text :
                                      arg2 == 12 ? nx_hid_diag_text : arg2 == 11 ? nx_host_audit_text :
                                      arg2 == 10 ? nx_pd_contract_text :
@@ -463,6 +470,12 @@ SYSCTL_PROC(_kern, OID_AUTO, nxpan_enable, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_connector_query, "I", d_nx_pan_enable);
 SYSCTL_PROC(_kern, OID_AUTO, nxpan, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 2,
             nx_connector_snapshot, "A", d_nx_pan);
+static const char d_nx_pan_refresh[] BDE_DC = "Once, re-enable PAN for the measured display generation";
+static const char d_nx_pan_refresh_info[] BDE_DC = "NX729J PAN re-enable status, not HPD or lane ownership";
+SYSCTL_PROC(_kern, OID_AUTO, nxpan_refresh, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 15,
+            nx_connector_query, "I", d_nx_pan_refresh);
+SYSCTL_PROC(_kern, OID_AUTO, nxpan_refresh_info, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 15,
+            nx_connector_snapshot, "A", d_nx_pan_refresh_info);
 static const char d_nx_pan_rx[] BDE_DC = "NX729J cached PAN receive history before port filtering";
 SYSCTL_PROC(_kern, OID_AUTO, nxpan_rx, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 6,
             nx_connector_snapshot, "A", d_nx_pan_rx);

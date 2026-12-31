@@ -114,4 +114,48 @@ struct Link {
             capGen==prior.capGen && bc==prior.bc;
     }
 };
+
+// Keep the last two independent, clean samples for one explicit PAN_EN
+// experiment. The RX history merely restricts the experiment to an actual
+// DP partner. It cannot supply a pin assignment, HPD level or routing.
+struct Resubscribe {
+    struct Pair {
+        Link link{};
+        unsigned gen=0, input=0, changes=0;
+        uint64_t measured=0;
+        bool next(const Pair &a,uint64_t now) const {
+            return a.gen && a.gen+1==gen && a.input && a.input+1==input &&
+                a.changes==changes && a.measured<link.sampled && link.follows(a.link,now);
+        }
+    } prior{}, latest{};
+    template<class Input,class Battery>
+    static Pair capture(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                        const nx_ucsi::View &p,const Input &i,const Battery &b,uint64_t now) {
+        const auto &r=pan.rx;
+        if (!port(a,pan,p,now) || pan.refreshBase || pan.notices==UINT32_MAX ||
+            !p.generation || p.generation>INT32_MAX || p.events.indications==UINT32_MAX ||
+            r.last!=nx_alt::PanRx::Port0 || r.at!=a.received || r.svid!=0xff01 ||
+            !((r.mux==2 && ((r.dpam&63)==3 || (r.dpam&63)==5)) ||
+              (r.mux==3 && ((r.dpam&63)==4 || (r.dpam&63)==6))) ||
+            r.orientation<0 || r.orientation>1 || (r.dpam&192)==128 ||
+            (a.problem==nx_alt::Sample::None && p.sampled-a.received<nx_alt::Sample::freshnessMs) ||
+            (p.contract.rdo&0x80000000u) || !((p.contract.rdo>>28)&7u) || !(p.contract.rdo&(1u<<25)) ||
+            !i.generation || i.generation==UINT32_MAX || !i.fresh(now) || i.error || i.voltageFault ||
+            i.sampled<=p.sampled || i.uv<4750000 || i.uv>5250000 || i.ua<0 || i.ua==INT32_MAX ||
+            !b.publishable() || b.phase!=6 || b.usb!=1 || !b.completedMs || b.completedMs>p.sampled ||
+            p.sampled-b.completedMs>=5000 || b.deciC<50 || b.deciC>420 || b.percent<20) return {};
+        struct Evidence {const nx_alt::Sample &alt; const nx_alt::Subscription::View &pan;
+                         const nx_ucsi::View &port;};
+        return {Link::from(Evidence{a,pan,p}),p.generation,i.generation,p.events.indications,i.sampled};
+    }
+    void record(const Pair &p) {
+        if (!p.gen || (p.gen==latest.gen && p.input==latest.input)) return;
+        prior=latest;
+        latest=p;
+    }
+    bool accepts(const Pair &p,uint64_t now) const {
+        return p.gen && p.gen==latest.gen && p.input==latest.input && p.measured==latest.measured &&
+            p.link.sampled==latest.link.sampled && p.next(prior,now);
+    }
+};
 } // namespace nx_display_usb

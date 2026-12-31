@@ -52,6 +52,7 @@ void reset(Integration &s) {
     nxPortDiagnostic=nxPortPending=nxInputPending=nxSensorsPending=nxPanPending=false;
     nxPortUnsent=false;
     nxHidWatch={}; nxHidQueued=false;
+    nxPanPairs={}; nxPanRefresh=0;
     nxTrialPending=nxPowerPending=nxExpectedPort=0;
     opens=pass=wakes=nxGlinkState=nxUcsiState=0;
     nxPortRequestedAt=nxPortVerifiedAt=0;
@@ -410,7 +411,7 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned fault=0;fault<56;++fault) {
+    for (unsigned fault=0;fault<76;++fault) {
         Integration s(2);
         reset(s);
         nxGlinkState=NxActive;
@@ -439,7 +440,7 @@ static void registerConnector() {
                 frame[32]=cci&2 ? 0x5a : 0x7b;
                 frame[33]=0x56; frame[34]=0x34; frame[35]=0x12;
                 frame[36]=cci&2 ? 0xfd : 0xfe;
-                if (fault==31 && word==0x406b0000u) {
+                if ((fault==31 || fault>=56) && word==0x406b0000u) {
                     frame[32]=0x2c; frame[33]=0xb1; frame[34]=4; frame[35]=0x13;
                 }
             }
@@ -535,8 +536,8 @@ static void registerConnector() {
                strstr(line,"indications=1 confirmed=1 last_gen=2 last_status=402b5a44") &&
                strstr(line,"features=012c am_count=3"));
         assert(s.enables==1 && !s.acks && !s.sensorsOpened);
-        if (fault>=32) {stagedDomains(s,fault-32);continue;}
-        if (fault==31) {
+        if (fault>=32 && fault<56) {stagedDomains(s,fault-32);continue;}
+        if (fault==31 || fault>=56) {
             // The monitor keeps Pin C assigned for an extended period.
             // Do not refresh that PAN or its age with connector queries.
             tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
@@ -548,7 +549,17 @@ static void registerConnector() {
             ++tick; send(dp,sizeof dp); send(response,sizeof response);
             const auto eventTime=tick;
             assert(nxPanView.notices==1 && nxPanView.confirmed==1 && nxAltReading.received==tick);
-            for (unsigned i=0;i<4;++i) {
+            const unsigned cycles=fault==72 || fault==73 ? 1u : 4u;
+            for (unsigned i=0;i<cycles;++i) {
+                tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            }
+            if (fault==73) {
+                // Reproduce a PAN invalidated by CCI at the first GET.
+                assert(!nx_ucsi_start(1)); pump(s); read(ack|2); command(0x10012);
+                read(status|2,0x406b0a44); command(0x30004); read(ack);
+                tick+=100; pump(s); command(0x10012);
+                read(status,0x406b0000); command(0x20004); read(ack);
+                assert(nxAltReading.problem==nx_alt::Sample::Change);
                 tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
             }
             auto retrieve=[&]() {
@@ -559,6 +570,101 @@ static void registerConnector() {
             assert(!nx_usb_input_submit()); pump(s);
             s.property(1,4798000,true); pump(s);
             s.property(3,878000,true); pump(s);
+            if (fault>=56) {
+                const auto before=nxPortView.generation;
+                auto info=[&](const char *what) {
+                    char out[120];
+                    const auto writes=s.enables+s.acks;
+                    assert(nx_pan_refresh_text(out,sizeof out)>0 && strstr(out,what));
+                    assert(!nx_pan_refresh_text(out,8) && !out[0] && writes==s.enables+s.acks && !guard.held);
+                };
+                assert(nx_pan_refresh_submit(before)<0 && !nxPanPending);
+                info("pan_refresh=idle");
+                tick+=30; assert(!nx_ucsi_start(1)); retrieve();
+                assert(nx_pan_refresh_submit(before+1)<0 && !nxPanPending);
+                assert(!nx_usb_input_submit()); pump(s);
+                s.property(1,fault==66 ? 4734000 : 4771000,true); pump(s);
+                s.property(3,872000,true); pump(s);
+                const auto gen=before+1;
+                assert(nxPortView.generation==gen && nxInputView.generation==2);
+                assert(nx_pan_refresh_submit(before)<0 && !nxPanPending);
+                if (fault==60) nxPortView.contract.rdo^=1;
+                if (fault==61) ++nxPortView.events.indications;
+                if (fault==62) nxBatteryReading.deciC=421;
+                if (fault==63) nxPanView.rx.svid=0;
+                if (fault==64) nxHidWatch.phase=nx_hid_watch::Armed;
+                if (fault==65) tick+=nx_ucsi::View::validMs;
+                if (fault==71) nxPanView.waiting=true;
+                if ((fault>=60 && fault<=66) || fault==71 || fault==72) {
+                    assert(nx_pan_refresh_submit(gen)<0 && !nxPanPending && s.enables==1);
+                    continue;
+                }
+                info("pan_refresh=ready");
+                assert(!nx_pan_refresh_submit(gen) && nxPanPending && !guard.held);
+                info("pan_refresh=pending");
+                assert(nx_pan_refresh_submit(gen)<0 && nx_ucsi_start(1)<0 && nx_usb_input_submit()<0);
+                if (fault==67) {
+                    tick+=1000; pump(s);
+                    assert(!nxPanPending && !nxPanView.refreshBase && s.enables==1);
+                    continue;
+                }
+                if (fault==68) {
+                    ++tick; send(dp,sizeof dp); send(response,sizeof response);
+                    assert(!nxPanPending && !nxPanView.refreshBase && s.enables==1 && s.acks==2);
+                    continue;
+                }
+                if (fault==69) {
+                    gSlave=kFatal; pump(s);
+                    assert(!nxPanPending && s.enables==1);
+                    continue;
+                }
+                s.expectRefresh=true;
+                pump(s);
+                assert(s.enables==2 && !nxPanPending && nxPanView.refreshBase==1 &&
+                       nxPanView.waiting && nxPanView.notices==1 && nxPanView.confirmed==1 &&
+                       nxAltReading.received==eventTime && !nxPortView.fresh(tick) && !nxInputView.fresh(tick));
+                info("pan_refresh=enabling");
+                if (fault==59) {
+                    tick+=NxPan::timeoutMs; pump(s);
+                    info("pan_refresh=failed");
+                    send(response,sizeof response);
+                    assert(nxPanView.state==NxPan::Failed && s.enables==2 && s.acks==1 && s.live.timed());
+                    continue;
+                }
+                uint8_t next[32]; memcpy(next,dp,sizeof next); next[20]=fault==70?3:67;
+                if (fault==74) next[14]=0;
+                if (fault==75) next[20]=68; // mismatched assignment
+                if (fault==57) {
+                    ++tick; send(next,sizeof next);
+                    assert(s.acks==1 && nxPanView.notices==2 && nxPanView.confirmed==1);
+                }
+                send(response,sizeof response);
+                if (fault!=57) {
+                    info("pan_refresh=quiet");
+                    assert(nxAltReading.received==eventTime && !nxAltReading.fresh(tick) && s.acks==1);
+                    if (fault==58) {
+                        assert(nx_pan_refresh_submit(gen)<0 && s.enables==2);
+                        continue;
+                    }
+                    ++tick; send(next,sizeof next);
+                }
+                info("pan_refresh=acking");
+                assert(s.acks==2 && nxPanView.notices==2 && nxPanView.confirmed==1);
+                send(response,sizeof response);
+                info("pan_refresh=notified");
+                assert(nxPanView.confirmed==2 && !nxPanView.waiting && nxAltReading.received>eventTime);
+                assert(nx_pan_refresh_submit(gen)<0 && !nxPortView.fresh(tick) && !nx_screen_hid_input(gen));
+                if (fault==74 || fault==75) {
+                    assert(!nxAltReading.mux && !nxAltReading.hpd);
+                    continue;
+                }
+                tick+=10;
+                assert(!nx_ucsi_start(1)); retrieve();
+                const auto route=nx_qmp::Route::select(nxAltReading,nxPanView,nxPortView,false,tick);
+                const auto aux=nx_dp_switch::Target::select(nxAltReading,nxPanView,nxPortView,false,tick);
+                assert(route.consistent() && aux.routed() && aux.hpd==(fault!=70) && s.enables==2 && s.acks==2);
+                continue;
+            }
             assert(nx_dpair_input(4)==1 && !nx_hid_watch_submit(4));
             assert(nx_hid_watch_begin(4,1,nx_hid_watch::Quiet));
             const auto start=tick;

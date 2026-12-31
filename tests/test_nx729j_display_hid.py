@@ -22,6 +22,19 @@ fake_sysctl() {
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$*" in
+        "-n kern.nxpan_refresh_info")
+            if [ -f refreshed ]; then
+                serial=6
+                if [ "$fault" = duplicate ]; then serial=5; fi
+                if [ "$fault" = broken ]; then echo "pan_refresh=failed gen=0 base=5 notices=5"; return; fi
+                echo "pan_refresh=notified gen=0 base=5 notices=$serial"
+            elif [ -f two ]; then
+                if [ "$fault" = mismatch ]; then n=9; fi
+                echo "pan_refresh=ready gen=$n base=0 notices=5"
+            elif [ "$fault" = spent ]; then echo "pan_refresh=quiet gen=0 base=5 notices=5"
+            else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
+        "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
+        "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
         "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdpair_check kern.nxdpair_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
             x=5
@@ -105,7 +118,15 @@ class DisplayHid(unittest.TestCase):
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
-                self.assertIn("inputs=2",p.stdout)
+                self.assertIn("alt=dp-hpd-low" if arg=="refresh-pan" else "inputs=2",p.stdout)
+
+    def test_refresh(self):
+        self.simulate("ok",0,"measure measure refresh",arg="refresh-pan")
+        self.simulate("spent",1,"",arg="refresh-pan")
+        for fault in ("mismatch","voltage","contract","stale"):
+            self.simulate(fault,1,"measure measure",arg="refresh-pan")
+        for fault in ("duplicate","broken"):
+            self.simulate(fault,1,"measure measure refresh",arg="refresh-pan")
 
     def test_renewal(self):
         for arg,check,start in (("keep-usb2","pair-check","pair-trial"),("keep-pin-c","preflight","trial")):
