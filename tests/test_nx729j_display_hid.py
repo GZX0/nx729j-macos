@@ -20,21 +20,26 @@ fake_sysctl() {
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$*" in
-        "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
+        "-n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
+        "-n kern.nxdpair_check kern.nxdpair_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
             x=5
             if [ "$fault" = changed ] && [ "$n" = 10 ]; then x=6; fi
             pan="pan=listening wait=0 notices=$x confirmed=$x err=0"
             alt="alt=dp port=0 events=7 age_ms=410 orientation=normal svid=ff01 mux=2 pin=3 hpd=1 irq_event=0 dp_mux_lanes=4 aux_target=normal gate=hpd gen=$n qmp_plan=dp4 usb_data=host qmp_gen=$n applied=0"
-            if [ "$fault" = expired ]; then alt='alt=expired port=0 events=7'; fi
+            if [ "$fault" = expired ] || [ "$arg" = test-usb2 ]; then alt='alt=expired port=0 events=7'; fi
+            if [ "$fault" = fresh ]; then alt="alt=dp port=0 events=7"; fi
             host="host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0"
             printf '%s\n' 0 0 "$pan" "$alt" "$pan" "$host" ;;
         "-w kern.nxscreen_hid_check=9") echo preflight >> calls; : > checked ;;
+        "-w kern.nxdpair_check=9") echo pair-check >> calls; : > checked ;;
         "-n kern.nxhost_audit")
             [ -f checked ] || exit 91
             state=checked
+            if [ "$arg" = test-usb2 ] && [ "$fault" != crossed ]; then state=dpair; fi
             if [ "$fault" = passive ]; then state=observed; fi
             echo "audit=$state gen=9 input=4 step=handoff rail=2 page=000 phy=3 err=0 reg=0013905c value=00000000 writes=0 dma=0 display=cc1" ;;
         "-w kern.nxscreen_hid_start=10") echo trial >> calls; : > started ;;
+        "-w kern.nxdpair_start=10") echo pair-trial >> calls; : > started ;;
         "-n kern.nxhost")
             [ -f started ] || exit 92
             count=2
@@ -79,7 +84,7 @@ class DisplayHid(unittest.TestCase):
             (kit/"mode").write_bytes((fault+"\n").encode())
             (kit/"calls").write_bytes(b"")
             p=subprocess.run([SH, NAME, arg], text=True, capture_output=True, cwd=kit,
-                             env=dict(os.environ, fault=fault, mode=mode, user=user),timeout=50)
+                             env=dict(os.environ, fault=fault, mode=mode, user=user, arg=arg),timeout=50)
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
@@ -90,6 +95,14 @@ class DisplayHid(unittest.TestCase):
         self.simulate("ok",1,"",user="501")
         self.simulate("ok",1,"",mode="0:666")
         self.simulate("expired",1,"")
+
+    def test_quiet_pair(self):
+        self.simulate("ok",0,"measure pair-check measure pair-trial",arg="test-usb2")
+        self.simulate("fresh",1,"",arg="test-usb2")
+        for fault in ("passive","crossed"):
+            self.simulate(fault,1,"measure pair-check",arg="test-usb2")
+        for fault in ("changed","voltage","contract","stale"):
+            self.simulate(fault,1,"measure pair-check measure",arg="test-usb2")
 
     def test_only_checked_pair(self):
         self.simulate("passive",1,"measure preflight")

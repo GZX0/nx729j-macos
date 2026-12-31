@@ -632,7 +632,7 @@ extern "C" uint32_t nx_host_audit_input(uint32_t generation) {
 }
 // Dedicated telemetry only. A high, expired or withdrawn HPD indication
 // must never masquerade as an idle DP mux for nx_hid_input or nx_host_input.
-template<bool trial>
+template<bool trial,bool independent=false>
 static uint32_t nxScreenInputGeneration(uint32_t generation) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock || !generation) return 0;
@@ -642,7 +642,8 @@ static uint32_t nxScreenInputGeneration(uint32_t generation) {
     const auto &i=nxInputView;
     const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
     const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
-        p.generation==generation && (trial ? nx_display_usb::pinC(nxAltReading,nxPanView,p,now)
+        p.generation==generation && (independent ? nx_display_usb::quietData(nxAltReading,nxPanView,p,now) :
+                                   trial ? nx_display_usb::pinC(nxAltReading,nxPanView,p,now)
                                           : nx_display_usb::port(nxAltReading,nxPanView,p,now)) &&
         b.phase==6 && b.publishable() && b.usb==1 && b.completedMs &&
         b.completedMs<=p.sampled && p.sampled-b.completedMs<5000 &&
@@ -656,6 +657,9 @@ static uint32_t nxScreenInputGeneration(uint32_t generation) {
 }
 extern "C" uint32_t nx_screen_audit_input(uint32_t generation) {
     return nxScreenInputGeneration<false>(generation);
+}
+extern "C" uint32_t nx_dpair_input(uint32_t generation) {
+    return nxScreenInputGeneration<true,true>(generation);
 }
 extern "C" uint32_t nx_screen_hid_input(uint32_t generation) {
     return nxScreenInputGeneration<true>(generation);

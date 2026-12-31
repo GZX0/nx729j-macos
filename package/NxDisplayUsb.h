@@ -63,6 +63,31 @@ inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,ui
            pinC(b.alt,b.pan,b.port,now) && int(b.alt.orientation)==cc.pin11;
 }
 
+// USB Type-C dedicates D+/D- independently of DP pin assignment. On a
+// quiet monitor GET_CONNECTOR_STATUS does not retrigger HPD. For this
+// separate entry use two fresh, confirmed UCSI snapshots and real CC/PMIC
+// readings. The last PAN is a change detector only, never a source of
+// polarity, HPD, lane ownership or routing. Require the entire quiet
+// interval to precede the first GET. No operation on QMP is permitted.
+inline bool quietData(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                      const nx_ucsi::View &p,uint64_t now) {
+    return port(a,pan,p,now) && a.problem==nx_alt::Sample::None &&
+        p.sampled-a.received>=nx_alt::Sample::freshnessMs &&
+        p.events.indications!=UINT32_MAX && p.events.lastGen && p.events.capGen &&
+        p.contract.rdo!=UINT32_MAX && ((p.contract.rdo>>28)&7u) &&
+        !(p.contract.rdo&0x80000000u) && (p.contract.rdo&(1u<<25)) &&
+        p.generation!=UINT32_MAX && pan.notices!=UINT32_MAX;
+}
+
+template<class Evidence,class Status>
+inline bool dataContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now) {
+    if (!contact(a,cc,b,now) || !quietData(a.alt,a.pan,a.port,now) ||
+        !quietData(b.alt,b.pan,b.port,now)) return false;
+    // The direction is supplied *only* by the PMIC and GPIO11. Do not
+    // compare or reconstruct orientation from any past mux state.
+    return cc.pin11==0 || cc.pin11==1;
+}
+
 // Retain identity, not permission. A second, independently sampled pair
 // must be from the SAME event and PD contract and arrive before the
 // original UCSI sample expires. The caller also matches both serials.

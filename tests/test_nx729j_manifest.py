@@ -38,6 +38,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
         stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
         for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text",
+                       "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",
                        "nxscreen_hid_check", "nxscreen_hid_start", "_nx_screen_hid_input",
                        "_nx_screen_check_submit", "_nx_screen_hid_submit",
                        "nxscreen_audit_start", "_nx_screen_audit_input", "_nx_screen_audit_submit",

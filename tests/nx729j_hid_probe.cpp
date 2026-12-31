@@ -309,11 +309,12 @@ struct Handset : InputHub {
         if (!permitPower) assert(pa==0xa600000+op && !value);
         return store32(unsigned(pa-0xa600000),value);
     }
-    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false) {
+    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false,bool quiet=false) {
         Worker worker{*this};
         worker.baseMs=clockBase;
         BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,link,wiring);
-        auto result=screen?board.runScreenHid(worker):normal?board.run():board.runHid(worker,source);
+        auto result=quiet?board.runDataHid(worker):screen?board.runScreenHid(worker):
+            normal?board.run():board.runHid(worker,source);
         assert(!locked && !running && writes==15);
         if (result.touched) {
             auto count=nread+nwrite;
@@ -331,6 +332,44 @@ struct Handset : InputHub {
         assert(!nread && !nwrite && !bells && !handoff && !sets && !children.interrupts);
     }
 };
+static void quietDock() {
+    for (unsigned flip=0;flip<2;++flip) for (unsigned mode=0;mode<=15;++mode) {
+        Handset b(false,flip,true,true);
+        auto &p=b.before.port;
+        auto &a=b.before.alt;
+        a.received=p.sampled-30000;
+        a.hpd=mode==1;
+        b.after=b.before;
+        switch (mode) {
+            case 2: ++a.received; break; // not a full quiet interval
+            case 3: a.irq=1; break;
+            case 4: a.withdraw(nx_alt::Sample::Change);break;
+            case 5: a.withdraw(nx_alt::Sample::Frame);break;
+            case 6: p.contract.rdo&=~(1u<<25);break; // USB communications not advertised
+            case 7: p.contract.rdo|=1u<<31;break;
+            case 8: p.status|=2;break;
+            case 9: b.before.pan.waiting=true;break;
+            case 10: b.pins.pin11^=1;break;
+            case 11: b.pins.raw.misc|=0x10;break;
+            case 12: b.pins.raw.misc|=0x04;break;
+            case 13: ++b.after.port.contract.rdo;break;
+            case 14: ++b.after.alt.events;break;
+            case 15: ++b.after.pan.notices; ++b.after.pan.confirmed;break;
+        }
+        reports.clear();
+        const auto r=b.trial(false,Wiring::UtmiOnly,Link::Usb2,false,false,true);
+        if (mode<2) {
+            assert(r.result==Result::Hub && r.halted && r.linkMbps==480 && r.inputs==2);
+            assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+            assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+        } else if (mode<13) {
+            assert(r.result==Result::Refused && !r.touched && !b.nwrite && !b.sets && reports.empty());
+        } else {
+            assert(r.halted && r.result==Result::Changed && !r.linkMbps && !r.config.number);
+        }
+        assert(liveObjects==1);
+    }
+}
 static void fourLaneDock() {
     for (unsigned flip=0;flip<2;++flip) {
         {
@@ -636,6 +675,7 @@ int main() {
     rejected();
     boards();
     fourLaneDock();
+    quietDock();
     directRootTests();
     return 0;
 }

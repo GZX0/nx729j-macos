@@ -34,7 +34,7 @@ class Transition {
     static constexpr uint64_t base=0x0a600000, dwc=base+0xc000, qs=base+0xf8800;
     static constexpr uint64_t phy=0x088e3000, gcc=0x100000, bcr=gcc+0x12000;
     Bus &hw;
-    bool auditOnly=false,sourceHid=false,screenHid=false;
+    bool auditOnly=false,sourceHid=false,screenHid=false,dataHid=false;
     uint64_t generation, since=0, last=0;
     Report out{};
     nx_ucsi::View insertion{};
@@ -65,7 +65,10 @@ class Transition {
         // A dock may retain its pin D assignment with HDMI unplugged.
         // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if (screenHid) {
+        if (dataHid) {
+            if (auditOnly || sourceHid || screenHid || sourceAudit || displayAudit ||
+                !nx_display_usb::dataContact(a,cc,b,last)) return fail(Stale);
+        } else if (screenHid) {
             if (auditOnly || sourceHid || sourceAudit || displayAudit ||
                 !nx_display_usb::inputContact(a,cc,b,last)) return fail(Stale);
         } else if (displayAudit) {
@@ -273,6 +276,11 @@ public:
     Report runScreenHid() {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
         screenHid=true;
+        return run();
+    }
+    Report runDataHid() {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        dataHid=true;
         return run();
     }
     Report runSourceHid() {

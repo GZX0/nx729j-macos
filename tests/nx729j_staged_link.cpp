@@ -542,6 +542,33 @@ static void registerConnector() {
             };
             screenSample(true);
             assert(nx_screen_hid_input(3)==1 && !nx_screen_hid_input(4) && !guard.held);
+            {
+                assert(!nx_dpair_input(3));
+                const auto saveTick=tick;
+                const auto savePort=nxPortView;
+                const auto saveInput=nxInputView;
+                const auto saveBattery=nxBatteryReading;
+                tick+=4100000;
+                nxPortView.sampled+=4100000;
+                nxInputView.sampled+=4100000;
+                nxBatteryReading.completedMs+=4100000;
+                nxBatteryReading.sampledMs+=4100000;
+                nxAltReading.hpd=0;
+                assert(!nx_screen_hid_input(3) && nx_dpair_input(3)==1);
+                assert(!nx_dpair_input(4) && !nx_dpair_input(2));
+                nxPortView.contract.rdo^=1u<<25;
+                assert(!nx_dpair_input(3));
+                nxPortView.contract.rdo^=1u<<25;
+                nxInputView.uv=4652000; assert(!nx_dpair_input(3));
+                nxInputView.uv=4798000; assert(nx_dpair_input(3)==1);
+                nxPortPending=1; assert(!nx_dpair_input(3)); nxPortPending=0;
+                nxInputPending=true; assert(!nx_dpair_input(3)); nxInputPending=false;
+                ++nxPanView.notices; assert(!nx_dpair_input(3)); --nxPanView.notices;
+                nxAltReading.hpd=1; assert(nx_dpair_input(3)==1 && !nx_screen_hid_input(3));
+                ++nxPortView.events.indications; assert(!nx_dpair_input(3));
+                tick=saveTick; nxPortView=savePort; nxInputView=saveInput; nxBatteryReading=saveBattery;
+                assert(!nx_dpair_input(3) && !guard.held);
+            }
             const int screenUv[]={4652000,4749999,4750000,4797000,5250000,5250001,8502000};
             for (const auto uv:screenUv) {
                 nxInputView.uv=uv;

@@ -1,6 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Explicit, short USB2 trial on a powered Pin C monitor with its own hub.
+# Explicit, short USB2 trial on a powered monitor with its own hub.
+# The independent-pair test never derives a direction or lane assignment
+# from expired display notifications. Both paths require two live pairs.
 # Never called by the passive observer, battery service or an HPD callback.
 set -efu
 unset CDPATH ENV BASH_ENV
@@ -8,10 +10,13 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-if [ "$#" != 1 ] || [ "$1" != test-pin-c ]; then
-    echo 'Usage: sh nx729j-display-hid.sh test-pin-c' >&2
-    exit 2
-fi
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-usb2' >&2; exit 2; }
+[ "$#" = 1 ] || usage
+case "$1" in
+    test-pin-c) independent=0; preflight=nxscreen_hid_check; start=nxscreen_hid_start; want=checked ;;
+    test-usb2) independent=1; preflight=nxdpair_check; start=nxdpair_start; want=dpair ;;
+    *) usage ;;
+esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
     stop 'Requires root on the phone.'
 trusted() {
@@ -37,9 +42,9 @@ esac
 # state is authoritative. The generation and power checks are repeated
 # under lock, at the PMIC contact, during handoff and throughout input.
 signal() {
-    rows=$(/usr/sbin/sysctl -n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan \
+    rows=$(/usr/sbin/sysctl -n "kern.$preflight" "kern.$start" kern.nxpan \
         kern.nxalt kern.nxpan kern.nxhost && printf '#') || return 1
-    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" '
+    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" -v independent="$independent" '
     NR==7 && $0=="#" {done=1; next}
     NR>6 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
     NR<3 {if ($0!="0") exit 1; next}
@@ -47,6 +52,13 @@ signal() {
         if (NF!=5 || $1!="pan=listening" || $2!="wait=0" || $5!="err=0" ||
             $3!~/^notices=[1-9][0-9]*$/ || $4!="confirmed=" substr($3,9)) exit 1
         pan=$0; next
+    }
+    NR==4 && independent {
+        # No HPD, mux or orientation is consumed. Reject a new notification.
+        # The kernel independently requires a quiet period and a fresh PD
+        # contract with the USB communications bit for every access.
+        if (NF!=3 || $1!="alt=expired" || $2!="port=0" || $3!~/^events=[1-9][0-9]*$/) exit 1
+        tag="pending " $3 " " pan; next
     }
     NR==4 {
         if (NF!=18 || $1!="alt=dp" || $2!="port=0" || $3!~/^events=[1-9][0-9]*$/ ||
@@ -97,24 +109,27 @@ read_one() {
     END {if (!done || NR!=2 || !line) exit 1; print line}'
 }
 
-tag=$(signal 0) || stop 'Need an idle controller and a live acknowledged Pin C HPD-high event.'
+tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
 side=${tag%% *}
 first=$(measure) || stop 'First PD and USB input pair rejected.'
 set -- $first
 g=$1; p=$2; pd=$3
 [ "$(signal "$g")" = "$tag" ] || stop 'Display changed before preflight.'
-/usr/sbin/sysctl -w "kern.nxscreen_hid_check=$g" >/dev/null || stop 'Preflight rejected.'
+/usr/sbin/sysctl -w "kern.$preflight=$g" >/dev/null || stop 'Preflight rejected.'
 left=15
 while :; do
     checked=$(read_one kern.nxhost_audit) || stop 'Invalid preflight response.'
     case "$checked" in
         audit=busy|"audit=running gen=$g") ;;
-        "audit=checked gen=$g input=$p step=handoff rail=2 page=000 phy=3 err=0 reg="????????" value="????????" writes=0 dma=0 display=$side")
+        "audit=$want gen=$g input=$p step=handoff rail=2 page=000 phy=3 err=0 reg="????????" value="????????" writes=0 dma=0 display=cc"[12])
+            if [ "$independent" = 0 ]; then
+                [ "${checked##*display=}" = "$side" ] || stop 'Different display direction.'
+            fi
             set -- $checked
             [ "$#" = 13 ] || stop 'Malformed preflight.'
             case "${9#reg=}${10#value=}" in *[!a-f0-9]*) stop 'Malformed preflight register.' ;; esac
             break ;;
-        *) printf '%s\n' "$checked"; stop 'Pin C preflight blocked.' ;;
+        *) printf '%s\n' "$checked"; stop 'USB2 preflight blocked.' ;;
     esac
     [ "$left" -gt 0 ] || stop 'Preflight still pending.'
     left=$((left-1)); /bin/sleep 0.10
@@ -125,7 +140,7 @@ set -- $second
 [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
     [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||
     stop 'Preflight no longer covers this generation.'
-/usr/sbin/sysctl -w "kern.nxscreen_hid_start=$1" >/dev/null || stop 'HID trial rejected.'
+/usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'HID trial rejected.'
 left=35
 while :; do
     result=$(read_one kern.nxhost) || stop 'HID response unavailable.'

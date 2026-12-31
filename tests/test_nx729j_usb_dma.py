@@ -62,6 +62,7 @@ bool check(HostDma &s, void *owner, bool (*held)(void *), bool (*halted)(void *)
                             "-o", obj], cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             raw = obj.read_bytes()
             for marker in (b"_nx_host_submit\x00", b"_nx_host_text\x00", b"_nx_host_input\x00",
+                           b"_nx_dpair_input\x00", b"_nx_dpair_submit\x00", b"_nx_dpair_check_submit\x00",
                            b"_nx_screen_hid_submit\x00", b"_nx_screen_check_submit\x00",
                            b"_nx_screen_hid_input\x00", b"_nx_screen_audit_submit\x00", b"_nx_screen_audit_input\x00",
                            b"_nx_host_audit_submit\x00", b"_nx_host_audit_text\x00", b"_nx_host_audit_input\x00",

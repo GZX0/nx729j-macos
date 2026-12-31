@@ -14,6 +14,8 @@ extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
 extern "C" int nx_screen_audit_submit(unsigned);
+extern "C" int nx_dpair_check_submit(unsigned);
+extern "C" int nx_dpair_submit(unsigned);
 extern "C" int nx_screen_check_submit(unsigned);
 extern "C" int nx_screen_hid_submit(unsigned);
 static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
@@ -231,6 +233,9 @@ extern "C" uint32_t nx_screen_audit_input(uint32_t g) {
     assert(!M::locked);
     return screenFixture && g==generation ? pairId : 0;
 }
+extern "C" uint32_t nx_dpair_input(uint32_t g) {
+    return screenFixture && !withdrawn && !missingAck && epoch>35000 ? nx_host_input(g) : 0;
+}
 extern "C" uint32_t nx_screen_hid_input(uint32_t g) {
     return screenFixture && !withdrawn && hpd && !missingAck ? nx_host_input(g) : 0;
 }
@@ -348,6 +353,40 @@ int main(int argc,char **argv) {
             // stop without writing any controller register.
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         }
+        return 0;
+    }
+    if (!strncmp(argv[1],"dpair",5)) {
+        generation=10; epoch=4150000;
+        passive=idleDock=screenFixture=screenMode=true;
+        bytes[1][0xa]=0x19; negotiated=0x406b0000;
+        assert(nx_dpair_submit(generation)==-EAGAIN);
+        highVoltage=true; assert(nx_dpair_check_submit(generation)==-EAGAIN);
+        highVoltage=false;
+        assert(!nx_screen_audit_submit(generation)); run();
+        assert(auditResult("audit=observed") && !writes && !M::writes);
+        ++generation; ++pairId; epoch+=180;
+        assert(nx_dpair_submit(generation)==-EAGAIN);
+        assert(!nx_dpair_check_submit(generation)); run();
+        assert(auditResult("audit=dpair") && auditResult("display=cc1"));
+        assert(!writes && !M::writes && mapped==closed);
+        ++generation; ++pairId; epoch+=200;
+        assert(nx_screen_hid_submit(generation)==-EAGAIN && nx_hid_submit(generation)==-EAGAIN);
+        changeContract=!strcmp(argv[1],"dpair-pd");
+        changePan=!strcmp(argv[1],"dpair-event");
+        if (!strcmp(argv[1],"dpair-old")) epoch+=4000;
+        if (changePan || changeContract || !strcmp(argv[1],"dpair-old")) {
+            assert(nx_dpair_submit(generation)==-EAGAIN && !pending && !M::writes && !writes);
+            return 0;
+        }
+        passive=false;
+        assert(!nx_dpair_submit(generation));
+        if (!strcmp(argv[1],"dpair-flip")) { bytes[1][0xb]=0xab; word(0xf10b004)=1; }
+        if (!strcmp(argv[1],"dpair-after")) changePan=true;
+        reenter=true;
+        run();
+        if (!strcmp(argv[1],"dpair")) {
+            assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
+        } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
     }
     if (!strncmp(argv[1],"pin-c",5)) {
