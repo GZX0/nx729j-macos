@@ -533,7 +533,7 @@ static int nx_aux_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_aux_request(oidp,arg1,1,req);
 }
-static const char d_nx_aux_check[] BDE_DC = "NX729J passive DPTX0 resources and Pin C measurement";
+static const char d_nx_aux_check[] BDE_DC = "NX729J passive DPTX0 resources and Pin C/D measurement";
 static const char d_nx_aux[] BDE_DC = "NX729J bounded DPTX0 receiver discovery on a confirmed second measurement";
 static const char d_nx_aux_result[] BDE_DC = "NX729J last DPTX0 observation, no user EDID or sink serial";
 SYSCTL_PROC(_kern, OID_AUTO, nxaux_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
@@ -556,7 +556,7 @@ static int nx_rbr_action SYSCTL_HANDLER_ARGS {
   const int rc=nx_rbr_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
-static const char d_nx_train[] BDE_DC = "NX729J one Pin C SST DPTX0 4-lane RBR link test without video or DMA";
+static const char d_nx_train[] BDE_DC = "NX729J one Pin C/D SST DPTX0 RBR link test without video or DMA";
 static const char d_nx_train_status[] BDE_DC = "NX729J DPTX0 link test and local and remote cleanup results";
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_train, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_rbr_action, "I", d_nx_train);
@@ -577,7 +577,7 @@ static int nx_chart_action SYSCTL_HANDLER_ARGS {
   const int rc=nx_chart_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
-static const char d_nx_chart[] BDE_DC = "NX729J one short DP0 hardware checkerboard on a trained Pin C monitor";
+static const char d_nx_chart[] BDE_DC = "NX729J one short DP0 hardware checkerboard on a trained Pin C/D monitor";
 static const char d_nx_chart_status[] BDE_DC = "NX729J DP0 video completion and idle counters without display contents";
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_pattern, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_chart_action, "I", d_nx_chart);

@@ -130,7 +130,7 @@ struct Switch {
         if (fault) return Failed;
         if (acquired) return Contended;
         if (!target.routed() || !target.event || !target.generation || !target.hpd ||
-            (target.irq && !target.service) || (target.service && target.lanes!=4) ||
+            (target.irq && !target.service) ||
             (target.lanes!=2 && target.lanes!=4) || !current(target)) return Stale;
         auto permitted=[&]() { return bus.owned() && bus.ownsIsolation() && current(target); };
         InputPads pads{};

@@ -480,7 +480,8 @@ static void monitorProbe(const char *arg) {
     attention=strstr(arg,"-irq")!=nullptr;
     irqChain=!strcmp(arg,"aux-chain");
     const bool train=chart || !strncmp(arg,"aux-rbr",7);
-    const bool reverse=!strcmp(arg,"aux-reverse") || !strcmp(arg,"aux-rbr-reverse");
+    const bool reverse=strstr(arg,"-reverse")!=nullptr;
+    splitLanes=strstr(arg,"-split")!=nullptr;
     const bool utmi=strstr(arg,"-utmi")!=nullptr;
     const bool warm=strstr(arg,"-warm")!=nullptr;
     const bool deny=strstr(arg,"-deny")!=nullptr;
@@ -492,6 +493,7 @@ static void monitorProbe(const char *arg) {
     bytes[1][0xa]=0x19;
     if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
     model::Board b(reverse,!warm);
+    if (splitLanes) b.split();
     if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
     if (!strcmp(arg,"aux-rbr-irq-second")) b.wire.serviceAt=2;
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
@@ -574,6 +576,7 @@ static void monitorProbe(const char *arg) {
             result("aux=blocked");
         } else {
             assert(strstr(line,"chart=sent") && strstr(line,"ticks=120") && strstr(line,"idle=1"));
+            assert(strstr(line,splitLanes?"width=1280 height=720":"width=1920 height=1080"));
             result("aux=pattern");result("step=dp-chart");
         }
         assert(b.firstFrame && b.pushes==1 && b.shutdowns==1 && !b.running);
@@ -585,6 +588,7 @@ static void monitorProbe(const char *arg) {
             result("aux=blocked");
         } else {
             assert(strstr(line,"rbr=trained") && strstr(line,"stable=1") && strstr(line,"source_idle=1"));
+            assert(strstr(line,splitLanes?"tx_lanes=2":"tx_lanes=4"));
             result("aux=trained");result("step=dp-rbr");
             assert(b.wire.commands>66 && b.shutdowns==1 && b.writes==fences);
         }

@@ -23,7 +23,8 @@ inline bool sameSm(unsigned a,unsigned b,bool display) {
 inline bool attention(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
                       const nx_ucsi::View &p,uint64_t now) {
     return (a.irq || a.irqChain) && a.irq<=1 && a.hpd==1 && a.svid==0xff01 &&
-        a.mux==2 && a.pin==3 && a.orientation<=1 && a.fresh(now) && a.received &&
+        ((a.mux==2 && a.pin==3) || (a.mux==3 && a.pin==4)) &&
+        a.orientation<=1 && a.fresh(now) && a.received &&
         a.events && a.events!=UINT32_MAX && a.events==pan.notices &&
         a.received<p.sampled && p.sampled-a.received>=80 &&
         (a.irqChain ? a.irqSince && a.irqSince<a.received &&
@@ -93,13 +94,15 @@ inline bool dataPartner(const nx_alt::Sample &a,const nx_alt::Subscription::View
         p.generation!=UINT32_MAX && pan.notices!=UINT32_MAX;
 }
 // A two-lane DP dock (Pin D) also retains D+/D-. Never hand the shared
-// pair of high-speed lanes to the USB controller here. AUX, training
-// and video still require a four-lane assignment and their own owner.
+// pair of high-speed lanes to the USB controller here. For display,
+// the dedicated owner must prove a parked USB PCS and idle PIPE.
 inline bool assigned(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
                      const nx_ucsi::View &p,uint64_t now,bool aux=false) {
-    if (aux) return pinC(a,pan,p,now,true);
-    if (!dataPartner(a,pan,p,now)) return false;
-    if (a.mux==2) return pinC(a,pan,p,now);
+    if (aux) {
+        if (!port(a,pan,p,now,true) || a.problem!=nx_alt::Sample::None ||
+            !((p.contract.rdo>>28)&7u) || (p.contract.rdo>>31) || !(p.contract.rdo&(1u<<25))) return false;
+    } else if (!dataPartner(a,pan,p,now)) return false;
+    if (a.mux==2) return pinC(a,pan,p,now,aux);
     if (a.mux!=3 || a.pin!=4 || a.hpd!=1 || a.svid!=0xff01) return false;
     const auto route=nx_qmp::Route::select(a,pan,p,false,now);
     return route.consistent() && route.mode==nx_qmp::Mode::Usb3Dp2 &&

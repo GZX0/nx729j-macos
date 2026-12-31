@@ -29,7 +29,7 @@ inline bool allowed(unsigned pa) {
         case lanes+0x10: case lanes+0x14: case lanes+0x18: case lanes+0x1c:
         case lanes+0x70: case lanes+0x78: case lanes+0x9c:
         case pll+0x118:
-        case link: case link+4: case link+8: case link+0x2c: case link+0x38:
+        case link: case link+4: case link+8: case link+0x2c: case link+0x38: case link+0x44:
             return true;
     }
     if (pa>=pll && pa<a)
@@ -163,9 +163,12 @@ class Rbr {
     bool serializer() {
         using namespace rbr;
         s.phase=TxStatus::Serializer;
+        // qmp_combo_configure_dp_phy: on Pin D power only the pair
+        // selected for DP by the actual Type-C orientation.
+        const unsigned power=p.r.before.lanePower();
         if (!apply(pll,kShengQmpV6DpSerdes) || !apply(pll,kShengQmpV6DpSerdesRbr) ||
             !apply(a,kShengQmpV6DpTx) || !apply(b,kShengQmpV6DpTx) ||
-            !set(lanes+0x14,15) || !set(lanes+0x18,0x7d) ||
+            !set(lanes+0x14,15) || !set(lanes+0x18,power) ||
             !set(lanes+0x1c,p.r.before.direction ? 0x4c:0x5c) ||
             !check(lanes+0x24,255,0x13) || !check(lanes+0x28,255,0xa4) ||
             !set(lanes+0x78,5) || !set(lanes+0x9c,5) || !set(lanes+0x70,1)) return false;
@@ -181,7 +184,9 @@ class Rbr {
     bool fifoSync() {
         using namespace rbr;
         s.phase=TxStatus::Fifo;
-        if (!set(a+0x58,0x10) || !set(a+0x54,0x3f) || !set(b+0x58,0x10) || !set(b+0x54,0x3f) ||
+        const bool both=p.r.before.count==4;
+        if (!set(a+0x58,0x10) || !set(a+0x54,both || p.r.before.direction ? 0x3f:0x15) ||
+            !set(b+0x58,0x10) || !set(b+0x54,both || !p.r.before.direction ? 0x3f:0x15) ||
             !write(lanes+0x10,0x18)) return false;
         p.delayUs(2000);
         return write(lanes+0x10,0x19) && wait(lanes+0xe4,3,3,s.phy,10000) && ready() &&
@@ -197,11 +202,14 @@ class Rbr {
             !check(link+4,UINT32_MAX,0) || !check(link+0x40,0x79,0)) return false;
         // Local mainlink soft reset only. Never reset the DPTX0 AHB
         // block, which would invalidate ownership of the AUX FIFO.
+        const unsigned count=p.r.before.count;
+        unsigned levels=0;
+        if (!p.get(link+0x44,levels) || levels==UINT32_MAX) return false;
         programmed=(ctrl&~(3u<<23))|(1u<<25)|1u;
         command=true;
         if (!write(link,ctrl|2) || !write(link,ctrl) || !write(link,programmed) ||
-            !set(link+0x38,0xe4) || !set(link+8,0x4137|(enhanced?64u:0u)) ||
-            !set(link+0x2c,0x21)) return false;
+            !set(link+0x38,0xe4) || !set(link+8,0x4107|((count-1u)<<4)|(enhanced?64u:0u)) ||
+            !set(link+0x2c,0x21) || !set(link+0x44,(levels&~31u)|(count==2?8u:5u))) return false;
         p.mainlink=live=true;
         s.phase=TxStatus::Driving;
         return p.attached() && settled();
@@ -210,7 +218,8 @@ public:
     Rbr(Port &port,TxBank &memory,TxStatus &out):p(port),bank(memory),s(out) {}
     bool start(bool enhanced) {
         using namespace rbr;
-        if (started || s.phase!=TxStatus::None) return false;
+        if (started || s.phase!=TxStatus::None || p.r.before.count!=p.r.link.lanes ||
+            (p.r.before.count!=4 && p.r.before.count!=2)) return false;
         s.phase=TxStatus::Inherited;
         if (!p.attached() || !settled() || !check(root,3,0) || !p.get(root+4,original) ||
             (original&0x371e) || !check(lanes+0x10,UINT32_MAX,0) || !check(lanes+0x18,255,0x67) ||

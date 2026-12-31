@@ -16,6 +16,25 @@ int main() {
     }
     assert(valid==4);
     Scratch tmp{}; TxBank tx{}; VideoBank fields{};Report r{};
+    for (unsigned i=0;i<16;++i) {
+        Board hw(i&1,i&2);
+        hw.prepareChart();
+        hw.split();
+        if (i&4) hw.wire.lanes=2;
+        hw.wire.laneCtrl[5]=1; hw.wire.laneCtrl[6]=2;
+        hw.wire.channel=(i&8)?AuxWire::Weak:AuxWire::Clean;
+        auto assignment=target(i&1);
+        assignment.lanes=2;
+        auto copy=hw;
+        assert(Probe<Board>(hw,r).run(assignment,10,true,{},tmp));
+        const auto prior=r.before;
+        assert(prior.count==2 && !hw.writes);
+        assert(!Probe<Board>(hw,r).run(target(i&1),11,false,prior,tmp,&tx,&fields) && !hw.writes);
+        assert(Probe<Board>(hw,r).run(assignment,11,false,prior,tmp,&tx,&fields));
+        assert(r.link.lanes==2 && r.link.width==1280 && r.link.height==720 &&
+               r.link.state==0x010077 && r.video.sent && r.video.restored && r.restored &&
+               !r.dirty && hw.wire.laneCtrl[5]==1 && hw.wire.laneCtrl[6]==2 && hw.equals(copy));
+    }
     for (unsigned i=0;i<4;++i) {
         Board hw(i&1,i&2);
         hw.prepareChart();

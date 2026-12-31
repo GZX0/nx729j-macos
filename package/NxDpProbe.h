@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One port, one stable Pin C assignment, one serialized DPTX0 AUX probe.
+// One port, one stable Pin C or D assignment, one serialized DPTX0 AUX probe.
 // SM8550 dispcc-sm8550.c, phy-qcom-qmp-combo.c (sm8550_usb3dpphy_cfg,
 // qmp_v4_dp_aux_init). A distinct request may train the mainlink.
 // No user modes, GX/DSI, USB PIPE, VBUS or tablet mux programming.
@@ -14,11 +14,13 @@ constexpr unsigned clock=cc+0x8058, mask=0x80000001u;
 static_assert(phy==SHENG_QMP_PHY_BASE+SHENG_QMP_DP_PHY_OFF &&
               clock==SHENG_DISPCC_BASE+SHENG_DISPCC_DPTX0_AUX_CBCR);
 struct Snapshot {
-    unsigned gpio[2]{}, ctl[2]{}, version=0, branch=0, direction=0, utmi=0;
+    unsigned gpio[2]{}, ctl[2]{}, version=0, branch=0, direction=0, utmi=0, count=0;
     bool cold=false, parked=false, service=false;
     bool pipeOff() const {return parked || utmi==3 || utmi==0x203;}
+    unsigned lanePower() const {return count==4 ? 0x7d : direction ? 0x6d : 0x75;}
     bool same(const Snapshot &s) const {
-        return utmi==s.utmi && service==s.service && version==s.version && branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
+        return count==s.count && utmi==s.utmi && service==s.service && version==s.version &&
+                branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
                 gpio[0]==s.gpio[0] && gpio[1]==s.gpio[1] && ctl[0]==s.ctl[0] && ctl[1]==s.ctl[1];
     }
 };
@@ -111,10 +113,15 @@ class Probe {
         return match(cc+0x8068,mask,0x80000000) && match(rbr::root,3,0) &&
             match(rbr::root+4,0x371f,0x101) && match(rbr::link,3,1) &&
             match(rbr::pll+0x1f8,1,1) && match(rbr::pll+0x1d0,3,3) &&
-            match(phy+0xe4,3,3) && match(phy+0x18,255,0x7d);
+            match(phy+0xe4,3,3) && match(phy+0x18,255,r.before.lanePower());
     }
     bool routing() {
-        return match(qmp+8,1,1) && match(qmp+4,1,0) && match(qmp,3,2) &&
+        // Pin D leaves the other pair reserved for USB3. Keep that
+        // client held in reset and its PIPE parked for this whole test.
+        const bool split=r.before.count==2;
+        return (!split || (r.before.pipeOff() && match(qmp+0x1c44,3,0) &&
+               match(qmp+0x1c00,1,1))) &&
+               match(qmp+8,1,1) && match(qmp+4,1,0) && match(qmp,3,split?3:2) &&
                match(qmp+0x10,3,r.before.direction?3:2) && match(qmp+0x1c,15,12) &&
                match(qmp+0xc,3,0);
     }
@@ -129,7 +136,9 @@ class Probe {
         const auto u=r.before.utmi;
         if (u && (r.before.parked || (u!=3 && u!=0x203 && u!=7 && u!=0x207))) return false;
         r.before.service=target.service;
-        if (!target.hpd || (target.irq && !target.service) || target.lanes!=4 || !target.routed() ||
+        r.before.count=target.lanes;
+        if (!target.hpd || (target.irq && !target.service) ||
+            (target.lanes!=4 && !(target.lanes==2 && r.before.pipeOff())) || !target.routed() ||
             !target.event || target.generation!=r.generation || !r.generation ||
             !bus.current() || !idle()) return false;
         auto &s=r.before;
@@ -170,7 +179,7 @@ class Probe {
         if (!program(clock,1,1,true) || !idle()) return false;
         r.stage=Report::Power;
         if (r.before.cold && (!program(qmp+8,1,1) ||
-            !program(qmp+0x10,3,r.before.direction?3:2) || !program(qmp,3,2) ||
+            !program(qmp+0x10,3,r.before.direction?3:2) || !program(qmp,3,r.before.count==2?3:2) ||
             !program(qmp+0x1c,15,12) || !program(qmp+4,1,0) ||
             !program(qmp+0x1c40,1,1))) return false;
         if (!routing() || !idle() || !match(phy+0x10,0x1f,0) ||
@@ -255,9 +264,9 @@ public:
                         if (!pattern) return true;
                         Pattern<Probe> output(*this,*pattern,r.video);
                         return output.show(m);
-                    },pattern!=nullptr);
-                },target.service) && attached();
-            } else success=transfer.discover(target.service) && attached();
+                    },pattern!=nullptr,r.before.count);
+                },target.service,r.before.count) && attached();
+            } else success=transfer.discover(target.service,r.before.count) && attached();
         }
         const auto stopped=r.stage;
         r.stage=Report::Restoring;

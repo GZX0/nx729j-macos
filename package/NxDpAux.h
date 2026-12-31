@@ -126,13 +126,14 @@ private:
         return true;
     }
 public:
-    bool discover(bool attention=false) {
-        return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;},attention);
+    bool discover(bool attention=false,unsigned available=4) {
+        return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;},attention,available);
     }
     template<class Accept>
-    bool discover(Accept accept,bool attention=false) {
+    bool discover(Accept accept,bool attention=false,unsigned available=4) {
         result={};
         scratch.erase();
+        if (available!=2 && available!=4) {fail(Sink::Timing);return false;}
         auto current=[&]() {return !result.error && io.attached();};
         auto native=[&](unsigned a,uint8_t *p,unsigned n){return send(true,true,a,p,n,false)==int(n);};
         auto transfer=[&](bool r,unsigned a,uint8_t *p,unsigned n,bool more){return send(false,r,a,p,n,more);};
@@ -145,7 +146,8 @@ public:
                 nx_dp_mode::discover(s,scratch.caps,scratch.raw,native,block,current) &&
                 (!attention || noService());
         if (!ok) fail(current() ? Sink::Data : Sink::Lost);
-        else if (!nx_dp_mode::pick(s.edid,s.dpcd.max_lanes,s.dpcd.max_link_rate_khz,selection)) {
+        else if (!nx_dp_mode::pick(s.edid,s.dpcd.max_lanes<available?s.dpcd.max_lanes:available,
+                                   s.dpcd.max_link_rate_khz,selection)) {
             fail(Sink::Timing);
             ok=false;
         } else if (!current()) {fail(Sink::Lost);ok=false;}

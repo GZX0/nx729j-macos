@@ -25,16 +25,16 @@ inline bool allowed(unsigned pa) {
 struct Plan {
     unsigned m,n,d,mvid,nvid,ht,vt,hstart,vstart,sync,active,tu,valid,valid2;
     unsigned endX,startY,endY;
-    bool select(const ShengDpTiming &t) {
+    bool select(const ShengDpTiming &t,unsigned lanes=4) {
         *this={};
         const auto h=unsigned(t.h_active)+t.h_blank, v=unsigned(t.v_active)+t.v_blank;
-        if (!nx_dp_mode::fits(t,4,162000) || t.h_sync_neg || t.v_sync_neg ||
+        if ((lanes!=2 && lanes!=4) || !nx_dp_mode::fits(t,lanes,162000) || t.h_sync_neg || t.v_sync_neg ||
             (t.refresh_hz!=50 && t.refresh_hz!=60) ||
             !((t.pixel_clock_khz==148500 && t.h_active==1920 && t.v_active==1080) ||
               (t.pixel_clock_khz==74250 && t.h_active==1280 && t.v_active==720)) ||
             h>3000 || v>1125 || h*v*t.refresh_hz!=t.pixel_clock_khz*1000u) return false;
         ShengDpTuParams params{};
-        if (!sheng_dp_calc_tu(&t,162000,4,&params) || params.tu_size<32 || params.tu_size>64 ||
+        if (!sheng_dp_calc_tu(&t,162000,lanes,&params) || params.tu_size<32 || params.tu_size>64 ||
             !params.valid_upper || params.valid_upper>params.tu_size) return false;
         // 810 MHz RBR VCO/2. Wide bus uses half the pixel clock for
         // PIXEL0 only. The MSA and link timings use the full pixel rate.
@@ -239,7 +239,7 @@ public:
     Pattern(Port &port,VideoBank &storage,Video &status):p(port),bank(storage),r(status) {}
     bool show(const ShengDpTiming &t) {
         r.stage=Video::Timing;
-        const bool ok=plan.select(t) && enable() && configure() && play();
+        const bool ok=plan.select(t,p.r.before.count) && enable() && configure() && play();
         r.restored=stop();
         if (!r.restored) p.videoHeld=true;
         if (!ok || !r.restored || !r.idle || !current()) return false;

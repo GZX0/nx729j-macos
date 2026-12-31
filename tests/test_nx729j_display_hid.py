@@ -29,16 +29,20 @@ fake_sysctl() {
         "-w kern.nxdp_train=10") echo train >> calls; : > started; : > training ;;
         "-w kern.nxdp_pattern=10") echo chart >> calls; : > started; : > chart ;;
         "-n kern.nxdp_video")
-            count=61; width=1920; idle=1
+            count=61; width=1920; height=1080; idle=1
+            if [ "$fault" = split ]; then width=1280; height=720; fi
             if [ "$fault" = badframes ]; then count=2; fi
             if [ "$fault" = baddim ]; then width=1280; fi
             if [ "$fault" = noidle ]; then idle=0; fi
-            echo "chart=sent gen=10 input=5 stage=7 width=$width height=1080 hz=60 frames=$count ticks=120 ready=00000001 events=00000049 idle=$idle restored=1" ;;
+            echo "chart=sent gen=10 input=5 stage=7 width=$width height=$height hz=60 frames=$count ticks=120 ready=00000001 events=00000049 idle=$idle restored=1" ;;
         "-n kern.nxdp_link")
-            stable=1; remote=1
+            stable=1; remote=1; width=1920; height=1080; lanes=4; status=017777
+            if [ "$fault" = split ]; then width=1280; height=720; lanes=2; status=010077; fi
+            if [ "$fault" = badlanes ]; then lanes=2; fi
+            if [ "$fault" = badalignment ]; then status=010077; fi
             if [ "$fault" = nolock ]; then stable=0; fi
             if [ "$fault" = noreturn ]; then remote=0; fi
-            echo "rbr=trained gen=10 input=5 stage=10 phase=9 failed=0 khz=162000 width=1920 height=1080 hz=60 pll=00000001 common=00000003 phy=00000003 main=00000040 tps=4 swing=0 pre=0 cr=1 eq=1 status=017777 stable=$stable sent=9 sink_idle=$remote source_idle=1 branches=4" ;;
+            echo "rbr=trained gen=10 input=5 stage=10 phase=9 failed=0 khz=162000 width=$width height=$height hz=60 pll=00000001 common=00000003 phy=00000003 main=00000040 tps=4 swing=0 pre=0 cr=1 eq=1 status=$status stable=$stable sent=9 sink_idle=$remote source_idle=1 branches=4 tx_lanes=$lanes" ;;
         "-n kern.nxaux")
             common="rail=2 page=000 reg=00000000 value=00000000 cold=1 parked=1 reverse=0 hw=10020000"
             if [ -f started ]; then
@@ -166,7 +170,7 @@ class DisplayHid(unittest.TestCase):
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
                 expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
-                self.assertIn(expects.get(arg,"inputs=2"),p.stdout)
+                self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
 
     def test_aux(self):
         self.simulate("ok",0,"measure aux-check",arg="check-aux")
@@ -176,6 +180,16 @@ class DisplayHid(unittest.TestCase):
         for fault in ("voltage","contract","stale","changed"):
             self.simulate(fault,1,"measure aux-check measure",arg="probe-aux")
         self.simulate("expired",1,"",arg="probe-aux")
+
+    def test_assigned_pair(self):
+        self.simulate("split",0,"measure aux-check",arg="check-aux-pin-d")
+        self.simulate("split",0,"measure aux-check measure aux-read",arg="probe-aux-pin-d")
+        self.simulate("split",0,"measure aux-check measure train",arg="train-link-pin-d")
+        self.simulate("split",0,"measure aux-check measure chart",arg="test-pattern-pin-d")
+        self.simulate("ok",1,"",arg="test-pattern-pin-d")
+        self.simulate("split",1,"",arg="train-link")
+        for fault in ("badlanes","badalignment"):
+            self.simulate(fault,1,"measure aux-check measure train",arg="train-link")
 
     def test_acknowledged_attention(self):
         self.simulate("pulse",0,"measure aux-check measure aux-read",arg="probe-aux")

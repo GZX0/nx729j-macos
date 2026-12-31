@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J: one 4-lane SST receiver on a fresh Pin C assignment. See
+// NX729J: one SST receiver on a fresh Pin C or Pin D assignment. See
 // Linux 6.18.66 drm_dp.h, drm_dp_helper.c and msm/dp/dp_ctrl.c.
 // The discovery entrypoint cannot enter this state machine. No mode,
 // drive strength, register or DPCD payload comes from a sysctl.
@@ -11,19 +11,20 @@ struct LinkResult {
     enum Stage : unsigned { Off, Timing, Standby, Source, Coding, Recovery, Equalization,
                             Disable, Stabilize, Show, Done };
     Stage stage=Off;
-    unsigned khz=0, width=0, height=0, hz=0, pattern=0;
+    unsigned khz=0, width=0, height=0, hz=0, pattern=0, lanes=0;
     unsigned swing=0, pre=0, cr=0, eq=0, state=0, sent=0;
     bool recovered=false, aligned=false, stable=false, receiverRestored=false, sourceRestored=false;
     bool pending=false;
 };
 
-inline bool chartMode(const ShengDpEdidInfo &edid,ShengDpTiming &m) {
+inline bool chartMode(const ShengDpEdidInfo &edid,ShengDpTiming &m,unsigned lanes=4) {
+    if (lanes!=4 && lanes!=2) return false;
     // Known progressive CTA timings, in order. Never synthesize a
     // fallback when no matching timing survived both EDID reads.
     constexpr unsigned order[]={16,4,31,19};
     for (auto id:order) for (const auto &entry:nx_dp_mode::codes) {
         if (entry.vic==id && nx_dp_mode::advertised(edid,entry.timing) &&
-            nx_dp_mode::fits(entry.timing,4,162000)) {m=entry.timing; return true;}
+            nx_dp_mode::fits(entry.timing,lanes,162000)) {m=entry.timing; return true;}
     }
     return false;
 }
@@ -56,15 +57,16 @@ class Training {
         // Permit only complete groups. A saved value may be written
         // back only to its original address on this same insertion.
         if (!p || !((index==0 && n==2) || (index==2 && n==1) ||
-                    (index==3 && n==4) || (index==7 && n==2))) return false;
+                    (index==3 && n==r.lanes) || (index==7 && n==2))) return false;
         if (returning) {
             if (memcmp(p,before+index,n) || !known(before)) return false;
         } else if (!index) {
-            if (p[0]!=6 || (p[1]&127)!=4) return false;
+            if (p[0]!=6 || (p[1]&127)!=r.lanes) return false;
         } else if (index==2) {
             if (*p!=0 && *p!=0x21 && *p!=0x22 && *p!=0x23 && *p!=7) return false;
         } else if (index==3) {
-            if (!level(p[0]) || p[0]!=p[1] || p[0]!=p[2] || p[0]!=p[3]) return false;
+            if (!level(p[0])) return false;
+            for (unsigned i=1;i<n;++i) if (p[0]!=p[i]) return false;
         } else if (p[0] || p[1]!=1) return false;
         if (!sameSink()) return false;
         r.pending=touched=true;
@@ -89,7 +91,7 @@ class Training {
         if (!touched) return true;
         if (!unchanged()) return false;
         if (current[2] && !write(2,before+2,1,true)) return false;
-        if (memcmp(current+3,before+3,4) && !write(3,before+3,4,true)) return false;
+        if (memcmp(current+3,before+3,r.lanes) && !write(3,before+3,r.lanes,true)) return false;
         if (memcmp(current+7,before+7,2) && !write(7,before+7,2,true)) return false;
         if (memcmp(current,before,2) && !write(0,before,2,true)) return false;
         return unchanged() && !memcmp(current,before,9);
@@ -98,7 +100,7 @@ class Training {
         if (v>3 || p>3 || v+p>3 || !sameSink() || !tx.levels(v,p)) return false;
         const uint8_t b=uint8_t(v|(p<<3)|(v==3?4:0)|(p==3?32:0));
         uint8_t setting[4]={b,b,b,b};
-        if (!write(3,setting,4)) return false;
+        if (!write(3,setting,r.lanes)) return false;
         r.swing=v; r.pre=p;
         return true;
     }
@@ -120,7 +122,7 @@ class Training {
     }
     bool synchronize(const ShengDpDpcdCaps &cap,unsigned interval) {
         r.stage=LinkResult::Coding;
-        uint8_t link[2]={6,uint8_t(4|(cap.enhanced_frame?128:0))}, coding[2]={0,1};
+        uint8_t link[2]={6,uint8_t(r.lanes|(cap.enhanced_frame?128:0))}, coding[2]={0,1};
         if (!unchanged() || !write(0,link,2) || !write(7,coding,2) || !unchanged()) return false;
         const unsigned crUs=cap.rev>=0x14 || !interval ? 100 : interval*4000;
         const unsigned eqUs=interval ? interval*4000 : 400;
@@ -131,10 +133,10 @@ class Training {
         for (unsigned i=0;i<10;++i) {
             ++r.cr;
             if (!sample(crUs,st)) return false;
-            if (sheng_dp_check_cr(st,4)) {r.recovered=true;break;}
+            if (sheng_dp_check_cr(st,r.lanes)) {r.recovered=true;break;}
             if (v==3 || i==9) return false;
             const uint8_t previous=v;
-            sheng_dp_adjust_levels(st,4,&v,&p);
+            sheng_dp_adjust_levels(st,r.lanes,&v,&p);
             repeated=v==previous ? repeated+1 : 0;
             if (repeated>=4 || !drive(v,p)) return false;
         }
@@ -144,28 +146,30 @@ class Training {
         if (!r.recovered || !pattern(r.pattern)) return false;
         for (unsigned i=0;i<6;++i) {
             ++r.eq;
-            if (!sample(eqUs,st) || !sheng_dp_check_cr(st,4)) return false;
-            if (sheng_dp_check_eq(st,4)) {r.aligned=true; break;}
-            sheng_dp_adjust_levels(st,4,&v,&p);
+            if (!sample(eqUs,st) || !sheng_dp_check_cr(st,r.lanes)) return false;
+            if (sheng_dp_check_eq(st,r.lanes)) {r.aligned=true; break;}
+            sheng_dp_adjust_levels(st,r.lanes,&v,&p);
             if (i==5 || !drive(v,p)) return false;
         }
         r.stage=LinkResult::Disable;
         if (!r.aligned || !pattern(0)) return false;
         r.stage=LinkResult::Stabilize;
-        r.stable=sample(eqUs,st) && sheng_dp_check_eq(st,4) && unchanged();
+        r.stable=sample(eqUs,st) && sheng_dp_check_eq(st,r.lanes) && unchanged();
         return r.stable;
     }
 public:
     Training(Transfer<IO> &t,Tx &source,LinkResult &status):auxiliary(t),tx(source),r(status) {}
     template<class Show>
-    bool run(const ShengDpStatusSnapshot &s,const uint8_t *caps,Show show,bool chart=false) {
+    bool run(const ShengDpStatusSnapshot &s,const uint8_t *caps,Show show,bool chart=false,unsigned count=4) {
         if (r.stage!=LinkResult::Off || touched) return false;
         r.stage=LinkResult::Timing;
         ShengDpTiming mode{};
         if (!caps || !s.dpcd_ok || !s.edid_bytes || (caps[14]&127)>4 || (caps[13]&1) ||
-            s.dpcd.max_lanes!=4 || s.dpcd.max_link_rate_khz<162000 ||
-            !(chart?chartMode(s.edid,mode):nx_dp_mode::pick(s.edid,4,162000,mode)) ||
+            (count!=2 && count!=4) || (s.dpcd.max_lanes!=2 && s.dpcd.max_lanes!=4) ||
+            s.dpcd.max_lanes<count || s.dpcd.max_link_rate_khz<162000 ||
+            !(chart?chartMode(s.edid,mode,count):nx_dp_mode::pick(s.edid,count,162000,mode)) ||
             !sameSink()) return false;
+        r.lanes=count;
         r.khz=162000; r.width=mode.h_active; r.height=mode.v_active; r.hz=mode.refresh_hz;
         r.stage=LinkResult::Standby;
         if (auxiliary.result.frames>188 || !save(s.dpcd)) return false;
@@ -177,7 +181,7 @@ public:
             ok=sameSink() && show(mode) && sameSink();
             if (ok && chart) {
                 uint8_t st[6]{};
-                ok=sample(400,st) && sheng_dp_check_eq(st,4);
+                ok=sample(400,st) && sheng_dp_check_eq(st,r.lanes);
                 r.stable=ok;
             }
         }

@@ -674,7 +674,7 @@ static void registerConnector() {
             assert((pinClient?nx_screen_hid_input(4):nx_dpair_input(4))==1);
             assert(!(pinClient?nx_dpair_input(4):nx_screen_hid_input(4)));
             assert(!nx_hid_watch_submit(4));
-            if (scenario>=92) assert(!nx_aux_input(4) && !nx_ss_input(4));
+            if (scenario>=92) assert(nx_aux_input(4) && !nx_ss_input(4));
             assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::Screen:nx_hid_watch::Quiet));
             const auto start=tick;
             unsigned tapered=0;
@@ -1173,8 +1173,8 @@ static void registerConnector() {
             nxAltReading.hpd=0; assert(!nx_screen_hid_input(3)); nxAltReading.hpd=1;
             nxAltReading.irq=1; assert(!nx_screen_hid_input(3)); nxAltReading.irq=0;
             nxAltReading.pin=4; nxAltReading.mux=3;
-            assert(nx_screen_hid_input(3)==1 && !nx_aux_input(3) && !nx_ss_input(3));
-            nxPortView.contract.rdo^=1u<<25;assert(!nx_screen_hid_input(3));
+            assert(nx_screen_hid_input(3)==1 && nx_aux_input(3)==1 && !nx_ss_input(3));
+            nxPortView.contract.rdo^=1u<<25;assert(!nx_screen_hid_input(3) && !nx_aux_input(3));
             nxPortView.contract.rdo^=1u<<25;
             nxAltReading.irq=1; assert(!nx_screen_hid_input(3) && !nx_aux_input(3));
             nxAltReading.irq=0;

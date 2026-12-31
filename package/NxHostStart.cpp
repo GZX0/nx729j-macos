@@ -534,7 +534,7 @@ public:
         if (!auxOnly || !mapped || (pa&3)) return nullptr;
         if (pa>=0x88e8000 && pa<0x88eb000) return pages[Combo].va+(pa-0x88e8000)/4;
         if (pa>=0xaf08000 && pa<=0xaf09000) return pages[DispClock].va+(pa-0xaf08000)/4;
-        if (pa>=0xae90000 && (pa<=0xae90400 || (training && pa<=0xae90440) ||
+        if (pa>=0xae90000 && (pa<=0xae90400 || (training && pa<=0xae90444) ||
                               (chart && (nx_dp_aux::chart::allowed(pa) || pa==0xae9107c)))) return pages[Dptx].va+(pa-0xae90000)/4;
         if (pa==0xf15a000 || pa==0xf15a004 || pa==0xf15b000 || pa==0xf15b004)
             return pages[AuxSwitch].va+(pa-0xf158000)/4;
@@ -838,7 +838,7 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
 // 4 DPTX0 preflight, 5 DPTX0 AUX only. Both exclude xHC and USB DMA.
 // Only the separate display wrappers may touch a quiescent display
-// mux. Mode 6 trains a 4-lane RBR link. Only mode 7 may additionally
+// mux. Mode 6 trains an assigned 2/4-lane RBR link. Only mode 7 may additionally
 // run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
@@ -1034,10 +1034,10 @@ extern "C" int nx_rbr_text(char *out,size_t n) {
     const int k=snprintf(out,n,
         "rbr=%s gen=%u input=%u stage=%u phase=%u failed=%u khz=%u width=%u height=%u hz=%u "
         "pll=%08x common=%08x phy=%08x main=%08x tps=%u swing=%u pre=%u cr=%u eq=%u status=%06x "
-        "stable=%u sent=%u sink_idle=%u source_idle=%u branches=%u",
+        "stable=%u sent=%u sink_idle=%u source_idle=%u branches=%u tx_lanes=%u",
         outcome,d.generation,d.input,unsigned(l.stage),unsigned(t.phase),unsigned(t.failed),
         l.khz,l.width,l.height,l.hz,t.ready,t.common,t.phy,t.main,l.pattern,l.swing,l.pre,l.cr,l.eq,
-        l.state,unsigned(l.stable),l.sent,unsigned(l.receiverRestored),unsigned(l.sourceRestored),t.switches);
+        l.state,unsigned(l.stable),l.sent,unsigned(l.receiverRestored),unsigned(l.sourceRestored),t.switches,l.lanes);
     if (k<=0 || size_t(k)>=n) {out[0]=0;return 0;}
     return k;
 }

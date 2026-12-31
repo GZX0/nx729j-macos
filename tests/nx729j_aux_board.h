@@ -33,7 +33,8 @@ struct Board {
         } else if (pa==chart::branch) {
             if (v&1) {
                 assert(word(pixel+4)==0x2201 && word(pixel+8)==11);
-                assert(word(pixel+12)==((~(120u-11u))&65535u) && word(pixel+16)==((~120u)&65535u));
+                const unsigned div=wire.assigned==2 ? 240 : 120;
+                assert(word(pixel+12)==((~(div-11u))&65535u) && word(pixel+16)==((~div)&65535u));
                 if (videoFault!=2) word(pa)=1;
             } else {
                 assert(!running && !word(p0) && !(word(p0+0x10)&1));
@@ -82,7 +83,8 @@ struct Board {
             else word(pa)=v;
         } else if (pa==pll+0x118 || pa==lanes+0x10) {
             if (pa==pll+0x118 && v==32) {
-                assert(word(lanes+0x10)==9 && word(lanes+0x18)==0x7d && word(lanes+0x70)==1);
+                assert(word(lanes+0x10)==9 && word(lanes+0x18)==lanePower() && word(lanes+0x70)==1);
+                assert((word(qmp+0x1c)&15)==12 && !word(qmp+0x1c44));
                 assert(word(pll+0x3c)==5 && word(pll+0x88)==0x34 && word(pll+0x80)==0x37);
                 assert(word(lanes+0x1c)==(word(tlmm+11*4096+4) ? 0x4cu : 0x5cu));
                 if (faultTx!=1) {word(pll+0x1f8)=1; word(pll+0x1d0)=3;}
@@ -99,11 +101,15 @@ struct Board {
             assert(word(cb)==1 && word(intf)==1 && word(lanes+0xe4)==3);
             if (pa==link+4 && faultTx!=6) {
                 if (v==0x80) {
+                    const bool split=wire.assigned==2;
+                    const bool rev=word(tlmm+11*4096+4);
+                    assert((word(link+8)&0x30)==(split?0x10u:0x30u) && (word(link+0x44)&31)==(split?8u:5u));
+                    assert(word(a+0x54)==(split && !rev?0x15u:0x3fu) && word(b+0x54)==(split && rev?0x15u:0x3fu));
                     assert(patternEnabled && !running && word(chart::branch)==1 &&
                         word(chart::p0)==1 && word(chart::p0+0x10)==1 && word(chart::p0+0x60)==256 &&
-                        word(chart::p0+0x64)==5 && word(link+0x1c)==((1125u<<16)|2200u) &&
-                        word(link+0x28)==((1080u<<16)|1920u) && !wire.laneCtrl[2] && wire.after);
-                    assert(word(link+0x10)*12==word(link+0x18)*11);
+                        word(chart::p0+0x64)==5 && word(link+0x1c)==(split?((750u<<16)|1650u):((1125u<<16)|2200u)) &&
+                        word(link+0x28)==(split?((720u<<16)|1280u):((1080u<<16)|1920u)) && !wire.laneCtrl[2] && wire.after);
+                    assert(word(link+0x10)*(split?24:12)==word(link+0x18)*11);
                     firstFrame=writes;
                     running=true;
                     videoSince=since;
@@ -124,6 +130,13 @@ struct Board {
         assert(size<256);
         regs[size].addr=pa;
         return regs[size++].value;
+    }
+    unsigned lanePower() {
+        return wire.assigned==4 ? 0x7d : word(tlmm+11*4096+4)?0x6d:0x75;
+    }
+    void split() {
+        wire.assigned=2;
+        if (!(word(qmp+4)&1)) word(qmp)=3;
     }
     Board(bool reverse=false,bool cold=false,bool input=true,bool gated=true) {
         word(cc+0x9000)=0x80000000;word(cc+0x80a4)=1;
@@ -178,8 +191,8 @@ struct Board {
             if (pa==trans && v) {
                 assert(cable && word(enable)==0x201 && word(enable+4)==0 && word(mode)==0x201);
                 assert(word(mode+4)==3*word(tlmm+11*4096+4) && word(branch)==1 &&
-                       word(qmp)==2 && word(qmp+0x1c)==12 &&
-                       (word(phy+0x18)==0x67 || (tx && word(phy+0x18)==0x7d)));
+                       word(qmp)==(wire.assigned==2?3u:2u) && word(qmp+0x1c)==12 &&
+                       (word(phy+0x18)==0x67 || (tx && word(phy+0x18)==lanePower())));
             }
             return wire.store(pa,v);
         }

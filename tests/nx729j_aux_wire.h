@@ -14,6 +14,7 @@ struct AuxWire {
     enum Channel { Clean, NoRecovery, NoAlignment, DropClock, Weak, FailedExit, ChangedPeer, Concurrent, Reserved };
     Channel channel=Clean;
     bool allowLink=false;
+    unsigned assigned=4;
     unsigned linkReads=0, linkWrites=0, cr=0, eq=0, after=0, nackAt=0, changeAt=0;
     uint8_t version=0x14, types=3, interval=0, power=1, mst=0, lanes=4, laneCtrl[9]{}, assr=0;
     void native(unsigned a,bool reading) {
@@ -27,12 +28,13 @@ struct AuxWire {
             return;
         }
         if (a==0x202 && reading && n==6) {
-            assert(laneCtrl[0]==6 && (laneCtrl[1]&127)==4 && laneCtrl[7]==0 && laneCtrl[8]==1);
+            assert(laneCtrl[0]==6 && (laneCtrl[1]&127)==assigned && laneCtrl[7]==0 && laneCtrl[8]==1);
             if (laneCtrl[2]==0x21) {
                 ++cr;
                 if (channel==NoRecovery) return;
-                if (channel==Weak && cr==1) {rx[5]=0x50;return;}
-                rx[0]=rx[1]=0x11;
+                if (channel==Weak && cr==1) {rx[assigned==2?4:5]=0x50;return;}
+                rx[0]=0x11;
+                if (assigned==4) rx[1]=0x11;
             } else {
                 if (laneCtrl[2]) {
                     assert(laneCtrl[2]==0x22 || laneCtrl[2]==0x23 || laneCtrl[2]==7);
@@ -45,12 +47,14 @@ struct AuxWire {
                     ++after;
                     if (channel==FailedExit) return;
                 }
-                rx[0]=rx[1]=0x77;rx[2]=channel==ChangedPeer ? 0x41 : 1;
+                rx[0]=0x77;
+                if (assigned==4) rx[1]=0x77;
+                rx[2]=channel==ChangedPeer ? 0x41 : 1;
             }
             return;
         }
         assert(!reading && ((a==0x100 && n==2) || (a==0x102 && n==1) ||
-                           (a==0x103 && n==4) || (a==0x107 && n==2)));
+                           (a==0x103 && n==assigned) || (a==0x107 && n==2)));
         memcpy(laneCtrl+(a-0x100),tx+4,n);
     }
     static void checksum(uint8_t *v) {

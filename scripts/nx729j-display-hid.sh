@@ -1,7 +1,8 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
 # Explicit USB2 HID, DPTX0 AUX read or RBR test on a powered monitor.
-# train-link uses the four DP lanes. It reports synchronization only.
+# Pin C uses four DP lanes. The explicit -pin-d display actions use two.
+# train-link reports synchronization only.
 # Only test-pattern may request the built-in P0 video generator.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
@@ -15,7 +16,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux|probe-aux|train-link|test-pattern' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -23,7 +24,11 @@ case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
 refresh=0
 pin_d=0
-case "$1" in test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;; esac
+case "$1" in
+    test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d)
+        pin_d=1; set -- "${1%-pin-d}" ;;
+esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
@@ -242,14 +247,16 @@ if [ "$aux" != 0 ]; then
             stop 'Training or release incomplete. Do not repeat.'
         }
         row=$(read_one kern.nxdp_link) || stop 'No final training result.'
-        printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" '
-        NR!=1 || NF!=25 || $1!="rbr=trained" || $2!="gen=" g || $3!="input=" i ||
+        printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v split_lanes="$pin_d" '
+        NR!=1 || NF!=26 || $1!="rbr=trained" || $2!="gen=" g || $3!="input=" i ||
         $4!="stage=10" || $5!="phase=9" || $6!="failed=0" || $7!="khz=162000" ||
         $8!~/^width=[1-9][0-9]*$/ || $9!~/^height=[1-9][0-9]*$/ || $10!~/^hz=[1-9][0-9]*$/ ||
         $11!~/^pll=[0-9a-f]+[13579bdf]$/ || $12!~/^common=[0-9a-f]+[37bf]$/ ||
         $13!~/^phy=[0-9a-f]+[37bf]$/ || $14!~/^main=[0-9a-f]+$/ ||
         $15!~/^tps=[234]$/ || $16!~/^swing=[0-3]$/ || $17!~/^pre=[0-3]$/ ||
-        $18!~/^cr=([1-9]|10)$/ || $19!~/^eq=[1-6]$/ || $20!~/^status=[0-9a-f][13579bdf][7f][7f][7f][7f]$/ ||
+        $18!~/^cr=([1-9]|10)$/ || $19!~/^eq=[1-6]$/ ||
+        $20!~/^status=[0-9a-f][13579bdf][0-9a-f][0-9a-f][7f][7f]$/ ||
+        (!split_lanes && substr($20,10,2)!~/^[7f][7f]$/) || $26!=(split_lanes?"tx_lanes=2":"tx_lanes=4") ||
         $21!="stable=1" || $22!~/^sent=[1-9][0-9]*$/ || $23!="sink_idle=1" ||
         $24!="source_idle=1" || $25!="branches=4" {exit 1}
         {print}
