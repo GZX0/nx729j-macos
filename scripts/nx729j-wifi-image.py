@@ -114,13 +114,14 @@ def read_file(raw, links, entry):
     return cells, content
 
 
-def fixed_payloads(raw, links):
-    """Track the unchanged extents and bytes, including the persistent Data seed."""
+def fixed_payloads(raw, links, *, addon_sha256=None):
+    """Track the extents and bytes, including the persistent Data seed."""
     result = {}
     for entry in FIXED_PAYLOADS:
         cells, content = read_file(raw, links, entry)
         result[entry] = cells, sha(content)
-    require(result[ADDON][1] == R5_ADDON_SHA, "wrong R5 GPU/WCN7850 addon")
+    expected = R5_ADDON_SHA if addon_sha256 is None else addon_sha256
+    require(result[ADDON][1] == expected, "wrong R5 GPU/WCN7850 addon")
     return result
 
 
@@ -735,7 +736,12 @@ def encode(header, prefix, dtb, raw):
 
 def build(source, kernel_file, output=None, test_only=False, *, battery=None, ssh_on_boot=False,
           keystore=False, kernel_sha256=None, native_hidpi=False, simple_menu=False, screen_settings=False,
-          two_finger_scroll=False, control_center=False):
+          two_finger_scroll=False, control_center=False, preferred_rotation=None):
+    """Optionally pair the verified R5 menu and addon with Metal before a single encoding."""
+    if preferred_rotation is not None:
+        require(kernel_sha256 and battery == "online" and simple_menu and keystore and screen_settings
+                and control_center and ssh_on_boot and native_hidpi and not (test_only or two_finger_scroll),
+                "rotation requires the pinned online desktop and a kernel digest")
     require(not screen_settings or (keystore and simple_menu), "--screen-settings requires --keystore --simple-menu")
     controls = two_finger_scroll or control_center
     require(not controls or (simple_menu and native_hidpi and ssh_on_boot and
@@ -808,6 +814,17 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
         replace_file(raw, links, ADT, ac, tree)
     new_mc = replace_file(raw, links, MENU, mc, menu)
     expected_free = free + len(kc) + len(mc) - len(new_kc) - len(new_mc)
+    if preferred_rotation is not None:
+        # Allocate after shrinking the R5 menu, as in the original two-pass build.
+        # This preserves the exact cluster order without encoding an intermediate image.
+        gc, original = read_file(raw, links, ADDON)
+        require((gc, sha(original)) == fixed[ADDON], "R5 addon changed before pairing")
+        menu, addon = preferred_rotation(menu, kernel, original)
+        updated = replace_file(raw, links, ADDON, gc, addon)
+        require(replace_file(raw, links, MENU, new_mc, menu) == new_mc, "unexpected GPU menu allocation")
+        expected_free += len(gc) - len(updated)
+        fixed[ADDON] = updated, sha(addon)
+        del original, addon
     require(links[2:].count(0) == expected_free, "unexpected FAT allocation")
     image = encode(header, prefix, dtb, raw)
     expected = sha(raw)
@@ -824,18 +841,25 @@ def build(source, kernel_file, output=None, test_only=False, *, battery=None, ss
             "kernel or menu FAT readback failed")
     require(read_file(raw, links, ADT) == (ac, tree), "WLAN ADT readback failed")
     if from_r5:
-        require(fixed_payloads(raw, links) == fixed, "R5 payloads changed")
+        require(fixed_payloads(raw, links, addon_sha256=fixed[ADDON][1]) == fixed, "R5 payloads changed")
         require(image[:8] == header[:8] and image[12:4096] == header[12:], "R5 boot header changed")
-        print("R5 GPU/WCN7850 addon, Data seed, trust and root policies verified unchanged")
+        if preferred_rotation is not None:
+            print("Metal rotation paired with original R5 files, addon SHA256", fixed[ADDON][1])
+            print("R5 Data seed, trust and root policies verified unchanged")
+        else:
+            print("R5 GPU/WCN7850 addon, Data seed, trust and root policies verified unchanged")
+    digest = sha(image)
     if output is not None:
         with output.open("xb") as f:
             f.write(image)
-        require(sha(output.read_bytes()) == sha(image), "output file mismatch")
+        require(sha(output.read_bytes()) == digest, "output file mismatch")
     print("kernel FAT readback SHA256", sha(recovered), "clusters", len(kc), "->", len(new))
     print("WLAN ADT SHA256", sha(tree), "clusters", len(ac))
     print("Menu bytes", len(menu), "clusters", len(mc), "->", len(new_mc), "FAT free bytes", expected_free * CLUSTER)
     print("XNU args bytes", [len(e["args"]) for e in tomllib.loads(menu.decode())["entry"][:-1]])
-    print("TEST ONLY" if test_only else "WCN7850", output or "In-memory only", len(image), "SHA256", sha(image))
+    print("TEST ONLY" if test_only else "WCN7850", output or "In-memory only", len(image), "SHA256", digest)
+    if preferred_rotation is not None:
+        return digest
 
 
 def main(argv=None):

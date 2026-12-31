@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Enable paired NX729J Metal rotation on a verified *copy* of an R5 desktop build.
+"""Build one NX729J Metal desktop from R5, the staged kernel and its signed worker.
 
-Build the CPU fallback first with nx729j-wifi-image.py. Only two pinned menu
-profiles are accepted. Keep the original worker-free image for rollback.
+Use R5 WORKER OUTPUT --kernel STAGE --kernel-sha256 HASH --worker-sha256 HASH.
+The original CPU_IMAGE WORKER OUTPUT --cpu-sha256 HASH --worker-sha256 HASH
+mode remains available for existing, separately verified images.
 """
 import argparse
 from pathlib import Path
@@ -21,6 +22,7 @@ MENUS = {
     "d5c614812f067cf575f51e6433751f18bcfcdff73da9c39621fc5a697d7b9efa": True,
     "09c49487404ec097ae885b517513480ce29a4567cd4bb5c180c3279231c95a4b": False,
 }
+PREFERRED_MENU_SHA = "1978f40ba07e41c3c803a7189446d7a23fe1e95d04905f79da5203d2478962e1"
 REQUIRED = (b"_nx_rotation_offer\0", b"_nx_rotation_withdraw\0", b"_nx_legacy_rotation_done\0",
             b"_nx_legacy_rotation_enabled\0", b"_nx_rotation_text\0", b"_sysctl__kern_nxrot\0",
             b"_nx_legacy_blit\0", b"_native_adreno_fences_detail\0", b"NX729JRotationABI\0", b"-nxr\0")
@@ -117,11 +119,32 @@ def enable(menu,kernel):
     return new
 
 
-def pack(base,base_digest,executable,worker_digest,output):
-    require(not output.exists(), "output already exists")
+def read_client(executable, worker_digest):
     require(executable.stat().st_size<=2<<20, "oversize worker")
     worker=executable.read_bytes()
     client_check(worker,worker_digest)
+    return worker
+
+
+def build_preferred(source, kernel_file, executable, output=None, *, kernel_sha256, worker_sha256):
+    """Return the final SHA256. Omit output for an entirely in-memory round trip."""
+    require(output is None or not output.exists(), "output already exists")
+    worker = read_client(executable, worker_sha256)
+
+    def pair(menu, kernel, original):
+        require(MENUS.get(sha(menu)) is True, "expected the online R5 desktop")
+        enabled = enable(menu, kernel)
+        require(sha(enabled) == PREFERRED_MENU_SHA, "unexpected preferred menu or boot arguments")
+        return enabled, append_files(original, worker)
+
+    return wifi["build"](source, kernel_file, output, kernel_sha256=kernel_sha256, battery="online",
+                         native_hidpi=True, ssh_on_boot=True, simple_menu=True, keystore=True,
+                         screen_settings=True, control_center=True, preferred_rotation=pair)
+
+
+def pack(base,base_digest,executable,worker_digest,output):
+    require(not output.exists(), "output already exists")
+    worker=read_client(executable, worker_digest)
     require(base.stat().st_size<=wifi["check"]["BOOT_LIMIT"] and sha(base.read_bytes())==base_digest,
             "unverified CPU image")
     header,arm,dtb=repack["read_image"](base,base_digest)
@@ -164,12 +187,24 @@ def pack(base,base_digest,executable,worker_digest,output):
     print("verified addon",sha(addon),"kernel",sha(kernel),"menu",sha(menu))
 
 
-if __name__=="__main__":
+def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cpu_image",type=Path)
+    parser.add_argument("source",type=Path,help="pinned R5 base or previously verified CPU image")
     parser.add_argument("worker",type=Path)
     parser.add_argument("output",type=Path)
-    parser.add_argument("--cpu-sha256",required=True)
+    mode=parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--cpu-sha256",help="digest of an existing desktop image")
+    mode.add_argument("--kernel",type=Path,help="pair this staged kernel with the original R5 in one pass")
+    parser.add_argument("--kernel-sha256",help="required with --kernel")
     parser.add_argument("--worker-sha256",required=True)
-    args=parser.parse_args()
-    pack(args.cpu_image,args.cpu_sha256,args.worker,args.worker_sha256,args.output)
+    args=parser.parse_args(argv)
+    if (args.kernel is None) != (args.kernel_sha256 is None):
+        parser.error("--kernel and --kernel-sha256 must be supplied together")
+    if args.kernel is not None:
+        return build_preferred(args.source, args.kernel, args.worker, args.output,
+                               kernel_sha256=args.kernel_sha256, worker_sha256=args.worker_sha256)
+    return pack(args.source,args.cpu_sha256,args.worker,args.worker_sha256,args.output)
+
+
+if __name__=="__main__":
+    main()
