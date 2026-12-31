@@ -841,9 +841,9 @@ if MACOS:
     acm_tool = DEVICE / 'scripts/nx729j-acm.py'
     runpy.run_path(str(acm_tool))['build_headers'](acm_headers, os.environ.get('NX729J_ACM_SOURCE'))
     for stem in ('NxUsbStart', 'NxUsbNode', 'NxHostStart'):
-        obj = USB_OUT / (stem + '.o')
-        compile_cpp(KITS / (stem + '.cpp'), obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
-        input_objects.append(obj)
+        usb_obj = USB_OUT / (stem + '.o')
+        compile_cpp(KITS / (stem + '.cpp'), usb_obj, ('-Oz', '-I', str(acm_headers), '-I', str(KITS)))
+        input_objects.append(usb_obj)
 usb_raw = (USB_OUT / 'QcomDwc3.o').read_bytes()
 usb_found = object_symbols(usb_raw)
 usb_bindings = {n: int(v, 16) + slide for n, v in usb_abi['bindings'].items()}
