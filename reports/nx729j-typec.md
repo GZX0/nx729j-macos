@@ -1,5 +1,28 @@
 # NX729J 的 USB-C 角色识别
 
+## 0c35cef 电脑直连实测
+
+2026-12-31，[分阶段 GPU 版](nx729j-online-0c35cef.md)已经包含 UCSI 代次字段和排队时效检查。实测到 CC2、GPIO11=1、VBUS 在，手机作为受电端。APSD 为 CDP，输入限流 1500 mA，OTG 关闭，充电控制器为 disabled。不能据此推算电池电流、PD 合同或数据方向。
+
+```text
+stages pdc=2 adsp=4 glink=4 ucsi=4
+connector=offline gen=0 diagnostic=0
+typec_cache_ms=546 st=2 cached_cc=cc2 cached_power=sink cached_vbus=present
+matched_data_role=unknown
+registered xhci=0 controllers=0 devices=0 interfaces=0
+```
+
+[ADSP 中断复查](nx729j-pdc-next.md)未通过，尚未启动 GLINK 或请求 UCSI。端口缓存有 `ucsi_gen=0`，没有有效回包。保持 `usb=0`，未连接 Hub 或显示器。下次先验证 READY 和 GLINK，再尝试同一次插入期间的 UCSI 查询。
+
+资源预览 `vrm=3b bcm=7f vrm_check=005000 applied=0` 对应 [L15B 名称冲突](../package/NxIoPlan.h)。另一个名称指向同一 16 字节 VRM 地址组，具体名称及偏移未记录。L15B 涉及 eUSB2、无线和音频。不能据此判定电压或归属，未改变共享电源。该冲突与前述 ADSP 退出之间没有已证实的因果关系。
+
+### 后续源码的冲突定位
+
+下版 `kern.nxio_plan` 只在 L15B 已经因地址重叠被拒绝时，追加 `l15b_first`。字段给出本次检查遇到的第一个冲突项及其在 16 字节组内的十六进制偏移。例如模拟值 `ldob16@8` 表示名称为 ldob16、偏移 8。**这组模拟值没有在手机上出现。** 同一组还可能有其他条目。
+
+- 只保留符合调压器命名规则且填充合法的短名称。其他名称写成 `other`。表类型或高位地址不属于本组的写成 `cross`。
+- 检查沿用同一份 cmd-db 副本，不追加硬件访问。未开启电源申请，拒绝位保持不变。旧内核仍可读取。电脑端拒绝标志冲突、将自身作为对端、名称超长或包含额外文字的记录。
+
 ## e495789 电脑直连实测
 
 2026-12-30，手机已正常启动并自动联网。[ADSP 启动前检查](nx729j-pdc-next.md)在 INTID261 挂起时终止。没有发出 GLINK 或 UCSI 请求。五次读取均为 `cc=cc2 power=sink vbus=present data=unknown dp=inactive`。其中一次 eUSB 中继器读取出现 `spmi=00000009 apid=633 ppid=7fd reg=e8`，其后恢复为 `eusb=unforced`。没有证据将这次短暂的读错与 ADSP 的退出关联。

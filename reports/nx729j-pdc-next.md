@@ -1,5 +1,37 @@
 # NX729J · ADSP 看门狗 PDC6 读回
 
+## 0c35cef 实机结果
+
+2026-12-31，[本轮分阶段镜像](nx729j-online-0c35cef.md)手动请求接管、预留、引脚、SPI、使能和启动各一次。控制值依次为 `0000000010 → 2000000010 → 2200000040 → 2220000040 → 2222000040 → 2222210040 → 2222220030 → 2222244430`。PDC6 使能和 SPI486 边沿配置通过，DTB 为 12 KiB，主固件为 66,048 KiB。
+
+```text
+NXADSP receipt rc=-4 irq=3/3 empty=0 aop=3 id=ffffffff wrote=0
+NXADSP gate rc=-16 first=2 id=0 flags=63/67/73 waits=6 last=2 id=0 flags=63/67/73 ack=3/3
+NXADSP ipcc pre=0 phase=0 fault=0 id=0 ack=3 votes=20000
+NXADSP exit stage=-5 err=-16 last=9 cleanup=0 spi=0 watchdog=6 mask=0
+```
+
+六轮等待期间确认计数保持 3。该版本唯一返回 `receipt rc=-4` 的位置是屏蔽 INTID261 并等写入完成后的三路复查。消息回调尚未执行，`id=ffffffff` 是变量初值，无法判断队列是否为空或消息来自谁。0c35cef 要求屏蔽后仍能看到 Pending，即标志为 0x65。该位可能随屏蔽消失，也可能是其他线路、计数、所有权或目标核的复查失败。该内核没有记录当时的实际标志。
+
+未发出主 DSP 的 PAS1 AUTH_AND_RESET，清理返回 0。后两级值 4 表示前级失败后不再接受请求。没有执行 GLINK 和 UCSI，也没有在本次开机重复启动 ADSP。
+
+### 后续本地改动
+
+[ArmCpu](../patches/nx729j-armcpu.patch) 和 [ADSP](../package/AdspProbe.cpp) 改用独立接口 `armcpu_nx_ipcc_receipt`。旧接口与两次回调的参数不同，构建时不能混用。新代码只在原有供电、PDC、SMEM、邮箱和中断条件通过时工作。
+
+1. 锁内复核三个独占中断、目标核、优先级和计数。只屏蔽 INTID261 等待 RWP 完成，要求屏蔽后两轮读数一致且为 0x65 或 0x61。0x61 还要求历史中断与 AOP 确认一一对应、无空中断。两种状态都不能代替消息来源校验。
+2. 首次回调只在显式确认模式下读来源。三路检查及屏蔽标志重新通过后，第二次回调复核来源。只有两次均为 AOP 的 ID 0、邮箱仍空闲、无新的中断或所有权变化时才允许一次精确确认。
+3. 读回接收队列为空，检查挂起位自然消退、屏蔽状态 0x61、恢复状态 0x63。仍需原有双重中断检查和 SMEM 校验。没有直接写 GIC 的 Pending 或 Active 位。任何失败都停止启动。
+
+| 新日志 `NXADSP route` | 解读 |
+| --- | --- |
+| phase | 0 未进锁内检查，1 屏蔽前，2 屏蔽后，3 二次核对，4 确认后，5 恢复后 |
+| why | 0 未记拒绝，1 所有权或计数，2 无稳定读数，3 标志，4 目标核，5 控制器或运行状态，6 优先级，7 来源或邮箱，8 屏蔽或等待失败 |
+| line、flags | 本轮检查的 INTID 和最近取得的稳定标志。为 0 时结合阶段判断有无完整采样 |
+| masked、reads | 通过屏蔽复查时保存的标志、该专用回调实际读取接收 ID 的次数。成功应为 3 次，含确认后的空队列检查 |
+
+[中断模型](../tests/nx729j_armcpu_irq.cpp)和[供电模型](../tests/nx729j_adsp_power.cpp)联合覆盖两种屏蔽状态、两次来源不一致、所有权和路由变化、确认后挂起不退等情形。手机普通用户进程中的两组 ARM64 UBSan 模拟均通过，仅使用模拟寄存器。以上改动未编入 0c35cef，尚无真机中断读数。
+
 ## e495789 实机结果与下一步
 
 2026-12-30，分阶段镜像已进入桌面，电脑 USB 直连。通过 SSH 依次执行 claim、parent、pin、spi、enable、start，各一次。启动前两次读到 `masked=1 type_bits=6 enable_bit=1 wdog=71 spi486=edge guard=1 veto=0`。没有人为触发看门狗。
@@ -14,7 +46,7 @@ NXADSP exit stage=-5 err=-16 last=9 cleanup=0 spi=261 watchdog=6 mask=0
 
 供电、DTB 认证和主固件装载已完成。尚未向主 DSP 发出 PAS1 AUTH_AND_RESET。`votes=20000` 与 `cleanup=0` 确认两次 TCS1 完成和清理成功。最终控制项为 `2222244430`，本次开机不重复请求启动。未请求 GLINK 或 UCSI，`ucsi=offline gen=0`。Wi-Fi 为 `st=17 err=0`，最后一次采样 CPU 48.7°C、GPU 40.0°C，41 个测温点有效，无告警。电脑本地记录见 `ci-52774944108/ssh-stages.jsonl` 和 `device-trials.json`。
 
-### 后续 AOP 回执处理（源码和模拟）
+### e495789 之后加入 0c35cef 的 AOP 回执处理
 
 先让普通中断处理程序接收消息，六次请求休眠 1、2、4、8、16、32 ms。仅当每次均为 `63/67/73`、接收计数不变、已有确认均来自 AOP，且供电、看门狗、共享内存和邮箱检查通过时，才尝试一次专用处理。
 
@@ -32,7 +64,7 @@ NXADSP exit stage=-5 err=-16 last=9 cleanup=0 spi=261 watchdog=6 mask=0
 | rc -5 至 -8 | 回调拒绝、挂起未消退、恢复前复查失败或恢复后复查失败 |
 | rc -10 至 -15 | 前置条件、供电、首次中断采样、PDC、复采或交接前检查失败 |
 
-电脑上通过 181 项驱动回归、37 项 USB 回归与 10 项 SSH 工具测试。手机普通用户临时目录中运行的状态、GIC 和供电三组 ARM64 UBSan 模拟全部通过。模拟只访问测试数据。此方案尚未进行内核构建或实机中断验证。
+电脑上通过 181 项驱动回归、37 项 USB 回归与 10 项 SSH 工具测试。手机普通用户临时目录中运行的状态、GIC 和供电三组 ARM64 UBSan 模拟全部通过。模拟只访问测试数据。此方案的第一次内核实测见页首。
 
 ## 7ecc54f 实机供电与复位前检查
 

@@ -18,7 +18,7 @@ python scripts/nx729j-live.py --ssh USER@HOST --hardware snapshot
 
 ## 片上温度
 
-[NX 温度采样](../package/NxTsens.h)从原先的 23 个候选扩展到红魔设备树命名的 41 个测点。旧内核已能回报 CPU、GPU、DDR 温度。新增的 18 个测点尚待实测。所有名称都表示芯片温区，不能当成电池、屏幕或机身表面温度。
+[NX 温度采样](../package/NxTsens.h)从原先的 23 个候选扩展到红魔设备树命名的 41 个测点。[0c35cef 实测](nx729j-online-0c35cef.md)有效位为 `ffff/ffff/1ff`，41 个测点均有效，告警位为 `0/0/0`。所有名称都表示芯片温区，不能当成电池、屏幕或机身表面温度。
 
 | 控制器 | 硬件编号和原厂温区 |
 | --- | --- |
@@ -79,9 +79,9 @@ SSH 工具同时支持旧格式。新格式逐一对照有效位、每组最高�
 
 红魔 A17 的第 14 号覆盖树在 SID 1、7 各有一套 BCL。两个 IBAT 热区都引用 SID 7 的同一个设备，编号为 0 和 1，不代表两块电芯。PM8550B 在 SPMI 的设备页号 `747` 与上表中的 USB 热敏 ADC 通道号 `747` 落在不同的地址空间。
 
-下一版 `sudo sh scripts/nx729j-hardware.sh bcl` 只对已启动的硬件取一次快照。普通 `sysctl -n kern.nxbcl` 及 SSH 的 `--hardware bcl` 只读上次缓存，不自动更新。未安装新内核时没有此接口。代码见 [BCL 读取](../package/NxBcl.h)和[模拟总线](../tests/nx729j_bcl.cpp)。
+`0c35cef` [实测返回 09/02](nx729j-bcl-next.md)，未通过旧候选 0d/12 的型号检查。后续源码只增加板级版本字段，以下电压和电流路径未在这台手机上执行。`sudo sh scripts/nx729j-hardware.sh bcl` 手动采样一次。普通 `sysctl -n kern.nxbcl` 及 SSH 的 `--hardware bcl` 只读上次缓存，不自动更新。代码见 [BCL 读取](../package/NxBcl.h)和[模拟总线](../tests/nx729j_bcl.cpp)。
 
-1. 在 `adsp=0 audio=0`、系统未休眠且无线、触摸供电就绪时，核对 EE0 观察通道、PM8550B 标识 `5147` 和候选 FG/BCL 标识 `0d12`。后者来自 [Qualcomm 启动代码](https://github.com/mobstyle10-arch/BOOT.MXF.2.5.1/blob/c60ac2f1da8da430f246da52f375e1d986e77349/buildpath0/boot_images/boot/QcomPkg/Library/PmicLib/pmic_devices/common/src/hw_module_type.h)，未获实机确认。若硬件返回其他型号，停止在身份检查。没有写启用位、阈值或中断。
+1. 在被动配置或分阶段配置的首次 IPCC 接管前，系统未休眠且无线、触摸供电就绪时，核对 EE0 观察通道、PM8550B 标识 `5147` 和候选 FG/BCL 标识 `0d12`。仅该旧候选可以进入以下监测路径。没有写启用位、阈值或中断。
 2. `st=1` 表示没有观察到 `0x46` 的使能位，跳过数据页。`st=2` 表示两次读到相同的使能与版本。主修订号 4 起检查 `0x0e` 位 0，更早的修订检查 `0x72` 非零。没有电压功能时只读电流，输出中的 `v=00/00` 是占位，`mon_mv=na`。
 3. 依据原厂 `bcl_pmic5.ko` 的两条读取路径，电压码 `0x76` 每单位 49827 微伏，电流码 `0x86` 按有符号 8 位处理。主修订号小于 4 时每单位 78127 微安，其余为 93753 微安。两个 BCL 节点均未指定 CCM、5 A 量程或 NVMEM 增益。按原厂整数规则向零截断。两次读数不同则对应项目为 `na`。同样排除电压码 0、127 及以上，电流码 0 或全 1。不会补前一轮的数值。
 4. 监测量没有经过红魔双电芯、充电方向或时效性标定。即使读数稳定，也只能表示限流监测器的量，无法判断剩余容量、旁路供电或线缆电流，不向 macOS 电源管理发布。需要与原厂电量计同步核对。
