@@ -12,7 +12,7 @@ constexpr unsigned all=SHENG_DP_INTR_AUX_ALL;
 static_assert(dp==SHENG_DP_MMIO_BASE && aux-dp==SHENG_DP_AUX_OFF &&
               SHENG_DP_INTR_STATUS==0x20 && SHENG_DP_AUX_DATA==0x34 && SHENG_DP_AUX_TRANS_CTRL==0x38);
 struct Sink {
-    enum Error : unsigned { None, Lost, Limit, Address, Interrupt, Timeout, Nack, Index, Data, Timing };
+    enum Error : unsigned { None, Lost, Limit, Address, Interrupt, Timeout, Nack, Index, Data, Timing, Service };
     unsigned frames=0, returned=0, deferred=0, status=0;
     unsigned edid=0, count=0, rate=0, lanes=0, modes=0, width=0, height=0, hz=0;
     Error error=None;
@@ -108,12 +108,21 @@ private:
         ++result.returned;
         return int(n);
     }
+    // DPCD DEVICE_SERVICE_IRQ_VECTOR. A pending request requires
+    // protocol-specific handling outside this SST path. Never ACK it
+    // by writing back, and never proceed to training while it is set.
+    bool noService() {
+        uint8_t cause=255;
+        if (packet(true,true,0x201,&cause,1,false)!=1) return false;
+        if (cause) {fail(Sink::Service);return false;}
+        return true;
+    }
 public:
-    bool discover() {
-        return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;});
+    bool discover(bool attention=false) {
+        return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;},attention);
     }
     template<class Accept>
-    bool discover(Accept accept) {
+    bool discover(Accept accept,bool attention=false) {
         result={};
         scratch.erase();
         auto current=[&]() {return !result.error && io.attached();};
@@ -124,7 +133,9 @@ public:
         };
         auto &s=scratch.snap;
         ShengDpTiming selection{};
-        bool ok=nx_dp_mode::discover(s,scratch.caps,scratch.raw,native,block,current);
+        bool ok=(!attention || noService()) &&
+                nx_dp_mode::discover(s,scratch.caps,scratch.raw,native,block,current) &&
+                (!attention || noService());
         if (!ok) fail(current() ? Sink::Data : Sink::Lost);
         else if (!nx_dp_mode::pick(s.edid,s.dpcd.max_lanes,s.dpcd.max_link_rate_khz,selection)) {
             fail(Sink::Timing);

@@ -8,7 +8,7 @@ struct AuxWire {
     Fault fault=Ok;
     unsigned calls=0, stopAt=0, queued=0, rxPos=0, left=0, irqs=0, status=0, go=0, elapsed=0;
     unsigned n=0, caps=0, reads=0, writes=0, addr=0, clear=0, segment=0, commands=0;
-    unsigned attempt=0;
+    unsigned attempt=0, serviceReads=0, serviceAt=0;
     bool extended=false;
     uint8_t tx[20]{}, rx[16]{}, image[512]{};
     enum Channel { Clean, NoRecovery, NoAlignment, DropClock, Weak, FailedExit, ChangedPeer, Concurrent, Reserved };
@@ -88,6 +88,9 @@ struct AuxWire {
                 if (extended && !a) rx[14]=128;
                 if (fault==InvalidCaps) rx[2]=0x83;
                 if (fault==Changed && caps>=2) rx[1]=20;
+            } else if (a==0x201) {
+                assert(reading && n==1 && !linkWrites);
+                rx[0]=uint8_t(++serviceReads==serviceAt?2:0);
             } else native(a,reading);
         } else if (flags==0xb00) {
             assert(!reading && n==1 && (a==0x30 || a==0x50));

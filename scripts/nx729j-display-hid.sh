@@ -65,7 +65,7 @@ fi
 signal() {
     rows=$(/usr/sbin/sysctl -n "kern.$preflight" "kern.$start" kern.nxpan \
         kern.nxalt kern.nxpan kern.nxhost && printf '#') || return 1
-    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" -v independent="$independent" '
+    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" -v independent="$independent" -v service="$aux" '
     NR==7 && $0=="#" {done=1; next}
     NR>6 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
     NR<3 {if ($0!="0") exit 1; next}
@@ -85,12 +85,13 @@ signal() {
         if (NF!=18 || $1!="alt=dp" || $2!="port=0" || $3!~/^events=[1-9][0-9]*$/ ||
             $4!~/^age_ms=[0-9]+$/ || substr($4,8)+0>=27000 ||
             $5!~/^orientation=(normal|reverse)$/ || $6!="svid=ff01" ||
-            $7!="mux=2" || $8!="pin=3" || $9!="hpd=1" || $10!="irq_event=0" ||
+            $7!="mux=2" || $8!="pin=3" || $9!="hpd=1" ||
+            ($10!="irq_event=0" && (service=="0" || $10!="irq_event=1")) ||
             $11!="dp_mux_lanes=4" || $18!="applied=0") exit 1
         if (gen && ($12!="aux_target=" substr($5,13) || $13!="gate=hpd" ||
             $14!="gen=" gen || $15!="qmp_plan=dp4" || $16!="usb_data=host" || $17!="qmp_gen=" gen)) exit 1
         side=($5=="orientation=normal"?"cc1":"cc2")
-        tag=side " " $3 " " pan; next
+        tag=side " " $3 " " $10 " " pan; next
     }
     NR==5 {if ($0!=pan) exit 1; next}
     NR==6 {if (NF!=20 || $1!="host=idle" || $2!="gen=0" || $8!="pinned=0" || $13!="writes=0") exit 1}

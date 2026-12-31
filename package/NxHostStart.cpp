@@ -33,6 +33,7 @@ extern "C" uint32_t nx_host_audit_input(uint32_t);
 extern "C" uint32_t nx_screen_audit_input(uint32_t);
 extern "C" uint32_t nx_screen_hid_input(uint32_t);
 extern "C" uint32_t nx_dpair_input(uint32_t);
+extern "C" uint32_t nx_aux_input(uint32_t);
 extern "C" bool nx_ac_awake(void);
 extern "C" bool nx_touch_supply_ready(void);
 extern "C" bool sheng_dp_is_active(void) __attribute__((weak_import));
@@ -182,7 +183,8 @@ class Machine final {
             !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active()) ||
             (watching ? !nx_hid_watch_live(gen) :
-            (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) : pinC ? nx_screen_hid_input(gen) :
+            (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
+             auxOnly ? nx_aux_input(gen) : pinC ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
              hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
             invalid=true;
@@ -282,7 +284,7 @@ class Machine final {
         } else if (screen) {
             if (pinC || dataOnly) {
                 if (!(dataOnly ? nx_display_usb::dataContact(a,port,b,u) :
-                                 nx_display_usb::inputContact(a,port,b,u))) return false;
+                                 nx_display_usb::inputContact(a,port,b,u,auxOnly))) return false;
                 report.link=nx_display_usb::Link::from(b);
                 if ((hidTrial || auxDrive) && !report.link.follows(auditHistory.link,u)) return false;
             } else if (!auditOnly || !nx_display_usb::contact(a,port,b,u)) return false;
@@ -348,7 +350,7 @@ public:
             v.port.generation!=gen) return false;
         if (super) return nx_pipe::port(v.alt,v.pan,v.port,now);
         if (dataOnly) return nx_display_usb::quietData(v.alt,v.pan,v.port,now);
-        if (pinC) return nx_display_usb::pinC(v.alt,v.pan,v.port,now);
+        if (pinC) return nx_display_usb::pinC(v.alt,v.pan,v.port,now,auxOnly);
         if (screen) return auditOnly && nx_display_usb::port(v.alt,v.pan,v.port,now);
         if (sourcePort)
             return (auditOnly || hidTrial) && nx_otg::settled(v.port,now) && nx_otg::quiet(v.alt,v.pan);
@@ -562,7 +564,7 @@ public:
         // A core held in reset must never be dereferenced. A live core
         // needs the same clocks and device-side halt as a USB handoff.
         if (!parked) {
-            const auto state=hostphy::Transition<Machine>(*this,gen).audit(false,true);
+            const auto state=hostphy::Transition<Machine>(*this,gen).audit(false,true,false,true);
             report.phy=state.stage; report.error=state.error; report.reg=unsigned(state.pa);
             report.last=state.value;
             if (state.error || state.stage!=hostphy::Clocks || state.touched || !halted(this)) return false;
@@ -573,7 +575,11 @@ public:
         const auto rdo=e.port.contract.rdo;
         if ((rdo&0x80000000u) || !(rdo&0x70000000u) || !(rdo&(1u<<25)) ||
             (e.port.events.indications==UINT32_MAX || e.pan.notices==UINT32_MAX)) return false;
-        const auto target=nx_dp_switch::Target::select(e.alt,e.pan,e.port,e.pending,stamp);
+        auto target=nx_dp_switch::Target::select(e.alt,e.pan,e.port,e.pending,stamp);
+        if (e.alt.irq || e.alt.irqChain) {
+            if (!nx_display_usb::attention(e.alt,e.pan,e.port,stamp)) return false;
+            target.service=true;
+        }
         if (target.generation!=gen || target.event!=report.link.event ||
             target.path!=(pin11()?nx_dp_switch::Path::Reverse:nx_dp_switch::Path::Normal)) return false;
         report.step=chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
@@ -760,7 +766,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     // consume that result and a new measurement to begin a short trial.
     if ((audit && hid && !screen) || (screen && !audit && !hid)) return -EINVAL;
     const unsigned token=super ? (hid?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
-        screen && (hid || auxOnly) ? nx_screen_hid_input(gen) :
+        auxOnly ? nx_aux_input(gen) : screen && hid ? nx_screen_hid_input(gen) :
         screen ? nx_screen_audit_input(gen) :
         audit ? nx_host_audit_input(gen) : hid ? nx_hid_input(gen) : nx_host_input(gen);
     if (!token) return -EAGAIN;
@@ -786,7 +792,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         nx_host_path::Evidence e{};
         if (!nx_port_evidence(&e.alt,&e.pan,&e.port,&at) || e.port.generation!=gen ||
             !(dataOnly ? nx_display_usb::quietData(e.alt,e.pan,e.port,at) :
-                         nx_display_usb::pinC(e.alt,e.pan,e.port,at))) return -EAGAIN;
+                         nx_display_usb::pinC(e.alt,e.pan,e.port,at,auxOnly))) return -EAGAIN;
         link=nx_display_usb::Link::from(e);
         indications=e.port.events.indications;
         if (!dataOnly) reverse=e.alt.orientation;

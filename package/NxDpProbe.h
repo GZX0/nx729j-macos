@@ -15,9 +15,9 @@ static_assert(phy==SHENG_QMP_PHY_BASE+SHENG_QMP_DP_PHY_OFF &&
               clock==SHENG_DISPCC_BASE+SHENG_DISPCC_DPTX0_AUX_CBCR);
 struct Snapshot {
     unsigned gpio[2]{}, ctl[2]{}, version=0, branch=0, direction=0;
-    bool cold=false, parked=false;
+    bool cold=false, parked=false, service=false;
     bool same(const Snapshot &s) const {
-        return version==s.version && branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
+        return service==s.service && version==s.version && branch==s.branch && cold==s.cold && parked==s.parked && direction==s.direction &&
                 gpio[0]==s.gpio[0] && gpio[1]==s.gpio[1] && ctl[0]==s.ctl[0] && ctl[1]==s.ctl[1];
     }
 };
@@ -124,7 +124,8 @@ class Probe {
         // Parked core: never read DWC3. A running PIPE is accepted only
         // with an already quiescent DWC3 and inherited DP-only routing.
         r.before.parked=resetWord&1;
-        if (!target.hpd || target.irq || target.lanes!=4 || !target.routed() ||
+        r.before.service=target.service;
+        if (!target.hpd || (target.irq && !target.service) || target.lanes!=4 || !target.routed() ||
             !target.event || target.generation!=r.generation || !r.generation ||
             !bus.current() || !idle()) return false;
         auto &s=r.before;
@@ -245,8 +246,8 @@ public:
                         Pattern<Probe> output(*this,*pattern,r.video);
                         return output.show(m);
                     },pattern!=nullptr);
-                }) && attached();
-            } else success=transfer.discover() && attached();
+                },target.service) && attached();
+            } else success=transfer.discover(target.service) && attached();
         }
         const auto stopped=r.stage;
         r.stage=Report::Restoring;

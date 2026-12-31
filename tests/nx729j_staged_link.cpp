@@ -1027,6 +1027,43 @@ static void registerConnector() {
             screenSample(true);
             assert(nx_screen_hid_input(3)==1 && !nx_screen_hid_input(4) && !guard.held);
             {
+                const auto irqBase=nxAltReading;
+                assert(nx_aux_input(3)==1 && !nx_aux_input(4));
+                nxAltReading.irq=1;
+                assert(!nx_aux_input(3) && !nx_screen_hid_input(3));
+                nxAltReading.received=nxPortView.sampled-80;
+                assert(nx_aux_input(3)==1 && !nx_screen_hid_input(3) && !nx_screen_audit_input(3));
+                for (unsigned j=0;j<16;++j) {
+                    const auto prior=nxAltReading;
+                    if (j==0) --nxAltReading.events;
+                    if (j==1) nxAltReading.hpd=0;
+                    if (j==2) nxAltReading.irq=2;
+                    if (j==3) nxAltReading.pin=4;
+                    if (j==4) nxAltReading.orientation=2;
+                    if (j==5) nxAltReading.mux=3;
+                    if (j==6) nxAltReading.svid=0;
+                    if (j==7) ++nxAltReading.received;
+                    if (j==8) nxAltReading.irqChain=true;
+                    if (j==9) nxAltReading.irqSince=nxAltReading.received;
+                    if (j==10) nxAltReading.problem=nx_alt::Sample::Change;
+                    if (j==11) nxAltReading.listening=false;
+                    if (j==12) nxAltReading.received=nxPortView.sampled;
+                    if (j==13) nxAltReading.hpd=2;
+                    if (j==14) nxAltReading.received=0;
+                    if (j==15) {nxAltReading.irqChain=true;nxAltReading.irqSince=tick;}
+                    assert(!nx_aux_input(3) && !nx_screen_hid_input(3) && !nx_dpair_input(3) && !guard.held);
+                    nxAltReading=prior;
+                }
+                nxAltReading.irqChain=true;
+                nxAltReading.irqSince=nxAltReading.received-1;
+                assert(nx_aux_input(3)==1 && !nx_screen_hid_input(3));
+                nxAltReading.irq=0;
+                assert(nx_aux_input(3)==1 && !nx_screen_hid_input(3));
+                nxInputView.uv=4734000; assert(!nx_aux_input(3)); nxInputView.uv=4797000;
+                ++nxPanView.notices; assert(!nx_aux_input(3)); --nxPanView.notices;
+                nxAltReading=irqBase;
+            }
+            {
                 assert(!nx_dpair_input(3));
                 const auto saveTick=tick;
                 const auto savePort=nxPortView;

@@ -16,8 +16,21 @@ constexpr uint32_t partner=0x406b0000u;
 inline bool sameSm(unsigned a,unsigned b,bool display) {
     return display ? nx_usb::sense_detail::displaySm(a) && nx_usb::sense_detail::displaySm(b) : a==b;
 }
+// A DP Attention carries an IRQ event, not a low HPD level. Only
+// the display owner may inspect one, after its ACK and a *later*
+// complete GET. Reject continuous churn and old IRQ chains. The same
+// event must survive two supply measurements and the whole AUX access.
+inline bool attention(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                      const nx_ucsi::View &p,uint64_t now) {
+    return (a.irq || a.irqChain) && a.irq<=1 && a.hpd==1 && a.svid==0xff01 &&
+        a.mux==2 && a.pin==3 && a.orientation<=1 && a.fresh(now) && a.received &&
+        a.events && a.events!=UINT32_MAX && a.events==pan.notices &&
+        a.received<p.sampled && p.sampled-a.received>=80 &&
+        (a.irqChain ? a.irqSince && a.irqSince<a.received &&
+           now-a.irqSince<nx_alt::Sample::freshnessMs : !a.irqSince);
+}
 inline bool port(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
-                 const nx_ucsi::View &p,uint64_t now) {
+                 const nx_ucsi::View &p,uint64_t now,bool aux=false) {
     using Pan=nx_alt::Subscription;
     const auto &e=p.events;
     return p.fresh(now) && p.sampled && p.status==partner && !p.error && p.version==0x110 &&
@@ -27,15 +40,17 @@ inline bool port(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
         p.contract.generation==p.generation && p.contract.rdo && p.contract.bc<=3 &&
         pan.state==Pan::Listening && !pan.error && !pan.waiting && pan.notices &&
         pan.notices==pan.confirmed && a.listening && a.events && a.received &&
-        a.received<p.sampled && !a.irq && !a.irqChain && !a.irqSince &&
+        a.received<p.sampled && ((!a.irq && !a.irqChain && !a.irqSince) ||
+        (aux && attention(a,pan,p,now))) &&
         (a.problem==nx_alt::Sample::Change || a.problem==nx_alt::Sample::None);
 }
 
 template<class Evidence, class Status>
-inline bool contact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now) {
+inline bool contact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now,bool aux=false) {
     const auto &x=a.port;
     const auto &y=b.port;
-    if (a.pending || b.pending || !port(a.alt,a.pan,x,now) || !port(b.alt,b.pan,y,now) ||
+    if (a.pending || b.pending || !port(a.alt,a.pan,x,now,aux) || !port(b.alt,b.pan,y,now,aux) ||
+        a.alt.irq!=b.alt.irq || a.alt.irqChain!=b.alt.irqChain || a.alt.irqSince!=b.alt.irqSince ||
         x.generation!=y.generation || x.sampled!=y.sampled ||
         x.contract.rdo!=y.contract.rdo || x.contract.bc!=y.contract.bc ||
         x.events.indications!=y.events.indications || x.events.lastGen!=y.events.lastGen ||
@@ -55,8 +70,8 @@ inline bool contact(const Evidence &a,const Status &cc,const Evidence &b,uint64_
 // a later, settled GET. IRQs and HPD edges revoke this test immediately.
 // No use of the RX history, even if the last message looks identical.
 inline bool pinC(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
-                 const nx_ucsi::View &p,uint64_t now) {
-    if (!port(a,pan,p,now) || a.problem!=nx_alt::Sample::None ||
+                 const nx_ucsi::View &p,uint64_t now,bool aux=false) {
+    if (!port(a,pan,p,now,aux) || a.problem!=nx_alt::Sample::None ||
         a.mux!=2 || a.pin!=3 || a.hpd!=1 || a.svid!=0xff01) return false;
     const auto route=nx_qmp::Route::select(a,pan,p,false,now);
     return route.consistent() && route.mode==nx_qmp::Mode::Dp4 &&
@@ -64,9 +79,9 @@ inline bool pinC(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
 }
 
 template<class Evidence,class Status>
-inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now) {
-    return contact(a,cc,b,now) && pinC(a.alt,a.pan,a.port,now) &&
-           pinC(b.alt,b.pan,b.port,now) && int(b.alt.orientation)==cc.pin11;
+inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now,bool aux=false) {
+    return contact(a,cc,b,now,aux) && pinC(a.alt,a.pan,a.port,now,aux) &&
+           pinC(b.alt,b.pan,b.port,now,aux) && int(b.alt.orientation)==cc.pin11;
 }
 
 // USB Type-C dedicates D+/D- independently of DP pin assignment. On a
@@ -100,18 +115,20 @@ inline bool dataContact(const Evidence &a,const Status &cc,const Evidence &b,uin
 struct Link {
     uint64_t received=0, sampled=0;
     uint32_t event=0, notices=0, rdo=0, lastGen=0, lastStatus=0, capGen=0;
-    unsigned bc=0;
+    unsigned bc=0, irq=0;
+    uint64_t irqSince=0;
     template<class Evidence> static Link from(const Evidence &v) {
         const auto &p=v.port;
         return {v.alt.received,p.sampled,v.alt.events,v.pan.notices,p.contract.rdo,
-                p.events.lastGen,p.events.lastStatus,p.events.capGen,p.contract.bc};
+                p.events.lastGen,p.events.lastStatus,p.events.capGen,p.contract.bc,
+                unsigned(v.alt.irq)|(unsigned(v.alt.irqChain)<<1),v.alt.irqSince};
     }
     bool follows(const Link &prior,uint64_t now) const {
         return prior.received && prior.received==received && prior.sampled<sampled &&
             now>=sampled && now-prior.sampled<nx_ucsi::View::validMs &&
             event==prior.event && notices==prior.notices && rdo==prior.rdo &&
             lastGen==prior.lastGen && lastStatus==prior.lastStatus &&
-            capGen==prior.capGen && bc==prior.bc;
+            capGen==prior.capGen && bc==prior.bc && irq==prior.irq && irqSince==prior.irqSince;
     }
 };
 

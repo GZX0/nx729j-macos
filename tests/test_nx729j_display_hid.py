@@ -74,6 +74,9 @@ fake_sysctl() {
             if [ "$fault" = changed ] && [ "$n" = 10 ]; then x=6; fi
             pan="pan=listening wait=0 notices=$x confirmed=$x err=0"
             alt="alt=dp port=0 events=7 age_ms=410 orientation=normal svid=ff01 mux=2 pin=3 hpd=1 irq_event=0 dp_mux_lanes=4 aux_target=normal gate=hpd gen=$n qmp_plan=dp4 usb_data=host qmp_gen=$n applied=0"
+            if [ "$fault" = pulse ] || { [ "$fault" = late-pulse ] && [ "$n" = 10 ]; }; then
+                alt=$(printf '%s' "$alt" | sed 's/irq_event=0/irq_event=1/')
+            fi
             if [ "$fault" = expired ] || [ "$token" = 3 ]; then alt='alt=expired port=0 events=7'; fi
             if [ "$fault" = fresh ]; then alt="alt=dp port=0 events=7"; fi
             host="host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0"
@@ -162,6 +165,12 @@ class DisplayHid(unittest.TestCase):
         for fault in ("voltage","contract","stale","changed"):
             self.simulate(fault,1,"measure aux-check measure",arg="probe-aux")
         self.simulate("expired",1,"",arg="probe-aux")
+
+    def test_acknowledged_attention(self):
+        self.simulate("pulse",0,"measure aux-check measure aux-read",arg="probe-aux")
+        self.simulate("pulse",0,"measure aux-check measure chart",arg="test-pattern")
+        self.simulate("late-pulse",1,"measure aux-check measure",arg="probe-aux")
+        self.simulate("pulse",1,"",arg="test-pin-c")
 
     def test_training(self):
         self.simulate("ok",0,"measure aux-check measure train",arg="train-link")

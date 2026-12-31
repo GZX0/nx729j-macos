@@ -58,7 +58,7 @@ class Transition {
         last=now;
         return true;
     }
-    bool contact(bool sourceAudit=false,bool displayAudit=false) {
+    bool contact(bool sourceAudit=false,bool displayAudit=false,bool aux=false) {
         nx_host_path::Evidence a{},b{};
         nx_port_live::Status cc{};
         uint64_t begin=0,end=0;
@@ -79,7 +79,7 @@ class Transition {
                 !nx_display_usb::inputContact(a,cc,b,last)) return fail(Stale);
         } else if (displayAudit) {
             if (!auditOnly || sourceAudit || sourceHid ||
-                !nx_display_usb::contact(a,cc,b,last)) return fail(Stale);
+                !nx_display_usb::contact(a,cc,b,last,aux)) return fail(Stale);
         } else if (sourceAudit || sourceHid) {
             if ((sourceAudit!=auditOnly) || !nx_otg::sourceContact(a,cc,b,last)) return fail(Stale);
         } else if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
@@ -276,18 +276,19 @@ public:
     Transition &operator=(const Transition &)=delete;
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
-    Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false) {
+    Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false,bool aux=false) {
+        if (aux && (!displayAudit || sourceAudit || inheritedPipe || independent)) {fail(Busy);return out;}
         if (out.stage!=Initial) { fail(Busy); return out; }
         if (independent && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
         allowIndependent=independent;
         auditOnly=true;
         since=last=hw.nowMs();
         out.stage=Connection;
-        if (!contact(sourceAudit,displayAudit)) return out;
+        if (!contact(sourceAudit,displayAudit,aux)) return out;
         out.stage=Handoff;
         if (!handoff()) return out;
         out.stage=Clocks;
-        if (!clocks(true) || !contact(sourceAudit,displayAudit)) return out;
+        if (!clocks(true) || !contact(sourceAudit,displayAudit,aux)) return out;
         return out;
     }
     // The board provider continuously checks the warm, unmodified PHY.

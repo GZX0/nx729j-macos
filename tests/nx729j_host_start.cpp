@@ -26,6 +26,7 @@ static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage, superFixture, losePipe;
 static unsigned flipAfter;
+static bool attention,irqChain;
 static bool auditResult(const char *s) {
     char out[256];
     const int n=nx_host_audit_text(out,sizeof out);
@@ -237,6 +238,8 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         a->mux=2; a->pin=3; a->orientation=unsigned(word(0xf10b004)&1);
         if (screenMode) {
             a->received=4900;
+            a->irq=attention;
+            if (irqChain) {a->irqChain=true;a->irqSince=4700;}
             if (changePan) { ++a->events; ++pan->notices; ++pan->confirmed; }
         }
         if (withdrawn) a->withdraw(nx_alt::Sample::Change);
@@ -281,6 +284,9 @@ extern "C" uint32_t nx_dpair_input(uint32_t g) {
     return screenFixture && !withdrawn && !missingAck && epoch>35000 ? nx_host_input(g) : 0;
 }
 extern "C" uint32_t nx_screen_hid_input(uint32_t g) {
+    return !attention && !irqChain && screenFixture && !withdrawn && hpd && !missingAck ? nx_host_input(g) : 0;
+}
+extern "C" uint32_t nx_aux_input(uint32_t g) {
     return screenFixture && !withdrawn && hpd && !missingAck ? nx_host_input(g) : 0;
 }
 extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
@@ -463,6 +469,8 @@ static void superSpeed(const char *mode) {
 }
 static void monitorProbe(const char *arg) {
     const bool chart=!strncmp(arg,"aux-chart",9);
+    attention=strstr(arg,"-irq")!=nullptr;
+    irqChain=!strcmp(arg,"aux-chain");
     const bool train=chart || !strncmp(arg,"aux-rbr",7);
     const bool reverse=!strcmp(arg,"aux-reverse") || !strcmp(arg,"aux-rbr-reverse");
     const bool warm=!strcmp(arg,"aux-warm");
@@ -472,6 +480,8 @@ static void monitorProbe(const char *arg) {
     bytes[1][0xa]=0x19;
     if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
     model::Board b(reverse,!warm);
+    if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
+    if (!strcmp(arg,"aux-rbr-irq-second")) b.wire.serviceAt=2;
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
     if (train) {
         if (chart) b.prepareChart(); else b.prepareLink();
@@ -504,6 +514,11 @@ static void monitorProbe(const char *arg) {
     }
     result("aux=checked");result("writes=0");
     assert(nx_screen_hid_submit(generation)<0 && !pending);
+    if (!strcmp(arg,"aux-irq-lost")) {
+        attention=false;
+        assert(nx_aux_submit(generation)<0 && !pending && !fences);
+        return;
+    }
     if (!strcmp(arg,"aux-event")) changePan=true;
     if (!strcmp(arg,"aux-contract")) changeContract=true;
     if (!strcmp(arg,"aux-old")) epoch+=4000;
@@ -518,7 +533,12 @@ static void monitorProbe(const char *arg) {
     run();
     assert(!writes && !M::writes && !M::locks && mapped==closed && !pending);
     if (!hpd) {result("aux=blocked"); assert(!fences);}
+    else if (b.wire.serviceAt) {
+        assert(b.wire.serviceReads==b.wire.serviceAt && !b.wire.linkWrites && !b.firstFrame);
+        result("aux=blocked");result("restored=1");result("err=10 edid=0");
+    }
     else if (chart) {
+        assert(b.wire.serviceReads==(attention?2u:0u));
         assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"restored=1"));
         if (b.videoFault) {
             assert(strstr(line,"chart=blocked") && !strstr(line,"chart=sent"));
@@ -546,7 +566,8 @@ static void monitorProbe(const char *arg) {
     else {
         result("aux=read");
         result("restored=1");result("edid=256");result("width=1920 height=1080 hz=60");
-        assert(b.wire.commands==66 && b.writes && fences==b.writes);
+        assert(b.wire.serviceReads==((attention || irqChain)?2u:0u));
+        assert(b.wire.commands==66+b.wire.serviceReads && b.writes && fences==b.writes);
         assert(!nx_aux_text(line,32) && !line[0]);
     }
     assert(reports("host=idle") && !M::writes);

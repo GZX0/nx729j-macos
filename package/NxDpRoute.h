@@ -81,6 +81,9 @@ struct Target {
     uint32_t event = 0, generation = 0;
     uint8_t lanes = 0;
     bool hpd = false, irq = false;
+    // Only the dedicated DPTX0 owner can service an acknowledged high
+    // HPD attention. Ordinary routes never acquire this permission.
+    bool service = false;
     bool routed() const { return path==Path::Normal || path==Path::Reverse; }
     static Target select(const nx_alt::Sample &a, const nx_alt::Subscription::View &pan,
                          const nx_ucsi::View &port, bool pending, uint64_t now) {
@@ -126,7 +129,8 @@ struct Switch {
     Result prepareInputs(Bus &bus, const Target &target, Current current) {
         if (fault) return Failed;
         if (acquired) return Contended;
-        if (!target.routed() || !target.event || !target.generation || !target.hpd || target.irq ||
+        if (!target.routed() || !target.event || !target.generation || !target.hpd ||
+            (target.irq && !target.service) || (target.service && target.lanes!=4) ||
             (target.lanes!=2 && target.lanes!=4) || !current(target)) return Stale;
         auto permitted=[&]() { return bus.owned() && bus.ownsIsolation() && current(target); };
         InputPads pads{};
