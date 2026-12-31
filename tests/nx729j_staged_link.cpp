@@ -674,6 +674,7 @@ static void registerConnector() {
             assert(!nx_hid_watch_submit(4));
             assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::PinC:nx_hid_watch::Quiet));
             const auto start=tick;
+            unsigned tapered=0;
             for (unsigned r=1;r<=512;++r) {
                 for (unsigned n=0;!nxPortPending;++n) {
                     assert(n<25 && nx_hid_watch_live(4)==1);
@@ -681,7 +682,21 @@ static void registerConnector() {
                     if (s.gets%6) {
                         assert(!nxInputPending && !nxPortPending && s.gets%6==1);
                         tick+=100;
-                        s.complete(); pump(s);
+                        if (scenario==90 && tapered<2) {
+                            if (tapered++) {
+                                const auto old=nxBatteryReading;
+                                s.taper(-25000); pump(s);
+                                assert(s.gets%6==1 && nxBatteryReading.phase==Sample::AwaitCapacity &&
+                                       nxBatteryReading.sampledMs==old.sampledMs &&
+                                       !nxInputPending && !nxPortPending && nx_hid_watch_live(4)==1);
+                                tick+=25;
+                            }
+                            s.taper(0); pump(s);
+                            assert(nxBatteryReading.publishable() && nxBatteryReading.percent==98 &&
+                                   nxBatteryReading.phase==Sample::Complete && nx_hid_watch_live(4)==1);
+                        } else {
+                            s.complete(); pump(s);
+                        }
                     }
                 }
                 assert(nxHidQueued && nx_hid_watch_live(4)==1);
@@ -696,6 +711,7 @@ static void registerConnector() {
                        nxHidWatch.port.generation==4+r && nxHidWatch.input.generation==1+r &&
                        nxHidWatch.port.contract.rdo==0x1304b12c && nxAltReading.received==eventTime);
                 if (pinClient && r==40) {
+                    assert(scenario!=90 || tapered==2);
                     assert(!nxAltReading.fresh(tick));
                     const auto &w=nxHidWatch;
                     assert(!nx_display_usb::pinC(w.alt,nxPanView,w.port,tick));

@@ -75,6 +75,7 @@ struct Sample {
             (now - since >= refreshMs || (early && now - since >= 4700))) {
             if (!probe.refresh()) return stop();
             refreshed = true;
+            checking = false;
             since = now;
             phase = AskCapacity;
         }
@@ -156,9 +157,21 @@ struct Sample {
                 // The transport has no transaction ID. Finish the round
                 // even if a USB change made its fields unusable. A new
                 // request alone cannot make the withdrawn data fresh.
-                withdrawn=probe.supplyChanged();
                 if (probe.status < 0 || probe.status > 4 || probe.voltageUv <= 0 ||
                     probe.currentUa == INT32_MIN || probe.temperatureDeciC == INT32_MIN) return stop();
+                if (checkTaper(probe, now)) {
+                    // All six replies have drained. Keep the old reading
+                    // and BOTH timestamps until a new complete set arrives.
+                    // This must not grant any new connector transaction.
+                    if (!probe.refresh()) return stop();
+                    checking = true;
+                    since = now;
+                    phase = AskCapacity;
+                    break;
+                }
+                withdrawn=probe.supplyChanged();
+                lastAlt = probe.alt.events;
+                lastPan = probe.pan.view.notices;
                 published.capacity = probe.capacity;
                 published.usbOnline = probe.online;
                 published.status = probe.status;
@@ -179,10 +192,33 @@ struct Sample {
 
 private:
     Phase phase = Off;
-    bool periodic = false, withdrawn = false, refreshed = false;
+    bool periodic = false, withdrawn = false, refreshed = false, checking = false;
     View published{};
-    unsigned losses = 0;
+    unsigned losses = 0, lastAlt = 0, lastPan = 0;
     uint64_t last = 0, since = 0, captured = 0;
+    // The NX729J monitor can report charging in STATUS and a small
+    // discharge in CURRENT_NOW several GETs later, near full charge.
+    // Re-read once, never change the sign or replay an unanswered GET.
+    bool checkTaper(const Probe &p, uint64_t now) const {
+        const auto &b = published;
+        const auto &pan = p.pan.view;
+        const auto nearFull = [](int soc, int uv, int temp) {
+            return soc>=98 && soc<=100 && uv>=8400000 && uv<=9000000 &&
+                   temp>=50 && temp<=420;
+        };
+        return periodic && refreshed && !checking && !withdrawn && !p.supplyChanged() &&
+               !p.connector.running() && !p.input.running() && !p.power.running() &&
+               (pan.state==nx_alt::Subscription::Off || pan.state==nx_alt::Subscription::Listening) &&
+               !pan.error && !pan.waiting && pan.confirmed==pan.notices &&
+               pan.notices==lastPan && lastPan!=UINT32_MAX &&
+               p.alt.events==lastAlt && lastAlt!=UINT32_MAX &&
+               b.completedMs>=b.sampledMs && now>=b.completedMs && now-b.sampledMs<validityMs &&
+               b.usbOnline==1 && (b.status==1 || b.status==4) &&
+               b.currentUa>=0 && b.currentUa<INT32_MAX &&
+               nearFull(b.capacity,b.voltageUv,b.temperatureDeciC) &&
+               p.online==1 && p.status==1 && p.currentUa>=-45000 && p.currentUa<=-1000 &&
+               nearFull(p.capacity,p.voltageUv,p.temperatureDeciC);
+    }
     View view() const {
         View result = withdrawn ? View{} : published;
         // Don't announce a completed sample or admit a UCSI request

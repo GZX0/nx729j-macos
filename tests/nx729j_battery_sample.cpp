@@ -416,6 +416,10 @@ struct Integration : Registry {
         property(4, 5099); property(0, 1, true); property(0, 3);
         property(7, 3980000); property(9, -120000); property(12, 2325);
     }
+    void taper(int ua, int cap=9800, int online=1, int status=1, int uv=8700000, int temp=3230) {
+        property(4,cap); property(0,online,true); property(0,status);
+        property(7,uv); property(9,ua); property(12,temp);
+    }
     void complete() {
         replyRound();
         assert(live.report.phase == Sample::Complete);
@@ -2431,6 +2435,71 @@ void supplyTransitionTests() {
     }
 }
 
+void taperTests() {
+    enum { Fixed, Persistent, Timeout, Changed, AtLimit, Initial, LowSoc, OldSoc, Large,
+           NotCharging, Disconnected, Hot, Cold, SingleCell, High, OldConflict, Withdrawn,
+           MilliZero, NoCurrent, OtherPan, Count };
+    for (unsigned test=0;test<Count;++test) {
+        Integration s(2);
+        s.notify(initialUp);
+        ++tick;
+        auto &v=s.live.report;
+        auto change=[&]() {
+            uint8_t msg[16]={0x0a,0x80,0,0,2,0,0,0,7,0,0,0,0x32,0,0,0x80};
+            assert(!qcom_glink_send(&s.remote,s.pmic,msg,sizeof msg));
+            s.pump();
+            assert(!Reading::capture(v).publishable() && v.capacity==-1);
+        };
+        if (test==Initial) {
+            s.taper(-25000);
+            assert(s.gets==6 && v.phase==Sample::Complete && !Reading::capture(v).publishable());
+            continue;
+        }
+        s.taper(test==OldConflict?-1000:0, test==OldSoc?9700:9800);
+        const auto old=v;
+        assert(s.gets==6 && v.phase==Sample::Complete);
+        if (test==Withdrawn) change();
+        if (test==OtherPan) {
+            uint8_t pan[32]={0x0c,0x80,0,0,2,0,0,0,0x16,0,1,0xff,0,1,3};
+            pan[20]=0x44;
+            assert(!qcom_glink_send(&s.remote,s.pmic,pan,sizeof pan));
+            s.pump();
+            assert(s.live.altMode().events==1);
+        }
+        tick+=Sample::refreshMs;
+        s.pump();
+        assert(s.gets==7);
+        s.taper(test==AtLimit?-45000:test==Large?-45001:test==MilliZero?-999:test==NoCurrent?0:-25000,
+                test==LowSoc?9700:10000,test==Disconnected?0:1,test==NotCharging?2:1,
+                test==SingleCell?4350000:test==High?9000001:8723000,test==Hot?4210:test==Cold?490:3230);
+        if (test>AtLimit) {
+            assert(s.gets==12 && v.phase==Sample::Complete);
+            continue;
+        }
+        assert(s.gets==13 && v.phase==Sample::AwaitCapacity && v.capacity==old.capacity &&
+               v.currentUa==old.currentUa && v.voltageUv==old.voltageUv &&
+               v.sampledMs==old.sampledMs && v.completedMs==old.completedMs);
+        if (test==Timeout) {
+            tick+=Sample::requestMs;
+            s.pump();
+            assert(s.gets==13 && v.phase==Sample::Stopped && !Reading::capture(v).publishable());
+            continue;
+        }
+        if (test==Changed) change();
+        tick+=31;
+        s.taper(test==Persistent?-26000:0,9900,1,1,8699000);
+        assert(s.gets==18);
+        if (test==Changed) {
+            assert(v.capacity==-1 && !Reading::capture(v).publishable());
+            continue;
+        }
+        assert(v.phase==Sample::Complete && v.capacity==99 && v.voltageUv==8699000 &&
+               v.sampledMs==tick && v.completedMs==tick &&
+               Reading::capture(v).publishable()==(test!=Persistent));
+        tick+=Sample::refreshMs-1; s.pump();
+        assert(s.gets==18);
+    }
+}
 void periodicTests() {
     Integration s(2);
     s.notify(initialUp);
@@ -2511,6 +2580,7 @@ int main() {
     sampleTests();
     integrationTests();
     periodicTests();
+    taperTests();
     supplyTransitionTests();
     bridge::powerSensors();
     bridge::inputs();
