@@ -541,6 +541,20 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLF
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+// Counters only. Reading this must not open a client, touch pixels or start Metal.
+extern int nx_rotation_text(char *, size_t) __attribute__((weak_import));
+static int nx_rotation_status SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!nx_rotation_text) return ENOTSUP;
+  char text[448];
+  const int n = nx_rotation_text(text, sizeof text);
+  if (n <= 0 || (size_t)n >= sizeof text) return EOVERFLOW;
+  return SYSCTL_OUT(req, text, (size_t)n + 1);
+}
+static const char d_nx_rotation[] BDE_DC = "NX729J panel rotation, hardware completions and CPU fallback counts";
+SYSCTL_PROC(_kern, OID_AUTO, nxrot, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_rotation_status, "A", d_nx_rotation);
+
 // The NX729J sampler, never the tablet charger. Read from a cached value
 // and expose absence explicitly even when the driver is built but off.
 extern int nx_battery_text(char *, size_t) __attribute__((weak_import));

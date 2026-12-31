@@ -1,3 +1,326 @@
+--- a/NativeGOPPresenter.cpp
++++ b/NativeGOPPresenter.cpp
+@@ -26,10 +26,26 @@ bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_
+ void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
+ // Provided by the display driver: finishes (status 0) or fails the swap that was offered.
+ void native_legacy_gpu_complete(void *display,int status);
++bool nx_legacy_rotation_enabled(void);
++void nx_legacy_rotation_done(void *,uint64_t,int);
++extern volatile uint64_t nx_rotation_cpu_frames;
++}
++// The old GPU plugin knows neither rotation nor the submit lease. Keep this
++// endpoint off its alternate hand-off path, and require a typed root open.
++static constexpr uint32_t nxRotationABI=0x4e585201; // NXR 1
++static volatile uint32_t nxService,nxOpen,nxReady,nxActive,nxLastError,nxFormat,nxPitch;
++static volatile uint64_t nxExpired,nxLastUs,nxMaxUs,nxSubmitted;
++extern "C" int nx_rotation_text(char *s,size_t n) {
++    return snprintf(s,n,"nxrot v=1 service=%u open=%u ready=%u active=%u pitch=%u format=%u "
++                    "offer=%llu submit=%llu gpu=%llu cpu=%llu fail=%llu close=%llu expired=%llu "
++                    "last=0x%x us=%llu max_us=%llu",nxService,nxOpen,nxReady,nxActive,nxPitch,nxFormat,
++                    native_gop_gpu_offers,nxSubmitted,native_gop_gpu_completions,nx_rotation_cpu_frames,
++                    native_gop_gpu_failures,native_gop_gpu_abandoned,nxExpired,nxLastError,nxLastUs,nxMaxUs);
+ }
+ class NativeGOPClient;
+ class NativeGOPPresenter;
+ static NativeGOPPresenter *gHandoff;   // the presenter in GPU mode: the hand-off entry points below reach it without the registry
++static NativeGOPPresenter *gRotation;
+ class NativeGOPPresenter : public IOService {
+     OSDeclareDefaultStructors(NativeGOPPresenter)
+     friend class NativeGOPClient;
+@@ -41,6 +57,8 @@ class NativeGOPPresenter : public IOService {
+     IOService *memorySource=nullptr;
+     // GPU hand-off (fb-gpu=1): one offered frame at a time, from the display driver to the privileged client.
+     bool gpuMode=false,gpuClient=false;
++    bool rotation=false,committed=false,failed=false;
++    uint64_t offeredAt=0;
+     struct {bool offered,delivered;uint64_t sequence;void *display;IOMemoryDescriptor *memory;IOMemoryMap *map;
+             uint64_t stride;uint32_t width,height,format;} swap={};
+     uint64_t swapSequence=0;
+@@ -59,7 +77,9 @@ public:
+     void setMemorySource(IOService *source) {memorySource=source;}
+     static IOReturn handoffCall(uint32_t op,task_t task,const void *in,size_t inSize,void *out,size_t outSize);
+     static IOMemoryDescriptor *handoffMemory();
+-    bool offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
++    bool offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t *ticket=nullptr);
++    bool withdraw(uint64_t);
++    IOReturn begin(uint64_t);
+ private:
+     IOReturn transfer(task_t,const NGPPresent &,NGPTransfer *);
+ public:
+@@ -76,10 +96,12 @@ class NativeGOPClient : public IOUserClient {
+     NativeGOPPresenter *controller=nullptr;
+     task_t task=TASK_NULL;
+     bool opened=false;
++    bool mapped=false;
+     static IOReturn modeAction(OSObject *,void *,IOExternalMethodArguments *);
+     static IOReturn presentAction(OSObject *,void *,IOExternalMethodArguments *);
+     static IOReturn waitAction(OSObject *,void *,IOExternalMethodArguments *);
+     static IOReturn completeAction(OSObject *,void *,IOExternalMethodArguments *);
++    static IOReturn beginAction(OSObject *,void *,IOExternalMethodArguments *);
+ public:
+     bool initWithTask(task_t,void *,UInt32,OSDictionary *) override;
+     bool start(IOService *) override;
+@@ -107,10 +129,19 @@ bool NativeGOPPresenter::start(IOService *provider) {
+     {unsigned v=0;PE_parse_boot_argn("fb-gpu",&v,sizeof v);gpuMode=(v==1);}
+     mode={NGP_VERSION,NGP_BGRX8888,video.v_width,video.v_height,video.v_rowBytes,mapping->getLength()};
+     native_gop_physical=mapping->getPhysicalAddress();native_gop_virtual=mapping->getVirtualAddress();
+-    online=true;native_gop_ready=1;if(gpuMode)gHandoff=this;registerService();return true;
++    rotation=!gpuMode && memorySource && nx_legacy_rotation_enabled() && mode.width==1116 && mode.height==2480;
++    online=true;native_gop_ready=1;
++    if(rotation) {
++        mode.version=nxRotationABI;
++        gpuMode=true;nxPitch=(uint32_t)mode.stride;
++        setProperty("NX729JRotationABI",(unsigned long long)nxRotationABI,32);
++        __atomic_store_n(&gRotation,this,__ATOMIC_RELEASE);nxService=1;
++    } else if(gpuMode)gHandoff=this;
++    registerService();return true;
+ }
+ void NativeGOPPresenter::stop(IOService *provider) {
+     if(gHandoff==this)gHandoff=nullptr;
++    if(rotation){__atomic_store_n(&gRotation,(NativeGOPPresenter *)nullptr,__ATOMIC_RELEASE);nxService=0;}
+     if(gate)IOLockLock(gate);online=false;native_gop_ready=0;if(gate){IOLockWakeup(gate,&swap,false);IOLockUnlock(gate);}
+     abandonSwap();
+     IOService::stop(provider);
+@@ -141,18 +172,60 @@ IOReturn NativeGOPPresenter::transfer(task_t task,const NGPPresent &q,NGPTransfe
+ }
+ // The display driver offers a finished frame. Accepted only while the privileged GPU client is alive and waiting for work; otherwise the
+ // display driver keeps its own path (counted by it as a fallback).
+-bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
+-    if(!gpuMode || !memory || !display || !gate)return false;
++bool NativeGOPPresenter::offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format,uint64_t *ticket) {
++    if(!gpuMode || !memory || !display || !gate || rotation!=(ticket!=nullptr))return false;
++    if(rotation) {
++        const bool half=format==NGP_RGBA16F_LINEAR || format==NGP_RGBA16F_ENCODED;
++        if(width!=2480 || height!=1116 || (!half && format!=NGP_BGRX8888) ||
++           stride<width*(half?8u:4u) || stride>65536 || (stride&(half?7u:3u)) ||
++           height>memory->getLength()/stride)return false;
++    }
+     IOLockLock(gate);
+-    bool accepted=online && gpuClient && !swap.offered;
++    bool accepted=online && gpuClient && !failed && !swap.offered;
+     if(accepted) {
+         memory->retain();
++        if(swapSequence==UINT64_MAX)swapSequence=0;
+         swap={true,false,++swapSequence,display,memory,nullptr,stride,width,height,format};
++        if(rotation) {
++            static_cast<IOService *>(display)->retain();
++            *ticket=swap.sequence;committed=false;offeredAt=mach_absolute_time();
++            nxActive=1;nxFormat=format;
++        }
+         native_gop_gpu_offers=native_gop_gpu_offers+1;
+         IOLockWakeup(gate,&swap,false);
+     }
+     IOLockUnlock(gate);return accepted;
+ }
++// A timed out mapping/encoder has no right to write the panel. The worker
++// must take this one-shot lease immediately before commit. Once granted,
++// keep the surface until completion or task teardown, never revoke mid-DMA.
++IOReturn NativeGOPPresenter::begin(uint64_t sequence) {
++    IOLockLock(gate);
++    const bool ok=rotation && online && !failed && !committed && swap.offered &&
++                  swap.delivered && swap.map && sequence && swap.sequence==sequence;
++    if(ok) {committed=true;nxSubmitted=nxSubmitted+1;nxActive=2;}
++    IOLockUnlock(gate);
++    return ok?kIOReturnSuccess:kIOReturnNotReady;
++}
++bool NativeGOPPresenter::withdraw(uint64_t sequence) {
++    IOLockLock(gate);
++    if(!rotation || committed || !swap.offered || swap.sequence!=sequence) {IOLockUnlock(gate);return false;}
++    auto lost=swap;swap={};gpuClient=false;failed=true;nxReady=0;nxActive=0;
++    nxLastError=(uint32_t)kIOReturnTimeout;nxExpired=nxExpired+1;
++    IOLockWakeup(gate,&swap,false);IOLockUnlock(gate);
++    OSSafeReleaseNULL(lost.map);lost.memory->release();
++    static_cast<IOService *>(lost.display)->release();
++    return true;
++}
++extern "C" bool nx_rotation_offer(void *display,IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,
++                                  uint32_t height,uint32_t format,uint64_t *ticket) {
++    auto *p=__atomic_load_n(&gRotation,__ATOMIC_ACQUIRE);
++    return p && p->offer(display,memory,stride,width,height,format,ticket);
++}
++extern "C" bool nx_rotation_withdraw(uint64_t ticket) {
++    auto *p=__atomic_load_n(&gRotation,__ATOMIC_ACQUIRE);
++    return p && p->withdraw(ticket);
++}
+ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *out) {
+     if(!gpuMode)return kIOReturnUnsupported;
+     if(timeoutMs>1000)timeoutMs=1000;
+@@ -160,10 +233,14 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+     const uint64_t began=mach_absolute_time();
+     native_gop_wait_stats[0]=native_gop_wait_stats[0]+1;native_gop_wait_stats[2]=timeoutMs;
+     IOLockLock(gate);
++    if(rotation && (failed || !online || swap.delivered)) {IOLockUnlock(gate);return kIOReturnNotReady;}
+     gpuClient=true;
+-    while(online && (!swap.offered || swap.delivered)) {
++    if(rotation)nxReady=1;
++    while(online && !failed && (!swap.offered || swap.delivered)) {
+         const wait_result_t woke=IOLockSleepDeadline(gate,&swap,deadline,THREAD_ABORTSAFE);
+         if(woke!=THREAD_AWAKENED) {
++            if(rotation && swap.offered && !swap.delivered)break;
++            if(rotation){gpuClient=false;nxReady=0;}
+             const uint64_t state=(uint64_t)swap.offered<<32|(uint64_t)swap.delivered<<33|(uint64_t)online<<34|timeoutMs<<40;
+             IOLockUnlock(gate);
+             uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-began,&ns);
+@@ -182,7 +259,7 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+             return kIOReturnTimeout;
+         }
+     }
+-    if(!online) {IOLockUnlock(gate);return kIOReturnNotReady;}
++    if(!online || failed) {IOLockUnlock(gate);return kIOReturnNotReady;}
+     native_gop_wait_reasons[3]=native_gop_wait_reasons[3]+1;
+     swap.delivered=true;
+     IOMemoryDescriptor *memory=swap.memory;memory->retain();
+@@ -197,6 +274,9 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+         map=memory->createMappingInTask(task,0,kIOMapAnywhere);
+         if(map && map->getVirtualAddress()) {
+             IOLockLock(gate);
++            if(rotation && (!online || failed || !swap.offered || swap.sequence!=sequence)) {
++                IOLockUnlock(gate);map->release();memory->release();return kIOReturnAborted;
++            }
+             Kept *victim=&kept[0];
+             for(Kept &k:kept) {if(!k.map) {victim=&k;break;} if(k.used<victim->used)victim=&k;}
+             Kept old=*victim;
+@@ -210,7 +290,10 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+     memory->release();
+     IOLockLock(gate);
+     if(!map || !map->getVirtualAddress() || !swap.offered || swap.sequence!=sequence) {
+-        IOLockUnlock(gate);OSSafeReleaseNULL(map);__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);return kIOReturnNoMemory;
++        IOLockUnlock(gate);OSSafeReleaseNULL(map);
++        if(rotation)(void)completeSwap(sequence,kIOReturnNoMemory);
++        else __atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
++        return kIOReturnNoMemory;
+     }
+     swap.map=map;
+     out->sequence=sequence;out->address=map->getVirtualAddress();out->bytes=map->getLength();out->stride=stride;
+@@ -219,13 +302,25 @@ IOReturn NativeGOPPresenter::waitSwap(task_t task,uint64_t timeoutMs,NGPSwap *ou
+ }
+ IOReturn NativeGOPPresenter::completeSwap(uint64_t sequence,int status) {
+     IOLockLock(gate);
+-    if(!swap.offered || !swap.delivered || swap.sequence!=sequence) {IOLockUnlock(gate);return kIOReturnBadArgument;}
++    if(!swap.offered || !swap.delivered || swap.sequence!=sequence || (rotation && !status && !committed)) {
++        IOLockUnlock(gate);return kIOReturnBadArgument;
++    }
+     auto done=swap;swap={};
++    if(rotation) {
++        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-offeredAt,&ns);
++        nxLastUs=ns/1000;if(nxLastUs>nxMaxUs)nxMaxUs=nxLastUs;
++        committed=false;nxActive=0;
++        if(status){failed=true;gpuClient=false;nxReady=0;nxLastError=(uint32_t)status;}
++    }
+     IOLockUnlock(gate);
+     OSSafeReleaseNULL(done.map);done.memory->release();
+     if(status)__atomic_fetch_add(&native_gop_gpu_failures,1,__ATOMIC_RELAXED);
+     else native_gop_gpu_completions=native_gop_gpu_completions+1;
+-    native_legacy_gpu_complete(done.display,status);return kIOReturnSuccess;
++    if(rotation) {
++        nx_legacy_rotation_done(done.display,done.sequence,status);
++        static_cast<IOService *>(done.display)->release();
++    } else native_legacy_gpu_complete(done.display,status);
++    return kIOReturnSuccess;
+ }
+ // The client went away with a frame outstanding: the display driver is told it failed, so it can use its own path instead of waiting forever.
+ // The kept mappings go with the client (its task's mappings, the surfaces they hold).
+@@ -239,15 +334,21 @@ void NativeGOPPresenter::dropKept() {
+ }
+ void NativeGOPPresenter::abandonSwap() {
+     if(!gate)return;
+-    dropKept();
+     IOLockLock(gate);
+     gpuClient=false;
+     auto done=swap;swap={};
++    if(rotation){nxReady=0;nxActive=0;committed=false;failed=false;}
++    IOLockWakeup(gate,&swap,false);
+     IOLockUnlock(gate);
++    dropKept();
+     if(!done.offered)return;
+     OSSafeReleaseNULL(done.map);if(done.memory)done.memory->release();
+     __atomic_fetch_add(&native_gop_gpu_abandoned,1,__ATOMIC_RELAXED);
+-    native_legacy_gpu_complete(done.display,kIOReturnAborted);
++    if(rotation) {
++        nxLastError=(uint32_t)kIOReturnAborted;
++        nx_legacy_rotation_done(done.display,done.sequence,kIOReturnAborted);
++        static_cast<IOService *>(done.display)->release();
++    } else native_legacy_gpu_complete(done.display,kIOReturnAborted);
+ }
+ extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub) {
+     if(NativeGOPPresenter *p=OSDynamicCast(NativeGOPPresenter,presenter))p->setMemorySource(nub);
+@@ -293,7 +394,7 @@ extern "C" IOReturn native_gop_handoff_call(uint32_t op,task_t task,const void *
+ }
+ extern "C" IOMemoryDescriptor *native_gop_handoff_memory(void) {return NativeGOPPresenter::handoffMemory();}
+ IOReturn NativeGOPPresenter::newUserClient(task_t task,void *security,UInt32 type,OSDictionary *properties,IOUserClient **out) {
+-    if(!out || type)return kIOReturnBadArgument;
++    if(!out || type!=(rotation?nxRotationABI:0u))return kIOReturnBadArgument;
+     *out=nullptr;NativeGOPClient *client=new NativeGOPClient;if(!client)return kIOReturnNoMemory;
+     bool attached=false;
+     if(!client->initWithTask(task,security,type,properties) || !(attached=client->attach(this)) || !client->start(this)) {
+@@ -302,17 +403,21 @@ IOReturn NativeGOPPresenter::newUserClient(task_t task,void *security,UInt32 typ
+     *out=client;return kIOReturnSuccess;
+ }
+ bool NativeGOPClient::initWithTask(task_t ownerTask,void *security,UInt32 type,OSDictionary *properties) {
+-    if(!ownerTask || type || clientHasPrivilege(security,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess ||
++    if(!ownerTask || (type && type!=nxRotationABI) || clientHasPrivilege(security,kIOClientPrivilegeAdministrator)!=kIOReturnSuccess ||
+        !IOUserClient::initWithTask(ownerTask,security,type,properties))return false;
+     task=ownerTask;task_reference(task);return true;
+ }
+ bool NativeGOPClient::start(IOService *provider) {
+     controller=OSDynamicCast(NativeGOPPresenter,provider);
+     if(!controller || !IOUserClient::start(provider))return false;
+-    opened=controller->open(this);return opened;
++    opened=controller->open(this);if(opened && controller->rotation)nxOpen=1;return opened;
+ }
+ void NativeGOPClient::stop(IOService *provider) {
+-    if(opened){if(controller)controller->abandonSwap();controller->close(this);opened=false;}controller=nullptr;IOUserClient::stop(provider);
++    if(opened && controller) {
++        if(controller->rotation)nxOpen=0;
++        controller->abandonSwap();controller->close(this);opened=false;
++    }
++    controller=nullptr;IOUserClient::stop(provider);
+ }
+ void NativeGOPClient::free() {if(task){task_deallocate(task);task=TASK_NULL;}IOUserClient::free();}
+ IOReturn NativeGOPClient::modeAction(OSObject *target,void *,IOExternalMethodArguments *a) {
+@@ -332,6 +437,7 @@ IOReturn NativeGOPClient::presentAction(OSObject *target,void *,IOExternalMethod
+ IOReturn NativeGOPClient::waitAction(OSObject *target,void *,IOExternalMethodArguments *a) {
+     NativeGOPClient *client=OSDynamicCast(NativeGOPClient,target);
+     if(!client || !client->opened || !client->controller)return kIOReturnNotOpen;
++    if(client->controller->rotation && !client->mapped)return kIOReturnNotReady;
+     if(a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput || !a->structureOutput)return kIOReturnUnsupported;
+     NGPWait q={};NGPSwap swap={};memcpy(&q,a->structureInput,sizeof(q));
+     IOReturn status=client->controller->waitSwap(client->task,q.timeout_ms,&swap);
+@@ -342,14 +448,23 @@ IOReturn NativeGOPClient::completeAction(OSObject *target,void *,IOExternalMetho
+     if(!client || !client->opened || !client->controller)return kIOReturnNotOpen;
+     if(a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput)return kIOReturnUnsupported;
+     NGPComplete q={};memcpy(&q,a->structureInput,sizeof(q));
++    if(client->controller->rotation && q.reserved)return kIOReturnBadArgument;
+     return client->controller->completeSwap(q.sequence,(int)q.status);
+ }
++IOReturn NativeGOPClient::beginAction(OSObject *target,void *,IOExternalMethodArguments *a) {
++    NativeGOPClient *client=OSDynamicCast(NativeGOPClient,target);
++    if(!client || !client->opened || !client->controller || !client->mapped)return kIOReturnNotOpen;
++    if(a->structureInputDescriptor || a->structureOutputDescriptor || !a->structureInput)return kIOReturnUnsupported;
++    uint64_t seq=0;memcpy(&seq,a->structureInput,sizeof seq);
++    return client->controller->begin(seq);
++}
+ IOReturn NativeGOPClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *) {
+     static const IOExternalMethodDispatch methods[]={{modeAction,0,0,0,sizeof(NGPMode)},
+                                                     {presentAction,0,sizeof(NGPPresent),0,sizeof(NGPTransfer)},
+                                                     {waitAction,0,sizeof(NGPWait),0,sizeof(NGPSwap)},
+-                                                    {completeAction,0,sizeof(NGPComplete),0,0}};
+-    if(selector>=4)return kIOReturnUnsupported;
++                                                    {completeAction,0,sizeof(NGPComplete),0,0},
++                                                    {beginAction,0,sizeof(uint64_t),0,0}};
++    if(selector>=4 && (selector!=4 || !controller || !controller->rotation))return kIOReturnUnsupported;
+     return IOUserClient::externalMethod(selector,a,const_cast<IOExternalMethodDispatch *>(methods+selector),this,nullptr);
+ }
+ IOReturn NativeGOPClient::clientMemoryForType(UInt32 type,IOOptionBits *options,IOMemoryDescriptor **memory) {
+@@ -357,6 +472,8 @@ IOReturn NativeGOPClient::clientMemoryForType(UInt32 type,IOOptionBits *options,
+     *memory=nullptr;if(!opened || !controller || !controller->online)return kIOReturnNotReady;
+     // Type 1: the scanout itself, writable, for the GPU to write; only in GPU mode, where no CPU copy exists.
+     if(type==NGP_MEMORY_SCANOUT_RW && !controller->gpuMode)return kIOReturnUnsupported;
++    if(controller->rotation && type!=NGP_MEMORY_SCANOUT_RW)return kIOReturnUnsupported;
+     *memory=controller->mapping->getMemoryDescriptor();if(!*memory)return kIOReturnNoMemory;
++    if(controller->rotation)mapped=true;
+     (*memory)->retain();if(type!=NGP_MEMORY_SCANOUT_RW)*options|=kIOMapReadOnly;return kIOReturnSuccess;
+ }
 --- a/NativeLegacyDisplay.cpp
 +++ b/NativeLegacyDisplay.cpp
 @@ -34,6 +34,10 @@
@@ -11,17 +334,52 @@
  extern "C" void native_legacy_registration_observed(IOService *);
  extern "C" void native_legacy_swap_stage(unsigned);
  extern "C" void native_legacy_client_enter(task_t,uint32_t);
-@@ -786,8 +790,72 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+@@ -59,6 +63,9 @@ extern "C" void native_legacy_retirement_observed(IOService *);
+ // client reports the GPU copy done (native_legacy_gpu_complete). A refused offer or a failed copy uses the CPU copy below and is counted.
+ // format: NGP_BGRX8888, or for a half-float surface NGP_RGBA16F_LINEAR / NGP_RGBA16F_ENCODED (the client converts it on the GPU).
+ extern "C" bool native_legacy_gpu_offer(void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
++extern "C" bool nx_legacy_rotation_enabled(void);
++extern "C" bool nx_rotation_offer(void *,IOMemoryDescriptor *,uint64_t,uint32_t,uint32_t,uint32_t,uint64_t *);
++extern "C" bool nx_rotation_withdraw(uint64_t);
+ // Optional board GPU DCVS demand hint when a direct-scanout swap enters a producer fence wait.
+ extern "C" void sheng_gpu_note_display_wait(void) __attribute__((weak_import));
+ // Optional board hardware DPU VBlank IRQ hooks.
+@@ -786,8 +793,99 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
          return false;
  #endif
      }
-+    // NX729J uses a single CPU-copied GOP buffer. A Metal swap can arrive
++    // NX729J uses a single GOP buffer. A Metal swap can arrive
 +    // when the producer is scheduled, before the pixels are readable.
 +    // These fields are zeroed by IOKit. The existing stop/cancel paths own
 +    // fenceTimer and invalidate fenceFor under the display work loop.
 +    bool nxLandscape;
 +    uint32_t nxPanelWidth,nxPanelHeight;
++    bool nxRotate;
++    uint64_t nxTicket;
++    // Same work loop, disjoint states: producer fence, then the privileged
++    // client's pre-commit lease. Never cancel a command that owns the GPU.
++    static void nxDisplayFired(OSObject *owner,IOTimerEventSource *source) {
++        auto *d=static_cast<NativeLegacyDisplay *>(owner);
++        if(!d->nxCpuFence || source!=d->fenceTimer)return;
++        if(!d->nxTicket){nxCpuFired(owner,source);return;}
++        if(d->gpuRequest && nx_rotation_withdraw(d->nxTicket)) {
++            d->nxTicket=0;
++            d->finishGpuSwap(kIOReturnTimeout);
++        }
++    }
++    bool nxOfferFrame(IOMemoryDescriptor *memory,uint64_t stride,uint32_t width,uint32_t height,uint32_t format) {
++        if(!nxLandscape)return native_legacy_gpu_offer(this,memory,stride,width,height,format);
++        if(!nxRotate || !nxCpuFence || !nxProducerReady || nxTicket || !fenceTimer ||
++           width!=2480 || height!=1116 || !getWorkLoop())return false;
++        if(fenceTimer->setTimeoutUS(250000)!=kIOReturnSuccess)return false;
++        if(nx_rotation_offer(this,memory,stride,width,height,format,&nxTicket))return true;
++        fenceTimer->cancelTimeout();return false;
++    }
++    void nxCancelOffer() {
++        if(nxTicket){(void)nx_rotation_withdraw(nxTicket);nxTicket=0;}
++    }
 +    bool nxCpuFence;
++    bool nxProducerReady;
 +    uint64_t nxGeneration;
 +    unsigned nxChecked,nxWaits,nxFallbacks,nxMaxUs;
 +    static void nxCpuFired(OSObject *owner,IOTimerEventSource *source) {
@@ -46,6 +404,7 @@
 +        const bool known=native_adreno_fences_detail(&submitted,&retired,detail);
 +        if(known && !fenceCaptured) {fenceTarget=submitted;fenceCaptured=true;}
 +        const bool ready=known && (!fenceTarget || int32_t(retired-fenceTarget)>=0);
++        nxProducerReady=ready;
 +        const bool cpuOnly=!known && !fenceCaptured && detail[2]==0;
 +        const uint64_t now=nowUs();
 +        const uint64_t elapsed=fenceSince?now-fenceSince:0;
@@ -69,30 +428,56 @@
      void startDirect() {
          unsigned mode=0;PE_parse_boot_argn("dpu-scanout",&mode,sizeof(mode));
 +        unsigned panel=0,gpu=0;
-+        nxCpuFence=false;
++        nxCpuFence=false;nxRotate=false;nxTicket=0;nxProducerReady=false;
 +        if(!mode && primary && PE_parse_boot_argn("nx-panel",&panel,sizeof(panel)) && panel>=2 && panel<=4 &&
 +           PE_parse_boot_argn("fb-gpu",&gpu,sizeof(gpu)) && !gpu) {
 +            nxChecked=nxWaits=nxFallbacks=nxMaxUs=0;
 +            IOWorkLoop *loop=getWorkLoop();
 +            if(loop && &native_adreno_fences_detail)
-+                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::nxCpuFired);
++                fenceTimer=IOTimerEventSource::timerEventSource(this,&NativeLegacyDisplay::nxDisplayFired);
 +            nxCpuFence=fenceTimer && loop && loop->addEventSource(fenceTimer)==kIOReturnSuccess;
 +            if(!nxCpuFence) {OSSafeReleaseNULL(fenceTimer);}
++            nxRotate=nxCpuFence && panel==4 && nx_legacy_rotation_enabled();
 +            IOLog("NXFENCE start enabled=%u poll_us=200 limit_us=50000\n",unsigned(nxCpuFence));
 +            return;
 +        }
          if(mode<2 || !&native_ufs_dpu_map || !&native_ufs_dpu_state || !(native_ufs_dpu_state>>31) || !primary)return;
          IODeviceMemory *memory=IODeviceMemory::withRange(0xae01000,0x8f000);
          mdpMap=memory?memory->map(kIOMapAnywhere|kIOMapInhibitCache):nullptr;
-@@ -1649,6 +1717,7 @@ public:
+@@ -1620,13 +1718,20 @@ class NativeLegacyDisplay : public IOMobileFramebufferLegacy {
+     }
+ public:
+     // Called by the GPU client's completion (any thread): the swap is finished on the framebuffer's work loop.
+-    void gpuComplete(int status) {
+-        struct Args {NativeLegacyDisplay *display;int status;} args={this,status};
++    void gpuComplete(int status,uint64_t ticket=0) {
++        struct Args {NativeLegacyDisplay *display;int status;uint64_t ticket;} args={this,status,ticket};
+         IOWorkLoop *loop=getWorkLoop();
+         auto action=[](OSObject *,void *a0,void *,void *,void *)->IOReturn {
+-            Args *a=static_cast<Args *>(a0);a->display->finishGpuSwap(a->status);return kIOReturnSuccess;
++            Args *a=static_cast<Args *>(a0);
++            NativeLegacyDisplay *d=a->display;
++            if(d->nxTicket!=a->ticket)return kIOReturnAborted;
++            if(a->ticket) {
++                if(d->fenceTimer)d->fenceTimer->cancelTimeout();
++                d->nxTicket=0;
++            }
++            d->finishGpuSwap(a->status);return kIOReturnSuccess;
+         };
+-        if(loop)loop->runAction(action,this,&args);else finishGpuSwap(status);
++        if(loop)loop->runAction(action,this,&args);else if(!ticket)finishGpuSwap(status);
+     }
+     void free() override {stopVsync();if(logicalPM){PMstop();logicalPM=false;}primary=false;OSSafeReleaseNULL(bootMapping);IOMobileFramebufferLegacy::free();}
+     void stop(IOService *provider) override {
+@@ -1649,6 +1754,7 @@ public:
              d->scanReturn.reset();
              d->snapshotPin.cancelPendingWork();
              d->directOn=false;
-+            d->nxCpuFence=false;
++            d->nxCancelOffer();d->nxCpuFence=false;d->nxRotate=false;
              if(d->backendActive) {
                  if(const NativeDpuBackendOps *ops=__atomic_load_n(&gDpuBackendOps,__ATOMIC_ACQUIRE)) {
                      if(ops->stop)ops->stop(ops->context);
-@@ -1835,6 +1904,7 @@ public:
+@@ -1835,6 +1941,7 @@ public:
              // Validated blank swap (all layers disabled over black): solid-fill the actual GOP.
              PE_Video blank={};
              uint32_t bw=0,bh=0;getDisplayDimensions(&bw,&bh);
@@ -100,7 +485,7 @@
              uint64_t blankLength=(uint64_t)bw*bh*4;
              if(PE_current_console(&blank) || blank.v_baseAddr!=bootMapping->getPhysicalAddress() ||
                 blank.v_width!=bw || blank.v_height!=bh || blank.v_depth!=32 || blank.v_rotate ||
-@@ -1871,7 +1941,9 @@ public:
+@@ -1871,7 +1978,9 @@ public:
          const uint32_t format=native_legacy_surface_format(surface),planes=native_legacy_surface_planes(surface);
          const bool half=nativeHalf(format,planes);
          const uint32_t bpp=half?8u:4u;
@@ -111,7 +496,7 @@
          uint64_t sourceStride=native_legacy_surface_stride(surface);
          uint64_t allocation=native_legacy_surface_allocation(surface);
          if(!memory || !memory->metaCast("IOMemoryDescriptor") ||
-@@ -1880,12 +1952,13 @@ public:
+@@ -1880,19 +1989,20 @@ public:
             !native_legacy_rect_in_bounds(dstRect,width,height) ||
             !native_legacy_surface_bounds_bpp(srcRect[0]+srcRect[2],srcRect[1]+srcRect[3],bpp,sourceStride,allocation,memory->getLength()) ||
             PE_current_console(&video) || video.v_baseAddr!=bootMapping->getPhysicalAddress() ||
@@ -127,16 +512,33 @@
          // The diagnostic renderer repaints the page over the scanout until it is told the system owns the display; the GPU path needs that as much
          // as the CPU copy (int-093: accepted swaps were GPU-copied under a page that kept drawing).
          if(!gpuBypass) {
-@@ -1956,7 +2029,7 @@ public:
+             if(!native_legacy_prepare_scanout()) {native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
+         }
+         noteSurface(surface,memory);
+-        if(half) {
++        if(half && !nxRotate) {
+             // Every 32nd half-float frame: the centre pixel's four raw components and the sample count, for the boot log. They tell
+             // whether a compositor writes linear or encoded values (a mid grey is 0.214 linear and 0.5 encoded).
+             static uint32_t tick;
+@@ -1956,7 +2066,7 @@ public:
          directToBoot();
          noteScanTaken(request,&scanBlank);
          stat(7);note(7,-1,request);
 -        if(nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
-+        if(!nxLandscape && nativeFull && !gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
++        if(nativeFull && !gpuBypass && nxOfferFrame(memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {
              // The GPU writes the scanout memory behind the CPU's back: the differential copy's picture of it is stale from now on.
              native_legacy_swap_stage(1);countFormat(half?7:6);
              obsPath(half?3:2);
-@@ -1978,6 +2051,20 @@ public:
+@@ -1966,7 +2076,7 @@ public:
+             // frame's memory, the previous frame's copy has finished (transferred held this one back), and the next swap still waits for
+             // the copy because transferred stays set until finishGpuSwap.
+             unsigned early=1;PE_parse_boot_argn("early-retire",&early,sizeof(early));
+-            if(early==1 && retireSwap(request,true,0)) {
++            if(!nxLandscape && early==1 && retireSwap(request,true,0)) {
+                 gpuRetired=true;native_legacy_early_retires=native_legacy_early_retires+1;
+             }
+             return;
+@@ -1978,6 +2088,20 @@ public:
              OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNoMemory,request,0);return;
          }
          flush_dcache64((addr64_t)source->getVirtualAddress(),(unsigned)source->getLength(),false);
@@ -157,16 +559,17 @@
          if(!nativeFull) {
              if(!native_legacy_prepare_scanout()) {OSSafeReleaseNULL(source);native_legacy_transfer_observed(kIOReturnNotReady,request,0);return;}
              uint64_t copyStart;__asm__ volatile("isb\n\tmrs %0, cntpct_el0":"=r"(copyStart));
-@@ -2133,6 +2220,8 @@ public:
+@@ -2133,6 +2257,9 @@ public:
      // request (finishGpuSwap), a request the family cancelled is no longer its queue's head, so nothing completes twice and the next
      // frame is not held behind the cancelled one. The family only logs the result; the slot used to be a guard that panicked.
      bool cancelSwapsAfterTimeout() override {
++        nxCancelOffer();
 +        if(nxCpuFence && fenceFor)
 +            IOLog("NXFENCE slot470 during wait frames=%u target=%u\n",nxChecked,fenceTarget);
          native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;
          disarmFenceWatch();
          if(fenceTimer)fenceTimer->cancelTimeout();
-@@ -2416,12 +2505,18 @@ public:
+@@ -2416,12 +2543,18 @@ public:
          bool valid=mapping->getVirtualAddress() && mapping->getPhysicalAddress()==video.v_baseAddr &&
                     mapping->getLength()==video.v_rowBytes*video.v_height;
          if(valid) {
@@ -188,7 +591,7 @@
  #if defined(NATIVE_LEGACY_DEFAULT_SURFACE) && NATIVE_LEGACY_DEFAULT_SURFACE
                  // The family calls its void slot 316 after startHardware. Our backend supplies the client's default surface.
                  if(valid)valid=installDefaultSurface(width,height);
-@@ -2601,10 +2696,22 @@ public:
+@@ -2601,10 +2734,22 @@ public:
          NativeLegacyDisplay *self=static_cast<NativeLegacyDisplay *>(context);
          const OSReturn loaded=OSKextLoadKextWithIdentifier("com.apple.iokit.IOGraphicsFamily");
          OSObject *object=(loaded==kOSReturnSuccess || loaded==kOSKextReturnStartStopError)?OSMetaClass::allocClassWithName("IODisplay"):nullptr;
@@ -212,7 +615,7 @@
              const uint8_t *bytes=static_cast<const uint8_t *>(edid->getBytesNoCopy());
              display->setProperty("IODisplayEDID",edid);
              display->setProperty("DisplayVendorID",(unsigned long long)(bytes[8]<<8|bytes[9]),32);
-@@ -2612,6 +2719,11 @@ public:
+@@ -2612,6 +2757,11 @@ public:
              display->setName("NativeDisplay");
              attached=display->attach(self);
          }
@@ -224,3 +627,10 @@
          IOLog("NativeLegacyDisplay: display object %s (kext %d)\n",attached?"attached":"not attached",(int)loaded);
          OSSafeReleaseNULL(object);
          self->release();
+@@ -2701,3 +2851,6 @@ extern "C" void native_legacy_direct_snapshot(void) {
+ }
+ IOService *native_legacy_display_allocate(void) {return new NativeLegacyDisplay;}
+ extern "C" void native_legacy_gpu_complete(void *display,int status) {if(display)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status);}
++extern "C" void nx_legacy_rotation_done(void *display,uint64_t ticket,int status) {
++    if(display && ticket)static_cast<NativeLegacyDisplay *>(display)->gpuComplete(status,ticket);
++}

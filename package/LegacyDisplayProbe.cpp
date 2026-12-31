@@ -29,7 +29,7 @@ extern "C" IOService *native_gop_presenter_create(void);
 static IOService *pendingLegacyDisplay;
 static IOService *activeGOPPresenter,*activeGOPNub;
 static IOService *activeExternalDisplay,*activeExternalNub;
-// GPU hand-off presenter (fb-gpu=1, phase 4): lives beside the display driver, which offers it frames instead of copying them.
+// The original fb-gpu presenter and the NX rotation worker are mutually exclusive.
 static IOService *gpuHandoffPresenter;
 extern "C" bool native_gop_gpu_offer(IOService *,void *display,IOMemoryDescriptor *,uint64_t stride,uint32_t width,uint32_t height,uint32_t format);
 extern "C" void native_gop_presenter_set_source(IOService *presenter,IOService *nub);
@@ -78,12 +78,29 @@ void nx_legacy_dimensions(uint32_t *w,uint32_t *h) {
     *w=mode==4?nxland::panelH:nxland::largeW;
     *h=mode==4?nxland::panelW:nxland::largeH;
 }
+#ifdef NX729J_PANEL
+// -nxr is an independent opt-in. Keep fb-gpu=0: the old Metal plugin
+// only accepts portrait input and must never claim a landscape swap.
+bool nx_legacy_rotation_enabled(void) {
+    unsigned flag=0,mode=0,phase=0,metal=0;
+    return PE_parse_boot_argn("-nxr",&flag,sizeof flag) &&
+           PE_parse_boot_argn("offline-legacy-phase",&phase,sizeof phase) && phase==4 &&
+           PE_parse_boot_argn("gpu-metal",&metal,sizeof metal) && metal==1 &&
+           PE_parse_boot_argn("nx-panel",&mode,sizeof mode) && mode==4 && nx_legacy_landscape();
+}
+volatile uint64_t nx_rotation_cpu_frames;
+#endif
 bool nx_legacy_blit(volatile void *dst,uint64_t dstBytes,uint64_t dstStride,
                     const void *src,uint64_t srcBytes,uint64_t srcStride,
                     const uint32_t *s,const uint32_t *d,bool half,const uint8_t *table,
                     uint32_t width,uint32_t height) {
-    if(width==nxland::panelH && height==nxland::panelW)
-        return nxland::blit<nxland::panelH,nxland::panelW>(dst,dstBytes,dstStride,src,srcBytes,srcStride,s,d,half,table);
+    if(width==nxland::panelH && height==nxland::panelW) {
+        const bool ok=nxland::blit<nxland::panelH,nxland::panelW>(dst,dstBytes,dstStride,src,srcBytes,srcStride,s,d,half,table);
+#ifdef NX729J_PANEL
+        if(ok)nx_rotation_cpu_frames=nx_rotation_cpu_frames+1;
+#endif
+        return ok;
+    }
     if(width!=nxland::largeW || height!=nxland::largeH)return false;
     return nxland::blit(dst,dstBytes,dstStride,src,srcBytes,srcStride,s,d,half,table);
 }
@@ -857,7 +874,11 @@ void native_legacy_display_late_probe(void) {
                         activeLegacyDisplay=display;activeGOPNub=nub;native_legacy_stage=10;
                         {
                             unsigned gpu=0;PE_parse_boot_argn("fb-gpu",&gpu,sizeof gpu);
-                            if(gpu==1) {
+                            bool offerGpu=gpu==1;
+#ifdef NX729J_PANEL
+                            offerGpu=offerGpu || nx_legacy_rotation_enabled();
+#endif
+                            if(offerGpu) {
                                 IOService *handoff=native_gop_presenter_create();
                                 // Not a child of the display subsystem's node: the original display code enumerates that node's children (int-075/077:
                                 // SpringBoard found no display and crashed with the presenter attached there, registered or not).
