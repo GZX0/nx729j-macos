@@ -152,6 +152,9 @@ class DisplayAudit(unittest.TestCase):
             row = OBSERVED.replace("cc1", direction)
             self.check(0, TRACE+[READ, READ], delay="2", prior=PREVIOUS, final_row=row, output=row+"\n",
                        sample=SAMPLE.replace("4797000", voltage).replace("ua=1000000", "ua=0"))
+        checked=OBSERVED.replace("observed","checked")
+        self.check(0, TRACE, prior=checked.replace("gen=8 input=4","gen=7 input=3"), output=OBSERVED+"\n")
+        self.check(1, TRACE, final_row=checked)
         self.check(1, TRACE, final_row=BLOCKED, output=BLOCKED+"\n")
         self.check(1, TRACE[:-1], deny=WRITE)
         self.check(1, TRACE+[READ]*24, delay="30")

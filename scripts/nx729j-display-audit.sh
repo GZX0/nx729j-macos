@@ -53,7 +53,7 @@ audit_row() {
     !want && $0=="audit=idle" {out="0 0"; next}
     want && ($0=="audit=busy" || $0==("audit=running gen=" want)) {out="pending"; next}
     {
-        if (NF!=13 || $1!~/^audit=(observed|blocked)$/ || $4!~/^step=(maps|rails|dock|handoff)$/ ||
+        if (NF!=13 || ($1!~/^audit=(observed|blocked)$/ && (want || $1!="audit=checked")) || $4!~/^step=(maps|rails|dock|handoff)$/ ||
             $6!~/^page=[0-9a-f]+$/ || length($6)!=8 ||
             $9!~/^reg=[0-9a-f]+$/ || length($9)!=12 ||
             $10!~/^value=[0-9a-f]+$/ || length($10)!=14 ||
@@ -61,7 +61,7 @@ audit_row() {
         gen=number(2,"gen",2,2147483647); input=number(3,"input",1,4294967295)
         number(5,"rail",-2147483648,2147483647)
         number(7,"phy",0,4294967295); number(8,"err",0,4294967295)
-        if ($1=="audit=observed" && ($4!="step=handoff" || $5!="rail=2" || $6!="page=000" ||
+        if (($1=="audit=observed" || $1=="audit=checked") && ($4!="step=handoff" || $5!="rail=2" || $6!="page=000" ||
             $7!="phy=3" || $8!="err=0" || $13=="display=unknown")) exit 1
         if (want && (gen!=want || input!=pair)) exit 1
         out=want ? $0 : sprintf("%.0f %.0f",gen,input)

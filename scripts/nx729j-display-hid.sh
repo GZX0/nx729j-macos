@@ -1,0 +1,146 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Explicit, short USB2 trial on a powered Pin C monitor with its own hub.
+# Never called by the passive observer, battery service or an HPD callback.
+set -efu
+unset CDPATH ENV BASH_ENV
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH LC_ALL=C
+IFS=' '
+stop() { printf '%s\n' "$1" >&2; exit 1; }
+if [ "$#" != 1 ] || [ "$1" != test-pin-c ]; then
+    echo 'Usage: sh nx729j-display-hid.sh test-pin-c' >&2
+    exit 2
+fi
+[ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
+    stop 'Requires root on the phone.'
+trusted() {
+    [ ! -L "$1" ] || return 1
+    attrs=$(/usr/bin/stat -f '%u:%Lp' "$1") || return 1
+    case "$attrs" in
+        0:[0-7][0145][0145]|0:0[0-7][0145][0145]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+case "$0" in
+    /*/nx729j-display-hid.sh) dir=${0%/*} ;;
+    */nx729j-display-hid.sh) dir=./${0%/*} ;;
+    nx729j-display-hid.sh) dir=. ;;
+    *) stop 'Run by filename.' ;;
+esac
+[ ! -L "$dir" ] && cd -P -- "$dir" && trusted . &&
+    [ -f ./nx729j-display-hid.sh ] && trusted ./nx729j-display-hid.sh &&
+    [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh ||
+    stop 'Need both trusted scripts in the same root-owned directory.'
+
+# Require a current Pin C assignment before the first GET. Only kernel
+# state is authoritative. The generation and power checks are repeated
+# under lock, at the PMIC contact, during handoff and throughout input.
+signal() {
+    rows=$(/usr/sbin/sysctl -n kern.nxscreen_hid_check kern.nxscreen_hid_start kern.nxpan \
+        kern.nxalt kern.nxpan kern.nxhost && printf '#') || return 1
+    printf '%s\n' "$rows" | /usr/bin/awk -v gen="$1" '
+    NR==7 && $0=="#" {done=1; next}
+    NR>6 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
+    NR<3 {if ($0!="0") exit 1; next}
+    NR==3 {
+        if (NF!=5 || $1!="pan=listening" || $2!="wait=0" || $5!="err=0" ||
+            $3!~/^notices=[1-9][0-9]*$/ || $4!="confirmed=" substr($3,9)) exit 1
+        pan=$0; next
+    }
+    NR==4 {
+        if (NF!=18 || $1!="alt=dp" || $2!="port=0" || $3!~/^events=[1-9][0-9]*$/ ||
+            $4!~/^age_ms=[0-9]+$/ || substr($4,8)+0>=27000 ||
+            $5!~/^orientation=(normal|reverse)$/ || $6!="svid=ff01" ||
+            $7!="mux=2" || $8!="pin=3" || $9!="hpd=1" || $10!="irq_event=0" ||
+            $11!="dp_mux_lanes=4" || $18!="applied=0") exit 1
+        if (gen && ($12!="aux_target=" substr($5,13) || $13!="gate=hpd" ||
+            $14!="gen=" gen || $15!="qmp_plan=dp4" || $16!="usb_data=host" || $17!="qmp_gen=" gen)) exit 1
+        side=($5=="orientation=normal"?"cc1":"cc2")
+        tag=side " " $3 " " pan; next
+    }
+    NR==5 {if ($0!=pan) exit 1; next}
+    NR==6 {if (NF!=20 || $1!="host=idle" || $2!="gen=0" || $8!="pinned=0" || $13!="writes=0") exit 1}
+    END {if (!done || NR!=7 || !tag) exit 1; print tag}'
+}
+measure() {
+    rows=$(/usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh ./nx729j-host.sh sample-input &&
+           printf '#') || return 1
+    printf '%s\n' "$rows" | /usr/bin/awk '
+    function get(i,key,lo,hi,  v) {
+        v=substr($i,length(key)+2)
+        if (index($i,key "=")!=1 || v!~/^(0|[1-9][0-9]*)$/ ||
+            length(v)>10 || v+0<lo || v+0>hi) exit 1
+        return v+0
+    }
+    NR==3 && $0=="#" {done=1; next}
+    NR>2 || $0!~/^[a-z0-9=_ ]+$/ || $0~/^ |  | $/ {exit 1}
+    NR==1 {
+        if (NF!=9 || $1!="sample" || $4!="status=406b0000" || $9!="host_request=0") exit 1
+        g=get(2,"gen",3,2147483647); p=get(3,"input",1,4294967295)
+        get(5,"uv",4750000,5250000); get(6,"ua",0,2147483646)
+        get(8,"input_ms",0,get(7,"port_ms",1,1800)-1); next
+    }
+    NR==2 {
+        if (NF!=4 || $1!="pd_cache=ready" || get(2,"gen",g,g)!=g ||
+            $3!~/^rdo=[0-9a-f]+$/ || length($3)!=12 || $3=="rdo=00000000" || $4!~/^bc=[0-3]$/) exit 1
+        contract=$3 "-" $4
+    }
+    END {if (!done || NR!=3 || !contract) exit 1; printf "%.0f %.0f %s\n",g,p,contract}'
+}
+read_one() {
+    row=$(/usr/sbin/sysctl -n "$1" && printf '#') || return 1
+    printf '%s\n' "$row" | /usr/bin/awk '
+    NR==1 && NF && length($0)<512 && $0~/^[a-z0-9=_ -]+$/ && $0!~/^ |  | $/ {line=$0; next}
+    NR==2 && $0=="#" {done=1; next}
+    {exit 1}
+    END {if (!done || NR!=2 || !line) exit 1; print line}'
+}
+
+tag=$(signal 0) || stop 'Need an idle controller and a live acknowledged Pin C HPD-high event.'
+side=${tag%% *}
+first=$(measure) || stop 'First PD and USB input pair rejected.'
+set -- $first
+g=$1; p=$2; pd=$3
+[ "$(signal "$g")" = "$tag" ] || stop 'Display changed before preflight.'
+/usr/sbin/sysctl -w "kern.nxscreen_hid_check=$g" >/dev/null || stop 'Preflight rejected.'
+left=15
+while :; do
+    checked=$(read_one kern.nxhost_audit) || stop 'Invalid preflight response.'
+    case "$checked" in
+        audit=busy|"audit=running gen=$g") ;;
+        "audit=checked gen=$g input=$p step=handoff rail=2 page=000 phy=3 err=0 reg="????????" value="????????" writes=0 dma=0 display=$side")
+            set -- $checked
+            [ "$#" = 13 ] || stop 'Malformed preflight.'
+            case "${9#reg=}${10#value=}" in *[!a-f0-9]*) stop 'Malformed preflight register.' ;; esac
+            break ;;
+        *) printf '%s\n' "$checked"; stop 'Pin C preflight blocked.' ;;
+    esac
+    [ "$left" -gt 0 ] || stop 'Preflight still pending.'
+    left=$((left-1)); /bin/sleep 0.10
+done
+
+second=$(measure) || stop 'Second PD and USB input pair rejected.'
+set -- $second
+[ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
+    [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||
+    stop 'Preflight no longer covers this generation.'
+/usr/sbin/sysctl -w "kern.nxscreen_hid_start=$1" >/dev/null || stop 'HID trial rejected.'
+left=35
+while :; do
+    result=$(read_one kern.nxhost) || stop 'HID response unavailable.'
+    case "$result" in
+        host=busy|"host=running gen=$1 "*) ;;
+        *)
+            printf '%s\n' "$result"
+            printf '%s\n' "$result" | /usr/bin/awk -v g="$1" -v p="$2" '
+            NF!=26 || $1!="host=hub" || $2!="gen=" g || $3!="step=hub" || $4!="input=" p ||
+            $5!="rail=2" || $6!="page=000" || $7!="dma=2" || $8!="pinned=1" || $10!="err=0" ||
+            $16!="result=15" || $18!="halted=1" || $19!="mbps=480" || $20!~/^config=[1-9][0-9]*$/ ||
+            $21!="hid=1" || $22!~/^inputs=[1-8]$/ || $23!="input_err=0" || $24!="unresolved=0" ||
+            $25!~/^kbd_reports=[0-9]+$/ || $26!~/^mouse_reports=[0-9]+$/ {exit 1}'
+            exit 0 ;;
+    esac
+    [ "$left" -gt 0 ] || stop 'Trial pending. Do not retry.'
+    left=$((left-1)); /bin/sleep 0.10
+done

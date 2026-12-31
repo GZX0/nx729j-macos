@@ -305,6 +305,40 @@ static int nx_screen_audit_action SYSCTL_HANDLER_ARGS {
   const int rc=nx_screen_audit_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+// Pin C is not an idle display. Neither the generic HID path nor a
+// telemetry request may ever enter this path. Require the complete pair
+// of providers and both result readers, even for the non-writing check.
+static inline __attribute__((always_inline)) int nx_screen_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2 || (arg2!=0 && arg2!=1)) return EINVAL;
+  if (!nx_screen_check_submit || !nx_screen_hid_submit || !nx_host_audit_text ||
+      !nx_host_text || !nx_hid_diag_text) return ENOTSUP;
+  const int rc=arg2==0 ? nx_screen_check_submit((unsigned)value) :
+                         nx_screen_hid_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+// Keep two distinct call targets so preflight cannot be redirected
+// to the live operation by changing an OID selector.
+static int nx_screen_hid_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_screen_request(oidp,arg1,1,req);
+}
+static int nx_screen_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_screen_request(oidp,arg1,0,req);
+}
+static const char d_nx_screen_check[] BDE_DC = "NX729J powered Pin C HID preflight without controller writes";
+static const char d_nx_screen_hid[] BDE_DC = "NX729J bounded Pin C USB2 HID after a matching preflight";
+SYSCTL_PROC(_kern, OID_AUTO, nxscreen_hid_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_screen_check_action, "I", d_nx_screen_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxscreen_hid_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_screen_hid_action, "I", d_nx_screen_hid);
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

@@ -64,8 +64,8 @@ struct InputHub : upstream::Dock {
     PointerOrder order{};
     bool handoff=false,disabled=false,external=true,dirty=false,dropDuringSettle=false;
     unsigned peak=0,passes=0,settle=5,settled=0,atRevoke=0;
-    InputHub(unsigned stride,upstream::Defect fault=upstream::Defect::None)
-        : Dock(3,2,fault,stride),children(stride) {
+    InputHub(unsigned stride,upstream::Defect fault=upstream::Defect::None,unsigned ticket=1)
+        : Dock(3,2,fault,stride,1,ticket),children(stride) {
         external=fault!=upstream::Defect::BusPowered && fault!=upstream::Defect::NoPower;
         children.ttBits=32;
         children.attach(1,hid::Keyboard,hid::Low);
@@ -201,8 +201,8 @@ struct Handset : InputHub {
     nx_battery::UsbInput::View input{nx_battery::UsbInput::View::Ready,2,0,5084000,0,98};
     bool locked=false,permitHost=true,permitPower=true,flipOnExit=false;
     unsigned maps=0,reads=0,checks=0,revoke=0,cut=0,clockBase=100;
-    Handset(bool source,unsigned flip,bool pinC=false)
-        :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None) {
+    Handset(bool source,unsigned flip,bool pinC=false,bool monitor=false)
+        :InputHub(64,source?upstream::Defect::BusPowered:upstream::Defect::None,monitor?9:1) {
         before.pan={nx_alt::Subscription::Listening,nx_alt::Subscription::None,0,0,false};
         before.alt.listening=true;
         if (pinC) {
@@ -235,7 +235,17 @@ struct Handset : InputHub {
         assert(nx_otg::sourceContact(before,pins,after,nowMs())==source);
         if (source) assert(!cc.matchesAttachment(gen,status,flip));
         else assert(nx_host_path::assess(before,pins,after,nowMs()).usb2);
-        if (pinC) {
+        if (monitor) {
+            assert(pinC && !source);
+            before.alt.hpd=1;
+            before.port.trace.cci=0x20000000;
+            before.port.events.lastGen=7;
+            before.port.events.capGen=2;
+            before.port.events.lastStatus=0x406b0a44;
+            before.port.contract={gen,0x1304b12c,2};
+            after=before;
+            assert(nx_display_usb::inputContact(before,pins,after,nowMs()));
+        } else if (pinC) {
             const auto &a=before.alt;
             const auto route=nx_qmp::Route::select(a,before.pan,before.port,false,nowMs());
             assert(a.events==3 && a.pin==3 && a.mux==2 && a.svid==0xff01 && !a.hpd && !a.irq);
@@ -299,11 +309,11 @@ struct Handset : InputHub {
         if (!permitPower) assert(pa==0xa600000+op && !value);
         return store32(unsigned(pa-0xa600000),value);
     }
-    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false) {
+    Report trial(bool source,Wiring wiring=Wiring::UtmiOnly,Link link=Link::Usb2,bool normal=false,bool screen=false) {
         Worker worker{*this};
         worker.baseMs=clockBase;
         BoardHost board(*this,static_cast<WireIo &>(*this),stream,{1,2},window,cfg,link,wiring);
-        auto result=normal?board.run():board.runHid(worker,source);
+        auto result=screen?board.runScreenHid(worker):normal?board.run():board.runHid(worker,source);
         assert(!locked && !running && writes==15);
         if (result.touched) {
             auto count=nread+nwrite;
@@ -330,6 +340,29 @@ static void fourLaneDock() {
             assert(r.result==Result::Hub && r.halted && r.linkMbps==480 && r.inputs==2);
             assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
             assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+        }
+        {
+            Handset b(false,flip,true,true);
+            reports.clear();
+            const auto r=b.trial(false,Wiring::UtmiOnly,Link::Usb2,false,true);
+            assert(r.result==Result::Hub && r.halted && r.inputs==2 && r.linkMbps==480);
+            assert(r.keyboardReports==1 && r.mouseReports==1 && reports.size()==4);
+            assert(!r.configurationUnresolved && b.disabled && b.releases==1);
+        }
+        Handset(false,flip,true,true).refuse(false);
+        for (unsigned fault=0;fault<8;++fault) {
+            Handset b(false,flip,true,true);
+            switch (fault) {
+                case 0:b.before.alt.hpd=0;break;
+                case 1:b.before.alt.irq=1;break;
+                case 2:b.before.alt.orientation^=1;break;
+                case 3:b.before.alt.withdraw(nx_alt::Sample::Change);break;
+                case 4:b.before.port.contract.rdo=0;break;
+                case 5:b.before.pan.waiting=true;break;
+            }
+            const auto r=b.trial(false,fault==6?Wiring::Routed:Wiring::UtmiOnly,
+                                 fault==7?Link::Usb3:Link::Usb2,false,true);
+            assert(r.result==Result::Refused && !r.touched && !b.nread && !b.nwrite);
         }
         Handset(false,flip,true).refuse(true);
         Handset(false,flip,true).refuse(false,Wiring::UtmiOnly,Link::Usb3);
@@ -481,6 +514,22 @@ static void input(unsigned stride,upstream::Defect mode,unsigned settle) {
     assert(reports[1]==std::vector<uint8_t>({1,11,0xf9}));
     assert(reports[2]==std::vector<uint8_t>(8) && reports[3]==std::vector<uint8_t>(3));
 }
+static void mixedInput(unsigned stride) {
+    InputHub bus(stride,upstream::Defect::BusPowered);
+    Worker worker{bus};
+    auto &receiver=bus.children.device[1];
+    receiver.initReceiver();
+    receiver.packet(0x82,4,1,9,0xf9);
+    bus.children.unplug(2);
+    reports.clear();
+    auto r=run(bus,worker);
+    assert(r.result==Result::Hub && r.halted && r.inputs==2 && !r.inputError && !r.configurationUnresolved);
+    assert(r.mouseReports==1 && !r.keyboardReports && receiver.features==3);
+    assert(bus.children.assigned==1 && bus.children.configs==1 && bus.children.closes==1);
+    assert(bus.releases==1 && bus.disabled && reports.size()==3 && liveObjects==1);
+    assert(reports[0]==std::vector<uint8_t>({1,9,0xf9}));
+    assert(reports[1]==std::vector<uint8_t>(3) && reports[2]==std::vector<uint8_t>(8));
+}
 static void idle() {
     for (unsigned mode=0;mode<3;++mode) {
         InputHub bus(64);
@@ -545,10 +594,11 @@ static void rejected() {
         auto r=run(bus,worker);
         assert(r.result==Result::Power && r.halted && !bus.handoff && !r.inputs);
     }
-    {
+    for (bool composite:{false,true}) {
         InputHub bus(64,Defect::BusPowered);
         Worker worker{bus};
-        bus.children.device[1].cfg[8]=51; // 102 mA on a 100 mA port
+        if (composite) bus.children.device[1].initReceiver();
+        bus.children.device[1].cfg[8]=51; // 102 mA on a 100 mA port, including unbound interfaces
         auto r=run(bus,worker);
         assert(r.halted && r.result!=Result::Hub && bus.handoff && !r.inputs);
         assert(!bus.children.configs && !bus.children.device[1].features);
@@ -577,6 +627,7 @@ int main() {
         }
         input(stride,upstream::Defect::None,5);
         input(stride,upstream::Defect::BusPowered,25);
+        mixedInput(stride);
         // The descriptor permits a local supply, but currently has none.
         input(stride,upstream::Defect::NoPower,19);
     }

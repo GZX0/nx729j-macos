@@ -5,7 +5,9 @@
 #include <cassert>
 
 static unsigned failures, observed, constructors, mode, keys, starts;
-static unsigned scroll, failReport;
+static unsigned scroll, failReport, panel;
+static bool goodixReady;
+extern "C" bool nx_touch_supply_ready(void) { return goodixReady; }
 class FaultHid : public IOHIDDevice {
 public:
     IOReturn handleReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits flags) {
@@ -49,6 +51,7 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t size) {
     assert(size == sizeof *out);
     if (!std::strcmp(name, "buttons")) { *out = keys; return keys != 0; }
     if (!std::strcmp(name, "nx-scroll")) { *out = scroll; return scroll != 0; }
+    if (!std::strcmp(name, "nx-panel")) { *out = panel; return panel != 0; }
     assert(!std::strcmp(name, "nx-touch"));
     *out = mode;
     return mode != 0;
@@ -211,6 +214,92 @@ static void testScreen() {
     assert(reports.empty() && screen->terminate());
     OSSafeReleaseNULL(screen);
     assert(liveObjects == 2); // provider and expected
+}
+static void testOnlineScroll() {
+    using Point = nxgoodix::Point;
+    IOService provider;
+    uint32_t stats[7];
+    assert(!screen && nx_scroll_mode(-1) < 0 && nx_scroll_counters(stats,7) < 0);
+    mode = 2;
+    scroll = 0;
+    landscape = true;
+    panel = 3;
+    goodixReady = true;
+    assert(!nx_screen_attach(&provider));
+    IOService child;
+    child.attach(screen);
+    assert(IONotifier::current->publish(&child) && nx_screen_stage() == 11);
+    assert(nx_scroll_mode(1) < 0 && nx_scroll_counters(stats,7) < 0); // legacy surface
+    assert(screen->terminate());
+    OSSafeReleaseNULL(screen);
+    panel = 4;
+    goodixReady = false;
+    assert(!nx_screen_attach(&provider));
+    IOService event;
+    event.attach(screen);
+    assert(IONotifier::current->publish(&event) && nx_scroll_mode(1) < 0);
+    goodixReady = true;
+    event.rejectStringProperties = true;
+    assert(IONotifier::current->publish(&event) && nx_scroll_mode(1) < 0);
+    event.rejectStringProperties = false;
+    assert(IONotifier::current->publish(&event) && nx_scroll_mode(-1) == 0);
+    assert(nx_scroll_mode(2) < 0 && nx_scroll_mode(-2) < 0);
+    assert(nx_scroll_counters(nullptr,7) < 0 && nx_scroll_counters(stats,6) < 0);
+    const unsigned allocated = allocations;
+    auto sample = [](unsigned ms, unsigned n, unsigned vertical, unsigned lateral = 0) {
+        hostClockNs = uint64_t(ms) * 1000000;
+        Point p[] = {{uint16_t(8000 + 16*vertical), uint16_t(8000 + 16*lateral), 0},
+                     {uint16_t(8000 + 16*vertical), uint16_t(12000 + 16*lateral), 1}};
+        assert(!nx_screen_update(n ? p : nullptr,n));
+    };
+    auto report = [](uint8_t a, uint8_t b) {
+        assert(!reports.empty() && reports.front().size() == 61);
+        const auto &pkt = reports.front();
+        assert(pkt[1] == a && pkt[7] == b);
+        if (!b) assert(nxgoodix::le16(&pkt[3]) == 8000u * 32767 / 39679); // no X drift
+        reports.erase(reports.begin());
+    };
+    // Neither enabling nor disabling during contact changes that gesture.
+    sample(0,2,0);
+    assert(nx_scroll_mode(1) == 1 && nx_scroll_mode(-1) == 1);
+    sample(20,2,50);
+    sample(30,0,0);
+    report(7,7); report(7,7); report(4,4);
+    assert(reports.empty());
+    sample(100,2,0);
+    sample(200,2,12);
+    sample(300,2,20);
+    sample(400,2,32);
+    report(7,7); report(7,7); report(7,7);
+    report(15,15); report(4,4); report(7,0); report(7,0);
+    assert(nx_scroll_mode(0) == 0 && nx_scroll_mode(-1) == 0);
+    sample(430,2,110,20);
+    sample(460,2,220,40);
+    sample(490,2,340,60);
+    sample(515,1,340,60);
+    assert(nx_scroll_mode(1) == 1);
+    sample(520,1,330);
+    sample(530,0,0);
+    report(7,0); report(7,0); report(7,0); report(4,0);
+    assert(reports.empty());
+    assert(nx_scroll_counters(stats,7) == 7);
+    assert(stats[0]==1 && stats[1]==9 && stats[2]==1 && stats[3]==3 &&
+           stats[4]==1 && !stats[5] && !stats[6]);
+    // A real blank cancels the active drag. A held contact cannot tap
+    // after wake, and the first fresh single-finger press still works.
+    sample(600,2,0);
+    sample(610,2,48);
+    nx_screen_cancel();
+    sample(620,1,52);
+    nx_screen_rest_release();
+    sample(640,1,0);
+    sample(650,0,0);
+    report(7,7); report(15,15); report(4,4);
+    report(7,0); report(7,0); report(15,0); report(4,0); report(7,0); report(4,0);
+    assert(nx_scroll_counters(stats,7) == 7 && stats[2] == 2 && stats[5] == 1);
+    assert(reports.empty() && allocations == allocated && screen->terminate());
+    assert(nx_scroll_mode(0) < 0 && nx_scroll_counters(stats,7) < 0);
+    OSSafeReleaseNULL(screen);
 }
 static void testPan() {
     using Point = nxgoodix::Point;
@@ -483,7 +572,7 @@ int main(int argc, char **argv) {
     if (argc == 2 && !std::strcmp(argv[1], "keys")) { testKeys(false); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "keys-fail")) { testKeys(true); return 0; }
     if (argc == 2 && !std::strcmp(argv[1], "screen")) { testScreen(); return 0; }
-    if (argc == 2 && !std::strcmp(argv[1], "pan")) { testPan(); return 0; }
+    if (argc == 2 && !std::strcmp(argv[1], "pan")) { testPan(); testOnlineScroll(); return 0; }
     IOService provider;
     assert(scan(0) && nx_touch_mouse_start(&provider));
     mode = 3;

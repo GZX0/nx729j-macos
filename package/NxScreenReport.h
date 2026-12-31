@@ -50,9 +50,11 @@ struct VerticalPan {
     Point anchor{}, current{};
 private:
     enum State { Idle, Single, Pair, Native, Scrolling } state = Idle;
-    Point other{}, lastOther{};
+    Point other{}, lastAnchor{}, lastOther{};
     uint64_t began = 0, last = 0;
     static constexpr int lateralLimit = 24 * 16, maxStep = 192 * 16;
+    bool movingEarly = false;
+    int drift = lateralLimit;
     static int mag(int n) { return n < 0 ? -n : n; }
     static int distance(const Point &a, const Point &b) {
         int dx = mag(a.x - b.x), dy = mag(a.y - b.y);
@@ -68,10 +70,12 @@ private:
         current = a;
         if (landscape) current.y = anchor.y;
         else current.x = anchor.x;
+        lastAnchor = a;
         lastOther = b;
     }
     Action native() { state = Native; return Direct; }
 public:
+    bool scrolling() const { return state == Scrolling; }
     Action step(const Point *p, unsigned n, bool landscape, uint64_t ms) {
         if (!n) {
             Action action = Direct;
@@ -84,6 +88,8 @@ public:
         if (n > 2) return state == Scrolling ? Abort : native();
         if (state == Idle) {
             began = last = ms;
+            movingEarly = false;
+            drift = lateralLimit;
             anchor = p[0];
             state = Single;
         }
@@ -91,14 +97,19 @@ public:
         // existing drag, long press, pinch or switched finger set alone.
         if (stale(ms)) return state == Scrolling ? Abort : native();
         last = ms;
-        if (state != Scrolling && ms - began > 220) return native();
+        // Let slow strokes finish crossing the threshold if *both* fingers
+        // already moved together within the original window. Do not turn a
+        // stationary hold or a slow second finger into an unexpected drag.
+        if (state != Scrolling && ms - began > (movingEarly ? 450u : 220u)) return native();
         if (n == 1) {
             if (state == Scrolling) {
                 state = Idle;
                 const bool first = p->id == anchor.id;
                 if (!first && p->id != other.id) return Abort;
-                if (mag(lateral(*p, first ? anchor : other, landscape)) > lateralLimit ||
-                    distance(*p, first ? current : lastOther) > maxStep) return Abort;
+                const Point &prev = first ? lastAnchor : lastOther;
+                if (mag(lateral(*p, first ? anchor : other, landscape)) > drift ||
+                    mag(lateral(*p, prev, landscape)) > lateralLimit ||
+                    distance(*p, prev) > maxStep) return Abort;
                 return Finish;
             }
             return state == Single && p->id == anchor.id && distance(*p, anchor) <= 12 * 16
@@ -121,18 +132,28 @@ public:
         const int va = landscape ? a.x - anchor.x : a.y - anchor.y;
         const int vb = landscape ? b.x - other.x : b.y - other.y;
         const int ha = lateral(a, anchor, landscape), hb = lateral(b, other, landscape);
+        const int vertical = mag(va) < mag(vb) ? mag(va) : mag(vb);
+        const int horizontal = mag(ha) > mag(hb) ? mag(ha) : mag(hb);
+        // A long swipe often drifts a little on the narrow screen. Allow
+        // common drift up to a quarter of the vertical travel, capped at 96
+        // pixels. Still reject sudden turns, diverging fingers and jumps.
+        if (state == Scrolling && vertical / 4 > drift)
+            drift = vertical / 4 > 96 * 16 ? 96 * 16 : vertical / 4;
         // Leave crosswise motion and pinch native until conversion. After
         // conversion a turn or diverging pair cancels instead of dropping.
-        if (mag(ha) > lateralLimit || mag(hb) > lateralLimit ||
-            mag(ha-hb) > 16 * 16 || mag(va-vb) > 24 * 16)
+        if (horizontal > drift || mag(ha-hb) > 16 * 16 || mag(va-vb) > 24 * 16)
             return state == Scrolling ? Abort : native();
         if (state == Scrolling) {
-            if (distance(a, current) > maxStep || distance(b, lastOther) > maxStep) return Abort;
+            if (mag(lateral(a, lastAnchor, landscape)) > lateralLimit ||
+                mag(lateral(b, lastOther, landscape)) > lateralLimit ||
+                distance(a, lastAnchor) > maxStep || distance(b, lastOther) > maxStep) return Abort;
             track(a, b, landscape);
             return Move;
         }
         if (mag(va) > maxStep || mag(vb) > maxStep) return native();
-        if (mag(va) < 40 * 16 || mag(vb) < 40 * 16 || (va < 0) != (vb < 0)) return Direct;
+        if ((va < 0) != (vb < 0) || vertical < 2 * horizontal) return Direct;
+        if (vertical >= 12 * 16) movingEarly = true;
+        if (vertical < 32 * 16) return Direct;
         state = Scrolling;
         track(a, b, landscape);
         return Begin;

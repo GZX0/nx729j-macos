@@ -14,7 +14,9 @@ extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
 extern "C" int nx_screen_audit_submit(unsigned);
-static bool screenFixture, withdrawn;
+extern "C" int nx_screen_check_submit(unsigned);
+extern "C" int nx_screen_hid_submit(unsigned);
+static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage;
 static unsigned flipAfter;
@@ -193,11 +195,16 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
     if (screenFixture) {
         a->mux=2; a->pin=3; a->orientation=unsigned(word(0xf10b004)&1);
+        if (screenMode) {
+            a->received=4900;
+            if (changePan) { ++a->events; ++pan->notices; ++pan->confirmed; }
+        }
         if (withdrawn) a->withdraw(nx_alt::Sample::Change);
         port->trace.cci=0x20000000;
         port->events={true,true,1,6,6,0x406b0a44,generation-1};
         port->events.capGen=2;
-        port->contract={generation,0x1304b12c,2};
+        port->contract={generation,0x1304b12c+unsigned(changeContract),2};
+        if (screenMode) port->events.lastGen=7;
     }
     if (negotiated==nx_otg::sourceWord) {
         port->events={true,true,1,9,9,0x403d5804,generation-1};
@@ -223,6 +230,9 @@ extern "C" uint32_t nx_host_audit_input(uint32_t g) {
 extern "C" uint32_t nx_screen_audit_input(uint32_t g) {
     assert(!M::locked);
     return screenFixture && g==generation ? pairId : 0;
+}
+extern "C" uint32_t nx_screen_hid_input(uint32_t g) {
+    return screenFixture && !withdrawn && hpd && !missingAck ? nx_host_input(g) : 0;
 }
 extern "C" uint32_t nx_hid_input(uint32_t g) { return nx_host_input(g); }
 extern "C" bool nx_ac_awake() { return power; }
@@ -337,6 +347,54 @@ int main(int argc,char **argv) {
             // No fake xHC in this mode: reach the capability guard, then
             // stop without writing any controller register.
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
+        }
+        return 0;
+    }
+    if (!strncmp(argv[1],"pin-c",5)) {
+        generation=8;
+        passive=idleDock=hpd=screenFixture=screenMode=true;
+        bytes[1][0xa]=0x19;
+        negotiated=0x406b0000;
+        assert(nx_screen_hid_submit(generation)==-EAGAIN);
+        // Telemetry is never eligible, even for an unchanged 5 V dock.
+        assert(!nx_screen_audit_submit(generation)); run();
+        assert(auditResult("audit=observed") && !writes && !M::writes);
+        ++generation; ++pairId; epoch+=100;
+        assert(nx_screen_hid_submit(generation)==-EAGAIN && !pending);
+        highVoltage=true;
+        assert(nx_screen_check_submit(generation)==-EAGAIN && !pending);
+        highVoltage=false;
+        assert(!nx_screen_check_submit(generation)); run();
+        assert(auditResult("audit=checked") && auditResult("display=cc1"));
+        assert(!writes && !M::writes && mapped==closed);
+        passive=false;
+        ++generation;
+        assert(nx_screen_hid_submit(generation)==-EAGAIN);
+        ++pairId;
+        assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+        epoch+=!strcmp(argv[1],"pin-c-old")?4000:100;
+        if (!strcmp(argv[1],"pin-c-flip")) {bytes[1][0xb]=0xab; word(0xf10b004)=1;}
+        changeContract=!strcmp(argv[1],"pin-c-pd");
+        changePan=!strcmp(argv[1],"pin-c-event");
+        if (changePan || changeContract || word(0xf10b004) || !strcmp(argv[1],"pin-c-old")) {
+            assert(nx_screen_hid_submit(generation)==-EAGAIN && !pending && !writes && !M::writes);
+            assert(reports("host=idle gen=0"));
+            // A rejected stale pair must not consume the one-shot slot.
+            passive=true;
+            assert(!nx_screen_check_submit(generation)); run();
+            assert(auditResult("audit=checked") && !writes && !M::writes);
+            return 0;
+        }
+        assert(!nx_screen_hid_submit(generation));
+        if (!strcmp(argv[1],"pin-c-hpd")) hpd=false;
+        if (!strcmp(argv[1],"pin-c-after")) changePan=true;
+        reenter=true;
+        run();
+        if (!strcmp(argv[1],"pin-c")) {
+            assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
+            assert(reports(" hid=1") && reports("result=1 "));
+        } else {
+            assert(!writes && !M::writes && !revoked && !pending && reports("host=retry"));
         }
         return 0;
     }

@@ -193,6 +193,8 @@ static unsigned hostCalls;
 static int submitHost(unsigned gen) { ++hostCalls; assert(!uid && gen==3); return -EAGAIN; }
 static int (*nx_host_audit_submit)(unsigned);
 static int (*nx_screen_audit_submit)(unsigned);
+static int (*nx_screen_check_submit)(unsigned);
+static int (*nx_screen_hid_submit)(unsigned);
 static int (*nx_host_audit_text)(char *, size_t);
 static unsigned auditCalls, auditReads, auditGen;
 static int submitAudit(unsigned gen) {
@@ -312,6 +314,21 @@ int main(void) {
     nx_hid_submit=submitAudit;
     uid=501; assert(run(nxhid_start,&write)==EPERM);
     uid=0; value=2; assert(!run(nxhid_start,&write) && auditGen==2 && hostCalls==2);
+    value=1;
+    assert(run(nxscreen_hid_check,&write)==EINVAL && run(nxscreen_hid_start,&write)==EINVAL);
+    assert(!run(nxscreen_hid_check,&read) && !run(nxscreen_hid_start,&read));
+    value=3;
+    nx_screen_check_submit=submitAudit;
+    assert(run(nxscreen_hid_check,&write)==ENOTSUP && run(nxscreen_hid_start,&write)==ENOTSUP);
+    nx_screen_hid_submit=submitHost;
+    uid=501;
+    assert(run(nxscreen_hid_check,&write)==EPERM && run(nxscreen_hid_start,&write)==EPERM);
+    uid=0;
+    write.newlen=1;
+    assert(run(nxscreen_hid_start,&write)==EINVAL);
+    write.newlen=sizeof value;
+    assert(run(nxscreen_hid_check,&write)==EBUSY && hostCalls==2);
+    assert(run(nxscreen_hid_start,&write)==EAGAIN && hostCalls==3);
     value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);
     assert(run(nxusbrails_sample,&write)==ENOTSUP);

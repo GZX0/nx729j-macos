@@ -32,8 +32,9 @@ struct Bus : WireIo {
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
     unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
     bool cable=true, running=false, active=false, usb3;
-    Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2)
+    Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2, unsigned ticket=1)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
+        grant.generation=ticket;
         assert(build(*this,window,console,cfg)==Status::Ok);
         assert(stream.attach({1,2},window,cfg,true));
         assert(stream.state()==StreamState::Mapped);
@@ -63,7 +64,7 @@ struct Bus : WireIo {
     uint32_t &reg(unsigned off) { assert(!(off&3) && off<sizeof regs); return regs[off/4]; }
     bool owned(Window w,const Config &c) {
         if (++calls==lostAt) lease=false;
-        return lease && w.data==data && w.tables==tables && c.generation==1 && c.sid==0x40 &&
+        return lease && w.data==data && w.tables==tables && c.generation==grant.generation && c.sid==0x40 &&
                c.ttbr0==cfg.ttbr0 && c.dataPa==cfg.dataPa && at(0x804)==0x80000040 &&
                at(0xc04)==2 && at(cb)==0xc01027 && !at(cb+0x58);
     }
@@ -800,8 +801,8 @@ struct Dock : Bus {
     unsigned changePort=0, flip=0, bosReads=0;
     mutable unsigned checked=0;
     Defect defect;
-    Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1)
-        : Bus(ok,id,false,stride),ports(n),endpt(endpoint),defect(f) {}
+    Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1,unsigned ticket=1)
+        : Bus(ok,id,false,stride,2,ticket),ports(n),endpt(endpoint),defect(f) {}
     static bool verify(const void *ctx,const nx_qmp::Route &path,Link kind,uint32_t identity,unsigned ma) {
         const Dock &b=*static_cast<const Dock *>(ctx);
         assert(b.lease && b.cable && b.path==path && !path.source && (kind==Link::Usb3)==b.usb3);

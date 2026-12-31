@@ -541,7 +541,24 @@ static void registerConnector() {
                 assert(!nx_hid_input(3) && !nx_host_input(3) && !nx_host_audit_input(3));
             };
             screenSample(true);
+            assert(nx_screen_hid_input(3)==1 && !nx_screen_hid_input(4) && !guard.held);
+            const int screenUv[]={4652000,4749999,4750000,4797000,5250000,5250001,8502000};
+            for (const auto uv:screenUv) {
+                nxInputView.uv=uv;
+                assert(nx_screen_hid_input(3)==unsigned(uv>=4750000 && uv<=5250000));
+            }
+            nxInputView=measured; nxInputView.uv=4797000;
+            nxAltReading.hpd=0; assert(!nx_screen_hid_input(3)); nxAltReading.hpd=1;
+            nxAltReading.irq=1; assert(!nx_screen_hid_input(3)); nxAltReading.irq=0;
+            nxAltReading.pin=4; nxAltReading.mux=3; assert(!nx_screen_hid_input(3));
+            nxAltReading.pin=3; nxAltReading.mux=2;
+            nxBatteryReading.deciC=421; assert(!nx_screen_hid_input(3)); nxBatteryReading.deciC=328;
+            nxBatteryReading.percent=19; assert(!nx_screen_hid_input(3)); nxBatteryReading.percent=100;
+            nxInputPending=true; assert(!nx_screen_hid_input(3)); nxInputPending=false;
+            --nxPanView.confirmed; assert(!nx_screen_hid_input(3)); ++nxPanView.confirmed;
+            assert(nx_screen_hid_input(3)==1);
             nxAltReading.withdraw(nx_alt::Sample::Change);
+            assert(!nx_screen_hid_input(3));
             screenSample(true);
             for (const auto uv:limits) {
                 nxInputView.uv=uv; screenSample(uv>=4500000 && uv<=9500000);

@@ -9,6 +9,7 @@
 #include "NxHostPath.h"
 #include "NxHidTransfer.h"
 #include "NxOtgContact.h"
+#include "NxDisplayUsb.h"
 
 namespace nx_usb::xhci {
 enum class Wiring { Routed, UtmiOnly };
@@ -653,7 +654,7 @@ class BoardHost {
     dma::Config cfg;
     Link kind;
     Wiring wiring;
-    bool used=false, independent=false, sourceInput=false;
+    bool used=false, independent=false, sourceInput=false, screenInput=false;
     nx_host_path::Evidence insertion{};
     nx_qmp::Route lanes{};
     nx_qmp::Contact cc{};
@@ -720,7 +721,10 @@ class BoardHost {
         const auto status=b.port.status;
         // Never switch VBUS. Only the explicit input path can consume
         // independently verified, firmware-managed source power.
-        if (sourceInput) {
+        if (screenInput) {
+            if (sourceInput || wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
+                !nx_display_usb::inputContact(a,port,b,end)) return false;
+        } else if (sourceInput) {
             if (wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
                 !nx_otg::sourceContact(a,port,b,end)) return false;
         } else if (!result.usb2 || (kind==Link::Usb3 && !result.usb3) ||
@@ -733,7 +737,7 @@ class BoardHost {
         // Opt in only under a board owner that keeps the UTMI clock
         // selected, locks the live connector and never touches QMP.
         const bool dedicated=wiring==Wiring::UtmiOnly;
-        if (!sourceInput && dedicated && (kind!=Link::Usb2 ||
+        if (!sourceInput && !screenInput && dedicated && (kind!=Link::Usb2 ||
             !nx_qmp::idlePoweredUsb2(b.alt,b.pan,b.port,end))) return false;
         if (first) {
             began=start;
@@ -760,7 +764,9 @@ class BoardHost {
         last=now;
         if (sourceInput && (!nx_otg::settled(insertion.port,now) ||
             !nx_otg::quiet(insertion.alt,insertion.pan))) return false;
-        if (!sourceInput && wiring==Wiring::UtmiOnly &&
+        if (screenInput && !nx_display_usb::pinC(insertion.alt,insertion.pan,insertion.port,now))
+            return false;
+        if (!sourceInput && !screenInput && wiring==Wiring::UtmiOnly &&
             !nx_qmp::idlePoweredUsb2(insertion.alt,insertion.pan,insertion.port,now)) return false;
         return retained() && hw.pdSinkHeld(cfg.generation,insertion,cc) &&
                (independent || hw.qmpHeld(cfg.generation,lanes,kind));
@@ -779,6 +785,11 @@ public:
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
         return execute([](Probe<BoardHost> &probe){return probe.run();});
+    }
+    template<class Owner> [[nodiscard]] Report runScreenHid(Owner &owner) {
+        if (used || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};
+        screenInput=true;
+        return execute([&](Probe<BoardHost> &probe){return probe.runHid(owner);});
     }
     template<class Owner> [[nodiscard]] Report runHid(Owner &owner,bool source) {
         if (used || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};

@@ -1038,6 +1038,8 @@ extern int nx_hid_submit(unsigned) __attribute__((weak_import));
 extern int nx_hid_diag_text(char *, size_t) __attribute__((weak_import));
 extern int nx_host_text(char *, size_t) __attribute__((weak_import));
 extern int nx_screen_audit_submit(unsigned) __attribute__((weak_import));
+extern int nx_screen_check_submit(unsigned) __attribute__((weak_import));
+extern int nx_screen_hid_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_audit_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_audit_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
@@ -1079,6 +1081,7 @@ extern int nx_trial_text(char *, size_t) __attribute__((weak_import));
 extern uint64_t mach_continuous_time(void);
 extern void absolutetime_to_nanoseconds(uint64_t, uint64_t *);
 #include "NxHardwareControls.h"
+#include "NxScrollControls.h"
 #endif
 
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX

@@ -11,6 +11,7 @@
 #include "NxScreenReport.h"
 
 extern "C" bool nx_legacy_landscape(void);
+extern "C" bool nx_touch_supply_ready(void);
 
 namespace nxscreen {
 // Preserve the PE reader's eight counters. Step 10 means that we are
@@ -64,6 +65,16 @@ class NxTouchScreen : public IOHIDDevice {
     char uuid[37] = {};
     bool gateAdded = false, timerAdded = false, stopping = false, sending = false, suppressed = false;
     bool landscape = false, twoFingerScroll = false;
+    // One writer on the IOHID work loop except for the requested mode.
+    // Readers can sample individual counters without taking the HID gate.
+    enum Counter { Mode, PairFrames, Starts, Moves, Finishes, Aborts, HidErrors, CounterCount };
+    uint32_t counters[CounterCount] = {};
+    unsigned liveScroll = 0;
+    void count(Counter index) { __atomic_fetch_add(&counters[index], 1u, __ATOMIC_RELAXED); }
+    bool scrollAvailable() const {
+        return __atomic_load_n(&liveScroll, __ATOMIC_ACQUIRE) && nx_screen_stage() == 11 &&
+               nx_touch_supply_ready();
+    }
     nxscreen::VerticalPan pan{};
     nxscreen::Router router{};
     uint8_t packet[nxscreen::bytes] = {};
@@ -93,6 +104,7 @@ class NxTouchScreen : public IOHIDDevice {
         report->setLength(sizeof packet);
         const IOReturn rc = report->writeBytes(0, packet, sizeof packet) == sizeof packet
             ? handleReport(report, kIOHIDReportTypeInput, 0) : kIOReturnNoSpace;
+        if (rc) count(HidErrors);
         sending = false;
         return rc;
     }
@@ -154,12 +166,20 @@ class NxTouchScreen : public IOHIDDevice {
     }
     IOReturn update(nxscreen::Sample *s) {
         if (sending || stopping) return kIOReturnNotReady;
-        if (!s || s->releaseOnly) return cancelContacts(s != nullptr);
+        if (!s || s->releaseOnly) {
+            if (pan.scrolling()) count(Aborts);
+            return cancelContacts(s != nullptr);
+        }
         if (suppressed || pending != None) {
             // No new gesture until the sensor itself reports all fingers up.
             suppressed = s->count != 0;
             return drain();
         }
+        // A write from SSH cannot reclassify a touch already in progress,
+        // revive a suppressed finger or interrupt an outstanding release.
+        if (s->count && !router.active())
+            twoFingerScroll = __atomic_load_n(&counters[Mode], __ATOMIC_ACQUIRE) == 1;
+        if (s->count == 2) count(PairFrames);
         if (twoFingerScroll) {
             using Pan = nxscreen::VerticalPan;
             uint64_t ns = 0;
@@ -168,11 +188,16 @@ class NxTouchScreen : public IOHIDDevice {
                 case Pan::Direct: break;
                 // A stale all-up scan must cancel the drag without
                 // suppressing the user's next, unrelated gesture.
-                case Pan::Abort: return cancelContacts(s->count == 0);
-                case Pan::Finish:
+                case Pan::Abort:
+                    count(Aborts);
+                    return cancelContacts(s->count == 0);
+                case Pan::Finish: {
                     // Never turn the trailing finger into a fresh tap.
                     suppressed = s->count != 0;
-                    return submit(s, nullptr, 0);
+                    const IOReturn rc = submit(s, nullptr, 0);
+                    count(rc ? Aborts : Finishes);
+                    return rc;
+                }
                 case Pan::Begin: {
                     // End both native slots with Untouch and release before
                     // reusing a slot. Deliver the initial displacement in
@@ -181,9 +206,15 @@ class NxTouchScreen : public IOHIDDevice {
                     if (rc) { pan = {}; suppressed = true; return rc; }
                     const IOReturn down = submit(s, &pan.anchor, 1);
                     if (down) return down;
-                    return submit(s, &pan.current, 1);
+                    const IOReturn moved = submit(s, &pan.current, 1);
+                    if (!moved) count(Starts);
+                    return moved;
                 }
-                case Pan::Move: return submit(s, &pan.current, 1);
+                case Pan::Move: {
+                    const IOReturn rc = submit(s, &pan.current, 1);
+                    count(rc ? Aborts : Moves);
+                    return rc;
+                }
             }
         }
         return submit(s, s->points, s->count);
@@ -192,6 +223,18 @@ class NxTouchScreen : public IOHIDDevice {
         return static_cast<NxTouchScreen *>(owner)->update(static_cast<nxscreen::Sample *>(sample));
     }
 public:
+    int scrollMode(int value) {
+        if (value < -1 || value > 1 || !scrollAvailable()) return -1;
+        if (value == -1) return int(__atomic_load_n(&counters[Mode], __ATOMIC_ACQUIRE));
+        __atomic_store_n(&counters[Mode], uint32_t(value), __ATOMIC_RELEASE);
+        return value;
+    }
+    int scrollCounters(uint32_t *out, unsigned n) const {
+        if (!out || n != CounterCount || !scrollAvailable()) return -1;
+        for (unsigned i = 0; i < n; ++i)
+            out[i] = __atomic_load_n(&counters[i], __ATOMIC_RELAXED);
+        return CounterCount;
+    }
     IOWorkLoop *getWorkLoop() const override { return loop; }
     OSString *newTransportString() const override { return OSString::withCString("SPI"); }
     OSString *newProductString() const override { return OSString::withCString("NX729J GT9916R Screen"); }
@@ -215,8 +258,13 @@ public:
     }
     bool start(IOService *provider) override {
         landscape = nx_legacy_landscape();
-        unsigned scroll = 0;
-        twoFingerScroll = PE_parse_boot_argn("nx-scroll", &scroll, sizeof scroll) && scroll == 1;
+        unsigned scroll = 0, panel = 0, touch = 0;
+        counters[Mode] = PE_parse_boot_argn("nx-scroll", &scroll, sizeof scroll) && scroll == 1;
+        // Only the native landscape NX729J digitizer may accept online
+        // changes. Goodix identification and HID publication are also
+        // required at the time of each request. Leave other boots alone.
+        liveScroll = landscape && PE_parse_boot_argn("nx-panel", &panel, sizeof panel) && panel == 4 &&
+                     PE_parse_boot_argn("nx-touch", &touch, sizeof touch) && touch == 2;
         loop = IOWorkLoop::workLoop();
         if (!loop) return false;
         gate = IOCommandGate::commandGate(this);
@@ -243,6 +291,7 @@ public:
     }
     IOReturn deliver(nxscreen::Sample *sample) { return gate->runAction(action, sample); }
     void stop(IOService *provider) override {
+        __atomic_store_n(&liveScroll, 0u, __ATOMIC_RELEASE);
         unsubscribe();
         gate->runAction([](OSObject *owner, void *, void *, void *, void *) -> IOReturn {
             auto *self = static_cast<NxTouchScreen *>(owner);
@@ -266,6 +315,16 @@ public:
 OSDefineMetaClassAndStructors(NxTouchScreen, IOHIDDevice)
 
 static NxTouchScreen *screen;
+// The published device keeps its boot reference. These accessors do no I/O
+// and never generate an input report, including on a sysctl size query.
+extern "C" int nx_scroll_mode(int value) {
+    auto *device = __atomic_load_n(&screen, __ATOMIC_ACQUIRE);
+    return device ? device->scrollMode(value) : -1;
+}
+extern "C" int nx_scroll_counters(uint32_t *out, unsigned count) {
+    auto *device = __atomic_load_n(&screen, __ATOMIC_ACQUIRE);
+    return device ? device->scrollCounters(out, count) : -1;
+}
 extern "C" unsigned nx_screen_stage(void) {
     return __atomic_load_n(&nxscreen::stage, __ATOMIC_ACQUIRE);
 }

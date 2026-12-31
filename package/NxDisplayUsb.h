@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Passive USB2 inspection on a powered, single-cable display. No evidence
-// here grants a PHY, a display route, a data transfer or a power change.
+// Powered USB-C displays. Keep passive observations separate from the
+// D+/D- checks for a bounded boot-HID trial. Neither grants power or lanes.
 #pragma once
 #include "NxQmp.h"
 
@@ -43,4 +43,44 @@ inline bool contact(const Evidence &a,const Status &cc,const Evidence &b,uint64_
         cc.raw.misc!=(cc.pin11?0xabu:0xa9u)) return false;
     return cc.contact().matchesAttachment(y.generation,partner,cc.pin11==1);
 }
+
+// Never infer a usable D+/D- pair from HPD alone. Require the exact PD
+// partner, explicit USB capability, a still valid, ACKed Pin C event and
+// a later, settled GET. IRQs and HPD edges revoke this test immediately.
+// No use of the RX history, even if the last message looks identical.
+inline bool pinC(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
+                 const nx_ucsi::View &p,uint64_t now) {
+    if (!port(a,pan,p,now) || a.problem!=nx_alt::Sample::None ||
+        a.mux!=2 || a.pin!=3 || a.hpd!=1 || a.svid!=0xff01) return false;
+    const auto route=nx_qmp::Route::select(a,pan,p,false,now);
+    return route.consistent() && route.mode==nx_qmp::Mode::Dp4 &&
+           route.data==nx_qmp::Data::Host && !route.source;
+}
+
+template<class Evidence,class Status>
+inline bool inputContact(const Evidence &a,const Status &cc,const Evidence &b,uint64_t now) {
+    return contact(a,cc,b,now) && pinC(a.alt,a.pan,a.port,now) &&
+           pinC(b.alt,b.pan,b.port,now) && int(b.alt.orientation)==cc.pin11;
+}
+
+// Retain identity, not permission. A second, independently sampled pair
+// must be from the SAME event and PD contract and arrive before the
+// original UCSI sample expires. The caller also matches both serials.
+struct Link {
+    uint64_t received=0, sampled=0;
+    uint32_t event=0, notices=0, rdo=0, lastGen=0, lastStatus=0, capGen=0;
+    unsigned bc=0;
+    template<class Evidence> static Link from(const Evidence &v) {
+        const auto &p=v.port;
+        return {v.alt.received,p.sampled,v.alt.events,v.pan.notices,p.contract.rdo,
+                p.events.lastGen,p.events.lastStatus,p.events.capGen,p.contract.bc};
+    }
+    bool follows(const Link &prior,uint64_t now) const {
+        return prior.received && prior.received==received && prior.sampled<sampled &&
+            now>=sampled && now-prior.sampled<nx_ucsi::View::validMs &&
+            event==prior.event && notices==prior.notices && rdo==prior.rdo &&
+            lastGen==prior.lastGen && lastStatus==prior.lastStatus &&
+            capGen==prior.capGen && bc==prior.bc;
+    }
+};
 } // namespace nx_display_usb
