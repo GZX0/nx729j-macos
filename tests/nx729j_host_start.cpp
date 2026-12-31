@@ -12,6 +12,14 @@ using M=HostWire;
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
 extern "C" int nx_host_text(char *,size_t);
+extern "C" int nx_host_audit_submit(unsigned);
+extern "C" int nx_host_audit_text(char *,size_t);
+static bool passive, highVoltage;
+static bool auditResult(const char *s) {
+    char out[256];
+    const int n=nx_host_audit_text(out,sizeof out);
+    return n>0 && unsigned(n)==strlen(out) && strstr(out,s);
+}
 static unsigned generation=2, pairId=33, negotiated=0x402b0000;
 static bool idleDock=false, hpd=false, missingAck=false;
 static bool bootOk=true, createFails=false, reenter=true, unplug=false, rejectRepeater=false;
@@ -61,7 +69,7 @@ static int kernel_thread_start(Entry entry,void *p,thread_t *thread) {
 static void thread_deallocate(thread_t t) { assert(t==context); ++released; }
 static thread_t current_thread() { return context; }
 static void thread_set_thread_name(thread_t t,const char *n) {
-    assert(t==context && !strcmp(n,"nx_host") && reports("host=running"));
+    assert(t==context && !strcmp(n,"nx_host") && reports(passive?"host=busy":"host=running"));
 }
 static void thread_terminate(thread_t t) { assert(t==context); ++exits; }
 static void IODelay(unsigned us) { elapsed+=us; }
@@ -93,7 +101,9 @@ struct IODeviceMemory {
         assert(!M::locked);
         if (reenter) {
             reenter=false;
-            assert(nx_host_submit(generation)==-EBUSY && reports("host=running"));
+            assert(nx_host_audit_submit(generation)==-EBUSY);
+            assert(nx_host_submit(generation)==(highVoltage?-EAGAIN:-EBUSY) &&
+                   reports(passive?"host=busy":"host=running"));
         }
         for (unsigned i=0;i<13;++i) if (base==bases[i]) {
             assert(n==sizes[i]); dev.index=i; return &dev;
@@ -102,7 +112,8 @@ struct IODeviceMemory {
     }
     IOMemoryMap *map(unsigned mode) {
         static IOMemoryMap pages[13];
-        const bool ro=index==0 || index==1 || index==3 || index==5 || index==6 || index==8;
+        assert(!passive || (index!=4 && index!=9 && index!=12));
+        const bool ro=passive ? index!=2 : index==0 || index==1 || index==3 || index==5 || index==6 || index==8;
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
         pages[index]={regions[index],sizes[index],true};
@@ -179,7 +190,11 @@ extern "C" bool nx_ucsi_connection(uint32_t *g,uint32_t *s) {
 }
 extern "C" uint32_t nx_host_input(uint32_t g) {
     assert(!M::locked);
-    return (g==generation && !(unplug && M::writes))?pairId:0;
+    return (!highVoltage && g==generation && !(unplug && M::writes))?pairId:0;
+}
+extern "C" uint32_t nx_host_audit_input(uint32_t g) {
+    assert(!M::locked);
+    return g==generation ? pairId : 0;
 }
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
@@ -262,6 +277,44 @@ int main(int argc,char **argv) {
     assert(nx_host_submit(8)==-EAGAIN);
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
+    if (!strcmp(argv[1],"audit")) {
+        passive=highVoltage=idleDock=true;
+        negotiated=0x406b0000;
+        assert(auditResult("audit=idle") && nx_host_audit_submit(generation-1)==-EINVAL);
+        assert(nx_host_audit_submit(generation+1)==-EAGAIN && nx_host_submit(generation)==-EAGAIN);
+        createFails=true; assert(nx_host_audit_submit(generation)==-ENOMEM && auditResult("audit=idle"));
+        createFails=false;
+        auto observe=[](const char *want,bool changed=false) {
+            reenter=true;
+            const unsigned start=mapped;
+            assert(!nx_host_audit_submit(generation) && auditResult("audit=running") && reports("host=busy"));
+            assert(nx_host_audit_submit(generation)==-EBUSY);
+            if (changed) ++pairId;
+            run();
+            assert(auditResult(want) && auditResult("writes=0 dma=0"));
+            assert(reports("host=idle gen=0") && mapped==closed && mapped-start<=10);
+            assert(!writes && !M::writes && !M::locks && !fences && !M::frees && !pending);
+            assert(nx_host_audit_submit(generation)==-EALREADY);
+            highVoltage=false;
+            assert(nx_host_submit(generation)==-EALREADY);
+            highVoltage=true;
+            ++generation;
+        };
+        for (unsigned i=1;i<=10;++i) {failMap=calls+i; observe("step=maps");}
+        observe("audit=blocked",true);
+        hpd=true; observe("step=dock"); hpd=false;
+        missingAck=true; observe("audit=blocked"); missingAck=false;
+        bytes[4][0x46]=0; observe("page=1cf"); bytes[4][0x46]=0x80;
+        word(0x13905c)=2; observe("reg=0013905c value=00000002"); word(0x13905c)=0;
+        word(0xa60c40c)=4; observe("reg=0a60c40c"); word(0xa60c40c)=0;
+        observe("audit=pass");
+        assert(auditResult("step=handoff rail=2 page=000 phy=3 err=0"));
+        // A later ordinary 5 V request still has to pass all real checks.
+        passive=highVoltage=false;
+        bytes[4][0x46]=0; retry("step=rails"); bytes[4][0x46]=0x80;
+        assert(auditResult("audit=pass") && reports("host=retry"));
+        return 0;
+    }
     if (!strcmp(argv[1],"retry")) {
         for (unsigned i=1;i<=13;++i) { failMap=calls+i; retry("step=maps"); }
         queue(); ++pairId; run();

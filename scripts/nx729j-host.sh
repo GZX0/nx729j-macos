@@ -6,19 +6,23 @@
 # probes only USB2 D+/D-. No QMP, AUX, video or SuperSpeed enable here.
 # sample-input pairs one connector GET with one USB input measurement
 # and stops before the host request, including on an older 2aaa477 boot.
+# sample-pc-input does the same for a direct PC connection with no PAN
+# notices. The BC reading 002a0000 does not identify a USB data role.
 # No ADSP start, notification setup, VBUS request, role change or retry.
 set -efu
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-pc-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
 [ "$#" -le 1 ] || usage
 measure=0
+pc=0
 case "${1-status}" in
     status) /usr/sbin/sysctl -n kern.nxhost kern.nxucsi_events kern.nxucsi kern.nxusbinput kern.nxpan
         exit 0 ;;
     sample-input) dp=0; alt_key= ; measure=1 ;;
+    sample-pc-input) dp=0; alt_key= ; measure=1; pc=1 ;;
     staged-hub) dp=0; alt_key= ;;
     staged-dp-idle) dp=1; alt_key=kern.nxalt ;;
     *) usage ;;
@@ -33,7 +37,7 @@ snapshot() {
     rows=$(/usr/sbin/sysctl -n kern.nxhost kern.nxadsp_start kern.nxglink_start \
         kern.nxucsi_events kern.nxucsi_start kern.nxpan $alt_key kern.nxbat kern.nxucsi \
         kern.nxusbinput $alt_key kern.nxpan kern.nxucsi_start kern.nxucsi_events 2>/dev/null && printf '#') || return 1
-    printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v phase="$1" -v prior="${2-}" '
+    printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v pc="$pc" -v phase="$1" -v prior="${2-}" '
     function val(i,k) {
         if (index($i,k "=")!=1) exit 1
         return substr($i,length(k)+2)
@@ -99,13 +103,16 @@ snapshot() {
         reads=uint(11,"reads",max); uint(12,"bells",max)
         if (seen!=uint(7,"confirmed",max) || reads<3 || last>gen ||
             (!seen && (last || raw!~/^00000000$/)) || (seen && !last)) exit 1
+        # An expired GET alone cannot identify a PC. Require a previously
+        # acknowledged matching connector event, without its error bit.
+        if (pc && (!seen || raw!~/^(002a|202b)[0-7][0-9a-f][0-9a-f][0-9a-f]$/)) exit 1
         caps=NF==16 ? word(15,"features",4) "-" uint(16,"am_count",255) : "-"
-        if (phase!="before" && (caps!=b[5] || seen<b[6] || seen>b[6]+1 || (dp && seen!=b[6]) ||
+        if (phase!="before" && (caps!=b[5] || seen<b[6] || seen>b[6]+1 || ((dp || pc) && seen!=b[6]) ||
             (seen==b[6] ? last!=b[7] || raw!=b[8] : last!=gen || reads<5 || substr(raw,5,1)~/[89a-f]/))) exit 1
         events=$0; next
     }
     row==6 || row==10 {
-        if (!dp && !sample) {
+        if (pc || (!dp && !sample)) {
             if ($0!="pan=listening wait=0 notices=0 confirmed=0 err=0") exit 1
         } else {
             if (NF!=5 || $1!="pan=listening" || $2!="wait=0" || $5!="err=0") exit 1
@@ -129,11 +136,12 @@ snapshot() {
         if ($1=="ucsi=ready") {
             if (NF!=6) exit 1
             status=word(4,"status",8); age=uint(5,"age_ms",3999)
+            if (pc && (status!~/^(002a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
-            (sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/))) exit 1
+            (!pc && (sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/)))) exit 1
         if (phase=="handoff" && (status!=b[9] || age<b[10] || seen!=b[6])) exit 1
         next
     }
@@ -196,7 +204,10 @@ while :; do
     left=$((left-1))
     sleep 0.10
 done
-conn=$(snapshot get "$base") || stop 'No fresh clean PD host GET and ACK. Check status.'
+conn=$(snapshot get "$base") || {
+    [ "$pc" = 0 ] || stop 'No fresh matching PC input GET and ACK. Check status.'
+    stop 'No fresh clean PD host GET and ACK. Check status.'
+}
 /usr/sbin/sysctl -w kern.nxusbinput_query=1 >/dev/null || stop 'USB input GET rejected. No retry sent.'
 left=16
 while :; do
@@ -213,7 +224,10 @@ done
 if [ "$measure" = 1 ]; then
     # No live route is inferred here. PAN may be older than 30 seconds.
     # Print only the measured pair. Never estimate VBUS from a raw RDO.
-    pair=$(snapshot handoff "$conn") || stop 'Missing or mismatched dock input sample.'
+    pair=$(snapshot handoff "$conn") || {
+        [ "$pc" = 0 ] || stop 'Missing or mismatched PC input sample.'
+        stop 'Missing or mismatched dock input sample.'
+    }
     set -- $pair
     [ "$#" = 7 ] || stop 'Invalid measurement.'
     printf 'sample gen=%s input=%s status=%s uv=%s ua=%s port_ms=%s input_ms=%s host_request=0\n' "$@"

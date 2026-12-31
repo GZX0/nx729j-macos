@@ -58,6 +58,9 @@ class DesktopControls(unittest.TestCase):
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")
 
+    def test_typec_dropped_read(self):
+        self.compile_run("nx729j_typec_drop.cpp")
+
     def test_port_bridge(self):
         src = (ROOT / "package" / "WifiProbe.cpp").read_text(encoding="utf-8")
         start = src.index('extern "C" int nx_port_status(')

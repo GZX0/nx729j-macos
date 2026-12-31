@@ -122,6 +122,16 @@ class UcsiRegisterTool(unittest.TestCase):
             self.assertEqual((p.returncode, writes), (0, [WRITE]), p.stderr)
             self.assertIn(post, p.stdout)
 
+    def test_second_port_event_needs_new_round_and_bell(self):
+        post = AFTER.replace("indications=1 confirmed=1", "indications=2 confirmed=2").replace("reads=9", "reads=11")
+        for row in (post, post.replace("reads=11", "reads=10"), post.replace("bells=2", "bells=0"),
+                    post.replace("confirmed=2", "confirmed=1"), post.replace("20000000","20000002"),
+                    post.replace("indications=2 confirmed=2","indications=3 confirmed=3").replace("reads=11","reads=13")):
+            p, writes = self.run_tool("staged-register", post=row)
+            self.assertEqual((p.returncode, writes), (int(row!=post), [WRITE]), p.stderr)
+            if row==post:
+                self.assertIn("connector_ack=2", p.stdout)
+
     def test_optional_capability_suffix(self):
         pre = BEFORE + " features=0000 am_count=0"
         post = AFTER + " features=0006 am_count=4"

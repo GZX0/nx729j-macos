@@ -37,6 +37,7 @@ class Manifest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
         stage=(ROOT/"scripts/nx729j-kernel.py").read_text(encoding="utf-8")
         for symbol in ("nxhost_start", "nxucsi_events", "_nx_host_submit", "_nx_host_input", "_nx_host_text",
+                       "nxhost_audit_start", "nxhost_audit", "_nx_host_audit_submit", "_nx_host_audit_input", "_nx_host_audit_text",
                        "nxpan_cause", "_nx_pan_cause_text", "nxpd_contract", "_nx_pd_contract_text",
                        "nxwcn_ready", "_nx_wifi_adsp_ready"):
             self.assertIn("b'" + symbol + "\\0'", stage)

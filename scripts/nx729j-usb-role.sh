@@ -348,11 +348,18 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         }
         if (partner==1) matched(field["data"]=="device" && (!source || mode==3))
         if (partner==2 || partner==4) matched(field["data"]=="host" && (source || mode==3))
+        # A17 USB-A cable. BC operating mode and the USB capability bit
+        # alone cannot identify a DFP, even if both CC samples agree.
+        # Retain a nonzero exit for callers requiring a resolved role.
+        if (expected=="002a0000" && !fault && field["data"]=="unknown" &&
+            field["dp"]=="inactive" && field["path"]=="blocked" &&
+            field["gate"]~/^(partner|pending)$/ && path_ok()) exit 43
         exit 1
     }' || {
     case "$?" in
         41) fail 'Cannot cross-check. UCSI reports a DFP partner. Connector status change flags are still set.' ;;
         42) fail 'Cannot cross-check. UCSI reports a UFP partner. Connector status change flags are still set.' ;;
+        43) fail 'BC input detected. UCSI partner type 0 leaves USB data role unresolved. No route selected.' ;;
         *) fail 'Cannot cross-check. Type-C and UCSI disagree or the USB data role is unresolved.' ;;
     esac
 }

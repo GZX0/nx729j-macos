@@ -27,7 +27,7 @@ struct Fixture {
                 want[20]=5; want[22]=1; want[23]=0x80;
             } else if (expected!=1) {
                 want[20]=expected==2 ? 0x12 : 4;
-                want[22]=expected==2 ? 1 : 2;
+                want[22]=expected==2 ? 1 : expected==5 ? 3 : 2;
             }
             assert(n==(expected==1 ? 12u : 64u) && !memcmp(want,p,n));
             if (!rc) ++sent;
@@ -61,6 +61,18 @@ struct Fixture {
     }
     void verify() {
         tick(3); notify(); done(); notify(); now+=20; tick(1);
+    }
+    uint64_t registeredGet(uint32_t status) {
+        data[30]=0x2b;
+        get(); read(status); verify(); read(ack);
+        // Start at the registered-session boundary. The GLINK integration
+        // test covers the preceding capability and registration commands.
+        q.view.events.basic=q.view.events.enabled=true;
+        q.view.events.connectors=1;
+        const auto start=now;
+        assert(q.start(start));
+        get();
+        return start;
     }
     void failed(Query::Error error) {
         assert(q.view.phase==View::Failed && q.view.error==error && !q.view.status);
@@ -261,6 +273,79 @@ void crossedAck() {
     }
 }
 
+// The bare connector indication has no command bit. An orientation
+// reversal during a registered GET or its ACK still revokes that GET.
+void reversedPortNotice(unsigned version, unsigned size) {
+    using Notice=Query::Notice;
+    const uint32_t done=complete|(size<<8);
+    for (unsigned cc=1;cc<=2;++cc) for (unsigned edge=0;edge<3;++edge) {
+        Fixture f(version);
+        f.registeredGet(done);
+        auto &v=f.q.view;
+        assert(f.notify(done|2,cc)==Notice::Connector);
+        auto reverse=[&]() { assert(f.notify(2,3-cc)==Notice::External); };
+        if (edge==0) reverse();
+        f.read(done|2);
+        if (edge==1) reverse();
+        // Before the ACK leaves, withdraw its connector bit. Once sent,
+        // drain the response without accepting or replaying the status.
+        f.tick(edge==2 ? 5 : 3);
+        if (edge==2) reverse();
+        f.done(); f.now+=20; f.tick(1); f.read(ack);
+        f.now+=100; f.tick(0);
+        assert(v.phase==View::Expired && !v.status && !v.fresh(f.now) &&
+               !v.contract.generation && !v.events.confirmed && f.sent==10);
+    }
+}
+
+// An ACK with a new port indication can trigger one follow-up only.
+// Never turn retries, lost transport replies, or a disconnected cable
+// into extra writes or a renewed four-second request budget.
+void repeatedChanges(unsigned version, unsigned size) {
+    using Notice=Query::Notice;
+    const uint32_t done=complete|(size<<8);
+    enum { Bare, CommandOnly, Disconnect, Unsent, InFlight, Twice };
+    for (unsigned fault=Bare;fault<=Twice;++fault) {
+        Fixture f(version);
+        const auto start=f.registeredGet(done);
+        const auto &v=f.q.view;
+        assert(f.notify(done|2,1)==Notice::Connector);
+        f.read(done|2); f.tick(5);
+        if (fault==Bare) assert(f.notify(2,1)==Notice::Connector);
+        else if (fault==CommandOnly) assert(f.notify(ack,1)==Notice::Command);
+        else assert(f.notify(ack|2,1)==Notice::Connector);
+        f.done(); f.now+=20; f.tick(1);
+        if (fault==Unsent) f.now=start+Query::budgetMs-1;
+        f.read(ack|2);
+        if (fault==Bare || fault==CommandOnly) {
+            f.failed(Query::Rejected);
+            assert(!v.events.confirmed && f.sent==10);
+            continue;
+        }
+        assert(f.q.running() && v.events.confirmed==1 && !v.status && !v.contract.generation);
+        if (fault==Disconnect) f.q.cableChanged();
+        f.now+=100;
+        if (fault==Disconnect || fault==Unsent) {
+            f.tick(0);
+            assert(v.phase==View::Expired && !v.status && !v.contract.generation && f.sent==10);
+            continue;
+        }
+        f.tick(2);
+        if (fault==InFlight) {
+            f.now=start+Query::budgetMs;
+            f.tick(0); f.failed(Query::Timeout);
+            assert(v.trace.elapsedMs==Query::budgetMs && f.sent==11);
+            continue;
+        }
+        f.done(); f.now+=20; f.tick(1);
+        f.read(done|2); f.tick(5);
+        assert(f.notify(ack|2,1)==Notice::Connector);
+        f.done(); f.now+=20; f.tick(1); f.read(ack|2);
+        f.failed(Query::Rejected);
+        assert(v.events.indications==2 && v.events.confirmed==1 && f.sent==14);
+    }
+}
+
 void failureTrace() {
     constexpr uint32_t done = complete | (9u<<8);
     // Fail each transmit or withhold its response. Distinguish delivery
@@ -417,6 +502,8 @@ int main() {
     for(auto version=0x110u;version<=0x120u;version+=0x10) {
         unsigned size=version==0x110 ? 9 : 11;
         nubiaNotices(version,size);
+        reversedPortNotice(version,size);
+        repeatedChanges(version,size);
         Fixture s(version);
         s.get();
         s.read(1u<<28); s.tick(0); s.now+=50; s.tick(1);

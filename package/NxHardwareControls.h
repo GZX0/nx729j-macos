@@ -231,7 +231,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 10 ? nx_pd_contract_text :
+  int (*snapshot)(char *, size_t) = arg2 == 11 ? nx_host_audit_text :
+                                     arg2 == 10 ? nx_pd_contract_text :
                                      arg2 == 9 ? nx_pan_cause_text : arg2 == 8 ? nx_host_text :
                                      arg2 == 7 ? nx_ucsi_events_text : arg2 == 6 ? nx_pan_rx_text :
                                      arg2 == 5 ? nx_power_sensor_text :
@@ -267,6 +268,27 @@ SYSCTL_PROC(_kern, OID_AUTO, nxhost_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_host_action, "I", d_nx_host_start);
 SYSCTL_PROC(_kern, OID_AUTO, nxhost, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 8,
             nx_connector_snapshot, "A", d_nx_host);
+// Separate entry point. A missing audit provider must never fall back to
+// the host controller, even for the same valid connector generation.
+static int nx_host_audit_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2) return EINVAL;
+  if (!nx_host_audit_submit || !nx_host_audit_text) return ENOTSUP;
+  const int rc=nx_host_audit_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
+static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_host_audit_action, "I", d_nx_host_audit_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 11,
+            nx_connector_snapshot, "A", d_nx_host_audit);
 static const char d_nx_ucsi[] BDE_DC = "NX729J cached connector query (no role change)";
 SYSCTL_PROC(_kern, OID_AUTO, nxucsi_query, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_connector_query, "I", d_nx_query);

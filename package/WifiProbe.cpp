@@ -2510,7 +2510,7 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
             return nx_port_live::withDirection(pin,[&]() {
-                return nx_port_live::sampleMapped(arb, observer.va, ready);
+                return nx_port_live::sampleInteractive(arb, observer.va, ready);
             });
         }, sheng_dp_is_active && sheng_dp_is_active());
         evidence(after,ended);

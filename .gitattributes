@@ -1,5 +1,7 @@
 scripts/nx729j-adsp-online.sh text eol=lf
 scripts/nx729j-ucsi-register.sh text eol=lf
 scripts/nx729j-host.sh text eol=lf
+scripts/nx729j-host-audit.sh text eol=lf
+scripts/nx729j-usb-role.sh text eol=lf
 scripts/nx729j-battery-boot.sh text eol=lf
 scripts/org.unixnu.nx729j.battery.plist text eol=lf

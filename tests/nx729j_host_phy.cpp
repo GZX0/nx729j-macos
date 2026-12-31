@@ -7,6 +7,7 @@ using namespace nx_usb::hostphy;
 constexpr uint64_t ticket=0x200000003ull;
 constexpr unsigned bcr=0x112000, dwc=0xa60c000, core=0xa600000;
 constexpr unsigned qs=0xa6f8800, phy=0x88e3000;
+constexpr unsigned postdiv=0x13905c;
 struct Bus {
     struct Word { unsigned pa,v; };
     Word words[80]={
@@ -15,6 +16,7 @@ struct Bus {
         {0x139018,1}, {0x139088,1}, {0x13908c,1}, {0x139028,1}, {0x139024,1},
         {0x139060,1}, {0x139064,1}, {0x139068,1}, {0x13906c,0},
         {0x1fd5108,1}, {0x1fd5118,1}, {0x13902c,0}, {0x139030,0x105}, {0x139044,0}, {0x139048,0},
+        {postdiv,0},
         {dwc+0x120,0x33313130}, {dwc+0x110,0x102001}, {dwc+0x140,0x4020400a},
         {dwc+0x14c,0x10420086}, {dwc+0x704,0xf00000}, {dwc+0x70c,0xd24a74},
         {dwc+0x118,0x7e800000}, {dwc+0x40c,0}, {dwc+0x200,0x140}, {dwc+0x1a0,0x3138302a},
@@ -34,6 +36,7 @@ struct Bus {
     uint32_t status=0x402b0000, flip=0, change=0, contacts=0;
     unsigned writes=0, reads=0, fault=0, drop=0, failedRead=0, guards=0, lose=0;
     unsigned elapsed=0, slow=0, controls=0, gcc=0, resets=0;
+    unsigned postReads=0, changePostAt=0;
     uint32_t portGeneration=17;
     bool pending=false, foreign=false;
     explicit Bus(bool vendor=false) {
@@ -82,6 +85,7 @@ struct Bus {
         if (pa>=core && pa<dwc) assert(host && !skipRole);
         if (++reads==failedRead) return false;
         v=reg(pa);
+        if (pa==postdiv && ++postReads==changePostAt) v|=1;
         return true;
     }
     bool updateGcc(uint64_t pa,uint32_t clear,uint32_t set) {
@@ -151,6 +155,31 @@ void valid() {
         assert(!t.run().ready() && b.writes==r.writes);
     }
 }
+void divider() {
+    // Only bits [3:0] select the ratio. HID encodings 0 and 1 both
+    // pass the XO through, but post-divider encoding 1 halves the rate.
+    Bus ref;
+    ref.reg(postdiv)=0xa5000010;
+    assert(ref.run().ready() && ref.postReads>=4 && !(ref.postReads&1));
+    for (unsigned div=1;div<=15;++div) {
+        Bus b;
+        b.reg(postdiv)=div;
+        const auto r=Transition<Bus>(b,ticket).audit();
+        assert(r.stage==Clocks && r.error==Power && r.pa==postdiv && r.value==div);
+        assert(!r.touched && !b.writes && b.postReads==1);
+    }
+    for (unsigned at=1;at<=ref.postReads;++at) {
+        Bus b;
+        b.changePostAt=at;
+        const auto r=b.run();
+        assert(r.error==(at==1 ? Power : Stale) && r.pa==postdiv && r.value==1);
+        assert(!r.ready() && b.postReads==at && r.touched==(at>2));
+        if (at<=2) assert(!b.writes && !b.host);
+    }
+    Bus failed;
+    failed.reg(postdiv)=UINT32_MAX;
+    assert(failed.run().error==Access && !failed.writes);
+}
 void blocked() {
     Bus raw;
     assert(!prepare(raw,0).ready() && !prepare(raw,ticket+1).ready() && !raw.reads && !raw.writes);
@@ -205,4 +234,4 @@ void revoke() {
     Bus y; y.drop=3; assert(y.run().error==Verify && y.writes==3);
 }
 }
-int main() { valid(); blocked(); revoke(); }
+int main() { valid(); divider(); blocked(); revoke(); }

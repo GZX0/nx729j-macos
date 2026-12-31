@@ -101,7 +101,7 @@ struct Query {
         priorCci = 0;
         noticeCc = unknownCc;
         leg = registerPort ? Capability : enableNotifications ? Basic : Status;
-        portHint = eventSeen = ackEvent = false;
+        portHint = eventSeen = ackEvent = ackPortBell = followed = false;
         bell = enableNotifications || registerPort || session.enabled ? Bell::AwaitComplete : Bell::Disabled;
         changed = false;
         return true;
@@ -215,11 +215,21 @@ struct Query {
                                 !(raw & (1u<<28)) && leg!=Confirm;
             // A doorbell invalidates old observations. It never earns
             // ACK_CONNECTOR_CHANGE by itself. Require the actual READ_BUF.
-            const bool ours = live && valid && (portBell && raw==2 ? true :
-                              commandNotice(portBell ? raw & ~2u : raw,word(p+16)));
+            const uint32_t cc=valid ? word(p+16) : 0;
+            // A bare port indication is not a completion bell. It can
+            // still invalidate an observed CC direction during an ACK.
+            const bool ours = live && valid && (portBell && raw==2 ?
+                              (!cc || !noticeCc || noticeCc==unknownCc || noticeCc==cc) :
+                              commandNotice(portBell ? raw & ~2u : raw,cc));
             if (notice) *notice = !valid ? Notice::Malformed : !ours ? Notice::External :
                                   portBell ? Notice::Connector : Notice::Command;
             if (ours && portBell) {
+                // Only an ACK notification for the outstanding combined
+                // ACK can corroborate a simultaneous new change on port 1.
+                // A prior leg's bell, or a bare port hint, cannot do that.
+                if (leg==Status && ackEvent && raw==(ack|2u) &&
+                    (step==WaitAck || step==Verify || step==WaitVerify))
+                    ackPortBell=true;
                 // The GET payload has already been sampled. A new bell
                 // cannot authorize an ACK for it or revive that sample.
                 if (leg==Status && step>=Ack && !ackEvent) cableChanged();
@@ -254,7 +264,15 @@ struct Query {
         if (indication) {
             portHint=false;
             if (notice) *notice=Notice::Connector;
-            if (ackEvent && step==WaitVerify && cci==ack) {
+            // ACK_COMPLETE and CONNECTOR_CHANGE are independent (A17
+            // USB-A reinsertion, CCI 20000002 in both notify and READ_BUF).
+            // Only accept this shape once, for our registered connector.
+            // This does not acknowledge the next change or publish status.
+            if (ackEvent && step==WaitVerify && cci==ack &&
+                (!ackPortBell || followed || changed || leg!=Status ||
+                 !view.events.basic || view.events.connectors!=1 ||
+                 view.events.indications==UINT32_MAX ||
+                 view.events.indications!=view.events.confirmed+1u)) {
                 stop(Rejected);
                 return true;
             }
@@ -331,7 +349,11 @@ struct Query {
             // Discard the change-bearing sample. The same bounded request
             // must receive a separate post-ACK GET and its own ACK.
             eventSeen=false;
-            beginLeg(Confirm);
+            // If the new GET still reports an indication, it earns its
+            // own connector ACK. If it has cleared, only ACK the command.
+            // No replay of the preceding ACK, no renewal of the deadline.
+            followed=indication;
+            beginLeg(followed ? Status : Confirm);
             next=now+100;
         }
         else {
@@ -359,6 +381,7 @@ private:
     Leg leg=Status;
     uint32_t lockedVersion=0;
     bool changed=false, eventSeen=false, ackEvent=false, portHint=false;
+    bool ackPortBell=false, followed=false;
     bool tracking() const { return leg==Register || view.events.enabled; }
     bool configuring() const { return leg!=Status && leg!=Confirm; }
     unsigned length(unsigned version) const {
@@ -366,7 +389,7 @@ private:
     }
     void beginLeg(Leg nextLeg) {
         leg=nextLeg;
-        ackEvent=false;
+        ackEvent=ackPortBell=false;
         view.sampled=0;
         bell=Bell::AwaitComplete;
         view.trace.getRx=view.trace.ackRx=0;

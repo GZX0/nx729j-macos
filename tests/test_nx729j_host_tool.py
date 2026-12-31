@@ -32,6 +32,14 @@ CHECK = GET.replace("age_ms=100", "age_ms=300")
 INPUT = "usb_input=idle gen=0 err=0 window_ms=2900"
 PAIR = "usb_input=ready gen=1 uv=5010000 ua=0 age_ms=12 window_ms=2400"
 
+# Direct PC connection on 2aaa477. The role is unknown despite the USB
+# capability bit. The input measurement and DFP case below are synthetic.
+PC_EVENTS = ("events gen=2 basic=1 ports=1 enabled=1 indications=1 confirmed=1 last_gen=2 last_status=002a5004"
+             " cci=20000000 reads=9 bells=9 busy=0 diagnostic=0 features=0000 am_count=2")
+PC_AFTER = PC_EVENTS.replace("events gen=2", "events gen=3").replace("reads=9 bells=9", "reads=3 bells=2")
+PC_GET = GET.replace("402b", "002a")
+PC_CHECK = CHECK.replace("402b", "002a")
+
 # 2aaa477 saw 271 confirmed PANs, normal orientation, pin D and HPD low
 # when HDMI was removed. Keep the registered connector history, including
 # its last acknowledged change. Fresh GET and 5 V success are simulations.
@@ -113,6 +121,8 @@ class HostTool(unittest.TestCase):
             env.update(snap_keys=DP_SNAP, pan=DP_PAN, pre=DP_EVENTS, after=DP_AFTER,
                        prev=PREV.replace("gen=2", "gen=3"), get=DP_GET,
                        check=DP_GET.replace("age_ms=100", "age_ms=300"), result=DP_HUB, target="4")
+        if args == ("sample-pc-input",):
+            env.update(pre=PC_EVENTS, after=PC_AFTER, get=PC_GET, check=PC_CHECK)
         env.update(changes)
         for name, original in (("pre_end", "pre"), ("pan_end", "pan"), ("in1", "in0"),
                                ("pan1", "pan"), ("pan2", "pan"), ("pan1_end", "pan1"), ("pan2_end", "pan2"),
@@ -161,6 +171,46 @@ class HostTool(unittest.TestCase):
         self.check(1, [], "sample-input", **dict(kwargs,pan=DP_PAN.replace("confirmed=271","confirmed=270")))
         result = self.check(0, WRITES[:2], "sample-input", contract=pd)
         self.assertIn("uv=5010000 ua=0",result.stdout)
+
+    def test_sample_pc_only_reads_input(self):
+        for status, history in (("002a0000", "002a5004"), ("202b0000", "202b5a44")):
+            with self.subTest(status=status):
+                get = PC_GET.replace("002a0000", status)
+                p = self.check(0, WRITES[:2], "sample-pc-input", deny="-n kern.nxpd_contract",
+                               pre=PC_EVENTS.replace("002a5004", history),
+                               after=PC_AFTER.replace("002a5004", history), get=get,
+                               check=PC_CHECK.replace("002a0000", status), pair=PAIR.replace("ua=0", "ua=-1234"))
+                self.assertEqual(p.stdout, f"sample gen=3 input=1 status={status} uv=5010000 ua=-1234 "
+                                 "port_ms=300 input_ms=12 host_request=0\npd_cache=unavailable\n")
+                self.assertEqual(p.stderr.splitlines().count(SNAP), 3)
+                for mode in ("sample-input", "staged-hub"):
+                    self.check(1, WRITES[:1], mode, get=get)
+
+    def test_sample_pc_requires_prior_registration_and_no_pan(self):
+        for case in (dict(user_id="501"), dict(pre=EVENTS), dict(pan=DP_PAN), dict(pan_end=DP_PAN),
+                     dict(prev=GET.replace("gen=3", "gen=2")),
+                     dict(pre=PC_EVENTS.replace("confirmed=1", "confirmed=0")),
+                     dict(pre=PC_EVENTS.replace("enabled=1", "enabled=0")),
+                     dict(pre=PC_EVENTS.replace("002a5004", "002a8000")),
+                     dict(pre=PC_EVENTS.replace("002a5004", "402b5a44"))):
+            with self.subTest(case=case):
+                self.check(1, [], "sample-pc-input", **case)
+
+    def test_sample_pc_rejects_changed_or_expired_connector(self):
+        changed = PC_AFTER.replace("indications=1 confirmed=1 last_gen=2",
+                                   "indications=2 confirmed=2 last_gen=3").replace("reads=3","reads=5")
+        cases = [dict(after=changed), dict(pan1=DP_PAN), dict(get=PC_GET.replace("ms=100", "ms=2000"))]
+        cases += [dict(get=PC_GET.replace("002a0000", status))
+                  for status in ("002a5004", "202b0000", "002b0000", "402b0000", "406b0000", "802b0000")]
+        for case in cases:
+            with self.subTest(case=case):
+                self.check(1, WRITES[:1], "sample-pc-input", **case)
+        for case in (dict(check=PC_CHECK.replace("002a", "202b")), dict(later=changed),
+                     dict(pan2_end=DP_PAN), dict(pair=PAIR.replace("gen=1", "gen=2")),
+                     dict(pair=PAIR.replace("ms=12", "ms=300"))):
+            with self.subTest(case=case):
+                p = self.check(1, WRITES[:2], "sample-pc-input", **case)
+                self.assertEqual(p.stdout, "")
 
     def test_get_voltage_and_generation_bound_handoff(self):
         for case in (dict(), dict(delay="2", after=ACK),

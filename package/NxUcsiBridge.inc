@@ -565,7 +565,11 @@ extern "C" bool nx_ucsi_connection(uint32_t *generation, uint32_t *status) {
 // A successful GET followed by a new voltage/current pair on this exact
 // attachment. A new input request or connector event revokes the pair.
 // Neither current alone nor a historical battery report grants host mode.
-extern "C" uint32_t nx_host_input(uint32_t generation) {
+template<bool audit>
+static uint32_t nxHostInputGeneration(uint32_t generation) {
+    // Separate compile-time limits. No caller can select a voltage range
+    // through a request or substitute a cached RDO for the measured pair.
+    constexpr int32_t maxUv=audit ? 9500000 : 5500000;
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock || !generation) return 0;
     IOLockLock(lock);
@@ -578,10 +582,18 @@ extern "C" uint32_t nx_host_input(uint32_t generation) {
         p.events.basic && p.events.connectors==1 && p.events.indications==p.events.confirmed &&
         nx_qmp::idlePoweredUsb2(nxAltReading,nxPanView,p,now) &&
         b.publishable() && b.usb==1 && i.fresh(now) && !i.error &&
-        i.sampled>p.sampled && i.uv>=4500000 && i.uv<=5500000 && i.ua>=0;
+        i.sampled>p.sampled && i.uv>=4500000 && i.uv<=maxUv && i.ua>=0;
     const uint32_t result=valid?i.generation:0;
     IOLockUnlock(lock);
     return result;
+}
+extern "C" uint32_t nx_host_input(uint32_t generation) {
+    return nxHostInputGeneration<false>(generation);
+}
+// Passive audit only. A powered dock measured at 8502000 uV may be
+// inspected, but remains ineligible for the live host operation.
+extern "C" uint32_t nx_host_audit_input(uint32_t generation) {
+    return nxHostInputGeneration<true>(generation);
 }
 extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
                                  nx_ucsi::View *port, uint64_t *at) {
