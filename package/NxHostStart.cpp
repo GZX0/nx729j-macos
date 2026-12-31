@@ -43,13 +43,13 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *,uint32_t,uint32_t);
 namespace nx_usb::powered {
 namespace {
 enum State : unsigned { Idle, Queued, Running, Retryable, Stopped, Enumerated, Retained };
-unsigned state, requested;
+unsigned state, requested, retiredPort, retiredInput;
 struct Summary {
     const char *step;
     unsigned generation, pair, writes, phy, error, hstep, result, commands, mbps, config;
     int rails, dma, repeater;
     unsigned page, reg, last;
-    bool halted, pinned;
+    bool halted, pinned, attemptedDma;
     const char *otg, *display;
     unsigned misc, status, indications, inputs, inputError;
     unsigned keyboardReports, mouseReports;
@@ -692,6 +692,7 @@ public:
     State run() {
         if (auditOnly || (screen && !assigned && !dataOnly) || !inspect()) return Retryable;
         report.step="dma";
+        report.attemptedDma=true;
         const bool mappedDma=domain.prepare(gen,this,held,halted);
         report.pinned=domain.retained();
         report.dma=domain.status();
@@ -799,6 +800,36 @@ public:
 } // namespace
 } // namespace nx_usb::powered
 
+// A rejected preflight is not a used controller. Permit the operator to
+// retire precisely that failed attempt and obtain a new pair in this boot.
+// No controller or SMMU operation is performed here. Never rearm a worker
+// that reached DMA setup, even if it reports no retained pages. Preserve
+// the high-water marks so a stale grant cannot be replayed after clearing.
+extern "C" int nx_host_rearm(unsigned gen) {
+    using namespace nx_usb::powered;
+    if (gen<2 || !nx_online::allowed()) return -EINVAL;
+    if (!take()) return -EBUSY;
+    const auto current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if (current==Running || current==Queued || auditing || displayBusy) {
+        drop(); return -EBUSY;
+    }
+    const auto &r=history;
+    if (current!=Retryable || gen!=requested || r.generation!=gen || !r.pair ||
+        r.attemptedDma || r.pinned || r.dma || r.writes || r.result || r.unresolved ||
+        r.commands || r.halted || r.hstep || r.trace.issued || r.trace.raised) {
+        drop(); return -EALREADY;
+    }
+    retiredPort=auditHistory.generation>gen ? auditHistory.generation : gen;
+    retiredInput=auditHistory.pair>r.pair ? auditHistory.pair : r.pair;
+    requested=0;
+    history={}; auditHistory={}; auditPassed=false;
+    // Keep the irreversible display history and advancement limits.
+    displayHistory.ready=false;
+    __atomic_store_n(&state,Idle,__ATOMIC_RELEASE);
+    drop();
+    return 0;
+}
+
 // 0 normal dock/OTG, 1 passive display or live Pin C/D, 2 independent
 // USB2 pair on a quiet display, 3 inherited PIPE on a plain USB dock.
 // 4 DPTX0 preflight, 5 DPTX0 AUX only. Both exclude xHC and USB DMA.
@@ -856,7 +887,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (outlets && source) return -EINVAL;
     if (!take()) return -EBUSY;
     const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
-    if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation) {
+    if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation ||
+        gen<=retiredPort || token<=retiredInput) {
         drop();
         return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
     }

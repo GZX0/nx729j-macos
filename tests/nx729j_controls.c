@@ -204,6 +204,9 @@ static int (*nx_ucsi_events_text)(char *, size_t);
 static int (*nx_pd_contract_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
+static int (*nx_host_rearm)(unsigned);
+static unsigned rearms;
+static int retire(unsigned g) { ++rearms; assert(!uid && g==3);return -EALREADY; }
 static int (*nx_hid_submit)(unsigned);
 static int (*nx_hid_outlet_submit)(unsigned);
 static int (*nx_hid_diag_text)(char *,size_t);
@@ -370,6 +373,15 @@ int main(void) {
     assert(run(nxhost_start,&write)==EAGAIN && hostCalls==1);
     assert(!run(nxhost,&read) && hostCalls==1);
     checkHostAudit();
+    {
+        assert(!run(nxhost_rearm,&read) && run(nxhost_rearm,&write)==ENOTSUP);
+        nx_host_rearm=retire;
+        uid=501;assert(run(nxhost_rearm,&write)==EPERM && !rearms);
+        uid=0; write.copy_error=EFAULT;
+        assert(run(nxhost_rearm,&write)==EFAULT && !rearms);
+        write.copy_error=0; value=1; assert(run(nxhost_rearm,&write)==EINVAL && !rearms);
+        value=3; assert(run(nxhost_rearm,&write)==EALREADY && rearms==1 && hostCalls==2);
+    }
     {
         int v=1;
         struct sysctl_req rd={0},wr={&v,sizeof v,0};

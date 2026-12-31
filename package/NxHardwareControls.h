@@ -353,6 +353,22 @@ static int nx_host_action SYSCTL_HANDLER_ARGS {
   const int rc=submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+static int nx_host_rearm_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<2) return EINVAL;
+  if (!nx_host_rearm || !nx_host_text) return ENOTSUP;
+  const int rc=nx_host_rearm((unsigned)value);
+  return rc<0?-rc:rc;
+}
+static const char d_nx_host_rearm[] BDE_DC = "NX729J retire a pre-DMA rejection by exact generation, no restart";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_rearm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_host_rearm_action, "I", d_nx_host_rearm);
 static int nx_hid_outlet_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value=0;

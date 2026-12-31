@@ -18,6 +18,7 @@ static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
+extern "C" int nx_host_rearm(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
 extern "C" int nx_screen_audit_submit(unsigned);
@@ -121,6 +122,7 @@ struct IODeviceMemory {
         assert(!M::locked);
         if (reenter) {
             reenter=false;
+            assert(nx_host_rearm(generation)==-EBUSY);
             assert(nx_host_audit_submit(generation)==-EBUSY);
             assert(nx_host_submit(generation)==(highVoltage?-EAGAIN:-EBUSY) &&
                    reports(passive?"host=busy":"host=running"));
@@ -332,6 +334,7 @@ static void queue() {
     reenter=true;
     assert(nx_host_submit(generation)==0 && reports("host=running"));
     assert(pending && nx_host_submit(generation)==-EBUSY && created==released);
+    assert(nx_host_rearm(generation)==-EBUSY);
 }
 static void run() {
     assert(pending);
@@ -426,6 +429,7 @@ static void superSpeed(const char *mode) {
     }
     audit(true);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    assert(nx_host_rearm(1)==-EINVAL && nx_host_rearm(generation)==-EALREADY);
     if (mismatch) {
         changeContract=true; assert(nx_ss_submit(generation)==-EAGAIN && !pending); changeContract=false;
         ++pairId; assert(nx_ss_submit(generation)==-EAGAIN && !pending);
@@ -716,6 +720,22 @@ int main(int argc,char **argv) {
         if (thermalResult) {
             assert(!writes && !M::writes && !revoked && reports("host=retry") &&
                    reports(thermalResult>0?"step=heat":"step=tsens") && reports("dma=0 pinned=0"));
+            const auto attempts=created;
+            assert(nx_host_rearm(generation-1)==-EALREADY && reports("host=retry"));
+            assert(!nx_host_rearm(generation) && reports("host=idle gen=0") && auditResult("audit=idle"));
+            assert(nx_host_rearm(generation)==-EALREADY && created==attempts);
+            assert(nx_host_audit_submit(generation)==-EALREADY && nx_hid_submit(generation)==-EALREADY);
+            ++generation;
+            assert(nx_host_audit_submit(generation)==-EALREADY);
+            ++pairId;
+            assert(nx_hid_submit(generation)==-EAGAIN && !pending && !writes && !M::writes);
+            thermalResult=0; passive=reenter=true;
+            assert(!nx_host_audit_submit(generation));run();
+            assert(auditResult("audit=pass"));
+            passive=false; reenter=true; ++generation; ++pairId;
+            assert(!nx_hid_submit(generation));run();
+            assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub") &&
+                   nx_host_rearm(generation)==-EALREADY);
             return 0;
         }
         if (flip) {
@@ -964,6 +984,7 @@ int main(int argc,char **argv) {
         bytes[4][0x46]=0; retry("step=rails"); bytes[4][0x46]=0x80;
         word(0xa60c40c)=4; retry("step=handoff"); word(0xa60c40c)=0;
         M::busy=true; retry("step=dma"); assert(reports("dma=-22") && M::frees==1);
+        assert(nx_host_rearm(generation-1)==-EALREADY);
         M::busy=false;
         M::reg(0x804)=0x80000040; retry("step=dma");
         assert(reports("dma=-4") && M::frees==2 && !fences && !writes);
@@ -1002,4 +1023,5 @@ int main(int argc,char **argv) {
     }
     ++generation; unplug=false;
     assert(nx_host_submit(generation)==-EALREADY && !pending && !closed);
+    assert(nx_host_rearm(generation)==-EALREADY && !pending && !closed);
 }

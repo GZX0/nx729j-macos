@@ -44,6 +44,7 @@ class Manifest(unittest.TestCase):
                        "nxhid_keep", "nxhid_watch", "_nx_hid_watch_submit", "_nx_hid_watch_text",
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "_nx_usb_thermals",
+                       "nxhost_rearm", "_nx_host_rearm",
                        "nxepss_sample", "nxepss", "_nx_epss_status",
                        "nxgamekeys", "_nx_game_keys", "_nx_game_enable", "_nx_game_tick",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",

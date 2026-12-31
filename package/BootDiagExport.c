@@ -1036,6 +1036,7 @@ extern int nx_ucsi_text(char *, size_t) __attribute__((weak_import));
 extern int nx_ucsi_events_text(char *, size_t) __attribute__((weak_import));
 extern int nx_pd_contract_text(char *, size_t) __attribute__((weak_import));
 extern int nx_host_submit(unsigned) __attribute__((weak_import));
+extern int nx_host_rearm(unsigned) __attribute__((weak_import));
 extern int nx_hid_submit(unsigned) __attribute__((weak_import));
 extern int nx_hid_outlet_submit(unsigned) __attribute__((weak_import));
 extern int nx_hid_diag_text(char *, size_t) __attribute__((weak_import));
