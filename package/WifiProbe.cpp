@@ -32,6 +32,7 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxHostPath.h"
+#include "NxDisplayUsb.h"
 #include "NxDpUsbEvidence.h"
 #include "NxScpq.h"
 #include "NxAcSync.h"
@@ -2511,6 +2512,11 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
             return nx_port_live::withDirection(pin,[&]() {
+                if (check && !before.pending &&
+                    nx_display_usb::port(before.alt,before.pan,before.port,began))
+                    return nx_port_live::sampleDisplayMapped(arb,observer.va,ready,
+                        [&]() {return nx_dp_switch::orientation(pin);},
+                        []() {return pBootNs()/1000000;},true);
                 return nx_port_live::sampleInteractive(arb, observer.va, ready);
             });
         }, sheng_dp_is_active && sheng_dp_is_active());

@@ -824,7 +824,8 @@ class BoardHost {
             tune=port.repeater.tune;
         } else if ((plain || dedicated)!=independent || !(lanes==route) || port.pin11!=int((cc.misc>>1)&1) ||
                    port.raw.misc!=cc.misc || port.raw.sink!=cc.sink || port.src!=cc.src ||
-                   port.raw.sm!=cc.sm || !(tune==port.repeater.tune) ||
+                   !nx_display_usb::sameSm(port.raw.sm,cc.sm,screenInput || dataInput) ||
+                   !(tune==port.repeater.tune) ||
                    b.alt.received!=insertion.alt.received ||
                    b.alt.pin!=insertion.alt.pin || b.alt.hpd!=insertion.alt.hpd ||
                    b.alt.irq!=insertion.alt.irq ||

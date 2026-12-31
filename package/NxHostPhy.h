@@ -82,7 +82,8 @@ class Transition {
         if (insertion.generation) {
             if (insertion.generation!=p.generation || insertion.status!=p.status ||
                 insertion.version!=p.version || insertion.sampled!=p.sampled ||
-                pins.misc!=t.misc || pins.sm!=t.sm || pins.sink!=t.sink || pins.src!=t.src)
+                pins.misc!=t.misc || pins.sink!=t.sink || pins.src!=t.src ||
+                !nx_display_usb::sameSm(pins.sm,t.sm,displayAudit || screenHid || dataHid))
                 return fail(Stale);
         } else {
             insertion=p;

@@ -291,9 +291,11 @@ struct Handset : InputHub {
         out=reads++<2?before:after;
         stamp=nowMs();return true;
     }
+    bool varySinkSm=false;
     bool contact(nx_port_live::Status &out) {
         assert(!locked && !running);
         out=pins;
+        if (varySinkSm && reads>=2) out.raw.sm=0x39;
         if (flipOnExit && bells) out.pin11^=1;
         return true;
     }
@@ -362,6 +364,7 @@ static void streamedInput() {
         b.before.alt.received=b.before.port.sampled-30000;
         b.before.alt.hpd=0;
         b.after=b.before;
+        b.varySinkSm=true;
         b.duration=12500;
         if (mode==1) b.failAt=3000;
         if (mode==2) b.failAt=3500;

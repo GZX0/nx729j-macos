@@ -3,6 +3,7 @@
 // D+/D- checks for a bounded boot-HID trial. Neither grants power or lanes.
 #pragma once
 #include "NxQmp.h"
+#include "NxUsbSense.h"
 
 namespace nx_display_usb {
 // On fbbecf0 the first registered GET acknowledges the insertion and
@@ -10,6 +11,11 @@ namespace nx_display_usb {
 // identify the data partner without learning HPD or the lane assignment.
 // Do not replay the withdrawn event, even when it is only a few ms old.
 constexpr uint32_t partner=0x406b0000u;
+// Compare *completed*, independently validated observations only. Never
+// use this for a partial SM pair, an OTG source or the SuperSpeed path.
+inline bool sameSm(unsigned a,unsigned b,bool display) {
+    return display ? nx_usb::sense_detail::displaySm(a) && nx_usb::sense_detail::displaySm(b) : a==b;
+}
 inline bool port(const nx_alt::Sample &a,const nx_alt::Subscription::View &pan,
                  const nx_ucsi::View &p,uint64_t now) {
     using Pan=nx_alt::Subscription;
@@ -39,7 +45,7 @@ inline bool contact(const Evidence &a,const Status &cc,const Evidence &b,uint64_
         a.alt.hpd!=b.alt.hpd || a.alt.orientation!=b.alt.orientation ||
         a.alt.mux!=b.alt.mux || a.alt.pin!=b.alt.pin || a.alt.svid!=b.alt.svid ||
         !cc.directionMatches() || cc.raw.state!=2 || cc.failedApid>=0 ||
-        cc.failedPpid || cc.failedStatus || cc.src || cc.raw.sink!=2 || cc.raw.sm!=0x19 ||
+        cc.failedPpid || cc.failedStatus || cc.src || cc.raw.sink!=2 || !nx_usb::sense_detail::displaySm(cc.raw.sm) ||
         cc.raw.misc!=(cc.pin11?0xabu:0xa9u)) return false;
     return cc.contact().matchesAttachment(y.generation,partner,cc.pin11==1);
 }

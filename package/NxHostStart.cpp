@@ -232,7 +232,7 @@ class Machine final {
             (port.repeater.force|port.repeater.value)&~0x40u) return false;
         const auto c=port.contact();
         if (connector.valid && (connector.misc!=c.misc || connector.sink!=c.sink ||
-            connector.sm!=c.sm || connector.status!=c.status)) return false;
+            !nx_display_usb::sameSm(connector.sm,c.sm,screen) || connector.status!=c.status)) return false;
         // A passive audit is a prerequisite, never the live grant. A
         // subsequent GET must refer to the same undisturbed connector.
         if (hidTrial && (auditHistory.misc!=c.misc || auditHistory.status!=c.status ||
@@ -293,13 +293,17 @@ public:
             return nx_port_live::withDirection([&](unsigned off) -> uint32_t {
                 return off==0 || off==4 ? pages[Pin].va[(0x3000+off)/4] : UINT32_MAX;
             },[&]() {
-                return nx_port_live::sampleMapped(arb,pages[Obs].va,[&](){return paths() && !invalid;});
+                const auto readable=[&](){return paths() && !invalid;};
+                if (screen && !sourcePort)
+                    return nx_port_live::sampleDisplayMapped(arb,pages[Obs].va,readable,
+                        [&](){return pin11();},[&](){return nowMs();});
+                return nx_port_live::sampleMapped(arb,pages[Obs].va,readable);
             });
         },false);
         if (!active() || s.generation!=gen || !s.directionMatches()) return false;
         if ((sourcePort || pinC || dataOnly) && connector.valid) {
             const auto c=s.contact();
-            if (!c.valid || c.misc!=connector.misc || c.sm!=connector.sm ||
+            if (!c.valid || c.misc!=connector.misc || !nx_display_usb::sameSm(c.sm,connector.sm,screen) ||
                 c.src!=connector.src || c.sink!=connector.sink || c.status!=connector.status)
                 return false;
         }
@@ -356,7 +360,8 @@ public:
     bool page(const void *p,dma::Page &v) { return domain.page(p,v); }
     bool pdSinkHeld(uint64_t g,const nx_host_path::Evidence &v,const nx_qmp::Contact &c) {
         return g==gen && v.port.generation==gen && connector.valid && c.misc==connector.misc &&
-               c.sink==connector.sink && c.sm==connector.sm && c.status==connector.status &&
+               c.sink==connector.sink && nx_display_usb::sameSm(c.sm,connector.sm,screen) &&
+               c.status==connector.status &&
                warm() && pin11()==int((c.misc>>1)&1);
     }
     // No ownership of the shared USB3/DP lanes in this USB2 operation.

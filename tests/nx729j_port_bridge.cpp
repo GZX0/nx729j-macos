@@ -105,6 +105,8 @@ static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
 #include "NxTypeC.h"
 #undef br_read8_status
 #include "NxHostPath.h"
+#include "NxDisplayUsb.h"
+static uint64_t pBootNs() { return 290000000; }
 #include "NxDpUsbEvidence.h"
 static unsigned evidenceStep, evidenceFault;
 static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View *pan,

@@ -135,12 +135,22 @@ struct IODeviceMemory {
 };
 
 static uint8_t bytes[8][256];
+static unsigned smCase,smReads;
 static int observation(volatile uint32_t *obs,const br_arbiter *arb,int apid,uint8_t reg,
                        uint8_t *out,uint32_t *status=nullptr) {
     assert(!M::locked && obs==regions[2] && arb->core==regions[0] && arb->ee==0);
     assert(apid>=0 && apid<8);
     if (status) *status=0;
-    *out=bytes[apid][reg]; return 0;
+    *out=bytes[apid][reg];
+    if (apid==1 && reg==10 && smCase) {
+        const unsigned n=smReads++;
+        // One 39/19 edge then alternating *complete* 19 and 39 pairs.
+        *out=(!n || (n>=4 && !(n&2u)))?0x39:0x19;
+        if (smCase==2 && n==3) *out=0x39;
+        if (smCase==3 && n>=2) *out=0x59;
+        if (smCase==4 && n==1) word(0xf10b004)=1;
+    }
+    return 0;
 }
 static int repeater(volatile uint32_t *window,int id,uint8_t addr,uint8_t v) {
     assert(!M::locked && M::writes==16 && window==regions[4] && id==2);
@@ -384,11 +394,17 @@ int main(int argc,char **argv) {
         }
         passive=false;
         assert(!nx_dpair_submit(generation));
+        if (!strcmp(argv[1],"dpair-edge")) smCase=1;
+        if (!strcmp(argv[1],"dpair-repeat")) smCase=2;
+        if (!strcmp(argv[1],"dpair-vsafe0")) smCase=3;
+        if (!strcmp(argv[1],"dpair-direction")) smCase=4;
         if (!strcmp(argv[1],"dpair-flip")) { bytes[1][0xb]=0xab; word(0xf10b004)=1; }
         if (!strcmp(argv[1],"dpair-after")) changePan=true;
         reenter=true;
         run();
-        if (!strcmp(argv[1],"dpair")) {
+        if (smCase>1) assert(smReads==(smCase==4?2u:4u));
+        if (smCase==1) assert(smReads>10);
+        if (!strcmp(argv[1],"dpair") || smCase==1) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
