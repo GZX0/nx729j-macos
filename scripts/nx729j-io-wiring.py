@@ -484,7 +484,7 @@ def check_overlay(root):
     # qti-ocp-notifier.c encodes SID:PID, not an RPMh vote address.
     ocp = fragment(13) + "/regulator-ocp-notifier"
     require(o.get(ocp).strings("compatible") == ["qcom,regulator-ocp-notifier"], "unknown OCP table")
-    for pid, label in ((0x1c5, "L5B"), (0x1cf, "L15B"), (0x1d0, "L16B"), (0x5c3, "L3F")):
+    for pid, label in ((0x1c5, "L5B"), (0x1c9, "L9B"), (0x1cf, "L15B"), (0x1d0, "L16B"), (0x5c3, "L3F")):
         o.external(ocp, f"periph-{pid:03x}-supply", label)
     o.external(fan, "fan,speed-gpio", "tlmm")
     f = o.get(fan)

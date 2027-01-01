@@ -28,7 +28,7 @@ class Manifest(unittest.TestCase):
                 continue
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
-        self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h",
+        self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h", "NxTriggerRail.h", "NxTriggerSupply.h",
                          "NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxNativeReport.h", "NxNativePipe.h", "NxNativeHost.h", "NxHidNative.inc",

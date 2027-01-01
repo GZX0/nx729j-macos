@@ -1213,7 +1213,7 @@ if MACOS:
                          'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
-    sources += [KITS / name for name in ('NxQupStart.cpp', 'NxQupClock.h', 'NxQupCheck.h')]
+    sources += [KITS / name for name in ('NxQupStart.cpp', 'NxQupClock.h', 'NxQupCheck.h', 'NxTriggerRail.h', 'NxTriggerSupply.h')]
     sources += [KITS / 'NxNativeController.cpp', KITS / 'NxNativeBinding.h',
                 DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostReplug.inc', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',

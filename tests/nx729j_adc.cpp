@@ -29,7 +29,19 @@ constexpr unsigned count=sizeof reads/sizeof *reads;
 static_assert(count==36);
 constexpr char expected[]="ADC st=2 pmk=514a sdam=2e07 owner=5 bank0=01/00/00/00/00/00 "
                           "bank1=00/01/86/01/00/00 flags=0/f applied=0";
+constexpr Byte triggerReads[]={
+    {0,4,0x51},{0,5,0x49},{1,4,4},{1,5,179},{1,8,0x87},{1,0x46,0x80},
+    {1,0x40,0x90},{1,0x41,11},{1,0x42,0x90},{1,0x43,11},{1,0x46,0x80},{1,8,0x87},
+    {1,5,179},{1,4,4},{0,5,0x49},{0,4,0x51}
+};
 struct Bus {
+    bool sar=false;
+    void trigger() {
+        sar=true;
+        map(0)=0x10100;
+        map(1)=0x1c900;
+        for (unsigned i=0;i<32;++i) values[i]=triggerReads[i<16?i:31-i].value;
+    }
     uint32_t core[0x3000/4]{},cfg[0x4000/4]{},obs[0x6000/4]{};
     br_arbiter arb{core,cfg,0};
     unsigned calls=0,fail=count,abortAt=count+1,tamper=count,page=0,mode=0;
@@ -48,7 +60,11 @@ struct Bus {
         nx_usb::ObserverGuard guard;
         assert(!guard.ready() && calls<count && dst);
         const unsigned i=calls++;
-        assert(id==ids[reads[i].page] && off==reads[i].offset);
+        if (sar) {
+            assert(i<32);
+            const auto &access=triggerReads[i<16?i:31-i];
+            assert(id==ids[access.page] && off==access.offset);
+        } else assert(id==ids[reads[i].page] && off==reads[i].offset);
         if (i==fail) return code;
         *dst=values[i];
         if (i==tamper) {
@@ -232,14 +248,89 @@ static void bridge() {
     assert(probe()>0 && b.calls==count && !strcmp(out,expected));
     bus=nullptr;
 }
+static void triggers(unsigned timeout=32) {
+    using R=nx_trigger::Rail;
+    Bus b; bus=&b; b.trigger();
+    awake=true; touch=true; dma=true; nxWcnStackStarted=1;
+    stop=0;
+    auto sample=[&](int want=0) {
+        opened=0; b.calls=0;
+        R r{R::Ready,179,0x87,128,2960,2960};
+        assert(nx_trigger_rail(&r,[](){return awake;})==want && !active);
+        if (want) assert(!r.live() && r.state==R::Missing);
+        return r;
+    };
+    if (timeout!=32) {
+        b.fail=timeout; b.code=1;
+        assert(sample().state==R::TimedOut && b.calls==timeout+1);
+        assert(sample().state==R::Busy && !b.calls);
+        bus=nullptr;
+        return;
+    }
+    assert(nx_trigger_rail(nullptr,nullptr)==-EINVAL);
+    R r=sample();
+    assert(r.live() && r.applied==2960 && b.calls==32 && opened==3);
+    assert(nx_trigger_rail(&r,nullptr)==-EINVAL && !r.live());
+    { nx_usb::ObserverGuard g;
+      assert(g.ready() && sample().state==R::Busy && !b.calls); }
+    for (unsigned i=0;i<32;++i) {
+        b.fail=i;
+        assert(sample().state==R::Denied && b.calls==i+1);
+        b.fail=count;
+        b.abortAt=i+1;
+        assert(!sample(-EBUSY).live() && b.calls==i+1);
+        awake=true; b.abortAt=count;
+        const auto before=b.values[i];
+        b.values[i]=255;
+        assert(sample().state==R::Invalid && b.calls==i+1);
+        b.values[i]=before^1;
+        assert(!sample().live());
+        b.values[i]=before;
+        for (unsigned j=0;j<2;++j) for (unsigned k=0;k<3;++k) {
+            b.page=j; b.mode=k; b.tamper=i;
+            assert(sample().state==R::Changed && b.calls==i+1);
+            b.core[BR_FEATURES/4]=768;
+            b.owner(j)=j; b.trigger();
+        }
+        b.tamper=count;
+    }
+    for (unsigned mv=2944;mv<=3024;++mv) {
+        for (unsigned k=6;k<10;k+=2) {
+            b.values[k]=b.values[31-k]=uint8_t(mv);
+            b.values[k+1]=b.values[30-k]=uint8_t(mv>>8);
+        }
+        r=sample();
+        assert(r.requested==mv && r.applied==mv);
+        assert(r.live()==(mv>=2960 && mv<=3008 && !(mv%8)));
+    }
+    b.trigger();
+    b.values[8]=b.values[23]=0x98;
+    assert(sample().state==R::Mismatch);
+    b.trigger();
+    constexpr unsigned gates[]={4,5,10,11};
+    for (unsigned i:gates) b.values[i]=b.values[31-i]=0;
+    assert(sample().state==R::Off);
+    b.trigger(); b.values[1]=0x47;
+    assert(sample().state==R::Identity && b.calls==2);
+    b.trigger(); b.values[3]=174;
+    assert(sample().state==R::Identity && b.calls==4);
+    b.trigger(); b.map(1)=0;
+    assert(sample().state==R::Channel && !b.calls);
+    b.trigger(); b.core[BR_APID_MAP/4+7]=0x10100;
+    assert(sample().state==R::Channel && !b.calls);
+    b.core[0]=0;
+    assert(sample().state==R::Layout && !b.calls);
+    bus=nullptr;
+}
 int main(int argc,char **argv) {
     if (argc==2) {
+        if (unsigned(atoi(argv[1]))>=36) {triggers(unsigned(atoi(argv[1]))-36);return 0;}
         Bus b;
         b.fail=unsigned(atoi(argv[1])); b.code=1; assert(b.fail<count);
         rejected(b.run(),S::Timeout); assert(b.calls==b.fail+1);
         rejected(b.run(),S::Busy); assert(!b.calls);
         nx_usb::ObserverGuard g; assert(!g.ready());
     } else {
-        basic(); faults(); bridge();
+        basic(); faults(); bridge(); triggers();
     }
 }

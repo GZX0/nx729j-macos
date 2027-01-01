@@ -400,6 +400,7 @@ class Retail(unittest.TestCase):
     def test_swapped_external_and_local_fixups(self):
         fix = self.overlay.get("/__fixups__")
         self.reject(fix, "L3F", fix.properties["L3F"].replace(b"periph-5c3-", b"periph-4c3-"))
+        self.reject(fix, "L9B", fix.properties["L9B"].replace(b"periph-1c9-", b"periph-1ce-"))
         self.reject(fix, "L16B", fix.properties["L16B"].replace(b"periph-1d0-", b"periph-1de-"))
         self.reject(self.base.get("/__symbols__"), "L16B", self.base.get("/__symbols__").properties["L15B"], True)
         self.reject(self.base.symbol("L16B").parent, "qcom,regulator-type", b"pmic4-ldo\0", True)
