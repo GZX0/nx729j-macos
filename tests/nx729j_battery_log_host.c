@@ -25,6 +25,13 @@ int nx_battery_text(char *out, size_t size) {
   ++samples;
   return snprintf(out, size, "%s", sample);
 }
+static volatile uint32_t native_hid_input_events[8] = {[5] = 17};
+static volatile uint32_t native_legacy_swapstat[16] = {[0] = 94, [6] = 80, [11] = 93};
+volatile uint32_t nx_touch_stats[8] = {[5] = 9, [6] = 4}, native_legacy_panel_off;
+volatile uint64_t native_gop_gpu_offers = 78, native_gop_gpu_completions = 77;
+volatile uint64_t native_gop_gpu_failures, nx_rotation_cpu_frames = 0x10000000aULL;
+static unsigned worker, reads;
+unsigned nx_host_worker_state(void) {++reads; return worker;}
 #include "BatteryLog.inc"
 
 enum {Blocks = 8192};
@@ -80,7 +87,8 @@ int main(void) {
       log_groups_read();
       record(0);
       snapshot();
-      assert(!samples && !nx_battery_prev_text(out, sizeof out));
+      assert(!samples && !reads && !nx_battery_prev_text(out, sizeof out));
+      assert(!nx_desk_prev_text(out, sizeof out));
     }
   }
   battery = 2;
@@ -89,6 +97,8 @@ int main(void) {
   sample = empty;
   record(0);
   sample = full;
+  worker = 2;
+  native_legacy_panel_off = 1;
   record(1);
   snapshot();
   const char expected[] =
@@ -97,12 +107,38 @@ int main(void) {
   assert(nx_battery_prev_text(out, sizeof expected) == (int)sizeof expected - 1 && !strcmp(out, expected));
   assert(nx_battery_prev_text(out, sizeof expected - 1) == -1 && !*out);
   assert(nx_battery_prev_text(NULL, 0) == -1);
+  const char desktop[] =
+    "seq=0 t=0 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=0\n"
+    "seq=1 t=2 off=1 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=2";
+  assert(reads == 2);
+  assert(nx_desk_prev_text(out, sizeof desktop) == (int)sizeof desktop - 1 && !strcmp(out, desktop));
+  assert(nx_desk_prev_text(out, sizeof desktop - 1) == -1 && !*out);
+  assert(nx_desk_prev_text(NULL, 0) == -1);
 
   // Old slot identity, invalid numeric data and text after the slot or row
   // must not be returned. A valid independent slot still survives.
   char *slot = (char *)boot_log_prev + PrevPrefix + LogSlotFirst * LogBlock;
   char *row = strstr(slot, "[adsp nxbat]");
   assert(row);
+  char *desk = strstr(slot, "[nx desk]");
+  assert(desk);
+  const char *valid_desk = strchr(desktop, '\n') + 1;
+  const char *broken[] = {"boot=0", "seq=0", " t=0", "off=0", "host=0", "host=0\n"};
+  for (unsigned i = 0; i < sizeof broken / sizeof broken[0]; ++i) {
+    char *p = strstr(desk, broken[i]);
+    assert(p);
+    p += strlen(broken[i]) - 1;
+    char saved = *p;
+    *p = '9';
+    assert(nx_desk_prev_text(out, sizeof out) > 0 && !strcmp(out, valid_desk));
+    assert(nx_battery_prev_text(out, sizeof out) > 0 && !strcmp(out, expected));
+    *p = saved;
+  }
+  char *swap = strstr(desk, "swap=94/");
+  assert(swap);
+  swap[5] = '0';
+  assert(nx_desk_prev_text(out, sizeof out) > 0 && !strcmp(out, valid_desk));
+  swap[5] = '9';
   const char *valid = strchr(expected, '\n') + 1;
   const char *bad[] = {"#slot 0", "boot=0", "seq=0", " t=0 ", "percent=-1", "details=0\n"};
   for (unsigned i = 0; i < sizeof bad / sizeof bad[0]; ++i) {
@@ -111,6 +147,7 @@ int main(void) {
     p += strlen(bad[i]) - 1;
     char saved = *p;
     *p = '9';
+    assert(nx_desk_prev_text(out, sizeof out) > 0 && !strcmp(out, valid_desk));
     assert(nx_battery_prev_text(out, sizeof out) > 0 && !strcmp(out, valid));
     *p = saved;
   }
@@ -131,7 +168,7 @@ int main(void) {
     sample = invalid[i];
     record(0);
     snapshot();
-    assert(!nx_battery_prev_text(out, sizeof out));
+    assert(!nx_battery_prev_text(out, sizeof out) && !nx_desk_prev_text(out, sizeof out));
   }
   sample = full;
   log_diag_on = 1;
@@ -151,7 +188,11 @@ int main(void) {
     assert(!!end == (i < 549));
     if (end) next = end + 1;
   }
-  assert(samples == frozen);
+  const unsigned read_count = reads;
+  n = nx_desk_prev_text(out, sizeof out);
+  assert(n > 0 && !strstr(out, "private") && !strstr(out, "boot=") && !strstr(out, "nxbat"));
+  assert(!strncmp(out, "seq=486 t=972 ", 14) && strstr(out, "\nseq=549 t=1098 ") && out[n-1] != '\n');
+  assert(samples == frozen && reads == read_count);
   free(boot_log_prev);
   free(medium);
   return 0;

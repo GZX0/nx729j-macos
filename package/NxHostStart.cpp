@@ -1998,6 +1998,14 @@ extern "C" int nx_host_audit_text(char *out,size_t n) {
         r.display?" display=":r.otg?" otg=":"",r.display?r.display:r.otg?r.otg:"");
 }
 
+// A lock-free sample for the existing two-second boot log only. Never
+// schedule work, take the worker lock or touch a live controller from it.
+extern "C" unsigned nx_host_worker_state(void) {
+    using namespace nx_usb::powered;
+    static_assert(Idle==0 && Queued==1 && Running==2 && Retryable==3 && Stopped==4 && Enumerated==5 && Retained==6);
+    return __atomic_load_n(&state,__ATOMIC_ACQUIRE);
+}
+
 extern "C" int nx_host_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;

@@ -790,12 +790,41 @@ static void prof_sort(uint64_t *v, size_t n) {
 }
 
 static uint32_t log_gpu_on, log_display_on;
+static int log_nxbat_on;
+extern volatile uint32_t nx_touch_stats[8] __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Keep the NX729J sampler separate from the tablet's [battery] counters.
 // This is a cached read even when ADSP never started or its channel failed.
 extern int nx_battery_text(char *, size_t) __attribute__((weak_import));
-static int log_nxbat_on;
 enum {NxBatRow = 256};
+// Independent low 32-bit snapshots. No USB/graphics locks, MMIO, polling,
+// coordinates or key contents. The host value is a shared worker state,
+// not proof of electrical attachment. A missing producer omits this row.
+extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
+extern volatile uint64_t native_gop_gpu_offers __attribute__((weak_import));
+extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import));
+extern volatile uint64_t native_gop_gpu_failures __attribute__((weak_import));
+extern volatile uint64_t nx_rotation_cpu_frames __attribute__((weak_import));
+extern unsigned nx_host_worker_state(void) __attribute__((weak_import));
+static const char nx_desk_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+    "[nx desk] boot=%016llx seq=%u t=%u off=%u swap=%u/%u waits=%u gpu=%u/%u cpu=%u fail=%u touch=%u/%u keys=%u host=%u";
+static size_t nx_desk_append(char *out, size_t at, size_t cap, uint32_t slot, unsigned now) {
+  if (!&native_legacy_panel_off || !&native_legacy_swapstat || !&native_gop_gpu_offers ||
+      !&native_gop_gpu_completions || !&native_gop_gpu_failures || !&nx_rotation_cpu_frames ||
+      !&nx_touch_stats || !&native_hid_input_events || !nx_host_worker_state) return at;
+  char row[NxBatRow];
+#define NX_DESK_COUNT(x) ((uint32_t)__atomic_load_n(&(x), __ATOMIC_RELAXED))
+  const int n = snprintf(row, sizeof row, nx_desk_fmt, (unsigned long long)boot_log_live->boot_id,
+                         slot, now, NX_DESK_COUNT(native_legacy_panel_off), NX_DESK_COUNT(native_legacy_swapstat[0]),
+                         NX_DESK_COUNT(native_legacy_swapstat[11]), NX_DESK_COUNT(native_legacy_swapstat[6]),
+                         NX_DESK_COUNT(native_gop_gpu_offers), NX_DESK_COUNT(native_gop_gpu_completions),
+                         NX_DESK_COUNT(nx_rotation_cpu_frames), NX_DESK_COUNT(native_gop_gpu_failures),
+                         NX_DESK_COUNT(nx_touch_stats[5]), NX_DESK_COUNT(nx_touch_stats[6]),
+                         NX_DESK_COUNT(native_hid_input_events[5]), nx_host_worker_state());
+#undef NX_DESK_COUNT
+  if (n <= 0 || (size_t)n >= sizeof row || at + (size_t)n + 1 >= cap) return at;
+  return put(out, at, cap, row, sizeof row);
+}
 static const char nx_bat_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
     "[adsp nxbat] boot=%016llx seq=%u t=%u st=%d err=%d qrtr=%d %s";
 static size_t nx_bat_append(char *out, size_t at, size_t cap, uint32_t slot, unsigned now) {
@@ -826,7 +855,6 @@ static const char *log_step_max_where = "";
 #define LOG_AT(step) do {const uint64_t t_ = log_ticks(); \
     if (t_ - log_where_began > log_step_max) {log_step_max = t_ - log_where_began; log_step_max_where = log_where;} \
     log_where = (step); log_where_began = t_;} while (0)
-extern volatile uint32_t nx_touch_stats[8] __attribute__((weak_import));
 static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   size_t at = 0;
   char head[128];
@@ -835,7 +863,9 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
   at = put(out, at, cap, head, sizeof head);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
   // Always the second line, before any variable-length diagnostics.
+  const size_t before_battery = at;
   at = nx_bat_append(out, at, cap, slot, now);
+  if (at > before_battery) at = nx_desk_append(out, at, cap, slot, now);
 #endif
   {
     uint64_t frequency, virtual_counter, second = 0;
@@ -3022,7 +3052,7 @@ static size_t log_groups_filter(char *text, size_t length) {
     size_t end = in; while (end < length && text[end] != '\n') ++end;
     const size_t line = end - in + (end < length ? 1 : 0);
     if (text[in] == '[') {
-      keep = !strncmp(text + in, "[panic]", 7) || (log_diag_on && !strncmp(text + in, "[diag]", 6)) ||
+      keep = (log_nxbat_on && !strncmp(text + in, "[nx desk]", 9)) || !strncmp(text + in, "[panic]", 7) || (log_diag_on && !strncmp(text + in, "[diag]", 6)) ||
              (log_group_on >> log_tag_group(text + in + 1)) & 1;
     } else if (text[in] == '#') keep = 1;
     if (keep) {if (out != in) memmove(text + out, text + in, line); out += line;}
@@ -3162,7 +3192,7 @@ static int nx_bat_field(const char **cursor, const char *key, int64_t lo, int64_
 
 // Slot tails can contain text from a previous trip around the ring. Check
 // the slot header, then only its immediate successor, never search the slot.
-static size_t nx_bat_row(const char *slot, const struct boot_log_header *h, uint32_t seq, const char **row) {
+static size_t nx_bat_row(const char *slot, const struct boot_log_header *h, uint32_t seq, const char **row, uint32_t *when) {
   const char *p = slot;
   int64_t t, percent, usb, details;
   if (!nx_bat_field(&p, "#slot ", seq, seq, NULL) || !nx_bat_field(&p, " t=", 0, h->uptime_s, &t) ||
@@ -3184,14 +3214,35 @@ static size_t nx_bat_row(const char *slot, const struct boot_log_header *h, uint
                   !nx_bat_field(&p, " uv=", 1, INT32_MAX, NULL) ||
                   !nx_bat_field(&p, " ua=", INT32_MIN + 1, INT32_MAX, NULL) ||
                   !nx_bat_field(&p, " decic=", INT32_MIN + 1, INT32_MAX, NULL))) return 0;
+  *when = (uint32_t)t;
+  return *p == '\n' && p - *row < NxBatRow ? (size_t)(p - *row) : 0;
+}
+
+// Only a third row adjacent to a validated second row is eligible. Retain
+// the sequence and timestamp but omit the boot identifier from the export.
+static size_t nx_desk_row(const char *bat, size_t len, const struct boot_log_header *h,
+                          uint32_t seq, uint32_t when, const char **row) {
+  const char *p = bat + len + 1;
+  char id[48];
+  const int n = snprintf(id, sizeof id, "[nx desk] boot=%016llx ", (unsigned long long)h->boot_id);
+  if (n <= 0 || (size_t)n >= sizeof id || memcmp(p, id, (size_t)n)) return 0;
+  p += n;
+  *row = p;
+  if (!nx_bat_field(&p, "seq=", seq, seq, NULL) || !nx_bat_field(&p, " t=", when, when, NULL) ||
+      !nx_bat_field(&p, " off=", 0, 1, NULL) ||
+      !nx_bat_field(&p, " swap=", 0, UINT32_MAX, NULL) || !nx_bat_field(&p, "/", 0, UINT32_MAX, NULL) ||
+      !nx_bat_field(&p, " waits=", 0, UINT32_MAX, NULL) ||
+      !nx_bat_field(&p, " gpu=", 0, UINT32_MAX, NULL) || !nx_bat_field(&p, "/", 0, UINT32_MAX, NULL) ||
+      !nx_bat_field(&p, " cpu=", 0, UINT32_MAX, NULL) || !nx_bat_field(&p, " fail=", 0, UINT32_MAX, NULL) ||
+      !nx_bat_field(&p, " touch=", 0, UINT32_MAX, NULL) || !nx_bat_field(&p, "/", 0, UINT32_MAX, NULL) ||
+      !nx_bat_field(&p, " keys=", 0, UINT32_MAX, NULL) || !nx_bat_field(&p, " host=", 0, 6, NULL)) return 0;
   return *p == '\n' && p - *row < NxBatRow ? (size_t)(p - *row) : 0;
 }
 
 // Read only the immutable copy already published by writer(). No hardware,
 // raw log, free-form tag, message ring or file data passes to the caller.
 // Returns bytes excluding NUL, 0 for no matching run, -1 for a short buffer.
-int nx_battery_prev_text(char *out, size_t bytes);
-int nx_battery_prev_text(char *out, size_t bytes) {
+static int nx_prev_rows(char *out, size_t bytes, int desktop) {
   _Static_assert(PrevSlots * NxBatRow <= 16384, "nxprevbat output budget");
   if (!out || !bytes) return -1;
   out[0] = 0;
@@ -3219,7 +3270,9 @@ int nx_battery_prev_text(char *out, size_t bytes) {
     if (p->extent[i + 1][0] != LogSlotFirst + (seq % h->slot_count) * LogSlotBlocks ||
         p->extent[i + 1][1] != LogSlotBlocks) {out[0] = 0; return 0;}
     const char *row = NULL;
-    const size_t len = nx_bat_row(slot, h, seq, &row);
+    uint32_t when = 0;
+    size_t len = nx_bat_row(slot, h, seq, &row, &when);
+    if (len && desktop) len = nx_desk_row(row, len, h, seq, when, &row);
     if (!len) continue;
     if (used + !!used + len >= bytes) {out[0] = 0; return -1;}
     if (used) out[used++] = '\n';
@@ -3229,6 +3282,10 @@ int nx_battery_prev_text(char *out, size_t bytes) {
   out[used] = 0;
   return (int)used;
 }
+int nx_battery_prev_text(char *out, size_t bytes);
+int nx_battery_prev_text(char *out, size_t bytes) {return nx_prev_rows(out, bytes, 0);}
+int nx_desk_prev_text(char *out, size_t bytes);
+int nx_desk_prev_text(char *out, size_t bytes) {return nx_prev_rows(out, bytes, 1);}
 #endif
 static uint64_t prev_first_lba;
 static int prev_read(uint64_t rel, uint32_t n, void *dst) {return native_ufs_part_read(0, prev_first_lba + rel, n, dst);}

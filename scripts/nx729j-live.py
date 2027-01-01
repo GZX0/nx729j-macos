@@ -80,6 +80,7 @@ HARDWARE_QUERIES = {
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
     "epss": "/usr/sbin/sysctl -n kern.nxepss",
+    "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
     # The only device-tree records returned by this command are counts
     # below our own provider. Bracket the registry walk with kernel counters.
     "usb-hid": r"""/bin/sh -c '
@@ -1214,6 +1215,54 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+def _prev_desktop(data):
+    """Summarize validated slot positions without exposing the kernel log."""
+    message = "Unexpected previous desktop counters. Raw output withheld."
+    if not data or len(data) > 16384:
+        raise ValueError(message)
+    rows = data.removesuffix(b"\n").split(b"\n")
+    if not 1 <= len(rows) <= 64:
+        raise ValueError(message)
+
+    fmt = re.compile(
+        rb"seq=(\d{1,10}) t=(\d{1,10}) off=([01]) swap=(\d{1,10})/(\d{1,10}) waits=(\d{1,10}) "
+        rb"gpu=(\d{1,10})/(\d{1,10}) cpu=(\d{1,10}) fail=(\d{1,10}) "
+        rb"touch=(\d{1,10})/(\d{1,10}) keys=(\d{1,10}) host=([0-6])")
+    samples = []
+    for line in rows:
+        m = fmt.fullmatch(line)
+        if not m:
+            raise ValueError(message)
+        v = tuple(map(int, m.groups()))
+        if any(i > 0xffffffff or str(i).encode() != field for i, field in zip(v, m.groups())):
+            raise ValueError(message)
+        if samples and (v[0] <= samples[-1][0] or v[0]-samples[0][0] >= 64 or v[1] < samples[-1][1]):
+            raise ValueError(message)
+        samples.append(v)
+
+    first, last = samples[0], samples[-1]
+    host = ("idle", "queued", "running", "retryable", "stopped", "enumerated", "retained")
+    states = list(dict.fromkeys(host[s[-1]] for s in samples))
+    missing = last[0]-first[0]+1-len(samples)
+    # No interpolation across invalid slots, sleep or a counter rollover.
+    # Report inactivity only as an observation. A still picture is valid.
+    active = paused = intervals = 0
+    for a, b in zip(samples, samples[1:]):
+        if (b[0] != a[0]+1 or b[1] <= a[1] or b[1]-a[1] > 4 or a[2] or b[2] or
+                any(x > y for x, y in zip(a[3:-1], b[3:-1]))):
+            continue
+        intervals += 1
+        if b[11] > a[11] or b[12] > a[12]:
+            active += 1
+            paused += int(b[4] == a[4])
+    return (f"previous slots={len(samples)} seq={first[0]}..{last[0]} seconds={first[1]}..{last[1]} "
+            f"missing={missing} worker_seen={','.join(states)}\n"
+            f"last panel_off={last[2]} validated={last[3]} retired={last[4]} waits={last[5]} "
+            f"offers={last[6]} gpu={last[7]} cpu={last[8]} gpu_failed={last[9]} "
+            f"contacts={last[10]} sent={last[11]} keys={last[12]} worker={host[last[13]]}\n"
+            f"awake_intervals={intervals} input_intervals={active} input_without_retire={paused}")
+
+
 def _epss_report(data):
     """Only the kernel's last EPSS request and LMh samples, never a speed test."""
     message = "Unexpected EPSS snapshot. Raw output withheld."
@@ -1717,6 +1766,8 @@ def hardware_report(data, mode):
         return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "previous-desktop":
+        return _prev_desktop(data)
     if mode == "epss":
         return _epss_report(data)
     if mode == "usb-hid":

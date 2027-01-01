@@ -1758,6 +1758,44 @@ class HardwareReports(unittest.TestCase):
                 live["hardware_report"](row, "adsp")
 
 
+class PreviousDesktop(unittest.TestCase):
+    first = b"seq=8 t=16 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=0"
+    second = b"seq=9 t=18 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=11/6 keys=17 host=2"
+    last = b"seq=10 t=20 off=0 swap=98/98 waits=82 gpu=80/80 cpu=11 fail=0 touch=11/6 keys=20 host=5"
+
+    def parse(self, *rows):
+        return live["hardware_report"](b"\n".join(rows), "previous-desktop")
+
+    def test_numeric_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = b"\n".join((self.first, self.second, self.last)) + b"\n"
+            out = live["collect"](TARGET, hardware="previous-desktop")
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxprevdesk\n")
+            self.assertEqual(run.call_count, 1)
+        self.assertIn("slots=3 seq=8..10 seconds=16..20 missing=0 worker_seen=idle,running,enumerated", out)
+        self.assertIn("retired=98 waits=82 offers=80 gpu=80 cpu=11 gpu_failed=0 contacts=11 sent=6 keys=20", out)
+        self.assertIn("awake_intervals=2 input_intervals=2 input_without_retire=1", out)
+
+    def test_gaps_sleep_and_rollover(self):
+        self.assertIn("missing=1", self.parse(self.first, self.last))
+        for b in (self.last, self.second.replace(b"off=0", b"off=1"),
+                  self.second.replace(b"18", b"25"), self.second.replace(b"17", b"0")):
+            self.assertIn("awake_intervals=0 input_intervals=0", self.parse(self.first, b))
+        self.assertIn("awake_intervals=0", self.parse(self.first))
+        all_rows = [self.first.replace(b"seq=8 t=16", f"seq={i} t={2*i}".encode()) for i in range(65)]
+        self.assertIn("awake_intervals=63", self.parse(*all_rows[:64]))
+        with self.assertRaises(ValueError):
+            self.parse(*all_rows)
+
+    def test_rejects_corrupt_or_reused_slots(self):
+        for bad in (self.first, self.second.replace(b"seq=9", b"seq=72"), self.second.replace(b"t=18", b"t=15"),
+                    self.second.replace(b"t=18", b"t=018"), self.second.replace(b"host=2", b"host=7"),
+                    self.second.replace(b"keys=17", b"keys=4294967296"), self.second.replace(b"fail=0", b"fail=-1"),
+                    self.second + b"\x00PRIVATE", b"[panic] PRIVATE", self.second + b"\n\n", b"PRIVATE"*3000):
+            with self.assertRaisesRegex(ValueError, r"^Unexpected previous desktop counters\. Raw output withheld\.$"):
+                self.parse(self.first, bad)
+
+
 class EpssReports(unittest.TestCase):
     # Same layout as nx729j_tsens_host.cpp. A feedback value can differ
     # from every requested level, including after a change of voter.

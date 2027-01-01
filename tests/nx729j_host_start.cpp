@@ -18,6 +18,7 @@ static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
+extern "C" unsigned nx_host_worker_state(void);
 extern "C" int nx_host_rearm(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
@@ -680,6 +681,7 @@ static void setup() {
 static void queue() {
     reenter=true;
     assert(nx_host_submit(generation)==0 && reports("host=running"));
+    assert(nx_host_worker_state()==1);
     assert(pending && nx_host_submit(generation)==-EBUSY && created==released);
     assert(nx_host_rearm(generation)==-EBUSY);
 }
@@ -1675,6 +1677,7 @@ int main(int argc,char **argv) {
     assert(argc==2);
     setup();
     assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
+    assert(nx_host_worker_state()==0);
     assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
     assert(nx_native_submit(2)==-EINVAL && nx_native_submit(3)==-EAGAIN);
     assert(nxHostQueue(3,true,true,35)==-EINVAL && nxHostQueue(3,false,false,36)==-EINVAL);
@@ -1687,6 +1690,7 @@ int main(int argc,char **argv) {
     bootOk=false; assert(nx_host_submit(2)==-EINVAL); bootOk=true;
     assert(nx_host_submit(8)==-EAGAIN);
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
+    assert(nx_host_worker_state()==0);
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
     if (!strncmp(argv[1],"rp-",3)) {testReplug(argv[1]);return 0;}
