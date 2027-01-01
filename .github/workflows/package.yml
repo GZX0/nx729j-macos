@@ -210,6 +210,7 @@ jobs:
       - name: tools
         run: |
           brew install age dtc llvm lld cmake mtools ninja glslang shaderc spirv-tools bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          python3 -m pip install --disable-pip-version-check 'uefi_firmware==1.17'
           {
             echo "$HOME/.cargo/bin"
             echo "$(brew --prefix llvm)/bin"
