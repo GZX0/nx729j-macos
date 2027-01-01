@@ -88,7 +88,7 @@ public:
     }
     bool connect(const Port &p,bool write) {
         return port==&p && write==local && (!write || p.uart()) &&
-               wrap.open(p.wrapper(),8) && se.open(p.engine,p.hub()?0xe2c:0x2008,write);
+               wrap.open(p.wrapper(),8) && se.open(p.engine,p.hub()?0xe20:0x2008,write);
     }
     unsigned wrapper() const { return wrap.load(4); }
     bool read(unsigned reg,unsigned &out) const {

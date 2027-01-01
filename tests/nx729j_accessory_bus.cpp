@@ -87,6 +87,7 @@ struct Bus {
 
     bool read(unsigned off,unsigned &v) {
         if (!access()) return false;
+        assert(!id || (off!=0x64 && off!=0xe24 && off!=0xe28));
         switch (off) {
         case 0x68: v=0x312; break;
         case 0x64: case 0xe18: case 0xe1c: case 0x614: case 0x644:
@@ -255,6 +256,7 @@ static void exercise(unsigned id) {
     constexpr unsigned flip[]={0x64,0x258,0xe18,0xe1c,0x614,0x644,0x48,0x278,0x254,0x260,0x264,
                               0x284,0x288,0x40,0x610,0x640,0x800,0x804,0x80c,0x908,0x26c,0x270};
     for (auto reg:flip) {
+        if (id && reg==0x64) continue;
         Bus b(id); b.flip=reg;
         auto r=Probe<Bus>(b).run(lease); noData(r); assert(!b.writes && b.flips && !r.touched);
     }

@@ -97,7 +97,7 @@ struct Model {
     bool read(unsigned a,unsigned &v) {
         active();
         assert(connected && a<sizeof words && !(a&3u));
-        assert(!port.hub() || a<0xc00 || (a>=0xe18 && a<=0xe28));
+        assert(!port.hub() || (a!=0x64 && (a<0xc00 || a==0xe18 || a==0xe1c)));
         if (++reads==failRead) return false;
         if (a==0x780) {
             assert(local && sent==2 && received<2);
@@ -161,6 +161,7 @@ static void checks() {
         Model m(n);
         auto r=execute(m,n);
         assert(r.ok() && r.echoed==(n==loop?8u:0u));
+        assert(r.tx==16 && r.rx==(m.port.hub()?0u:16u));
         assert(!m.nonce && r.writes==m.writes && m.prepared && m.connected);
         assert(m.gccVotes==0x80000000u && r.taken==(m.port.bit|m.port.shared()));
         assert(m.changed==(n==loop) && r.hz==19200000 && m.off && r.version==0x300a0000);
@@ -202,13 +203,25 @@ static void checks() {
                 case 10:f.words[0xe18/4]=1;break;
                 case 11:f.words[0x258/4]=1;break;
                 case 12:f.words[0x804/4]=1;break;
-                case 13:f.words[0x64/4]=1;break;
+                case 13:f.words[(f.port.hub()?0x614:0x64)/4]=1;break;
             }
             auto b=execute(f,n);
             assert(!b.ok() && !f.changed && bool(f.nonce)==b.retained);
             if (i<4) assert(!b.changed);
         }
         printf("request %u: %u live checks, %u reads, %u writes faulted individually\n",n,m.step,m.reads,m.writes);
+    }
+    constexpr unsigned absent[]={0x64,0xe24,0xe28};
+    for (unsigned n=1;n<=count;++n) for (unsigned bad:absent) {
+        Model f(n);
+        f.words[bad/4]=UINT32_MAX;
+        const auto b=execute(f,n);
+        assert(b.ok()==f.port.hub() && b.retained==!b.ok());
+        if (!f.port.hub() && bad!=0x64) {
+            Model noDepth(n); noDepth.words[bad/4]=0;
+            const auto c=execute(noDepth,n);
+            assert(!c.ok() && !c.retained && c.error==R::Unsupported);
+        }
     }
     Model fractional(loop);
     fractional.root=0x2601;

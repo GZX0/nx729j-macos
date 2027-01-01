@@ -33,4 +33,6 @@
 3. 通过同一工具的 `left`、`right`、`hub4`、`hub5` 逐项检查。后续还须分别核实 L9B、复位、从设备地址和总线复用。
 4. `sh nx729j-qup.sh status` 只读缓存。成功要求 `qup=done step=11 err=0 retained=0`，回环还要求 `echo=8`。出现 `retained=1` 应停止该组验证，保留记录。工具不自动重试或重启。
 
-模拟覆盖五路设备和 UART 回环的 1479 个存活检查、373 次引擎读、62 次写的逐点失败，另测 76 次映射故障、不同 CLK_OFF 与 HWCG 组合、中断冲突和短读。运行 `python -m unittest tests.test_nx729j_qup tests.test_nx729j_armcpu_irq tests.test_nx729j_bt_session tests.test_nx729j_controls` 可复核。
+**I²C Master Hub 特例。** [Linux 的 Hub 描述](https://github.com/gregkh/linux/blob/v6.18.66/drivers/i2c/busses/i2c-qcom-geni.c#L906-L948)明确禁用 DMA 并对缺少 HW_PARAM_0 的控制器使用[固定 16 个发送字](https://github.com/gregkh/linux/blob/v6.18.66/drivers/i2c/busses/i2c-qcom-geni.c#L1089-L1099)。Hub 3、4、5 的映射现在止于 0xe1f，不读取 IF_DISABLE 和 FIFO 容量寄存器。报告中的 `tx=16 rx=0` 表示固定发送深度、未查询接收深度。每次读取最多占一个接收字。SE8、UART14 仍要求真实的收发深度、字宽与 FIFO 可用。保留全部控制器的协议、DMA 选择、IRQ 和队列空闲检查。
+
+模拟覆盖五路设备和 UART 回环的 1425 个存活检查、355 次引擎读、62 次写的逐点失败，另测 76 次映射故障、不同 CLK_OFF 与 HWCG 组合、中断冲突和短读。运行 `python -m unittest tests.test_nx729j_qup tests.test_nx729j_armcpu_irq tests.test_nx729j_bt_session tests.test_nx729j_controls` 可复核。

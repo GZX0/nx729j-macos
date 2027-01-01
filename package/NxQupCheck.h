@@ -57,34 +57,40 @@ template <class IO> class Check {
         if (version<0x20050000 || version>=0x40000000) return fail(R::Unsupported);
         r.version=version;
         r.step=R::Engine;
-        // The I2C hub engines are RTL, not GPI DMA clients. Do not
-        // read private DMA control registers there.
-        constexpr unsigned fields[]={Rev,Disable,P0,P1,Status,MIrq,SIrq,TxCount,RxCount,
-                                     Dma,Gsi,Irq,MEnable,SEnable,
-                                     0xc40,0xc48,0xd40,0xd48,0x2004};
-        constexpr unsigned total=sizeof fields/sizeof *fields;
-        const unsigned n=p.hub()?14:total;
-        unsigned data[total]{};
+        // SM8550 I2C master hub is FIFO only. The Linux master-hub
+        // descriptor supplies TX=16 because HW_PARAM_0 is absent.
+        // Do not infer a receive depth, consult IF_DISABLE or read
+        // private DMA/geometry registers on these RTL engines.
+        enum Index : unsigned { Firmware, State, Master, Slave, Out, In, Mode, Event, Global,
+                                MMask, SMask, HubEnd, TxGeometry=HubEnd, RxGeometry,
+                                Interface, TxDma, TxDmaIrq, RxDma, RxDmaIrq, Gpi, End };
+        constexpr unsigned fields[]={Rev,Status,MIrq,SIrq,TxCount,RxCount,Dma,Gsi,Irq,MEnable,SEnable,
+                                     P0,P1,Disable,0xc40,0xc48,0xd40,0xd48,0x2004};
+        static_assert(sizeof fields/sizeof *fields==End);
+        const unsigned n=p.hub()?HubEnd:End;
+        unsigned data[End]{};
         for (unsigned i=0;i<n;++i) if (!read(fields[i],data[i])) return false;
         io.fence();
         for (unsigned i=n;i;--i) if (!is(fields[i-1],data[i-1])) return fail(R::Unstable);
         if (!owner.holds() || io.wrapper()!=version || !owner.holds()) return fail(R::Unstable);
-        r.protocol=(data[0]>>8)&255;
-        r.revision=data[0]&255;
+        r.protocol=(data[Firmware]>>8)&255;
+        r.revision=data[Firmware]&255;
         const unsigned mask=version<0x300a0000?63:255;
-        r.tx=(data[2]>>16)&mask;
-        r.rx=(data[3]>>16)&mask;
-        r.activity=(data[4]&(M|S)) | (data[5]?2:0) | (data[6]?4:0) |
-                   (data[7]?8:0) | (data[8]?16:0);
-        r.dma=(data[9]?1:0)|(data[10]?2:0)|(data[14]||data[16]?4:0)|
-              (data[15]||data[17]?8:0)|(data[18]&1?16:0);
-        r.irq=(data[11]?1:0)|(data[12]?2:0)|(data[13]?4:0);
+        r.tx=p.hub()?16u:(data[TxGeometry]>>16)&mask;
+        r.rx=p.hub()?0u:(data[RxGeometry]>>16)&mask;
+        r.activity=(data[State]&(M|S)) | (data[Master]?2:0) | (data[Slave]?4:0) |
+                   (data[Out]?8:0) | (data[In]?16:0);
+        r.dma=(data[Mode]?1:0)|(data[Event]?2:0)|(data[TxDma]||data[RxDma]?4:0)|
+              (data[TxDmaIrq]||data[RxDmaIrq]?8:0)|(data[Gpi]&1?16:0);
+        r.irq=(data[Global]?1:0)|(data[MMask]?2:0)|(data[SMask]?4:0);
         if (r.activity) return fail(R::Active);
         if (r.dma) return fail(R::Dma);
         if (r.irq) return fail(R::Busy);
         clean=true;
-        if (r.protocol!=(p.uart()?2u:3u) || (data[1]&1) || ((data[2]>>24)&63)!=32 ||
-            ((data[3]>>24)&63)!=32 || r.tx<2 || r.rx<(p.uart()?8u:2u)) return fail(R::Unsupported);
+        if (r.protocol!=(p.uart()?2u:3u)) return fail(R::Unsupported);
+        if (!p.hub() && ((data[Interface]&1) || ((data[TxGeometry]>>24)&63)!=32 ||
+            ((data[RxGeometry]>>24)&63)!=32 || r.tx<2 || r.rx<(p.uart()?8u:2u)))
+            return fail(R::Unsupported);
         return true;
     }
     bool idle() {

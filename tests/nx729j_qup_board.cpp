@@ -64,7 +64,7 @@ struct IODeviceMemory {
             assert(g!=80 && g!=82 && size==(g==81?8u:4u));
             for (unsigned i=0;i<p.count;++i) if (g==p.gpio(i)) ptr=pins[i];
         } else if (base==p.engine) {
-            assert(size==(p.hub()?0xe2c:0x2008) && irqId==p.id && !(gccWords[p.halt/4]>>31));
+            assert(size==(p.hub()?0xe20:0x2008) && irqId==p.id && !(gccWords[p.halt/4]>>31));
             ptr=seWords;
         } else if (base==p.wrapper()) {
             assert(size==8 && irqId==p.id && !(gccWords[p.halt/4]>>31));
@@ -116,7 +116,8 @@ static void boot() {
     gccWords[p.vote()/4]=0x80000000u;
     wrapperWords[1]=0x300a0000;
     seWords[0x68/4]=p.uart()?0x247:0x328;
-    seWords[0xe24/4]=seWords[0xe28/4]=0x20100000;
+    seWords[0xe24/4]=seWords[0xe28/4]=p.hub()?0:0x20100000;
+    if (p.hub()) seWords[0x64/4]=UINT32_MAX;
 }
 int main() {
     char out[512];
@@ -143,6 +144,7 @@ int main() {
         assert(nx_qup_snapshot(out,sizeof out)>0 && strstr(out,"qup=running") && !opened);
         dispatch();
         assert(nx_qup_snapshot(out,sizeof out)>0 && strstr(out,"qup=done") && strstr(out,"retained=0"));
+        if (n>=3) assert(strstr(out," tx=16 rx=0 dma=00 "));
         assert(latest.ok() && !irqId && commands==4 && opened==selected->count+5 && releaseCount==opened);
         assert(nx_qup_submit(n)==-EALREADY && gccWords[selected->vote()/4]==0x80000000u);
         if (n==1) {
