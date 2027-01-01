@@ -107,7 +107,12 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     section("// PS5169 retimer on", "// QMP USB3/DP combo PHY")
     section("// The USB 3 path,", "}  // namespace")
     section("    gSuperSpeed = superSpeedInit();", "    stage(8);",
-            "    if (!grant.valid() || !qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n")
+            "    if (!grant.valid()) {stage(-7); return false;}\n"
+            "    if (grant.route.status & (1u << 22)) {\n"
+            "        if (!qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n"
+            "    } else {\n"
+            "        gSuperSpeed = false; // USB 2 HS-only dock, no QMP/SS writes.\n"
+            "    }\n")
     replace("    if (!gdsc(0x50018, 6)", "    if (!grant.valid() || !gdsc(0x50018, 6)")
     replace("    if (!clocksAndResets())", "    if (!grant.valid() || !clocksAndResets())")
     replace("    if (!repeater(true, false))", "    if (!grant.valid() || !repeater(true, false))")
@@ -206,7 +211,7 @@ bool qmpInit(const nx_qmp::Grant &grant) {
             '    const nx_qmp::Data data = gUcsi.partner == kUcsiPartnerDfp ? nx_qmp::Data::Device :\n'
             '        (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) ? nx_qmp::Data::Host : nx_qmp::Data::None;\n'
             '    if (data == nx_qmp::Data::None) return false;\n'
-            '    if (data == nx_qmp::Data::Host && (!(s & (1u << 22)) || power != 3 || (peer != 2 && peer != 4))) return false;\n'
+            '    if (data == nx_qmp::Data::Host && (power != 3 || (peer != 2 && peer != 4))) return false;\n'
             '    bool reverse = false;\n'
             '    if (!boardReverse(reverse)) return false;\n'
             '    g.route = {nx_qmp::Mode::Usb3, data, reverse, source, gen, gen, s};\n'
