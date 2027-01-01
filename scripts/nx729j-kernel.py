@@ -62,6 +62,8 @@ def stage(ctx, kernel, payload):
             b'nxdp_desk_check\0', b'nxdp_desktop\0', b'nxdp_session\0',
             b'_nx_desk_check_submit\0', b'_nx_desk_submit\0', b'_nx_desk_text\0',
             b'nxdp_stop\0', b'_nx_desk_stop_submit\0',
+            b'nxdp_hid_check\0', b'nxdp_hid_start\0', b'_nx_desktop_hid_begin\0',
+            b'_nx_dock_check_submit\0', b'_nx_dock_submit\0',
             b'_nx_desktop_begin\0', b'_nx_desktop_proof\0', b'_nx_desktop_portal\0',
             b'_nx_external_prepare\0', b'_nx_external_signal\0',
             b'nxpan_refresh\0', b'nxpan_refresh_info\0', b'_nx_pan_refresh_submit\0', b'_nx_pan_refresh_text\0',

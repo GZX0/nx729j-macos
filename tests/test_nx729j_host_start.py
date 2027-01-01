@@ -26,6 +26,8 @@ class HostStart(unittest.TestCase):
         # even when the written value is unchanged (e.g. a zero doorbell).
         self.assertEqual(source.count('*p=word;'), 1)
         source = source.replace('*p=word;', '*p=word; if (host) xhcWrite(pa,word);')
+        source = source.replace('bool permit(uint32_t id,unsigned ma,bool selfPowered) {',
+                                'bool permit(uint32_t id,unsigned ma,bool selfPowered) {checkBudget(id,ma,selfPowered);')
         # Run the new AUX worker through the same real aperture and ownership checks.
         # Only the MMIO side effects and return values belong to the sink model.
         self.assertEqual(source.count("if (auto *p=displayRegister(pa)) {"), 1)
@@ -96,6 +98,16 @@ class HostStart(unittest.TestCase):
                          "aux-desk-expired","aux-desk-lease","aux-desk-loss","aux-desk-proof",
                          "aux-desk-heat","aux-desk-pin","aux-desk-sink","aux-desk-no-latch",
                          "aux-desk-notify","aux-desk-reject",
+                         "aux-desk-dock-utmi","aux-desk-dock-utmi-xo-split-reverse-small",
+                         "aux-desk-dock-utmi-warm-mixed","aux-desk-dock-utmi-irq",
+                         "aux-desk-dock-deny","aux-desk-dock-warm-deny","aux-desk-dock-utmi-xo-live-deny",
+                         "aux-desk-dock-utmi-change","aux-desk-dock-utmi-lease","aux-desk-dock-utmi-stale",
+                         "aux-desk-dock-utmi-event","aux-desk-dock-utmi-contract","aux-desk-dock-utmi-expired",
+                         "aux-desk-dock-utmi-attach","aux-desk-dock-utmi-proof","aux-desk-dock-utmi-loss",
+                         "aux-desk-dock-utmi-reject","aux-desk-dock-utmi-no-latch","aux-desk-dock-utmi-notify",
+                         "aux-desk-dock-utmi-sink","aux-desk-dock-utmi-heat","aux-desk-dock-utmi-pin",
+                         "aux-desk-dock-utmi-context","aux-desk-dock-utmi-xowner","aux-desk-dock-utmi-xport",
+                         "aux-desk-dock-utmi-xid","aux-desk-dock-utmi-xlink","aux-desk-dock-utmi-xclock",
                          "aux-scan-split-utmi-warm-xo-reverse", "aux-scan-reverse-split-irq",
                          "aux-scan-no-clock", "aux-scan-conflict", "aux-scan-no-provider", "aux-scan-stale",
                          "aux-scan-missing", "aux-scan-handoff", "aux-scan-heat", "aux-scan-midheat",

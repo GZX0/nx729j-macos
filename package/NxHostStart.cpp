@@ -23,6 +23,7 @@
 #include "NxDpuMemory.h"
 #include "NxDpPresenter.h"
 extern "C" bool nx_desktop_begin(unsigned,unsigned);
+extern "C" bool nx_desktop_hid_begin(unsigned,unsigned);
 extern "C" bool nx_desktop_proof(unsigned);
 extern "C" void *nx_external_prepare();
 extern "C" bool nx_external_signal(void *);
@@ -89,6 +90,7 @@ struct DisplayResult {
     nx_dpu::Report plane{};
     bool desktop=false;
     nx_desk::Exit reason=nx_desk::None;
+    bool duplex=false;
 };
 DisplayResult displayHistory{};
 unsigned displayBusy;
@@ -108,7 +110,7 @@ struct DisplaySteps {
                notices==indications && next.sampled>link.sampled && next.sameAttachment(link));
     }
     void complete(bool pass,unsigned op,const Summary &p,const nx_dp_aux::Report &d) {
-        level=13;
+        level=15;
         if (!pass || op>10 || d.dirty || !d.restored || d.link.pending ||
             d.stage!=nx_dp_aux::Report::Complete || !d.writes ||
             d.sink.error || !d.sink.edid || !d.sink.modes) return;
@@ -165,10 +167,14 @@ class Machine final : public nx_dpu::Memory {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
     nx_dp_aux::Report auxReport{};
     nx_dpu::Report scanReport{};
     nx_desk::Exit session=nx_desk::None;
+    nx_dock::Service service{};
+    const nx_dock::Pulse *activePulse=nullptr;
+    nx_dp_switch::Target dockTarget{};
+    uint64_t displayVerified=0;
     void *client=nullptr;
     bool parked=false;
     bool monitoring=false;
@@ -176,7 +182,7 @@ class Machine final : public nx_dpu::Memory {
     nx_pipe::Failure pipeFault{};
     nx_pipe::Cold<Machine> coldPhy{*this,pipeFault};
     uint64_t hostSince=0, verified=0, vacant=0;
-    bool watching=false, cancelled=false;
+    bool watching=false, cancelled=false, lostUtmi=false;
     nx_hid_watch::Thermal thermal{};
     nx_hid_watch::Reason stopReason=nx_hid_watch::Cancel;
     nx_hid_watch::Reason temperature() {
@@ -228,8 +234,8 @@ class Machine final : public nx_dpu::Memory {
         if (mapped && super) mapped=pages[Combo].open(nx_pipe::base,0x4000,cold && !auditOnly);
         if (mapped && cold) mapped=pages[DispClock].open(0xaf08000,0x4000,false);
         if (mapped && auxOnly) {
-            // Even a live AUX request retains all USB, CC and SPMI data
-            // windows read-only. No modem or UFS mappings are needed.
+            // A dedicated AUX request retains read-only USB and CC data
+            // windows. Only the combined request also maps an HS host.
             mapped=pages[Combo].open(nx_dp_aux::qmp,0x4000,auxDrive) &&
                 pages[AuxSwitch].open(0xf158000,0x4000,auxDrive) &&
                 pages[DispClock].open(0xaf08000,0x4000,auxDrive) &&
@@ -247,6 +253,7 @@ class Machine final : public nx_dpu::Memory {
         if (invalid || !held(this) || now<since || (!watching && now-since>=1800) ||
             !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active()) ||
+            (duplex && !watching && nx_screen_hid_input(gen)!=pair) ||
             (watching ? !nx_hid_watch_live(gen) :
             (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
              auxOnly ? nx_aux_input(gen) : assigned ? nx_screen_hid_input(gen) :
@@ -471,7 +478,7 @@ public:
             v.port.generation!=gen) return false;
         if (super) return nx_pipe::port(v.alt,v.pan,v.port,now);
         if (dataOnly) return nx_display_usb::quietData(v.alt,v.pan,v.port,now);
-        if (assigned) return nx_display_usb::assigned(v.alt,v.pan,v.port,now,auxOnly);
+        if (assigned) return nx_display_usb::assigned(v.alt,v.pan,v.port,now,auxOnly && !duplex);
         if (screen) return auditOnly && nx_display_usb::port(v.alt,v.pan,v.port,now);
         if (sourcePort)
             return (auditOnly || hidTrial) && nx_otg::settled(v.port,now) && nx_otg::quiet(v.alt,v.pan);
@@ -510,6 +517,7 @@ public:
         auto *p=reg(pa);
         if (!p || !held(this) || !domain.ready()) return false;
         if (host) {
+            if (duplex && !utmiOwner()) return false;
             if (pa<core || pa>=core+xhci::aperture) return false;
             // Teardown may only clear RS on the owned controller when
             // the cable is gone. No fallback to a different connector.
@@ -543,7 +551,8 @@ public:
     bool phyHeld(uint64_t ticket) { return ticket==gen && domain.ready() && active(); }
     bool powerHeld(uint64_t ticket) { return ticket==gen && warm(); }
     bool hostHeld(dma::Window w,const dma::Config &c,dma::Reservation r) {
-        return host && (!report.displayClock.independent() || clocks()) && domain.owns(w,c,r);
+        return host && (duplex ? utmiOwner() : (!report.displayClock.independent() || clocks())) &&
+               domain.owns(w,c,r);
     }
     bool lockStream() { return domain.lockStream(); }
     void unlockStream() { domain.unlockStream(); }
@@ -578,7 +587,12 @@ public:
         if (!s.watching) {
             const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.assigned ? nx_hid_watch::Screen :
                             s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
-            if ((!count && s.sourcePort) || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
+            if (s.duplex) {
+                // Consume both grants only after an actual boot input
+                // was configured. An empty socket cannot start video.
+                if (!count || !s.service.available() || !s.client || !s.liveUtmi() ||
+                    !nx_desktop_hid_begin(s.gen,s.pair)) return -1;
+            } else if ((!count && s.sourcePort) || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
             s.watching=true;
         }
         const auto now=s.nowMs();
@@ -613,13 +627,14 @@ public:
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
-         auxOnly(display>=4),auxDrive((display>=5 && display<=7) || display==10 || display==12),
-         training(display==6 || display==7 || display==10 || display==12),
-         chart(display==7 || display==10 || display==12),scan(display>=9 && display<=12),
-         desktop(display==11 || display==12),outlets(allowOutlets),previous(prior) {}
+         auxOnly(display>=4),auxDrive((display>=5 && display<=7) || display==10 || display==12 || display==14),
+         training(display==6 || display==7 || display==10 || display==12 || display==14),
+         chart(display==7 || display==10 || display==12 || display==14),scan(display>=9 && display<=14),
+         desktop(display>=11 && display<=14),duplex(display==13 || display==14),
+         outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
-    // lanes. No writable USB aperture exists during either display pass.
+    // lanes. Neither standalone display pass maps writable USB registers.
     volatile uint32_t *displayRegister(unsigned pa) {
         if (!auxOnly || !mapped || (pa&3)) return nullptr;
         if (pa>=0x88e8000 && pa<0x88eb000) return pages[Combo].va+(pa-0x88e8000)/4;
@@ -631,10 +646,39 @@ public:
         if (pa==0xf10b000 || pa==0xf10b004) return pages[Pin].va+(pa-0xf108000)/4;
         return nullptr;
     }
+    // Exactly the inherited D+/D- path. This is never a fallback for a
+    // halted-core check in other display modes. Retain the xHC mapping,
+    // identity and running state, not just a cached role or clock vote.
+    bool sameUtmi() {
+        const auto gate=report.displayClock.choice;
+        if (!duplex || !auxDrive || !hidTrial || auditOnly || !host || parked ||
+            sourcePort || super || outlets || (gate!=3 && gate!=0x203) ||
+            !held(this) || !domain.ready() || domain.config().generation!=gen ||
+            op<32 || op>248 || (op&3) || !clocks()) return false;
+        auto *g=pages[Global].va,*q=pages[Scratch].va,*x=pages[Core].va;
+        return g && q && x && g[0x120/4]==0x33313130 && g[0x140/4]==0x4020400a &&
+               (g[0x110/4]&0x3800)==0x1000 && (g[0x118/4]&0x33)==1 &&
+               !(g[0x200/4]&0x80000140u) && q[0x808/4]==13 &&
+               !(q[0x810/4]&0x10100000u) && !(q[0x830/4]&0x1000000u) &&
+               (x[0]&255)==op;
+    }
+    bool utmiOwner() {
+        if (!lostUtmi && !sameUtmi()) lostUtmi=true;
+        return !lostUtmi;
+    }
+    bool liveUtmi() {
+        auto *x=pages[Core].va;
+        return utmiOwner() && x[op/4]==1 && !(x[op/4+1]&0x1f05);
+    }
+    bool usbOwner() {
+        if (duplex && host)
+            return watching && service.engaged && !service.finished && liveUtmi();
+        return !duplex || !parked;
+    }
     // Local ownership can survive loss of HPD only for isolation. A
     // sleeping device, a changed clock domain or a new owner forbids
     // further MMIO, including any attempt to restore old settings.
-    bool owned() {
+    bool localDisplay() {
         if (!held(this) || !auxOnly || !powered || !nx_ac_awake() || !nx_touch_supply_ready() ||
             (sheng_dp_is_active && sheng_dp_is_active())) return false;
         const auto now=nowMs();
@@ -645,20 +689,27 @@ public:
                (d[0xa4/4]&0x80000001u)==1 && (g[0x1000/4]&1)==unsigned(parked) &&
                (g[0x1008/4]&0x18000)==0x10000 && (pages[Power].va[0x1c/4]&0x18000)==0x10000;
     }
+    bool owned() {return localDisplay() && usbOwner();}
     bool current() {
         if (!owned() || !warm() || !connector.valid ||
             pin11()!=int((connector.misc>>1)&1)) return false;
         const auto at=nowMs();
-        if (at<verified) return false;
-        if (!verified || at-verified>=4) {
+        if (at<displayVerified) return false;
+        if (!displayVerified || at-displayVerified>=4) {
             if (scan && temperature()!=nx_hid_watch::Ok) return false;
-            if (!line() || (!parked && !halted(this)) || !owned()) return false;
-            verified=at;
+            if (!line() || (!parked && !(duplex && host) && !halted(this)) || !owned()) return false;
+            displayVerified=at;
         }
         return true;
     }
     bool dpuOwned() {
-        return scan && owned() && (pages[DispClock].va[0xc/4]&0x80000001u)==1;
+        // The output must retire the local INTF0 fetch even if the xHC
+        // identity is lost. Only the synchronous drain/finish callbacks
+        // can reach this exception. No further presentation, shared PHY
+        // or DPTX access is allowed with a lost USB lease.
+        const bool retiring=duplex && service.engaged && !service.finished && activePulse && activePulse->closing;
+        return scan && localDisplay() && (retiring || usbOwner()) &&
+               (pages[DispClock].va[0xc/4]&0x80000001u)==1;
     }
     volatile uint32_t *dpuRegister(unsigned off) {
         if (!nx_dpu::readable(off) || !dpuOwned()) return nullptr;
@@ -693,7 +744,7 @@ public:
     bool put(unsigned pa,unsigned value) {
         // Even during local teardown, never touch a shared combo after
         // losing the halted core or its inherited independent UTMI route.
-        if (!auxDrive || !owned() || (!parked && !halted(this))) return false;
+        if (!auxDrive || !owned() || (!parked && !(duplex && host) && !halted(this))) return false;
         // Dedicated board allowlist, in addition to the controller policy.
         switch (pa) {
             case 0xf15a000: case 0xf15b000: if (value!=1 && value!=0x201) return false; break;
@@ -715,7 +766,11 @@ public:
         return true;
     }
     int desktopLease() {
-        return desktop && watching && auxDrive && !invalid ? nx_hid_watch_live(gen) : 0;
+        if (!desktop || !watching || !auxDrive || invalid) return 0;
+        const auto rc=nx_hid_watch_live(gen);
+        // A cancellation racing a HID poll belongs to the next poll.
+        // Only a pulse that actually saw the stop may retire both owners.
+        return duplex && rc ? (cancelled?2:1) : rc;
     }
     bool desktopCheck() {
         return desktop && watching && auxDrive && current() && nx_desktop_proof(gen);
@@ -724,9 +779,11 @@ public:
     bool displayProbe() {
         report.step="dp-handoff";
         uint32_t reset=0;
-        if (!auditOnly || !assigned || !screen || sourcePort || hidTrial || super ||
+        if ((!auditOnly && !(duplex && hidTrial && auxDrive)) ||
+            !assigned || !screen || sourcePort || (hidTrial && !duplex) || super ||
             !readPhysical(0x139000,reset)) return false;
         parked=(reset&1)!=0;
+        if (duplex && parked) return false;
         // A core held in reset must never be dereferenced. A live core
         // needs the same clocks and device-side halt as a USB handoff.
         if (!parked) {
@@ -735,6 +792,8 @@ public:
             report.phy=state.stage; report.error=state.error; report.reg=unsigned(state.pa);
             report.last=state.value;
             if (state.error || state.stage!=hostphy::Clocks || state.touched || !halted(this)) return false;
+            if (duplex && ((state.display.choice!=3 && state.display.choice!=0x203) ||
+                (auxDrive && !state.display.agrees(auditHistory.displayClock)))) return false;
         }
         nx_host_path::Evidence e{};
         uint64_t stamp=0;
@@ -744,18 +803,47 @@ public:
             (e.port.events.indications==UINT32_MAX || e.pan.notices==UINT32_MAX)) return false;
         auto target=nx_dp_switch::Target::select(e.alt,e.pan,e.port,e.pending,stamp);
         if (e.alt.irq || e.alt.irqChain) {
-            if (!nx_display_usb::attention(e.alt,e.pan,e.port,stamp)) return false;
+            if (duplex || !nx_display_usb::attention(e.alt,e.pan,e.port,stamp)) return false;
             target.service=true;
         }
         if (target.generation!=gen || target.event!=report.link.event ||
             target.path!=(pin11()?nx_dp_switch::Path::Reverse:nx_dp_switch::Path::Normal)) return false;
+        if (duplex) {
+            report.step="dp-dock-check";
+            // The second pass is still passive here. Reject a changed
+            // display before even reserving a stream for the USB rings.
+            if (!displayIo(target,false) || auxReport.writes || scanReport.stores ||
+                (auxDrive && !displayHistory.result.before.same(auxReport.before))) return false;
+            dockTarget=target;
+            return true;
+        }
         report.step=desktop?(auxDrive?"dp-desktop":"dp-desk-check"):
             scan?(auxDrive?"dp-scan":"dp-inspect"):chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        return displayIo(target,auxDrive);
+    }
+    static bool dockVideo(void *owner,nx_dock::Pulse &pulse) {
+        auto &s=*static_cast<Machine *>(owner);
+        if (!s.duplex || !s.watching || !s.client || !s.liveUtmi() ||
+            !s.current() || s.desktopLease()!=1 || s.dockTarget.generation!=s.gen ||
+            s.dockTarget.service || s.auxReport.stage!=nx_dp_aux::Report::Qualified ||
+            !s.auxReport.before.same(displayHistory.result.before)) return false;
+        s.report.step="dp-dock";
+        s.activePulse=&pulse;
+        const bool ok=s.displayIo(s.dockTarget,true,&pulse);
+        s.activePulse=nullptr;
+        return ok;
+    }
+    __attribute__((noinline)) bool displayIo(const nx_dp_switch::Target &target,bool drive,
+                                            nx_dock::Pulse *input=nullptr) {
+        if ((drive && !auxDrive) || bool(input)!=(duplex && drive)) return false;
+        auxReport={};
+        scanReport={};
+        displayVerified=0;
         static nx_dpu::Storage scratch{};
-        const bool live=desktop && auxDrive;
+        const bool live=desktop && drive;
         nx_dpu::Plane<Machine> plane(*this,scratch,scanReport,live);
         if (scan && !plane.inspect(auxDrive ? &displayHistory.plane.info : nullptr)) return false;
-        if (live) {
+        if (live && !duplex) {
             if (!client || !current() || !nx_desktop_begin(gen,pair)) {
                 session=nx_desk::Supply;
                 return false;
@@ -769,17 +857,18 @@ public:
         nx_dp_aux::Probe<Machine> probe(*this,auxReport);
         nx_desk::Presenter<Machine> present(*this,plane,desktopPort,storage,gen,target.lanes,session);
         auto stream=present.stream();
+        stream.input=input;
         const auto &usb=report.displayClock;
-        const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
-                                chart?&fields:nullptr,usb.independent()?usb.choice:0,
-                                auxDrive && displaySteps.level?&displaySteps.sink:nullptr,
-                                scan && auxDrive ? &feed : nullptr,live ? &stream : nullptr);
+        const bool ok=probe.run(target,pair,!drive,displayHistory.result.before,storage,drive && training?&bank:nullptr,
+                                drive && chart?&fields:nullptr,usb.independent()?usb.choice:0,
+                                drive && displaySteps.level?&displaySteps.sink:nullptr,
+                                scan && drive ? &feed : nullptr,live ? &stream : nullptr);
         const bool clean=!live || present.close(scanReport);
         if (scanReport.retained) auxReport.dirty=true;
-        report.writes=auxReport.writes+scanReport.stores;
+        report.writes+=auxReport.writes+scanReport.stores;
         report.reg=auxReport.reg; report.last=auxReport.value;
         if (!ok || !clean || !line() || !owned() || (scan && (!dpuOwned() || scanReport.retained ||
-            (auxDrive && (scanReport.phase!=nx_dpu::Report::Done || !scanReport.released)))) ||
+            (drive && (scanReport.phase!=nx_dpu::Report::Done || !scanReport.released)))) ||
             (displaySteps.level && !displaySteps.before.same(auxReport.before))) {
             auxReport.sink.clearResult(); return false;
         }
@@ -800,7 +889,8 @@ public:
             // Loading IOMFB can sleep. Do it before any hardware mapping
             // and repeat all generation / supply checks after it returns.
             report.step="dp-client";
-            if (nx_aux_input(gen)!=pair || !(client=nx_external_prepare())) {
+            if (nx_aux_input(gen)!=pair || (duplex && nx_screen_hid_input(gen)!=pair) ||
+                !(client=nx_external_prepare())) {
                 session=nx_desk::Client;
                 return false;
             }
@@ -817,7 +907,7 @@ public:
             }
         }
         report.step="rails";
-        if (((auditOnly || super) && !active()) || !rails()) return false;
+        if (((auditOnly || super || duplex) && !active()) || !rails()) return false;
         powered=true;
         report.step="dock";
         if (!dock()) return false;
@@ -892,6 +982,10 @@ public:
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
                               super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
         if (hidTrial && !super) probe.onInput(heartbeat);
+        if (duplex) {
+            service.owner=this; service.display=dockVideo;
+            if (!probe.onDesktop(service)) return Stopped;
+        }
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
         const auto r=super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
@@ -919,6 +1013,10 @@ public:
             return Enumerated;
         }
         if (r.result!=xhci::Result::Hub || !r.config.number) return Stopped;
+        if (duplex && (!service.finished || !watching || !cancelled || !r.inputs || r.inputError ||
+            !r.config.selfPowered || session!=nx_desk::Stopped || auxReport.dirty ||
+            auxReport.stage!=nx_dp_aux::Report::Complete || !auxReport.restored ||
+            !scanReport.released || scanReport.retained)) return Stopped;
         if (super) {
             const auto rate=hidTrial?r.companionMbps:r.linkMbps;
             if ((rate!=5000 && rate!=10000) || rate>maxMbps || !pipeHeld()) return Stopped;
@@ -955,9 +1053,10 @@ public:
         thread_set_thread_name(current_thread(),"nx_host");
         __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
         auto &s=*static_cast<Machine *>(p);
-        const bool pass=s.auditOnly && s.inspect();
-        const unsigned done=s.auxReport.dirty ? unsigned(Retained) :
-                            s.auditOnly ? s.previous : s.finishCold(unsigned(s.run()));
+        const bool checked=s.auditOnly && s.inspect();
+        const unsigned result=s.auditOnly ? s.previous : s.finishCold(unsigned(s.run()));
+        const unsigned done=s.auxReport.dirty ? unsigned(Retained) : result;
+        const bool pass=checked || (s.duplex && !s.auditOnly && done==Enumerated);
         if (s.watching) nx_hid_watch_end(s.gen,s.desktop ? pass && s.session==nx_desk::Stopped :
                                        s.cancelled && s.report.halted && done==Enumerated,s.stopReason);
         if ((s.auditOnly && !s.auxReport.dirty) || done==Retryable) {
@@ -966,28 +1065,28 @@ public:
             for (auto &w:s.dpu) w.close();
         }
         while (!take()) IOSleep(1);
+        if (s.auxOnly) {
+            s.auxReport.generation=s.gen;
+            s.auxReport.input=s.pair;
+            displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass,s.scan,s.scanReport,
+                            s.desktop,s.session,s.duplex};
+            displayBusy=desktopBusy=0;
+            if (s.auxDrive) displaySteps.complete(pass,s.duplex?14:s.desktop?12:s.scan?10:s.chart?7:s.training?6:5,
+                                                 s.report,s.auxReport);
+        }
         if (s.auditOnly) {
             s.report.dedicated=pass && s.dataOnly;
             s.report.observed=pass && s.screen && !s.assigned && !s.dataOnly;
             s.report.checked=pass && s.assigned && !s.auxOnly;
-            if (s.auxOnly) {
-                s.auxReport.generation=s.gen;
-                s.auxReport.input=s.pair;
-                displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass,s.scan,s.scanReport,
-                                s.desktop,s.session};
-                displayBusy=desktopBusy=0;
-                if (s.auxDrive) displaySteps.complete(pass,s.desktop?12:s.scan?10:s.chart?7:s.training?6:5,s.report,s.auxReport);
-                if (s.auxReport.dirty) {
-                    history=s.report;
-                    history.step="dp-retained";
-                    history.writes=s.auxReport.writes+s.scanReport.stores;
-                }
-            }
             auditHistory=s.report;
             auditHistory.qualified=pass && s.super;
             auditPassed=pass && !s.screen && !s.super;
             auditing=0;
         } else history=s.report;
+        if (s.auxReport.dirty) {
+            history=s.report;
+            history.step="dp-retained";
+        }
         __atomic_store_n(&state,done,__ATOMIC_RELEASE);
         drop();
         thread_terminate(current_thread());
@@ -1034,7 +1133,8 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
 // Mode 8 is a separate cold USB-only PHY request, never a fallback.
 // 9 and 10 are the isolated private grid, 11 and 12 the external IOMFB.
-// The two preparations cannot satisfy one another.
+// 13/14 add a configured high speed HID path to the IOMFB. None
+// of the three preparations can qualify another display mode.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
@@ -1043,11 +1143,14 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (cold) display=3;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
-    const bool desktop=display==11 || display==12;
+    const bool duplex=display==13 || display==14;
+    const bool desktop=display==11 || display==12 || duplex;
     const bool scan=display==9 || display==10 || desktop;
-    const bool auxOnly=(display>=4 && display<=7) || scan,auxDrive=(display>=5 && display<=7) || display==10 || display==12;
+    const bool auxOnly=(display>=4 && display<=7) || scan,auxDrive=(display>=5 && display<=7) ||
+        display==10 || display==12 || display==14;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
-    if ((display>7 && !scan) || (dataOnly && !hid) || (auxOnly && (!audit || hid))) return -EINVAL;
+    if ((display>7 && !scan) || (dataOnly && !hid) || (auxOnly && !duplex && (!audit || hid)) ||
+        (duplex && (audit!=(display==13) || hid!=(display==14)))) return -EINVAL;
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
@@ -1058,7 +1161,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         auxOnly ? nx_aux_input(gen) : screen && hid ? nx_screen_hid_input(gen) :
         screen ? nx_screen_audit_input(gen) :
         audit ? nx_host_audit_input(gen) : hid ? nx_hid_input(gen) : nx_host_input(gen);
-    if (!token) return -EAGAIN;
+    if (!token || (duplex && nx_screen_hid_input(gen)!=token)) return -EAGAIN;
     uint32_t observed=0,word=0;
     if ((audit || hid || super) && (!nx_ucsi_connection(&observed,&word) || observed!=gen)) return -EAGAIN;
     nx_pipe::Signature pipe{};
@@ -1081,7 +1184,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         nx_host_path::Evidence e{};
         if (!nx_port_evidence(&e.alt,&e.pan,&e.port,&at) || e.port.generation!=gen ||
             !(dataOnly ? nx_display_usb::quietData(e.alt,e.pan,e.port,at) :
-                         nx_display_usb::assigned(e.alt,e.pan,e.port,at,auxOnly))) return -EAGAIN;
+                         nx_display_usb::assigned(e.alt,e.pan,e.port,at,auxOnly && !duplex))) return -EAGAIN;
         link=nx_display_usb::Link::from(e);
         indications=e.port.events.indications;
         if (!dataOnly) reverse=e.alt.orientation;
@@ -1108,7 +1211,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         drop();return -EALREADY;
     }
     if (auxDrive && (!displayHistory.ready || !auditHistory.display || scan!=displayHistory.scan ||
-        desktop!=displayHistory.desktop ||
+        desktop!=displayHistory.desktop || duplex!=displayHistory.duplex ||
+        (duplex && auditHistory.displayClock.choice!=3 && auditHistory.displayClock.choice!=0x203) ||
         (scan && displayHistory.plane.phase!=nx_dpu::Report::Idle) ||
         displayHistory.result.stage!=nx_dp_aux::Report::Qualified ||
         displayHistory.result.generation!=auditHistory.generation ||
@@ -1123,7 +1227,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         drop();
         return -EAGAIN;
     }
-    const bool qualified=super ? auditHistory.qualified && !auditHistory.display :
+    const bool qualified=duplex ? displayHistory.ready && displayHistory.duplex && auditHistory.display :
+                        super ? auditHistory.qualified && !auditHistory.display :
                         screen ? qualifiedDisplay && auditHistory.display :
                                   auditPassed && !auditHistory.display;
     if (hid && !audit && (!qualified || !auditHistory.generation || requested ||
@@ -1209,6 +1314,8 @@ extern "C" int nx_scan_check_submit(unsigned gen) {return nxHostQueue(gen,true,f
 extern "C" int nx_scan_submit(unsigned gen) {return nxHostQueue(gen,true,false,10);}
 extern "C" int nx_desk_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,11);}
 extern "C" int nx_desk_submit(unsigned gen) {return nxHostQueue(gen,true,false,12);}
+extern "C" int nx_dock_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,13);}
+extern "C" int nx_dock_submit(unsigned gen) {return nxHostQueue(gen,false,true,14);}
 extern "C" nx_desk::Portal *nx_desktop_portal() {return &nx_usb::powered::desktopPort;}
 extern "C" int nx_desk_text(char *out,size_t n) {
     using namespace nx_usb::powered;

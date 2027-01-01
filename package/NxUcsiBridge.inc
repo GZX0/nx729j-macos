@@ -833,6 +833,7 @@ static uint32_t nxScreenInputGeneration(uint32_t generation) {
     const auto &i=nxInputView;
     const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
     const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        (!aux || (!nxHidQueued && nxHidWatch.phase==nx_hid_watch::Off)) &&
         p.generation==generation && (independent ? nx_display_usb::quietData(nxAltReading,nxPanView,p,now) :
                                    trial ? nx_display_usb::assigned(nxAltReading,nxPanView,p,now,aux)
                                           : nx_display_usb::port(nxAltReading,nxPanView,p,now)) &&

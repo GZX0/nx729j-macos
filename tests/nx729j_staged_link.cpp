@@ -411,8 +411,9 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned scenario=0;scenario<102;++scenario) {
+    for (unsigned scenario=0;scenario<104;++scenario) {
         const bool desktop=scenario>=98;
+        const bool duplex=scenario>=102;
         const bool usbMux=scenario>=94 && !desktop;
         const bool pinClient=scenario>=90 && !usbMux;
         const bool paired=scenario>=76 && !pinClient;
@@ -553,7 +554,7 @@ static void registerConnector() {
             uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
             if (pinClient) dp[20]=67;
             if (scenario>=92 && (!desktop || (scenario&1))) {dp[14]=3;dp[20]=68;}
-            if (desktop && scenario>=100) dp[20]|=128;
+            if (desktop && scenario>=100 && !duplex) dp[20]|=128;
             ++tick; send(dp,sizeof dp); send(response,sizeof response);
             const auto eventTime=tick;
             assert(nxPanView.notices==1 && nxPanView.confirmed==1 && nxAltReading.received==tick);
@@ -679,7 +680,12 @@ static void registerConnector() {
             if (desktop) {
                 assert(!nx_desktop_proof(4) && !nx_desktop_begin(4,2) && !nx_desktop_begin(3,1));
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::Desktop));
-                assert(nx_desktop_begin(4,1) && !nx_desktop_begin(4,1));
+                assert(!nx_hid_watch_begin(4,1,nx_hid_watch::DesktopHid));
+                assert(!nx_desktop_hid_begin(3,1) && !nx_desktop_hid_begin(4,2));
+                if (nxAltReading.irq) assert(!nx_desktop_hid_begin(4,1));
+                assert(duplex ? nx_desktop_hid_begin(4,1) : nx_desktop_begin(4,1));
+                assert(nxHidWatch.mode==(duplex?nx_hid_watch::DesktopHid:nx_hid_watch::Desktop));
+                assert(!nx_desktop_begin(4,1) && !nx_desktop_hid_begin(4,1));
                 assert(nx_desk_stop_submit(2)==-EINVAL && nx_desk_stop_submit(3)==-EALREADY);
                 assert(nx_hid_watch_submit(0)==-EBUSY && nx_hid_watch_live(4)==1);
                 assert(!nx_desktop_proof(3) && nx_hid_watch_submit(4)==-EBUSY);
@@ -754,7 +760,7 @@ static void registerConnector() {
                 }
             }
             assert(tick-start>700000);
-            if (desktop && scenario==101) {
+            if (desktop && (scenario==101 || scenario==103)) {
                 assert(!nx_desk_stop_submit(4) && nx_desk_stop_submit(4)==-EALREADY && nx_hid_watch_live(4)==2);
                 nx_hid_watch_end(4,true,nx_hid_watch::Cancel);
                 assert(nxHidWatch.phase==nx_hid_watch::Closed && nxHidWatch.reason==nx_hid_watch::Cancel);

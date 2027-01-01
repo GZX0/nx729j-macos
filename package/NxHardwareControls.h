@@ -623,9 +623,15 @@ static inline __attribute__((always_inline)) int nx_desk_request SYSCTL_HANDLER_
   if (req->newptr && req->newlen!=sizeof value) return EINVAL;
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
-  if ((arg2!=0 && arg2!=1) || value<2+arg2) return EINVAL;
-  if (!nx_aux_text || !nx_rbr_text || !nx_chart_text || !nx_scan_text || !nx_desk_text || !nx_desk_stop_submit || !nx_hid_watch_text ||
-      !nx_desk_check_submit || !nx_desk_submit) return ENOTSUP;
+  if (arg2<0 || arg2>3 || value<2+(arg2&1)) return EINVAL;
+  if (!nx_aux_text || !nx_rbr_text || !nx_chart_text || !nx_scan_text || !nx_desk_text ||
+      !nx_desk_stop_submit || !nx_hid_watch_text) return ENOTSUP;
+  if (arg2>=2) {
+    if (!nx_dock_check_submit || !nx_dock_submit || !nx_host_text || !nx_hid_diag_text) return ENOTSUP;
+    const int rc=arg2==3 ? nx_dock_submit((unsigned)value) : nx_dock_check_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
+  if (!nx_desk_check_submit || !nx_desk_submit) return ENOTSUP;
   const int rc=arg2 ? nx_desk_submit((unsigned)value) : nx_desk_check_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
@@ -636,6 +642,14 @@ static int nx_desk_check_action SYSCTL_HANDLER_ARGS {
 static int nx_desk_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_desk_request(oidp,arg1,1,req);
+}
+static int nx_dock_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_desk_request(oidp,arg1,2,req);
+}
+static int nx_dock_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_desk_request(oidp,arg1,3,req);
 }
 static int nx_desk_stop_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1,arg2)
@@ -654,6 +668,12 @@ static const char d_nx_desk_check[] BDE_DC = "NX729J inspect idle DPU and DP0 fo
 static const char d_nx_desk[] BDE_DC = "NX729J one monitored external IOMFB over an assigned DP0 SST link";
 static const char d_nx_session[] BDE_DC = "NX729J external frame, latch and link counters without display contents";
 static const char d_nx_desk_stop[] BDE_DC = "NX729J stop the active external IOMFB generation";
+static const char d_nx_dock_check[] BDE_DC = "NX729J inspect DP0 and independent USB2 for a powered display hub";
+static const char d_nx_dock[] BDE_DC = "NX729J one monitored DP0 desktop with USB2 hub keyboard and mouse";
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_hid_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2,
+            nx_dock_check_action, "I", d_nx_dock_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_hid_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,
+            nx_dock_action, "I", d_nx_dock);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_desk_stop_action, "I", d_nx_desk_stop);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_desk_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

@@ -4,6 +4,7 @@
 // checkerboard. A separate board-owned feed can supply real pixels.
 #pragma once
 #include "NxDpTx.h"
+#include "NxDeskInput.h"
 namespace nx_dp_aux {
 namespace chart {
 constexpr unsigned pixel=rbr::gc+0x818c, branch=rbr::gc+0x8050;
@@ -84,6 +85,7 @@ struct Stream {
     int (*next)(void *)=nullptr; // 0 failure, 1 continue, 2 orderly stop
     bool (*validated)(void *)=nullptr;
     Scratch *scratch=nullptr;
+    nx_dock::Pulse *input=nullptr;
     bool valid() const {return context && open && next && validated && scratch;}
 };
 template<class Port>
@@ -219,6 +221,7 @@ class Pattern {
                 previous=r.frames;
             }
             if (cycle==200 && !receiver()) return false;
+            if (stream->input && stream->input->tick()<0) return false;
             const int rc=stream->next(stream->context);
             if (rc!=1) return rc==2;
         }
@@ -245,6 +248,7 @@ class Pattern {
         unsigned last=0;
         for (unsigned i=1;i<=120;++i) {
             p.delayUs(10000);
+            if (stream && stream->input && stream->input->tick()!=1) return false;
             if (!current() || !p.get(lnk+0x40,r.ready) || !(r.ready&1) || !collect(false)) return false;
             if (input && !input->tick(input->context,i)) return false;
             r.ticks=i;
@@ -280,6 +284,7 @@ class Pattern {
     }
     bool stop() {
         using namespace chart;
+        if (stream && stream->input) stream->input->closing=true;
         // Let the last flip cross an INTF0 vblank before SEND_IDLE. Once
         // the link is idle a pending CTL latch need not clear any more.
         const bool drained=!engaged || !input->drain || input->drain(input->context);

@@ -59,8 +59,9 @@ static void scanSync() {
     assert(wired && cleanTo==scanModel->mem && scanModel->dpuClean(cleanTo));
     cleanTo=0;
 }
+static bool testXhcSimultaneous;
 static unsigned testMap(unsigned slot,const uint64_t *pages,unsigned count) {
-    assert(wired && !M::locked && !M::writes);
+    assert(wired && !M::locked && M::writes==(testXhcSimultaneous?16u:0u));
     return scanModel->dpuMap(slot,pages,count);
 }
 static auto native_ufs_dpu_map=&testMap;

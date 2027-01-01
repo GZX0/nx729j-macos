@@ -7,6 +7,8 @@
 # test-scanout uses a separate two-sample grant and private DPU memory.
 # start-desktop must receive a latched compositor image and advancing
 # hardware and gate counters. stop-desktop cancels only that generation.
+# start-dock additionally requires a powered HS hub with boot input,
+# an already isolated PIPE and two real supply renewals under mode 7.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
@@ -19,7 +21,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -27,17 +29,19 @@ case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
 scan=0
 desktop=0
+duplex=0
 refresh=0
 pin_d=0
 case "$1" in
     test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
-    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d)
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d|check-dock-pin-d|start-dock-pin-d)
         pin_d=1; set -- "${1%-pin-d}" ;;
 esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
     stop-desktop) desktop=2 ;;
+    check-dock|start-dock) aux=$1; scan=1; desktop=1; duplex=1; independent=0; preflight=nxdp_hid_check; start=nxdp_hid_start ;;
     check-desktop|start-desktop) aux=$1; scan=1; desktop=1; independent=0; preflight=nxdp_desk_check; start=nxdp_desktop ;;
     check-scanout|test-scanout) aux=$1; scan=1; independent=0; preflight=nxdp_scan_check; start=nxdp_scan ;;
     test-pattern) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_pattern ;;
@@ -68,7 +72,7 @@ esac
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh ||
     stop 'Need both trusted scripts in the same root-owned directory.'
 
-if [ "$keep" = 1 ]; then
+if [ "$keep" = 1 ] || [ "$duplex" = 1 ]; then
     [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
         stop 'Need the trusted HID renewal helper.'
     . ./nx729j-hid-watch.inc
@@ -101,7 +105,7 @@ signal() {
             $4!~/^age_ms=[0-9]+$/ || substr($4,8)+0>=27000 ||
             $5!~/^orientation=(normal|reverse)$/ || $6!="svid=ff01" ||
             $7!=(split_lanes?"mux=3":"mux=2") || $8!=(split_lanes?"pin=4":"pin=3") || $9!="hpd=1" ||
-            ($10!="irq_event=0" && (service=="0" || $10!="irq_event=1")) ||
+            ($10!="irq_event=0" && (service=="0" || service=="check-dock" || service=="start-dock" || $10!="irq_event=1")) ||
             $11!=(split_lanes?"dp_mux_lanes=2":"dp_mux_lanes=4") || $18!="applied=0") exit 1
         if (gen && ($12!="aux_target=" substr($5,13) || $13!="gate=hpd" ||
             $14!="gen=" gen || $15!=(split_lanes?"qmp_plan=usb3-dp2":"qmp_plan=dp4") ||
@@ -194,10 +198,16 @@ desk_observe() {
         case "$snapshot" in
             "desk=preparing gen=$1 "*|"desk=publishing gen=$1 "*|"desk=waiting gen=$1 "*|desk=busy) ;;
             "desk=presenting gen=$1 "*)
+                if [ "$duplex" = 1 ]; then
+                    observed=$(watch_state "$1" "$2" 7) || return 1
+                    [ "$observed" != empty ] || return 1
+                fi
                 if [ -z "$baseline" ]; then
                     desk_row "$snapshot" "$1" run '' >/dev/null || return 1
                     baseline=$snapshot
-                elif desk_row "$snapshot" "$1" run "$baseline" >/dev/null; then
+                elif { [ "$duplex" = 0 ] || [ "$observed" != waiting ]; } &&
+                     desk_row "$snapshot" "$1" run "$baseline" >/dev/null; then
+                    if [ "$duplex" = 1 ]; then printf '%s\n' "$observed"; fi
                     printf '%s\n' "$snapshot"
                     return 0
                 fi ;;
@@ -277,14 +287,15 @@ aux_result() {
         case "$row" in
             aux=busy|"aux=running gen=$1") ;;
             *)
-                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v scan="$scan" -v desk="$desktop" '
+                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v scan="$scan" -v desk="$desktop" -v both="$duplex" '
                 NF!=28 || $1!="aux=" stage || $2!="gen=" g || $3!="input=" i ||
                 $6!="rail=2" || $7!="page=000" || $8!="reg=00000000" || $9!="value=00000000" ||
                 $10!~/^cold=[01]$/ || $11!~/^parked=[01]$/ ||
                 $12!="reverse=" (side=="cc2"?1:0) || $13!~/^hw=1[0-9a-f]+$/ || length($13)!=11 ||
                 $20!="err=0" {exit 1}
                 stage=="checked" {
-                    if ($4!=(desk?"step=dp-desk-check":scan?"step=dp-inspect":"step=dp-check") || $5!="stage=5" || $14!="writes=0" ||
+                    if ($4!=(both?"step=dp-dock-check":desk?"step=dp-desk-check":scan?"step=dp-inspect":"step=dp-check") ||
+                        (both && $11!="parked=0") || $5!="stage=5" || $14!="writes=0" ||
                         $15!="restored=0" || $16!="frames=0" || $17!="ok=0" || $18!="defer=0" ||
                         $19!="stat=00000000" || $21!="edid=0" || $22!="lanes=0" ||
                         $23!="rate=0" || $24!="modes=0" || $25!="width=0" || $26!="height=0" ||
@@ -353,7 +364,10 @@ if [ "$aux" != 0 ]; then
             prep=$(read_one kern.nxdp_session) && desk_row "$prep" "$g" check '' >/dev/null &&
                 [ "$(read_one kern.nxdp_stop)" = 0 ] || stop 'No matching external display service.'
             printf '%s\n' "$prep"
-            [ "$aux" != check-desktop ] || exit 0
+            if [ "$duplex" = 1 ]; then
+                [ "$(read_one kern.nxhid_watch)" = watch=off ] || stop 'An input session is already active.'
+            fi
+            case "$aux" in check-desktop|check-dock) exit 0 ;; esac
         fi
     fi
     [ "$aux" != check-aux ] || exit 0
@@ -367,10 +381,13 @@ if [ "$aux" != 0 ]; then
     fi
     if [ "$desktop" = 1 ]; then
         [ "$(read_one kern.nxdp_session)" = "$prep" ] || stop 'Desktop preparation changed.'
+        if [ "$duplex" = 1 ]; then
+            [ "$(read_one kern.nxhid_watch)" = watch=off ] || stop 'Input lease changed.'
+        fi
     fi
     /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'
     if [ "$desktop" = 1 ]; then
-        desk_observe "$1" && exit 0
+        desk_observe "$1" "$2" && exit 0
         /usr/sbin/sysctl -w "kern.nxdp_stop=$1" >/dev/null 2>&1 || :
         read_one kern.nxdp_session >&2 || :
         stop 'No confirmed desktop presentation. Check nxdp_session and nxdp_plane before retrying.'

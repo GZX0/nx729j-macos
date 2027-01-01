@@ -6,6 +6,7 @@
 #pragma once
 #include "NxHubConfig.h"
 #include "NxHidPointer.h"
+#include <stddef.h>
 
 namespace nx_usb::xhci::hid {
 enum : unsigned { Keyboard=1, Mouse=2, Wheel=4, Full=1, Low=2, High=3 };
@@ -508,6 +509,7 @@ class Session {
         return true;
     }
 public:
+    static void *operator new(size_t,void *memory) noexcept {return memory;}
     Session(Transport &transport,Sink &input,bool allow=false):bus(transport),sink(input),switches(allow) {}
     Session(const Session &)=delete;
     Session &operator=(const Session &)=delete;

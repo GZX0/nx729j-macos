@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Sourced only by the explicit keep-* commands from a trusted directory.
+# Sourced by explicit keep-* and display hub commands from a trusted directory.
 # Bind to the measured pair before the existing single start. A read of
 # the status never opens a port or extends a deadline.
 watch_arm() {
@@ -11,12 +11,9 @@ watch_arm() {
       NR==2 && $0=="#" {done=1}
       END {exit !(NR==2 && valid && done)}'
 }
-watch_observe() {
-    left=60
-    empty=0
-    while [ "$left" -gt 0 ]; do
-        state=$(/usr/sbin/sysctl -n kern.nxhid_watch && printf '#') || return 1
-        line=$(printf '%s\n' "$state" | /usr/bin/awk -v g="$1" -v p="$2" -v m="$3" '
+watch_state() {
+    state=$(/usr/sbin/sysctl -n kern.nxhid_watch && printf '#') || return 1
+    printf '%s\n' "$state" | /usr/bin/awk -v g="$1" -v p="$2" -v m="$3" '
             function num(i,k,   v) {
                 v=substr($i,length(k)+2)
                 if (index($i,k "=")!=1 || length(v)>10 || v!~/^(0|[1-9][0-9]*)$/ || v+0>4294967295) exit 1
@@ -28,12 +25,18 @@ watch_observe() {
               $8!="stop=0" || $9!="reason=0" {exit 1}
             {
                 r=num(7,"rounds"); count=num(10,"inputs")
-                if (num(5,"port")!=g+r || num(6,"pair")!=p+r || count>8 || ($1=="watch=armed" && (count || r))) exit 1
+                if (num(5,"port")!=g+r || num(6,"pair")!=p+r || count>8 || ($1=="watch=armed" && (count || r || m==7))) exit 1
                 num(11,"kbd_reports"); num(12,"mouse_reports")
                 if (r>=2 && count) out=$0
                 else if (r && !count && m!=2) out="empty"
             }
-            END {if (!done || NR!=2) exit 1; print out?out:"waiting"}') || return 1
+            END {if (!done || NR!=2) exit 1; print out?out:"waiting"}'
+}
+watch_observe() {
+    left=60
+    empty=0
+    while [ "$left" -gt 0 ]; do
+        line=$(watch_state "$1" "$2" "$3") || return 1
         if [ "$line" = empty ]; then
             if [ "$empty" = 0 ]; then
                 empty=1

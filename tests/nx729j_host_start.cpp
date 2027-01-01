@@ -10,7 +10,6 @@
 
 using M=HostWire;
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned) { return false; }
-extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned) { assert(false); }
 static int thermalResult;
 static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
@@ -103,9 +102,11 @@ struct IOMemoryMap {
 #include "nx729j_aux_board.h"
 #include "nx729j_dpu_wire.h"
 static model::Board *displayModel;
-static bool scanHeating=false;
+static bool scanHeating=false,dockFixture;
+static void advanceUsb(unsigned);
 static void IODelay(unsigned us) {
     elapsed+=us;
+    if (dockFixture) advanceUsb(us);
     if (scanModel) {
         scanModel->delayUs(us);
         if (scanHeating && scanModel->fetching) thermalResult=1;
@@ -145,9 +146,11 @@ struct IODeviceMemory {
     IOMemoryMap *map(unsigned mode) {
         static IOMemoryMap pages[26];
         assert(!passive || (index!=4 && index!=9 && index!=12));
-        if (index>=17) assert(scanModel && passive);
+        if (index>=17) assert(scanModel && (passive || (dockFixture && displayWriting)));
         const bool scanWrite=index==18 || index==20 || index==21 || index==23 || index==25;
-        const bool ro=passive ? index!=2 && !(displayWriting && ((index>=13 && index<17) || scanWrite)) : index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
+        const bool ro=passive || (dockFixture && index>=13) ?
+            index!=2 && !(displayWriting && ((index>=13 && index<17) || scanWrite)) :
+            index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
         assert(index<13 || (index==13 && superFixture) || (index==15 && coldFixture) || displayModel);
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
@@ -202,7 +205,7 @@ static int repeater(volatile uint32_t *window,int id,uint8_t addr,uint8_t v) {
 }
 static void barrier() {
     ++fences;
-    if (displayModel) {assert(displayWriting && !M::locked && !M::writes);return;}
+    if (displayModel && !dockFixture) {assert(displayWriting && !M::locked && !M::writes);return;}
     assert(!M::locked && M::writes==16 && !unplug);
     if (coldFixture) {
         const auto scratch=word(0xa6f8808);
@@ -225,10 +228,26 @@ static void barrier() {
 }
 static auto sheng_dp_is_active=+[](){return false;};
 static void xhcWrite(uint64_t pa,uint32_t v);
+static void checkBudget(uint32_t,unsigned,bool);
 #define br_read8_status observation
 #define br_read8 observation
 #define br_write8 repeater
 #include "entry.cpp"
+namespace monitor {
+#include "nx729j_input_hub.h"
+}
+static monitor::InputHub *inputHub;
+static unsigned attachedHid,detachedHid,reportedHid,renewals,watchKeys,watchMouse;
+static unsigned duringDisplay,inputsSent;
+static unsigned ownershipLost;
+static void advanceUsb(unsigned us) {
+    if (inputHub && inputHub->running && !inputHub->handoff) inputHub->delayUs(us);
+}
+static void checkBudget(uint32_t id,unsigned ma,bool external) {
+    if (!inputHub) return;
+    assert(dockFixture && external && ma<=500 && id==0x55010042);
+    ++inputHub->checked;
+}
 static const char *desktopCase;
 static unsigned attached,watch,proofs,beats,submitted,accepted,signals,ended;
 static bool cleanEnd;
@@ -246,10 +265,23 @@ extern "C" void *nx_external_prepare() {
     return &attached;
 }
 extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {
-    assert(attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
+    assert(!dockFixture && attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
     if (deskCase("-lease")) return false;
     watch=gen;
     return true;
+}
+extern "C" bool nx_desktop_hid_begin(unsigned gen,unsigned pair) {
+    assert(attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
+    assert(dockFixture && inputHub && inputHub->running && inputHub->handoff && attachedHid && !detachedHid);
+    assert(!scanModel->writes && !scanModel->stores && !M::frees && M::writes==16);
+    if (deskCase("-lease")) return false;
+    testXhcSimultaneous=true;
+    watch=gen;
+    return true;
+}
+extern "C" void nx_hid_watch_report(unsigned g,unsigned n,unsigned k,unsigned m) {
+    assert(watch==g && !M::locked && inputHub && inputHub->running && n<=2 && k>=watchKeys && m>=watchMouse);
+    ++renewals;watchKeys=k;watchMouse=m;
 }
 extern "C" bool nx_desktop_proof(unsigned gen) {
     assert(watch==gen && watch && !M::locked);
@@ -264,6 +296,7 @@ extern "C" int nx_hid_watch_live(unsigned gen) {
 extern "C" void nx_hid_watch_end(unsigned gen,bool clean,unsigned) {
     assert(watch && gen==watch && !ended && !M::locked);
     ++ended;cleanEnd=clean;
+    if (dockFixture) assert(inputHub && inputHub->running==bool(ownershipLost) && attachedHid==detachedHid);
 }
 extern "C" bool nx_external_signal(void *p) {
     assert(watch && p==&attached && proofs && !M::locked && !ended);
@@ -282,6 +315,25 @@ extern "C" bool nx_external_signal(void *p) {
     }
     assert(port.state()==nx_desk::Showing && port.visible());
     ++beats;port.heartbeat();
+    if (dockFixture && beats==15) {
+        if (deskCase("-xclock")) word(0x139068)=1;
+        if (deskCase("-context")) M::reg(M::cb+0x58)=0x401;
+        if (deskCase("-xowner")) word(0xa6f8808)=4;
+        if (deskCase("-xport")) word(0xa6f8810)=1u<<28;
+        if (deskCase("-xid")) word(0xa60c120)^=1;
+        if (deskCase("-xlink")) word(0xa60c118)=0;
+        if (deskCase("-xclock") || deskCase("-xowner") || deskCase("-xport") ||
+            deskCase("-xid") || deskCase("-xlink")) ownershipLost=inputHub->nwrite;
+    }
+    if (dockFixture && beats%12==4 && beats<=180) {
+        assert(inputHub->handoff && inputHub->running && attachedHid==2 && !detachedHid);
+        auto &children=inputHub->children;
+        memcpy(children.data,data,sizeof children.data);
+        children.report(1,0x81,8,0,0,4+beats/12);
+        children.report(2,0x82,3,0,beats/12+1,0xf8);
+        memcpy(data,children.data,sizeof children.data);
+        inputsSent+=2;
+    }
     const auto view=port.view();
     if (view.images && beats>3) assert(deskRead("desk=presenting"));
     if (submitted && port.latched(submitted)) accepted=submitted;
@@ -293,9 +345,22 @@ extern "C" bool nx_external_signal(void *p) {
     return true;
 }
 static unsigned revoked;
-extern "C" bool nx_usb_hid_attach(uint64_t,unsigned,unsigned) {assert(false);return false;}
-extern "C" bool nx_usb_hid_report(uint64_t,unsigned,unsigned,const uint8_t *,unsigned) {assert(false);return false;}
-extern "C" void nx_usb_hid_detach(uint64_t,unsigned,unsigned) {assert(false);}
+extern "C" bool nx_usb_hid_attach(uint64_t gen,unsigned port,unsigned proto) {
+    assert(dockFixture && inputHub->running && generation==gen && port==proto && port && port<=2);
+    ++attachedHid;
+    return true;
+}
+extern "C" bool nx_usb_hid_report(uint64_t gen,unsigned port,unsigned proto,const uint8_t *buf,unsigned n) {
+    assert(dockFixture && inputHub->running && generation==gen && port==proto && buf && n==(port==1?8:3));
+    if (nx_desktop_portal()->state()==nx_desk::Showing && (buf[1] || buf[2])) ++duringDisplay;
+    ++reportedHid;
+    return true;
+}
+extern "C" void nx_usb_hid_detach(uint64_t gen,unsigned port,unsigned proto) {
+    assert(dockFixture && inputHub->running && generation==gen && port==proto);
+    assert(!scanModel->fetching || nx_desktop_portal()->state()==nx_desk::Pinned);
+    ++detachedHid;
+}
 extern "C" void nx_usb_hid_revoke(uint64_t g) {assert(g==generation); ++revoked;}
 
 // Use the same xHC and DMA bytes as the controller tests, but let the
@@ -307,8 +372,16 @@ using namespace nx_usb::xhci;
 static worker_xhc::Bus *controller;
 static bool raiseHpd;
 static void xhcWrite(uint64_t pa,uint32_t v) {
-    assert(controller && !M::locked && M::writes==16);
+    assert((controller || inputHub) && !M::locked && M::writes==16);
     assert(pa>=bases[9] && pa<bases[9]+sizes[9] && word(unsigned(pa))==v);
+    if (inputHub) {
+        assert(!ownershipLost);
+        inputHub->barriers=fences;
+        inputHub->elapsed=elapsed;
+        assert(inputHub->store32(unsigned(pa-bases[9]),v));
+        memcpy(regions[9],inputHub->regs,sizeof inputHub->regs);
+        return;
+    }
     controller->barriers=fences;
     controller->elapsed=elapsed;
     assert(controller->store32(unsigned(pa-bases[9]),v));
@@ -733,7 +806,88 @@ static void superSpeed(const char *mode) {
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
     assert(revoked==unsigned(paired) && !pending);
 }
+static void duplexProbe(const char *arg,model::Screen &hw) {
+    desktopCase=arg;
+    scanModel=&hw;
+    displayModel=&hw;
+    dockFixture=true;
+    hw.desktop=true;
+    const auto next=[](){++generation; ++pairId; epoch+=100;};
+    assert(nxHostQueue(generation,true,true,13)==-EINVAL && nxHostQueue(generation,true,false,14)==-EINVAL);
+    assert(nxHostQueue(generation,false,true,13)==-EINVAL && nxHostQueue(generation,false,true,30)==-EINVAL);
+    assert(nx_dock_submit(generation)==-EAGAIN && !pending);
+    if (attention) {
+        assert(nx_dock_check_submit(generation)==-EAGAIN && !pending && !mapped);
+        return;
+    }
+    // Neither the desktop-only nor the keyboard-only audit may authorize both.
+    if (deskCase("-mixed")) {
+        assert(!nx_desk_check_submit(generation));run();next();
+        assert(deskRead("desk=checked") && nx_dock_submit(generation)==-EAGAIN);
+        assert(!nx_screen_check_submit(generation));run();next();
+        assert(nx_dock_submit(generation)==-EAGAIN && !pending && !attached);
+    }
+    assert(!nx_dock_check_submit(generation) && pending && nx_dock_submit(generation)==-EBUSY);
+    run();next();
+    assert(!hw.writes && !hw.maps && !hw.stores && !fences && !writes && !M::writes && !M::locks && mapped==closed);
+    if (deskCase("-deny")) {
+        assert(deskRead("desk=blocked") && nx_dock_submit(generation)==-EAGAIN && !pending);
+        return;
+    }
+    assert(deskRead("desk=checked") && !attached && !watch);
+    assert(nx_scan_submit(generation)==-EAGAIN && nx_desk_submit(generation)==-EAGAIN &&
+           nx_screen_hid_submit(generation)==-EAGAIN && !pending);
+    if (deskCase("-stale") || deskCase("-contract") || deskCase("-event") || deskCase("-irqafter")) {
+        if (deskCase("-stale")) ++pairId;
+        changeContract=deskCase("-contract");
+        changePan=deskCase("-event");
+        attention=deskCase("-irqafter");
+        assert(nx_dock_submit(generation)==-EAGAIN && !pending && !attached);
+        return;
+    }
+    monitor::InputHub bus(deskCase("-small")?32:64,monitor::upstream::Defect::None,generation);
+    inputHub=&bus;
+    memcpy(regions[9],bus.regs,sizeof bus.regs);
+    if (deskCase("-change")) word(0x13906c)^=2;
+    if (deskCase("-heat")) scanHeating=true;
+    if (deskCase("-pin")) hw.fault=11;
+    if (deskCase("-sink")) hw.wire.serviceAt=2;
+    passive=false; displayWriting=true;
+    assert(!nx_dock_submit(generation) && pending && deskRead("desk=preparing"));
+    assert(nx_desk_submit(generation)==-EBUSY && nx_dock_submit(generation)==-EBUSY);
+    run();
+    assert(!pending && attached==1 && !M::locked && bus.running==bool(ownershipLost));
+    if (deskCase("-change") || deskCase("-attach") || deskCase("-expired")) {
+        assert(!attachedHid && !hw.writes && !hw.maps && !M::writes && !fences && !watch && deskRead("desk=blocked"));
+        return;
+    }
+    assert(revoked==1 && attachedHid && detachedHid==attachedHid && bus.handoff && M::writes==16 && writes==2);
+    if (deskCase("-lease")) {
+        assert(!watch && !signals && !hw.writes && !hw.maps && !ended && !cleanEnd);
+    } else if (deskCase("-xclock") || deskCase("-context") || deskCase("-xowner") || deskCase("-xport") ||
+        deskCase("-xid") || deskCase("-xlink")) {
+        assert(watch && ended && !cleanEnd && !deskRead("desk=stopped") && beats>=15 && beats<50);
+        if (ownershipLost) assert(reports("host=retained") && bus.nwrite==ownershipLost &&
+                                  !hw.fetching && !hw.mem && !hw.mapped && !M::frees);
+    } else if (deskCase("-loss") || deskCase("-reject") || deskCase("-notify") || deskCase("-sink") ||
+        deskCase("-proof") || deskCase("-heat") || deskCase("-no-latch") || deskCase("-pin")) {
+        assert(watch && ended && !cleanEnd && !deskRead("desk=stopped"));
+    } else {
+        assert(watch && ended && cleanEnd && accepted>=190 && accepted==submitted && proofs>=4);
+        assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
+        assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
+        assert(attachedHid==2 && reportedHid>=34 && renewals>10 && watchKeys>=16 && watchMouse>=16);
+        assert(inputsSent==30 && duringDisplay==inputsSent && bus.children.consumed>256);
+        assert(bus.disabled && bus.releases==1 && bus.sets==1 && !bus.devConfig && !hw.fetching);
+        assert(!hw.mem && !hw.mapped && !wired && !acquired && hw.release==1);
+        assert(reports("host=hub") && reports("step=dp-dock") && reports("halted=1 mbps=480 config=3"));
+    }
+    next();
+    assert(nx_dock_submit(generation)<0 && nx_dock_check_submit(generation)<0 &&
+           nx_desk_check_submit(generation)<0 && nx_host_rearm(generation-1)<0 && !pending);
+}
 static void desktopProbe(const char *arg,model::Screen &hw) {
+    if (strstr(arg,"-dock")) return duplexProbe(arg,hw);
     desktopCase=arg;
     scanModel=&hw;
     displayModel=&hw;

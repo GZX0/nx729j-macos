@@ -11,6 +11,7 @@
 #include "NxHidTransfer.h"
 #include "NxOtgContact.h"
 #include "NxDisplayUsb.h"
+#include "NxDeskInput.h"
 
 namespace nx_usb::xhci {
 enum class Wiring { Routed, UtmiOnly, InheritedPipe };
@@ -92,6 +93,7 @@ class Probe {
     // to it on a lost QMP lease, no configuration of the external hub.
     bool (*highSpeed)(Bus &)=nullptr;
     int (*keepInput)(Bus &,unsigned,unsigned,unsigned)=nullptr;
+    nx_dock::Service *desktop=nullptr;
     // No synthetic PAN for an ordinary USB-only connector. The board
     // explicitly checks warm COM, PCS, PIPE and the physical orientation.
     bool inheritedPipe=false,pipeGrant=false;
@@ -532,8 +534,28 @@ class Probe {
     }
     template<class Owner,class Transfer>
     bool pollInput(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct) {
+        using Input=hid::Session<Transfer,decltype(owner.sink)>;
+        if (desktop) {
+            if (!desktop->available() || !keepInput || switches || !highSpeed || directAllowed ||
+                direct || speed!=hid::High || !cfg.selfPowered || link!=Link::Usb2)
+                return fail(Result::Power);
+            static_assert(sizeof(Input)<=sizeof desktop->storage && alignof(Input)<=alignof(nx_dock::Service));
+            auto *session=new(desktop->storage) Input(tx,owner.sink,false);
+            const bool ok=pollLoop(owner,bus,tx,cfg,false,*session);
+            session->~Input();
+            for (auto &cell:desktop->storage) cell=0;
+            return ok;
+        }
+        return standalone(owner,bus,tx,cfg,direct);
+    }
+    template<class Owner,class Transfer>
+    __attribute__((noinline)) bool standalone(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct) {
+        hid::Session<Transfer,decltype(owner.sink)> input(tx,owner.sink,switches);
+        return pollLoop(owner,bus,tx,cfg,direct,input);
+    }
+    template<class Owner,class Transfer,class Input>
+    bool pollLoop(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct,Input &session) {
         r.step=Step::Input;
-        hid::Session<Transfer,decltype(owner.sink)> session(tx,owner.sink,switches);
         bool ok=direct ? session.startRoot(plan.generation,speed,[&](uint32_t id) {
             if (!id || bus.id || !live()) return false;
             bus.id=id;
@@ -557,10 +579,23 @@ class Probe {
                 if (decision<0 || (sustained && !decision)) { ok=false; break; }
                 if (decision==2) break;
                 sustained=decision==1;
+                if (desktop) {
+                    // Only a successful first poll and a live lease may
+                    // enter video mode. The very same owner continues
+                    // operating the endpoints until the display returns.
+                    auto poll=[&]() -> int {
+                        if (!owner.more() || !live() || !session.poll(owner.nowMs())) return -1;
+                        if (r.inputs<session.count()) r.inputs=session.count();
+                        return keepInput(io,session.count(),session.keyboardReports(),session.mouseReports());
+                    };
+                    ok=sustained && desktop->enter(poll);
+                    break;
+                }
                 if (!sustained) keepInput=nullptr;
             }
             if (ok && !delay(sustained?4000:2000)) ok=false;
         }
+        if (desktop && !desktop->finished) ok=false;
         session.stop();
         const auto &snapshot=session.snapshot();
         r.trace.powered=snapshot.powered; r.trace.connected=snapshot.connected;
@@ -800,6 +835,7 @@ class BoardHost {
     bool watching=false;
     using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
     Pulse pulse=nullptr;
+    nx_dock::Service *desktop=nullptr;
     bool switches=false;
     bool pairedRoute() const {
         if (independent || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe || switches) return false;
@@ -975,6 +1011,12 @@ public:
     void onInput(Pulse check) {
         if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) pulse=check;
     }
+    bool onDesktop(nx_dock::Service &service) {
+        if (used || !pulse || switches || wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
+            desktop || !service.available()) return false;
+        desktop=&service;
+        return true;
+    }
     void externalOutlets() {
         if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) switches=true;
     }
@@ -1013,6 +1055,8 @@ private:
     template<class Check> Report execute(Check check) {
         if (used) return {};
         used=true;
+        if (desktop && (!screenInput || dataInput || sourceInput || !pulse || switches ||
+            kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly)) return {};
         if ((kind!=Link::Usb2 && kind!=Link::Usb3) || !cfg.generation ||
             !mapped() || !sample(true) || !coreReady() || !live()) return {};
         // Keep the DP evidence for lifetime checks. Do not pass the
@@ -1030,6 +1074,10 @@ private:
             probe.maxUsb3Mbps=(params&3)==1?5000:10000;
         }
         if (independent && pulse) probe.keepInput=heartbeat;
+        if (desktop) {
+            if (!independent || !probe.keepInput) return {};
+            probe.desktop=desktop;
+        }
         if (switches) {
             if (!independent || sourceInput || kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly) return {};
             probe.switches=true;

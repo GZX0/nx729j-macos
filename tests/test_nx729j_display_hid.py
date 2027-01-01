@@ -16,7 +16,7 @@ fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
 fake_sleep() {
     case "$arg" in
-        *desktop*) [ "$1" = 0.20 ] || exit 89 ;;
+        *desktop*|*dock*) [ "$1" = 0.20 ] || exit 89 ;;
         *) [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89 ;;
     esac
 }
@@ -37,6 +37,8 @@ fake_sysctl() {
         "-w kern.nxdp_scan=10") echo scan >> calls; : > started; : > scan ;;
         "-w kern.nxdp_desk_check=9") echo desk-check >> calls; : > inspecting ;;
         "-w kern.nxdp_desktop=10") echo desktop >> calls; : > started ;;
+        "-w kern.nxdp_hid_check=9") echo dock-check >> calls; : > docked ;;
+        "-w kern.nxdp_hid_start=10") echo dock >> calls; : > started ;;
         "-w kern.nxdp_stop=10") echo close >> calls; : > closing ;;
         "-n kern.nxdp_stop") [ "$fault" != nostop ] || return 1;echo 0 ;;
         "-n kern.nxdp_session")
@@ -114,6 +116,11 @@ fake_sysctl() {
                 step=dp-check
                 if [ -f inspect ]; then step=dp-inspect; fi
                 if [ -f inspecting ]; then step=dp-desk-check; fi
+                if [ -f docked ]; then
+                    step=dp-dock-check
+                    if [ "$fault" != parked ]; then common=$(printf '%s' "$common" | sed 's/parked=1/parked=0/'); fi
+                    if [ "$fault" = crosscheck ]; then step=dp-desk-check; fi
+                fi
                 echo "aux=checked gen=9 input=4 step=$step stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
             fi ;;
         "-n kern.nxpan_refresh_info")
@@ -129,6 +136,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxdp_hid_check kern.nxdp_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_desk_check kern.nxdp_desktop kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_scan_check kern.nxdp_scan kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_pattern kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -162,6 +170,23 @@ fake_sysctl() {
         "-w kern.nxhid_keep=10") [ -f two ] || exit 96; echo arm >> calls ;;
         "-w kern.nxhid_keep=0") echo cancel >> calls ;;
         "-n kern.nxhid_watch")
+            if [ -f docked ]; then
+                if [ ! -f started ]; then
+                    if [ -f two ] && [ "$fault" = armed ]; then echo watch=armed;else echo watch=off;fi
+                    return 0
+                fi
+                token=7
+                if [ "$fault" = wrong ]; then token=6; fi
+                if [ "$fault" = detached ] && [ -f pulse ]; then
+                    echo "watch=live root=10 input=5 mode=7 port=12 pair=7 rounds=2 stop=0 reason=0 inputs=0 kbd_reports=1 mouse_reports=2"
+                    return 0
+                fi
+                if [ ! -f pulse ]; then
+                    : > pulse
+                    echo "watch=live root=10 input=5 mode=$token port=11 pair=6 rounds=1 stop=0 reason=0 inputs=2 kbd_reports=1 mouse_reports=2"
+                    return 0
+                fi
+            fi
             if [ -f started ]; then
                 r=2
                 if [ "$fault" = late ] && [ ! -f inserted ]; then
@@ -234,6 +259,9 @@ class DisplayHid(unittest.TestCase):
                 expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
                 expects.update({"check-scanout":"plane=checked","test-scanout":"plane=scanned"})
                 expects.update({"check-desktop":"desk=checked","start-desktop":"desk=presenting","stop-desktop":"desk=stopped"})
+                expects.update({"check-dock":"desk=checked","start-dock":"mode=7"})
+                if arg.startswith("start-dock"):
+                    self.assertIn("desk=presenting",p.stdout)
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -298,6 +326,21 @@ class DisplayHid(unittest.TestCase):
         self.simulate("ok",0,"close",arg="stop-desktop")
         self.simulate("busy",1,"",arg="stop-desktop")
         self.simulate("pinned",1,"close",arg="stop-desktop")
+
+    def test_display_with_hid(self):
+        self.simulate("ok",0,"measure dock-check",arg="check-dock")
+        self.simulate("split",0,"measure dock-check",arg="check-dock-pin-d")
+        self.simulate("pulse",1,"",arg="start-dock")
+        for fault in ("parked","crosscheck","nostop"):
+            self.simulate(fault,1,"measure dock-check",arg="start-dock")
+        for fault in ("armed","late-pulse","voltage","changed"):
+            self.simulate(fault,1,"measure dock-check measure",arg="start-dock")
+        trace="measure dock-check measure dock"
+        self.simulate("ok",0,trace,arg="start-dock")
+        self.simulate("split",0,trace,arg="start-dock-pin-d")
+        for fault in ("serial","extra","wrong","detached","bad_gen","allblank","retained"):
+            with self.subTest(fault=fault):
+                self.simulate(fault,1,trace+" close",arg="start-dock")
 
     def test_pattern(self):
         self.simulate("ok",0,"measure aux-check measure chart",arg="test-pattern")

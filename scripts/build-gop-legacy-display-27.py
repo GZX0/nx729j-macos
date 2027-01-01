@@ -1206,7 +1206,7 @@ if MACOS:
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',
                                           'NxDpTraining.h', 'NxDpTx.h', 'NxDpPattern.h', 'NxDpuScan.h', 'NxDpuMemory.h',
-                                          'NxDesktop.h', 'NxDpPresenter.h', 'NxDesktopClient.inc',
+                                          'NxDesktop.h', 'NxDpPresenter.h', 'NxDesktopClient.inc', 'NxDeskInput.h',
                                         'NxHostRails.h', 'BoardClock.h', 'BootResetCore.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',
                                         'NxHubHid.h', 'NxHidPointer.h', 'NxHidContexts.h', 'NxHidTransfer.h')]
     sources += [KITS / name for name in ('NxAdspLayout.h', 'NxAdspPlan.h', 'NxAdspOnline.h', 'NxWcnSnapshot.h', 'NxWcnRails.h', 'NxWcnSpmi.h', 'NxWcnS4g.h', 'NxWcnDrv2.h', 'NxUsbHandoff.h',
