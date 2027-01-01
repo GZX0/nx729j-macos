@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <cassert>
 #include <cstring>
+#include <initializer_list>
 #include "NxHidContexts.h"
 
 using namespace nx_usb;
@@ -53,6 +54,37 @@ static void run(unsigned stride,unsigned ttBits) {
     assert(!memcmp(memory+outCtx,saved+outCtx,sizeof memory-outCtx));
     memcpy(memory+outCtx,memory+ctx,12);
     assert(x.hubConfigured(2,15,ttBits) && !x.hub(2,15,ttBits));
+    // A running status endpoint may leave the newest cursor on-chip.
+    // Check every position and both DCS values over two traversals.
+    {
+        Contexts live=x;
+        auto expected=0u;
+        const unsigned field=outCtx+stride*3+8;
+        assert(!live.statusQueued(parked,0) && !live.statusQueued(parked+16,1));
+        assert(!live.statusQueued(parked,2) && !live.statusQueued(parked+1,1));
+        for (unsigned cycle:{1u,0u}) {
+            for (unsigned pos=0;pos<parkedSize-1;++pos) {
+                assert(live.statusQueued(parked+16*pos,cycle));
+                ++expected;
+                for (unsigned j=0;j<2*parkedSize;++j) {
+                    const auto bit=1u-(j/parkedSize), n=j%parkedSize;
+                    a.put(field,iova(parked+16*n)|bit);
+                    const bool seen=n+(1-bit)*(parkedSize-1)<=expected && (bit || expected>=parkedSize-1);
+                    assert(live.hubConfigured(2,15,ttBits)==seen);
+                    assert(x.hubConfigured(2,15,ttBits)==(j==0));
+                }
+            }
+        }
+        for (unsigned bad:{iova(parked)-16,iova(parked+16*parkedSize),iova(parked)+2,
+                          iova(parked)+4,iova(parked)+8,0u,0xffffffffu}) {
+            a.put(field,bad);
+            assert(!live.hubConfigured(2,15,ttBits));
+        }
+        a.put(field,iova(parked)|1u);
+        a.put(field+4,1);
+        assert(!live.hubConfigured(2,15,ttBits));
+        a.put(field+4,0);
+    }
     a.put(outCtx,a.get(outCtx)|(1u<<25));
     assert(!x.hubConfigured(2,15,ttBits));
     a.put(outCtx,a.get(outCtx)&~(1u<<25));

@@ -20,10 +20,18 @@ class Contexts {
     // the nearest HS hub's slot and port, never the root socket number.
     unsigned forkSlot=0,forkPort=0,forkPorts=0,forkBits=0,forkAddress=0;
     HubConfig forkCfg{};
-    // Normally the hub status pipe stays parked. During a native handoff
-    // the controller may report either side of the single outstanding TD,
-    // or its closing Link TRB. No pointer outside this ring is accepted.
-    unsigned statusBefore=iova(parked)|1u,statusAfter=iova(parked)|1u,statusLink=0;
+    // Running endpoints may cache their dequeue pointer in the xHC.
+    // The output context is not a completion record (xHCI 4.6.9).
+    // Accept only cursors already reached by this owner's producer,
+    // including DCS and the closing Link. Never dereference this value.
+    static_assert(parkedSize==32);
+    unsigned statusAfter=iova(parked)|1u;
+    uint32_t published[2]={0u,1u};
+    bool publishedStatus(unsigned cursor) const {
+        const auto offset=cursor-iova(parked);
+        return !(offset&14u) && offset<parkedSize*16 &&
+               (published[offset&1u]&(1u<<(offset>>4)));
+    }
     unsigned translator(unsigned route,unsigned speed) const {
         if (speed==High) return 0;
         return route>15 ? forkSlot|((route>>4)<<8) : 1u|(route<<8);
@@ -86,7 +94,7 @@ class Contexts {
         const unsigned ep=outCtx+c.stride*id;
         const unsigned cursor=a.get(ep+8);
         return (a.get(ep)&7)==1 && (a.get(ep+4)&0x38)==(7u<<3) &&
-               (cursor==statusBefore || cursor==statusAfter || (statusLink && cursor==statusLink)) &&
+               publishedStatus(cursor) &&
                !a.get(ep+12);
     }
     bool branchState(bool marked) const {
@@ -162,9 +170,9 @@ public:
     bool statusQueued(unsigned ptr,unsigned cycle) {
         if (cycle>1 || (ptr&15) || ptr<parked || ptr>=parked+16*(parkedSize-1) ||
             (iova(ptr)|cycle)!=statusAfter) return false;
-        statusBefore=statusAfter;
         const bool wrap=ptr==parked+16*(parkedSize-2);
-        statusLink=wrap?(iova(ptr+16)|cycle):0;
+        published[cycle]|=1u<<(((ptr-parked)>>4)+1);
+        if (wrap) published[cycle^1u]|=1u;
         statusAfter=wrap?(iova(parked)|(cycle^1u)):(iova(ptr+16)|cycle);
         return true;
     }

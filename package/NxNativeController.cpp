@@ -66,6 +66,7 @@ struct Runtime {
     Mailbox box{};
     Owner owners[Depth]{};
     unsigned wake=0;
+    thread_t creator=nullptr;
     bool closed=false,rootCall=false,portEnabled=true,draining=false;
     static Runtime &from(void *o) {return *static_cast<Runtime *>(o);}
     void signal() {IOLockWakeup(lock,&wake,false);}
@@ -151,9 +152,10 @@ struct Runtime {
         Scoped g(lock);
         if (!dev) return kIOReturnBadArgument;
         const auto c=binding.device(dev);
+        const bool early=dev==binding.earlyDevice();
         if (binding.disable(dev)) {
             cancelLocked(nullptr,dev,kIOReturnNoDevice);
-            if (stats.active) --stats.active;
+            if (!early && stats.active) --stats.active;
             if (c==1 && !closed) closeLocked(21);
         }
         return kIOReturnSuccess;
@@ -199,6 +201,7 @@ struct Runtime {
             if (duplicate) rc=kIOReturnBusy;
             else if (!binding.resolve(box,dev,pipe,again) ||
                     again.cookie!=r.cookie || again.ep!=r.ep) rc=kIOReturnNoDevice;
+            else if (!binding.allowed(dev,r)) rc=kIOReturnNotReady;
             else if (box.post(r,w)) {
                 owners[w.index]={w,req,pipe,dev,wl,0};
                 ++stats.posted;
@@ -257,6 +260,7 @@ struct Runtime {
         return kIOReturnSuccess;
     }
     void drain() {
+        unsigned failures=0;
         for (;;) {
             Work ready{};
             IOWorkLoop *wl=nullptr;
@@ -273,7 +277,19 @@ struct Runtime {
             }
             const auto rc=wl->runAction(complete,wl,this,&ready);
             wl->release();
-            if (rc!=kIOReturnSuccess) {shutdown(22);IOSleep(20);}
+            if (rc==kIOReturnSuccess) {failures=0;continue;}
+            // XNU's runAction normally returns exactly the callback
+            // status. An overriding work loop may refuse the gate. Close
+            // hardware immediately. Never call the completion ungated,
+            // terminate its provider or spin if the gate stays unavailable.
+            shutdown(22);
+            if (++failures==4) {
+                Scoped g(lock);
+                draining=false;
+                signal();
+                return;
+            }
+            IOSleep(20u<<failures);
         }
     }
 };
@@ -386,21 +402,26 @@ public:
         nxb::Route plan{};
         {
             nxb::Scoped g(rt->lock);
-            if (!rt->binding.reserve(rt->box,speed,route,rt->rootCall,plan)) {
+            if (rt->creator || !rt->binding.reserve(rt->box,speed,route,rt->rootCall,plan)) {
                 ++rt->stats.misroute;rt->stats.raw=route;rt->stats.speed=speed;
                 return nullptr;
             }
+            rt->creator=current_thread();
             ++rt->stats.claims;
         }
         // Low speed is zero, not a missing speed. Never synthesize an
         // address. Use exactly the address installed by Address Device.
         auto *dev=this->HC_CREATE_IOUSB_DEVICE(speed,uint16_t(plan.address),options);
+        const unsigned addr=dev?uvc_dev_get_address(dev):0;
         {
             nxb::Scoped g(rt->lock);
-            if (rt->binding.bind(rt->box,plan.cookie,dev)) {
+            auto *early=static_cast<IOService *>(rt->binding.earlyDevice());
+            rt->creator=nullptr;
+            if (rt->binding.bind(rt->box,plan.cookie,addr==plan.address?dev:nullptr)) {
                 ++rt->stats.created;++rt->stats.active;
                 return dev;
             }
+            if (early) rt->cancelLocked(nullptr,early,kIOReturnNoDevice);
         }
         if (dev) dev->release();
         return nullptr;
@@ -410,16 +431,23 @@ public:
         if (!args || !out) return kIOReturnBadArgument;
         *out=nullptr;
         const auto &a=*static_cast<const Arguments *>(args);
+        if (!a.device) return kIOReturnBadArgument;
+        const unsigned addr=uvc_dev_get_address(a.device);
+        const auto *desc=static_cast<const uint8_t *>(a.endpoint);
         nxb::Route r{};
         {
             nxb::Scoped g(rt->lock);
+            if (rt->creator && rt->creator==current_thread() && !a.configuration && !a.interface &&
+                !rt->binding.device(a.device))
+                rt->binding.early(rt->box,a.device,addr,desc);
+            if (rt->binding.earlyDevice()==a.device &&
+                (rt->creator!=current_thread() || a.configuration || a.interface)) return kIOReturnNotReady;
             auto *p=rt->box.find(rt->binding.device(a.device));
             if (!p) return kIOReturnNoDevice;
             r=*p;
         }
         unsigned ep=0;
-        if (uvc_dev_get_address(a.device)!=r.address ||
-            !nxb::Binding::endpoint(r,static_cast<const uint8_t *>(a.endpoint),ep))
+        if (addr!=r.address || !nxb::Binding::endpoint(r,desc,ep))
             return kIOReturnUnsupported;
         void *pipe=uvc_pipe_create(a.endpoint,a.configuration,this,a.device,a.interface,
                                    uint8_t(r.appleSpeed()),uint16_t(r.address));
@@ -563,6 +591,7 @@ static void attachEntry(void *o,wait_result_t) {
     NxNativeController *hc=nullptr;
     const auto error=bringUp(rt,nub,hc);
     if (error) rt.shutdown(error);
+    bool held=false;
     {
         Scoped g(rt.lock);
         while (!rt.closed || rt.draining) {
@@ -570,7 +599,11 @@ static void attachEntry(void *o,wait_result_t) {
             clock_interval_to_deadline(500,kMillisecondScale,&until);
             (void)IOLockSleepDeadline(rt.lock,&rt.wake,until,THREAD_UNINT);
         }
+        held=rt.box.count()!=0;
     }
+    // Keep a rejected gate's offline target and bounded references
+    // pinned until reboot. Hardware revocation does not depend on this.
+    if (held) {thread_terminate(current_thread());return;}
     // No outstanding requests. The board is free to revoke hardware
     // independently of service termination and PM.
     if (hc) {hc->terminate();hc->release();}

@@ -16,6 +16,7 @@ class Binding {
         unsigned ep=0;
     } pipes[Depth]{};
     uint64_t creating=0;
+    void *provisional=nullptr;
     static bool pointsTo(const Route &r,unsigned raw,bool rootCall) {
         if (r.slot==1)
             return rootCall && (!raw || raw==1 || raw==Root || raw==(Root&0xffffff));
@@ -29,8 +30,27 @@ public:
     static constexpr unsigned Bus=0x06000000,Root=Bus|0x00100000;
     bool root() const { return bound[0].device!=nullptr; }
     uint64_t device(const void *d) const {
+        if (d && d==provisional) return creating;
         if (d) for (const auto &b:bound) if (d==b.device) return b.route.cookie;
         return 0;
+    }
+    // The host family can construct the default pipe inside createDevice.
+    // Only its calling thread may adopt the exact address reserved above.
+    // No speculative port/speed match, no second object and no HID pipe.
+    bool early(const Mailbox &m,void *d,unsigned addr,const uint8_t *descriptor) {
+        if (!creating || !d || device(d) || provisional) return false;
+        const auto *r=m.find(creating);
+        unsigned ep=0;
+        if (!r || addr!=r->address || !endpoint(*r,descriptor,ep) || ep) return false;
+        provisional=d;
+        return true;
+    }
+    void *earlyDevice() const {return provisional;}
+    bool allowed(const void *d,const Request &req) const {
+        if (!d || d!=provisional) return d!=nullptr;
+        const auto &q=req.setup;
+        return !req.ep && req.cookie==creating && q.type==0x80 && q.command==6 &&
+            q.value==0x100 && !q.index && q.length && q.length<=64;
     }
     bool reserve(const Mailbox &m,unsigned speed,unsigned raw,bool rootCall,Route &out) {
         if (creating || speed>2 || rootCall==root()) return false;
@@ -51,14 +71,26 @@ public:
     }
     bool bind(const Mailbox &m,uint64_t cookie,void *d) {
         if (!cookie || creating!=cookie) return false;
-        creating=0;
         const auto *r=m.find(cookie);
-        if (!d || !r || device(d) || bound[r->slot-1].device || (r->slot!=1 && !root())) return false;
+        if (!d || !r || (provisional?d!=provisional:device(d)!=0) ||
+            bound[r->slot-1].device || (r->slot!=1 && !root())) {
+            if (provisional) disable(provisional);
+            creating=0;
+            return false;
+        }
+        provisional=nullptr;
+        creating=0;
         bound[r->slot-1]={*r,d};
         return true;
     }
     bool disable(const void *d) {
         if (!d) return false;
+        if (d==provisional) {
+            for (auto &p:pipes) if (p.cookie==creating) p={};
+            provisional=nullptr;
+            creating=0;
+            return true;
+        }
         for (auto &b:bound) if (d==b.device) {
             for (auto &p:pipes) if (p.cookie==b.route.cookie) p={};
             b={};
@@ -78,12 +110,12 @@ public:
         return true;
     }
     bool open(const Mailbox &m,void *d,void *pipe,uint64_t cookie,unsigned ep) {
-        if (!d || !pipe || device(d)!=cookie) return false;
+        if (!d || !pipe || device(d)!=cookie || (d==provisional && ep)) return false;
         const auto *r=m.find(cookie);
         if (!r || (ep && !r->pipe(ep))) return false;
         PipeLink *free=nullptr;
         for (auto &p:pipes) {
-            if (pipe==p.pipe || (ep && p.cookie==cookie && p.ep==ep)) return false;
+            if (pipe==p.pipe || ((ep || d==provisional) && p.cookie==cookie && p.ep==ep)) return false;
             if (!p.pipe && !free) free=&p;
         }
         if (!free) return false;

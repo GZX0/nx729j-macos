@@ -13,7 +13,8 @@
 static IOLock latch{};
 static IOService platform{};
 static IOWorkLoop loop{};
-static bool gated=false,gateFailure=false,wrongClass=false;
+static bool gated=false,wrongClass=false;
+static unsigned gateFailure=0;
 static unsigned registered=0,created=0,woken=0,started=0,resetCount=0;
 static uint64_t tickCount=0;
 static NxNativeController *hc=nullptr;
@@ -42,7 +43,9 @@ int kernel_thread_start(void (*entry)(void *,int),void *p,thread_t *t){
 }
 void thread_deallocate(thread_t t){assert(t);}
 void thread_terminate(thread_t){}
-thread_t current_thread(){return nullptr;}
+static int threads[2];
+static bool foreignThread=false;
+thread_t current_thread(){return &threads[unsigned(foreignThread)];}
 void *OSMetaClass::preModLoad(const char *s) {assert(!strcmp(s,"nx-test"));return &latch;}
 int OSMetaClass::postModLoad(void *h) {assert(h==&latch && registered==1);return 0;}
 extern "C" void nx_host_family_init(){++registered;}
@@ -64,7 +67,7 @@ OSDictionary *OSDictionary::withCapacity(unsigned){return new OSDictionary;}
 bool OSDictionary::setObject(const char *,OSObject *v) {return v!=nullptr;}
 IOReturn IOWorkLoop::runAction(Action a,OSObject *owner,void *b,void *c,void *d,void *e){
     assert(!gated && !latch.held && this==&loop && owner==this);
-    if (gateFailure) return kIOReturnIOError;
+    if (gateFailure) {--gateFailure;return kIOReturnIOError;}
     gated=true;auto rc=a(owner,b,c,d,e);gated=false;
     return rc;
 }
@@ -82,11 +85,16 @@ void IOService::changePowerStateToPriv(unsigned n){assert(n==1);}
 unsigned IOService::getPowerState(){return 3;}
 void IOService::detach(IOService *){}
 
+struct Pipe;
+static Pipe *earlyPipe=nullptr;
+static void earlyDefault(IOService *);
 IOService *mock_device(uint32_t speed,uint16_t addr,uint32_t options) {
     assert(!latch.held && addr && addr<=5 && !options);
     assert((addr==1 && speed==2) || (addr==2 && speed==0));
     ++created;
-    auto *d=new IOService;d->addr=addr;d->gate=&loop;return d;
+    auto *d=new IOService;d->addr=addr;d->gate=&loop;
+    if (addr==2) earlyDefault(d);
+    return d;
 }
 IOService *mock_port(uint32_t n) {
     assert(hc && !latch.held);return hc->HC_CREATE_DEVICE(2,nxb::Binding::Root,n);
@@ -145,6 +153,31 @@ static Pipe *openPipe(IOService *d,const uint8_t *ep,bool ok=true){
     IOReturn rc=hc->HC_CREATE_PIPE_GATED(&args,&p);
     assert((rc==0)==ok && bool(p)==ok);
     return static_cast<Pipe *>(p);
+}
+static void earlyDefault(IOService *d) {
+    uint8_t in[]{7,5,0x81,3,8,0,10};
+    static uint8_t ep0[]{7,5,0,0,8,0,0};
+    foreignThread=true;openPipe(d,nullptr,false);foreignThread=false;
+    d->addr=3;openPipe(d,nullptr,false);d->addr=2;
+    openPipe(d,in,false);
+    earlyPipe=openPipe(d,ep0);
+    assert(earlyPipe && hc->rt->binding.earlyDevice()==d);
+    openPipe(d,in,false);openPipe(d,nullptr,false);
+    IOService other{};other.addr=2;
+    openPipe(&other,nullptr,false);
+    Request change(d,earlyPipe,{0,9,1,0,0});
+    assert(hc->HC_IO_GATED(&change)==kIOReturnNotReady && !hc->rt->box.count());
+    Request random(d,earlyPipe,{0x80,6,0x200,0,9});
+    assert(hc->HC_IO_GATED(&random)==kIOReturnNotReady && !hc->rt->box.count());
+    Request desc(d,earlyPipe,{0x80,6,0x100,0,8});
+    assert(!hc->HC_IO_GATED(&desc));
+    nxb::Work work{};
+    assert(hc->rt->box.take(123,work));
+    assert(work.request.cookie==hc->rt->binding.device(d) && !work.request.ep);
+    assert(!hc->HC_ABORT_PIPE_GATED(earlyPipe,0,nullptr));
+    assert(!hc->rt->box.finish(work,nxb::Result::Done,nullptr,0));
+    assert(!loop.runAction(nxb::Runtime::complete,&loop,hc->rt,&work));
+    assert(desc.done && desc.status==kIOReturnAborted && !desc.bytes);
 }
 struct ModelKit {
     Setup host;
@@ -206,7 +239,10 @@ struct ModelKit {
         assert(!hc->HC_CREATE_DEVICE(1,1,0) && !hc->HC_CREATE_DEVICE(0,2,0));
         auto *kid=hc->HC_CREATE_DEVICE(0,nxb::Binding::Root|0x10000u,0);
         assert(kid && kid->addr==2 && created==2 && !hc->HC_CREATE_DEVICE(0,1,0));
-        auto *ctlPipe=openPipe(kid,nullptr);
+        auto *ctlPipe=earlyPipe;
+        assert(ctlPipe && !rt.binding.earlyDevice() && !rt.creator);
+        Request realDevice(kid,ctlPipe,{0x80,6,0x100,0,8});
+        sync(realDevice);assert(realDevice.bytes==8 && realDevice.buf.data[1]==1);
         Request pick(kid,ctlPipe,{0,9,1,0,0});sync(pick);
         uint8_t desc[]{7,5,0x81,3,8,0,10};
         auto *in=openPipe(kid,desc);
@@ -255,7 +291,47 @@ struct ModelKit {
     }
 };
 
+static void unavailableGate() {
+    // The fake target has a pinned device and loop until the model
+    // restores the gate explicitly. No completion outside the gate.
+    nxb::Runtime r{};
+    r.lock=&latch;
+    r.prepare(99);
+    IOService target{};target.gate=&loop;
+    nxb::Route root{1,1,0,3,1,{{0x81,12,2},{}}};
+    nxb::Route plan{};
+    assert(r.box.publish(root) && r.binding.reserve(r.box,2,1,true,plan));
+    assert(r.binding.bind(r.box,1,&target));
+    Request req(&target,nullptr,{0x80,6,0x100,0,8});
+    assert(!r.enqueue(&target,&req));
+    r.shutdown(0);
+    gateFailure=5;
+    r.draining=true;r.drain();
+    assert(gateFailure==1 && r.box.count()==1 && !req.done && r.closed &&
+        !r.draining && r.stats.error==22 && loop.refs==2 && target.refs==2);
+    // Test-only release once the simulated work loop responds again.
+    r.draining=true;r.drain();
+    assert(!gateFailure && !r.box.count() && req.done==1 && !req.bytes &&
+        req.status==kIOReturnNoDevice && !r.draining && loop.refs==1 && target.refs==1);
+}
+static void provisionalRollback() {
+    nxb::Route root{1,1,0,3,1,{{0x81,12,2},{}}};
+    for (unsigned i=0;i<4;++i) {
+        nxb::Binding b{};
+        nxb::Mailbox m{};
+        nxb::Route plan{};
+        IOService obj{},other{};
+        assert(m.publish(root) && b.reserve(m,2,1,true,plan));
+        assert(b.early(m,&obj,1,nullptr) && b.open(m,&obj,&other,1,0));
+        if (i==0) m.stop();
+        if (i==1) assert(b.disable(&obj));
+        assert(!b.bind(m,1,i==2?nullptr:i==3?&other:&obj));
+        assert(!b.earlyDevice() && !b.device(&obj) && !b.root() && !b.close(&other));
+        if (i) assert(b.reserve(m,2,1,true,plan) && b.bind(m,1,&other));
+    }
+}
 int main() {
+    unavailableGate();provisionalRollback();
     char out[768]{};
     assert(!nx_native_open(1) && nx_native_text(out,sizeof out)>0 && strstr(out,"native=idle"));
     auto *service=nx_native_open(Model::generation);

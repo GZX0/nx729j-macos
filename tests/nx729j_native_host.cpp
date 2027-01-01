@@ -24,6 +24,14 @@ static void physical(unsigned stride) {
     f.hw.statusEvent(2);
     assert(f.tx.control(1,0x23,1,16,1,nullptr,0) && f.tx.bitmap(buf,2)==1 && buf[0]==2);
     assert(f.tx.control(1,0x23,3,4,1,nullptr,0) && f.tx.control(1,0x23,1,20,1,nullptr,0));
+    // xHC caches its running dequeue. Three completed notifications
+    // precede the first address and no cursor has been written back.
+    for (unsigned i=0;i<2;++i) {
+        assert(f.tx.bitmap(buf,2)==0);
+        f.hw.statusEvent(2);
+        assert(f.tx.bitmap(buf,2)==1 && buf[0]==2);
+    }
+    f.hw.mem.put(outCtx+3*stride+8,iova(parked)|1u);
     auto slot=f.tx.address(1,1,1,Full,8);
     assert(slot==2 && f.tx.assigned(slot)==2);
     assert(f.tx.control(slot,0x80,6,0x100,0,buf,8) && buf[7]==16 && f.tx.packet(slot,buf[7]));
@@ -52,7 +60,7 @@ static void physical(unsigned stride) {
         assert(f.tx.interrupt(slot,dev.endpoints[1],buf,64)==5 && buf[0]==7 && buf[1]==(i&31));
         assert(!f.tx.interrupt(slot,dev.endpoints[0],buf,64));
     }
-    assert(f.hw.statusIn.wraps>10 && f.hw.indications==349 && !f.hw.erdpFence);
+    assert(f.hw.statusIn.wraps>10 && f.hw.indications==351 && !f.hw.erdpFence);
     assert(!f.tx.bitmap(buf,2));
     f.tx.close(slot,false);
     assert(!f.tx.assigned(slot) && f.tx.finish() && !f.hw.selection &&
