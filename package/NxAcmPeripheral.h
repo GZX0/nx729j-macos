@@ -27,14 +27,15 @@ template<class IO> class Peripheral final {
         serial.activity(status);
         bus.update(bus.context,status);
     }
-    bool local() {
+    bool local(const dma::Config &c) {
         if (blocked || !io.healthy() ||
-            !bus.local(bus.context,bus.window,bus.config) || !io.dualPeripheralReady()) {
+            !bus.local(bus.context,bus.window,c) || !io.dualPeripheralReady()) {
             blocked=true;
             return fail(Owner);
         }
         return true;
     }
+    bool local() {return local(bus.config);}
     bool live() {
         if (!local()) return false;
         if (!closing && (status.error!=None || !bus.monitor(bus.context))) return fail(Health);
@@ -54,8 +55,9 @@ template<class IO> class Peripheral final {
                 dual.eligible(bus.config.generation) && live()) || fail(Port);
     }
     bool held(const dma::Config &c) {
-        return c.generation==bus.config.generation && bus.local(bus.context,bus.window,c) &&
-            local() && (closing || status.error==None);
+        // One complete owner, translation identity, clock and role check
+        // per MMIO. If ownership ever lapses, latch it even on reads.
+        return c.generation==bus.config.generation && local(c) && (closing || status.error==None);
     }
     bool peripheralHeld(uint64_t id) {return id==bus.config.generation && held(bus.config);}
     bool dualPeripheralReady(uint64_t id) {return peripheralHeld(id) && io.dualPeripheralReady();}

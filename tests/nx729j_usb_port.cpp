@@ -249,10 +249,11 @@ static void online() {
     root=reinterpret_cast<uint64_t *>(bytes+dma::kBytes);
     struct State {
         unsigned verifies=0,failAt=0;
+        unsigned transient=0;
         bool owned=true,healthy=true;
         pc::Activity log{};
     };
-    for (unsigned f=0;f<33;++f) {
+    for (unsigned f=0;f<34;++f) {
         reset(); sink=8; sm=0x19; misc=f&1?0xab:0xa9;
         State s{};
         memset(bytes,0xa5,dma::kBytes);
@@ -268,7 +269,9 @@ static void online() {
             {6,0x80000000,0x1000090000000,dma::kSid,dma::kIova,dma::kBytes,0x80a03020,0x38001,
              0xff44,0xc01027,0x1f303,1},
             [](void *p,dma::Window w,const dma::Config &c){
-                return static_cast<State *>(p)->owned && c.generation==6 && w.data==bytes && w.tables==root;},
+                auto &r=*static_cast<State *>(p);
+                if (r.transient && !--r.transient) return false;
+                return r.owned && c.generation==6 && w.data==bytes && w.tables==root;},
             [](void *p,dma::Window w,const dma::Config &c,bool running){
                 State &r=*static_cast<State *>(p);
                 assert(w.data==bytes && w.tables==root && c.generation==6 && r.owned);
@@ -364,6 +367,7 @@ static void online() {
             case 30: s.failAt=6; break;
             case 31: core(GEVNTCOUNT)=4097; break;
             case 32: sm=0x39; break;
+            case 33: s.transient=4; break; // one failed lease check inside device()
         }
         if (f!=21 && f!=29 && f!=30) assert(!d.poll());
         if (f<24) {
@@ -373,6 +377,7 @@ static void online() {
         } else {
             assert(!d.halt() && !d.halt() && d.activity().scratch==2);
             if (f>=25 && f<=29) assert(stores==d.activity().writes);
+            if (f==33) assert(!s.transient && stores==d.activity().writes && d.activity().error==pc::Owner);
         }
         assert(!d.pipe().live(id));
     }
