@@ -28,7 +28,14 @@ static void worker(void *, wait_result_t) {
         if (qcom_dwc3_claim_resources(grant)) { ready = true; break; }
         IOSleep(500);
     }
-    if (ready && qcom_dwc3_bring_up(qcom_dwc3_claim_resources)) {
+    // Once the controller admission succeeds, never retry this boot.
+    // bring_up may have mapped rails or PHY state before a later step fails.
+    // Retrying after a partial handoff can double-claim those resources.
+    bool attempted = false;
+    if (ready) {
+        attempted = true;
+    }
+    if (attempted && qcom_dwc3_bring_up(qcom_dwc3_claim_resources)) {
         // AppleUSBXDCI has no personality of its own, so nothing has loaded it: its constructors and metaclasses, and those of
         // IOUSBDeviceFamily below it, run on this load.
         const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.driver.AppleUSBXDCI");
@@ -54,6 +61,7 @@ static void worker(void *, wait_result_t) {
     // terminal even if a later class or PHY step fails. Re-entering after a
     // partial hardware sequence could double-claim the rails.
     if (!ready) __atomic_store_n(&gUsbWorkerStarted, 0u, __ATOMIC_RELEASE);
+
     thread_terminate(current_thread());
 }
 static int startWorker() {
