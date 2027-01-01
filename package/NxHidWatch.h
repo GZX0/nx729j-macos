@@ -12,8 +12,22 @@ using Input=nx_battery::UsbInput::View;
 using Battery=nx_battery::Reading;
 using Alt=nx_alt::Sample;
 using Pan=nx_alt::Subscription;
-enum Mode : unsigned { Dock=1, Source, Quiet, Screen, Companion, Desktop, DesktopHid };
+enum Mode : unsigned { Dock=1, Source, Quiet, Screen, Companion, Desktop, DesktopHid, Peripheral };
 constexpr bool isDisplay(unsigned mode) {return mode==Desktop || mode==DesktopHid;}
+// 27867a2, USB-A on the PC, phone as UFP and sink. No PD contract.
+// Neither the C-to-C monitor nor a charging-only port was qualified here.
+// The PMIC, orientation and the controller role still need separate proof.
+constexpr uint32_t computerWord=0x202a0000u;
+inline bool computer(const Alt &a,const Pan::View &pan,const Port &p,uint64_t now) {
+    const auto &e=p.events;
+    return nx_otg::quiet(a,pan) && p.fresh(now) && p.sampled && !p.error &&
+        p.version==0x110 && p.generation>=3 && p.generation!=UINT32_MAX &&
+        p.status==computerWord && p.trace.cci==0x20000000u &&
+        e.basic && e.enabled && e.connectors==1 && e.indications && e.indications!=UINT32_MAX &&
+        e.indications==e.confirmed && e.capGen && e.capGen<=e.lastGen && e.lastGen<p.generation &&
+        (e.lastStatus&0xffff8000u)==computerWord &&
+        p.contract.generation==p.generation && !p.contract.rdo && !p.contract.bc;
+}
 enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
 enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host, Heat, Sensor };
 enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
@@ -142,6 +156,7 @@ struct Watch {
             p.contract.generation!=p.generation || p.contract.rdo!=port.contract.rdo ||
             p.contract.bc!=port.contract.bc || p.contract.bc>3) return false;
         switch(mode) {
+            case Peripheral: return !paired && computer(a,pan,p,now);
             case Source: return nx_otg::settled(p,now) && nx_otg::quiet(a,pan);
             case Dock:
                 if (usbMux()) {
@@ -206,12 +221,13 @@ struct Watch {
             (mode!=Source || nx_otg::inspect(p,i,b,now)==nx_otg::Observation::Near5V);
     }
     bool arm(uint32_t gen,const Port &p,const Input &i,const Battery &b,
-             const Alt &a,const Pan::View &pan,uint64_t now,bool desktop=false,bool desktopInput=false) {
-        if (desktopInput && !desktop) return false;
+             const Alt &a,const Pan::View &pan,uint64_t now,bool desktop=false,bool desktopInput=false,
+             bool peripheral=false) {
+        if ((desktopInput && !desktop) || (peripheral && desktop)) return false;
         if (running() || phase==Closed || phase==Lost || (phase==Armed && now>=since && now-since<armMs) ||
             gen<2 || gen!=p.generation || !p.fresh(now) || now-p.sampled>=armMs) return false;
         Watch next{};
-        next.mode=desktop ? (desktopInput?DesktopHid:Desktop) : p.status==nx_otg::sourceWord ? Source :
+        next.mode=peripheral ? Peripheral : desktop ? (desktopInput?DesktopHid:Desktop) : p.status==nx_otg::sourceWord ? Source :
             nx_display_usb::quietData(a,pan,p,now) ? Quiet :
             nx_display_usb::assigned(a,pan,p,now) ? Screen : Dock;
         next.port=p; next.input=i; next.alt=a; next.notices=pan.notices;

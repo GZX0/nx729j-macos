@@ -287,7 +287,8 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
     IOLockLock(lock);
     int rc=0;
     if (!gen) {
-        if (nxHidWatch.running() && nx_hid_watch::isDisplay(nxHidWatch.mode)) rc=-EBUSY;
+        if (nxHidWatch.running() && (nx_hid_watch::isDisplay(nxHidWatch.mode) ||
+            nxHidWatch.mode==nx_hid_watch::Peripheral)) rc=-EBUSY;
         else if (nxHidWatch.running()) nxHidWatch.ending=true;
         else if (nxHidWatch.phase==nx_hid_watch::Armed) nxHidWatch={};
         else rc=-EALREADY;
@@ -303,7 +304,7 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
 // empty, externally powered hub socket. No opt-in leaves the short test intact.
 extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
-    if (!lock || nx_hid_watch::isDisplay(mode)) return false;
+    if (!lock || nx_hid_watch::isDisplay(mode) || mode==nx_hid_watch::Peripheral) return false;
     IOLockLock(lock);
     const bool ok=!nxHidQueued && !nxManualBusy(true) && nxStagedPmicReady(false) &&
         nxHidWatch.begin(gen,pair,mode,nxPortView,nxInputView,nxBatteryReading,
@@ -311,6 +312,39 @@ extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
     IOLockUnlock(lock);
     if (ok) wake(kEvSend);
     return ok;
+}
+// A peripheral session cannot be acquired through the keyboard controls.
+// Pair lookup is passive. The owner has to present that same pair again
+// after checking the board, without holding any MMIO or SMMU lock.
+static unsigned nxComputerWatch(unsigned gen,unsigned pair) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || gen<3) return 0;
+    IOLockLock(lock);
+    nx_hid_watch::Watch candidate{};
+    const auto at=nxBatteryClock();
+    const bool valid=nxStagedBoot() && nxHidWatch.phase==nx_hid_watch::Off &&
+        !nxHidQueued && !nxManualBusy(true) && !nxTrialView.uncertain && !nxSensorsView.live(at) &&
+        nxStagedPmicReady(false) && nxHidPeer() &&
+        candidate.arm(gen,nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,at,false,false,true) &&
+        (!pair || candidate.begin(gen,pair,nx_hid_watch::Peripheral,nxPortView,nxInputView,nxBatteryReading,
+                                  nxAltReading,nxPanView,at));
+    if (valid && pair) nxHidWatch=candidate;
+    IOLockUnlock(lock);
+    if (valid && pair) wake(kEvSend);
+    return valid?candidate.first:0;
+}
+extern "C" unsigned nx_pc_input(unsigned gen) {return nxComputerWatch(gen,0);}
+extern "C" bool nx_pc_begin(unsigned gen,unsigned pair) {return pair && nxComputerWatch(gen,pair)==pair;}
+extern "C" int nx_pc_stop(unsigned gen) {
+    if (gen<3) return -EINVAL;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return -ENOTSUP;
+    IOLockLock(lock);
+    const bool ok=nxHidWatch.running() && nxHidWatch.mode==nx_hid_watch::Peripheral &&
+        !nxHidWatch.ending && nxHidWatch.root==gen;
+    if (ok) nxHidWatch.ending=true;
+    IOLockUnlock(lock);
+    return ok?0:-EALREADY;
 }
 // No manual HID opt-in can start a desktop. The only caller holds the
 // active scanout grant and has already checked the DPU and both CC samples.
