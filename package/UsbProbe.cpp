@@ -49,10 +49,11 @@ static void worker(void *, wait_result_t) {
             }
         }
     }
-    // A failed or cable-less staged attempt may be retried after the user
-    // connects a different dock.  A successful controller stays owned for
-    // the rest of this boot and is never started a second time.
-    if (!native_usb_stats[19]) __atomic_store_n(&gUsbWorkerStarted, 0u, __ATOMIC_RELEASE);
+    // A cable-less staged attempt may be retried after the user connects a
+    // different dock. Once a grant was admitted, keep this boot's ownership
+    // terminal even if a later class or PHY step fails. Re-entering after a
+    // partial hardware sequence could double-claim the rails.
+    if (!ready) __atomic_store_n(&gUsbWorkerStarted, 0u, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
 }
 static int startWorker() {
@@ -69,12 +70,10 @@ extern "C" int sheng_usb_start(void) { return startWorker(); }
 extern "C" void sheng_usb_probe(void) {
     unsigned enabled = 0;
     // The tested online desktop keeps usb=0 so nx_online::allowed() retains
-    // its UFS/Wi-Fi policy.  usb=1 remains an explicit diagnostic override,
-    // while nx-co=1 opts the normal desktop into the deferred, grant-gated
-    // host/device probe above.  No MMIO occurs before the grant is present.
-    unsigned online = 0;
+    // its UFS/Wi-Fi policy.  USB is therefore started only by an explicit
+    // desktop sysctl (kern.nxusb_start=1), or by the separate usb=1
+    // diagnostic profile.  No MMIO occurs on the normal boot path.
     const bool explicitUsb = PE_parse_boot_argn("usb", &enabled, sizeof enabled) && enabled;
-    const bool onlineDesktop = PE_parse_boot_argn("nx-co", &online, sizeof online) && online;
-    if (!explicitUsb && !onlineDesktop) return;
+    if (!explicitUsb) return;
     (void)startWorker();
 }
