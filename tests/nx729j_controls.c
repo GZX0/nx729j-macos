@@ -405,15 +405,15 @@ static void checkQup(void) {
     write.copy_error=EFAULT;
     assert(run(nxqup_start,&write)==EFAULT);
     write.copy_error=0;
-    for (value=-1;value<=7;++value)
-        assert(run(nxqup_start,&write)==(value<1||value>6?EINVAL:value==4?EBUSY:0));
-    assert(!run(nxqup,&read) && !strcmp(output,"qup=6"));
+    for (value=-1;value<=12;++value)
+        assert(run(nxqup_start,&write)==(value<1||value>11?EINVAL:value==4?EBUSY:0));
+    assert(!run(nxqup,&read) && !strcmp(output,"qup=11"));
     shortReport=-EBUSY;
     assert(run(nxqup,&read)==EBUSY);
     shortReport=512;
     assert(run(nxqup,&read)==EOVERFLOW);
     shortReport=0;
-    assert(qupCalls==6);
+    assert(qupCalls==11);
 }
 int main(void) {
     checkQup();

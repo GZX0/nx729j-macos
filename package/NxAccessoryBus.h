@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J SE8 and Hub 3/4/5. Host candidate: no physical IO provider.
-// The eventual owner must exclusively prepare a 400 kHz polled engine.
+// NX729J SE8 and Hub 3/4/5. NxQupDevices supplies the physical IO.
+// The owner must exclusively prepare a 400 kHz polled engine.
 // Only fixed, non-clearing register reads. No generic client access,
 // pin/clock setup, interrupt enable, DMA, GPIO, bus-clear or chip writes.
 #pragma once
@@ -127,7 +127,7 @@ template<class IO> class Probe final {
         // geni_se_config_packing(8,4,true,true,true) for I2C, not UART.
         constexpr unsigned expected[][2]={
             {GENI_DMA_MODE,0},{Gsi,0},{GENI_SE_IRQ_EN,0},{GENI_M_IRQ_EN,0},{SecondaryEnable,0},
-            {GENI_CLK_CFG,0x21},{GENI_SCL_COUNTERS,(7u<<20)|(10u<<10)|24u},
+            {0x7c,0},{GENI_CLK_CFG,0x21},{GENI_SCL_COUNTERS,(7u<<20)|(10u<<10)|24u},
             {GENI_BYTE_GRAN,0},{GENI_TX_PACK0,0x7f8fe},{GENI_TX_PACK1,0xffefe},
             {GENI_RX_PACK0,0x7f8fe},{GENI_RX_PACK1,0xffefe}
         };

@@ -41,7 +41,8 @@ class Qup(unittest.TestCase):
                 obj = out.read_bytes()
                 self.assertEqual(obj[:8], bytes.fromhex("cf fa ed fe 0c 00 00 01"))
                 for name in ("nx_qup_submit", "nx_qup_snapshot", "nx_adsp_qup_live", "nx_bt_qup_ready",
-                             "armcpu_nx_qup_poll", "sm8550_gcc_update32", "nx_usb_thermals"):
+                             "armcpu_nx_qup_poll", "sm8550_gcc_update32", "nx_usb_thermals",
+                             "nx_trigger_rail", "nx_battery_copy"):
                     self.assertIn(b"_" + name.encode() + b"\0", obj)
                 for name in ("armcpu_spi_attach", "armcpu_spi_mask", "sheng_wcn_power_get",
                              "sm8550_geni_uart14_source", "qbt_boot"):
@@ -63,7 +64,7 @@ fake_sysctl() {
     case "$1.$2" in
         -n.kern.nxqup_start) echo 0 ;;
         -n.kern.nxqup) printf '%s\\n' "$ROW" ;;
-        -w.kern.nxqup_start=?) echo "$2" >&2 ;;
+        -w.kern.nxqup_start=?|-w.kern.nxqup_start=1[01]) echo "$2" >&2 ;;
         *) exit 93 ;;
     esac
 }
@@ -91,6 +92,27 @@ fake_sysctl() {
         self.assertEqual(run(row, "loopback",uid="501").returncode,2)
         self.assertEqual(run(row, "loopback","again").returncode,2)
         self.assertEqual(run(row,"status",uid="501").stderr,"")
+
+        reference=row
+        for n, label, level, chip in (
+                (7,"read-left","0","20226205"),(8,"read-right","0","20226205"),
+                (9,"read-right-motor","d","00009270"),(10,"read-left-motor","2","00009270"),
+                (11,"read-amps","1","1a742b74")):
+            bus={7:1,8:2,9:4,10:8,11:4}[n]
+            drive="0" if n<=8 else "2" if n==10 else "d"
+            row=reference.replace("request=6",f"request={n}").replace("proto=2","proto=3").replace("echo=8","echo=0")
+            row+=(f" supply={12 if n<=8 else 0} mv={3008 if n<=8 else 0} lines=3 drive={drive}"
+                  f" level={level} mux={bus} gates={bus} device=0 txns={8 if n<=8 else 4}"
+                  f" touched=1 retired=1 chip={chip} state={0 if n==11 else 2}")
+            good=run(row,label)
+            self.assertEqual((good.returncode,good.stdout.strip(),good.stderr.strip()),(0,row,f"kern.nxqup_start={n}"))
+            for invalid in (row.replace("lines=3","lines=2"),row.replace("retired=1","retired=0"),
+                            row.replace(chip,"00000000"),row.replace("supply=12","supply=9") if n<=8
+                            else row.replace(f"level={level}","level=f" if n==11 else "level=0")):
+                self.assertNotEqual(run(invalid,label).returncode,0)
+        self.assertEqual(run(row.replace("1a742b74","2b741a74"),"read-amps").returncode,0)
+        self.assertNotEqual(run(row.replace("1a742b74","2b741a73"),"read-amps").returncode,0)
+        self.assertNotEqual(run(row,"read-amps",uid="501").returncode,0)
 
     def test_board(self):
         self.build("nx729j_qup_board.cpp")

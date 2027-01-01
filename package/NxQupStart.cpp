@@ -8,7 +8,7 @@
 #include <libkern/libkern.h>
 #include <sys/errno.h>
 #endif
-#include "NxQupCheck.h"
+#include "NxQupDevices.h"
 extern "C" bool nx_adsp_qup_live(bool);
 extern "C" bool nx_bt_qup_ready();
 extern "C" int nx_usb_thermals();
@@ -44,11 +44,24 @@ struct Window {
     }
 };
 class Board final {
-    Window pin[5],votes,core,source,wrap,se;
+    Window pin[5],resetLine[4],votes,core,source,wrap,se;
     const Port *port=nullptr;
-    const bool local;
+    const unsigned operation;
+    const bool local,device;
 public:
-    explicit Board(bool active):local(active) {}
+    explicit Board(unsigned q):operation(q),local(q==loop),device(readsDevice(q)) {}
+    static uint64_t pack(nx_battery::Reading &out) { return nx_battery_copy(&out); }
+    static bool rail(nx_trigger::Rail &out) { return !nx_trigger_rail(&out,live); }
+    bool openResets(unsigned mask) {
+        if (!device || mask!=resetMask(whichTarget(operation))) return false;
+        for (unsigned i=0;i<4;++i)
+            if ((mask&(1u<<i)) && (!live() || !resetLine[i].open(0x0f100000+resetPins[i]*0x1000,8)))
+                return false;
+        return true;
+    }
+    unsigned reset(unsigned index,unsigned off) const {
+        return index<4 && device && live()?resetLine[index].load(off):UINT32_MAX;
+    }
     static void fence() { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
     static void delay(unsigned us) { IODelay(us); }
     static uint64_t nowUs() {
@@ -61,7 +74,8 @@ public:
         return !armcpu_nx_qup_poll(id,action,&key);
     }
     bool open(const Port &p) {
-        if (port || (local && !p.uart())) return false;
+        if (port || (local && !p.uart()) || (device && &p!=ports+prerequisite(operation)-1))
+            return false;
         port=&p;
         for (unsigned i=0;i<p.count;++i) {
             const auto gpio=p.gpio(i);
@@ -87,17 +101,25 @@ public:
         return sm8550_gcc_update32(votes.v+(reg-0x52000)/4,clear,set);
     }
     bool connect(const Port &p,bool write) {
-        return port==&p && write==local && (!write || p.uart()) &&
+        return port==&p && write==(local || device) && (!write || p.uart()==local) &&
                wrap.open(p.wrapper(),8) && se.open(p.engine,p.hub()?0xe20:0x2008,write);
     }
     unsigned wrapper() const { return wrap.load(4); }
     bool read(unsigned reg,unsigned &out) const {
-        if (reg==0x780 && !local) return false;
+        if (reg==0x780 && !local && !device) return false;
         out=se.load(reg);
-        return out!=UINT32_MAX;
+        // A mapped RX port is destructive. Even an all-ones reply has
+        // been consumed. Let the reader retire the command and reject it.
+        return out!=UINT32_MAX || (device && reg==GENI_RX_FIFO && se.v && reg<se.length);
     }
     bool write(unsigned reg,unsigned value) {
-        if (!local || !port || !port->uart() || !se.v || reg>=se.length || !live()) return false;
+        if (!port || !se.v || (reg&3u) || reg>=se.length || !live()) return false;
+        if (device) {
+            if (port->uart() || !permitted(whichTarget(operation),reg,value)) return false;
+            se.v[reg/4]=value;
+            return true;
+        }
+        if (!local || !port->uart()) return false;
         switch (reg) {
             case 0x48: case 0x4c: case 0x7c: case 0x22c: case 0x254: case 0x25c:
             case 0x260: case 0x264: case 0x268: case 0x26c: case 0x280: case 0x284:
@@ -117,7 +139,7 @@ public:
 };
 
 unsigned busy,running,attempted,request;
-bool uartChecked;
+unsigned surveyed;
 Report latest{};
 void runOne(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"nx729j-qup");
@@ -128,11 +150,11 @@ void runOne(void *,wait_result_t) {
     if (!nx_adsp_qup_live(true) || (uart && !nx_bt_qup_ready()) || nx_usb_thermals())
         result.fail(Report::Denied);
     else {
-        Board hw(request==loop);
-        result=execute(hw,request);
+        Board hw(request);
+        result=readsDevice(request)?readDevice(hw,request):execute(hw,request);
     }
     latest=result;
-    if (request==1) uartChecked=result.ok();
+    if (request<=count && result.ok()) surveyed|=1u<<request;
     if (result.changed || result.retained || result.ok()) attempted|=1u<<request;
     __atomic_store_n(&running,0u,__ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -143,12 +165,14 @@ struct Guard {
 };
 } // namespace
 extern "C" int nx_qup_submit(unsigned which) {
-    if (!which || which>loop) return -EINVAL;
+    if (!which || which>lastRead) return -EINVAL;
     Guard lock;
     if (!lock.held || __atomic_load_n(&running,__ATOMIC_ACQUIRE) || latest.retained) return -EBUSY;
     if (attempted&(1u<<which)) return -EALREADY;
-    // Loopback is a distinct second request after a clean clocked survey.
-    if (which==loop && !uartChecked) return -EINVAL;
+    // No writable engine mapping until the same port completed an
+    // independent survey. Every request repeats the live checks.
+    const unsigned previous=prerequisite(which);
+    if (previous && !(surveyed&(1u<<previous))) return -EINVAL;
     if (!nx_adsp_qup_live(true) || ((which==1 || which==loop) && !nx_bt_qup_ready())) return -EBUSY;
     const unsigned old=request;
     request=which;
@@ -169,7 +193,8 @@ extern "C" int nx_qup_snapshot(char *text,unsigned cap) {
     if (!lock.held) return -EBUSY;
     const auto &r=latest;
     int n=0;
-    if (__atomic_load_n(&running,__ATOMIC_ACQUIRE))
+    const bool active=__atomic_load_n(&running,__ATOMIC_ACQUIRE);
+    if (active)
         n=snprintf(text,cap,"qup=running request=%u",request);
     else if (!r.request) n=snprintf(text,cap,"qup=idle");
     else n=snprintf(text,cap,
@@ -179,6 +204,16 @@ extern "C" int nx_qup_snapshot(char *text,unsigned cap) {
         r.initial,r.taken,r.cfg,r.hz,r.version,r.protocol,r.revision,r.tx,r.rx,r.dma,r.irq,
         r.activity,r.writes,r.echoed);
     if (n<=0 || unsigned(n)>=cap) { text[0]=0; return -EOVERFLOW; }
+    if (!active && readsDevice(r.request)) {
+        const auto &d=r.device;
+        const int extra=snprintf(text+n,cap-unsigned(n),
+            " supply=%u mv=%u lines=%u drive=%x level=%x mux=%x gates=%x device=%u txns=%u"
+            " touched=%u retired=%u chip=%08x state=%u",
+            d.rail,d.millivolts,d.lines,d.driving,d.resets,d.mux,d.gates,d.error,d.transfers,
+            d.touched,d.retired,d.chip,d.state);
+        if (extra<=0 || unsigned(extra)>=cap-unsigned(n)) { text[0]=0; return -EOVERFLOW; }
+        n+=extra;
+    }
     return n;
 }
 } // namespace nx_qup

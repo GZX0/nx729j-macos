@@ -6,7 +6,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
-#include "NxQupCheck.h"
+#include "NxQupDevices.h"
 using namespace nx_qup;
 using thread_t=int *;
 using wait_result_t=int;
@@ -17,8 +17,9 @@ static bool failThread=false,healthy=true,wifi=true;
 static int heat;
 static unsigned terminations,probes,allocs,releaseCount,descriptors,opened;
 static unsigned failAt,badLength,irqId,commands;
-static uint32_t pins[5][2],gccWords[0x53000/4],seWords[0x2008/4],wrapperWords[2];
+static uint32_t resets[4][2],pins[5][2],gccWords[0x53000/4],seWords[0x2008/4],wrapperWords[2];
 static const Port *selected;
+static unsigned selectedRead,railReads,packReads;
 static thread_t current_thread() { return &here; }
 static void thread_set_thread_name(thread_t t,const char *s) { assert(t==&here && !strcmp(s,"nx729j-qup")); }
 static void thread_deallocate(thread_t t) { assert(t==&here); }
@@ -61,11 +62,16 @@ struct IODeviceMemory {
         unsigned *ptr=nullptr;
         if (base>=0xf100000) {
             const unsigned g=(base-0xf100000)/0x1000;
-            assert(g!=80 && g!=82 && size==(g==81?8u:4u));
+            assert(g!=80 && g!=82 && size==((g==81 || g==60 || g==61 || g==121 || g==123)?8u:4u));
+            for (unsigned i=0;i<4;++i) if (g==resetPins[i]) {
+                assert(readsDevice(selectedRead) && (resetMask(whichTarget(selectedRead))&(1u<<i)));
+                ptr=resets[i];
+            }
             for (unsigned i=0;i<p.count;++i) if (g==p.gpio(i)) ptr=pins[i];
         } else if (base==p.engine) {
             assert(size==(p.hub()?0xe20:0x2008) && irqId==p.id && !(gccWords[p.halt/4]>>31));
             ptr=seWords;
+            writable=readsDevice(selectedRead);
         } else if (base==p.wrapper()) {
             assert(size==8 && irqId==p.id && !(gccWords[p.halt/4]>>31));
             ptr=wrapperWords;
@@ -85,6 +91,16 @@ struct IODeviceMemory {
 extern "C" bool nx_adsp_qup_live(bool) { return healthy; }
 extern "C" bool nx_bt_qup_ready() { ++probes; return wifi; }
 extern "C" int nx_usb_thermals() { return heat; }
+extern "C" int nx_trigger_rail(nx_trigger::Rail *r,bool (*awake)()) {
+    assert(awake() && r && irqId && selectedRead>=7 && selectedRead<=8);
+    *r={nx_trigger::Rail::Ready,179,0x87,128,2960,2960}; ++railReads;
+    return 0;
+}
+extern "C" uint64_t nx_battery_copy(nx_battery::Reading *out) {
+    assert(out && irqId && readsDevice(selectedRead));
+    *out={2,78,1,1,8200000,1024000,300,900,980}; ++packReads;
+    return 1000;
+}
 extern "C" int armcpu_nx_qup_poll(uint32_t id,uint32_t op,uint64_t *key) {
     assert(id==selected->id && healthy);
     if (op==1) { assert(!irqId && !*key); irqId=id; *key=99; }
@@ -105,11 +121,12 @@ extern "C" bool sm8550_gcc_update32(volatile uint32_t *reg,uint32_t clear,uint32
 }
 static void boot() {
     assert(!task && !descriptors && !busy && !running);
-    attempted=request=0; uartChecked=false; latest={};
+    attempted=request=surveyed=selectedRead=packReads=railReads=0; latest={};
     irqId=allocs=opened=releaseCount=commands=failAt=badLength=0;
     memset(gccWords,0,sizeof gccWords);
     memset(seWords,0,sizeof seWords);
     memset(pins,0,sizeof pins);
+    for (unsigned i=0;i<4;++i) {resets[i][0]=0x203;resets[i][1]=i<2?2:0;}
     const auto &p=*selected;
     for (unsigned i=0;i<p.count;++i) pins[i][0]=p.uart()?(i==2?3:1):7;
     gccWords[p.halt/4]=0x80000000u;
@@ -163,4 +180,28 @@ int main() {
         }
     }
     assert(terminations==1+1+5+2*(10+4*7));
+    assert(nx_qup_submit(12)==-EINVAL);
+    for (unsigned q=firstRead;q<=lastRead;++q) {
+        const auto prior=prerequisite(q);
+        selected=ports+prior-1;
+        boot();
+        assert(nx_qup_submit(q)==-EINVAL && !opened && !task);
+        assert(!nx_qup_submit(prior)); dispatch();
+        assert(latest.ok() && !railReads && !packReads);
+        selectedRead=q;
+        commands=opened=releaseCount=0;
+        assert(!nx_qup_submit(q) && running);
+        dispatch();
+        // The bus is deliberately low. Reset, rail, clock and GPIO checks
+        // must all complete, but no write to the engine may be issued.
+        assert(!latest.ok() && latest.step==Report::Wiring && latest.error==Report::Busy);
+        assert(!latest.retained && !latest.device.touched && !latest.device.chip && !irqId);
+        assert(commands==4 && latest.writes==4 && opened==releaseCount);
+        assert(railReads==(q<=8?1u:0u) && packReads==1);
+        const int n=nx_qup_snapshot(out,sizeof out);
+        assert(n>0 && strstr(out,"qup=stopped") && strstr(out," lines=0 ") &&
+               strstr(out," touched=0 retired=0 chip=00000000 state=0"));
+        for (int i=2;i<=n;++i) assert(nx_qup_snapshot(out,i)==-EOVERFLOW && !out[0]);
+        assert(nx_qup_submit(q)==-EALREADY);
+    }
 }

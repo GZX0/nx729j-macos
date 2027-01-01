@@ -31,14 +31,19 @@ constexpr unsigned loop=count+1;
 static_assert(ports[0].halt==nx_bt::UartClock::Se6 && ports[1].halt==nx_bt::UartClock::Se0 &&
               ports[0].root==nx_bt::UartClock::Cmd && ports[0].gpio(4)==81);
 struct Report {
-    enum Step : unsigned { New, Guard, Interrupt, Pads, Source, Core, Branch, Wrapper, Engine, Local, Restore, Done };
+    enum Step : unsigned { New, Guard, Interrupt, Pads, Source, Core, Branch, Wrapper, Engine, Local, Restore,
+                           Done, Supply, Reset, Wiring, Timing, Sample, Recheck };
     enum Error : unsigned { Ok, Denied, Busy, Mapping, Mux, Config, Conflict, Halt, Unstable, Unsupported,
                             Active, Dma, Rejected, Expired, Bytes, Revoked, Quarantine };
     unsigned request=0;
     Step step=New;
     Error error=Ok;
     unsigned initial=0, taken=0, cfg=0, hz=0, version=0, protocol=0, revision=0;
-    unsigned tx=0, rx=0, dma=0, irq=0, activity=0, writes=0, echoed=0;
+    unsigned firmware=0, tx=0, rx=0, dma=0, irq=0, activity=0, writes=0, echoed=0;
+    struct Device {
+        unsigned rail=0, millivolts=0, lines=0, resets=0, driving=0, mux=0, gates=0;
+        unsigned error=0, transfers=0, touched=0, retired=0, chip=0, state=0;
+    } device{};
     bool changed=false, retained=false;
     bool ok() const { return step==Done && error==Ok && !retained; }
     bool fail(Error e) { if (error==Ok) error=e; return false; }
@@ -191,6 +196,24 @@ public:
     }
     bool holds() {
         return seen && stable() && common() && branch(true) && live();
+    }
+    uint64_t ticket() const { return key; }
+    // Normalize only observed GCC bits for the selected bus. Do not
+    // count a voted but currently gated branch as a live interconnect.
+    bool capture(unsigned bus,nx_pads::Observation &out) {
+        out={};
+        if (bus>=4 || &p!=&ports[bus+1] || !holds()) return false;
+        out.cfg[2*bus]=pins[0]; out.cfg[2*bus+1]=pins[1];
+        unsigned v;
+        if (!sample(p.vote(),v)) return false;
+        out.votes=p.hub()?((v&0x180)>>2)|((v&0xe000)>>6):v&31;
+        for (unsigned bit=0;bit<10;++bit) {
+            if (!(nx_pads::branches[bus]&(1u<<bit))) continue;
+            const auto &item=nx_pads::gcc[bit+2];
+            if (!sample(nx_pads::pages[item.page]+item.offset,v)) return false;
+            if (v&item.mask) out.off|=1u<<bit;
+        }
+        return holds();
     }
     // Unknown activity or lost ownership leaves the software reservation
     // in place. Only a verified idle engine can lose its clock.

@@ -138,7 +138,7 @@ static int nx_qup_start SYSCTL_HANDLER_ARGS {
   if (req->newptr && req->newlen!=sizeof which) return EINVAL;
   const int e=sysctl_handle_int(oidp,&which,0,req);
   if (e || !req->newptr) return e;
-  if (which<1 || which>6) return EINVAL;
+  if (which<1 || which>11) return EINVAL;
   if (!nx_qup_submit || !nx_qup_snapshot) return ENOTSUP;
   const int rc=nx_qup_submit((unsigned)which);
   return rc<0?-rc:rc;
@@ -153,7 +153,7 @@ static int nx_qup_read SYSCTL_HANDLER_ARGS {
   if (!n || n>=NX_REPORT_SIZE || result[n]) return EOVERFLOW;
   return SYSCTL_OUT(req,result,(size_t)n+1);
 }
-static const char d_nx_qup_start[] BDE_DC="NX729J 1 UART14, 2 SE8, 3-5 I2C hub engines, 6 isolated UART loopback";
+static const char d_nx_qup_start[] BDE_DC="NX729J 1 UART14, 2 SE8, 3-5 I2C hub engines, 6 isolated UART loopback, 7-11 fixed peripheral reads";
 static const char d_nx_qup[] BDE_DC="NX729J cached QUP result, no address or data access";
 SYSCTL_PROC(_kern, OID_AUTO, nxqup_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_qup_start, "I", d_nx_qup_start);

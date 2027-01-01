@@ -28,7 +28,7 @@ class Manifest(unittest.TestCase):
                 continue
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
-        self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h", "NxTriggerRail.h", "NxTriggerSupply.h",
+        self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h", "NxQupDevices.h", "NxAccessoryBus.h", "NxTriggerRail.h", "NxTriggerSupply.h",
                          "NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxNativeReport.h", "NxNativePipe.h", "NxNativeHost.h", "NxHidNative.inc",
@@ -59,6 +59,7 @@ class Manifest(unittest.TestCase):
                        "nxepss_sample", "nxepss", "_nx_epss_status",
                        "nxqup_start", "nxqup", "_nx_qup_submit", "_nx_qup_snapshot",
                        "_nx_bt_qup_ready", "_nx_adsp_qup_live", "_armcpu_nx_qup_poll",
+                       "_nx_trigger_rail", "_nx_battery_copy",
                        "nxgamekeys", "_nx_game_keys", "_nx_game_enable", "_nx_game_tick",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",
                        "_nx_aux_check_submit", "_nx_aux_submit", "_nx_aux_text",
@@ -94,7 +95,7 @@ class Manifest(unittest.TestCase):
                        "nxwcn_ready", "_nx_wifi_adsp_ready"):
             self.assertIn("b'" + symbol + "\\0'", stage)
         self.assertTrue({"NxWcnPower.h", "NxBtFifo.h",
-                         "NxAccessoryBus.h", "NxAdcConvert.h", "NxFanFeedback.h",
+                         "NxAdcConvert.h", "NxFanFeedback.h",
                          "NxSensorFiles.h", "NxSensorRpc.h"} <= host)
         self.assertTrue(any(isinstance(n, ast.keyword) and n.arg == "nx729j_host_headers_sha256"
                             and isinstance(n.value, ast.DictComp)

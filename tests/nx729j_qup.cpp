@@ -4,7 +4,8 @@
 #include <errno.h>
 #include <stdint.h>
 #include <string.h>
-#include "NxQupCheck.h"
+#include "NxQupDevices.h"
+#include "nx729j_accessory_model.h"
 using namespace nx_qup;
 using R=Report;
 
@@ -244,4 +245,5 @@ static void checks() {
     Model m(1);
     assert(!execute(m,0).ok() && !execute(m,loop+1).ok() && !m.prepared);
 }
-int main() { checks(); }
+#include "nx729j_qup_devices.h"
+int main() { checks(); devices(); }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Fixed on-chip check. The only active mode connects UART14 TX to RX
-// inside GENI. It never connects a pin, touches BT_EN, sends HCI, issues
-// an I2C command, attaches an interrupt, or maps a DMA buffer.
+// Requests 1..5 only survey controllers. Request 6 is the isolated
+// UART echo. Explicit accessory requests use the same clocked checks
+// before the fixed-address reader is allowed to access the FIFO.
 #pragma once
 #include "NxQupClock.h"
 namespace nx_qup {
@@ -52,7 +52,7 @@ template <class IO> class Check {
         // that the clock is safe to drop.
         clean=false;
         if (!owner.holds()) return fail(R::Revoked);
-        if (!io.connect(p,r.request==loop)) return fail(R::Mapping);
+        if (!io.connect(p,r.request>=loop)) return fail(R::Mapping);
         const unsigned version=io.wrapper();
         if (version<0x20050000 || version>=0x40000000) return fail(R::Unsupported);
         r.version=version;
@@ -73,7 +73,8 @@ template <class IO> class Check {
         io.fence();
         for (unsigned i=n;i;--i) if (!is(fields[i-1],data[i-1])) return fail(R::Unstable);
         if (!owner.holds() || io.wrapper()!=version || !owner.holds()) return fail(R::Unstable);
-        r.protocol=(data[Firmware]>>8)&255;
+        r.firmware=data[Firmware];
+        r.protocol=(r.firmware>>8)&255;
         r.revision=data[Firmware]&255;
         const unsigned mask=version<0x300a0000?63:255;
         r.tx=p.hub()?16u:(data[TxGeometry]>>16)&mask;
@@ -210,6 +211,12 @@ template <class IO> class Check {
     }
 public:
     Check(IO &hw,const Port &port,R &report):io(hw),p(port),r(report),owner(hw,port,report) {}
+    template<class Reader> void device(Reader &reader) {
+        if (r.request<=loop || p.uart()) { r.fail(R::Denied); return; }
+        if (owner.start() && inspect()) reader.run(owner,clean);
+        owner.finish(clean && !stopped);
+        if (!r.ok()) r.device.chip=r.device.state=0;
+    }
     void run() {
         if (owner.start() && inspect() && r.request==loop) (void)local();
         owner.finish(clean && !stopped);
