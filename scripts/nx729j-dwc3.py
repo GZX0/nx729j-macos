@@ -43,6 +43,11 @@ constexpr uint32_t kIrq = 133 + 32;
     section("Region gGcc,", "void stage(", """\
 Region gGcc, gScratch, gPhy, gTcsrMap, gQmpPhy;
 IOLock *gPhyMuxLock;
+// DisplayPort coordination is linked into the board image before USB is
+// explicitly admitted. Keep those entry points inert during desktop startup
+// so a display probe cannot touch QMP or retimer registers while the Type-C
+// lease is unsettled. bringUp enables this only after the full handoff.
+bool gUsbStarted = false;
 bool gSuperSpeed, gDpModeActive, gDpFourLane, gDpReverse;
 uint16_t gRetimerId;
 void barrier();
@@ -137,6 +142,15 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     replace("    if (!clocksAndResets())", "    if (!grant.valid() || !clocksAndResets())")
     replace("    if (!repeater(true, false))", "    if (!grant.valid() || !repeater(true, false))")
     replace("    phyInit();", "    if (!grant.valid()) {stage(-18); return false;}\n    phyInit();")
+    # DisplayPort calls can arrive before the deferred USB worker has
+    # completed bring-up. Gate both exported coordination hooks until the
+    # controller owns its rails and PHY. This avoids touching QMP during the
+    # normal desktop boot path and leaves an explicit usb start fully usable.
+    replace("    stage(9);\n    return true;", "    stage(9);\n    gUsbStarted = true;\n    return true;")
+    replace('extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;',
+            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gUsbStarted || !gGcc.va || mode > 3u) return -19;')
+    replace('extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;',
+            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gUsbStarted || !gGcc.va) return -19;')
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;
