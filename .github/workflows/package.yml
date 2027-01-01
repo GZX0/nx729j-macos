@@ -331,9 +331,41 @@ jobs:
         if: inputs.target != 'kernel'
         run: |
           cd UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos
+          # The generic macOS release menu contains destructive Data setup and
+          # reset entries. NX729J keeps its persistent Data and ships the
+          # already-tested two-entry daily menu. Repack only the embedded FAT
+          # and leave the new kernel, firmware volume and DTB untouched.
+          python3 "$GITHUB_WORKSPACE/device/scripts/repack-nx729j-v4.py" boot/boot.img boot/boot.daily.img --menu-file "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml"
+          mv boot/boot.daily.img boot/boot.img
+          python3 - "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml" <<'PY'
+          import hashlib, importlib.util, json, pathlib, sys, tomllib
+          menu_path = pathlib.Path(sys.argv[1])
+          spec = importlib.util.spec_from_file_location("nx729j_v4", pathlib.Path(sys.argv[1]).parents[2] / "scripts/repack-nx729j-v4.py")
+          module = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(module)
+          payload = pathlib.Path("payload/payload.img")
+          data = bytearray(payload.read_bytes())
+          config = menu_path.read_text(encoding="ascii")
+          module.validate_daily_menu(config)
+          module.patch_menu(data, config)
+          payload.write_bytes(data)
+          manifest_path = pathlib.Path("package.manifest.json")
+          manifest = json.loads(manifest_path.read_text())
+          menu = tomllib.loads(config)
+          args = menu["entry"][0]["args"]
+          for name in ("boot.img", "payload.img"):
+              path = pathlib.Path("boot" if name == "boot.img" else "payload") / name
+              blob = path.read_bytes()
+              manifest["outputs"][name] = {"bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+          manifest["kernel_command_line"] = args
+          manifest["kernel_command_line_bytes"] = len(args.encode("ascii"))
+          manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+          PY
           python3 "$GITHUB_WORKSPACE/device/scripts/check-nx729j-boot.py" boot/boot.img
           mkdir check
           mcopy -i payload/payload.img ::/EFI/UniXNU/unixnu.toml check/
+          cmp "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml" check/unixnu.toml
+          rm -f check/unixnu.toml
           mcopy -i payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.vroot check/
           python3 "$GITHUB_WORKSPACE/device/scripts/nx729j-root.py" --stage check
           set -o pipefail

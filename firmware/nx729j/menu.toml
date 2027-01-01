@@ -1,18 +1,19 @@
 version = 1
 [boot]
+timeout = -1
+fallback_timeout=120
 default = "shutdown"
-timeout = 60
-[ui]
-title = "UniXNU - NX729J"
 [kits]
-autoload = false
+autoload=false
 [[entry]]
-id = "shutdown"
-title = "NX729J RAM disk OK - Power off"
-type = "action"
-action = "shutdown"
+id="xnu"
+title="macOS"
+type="xnu"
+path="Payloads/kernel.macho"
+initrd="Payloads/scratch-data.img"
+args="-v debug=0x14e kt_fixed_zones=120 -no_slto_panic use_contiguous_hint=0 native-source-storage=1 native-ufs-root=1 offline-mobile-graphics-load=1 offline-legacy-register=1 offline-legacy-gop=1 offline-legacy-unit-scale=2 offline-legacy-pm=1 offline-legacy-validate=1 offline-legacy-transfer=1 offline-legacy-phase=4 aks=1 aks-sls=3 aks-data-identity=2 aks-keybag=1 nx-touch=2 buttons=2 data-persist=2 cpufreq=0 dpu-scanout=0 no-lc=1 vsync=120 vsync-fixed=1 adsp=2 audio=0 apfs-boot-shim=1 gpu-power=9 gpu-metal=1 fb-gpu=0 gpu-addon=1 timebase-hz=24000000 vm_compression_limit=163840 smp=1 usb=0 ethernet=1 log=1 native-ufs-coherent=0 native-ufs-wb=0 vc-text=1 board-clock=0 platform-sleep=0 cpufreq-boost=0 thermal=0 thermal-level=0 boot-payload-release=0 data-fua=1 armcpu-spi-ipi=1 armcpu-self-ipi=1 memory-outside=0 nx-wdt=1 gpu-preempt=0 nx-panel=4 cam=0 wifi=5 nx-wcn-power=1 sheng-video=0 nx-dma=1 battery=2 als=0 nx-co=1 log-audio=1 enable-jobs=com.openssh.sshd offline-key-events=1 nx-bl=1 -nxr"
 [[entry]]
-id = "reset"
-title = "Restart"
-type = "action"
-action = "reset"
+id="shutdown"
+title="Power off"
+type="action"
+action="shutdown"
