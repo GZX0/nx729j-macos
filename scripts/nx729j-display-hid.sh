@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Explicit USB2 HID, DPTX0 AUX read or RBR test on a powered monitor.
 # Pin C uses four DP lanes. The explicit -pin-d display actions use two.
+# park-pipe is a separate request on an otherwise unused USB-only PHY.
+# It leaves the controller halted on UTMI. Only a new check can start DP.
 # train-link reports synchronization only.
 # Only test-pattern may request the built-in P0 video generator.
 # test-scanout uses a separate two-sample grant and private DPU memory.
@@ -21,7 +23,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -30,17 +32,19 @@ aux=0
 scan=0
 desktop=0
 duplex=0
+pipe=0
 refresh=0
 pin_d=0
 case "$1" in
     test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
-    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d|check-dock-pin-d|start-dock-pin-d)
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d|check-dock-pin-d|start-dock-pin-d|check-pipe-pin-d|park-pipe-pin-d)
         pin_d=1; set -- "${1%-pin-d}" ;;
 esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
     stop-desktop) desktop=2 ;;
+    check-pipe|park-pipe) aux=$1; pipe=1; independent=0; preflight=nxdp_pipe_check; start=nxdp_pipe_park ;;
     check-dock|start-dock) aux=$1; scan=1; desktop=1; duplex=1; independent=0; preflight=nxdp_hid_check; start=nxdp_hid_start ;;
     check-desktop|start-desktop) aux=$1; scan=1; desktop=1; independent=0; preflight=nxdp_desk_check; start=nxdp_desktop ;;
     check-scanout|test-scanout) aux=$1; scan=1; independent=0; preflight=nxdp_scan_check; start=nxdp_scan ;;
@@ -105,7 +109,7 @@ signal() {
             $4!~/^age_ms=[0-9]+$/ || substr($4,8)+0>=27000 ||
             $5!~/^orientation=(normal|reverse)$/ || $6!="svid=ff01" ||
             $7!=(split_lanes?"mux=3":"mux=2") || $8!=(split_lanes?"pin=4":"pin=3") || $9!="hpd=1" ||
-            ($10!="irq_event=0" && (service=="0" || service=="check-dock" || service=="start-dock" || $10!="irq_event=1")) ||
+            ($10!="irq_event=0" && (service=="0" || service=="check-dock" || service=="start-dock" || service=="check-pipe" || service=="park-pipe" || $10!="irq_event=1")) ||
             $11!=(split_lanes?"dp_mux_lanes=2":"dp_mux_lanes=4") || $18!="applied=0") exit 1
         if (gen && ($12!="aux_target=" substr($5,13) || $13!="gate=hpd" ||
             $14!="gen=" gen || $15!=(split_lanes?"qmp_plan=usb3-dp2":"qmp_plan=dp4") ||
@@ -346,13 +350,58 @@ plane_result() {
     }
     END {if (NR!=1) exit 1}'
 }
+pipe_result() {
+    left=20
+    while :; do
+        row=$(read_one kern.nxdp_pipe) || return 1
+        case "$row" in
+            pipe=busy|"pipe=running gen=$1") ;;
+            *)
+                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v prior="$4" '
+                NR!=1 || NF!=13 || $1!="pipe=" stage || $2!="gen=" g || $3!="input=" i ||
+                $4!=(stage=="checked"?"stage=5":"stage=10") || $5!="rail=2" || $6!="page=000" ||
+                $7!="reg=00000000" || $8!="value=00000000" || $9!~/^from=[07]$/ ||
+                $10!="reverse=" (side=="cc2"?1:0) || $12!="recovery=0" || $13!="retained=0" {exit 1}
+                stage=="checked" {if ($11!="writes=0") exit 1; print; next}
+                {split(prior,old," "); if ($9!=old[9] || $11!=($9=="from=0"?"writes=10":"writes=7")) exit 1; print}
+                END {if (NR!=1) exit 1}' || { printf '%s\n' "$row" >&2; return 1; }
+                return 0 ;;
+        esac
+        [ "$left" -gt 0 ] || return 1
+        left=$((left-1)); /bin/sleep 0.10
+    done
+}
 tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
+if [ "$pipe" = 1 ]; then
+    [ "$(read_one kern.nxhid_watch)" = watch=off ] || stop 'An input session is already active.'
+    case "$(read_one kern.nxdp_pipe)" in
+        pipe=idle|pipe=checked\ *|pipe=blocked\ *) ;;
+        *) stop 'PIPE unavailable or already used.' ;;
+    esac
+fi
 side=${tag%% *}
 first=$(measure sample-first) || stop 'First PD and USB input pair rejected.'
 set -- $first
 g=$1; p=$2; pd=$3
+if [ "$pipe" = 1 ]; then
+    case "$pd" in rdo=[1-7][2367abef]??????-bc=[0-3]) ;; *) stop 'PD contract does not allow USB data.' ;; esac
+fi
 [ "$(signal "$g")" = "$tag" ] || stop 'Display changed before preflight.'
 /usr/sbin/sysctl -w "kern.$preflight=$g" >/dev/null || stop 'Preflight rejected.'
+if [ "$pipe" = 1 ]; then
+    checked=$(pipe_result "$g" "$p" checked '') || stop 'No halted USB-only PIPE handoff.'
+    printf '%s\n' "$checked"
+    [ "$aux" != check-pipe ] || exit 0
+    second=$(measure sample-follow "$g" "$p") || stop 'Second PIPE pair rejected.'
+    set -- $second
+    [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
+        [ "$(read_one kern.nxhid_watch)" = watch=off ] &&
+        [ "$(read_one kern.nxdp_pipe)" = "$checked" ] && [ "$(signal "$1")" = "$tag" ] ||
+        stop 'Connector or ownership changed before PIPE release.'
+    /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'PIPE release rejected.'
+    pipe_result "$1" "$2" isolated "$checked" || stop 'PIPE release unconfirmed. Do not repeat.'
+    exit 0
+fi
 if [ "$aux" != 0 ]; then
     checked=$(aux_result "$g" "$p" checked) || stop 'DPTX0 preflight did not pass.'
     printf '%s\n' "$checked"

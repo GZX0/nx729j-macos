@@ -16,6 +16,7 @@ fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
 fake_sleep() {
     case "$arg" in
+        *pipe*) [ "$1" = 0.10 ] || exit 89 ;;
         *desktop*|*dock*) [ "$1" = 0.20 ] || exit 89 ;;
         *) [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89 ;;
     esac
@@ -39,6 +40,31 @@ fake_sysctl() {
         "-w kern.nxdp_desktop=10") echo desktop >> calls; : > started ;;
         "-w kern.nxdp_hid_check=9") echo dock-check >> calls; : > docked ;;
         "-w kern.nxdp_hid_start=10") echo dock >> calls; : > started ;;
+        "-w kern.nxdp_pipe_check=9") echo pipe-check >> calls; : > inspected ;;
+        "-w kern.nxdp_pipe_park=10") echo park >> calls; : > parked ;;
+        "-n kern.nxdp_pipe")
+            if [ "$fault" = used ]; then echo "pipe=isolated gen=5"; return 0; fi
+            if [ ! -f inspected ]; then echo pipe=idle; return 0; fi
+            kind=checked; id=9; pair=4; phase=5; src=0; writes=0; reverse=0; hold=0; recovery=0
+            if [ "$fault" = split ]; then src=7; fi
+            if [ "$fault" = flip ]; then reverse=1; fi
+            if [ "$fault" = bad ]; then phase=6; fi
+            if [ "$fault" = owner ] && [ -f two ]; then id=10; fi
+            if [ "$fault" = touched ]; then writes=1; fi
+            if [ "$fault" = blocked ]; then kind=blocked; fi
+            if [ -f parked ]; then
+                if [ "$fault" = delayed ] && [ ! -f returned ]; then
+                    : > returned; echo "pipe=running gen=10"; return 0
+                fi
+                kind=isolated; id=10; pair=5; phase=10; writes=10
+                if [ "$src" = 7 ]; then writes=7; fi
+                if [ "$fault" = lost ]; then hold=1; fi
+                if [ "$fault" = released ]; then recovery=1; fi
+                if [ "$fault" = count ]; then writes=9; fi
+                if [ "$fault" = other ]; then src=7; writes=7; fi
+                if [ "$fault" = old ]; then pair=4; fi
+            fi
+            echo "pipe=$kind gen=$id input=$pair stage=$phase rail=2 page=000 reg=00000000 value=00000000 from=$src reverse=$reverse writes=$writes recovery=$recovery retained=$hold" ;;
         "-w kern.nxdp_stop=10") echo close >> calls; : > closing ;;
         "-n kern.nxdp_stop") [ "$fault" != nostop ] || return 1;echo 0 ;;
         "-n kern.nxdp_session")
@@ -136,6 +162,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxdp_pipe_check kern.nxdp_pipe_park kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_hid_check kern.nxdp_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_desk_check kern.nxdp_desktop kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_scan_check kern.nxdp_scan kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -170,6 +197,10 @@ fake_sysctl() {
         "-w kern.nxhid_keep=10") [ -f two ] || exit 96; echo arm >> calls ;;
         "-w kern.nxhid_keep=0") echo cancel >> calls ;;
         "-n kern.nxhid_watch")
+            case "$arg" in *pipe*)
+                if [ "$fault" = armed ] && [ -f two ]; then echo watch=armed; else echo watch=off; fi
+                return 0 ;;
+            esac
             if [ -f docked ]; then
                 if [ ! -f started ]; then
                     if [ -f two ] && [ "$fault" = armed ]; then echo watch=armed;else echo watch=off;fi
@@ -219,6 +250,7 @@ else [ "$*" = sample-first ] || exit 93; fi
 read problem < mode
 echo measure >> calls
 rdo=12340000
+if [ "$problem" = nodata ]; then rdo=10340000; fi
 uv=4797000
 if [ -f one ]; then
     : > two
@@ -260,6 +292,7 @@ class DisplayHid(unittest.TestCase):
                 expects.update({"check-scanout":"plane=checked","test-scanout":"plane=scanned"})
                 expects.update({"check-desktop":"desk=checked","start-desktop":"desk=presenting","stop-desktop":"desk=stopped"})
                 expects.update({"check-dock":"desk=checked","start-dock":"mode=7"})
+                expects.update({"check-pipe":"pipe=checked","park-pipe":"pipe=isolated"})
                 if arg.startswith("start-dock"):
                     self.assertIn("desk=presenting",p.stdout)
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
@@ -341,6 +374,22 @@ class DisplayHid(unittest.TestCase):
         for fault in ("serial","extra","wrong","detached","bad_gen","allblank","retained"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace+" close",arg="start-dock")
+
+    def test_park_pipe(self):
+        self.simulate("ok",0,"measure pipe-check",arg="check-pipe")
+        self.simulate("split",0,"measure pipe-check",arg="check-pipe-pin-d")
+        for fault in ("pulse","expired","used","split"):
+            self.simulate(fault,1,"",arg="park-pipe")
+        self.simulate("nodata",1,"measure",arg="park-pipe")
+        for fault in ("flip","bad","touched","blocked"):
+            self.simulate(fault,1,"measure pipe-check",arg="park-pipe")
+        for fault in ("voltage","contract","stale","owner","changed","armed","late-pulse"):
+            self.simulate(fault,1,"measure pipe-check measure",arg="park-pipe")
+        trace="measure pipe-check measure park"
+        self.simulate("delayed",0,trace,arg="park-pipe")
+        self.simulate("split",0,trace,arg="park-pipe-pin-d")
+        for fault in ("lost","released","count","other","old"):
+            self.simulate(fault,1,trace,arg="park-pipe")
 
     def test_pattern(self):
         self.simulate("ok",0,"measure aux-check measure chart",arg="test-pattern")

@@ -59,6 +59,8 @@ class Manifest(unittest.TestCase):
                        "nxdp_stop", "_nx_desk_stop_submit",
                        "nxdp_hid_check", "nxdp_hid_start", "_nx_desktop_hid_begin",
                        "_nx_dock_check_submit", "_nx_dock_submit",
+                       "nxdp_pipe_check", "nxdp_pipe_park", "nxdp_pipe",
+                       "_nx_park_check_submit", "_nx_park_submit", "_nx_park_text",
                        "_nx_desktop_begin", "_nx_desktop_proof", "_nx_desktop_portal",
                        "_nx_external_prepare", "_nx_external_signal",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",

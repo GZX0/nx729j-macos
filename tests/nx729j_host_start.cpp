@@ -102,7 +102,9 @@ struct IOMemoryMap {
 #include "nx729j_aux_board.h"
 #include "nx729j_dpu_wire.h"
 static model::Board *displayModel;
-static bool scanHeating=false,dockFixture;
+static bool scanHeating=false,dockFixture,parking;
+static bool failParkGate,loseDuringPark;
+static unsigned gated,switchTime;
 static void advanceUsb(unsigned);
 static void IODelay(unsigned us) {
     elapsed+=us;
@@ -148,7 +150,8 @@ struct IODeviceMemory {
         assert(!passive || (index!=4 && index!=9 && index!=12));
         if (index>=17) assert(scanModel && (passive || (dockFixture && displayWriting)));
         const bool scanWrite=index==18 || index==20 || index==21 || index==23 || index==25;
-        const bool ro=passive || (dockFixture && index>=13) ?
+        const bool ro=parking ? index!=2 && index!=5 && index!=11 && index!=13 :
+            passive || (dockFixture && index>=13) ?
             index!=2 && !(displayWriting && ((index>=13 && index<17) || scanWrite)) :
             index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
         assert(index<13 || (index==13 && superFixture) || (index==15 && coldFixture) || displayModel);
@@ -205,6 +208,17 @@ static int repeater(volatile uint32_t *window,int id,uint8_t addr,uint8_t v) {
 }
 static void barrier() {
     ++fences;
+    if (parking) {
+        assert(!M::locked && !M::writes && !writes && !displayWriting && !word(0xa600040));
+        if (!gated) {
+            if (fences>1) assert(elapsed>=switchTime+5);
+            switchTime=elapsed;
+            constexpr unsigned seq[]={0x104,0x10d,13};
+            assert(fences<=3 && word(0xa6f8808)==seq[fences-1]);
+            if (loseDuringPark && fences==1) highVoltage=true;
+        } else assert(word(0x139068)==0x80000000 && word(0xa6f8808)==13);
+        return;
+    }
     if (displayModel && !dockFixture) {assert(displayWriting && !M::locked && !M::writes);return;}
     assert(!M::locked && M::writes==16 && !unplug);
     if (coldFixture) {
@@ -470,6 +484,14 @@ extern "C" uint32_t nx_ss_hid_input(uint32_t g) {return nx_ss_input(g);}
 extern "C" bool nx_ac_awake() { return power; }
 extern "C" bool nx_touch_supply_ready() { return true; }
 extern "C" bool sm8550_gcc_update32(volatile uint32_t *p,uint32_t clear,uint32_t set) {
+    if (parking) {
+        assert(!M::locked && !M::writes && !writes && !gated && p==&word(0x139068) && clear==1 && !set);
+        assert(*p==1 && word(0xa6f8808)==13 && word(0x88e9c44)==3);
+        ++gated;
+        if (failParkGate) return false;
+        *p=0x80000000;
+        return true;
+    }
     if (coldFixture && p!=&word(0x112000)) {
         assert(!M::locked && M::writes==16 && word(0xa6f8808)==13);
         if (p==&word(0x13906c)) {
@@ -807,6 +829,7 @@ static void superSpeed(const char *mode) {
     assert(revoked==unsigned(paired) && !pending);
 }
 static void duplexProbe(const char *arg,model::Screen &hw) {
+    const unsigned original=fences;
     desktopCase=arg;
     scanModel=&hw;
     displayModel=&hw;
@@ -829,7 +852,7 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
     }
     assert(!nx_dock_check_submit(generation) && pending && nx_dock_submit(generation)==-EBUSY);
     run();next();
-    assert(!hw.writes && !hw.maps && !hw.stores && !fences && !writes && !M::writes && !M::locks && mapped==closed);
+    assert(!hw.writes && !hw.maps && !hw.stores && fences==original && !writes && !M::writes && !M::locks && mapped==closed);
     if (deskCase("-deny")) {
         assert(deskRead("desk=blocked") && nx_dock_submit(generation)==-EAGAIN && !pending);
         return;
@@ -886,7 +909,88 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
     assert(nx_dock_submit(generation)<0 && nx_dock_check_submit(generation)<0 &&
            nx_desk_check_submit(generation)<0 && nx_host_rearm(generation-1)<0 && !pending);
 }
+static void parkProbe(const char *arg,model::Screen &hw) {
+    using namespace nx_pipe::park;
+    const bool utmi=strstr(arg,"-utmi");
+    const auto next=[](){++generation;++pairId;epoch+=100;};
+    auto result=[](const char *what){
+        return nx_park_text(line,sizeof line)>0 && strstr(line,what);
+    };
+    word(0x139000)=0;
+    word(branch)=1;word(mux)=0;word(scratch)=utmi?13:4;
+    word(nx_pipe::base)=1;word(nx_pipe::base+4)=0;word(nx_pipe::base+8)=1;
+    word(nx_pipe::base+0x10)=2|(word(0xf10b004)&1);
+    word(hold)=splitLanes?0:3;
+    word(pcs)=0;word(pcs+0x40)=1;word(pcs+0x44)=3;word(pcs+0x14)=0;
+    if (strstr(arg,"-owner")) word(nx_pipe::base)=3;
+    if (strstr(arg,"-video")) word(0xaf08050)=1;
+    if (strstr(arg,"-busy")) word(global+0x40c)=4;
+    if (strstr(arg,"-power")) word(nx_pipe::base+0x2a18)=0x7d;
+    if (strstr(arg,"-mode")) word(nx_pipe::base+0x10)^=1;
+    if (strstr(arg,"-sleep")) power=false;
+    assert(result("pipe=idle") && !nx_park_text(nullptr,0));
+    assert(nxHostQueue(generation,false,false,15)==-EINVAL && nxHostQueue(generation,true,true,32)==-EINVAL);
+    assert(nx_park_submit(generation)==-EAGAIN && !pending);
+    if (attention) {
+        assert(nx_park_check_submit(generation)==-EAGAIN && !mapped && !pending);
+        return;
+    }
+    assert(!nx_park_check_submit(generation) && result("pipe=running") &&
+           nx_park_submit(generation)==-EBUSY);
+    run();next();
+    assert(!fences && !writes && !hw.writes && !M::writes && !M::locks && mapped==closed);
+    if (strstr(arg,"-deny")) {
+        assert(result("pipe=blocked") && nx_park_submit(generation)==-EAGAIN && !pending);
+        return;
+    }
+    assert(result("pipe=checked") && result("writes=0") && result("retained=0"));
+    assert(nx_dock_submit(generation)==-EAGAIN && nx_desk_submit(generation)==-EAGAIN &&
+           nx_screen_hid_submit(generation)==-EAGAIN && !pending);
+    if (strstr(arg,"-pair") || strstr(arg,"-event") || strstr(arg,"-contract")) {
+        if (strstr(arg,"-pair")) ++pairId;
+        if (strstr(arg,"-event")) changePan=true;
+        if (strstr(arg,"-contract")) changeContract=true;
+        assert(nx_park_submit(generation)==-EAGAIN && !pending && !writes && !fences);
+        return;
+    }
+    if (strstr(arg,"-other")) word(0x139030)=0x104;
+    failParkGate=strstr(arg,"-gate");
+    loseDuringPark=strstr(arg,"-loss");
+    parking=true;
+    assert(!nx_park_submit(generation) && result("pipe=running") && pending);
+    run();next();
+    parking=false;
+    assert(!writes && !hw.writes && !M::writes && !M::locks && !attached && !controller && !inputHub);
+    assert(!nx_park_text(line,6) && !line[0]);
+    if (strstr(arg,"-other")) {
+        assert(result("pipe=blocked") && !fences && !gated && mapped==closed);
+        return;
+    }
+    assert(word(scratch)==13);
+    if (failParkGate || loseDuringPark) {
+        assert(result("pipe=retained") && mapped>closed && reports("host=retained") &&
+               word(branch)==1 && word(nx_pipe::base)==1 && word(pcs+0x44)==3 &&
+               gated==unsigned(failParkGate) && fences==3);
+        assert(nx_park_submit(generation)<0 && nx_dock_check_submit(generation)<0);
+        return;
+    }
+    assert(result("pipe=isolated") && result(utmi?"writes=7":"writes=10") &&
+           result("retained=0") && gated==1 && fences==(utmi?6:9));
+    assert(mapped==closed && word(branch)==0x80000000 && word(pcs)==1 && word(hold)==15);
+    assert(!word(nx_pipe::base) && !word(pcs+0x44) && !word(pcs+0x40) && word(nx_pipe::base+4)==1);
+    assert((word(global+0x110)&0x3800)==0x2000 && word(scratch+8)==0x10000000 && !word(scratch+0x28));
+    assert(nx_park_check_submit(generation)==-EALREADY && nx_park_submit(generation)==-EALREADY);
+    assert(nx_dock_submit(generation)==-EAGAIN && !pending);
+    if (strstr(arg,"-launch")) {
+        // Continue with the actual registers, not a second initial handoff.
+        for (const unsigned pa:changed) hw.word(pa)=word(pa);
+        const unsigned keep[]={branch,mux,0x139000,nx_pipe::base+8,nx_pipe::base+0x10};
+        for (unsigned pa:keep) hw.word(pa)=word(pa);
+        duplexProbe(arg,hw);
+    }
+}
 static void desktopProbe(const char *arg,model::Screen &hw) {
+    if (strstr(arg,"-park")) return parkProbe(arg,hw);
     if (strstr(arg,"-dock")) return duplexProbe(arg,hw);
     desktopCase=arg;
     scanModel=&hw;

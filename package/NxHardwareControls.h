@@ -316,7 +316,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 20 ? nx_desk_text :
+  int (*snapshot)(char *, size_t) = arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
                                      arg2 == 19 ? nx_scan_text : arg2 == 18 ? nx_chart_text :
                                      arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
                                      arg2 == 15 ? nx_pan_refresh_text :
@@ -682,6 +682,38 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdp_desktop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LO
             nx_desk_action, "I", d_nx_desk);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_session, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 20,
             nx_connector_snapshot, "A", d_nx_session);
+// The read-only result has no address/bit input. These actions only accept
+// a generation, with distinct admission for inspection and for release.
+static inline __attribute__((always_inline)) int nx_park_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if ((unsigned)arg2>1u || value<2+arg2) return EINVAL;
+  if (!nx_park_text || !nx_host_text || !nx_park_check_submit || !nx_park_submit) return ENOTSUP;
+  const int rc=arg2 ? nx_park_submit((unsigned)value) : nx_park_check_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static int nx_park_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_park_request(oidp,arg1,0,req);
+}
+static int nx_park_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_park_request(oidp,arg1,1,req);
+}
+static const char d_nx_park_check[] BDE_DC = "NX729J verify an idle USB-only PIPE and halted DWC3";
+static const char d_nx_park[] BDE_DC = "NX729J release one inherited USB-only PIPE for DP with USB2";
+static const char d_nx_park_result[] BDE_DC = "NX729J USB-only clock and lane release progress";
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_pipe_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_park_check_action, "I", d_nx_park_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_pipe_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_park_action, "I", d_nx_park);
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_pipe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 21,
+            nx_connector_snapshot, "A", d_nx_park_result);
 // Distinct SuperSpeed admissions, no implicit switch or fallback.
 static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)
