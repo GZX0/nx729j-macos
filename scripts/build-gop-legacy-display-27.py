@@ -1215,6 +1215,7 @@ if MACOS:
                                         'NxPanel.h', 'NxPanelCore.h', 'NxSlider.h', 'NxTsens.h', 'NxEpss.h', 'NxFanSense.h', 'NxFanPwm.h', 'NxGameSwitch.h',
                                         'NxAccessoryPads.h', 'NxAudio.h', 'NxWcd.h', 'NxDpSwitch.h', 'NxDpRoute.h', 'NxDpMode.h', 'NxQmp.h', 'NxIoPlan.h',
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
+                                        'NxAcmLive.h', 'NxAcmPeripheral.h',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h', 'NxSensorRoutes.h',

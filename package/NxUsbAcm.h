@@ -39,6 +39,8 @@ public:
         return epoch;
     }
     bool live(uint64_t id) const { return id && id == epoch && claimed && !closed; }
+    bool lineOpen() const { return dtr && !closed; }
+    bool inUse() const { return live(epoch); }
     void close(uint64_t id) {
         if (live(id)) stop();
     }

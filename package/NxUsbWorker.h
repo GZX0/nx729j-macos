@@ -11,8 +11,8 @@
 #endif
 
 namespace nx_usb {
-template<class Bus> class Worker final {
-    Owner<Bus> &owner;
+template<class Bus,class Device=Owner<Bus>> class Worker final {
+    Device &owner;
     const uint32_t uid;
     IOLock *lock = nullptr;
     ConsoleUser grant{};
@@ -56,7 +56,7 @@ template<class Bus> class Worker final {
         owner.pipe().stop();
         if (published) nodeChangedLocked();
     }
-    int pollLoop() {
+    int pollLoop(void (*notify)(void *),void *context) {
         unsigned retry = 0;
         for (;;) {
             if (!grant.current()) {
@@ -65,8 +65,10 @@ template<class Bus> class Worker final {
                 // Keep servicing USB control events before login. Limit
                 // registry lookups while the console is unavailable.
                 if (!retry) {
+                    const bool existed=published;
                     const int err = refresh();
                     if (err) return err;
+                    if (!existed && published && notify) notify(context);
                     retry = 50;
                 }
                 --retry;
@@ -87,12 +89,12 @@ template<class Bus> class Worker final {
         }
     }
 public:
-    Worker(Owner<Bus> &device, uint32_t user) : owner(device), uid(user) {}
+    Worker(Device &device, uint32_t user) : owner(device), uid(user) {}
     Worker(const Worker &) = delete;
     Worker &operator=(const Worker &) = delete;
     // Call once after Owner::start(). No retry or release of pinned
     // memory on error. Owner::phase() reports a retained controller.
-    int run() {
+    int run(void (*notify)(void *)=nullptr,void *context=nullptr) {
         if (__atomic_exchange_n(&started, 1u, __ATOMIC_ACQ_REL)) return EBUSY;
         if (owner.phase() != Phase::Online) return ENXIO;
         if (uid != 501 || !(lock = IOLockAlloc())) {
@@ -100,7 +102,7 @@ public:
             return uid == 501 ? ENOMEM : EINVAL;
         }
         IOLockLock(lock);
-        const int err = pollLoop();
+        const int err = pollLoop(notify,context);
         if (published) disableNodeLocked();
         owner.pipe().stop();
         auto previous = grant;

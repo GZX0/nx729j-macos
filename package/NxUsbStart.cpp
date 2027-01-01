@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Built into the NX729J macOS kernel only. UFS borrows no USB memory.
-// All SMMU reads/writes finish in its synchronous early handoff.
+// The legacy profile finishes its SMMU work in the synchronous handoff.
+// The online route below uses the separate, retained board worker domain.
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <kern/task.h>
@@ -11,6 +12,7 @@
 #include "NxUsbPort.h"
 #include "NxUsbBus.h"
 #include "NxUsbWorker.h"
+#include "NxAcmPeripheral.h"
 
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
@@ -187,6 +189,34 @@ struct Controller final {
 };
 } // namespace
 } // namespace nx_usb
+
+namespace nx_usb::pc {
+// No thread creation or UFS pointer here. The board worker remains the
+// sole owner while the node is published. Both the endpoint and its
+// disabled node callbacks must outlive this stack frame.
+struct OnlineController final {
+    using Device=Peripheral<nx_usb::Port>;
+    Device device{};
+    Worker<void,Device> worker{device,501};
+    static void *operator new(size_t,void *where) noexcept {return where;}
+};
+extern "C" bool nx_pc_run(const Backend *ops,Activity *out) {
+    static unsigned claimed;
+    if (!out || !ops || !ops->valid() ||
+        __atomic_load_n(&nx_acm_status[0],__ATOMIC_ACQUIRE) ||
+        __atomic_exchange_n(&claimed,1u,__ATOMIC_ACQ_REL)) return false;
+    alignas(OnlineController) static uint8_t onlineStorage[sizeof(OnlineController)];
+    auto &c=*(new(onlineStorage) OnlineController{});
+    const bool started=c.device.start(*ops);
+    int rc=0;
+    if (started) rc=c.worker.run(OnlineController::Device::registered,&c.device);
+    else if (c.device.phase()==Phase::Retained || c.device.phase()==Phase::Online)
+        c.device.halt();
+    *out=c.device.activity();
+    if (rc && out->error==None) out->error=Node;
+    return started && out->stage==Restored && out->halted;
+}
+} // namespace nx_usb::pc
 
 extern "C" void nx729j_begin_acm(uintptr_t base) {
     using namespace nx_usb;

@@ -28,6 +28,7 @@ class Port final {
     SenseChannels channels{};
     bool attempted = false, ready = false;
     unsigned dualStep = 0;
+    uint32_t computerMisc = 0;
     Vbus previous = Vbus::Unknown;
     uint32_t pending = 0, par1 = 0, par0 = 0;
 
@@ -158,6 +159,15 @@ public:
     Port(const Port &) = delete;
     Port &operator=(const Port &) = delete;
     bool healthy() const { return ready; }
+    // Optional, one-time binding for the later USB-A route. Apply it
+    // within the existing checks immediately before RUN and each write
+    // to the paired session. A detached safe-zero observation remains
+    // usable only for the orderly, stopped-controller restore.
+    bool bindComputer(uint32_t misc) {
+        if (!ready || dualStep || computerMisc || (misc!=0xa9 && misc!=0xab)) return false;
+        computerMisc=misc;
+        return true;
+    }
     bool prepare() {
         if (attempted) return false;
         attempted = true;
@@ -201,7 +211,10 @@ public:
         if (initial) *initial = sample;
         if (sample.state == -3) guard.poison();
         switch (portSignal(sample)) {
-        case PortSignal::Sink5V: return Vbus::Present;
+        case PortSignal::Sink5V:
+            if (computerMisc && (sample.misc!=computerMisc || sample.sm!=0x19 || sample.sink!=8))
+                return Vbus::Unknown;
+            return Vbus::Present;
         case PortSignal::Safe0V: return Vbus::Absent;
         default: return Vbus::Unknown;
         }
