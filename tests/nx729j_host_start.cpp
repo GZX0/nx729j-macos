@@ -318,7 +318,7 @@ extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {
 extern "C" bool nx_desktop_hid_begin(unsigned gen,unsigned pair) {
     assert(attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
     assert(dockFixture && inputHub && inputHub->running && inputHub->handoff && !detachedHid);
-    assert(deskCase("-vacant")?!attachedHid:bool(attachedHid));
+    assert((deskCase("-vacant") || deskCase("-native"))?!attachedHid:bool(attachedHid));
     assert(!scanModel->writes && !scanModel->stores && !M::frees && M::writes==16);
     if (deskCase("-lease")) return false;
     testXhcSimultaneous=true;
@@ -415,7 +415,17 @@ extern "C" bool nx_external_signal(void *p) {
             children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Full);
         }
     }
-    if (dockFixture && deskCase("-vacant")) {
+    if (dockFixture && deskCase("-native")) {
+        assert(inputHub->handoff && inputHub->running && !attachedHid && !reportedHid);
+        if (beats%12==4 && beats<=180) {
+            auto &children=inputHub->children;
+            memcpy(children.data,data,sizeof children.data);
+            children.report(1,0x81,8,0,0,4+beats/12);
+            children.report(2,0x82,5,7,beats/12+1,0xf8);
+            memcpy(data,children.data,sizeof children.data);
+            inputsSent+=2;
+        }
+    } else if (dockFixture && deskCase("-vacant")) {
         assert(inputHub->handoff && inputHub->running);
         auto &children=inputHub->children;
         if (deskCase("-arrive")) {
@@ -680,17 +690,22 @@ static Mailbox nativeMail{};
 static unsigned opened=0,ended=0;
 static Work desc{};
 static Counts totals{};
+#include "nx729j_native_dock.h"
 }
 extern "C" bool nx_native_watch_ready(unsigned g,unsigned input,unsigned mode) {
+    if (dockFixture) return deskCase("-native") && !M::locked && !watch && !(deskCase("-busy") && g==9) &&
+        g==generation && input==pairId && mode==nx_hid_watch::DesktopHid;
     return rp("-native") && !M::locked && rpArmed==g && g==generation &&
         input==pairId && mode==rpExpected && mode!=2;
 }
 extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
     using namespace natMock;
-    assert(rp("-native") && g==generation && !M::locked && !opened && inputHub);
+    assert((dockFixture?deskCase("-native"):rp("-native")) && g==generation && !M::locked && !opened && inputHub);
+    if (dockFixture && deskCase("-used")) return nullptr;
     ++opened;
     bus.portal={&nativeMail,
         [](void *,const Route &r){
+            if (dockFixture) return client.publish(r);
             assert(r.slot==1 && r.speed==3);
             Work irq{};
             return nativeMail.publish(r) && nativeMail.post({1,0x81,2,{}},irq) &&
@@ -698,11 +713,15 @@ extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
         },
         [](void *,uint64_t){assert(false);return false;},
         [](void *){return nativeMail.online();},
-        [](void *,uint64_t t,Work &w){return nativeMail.take(t,w);},
+        [](void *,uint64_t t,Work &w){
+            if (dockFixture) client.poll(t);
+            return nativeMail.take(t,w);
+        },
         [](void *,const Work &w,Result rc,const uint8_t *p,unsigned n){
             return nativeMail.finish(w,rc,p,n);
         },
         [](void *){
+            if (dockFixture) {nativeMail.stop();return;}
             Reply out{};
             assert(nativeMail.pop(desc,out) && out.status==Result::Done && out.bytes==18 && out.data[8]==0x42);
             nativeMail.stop();
@@ -712,7 +731,7 @@ extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
     return &bus;
 }
 extern "C" void nx_native_end(unsigned g) {
-    assert(rp("-native") && g==generation && !natMock::nativeMail.online() && !natMock::ended);
+    assert((dockFixture?deskCase("-native"):rp("-native")) && g==generation && !natMock::nativeMail.online() && !natMock::ended);
     ++natMock::ended;
 }
 #include "nx729j_replug_wire.h"
@@ -1055,7 +1074,10 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
     const auto next=[](){++generation; ++pairId; epoch+=100;};
     assert(nxHostQueue(generation,true,true,13)==-EINVAL && nxHostQueue(generation,true,false,14)==-EINVAL);
     assert(nxHostQueue(generation,false,true,13)==-EINVAL && nxHostQueue(generation,false,true,30)==-EINVAL);
-    assert(nx_dock_submit(generation)==-EAGAIN && !pending);
+    const bool system=deskCase("-native");
+    auto submit=system ? nx_dock_native_submit : nx_dock_submit;
+    assert(nxHostQueue(generation,true,true,38)==-EINVAL && nxHostQueue(generation,false,false,38)==-EINVAL);
+    assert(submit(generation)==-EAGAIN && !pending);
     if (attention) {
         assert(nx_dock_check_submit(generation)==-EAGAIN && !pending && !mapped);
         return;
@@ -1063,29 +1085,36 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
     // Neither the desktop-only nor the keyboard-only audit may authorize both.
     if (deskCase("-mixed")) {
         assert(!nx_desk_check_submit(generation));run();next();
-        assert(deskRead("desk=checked") && nx_dock_submit(generation)==-EAGAIN);
+        assert(deskRead("desk=checked") && submit(generation)==-EAGAIN);
         assert(!nx_screen_check_submit(generation));run();next();
-        assert(nx_dock_submit(generation)==-EAGAIN && !pending && !attached);
+        assert(submit(generation)==-EAGAIN && !pending && !attached);
     }
-    assert(!nx_dock_check_submit(generation) && pending && nx_dock_submit(generation)==-EBUSY);
+    assert(!nx_dock_check_submit(generation) && pending && submit(generation)==-EBUSY);
     run();next();
     assert(!hw.writes && !hw.maps && !hw.stores && fences==original && !writes && !M::writes && !M::locks && mapped==closed);
     if (deskCase("-deny")) {
-        assert(deskRead("desk=blocked") && nx_dock_submit(generation)==-EAGAIN && !pending);
+        assert(deskRead("desk=blocked") && submit(generation)==-EAGAIN && !pending);
         return;
     }
     assert(deskRead("desk=checked") && !attached && !watch);
     assert(nx_scan_submit(generation)==-EAGAIN && nx_desk_submit(generation)==-EAGAIN &&
            nx_screen_hid_submit(generation)==-EAGAIN && !pending);
-    if (deskCase("-stale") || deskCase("-contract") || deskCase("-event") || deskCase("-irqafter")) {
+    if (deskCase("-busy") || deskCase("-stale") || deskCase("-contract") || deskCase("-event") || deskCase("-irqafter")) {
         if (deskCase("-stale")) ++pairId;
         changeContract=deskCase("-contract");
         changePan=deskCase("-event");
         attention=deskCase("-irqafter");
-        assert(nx_dock_submit(generation)==-EAGAIN && !pending && !attached);
+        assert(submit(generation)==-EAGAIN && !pending && !attached);
         return;
     }
     monitor::InputHub bus(deskCase("-small")?32:64,monitor::upstream::Defect::None,generation);
+    if (system) {
+        bus.children.nativeMode();
+        bus.children.boardNative=true;
+        bus.children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Low);
+        bus.children.attach(2,nx_usb::xhci::hid::Mouse,nx_usb::xhci::hid::Full);
+        bus.children.device[2].wheel();
+    }
     if (deskCase("-vacant")) {
         for (unsigned j=1;j<=2;++j) {
             bus.children.device[j]={};
@@ -1100,12 +1129,19 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
     if (deskCase("-pin")) hw.fault=11;
     if (deskCase("-sink")) hw.wire.serviceAt=2;
     passive=false; displayWriting=true;
-    assert(!nx_dock_submit(generation) && pending && deskRead("desk=preparing"));
-    assert(nx_desk_submit(generation)==-EBUSY && nx_dock_submit(generation)==-EBUSY);
+    assert(!submit(generation) && pending && deskRead("desk=preparing"));
+    assert(nx_desk_submit(generation)==-EBUSY && submit(generation)==-EBUSY);
     run();
     assert(!pending && attached==1 && !M::locked && bus.running==bool(ownershipLost));
     if (deskCase("-change") || deskCase("-attach") || deskCase("-expired")) {
         assert(!attachedHid && !hw.writes && !hw.maps && !M::writes && !fences && !watch && deskRead("desk=blocked"));
+        return;
+    }
+    if (system && (deskCase("-used") || deskCase("-vacant-unpowered"))) {
+        assert(!attachedHid && !reportedHid && !hw.firstFrame && !hw.maps && !hw.stores && !cleanEnd);
+        assert(!bus.children.enabledOutlets && !bus.children.resets);
+        if (deskCase("-used")) assert(!natMock::opened && !watch);
+        else assert(natMock::opened && natMock::ended && watch && ended);
         return;
     }
     if (deskCase("-vacant-unpowered")) {
@@ -1113,8 +1149,11 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(!bus.children.assigned && !bus.children.resets && !bus.children.enabledOutlets);
         return;
     }
-    assert(revoked==1 && (attachedHid || deskCase("-vacant")) && detachedHid==attachedHid &&
-           bus.handoff && M::writes==16 && writes==2);
+    if (system) {
+        assert(!revoked && !attachedHid && !detachedHid && !reportedHid);
+        assert(natMock::opened==1 && natMock::ended==1 && !natMock::nativeMail.online());
+    } else assert(revoked==1 && (attachedHid || deskCase("-vacant")) && detachedHid==attachedHid);
+    assert(bus.handoff && M::writes==16 && writes==2);
     if (deskCase("-lease")) {
         assert(!watch && !signals && !hw.writes && !hw.maps && !ended && !cleanEnd);
     } else if (deskCase("-xclock") || deskCase("-context") || deskCase("-xowner") || deskCase("-xport") ||
@@ -1133,7 +1172,12 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         if (deskCase("-pulse")) assert(serviceHold==5 && serviceChecked==1);
         assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
         assert(deskRead(deskGeometry()) && deskRead(highRate?"khz=270000":"khz=162000"));
-        if (deskCase("-vacant")) {
+        if (system) {
+            assert(inputsSent==30 && natMock::client.during==inputsSent);
+            assert(natMock::client.keys==15 && natMock::client.motion==15 && !bus.children.enabledOutlets);
+            assert(natMock::totals.keys==15 && natMock::totals.mouse==15 && natMock::totals.selected==2);
+            assert(bus.children.assigned==2 && bus.children.closes==2 && !bus.children.statusPending);
+        } else if (deskCase("-vacant")) {
             if (deskCase("-arrive")) {
                 assert(attachedHid==2 && inputsSent==2 && reportedHid==4 && watchKeys==1 && watchMouse==1);
             } else {
@@ -1145,14 +1189,15 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
             assert(attachedHid==3 && inputsSent==23 && reportedHid==28 && watchKeys>=9 &&
                    bus.children.closes==3 && bus.children.assigned==3);
         } else assert(attachedHid==2 && inputsSent==30 && reportedHid>=34 && watchKeys>=16);
-        assert(renewals>10 && (watchMouse>=16 || deskCase("-vacant")) && duringDisplay==inputsSent &&
+        assert(renewals>10 && (system ? (watchMouse==15 && watchKeys==15) :
+               (watchMouse>=16 || deskCase("-vacant")) && duringDisplay==inputsSent) &&
                (bus.children.consumed>256 || deskCase("-vacant-arrive")));
         assert(bus.disabled && bus.releases==1 && bus.sets==1 && !bus.devConfig && !hw.fetching);
         assert(!hw.mem && !hw.mapped && !wired && !acquired && hw.release==1);
         assert(reports("host=hub") && reports("step=dp-dock") && reports("halted=1 mbps=480 config=3"));
     }
     next();
-    assert(nx_dock_submit(generation)<0 && nx_dock_check_submit(generation)<0 &&
+    assert(submit(generation)<0 && nx_dock_check_submit(generation)<0 &&
            nx_desk_check_submit(generation)<0 && nx_host_rearm(generation-1)<0 && !pending);
 }
 static void parkProbe(const char *arg,model::Screen &hw) {
@@ -1600,7 +1645,7 @@ int main(int argc,char **argv) {
     assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
     assert(nx_native_submit(2)==-EINVAL && nx_native_submit(3)==-EAGAIN);
     assert(nxHostQueue(3,true,true,35)==-EINVAL && nxHostQueue(3,false,false,36)==-EINVAL);
-    assert(nxHostQueue(3,false,true,38)==-EINVAL);
+    assert(nxHostQueue(3,false,true,39)==-EINVAL && nx_dock_native_submit(2)==-EINVAL);
     assert(nx_hid_outlet_submit(1)==-EINVAL && nx_hid_outlet_submit(2)==-EAGAIN);
     assert(nxHostQueue(2,false,false,16)==-EINVAL && nxHostQueue(2,true,true,17)==-EINVAL);
     assert(nxHostQueue(2,false,true,19)==-EINVAL && nxHostQueue(2,true,false,20)==-EINVAL);

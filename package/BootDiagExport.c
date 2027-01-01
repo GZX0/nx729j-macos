@@ -1063,6 +1063,7 @@ extern int nx_desk_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_desk_submit(unsigned) __attribute__((weak_import));
 extern int nx_dock_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_dock_submit(unsigned) __attribute__((weak_import));
+extern int nx_dock_native_submit(unsigned) __attribute__((weak_import));
 extern int nx_park_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_pc_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_pc_submit(unsigned) __attribute__((weak_import));

@@ -72,7 +72,7 @@ def stage(ctx, kernel, payload):
             b'_nx_desk_check_submit\0', b'_nx_desk_submit\0', b'_nx_desk_text\0',
             b'nxdp_stop\0', b'_nx_desk_stop_submit\0',
             b'nxdp_hid_check\0', b'nxdp_hid_start\0', b'_nx_desktop_hid_begin\0',
-            b'_nx_dock_check_submit\0', b'_nx_dock_submit\0',
+            b'_nx_dock_check_submit\0', b'_nx_dock_submit\0', b'nxdp_native\0', b'_nx_dock_native_submit\0',
             b'nxdp_pipe_check\0', b'nxdp_pipe_park\0', b'nxdp_pipe\0',
             b'_nx_park_check_submit\0', b'_nx_park_submit\0', b'_nx_park_text\0',
             b'nxacm_check\0', b'nxacm_start\0', b'nxacm_stop\0', b'nxacm\0',

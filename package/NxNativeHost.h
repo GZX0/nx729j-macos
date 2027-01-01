@@ -686,6 +686,19 @@ public:
         io.report(s.totals);
         return true;
     }
+    // A shared display may start before the OS finishes enumerating a
+    // keyboard. Require a healthy powered downstream socket first. This
+    // scan only reads the ports. Leave every change bit for the OS.
+    bool displayReady(uint64_t now) {
+        if (!s.active || s.closing || s.error!=Failure::None || s.turn || s.now ||
+            !now || !io.online() || !live() || !s.cfg.selfPowered || !hubHealth()) return false;
+        s.now=now;
+        for (unsigned port=1;port<=s.hub.ports;++port)
+            if (!readPort(port)) return false;
+        const auto &h=s.hub;
+        const auto empty=h.powered & ~(h.connected|h.enabled|h.changed|h.fixed);
+        return ((h.connected & h.powered) || empty) && hubHealth() && live() && io.online();
+    }
     bool poll(uint64_t now) {
         if (s.closing || s.error!=Failure::None || !live() || !io.online()) return fail(Failure::Lease);
         if (now<s.now || (s.turn && now-s.now>=500) || s.turn==UINT64_MAX) return fail(Failure::Clock);

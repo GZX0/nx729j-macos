@@ -300,11 +300,15 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
     IOLockUnlock(lock);
     return rc;
 }
+static bool nxStartDesktop(unsigned gen,unsigned pair,bool input,bool install=true);
 // Validate a native request before the board starts. A copy tests the
 // arm, pair and connector evidence without consuming the real watch.
 extern "C" bool nx_native_watch_ready(unsigned gen,unsigned pair,unsigned mode) {
     using namespace nx_hid_watch;
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    // Desktop input has its own combined watch. Test an uninstalled
+    // candidate under the same lock, never pre-arm the HID-only path.
+    if (mode==DesktopHid) return nxStartDesktop(gen,pair,true,false);
     if (!lock || gen<3 || !pair || (mode!=Dock && mode!=Quiet && mode!=Screen)) return false;
     IOLockLock(lock);
     Watch check=nxHidWatch;
@@ -394,7 +398,7 @@ extern "C" int nx_pc_stop(unsigned gen) {
 }
 // No manual HID opt-in can start a desktop. The only caller holds the
 // active scanout grant and has already checked the DPU and both CC samples.
-static bool nxStartDesktop(unsigned gen,unsigned pair,bool input) {
+static bool nxStartDesktop(unsigned gen,unsigned pair,bool input,bool install) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
     if (!lock || gen<3 || !pair) return false;
     IOLockLock(lock);
@@ -405,9 +409,9 @@ static bool nxStartDesktop(unsigned gen,unsigned pair,bool input) {
         candidate.arm(gen,nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,at,true,input) &&
         candidate.begin(gen,pair,input?nx_hid_watch::DesktopHid:nx_hid_watch::Desktop,nxPortView,nxInputView,nxBatteryReading,
                         nxAltReading,nxPanView,at);
-    if (ok) nxHidWatch=candidate;
+    if (ok && install) nxHidWatch=candidate;
     IOLockUnlock(lock);
-    if (ok) wake(kEvSend);
+    if (ok && install) wake(kEvSend);
     return ok;
 }
 extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {return nxStartDesktop(gen,pair,false);}

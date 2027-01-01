@@ -859,9 +859,14 @@ static void registerConnector() {
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::Desktop));
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::DesktopHid));
                 assert(!nx_desktop_hid_begin(3,1) && !nx_desktop_hid_begin(4,2));
-                if (nxAltReading.irq) assert(!nx_desktop_hid_begin(4,1));
+                const auto both=nx_hid_watch::DesktopHid;
+                assert(!nx_native_watch_ready(4,2,both) && !nx_native_watch_ready(3,1,both));
+                if (duplex) assert(nx_native_watch_ready(4,1,both) && nx_native_watch_ready(4,1,both));
+                if (nxAltReading.irq) assert(!nx_native_watch_ready(4,1,both) && !nx_desktop_hid_begin(4,1));
+                assert(nxHidWatch.phase==nx_hid_watch::Off);
                 assert(duplex ? nx_desktop_hid_begin(4,1) : nx_desktop_begin(4,1));
                 assert(nxHidWatch.mode==(duplex?nx_hid_watch::DesktopHid:nx_hid_watch::Desktop));
+                assert(!nx_native_watch_ready(4,1,both));
                 assert(!nx_desktop_begin(4,1) && !nx_desktop_hid_begin(4,1));
                 assert(nx_desk_stop_submit(2)==-EINVAL && nx_desk_stop_submit(3)==-EALREADY);
                 assert(nx_hid_watch_submit(0)==-EBUSY && nx_hid_watch_live(4)==1);

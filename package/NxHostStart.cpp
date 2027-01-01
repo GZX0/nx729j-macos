@@ -1150,18 +1150,18 @@ public:
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
                               super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
         if (hidTrial && !super) probe.onInput(heartbeat);
+        if (duplex) {
+            service.owner=this; service.display=dockVideo;
+            if (!systemInput && !probe.onDesktop(service)) return Stopped;
+        }
         if (systemInput) {
-            if (!hidTrial || sourcePort || duplex || super || outlets || auxOnly || resuming)
-                return Stopped;
+            if (!hidTrial || sourcePort || super || outlets || resuming ||
+                (auxOnly && (!duplex || !auxDrive || !desktop || !client))) return Stopped;
             auto *native=nx_native_open(gen);
-            if (!native || !probe.onNative(*native)) {
+            if (!native || !(duplex ? probe.onNativeDesktop(*native,service) : probe.onNative(*native))) {
                 if (native) nx_native_end(gen);
                 return Stopped;
             }
-        }
-        if (duplex) {
-            service.owner=this; service.display=dockVideo;
-            if (!probe.onDesktop(service)) return Stopped;
         }
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
@@ -1598,12 +1598,13 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
-    // Native HC requests use the exact three measured USB2 sink paths.
-    // They do not grant port switching, a source path or SS lane access.
-    const bool system=display>=35 && display<=37;
+    // Native HC uses only measured sink paths. Mode 38 also requires
+    // both display proofs from mode 13 and a live independent UTMI.
+    // It does not grant port switching, a source path or SS lane access.
+    const bool system=display>=35 && display<=38;
     if (system) {
         if (audit || !hid || gen<3 || gen>=0x80000000u) return -EINVAL;
-        display-=35;
+        display=display==38 ? 14 : display-35;
     }
     const bool marker=display==33 || display==34;
     if (marker && (audit || hid || gen<4 || gen>=0x80000000u)) return -EINVAL;
@@ -1661,8 +1662,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     }
     const bool source=(audit || hid) && word==nx_otg::sourceWord;
     if ((outlets || system) && source) return -EINVAL;
-    if (system && !nx_native_watch_ready(gen,token,dataOnly?nx_hid_watch::Quiet:
-                                       screen?nx_hid_watch::Screen:nx_hid_watch::Dock)) return -EAGAIN;
+    if (system && !nx_native_watch_ready(gen,token,duplex?nx_hid_watch::DesktopHid:
+        dataOnly?nx_hid_watch::Quiet:screen?nx_hid_watch::Screen:nx_hid_watch::Dock)) return -EAGAIN;
     if (!take()) return -EBUSY;
     const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation ||
@@ -1819,6 +1820,7 @@ extern "C" int nx_desk_check_submit(unsigned gen) {return nxHostQueue(gen,true,f
 extern "C" int nx_desk_submit(unsigned gen) {return nxHostQueue(gen,true,false,12);}
 extern "C" int nx_dock_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,13);}
 extern "C" int nx_dock_submit(unsigned gen) {return nxHostQueue(gen,false,true,14);}
+extern "C" int nx_dock_native_submit(unsigned gen) {return nxHostQueue(gen,false,true,38);}
 extern "C" int nx_park_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,15);}
 extern "C" int nx_park_submit(unsigned gen) {return nxHostQueue(gen,true,false,32);}
 extern "C" int nx_park_text(char *out,size_t n) {

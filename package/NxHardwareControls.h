@@ -720,9 +720,14 @@ static inline __attribute__((always_inline)) int nx_desk_request SYSCTL_HANDLER_
   if (req->newptr && req->newlen!=sizeof value) return EINVAL;
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
-  if (arg2<0 || arg2>3 || value<2+(arg2&1)) return EINVAL;
+  if (arg2<0 || (arg2>3 && arg2!=5) || value<2+(arg2&1)) return EINVAL;
   if (!nx_aux_text || !nx_rbr_text || !nx_chart_text || !nx_scan_text || !nx_desk_text ||
       !nx_desk_stop_submit || !nx_hid_watch_text) return ENOTSUP;
+  if (arg2==5) {
+    if (!nx_dock_native_submit || !nx_native_text || !nx_host_text || !nx_hid_diag_text) return ENOTSUP;
+    const int rc=nx_dock_native_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (arg2>=2) {
     if (!nx_dock_check_submit || !nx_dock_submit || !nx_host_text || !nx_hid_diag_text) return ENOTSUP;
     const int rc=arg2==3 ? nx_dock_submit((unsigned)value) : nx_dock_check_submit((unsigned)value);
@@ -748,6 +753,10 @@ static int nx_dock_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_desk_request(oidp,arg1,3,req);
 }
+static int nx_dock_native_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_desk_request(oidp,arg1,5,req);
+}
 static int nx_desk_stop_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1,arg2)
   int value=0;
@@ -771,6 +780,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdp_hid_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
             nx_dock_check_action, "I", d_nx_dock_check);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_hid_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 3,
             nx_dock_action, "I", d_nx_dock);
+static const char d_nx_dock_native[] BDE_DC = "NX729J one monitored DP0 desktop with native USB2 hub and HID";
+SYSCTL_PROC(_kern, OID_AUTO, nxdp_native, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5,
+            nx_dock_native_action, "I", d_nx_dock_native);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_desk_stop_action, "I", d_nx_desk_stop);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_desk_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

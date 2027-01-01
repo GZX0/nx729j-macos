@@ -25,13 +25,15 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|native-pin-c|native-pin-d|native-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|native-pin-c|native-pin-d|native-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|start-native-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 native=0
 case "$1" in
     native-pin-c) native=1; set -- keep-pin-c ;;
     native-pin-d) native=1; set -- keep-pin-d ;;
     native-usb2) native=1; set -- keep-usb2 ;;
+    start-native-dock) native=1; set -- start-dock ;;
+    start-native-dock-pin-d) native=1; set -- start-dock-pin-d ;;
 esac
 keep=0
 outlets=0
@@ -95,6 +97,10 @@ if [ "$keep" = 1 ] || [ "$duplex" = 1 ]; then
     [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
         stop 'Need the trusted HID renewal helper.'
     . ./nx729j-hid-watch.inc
+fi
+if [ "$duplex" = 1 ] && [ "$native" = 1 ]; then
+    start=nxdp_native
+    native_available || stop 'Need an unused physical controller and a powered hub with a keyboard or mouse.'
 fi
 
 # Require the selected current assignment before the first GET. Only kernel
@@ -213,6 +219,7 @@ desk_row() {
 }
 desk_observe() {
     countdown=60
+    driver_wait=12
     baseline=
     while [ "$countdown" -gt 0 ]; do
         snapshot=$(read_one kern.nxdp_session) || return 1
@@ -222,6 +229,33 @@ desk_observe() {
                 if [ "$duplex" = 1 ]; then
                     observed=$(watch_state "$1" "$2" 7) || return 1
                     case "$observed" in waiting|watch=*" mode=7 "*) ;; *) return 1 ;; esac
+                fi
+                if [ "$native" = 1 ]; then
+                    # Count only HID interfaces wired to this physical bus.
+                    # Allow asynchronous IOUSBHostFamily matching, then
+                    # require two consistent views and compositor progress.
+                    native_line=$(native_counters "$1") || return 1
+                    native_seen=0
+                    if [ "$native_line" != waiting ] && [ "$observed" != waiting ]; then
+                        count=${observed#* inputs=}; count=${count%% *}
+                        case " $native_line " in
+                            *" input=$count "*)
+                                if registry=$(native_driver); then native_seen=1; fi ;;
+                        esac
+                    fi
+                    if [ "$native_seen" != 1 ]; then
+                        # Once the physical engine has enumerated input,
+                        # bound the extra wait for the system HID class.
+                        if [ "$native_line" != waiting ] && [ "$observed" != waiting ]; then
+                            driver_wait=$((driver_wait-1))
+                            [ "$driver_wait" -gt 0 ] || return 1
+                        fi
+                        desk_row "$snapshot" "$1" run '' >/dev/null || return 1
+                        baseline=
+                        countdown=$((countdown-1))
+                        /bin/sleep 0.20
+                        continue
+                    fi
                 fi
                 if [ -z "$baseline" ]; then
                     desk_row "$snapshot" "$1" run '' >/dev/null || return 1
@@ -233,6 +267,7 @@ desk_observe() {
                             *" inputs=0 "*) echo 'Desktop active. Hub has no keyboard or mouse attached.' >&2 ;;
                         esac
                         printf '%s\n' "$observed"
+                        if [ "$native" = 1 ]; then printf '%s\n' "$native_line" "$registry"; fi
                     fi
                     printf '%s\n' "$snapshot"
                     return 0
@@ -518,6 +553,7 @@ if [ "$aux" != 0 ]; then
         [ "$(read_one kern.nxdp_session)" = "$prep" ] || stop 'Desktop preparation changed.'
         if [ "$duplex" = 1 ]; then
             [ "$(read_one kern.nxhid_watch)" = watch=off ] || stop 'Input lease changed.'
+            if [ "$native" = 1 ]; then native_available || stop 'Physical controller already used.'; fi
         fi
     fi
     /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'

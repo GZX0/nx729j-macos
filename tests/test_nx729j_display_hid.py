@@ -42,7 +42,7 @@ fake_sysctl() {
     case "$arg" in
         listen-*)
             case "$*" in
-                "-n kern.nxaux_check"|"-n kern.nxaux_probe"|"-n kern.nxdp_pipe_check"|"-n kern.nxdp_pipe_park"|"-n kern.nxdp_hid_check"|"-n kern.nxdp_hid_start")
+                "-n kern.nxaux_check"|"-n kern.nxaux_probe"|"-n kern.nxdp_pipe_check"|"-n kern.nxdp_pipe_park"|"-n kern.nxdp_hid_check"|"-n kern.nxdp_hid_start"|"-n kern.nxdp_native")
                     echo 0; return 0 ;;
                 "-n kern.nxhost")
                     echo "host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0"
@@ -80,6 +80,7 @@ fake_sysctl() {
         "-w kern.nxdp_desktop=10") echo desktop >> calls; : > started ;;
         "-w kern.nxdp_hid_check=9") echo dock-check >> calls; : > docked ;;
         "-w kern.nxdp_hid_start=10") echo dock >> calls; : > started ;;
+        "-w kern.nxdp_native=10") echo native-dock >> calls; : > started ;;
         "-w kern.nxdp_pipe_check=9") echo pipe-check >> calls; : > inspected ;;
         "-w kern.nxdp_pipe_park=10") echo park >> calls; : > parked ;;
         "-n kern.nxdp_pipe")
@@ -130,6 +131,8 @@ fake_sysctl() {
             d=presenting;stage=2;detached=0;why=0;checks=1;frames=29;seen=30;g=10;images=7;faulted=0
             if [ -f observed ]; then
                 checks=2;frames=92;seen=93
+                if [ -f native_view ]; then checks=3;frames=155;seen=156;fi
+                case "$arg" in start-native-dock*) : > native_view;; esac
                 if [ "$fault" = retained ]; then d=retained;stage=5;fi
             fi
             if [ -f closing ]; then d=stopped;stage=4;detached=1;why=1;fi
@@ -224,6 +227,7 @@ fake_sysctl() {
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
         "-n kern.nxdp_pipe_check kern.nxdp_pipe_park kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
+        "-n kern.nxdp_hid_check kern.nxdp_native kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_hid_check kern.nxdp_hid_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_desk_check kern.nxdp_desktop kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_scan_check kern.nxdp_scan kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -396,6 +400,9 @@ class DisplayHid(unittest.TestCase):
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
             self.assertNotIn("private_string",p.stdout+p.stderr)
+            if not want and arg.startswith("start-native-dock"):
+                for token in ("usb_devices=2 usb_interfaces=2 hid_services=1","desk=presenting","native=running gen=10","mode=7"):
+                    self.assertIn(token,p.stdout)
             if not want and arg.startswith("native-"):
                 self.assertIn("usb_devices=2 usb_interfaces=2 hid_services=1",p.stdout)
             if not want:
@@ -482,6 +489,20 @@ class DisplayHid(unittest.TestCase):
         self.simulate("ok",0,"close",arg="stop-desktop")
         self.simulate("busy",1,"",arg="stop-desktop")
         self.simulate("pinned",1,"close",arg="stop-desktop")
+
+    def test_native_desktop(self):
+        trace="measure dock-check measure native-dock"
+        action="start-native-dock"
+        for fault in ("ok","split","hbr"):
+            arg=action+("-pin-d" if fault!="ok" else "")
+            self.simulate(fault,0,trace,arg=arg)
+        self.simulate("unavailable",1,"",arg=action)
+        self.simulate("armed",1,"measure dock-check measure",arg=action)
+        self.simulate("native_stale",1,trace+" close",arg=action)
+        self.simulate("native_mixed",1,trace+" close",arg=action)
+        self.simulate("native_no_hid",1,trace+" close",arg=action)
+        self.simulate("failure",1,trace+" close",arg=action)
+        self.simulate("wrong",1,trace+" close",arg=action)
 
     def test_display_with_hid(self):
         self.simulate("ok",0,"measure dock-check",arg="check-dock")
