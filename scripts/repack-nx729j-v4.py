@@ -1,0 +1,1 @@
+@scripts/repack-nx729j-v4.py
