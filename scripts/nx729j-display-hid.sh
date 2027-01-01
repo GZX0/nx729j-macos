@@ -172,10 +172,10 @@ read_one() {
 
 desk_row() {
     printf '%s\n' "$1" | /usr/bin/awk -v expected="$2" -v split_lanes="$pin_d" -v op="$3" -v prior="$4" '
-    BEGIN {split("gen state lanes width height hz frames client checks offers latched images blanks rejects fault detached reason",k)}
-    NR!=1 || NF!=18 {exit 1}
+    BEGIN {split("gen state lanes width height hz frames client checks offers latched images blanks rejects fault detached reason khz",k)}
+    NR!=1 || (NF!=18 && NF!=19) {exit 1}
     {
-        for (j=2;j<=18;j++) {
+        for (j=2;j<=NF;j++) {
             if (index($j,k[j-1]"=")!=1) exit 1
             n=substr($j,length(k[j-1])+2)
             if (n!~/^(0|[1-9][0-9]*)$/ || length(n)>10 || n+0>4294967295) exit 1
@@ -184,20 +184,22 @@ desk_row() {
         if (v[2]<3 || v[2]>2147483647 || (expected && v[2]!=expected)) exit 1
         if (op=="check") {
             if ($1!="desk=checked") exit 1
-            for (j=3;j<=18;j++) if (v[j]) exit 1
+            for (j=3;j<=NF;j++) if (v[j]) exit 1
         } else if (op=="stop") {
             if (($1!="desk=presenting" && $1!="desk=waiting" && $1!="desk=publishing") ||
                 (v[3]!=1 && v[3]!=2) || v[17] || v[18]) exit 1
         } else if (op=="closed") {
             if ($1!="desk=stopped" || v[3]!=4 || !v[17] || v[18]!=1) exit 1
         } else {
+            rate=NF==19?v[19]:162000
             if ($1!="desk=presenting" || v[3]!=2 || v[4]!=(split_lanes?2:4) ||
-                !((v[5]==1280 && v[6]==720) || (!split_lanes && v[5]==1920 && v[6]==1080)) ||
+                !((v[5]==1280 && v[6]==720 && rate==162000) ||
+                  (v[5]==1920 && v[6]==1080 && rate==(split_lanes?270000:162000))) ||
                 (v[7]!=50 && v[7]!=60) || !v[8] || !v[9] || !v[10] || !v[13] || v[15] ||
                 v[16] || v[17] || v[18] || v[11]<v[12] || v[11]>v[12]+1 || v[12]<v[13] ||
                 v[13]+v[14]>v[11] || v[13]+v[14]<v[12] || v[12]>v[8]) exit 1
             if (length(prior)) {
-                split(prior,b," ")
+                if (split(prior,b," ")!=NF || (NF==19 && $19!=b[19])) exit 1
                 for (j=2;j<=7;j++) if ($j!=b[j]) exit 1
                 for (j=8;j<=14;j++) {
                     old=substr(b[j],length(k[j-1])+2)+0
@@ -411,8 +413,9 @@ plane_result() {
         for (j=5;j<=8;j++) if ($j!=b[j]) exit 1
         if ($4!="phase=7" || $12!~/^stores=[1-9][0-9]*$/ || $13!~/^first=[0-9]+$/ ||
             $14!~/^last=[0-9]+$/ || $15!~/^frames=[1-9][0-9]*$/ || $16!="ticks=120" || $18!="released=1") exit 1
-        if (l[8]=="width=1920" && l[9]=="height=1080" && l[26]=="tx_lanes=4") pages=2028
-        else if (l[8]=="width=1280" && l[9]=="height=720") pages=900
+        if (l[8]=="width=1920" && l[9]=="height=1080" &&
+            ((l[26]=="tx_lanes=4" && l[7]=="khz=162000") || (l[26]=="tx_lanes=2" && l[7]=="khz=270000"))) pages=2028
+        else if (l[8]=="width=1280" && l[9]=="height=720" && l[7]=="khz=162000") pages=900
         else exit 1
         a=substr($13,7)+0; z=substr($14,6)+0; frames=substr($15,8)+0
         if ($11!="pages=" pages || l[10]!~/^hz=(50|60)$/ || a>=4294967296 || z>=4294967296 ||
@@ -537,7 +540,8 @@ if [ "$aux" != 0 ]; then
         row=$(read_one kern.nxdp_link) || stop 'No final training result.'
         printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v split_lanes="$pin_d" '
         NR!=1 || NF!=26 || $1!="rbr=trained" || $2!="gen=" g || $3!="input=" i ||
-        $4!="stage=10" || $5!="phase=9" || $6!="failed=0" || $7!="khz=162000" ||
+        $4!="stage=10" || $5!="phase=9" || $6!="failed=0" ||
+        $7!=((split_lanes && $8=="width=1920" && $9=="height=1080" && $10~/^hz=(50|60)$/)?"khz=270000":"khz=162000") ||
         $8!~/^width=[1-9][0-9]*$/ || $9!~/^height=[1-9][0-9]*$/ || $10!~/^hz=[1-9][0-9]*$/ ||
         $11!~/^pll=[0-9a-f]+[13579bdf]$/ || $12!~/^common=[0-9a-f]+[37bf]$/ ||
         $13!~/^phy=[0-9a-f]+[37bf]$/ || $14!~/^main=[0-9a-f]+$/ ||

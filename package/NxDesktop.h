@@ -18,11 +18,12 @@ struct View {
     unsigned state=0,gen=0,width=0,height=0,hz=0,lanes=0;
     unsigned offers=0,shown=0,blanks=0,rejects=0,frames=0,client=0,checks=0,images=0;
     bool detached=false;
+    unsigned khz=0;
 };
 class Portal {
     // Only immutable geometry and receiver identity cross to IOMFB.
     // Never publish identity or pixel data via the status interface.
-    unsigned stage=Absent,gen=0,lanes=0,length=0;
+    unsigned stage=Absent,gen=0,lanes=0,length=0,khz=0;
     unsigned seq=0,ack=0,blanks=0,rejects=0,frames=0,client=0,checks=0;
     unsigned offline=0,failed=0,images=0;
     Frame next{};
@@ -41,28 +42,21 @@ public:
     bool mayUnmap() const {return state()==Absent || state()==Disconnected;}
     bool broken() const {return read(failed)!=0;}
     void reject() {put(failed,1);}
-    // The worker calls publish only after RBR training and verified scanout.
+    // The worker calls publish only after link training and verified scanout.
     bool publish(unsigned generation,unsigned count,const ShengDpTiming &t,
                  const ShengDpStatusSnapshot &s,const uint8_t *bytes) {
         if (state()!=Absent || broken() || generation<3 || generation==UINT32_MAX ||
-            (count!=4 && count!=2) || !bytes || !s.dpcd_ok || s.dpcd.max_lanes<count ||
-            s.dpcd.max_link_rate_khz<162000 || (s.dpcd.downstream_present && s.sink_count!=1) ||
+            (count!=4 && count!=2) || !bytes || s.link_lanes!=count ||
+            (s.four_lane!=0)!=(count==4) || !s.active_mode_valid || !nx_dp_mode::same(t,s.active_mode) ||
             s.edid_bytes<128 || s.edid_bytes>sizeof raw || s.edid_bytes%128 ||
-            !nx_dp_mode::fits(t,count,162000) || !nx_dp_mode::advertised(s.edid,t) ||
-            !((t.h_active==1920 && t.v_active==1080 && count==4) ||
-              (t.h_active==1280 && t.v_active==720))) return false;
-        bool known=false;
-        for (const auto &c:nx_dp_mode::codes)
-            if ((c.vic==4 || c.vic==16 || c.vic==19 || c.vic==31) &&
-                nx_dp_mode::same(t,c.timing)) known=true;
-        if (!known) return false;
+            !nx_dp_mode::usable(s,t) || s.link_rate_khz!=nx_dp_mode::streamRate(t,count)) return false;
         const uint8_t header[]={0,255,255,255,255,255,255,0};
         if (memcmp(bytes,header,8)) return false;
         for (unsigned i=0;i<s.edid_bytes;i+=128)
             if (!sheng_dp_edid_checksum_ok(bytes+i)) return false;
         length=s.edid_bytes;
         memcpy(raw,bytes,length);
-        gen=generation; lanes=count; timing=t; timing.preferred=1;
+        gen=generation; lanes=count; khz=s.link_rate_khz; timing=t; timing.preferred=1;
         memcpy(mfg,s.edid.mfg,sizeof mfg);mfg[3]=0;
         memcpy(name,s.edid.name,sizeof name);name[15]=0;
         product=s.edid.product_id;wx=s.edid.width_cm;hy=s.edid.height_cm;
@@ -146,7 +140,7 @@ public:
         if (s==Absent) return {};
         return {unsigned(s),gen,timing.h_active,timing.v_active,timing.refresh_hz,lanes,
                 read(seq),read(ack),read(blanks),read(rejects),read(frames),read(client),read(checks),read(images),
-                read(offline)!=0};
+                read(offline)!=0,khz};
     }
 };
 } // namespace nx_desk

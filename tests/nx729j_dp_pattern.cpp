@@ -6,6 +6,16 @@ int main() {
     unsigned valid=0;
     for (const auto &code:nx_dp_mode::codes) {
         chart::Plan plan{};
+        const bool hd=code.vic==16 || code.vic==31;
+        const bool sd=code.vic==4 || code.vic==19;
+        assert(plan.select(code.timing,2,270000)==hd);
+        assert(plan.select(code.timing,2,162000)==sd);
+        assert(!plan.select(code.timing,2,540000) && !plan.select(code.timing,4,270000));
+        assert(!plan.select(code.timing,1,270000) && !plan.select(code.timing,2,0));
+        if (hd) {
+            assert(plan.select(code.timing,2,270000) && plan.m==11 && plan.d==65335 && plan.n==65346);
+            assert(plan.nvid==32700 && plan.mvid==17985 && plan.tu>=31 && plan.tu<=63);
+        }
         if (plan.select(code.timing)) {
             ++valid;
             assert(code.vic==4 || code.vic==16 || code.vic==19 || code.vic==31);
@@ -16,10 +26,15 @@ int main() {
     }
     assert(valid==4);
     Scratch tmp{}; TxBank tx{}; VideoBank fields{};Report r{};
-    for (unsigned i=0;i<16;++i) {
+    for (unsigned i=0;i<48;++i) {
         Board hw(i&1,i&2);
         hw.prepareChart();
         hw.split();
+        if (i>=16) hw.wire.hbr(i&1?10:i&2?20:30);
+        if (i>=32) {
+            hw.wire.image[135]=31;
+            AuxWire::checksum(hw.wire.image+128);
+        }
         if (i&4) hw.wire.lanes=2;
         hw.wire.laneCtrl[5]=1; hw.wire.laneCtrl[6]=2;
         hw.wire.channel=(i&8)?AuxWire::Weak:AuxWire::Clean;
@@ -31,7 +46,9 @@ int main() {
         assert(prior.count==2 && !hw.writes);
         assert(!Probe<Board>(hw,r).run(target(i&1),11,false,prior,tmp,&tx,&fields) && !hw.writes);
         assert(Probe<Board>(hw,r).run(assignment,11,false,prior,tmp,&tx,&fields));
-        assert(r.link.lanes==2 && r.link.width==1280 && r.link.height==720 &&
+        assert(r.link.lanes==2 && r.link.width==(i>=16?1920:1280) &&
+               r.link.height==(i>=16?1080:720) && r.link.hz==(i>=32?50:60) &&
+               r.link.khz==(i>=16?270000:162000) &&
                r.link.state==0x010077 && r.video.sent && r.video.restored && r.restored &&
                !r.dirty && hw.wire.laneCtrl[5]==1 && hw.wire.laneCtrl[6]==2 && hw.equals(copy));
     }
@@ -46,6 +63,26 @@ int main() {
         assert(r.restored && !r.dirty && r.video.stage==Video::Stopped && r.link.stable &&
                r.video.sent && r.video.restored && r.video.ticks==120 && r.video.frames==60 &&
                r.video.idle && hw.pushes==1 && hw.wire.after==2 && !hw.running && hw.equals(copy));
+    }
+    for (unsigned i=0;i<8;++i) {
+        Board hw(i&1,i&2);
+        hw.prepareChart();hw.split();
+        if (i) hw.wire.hbr();
+        hw.wire.image[136]=16; // no lower mode, even on RBR-only sink
+        AuxWire::checksum(hw.wire.image+128);
+        if (i==1) hw.wire.fault=AuxWire::Changed;
+        if (i==2) hw.wire.channel=AuxWire::DropClock;
+        if (i==3) hw.wire.channel=AuxWire::Concurrent;
+        if (i>=4) hw.faultTx=i-3;
+        auto assignment=target(i&1);
+        assignment.lanes=2;
+        auto copy=hw;
+        assert(Probe<Board>(hw,r).run(assignment,10,true,{},tmp));
+        const auto prior=r.before;
+        assert(!Probe<Board>(hw,r).run(assignment,11,false,prior,tmp,&tx,&fields));
+        assert(!r.sink.width && (r.dirty || hw.equals(copy)));
+        if (i<2) assert(!hw.wire.linkWrites && !hw.firstFrame && !hw.shutdowns);
+        if (i==2) assert(!hw.firstFrame && hw.shutdowns==1 && !r.dirty);
     }
     Board baseline(true,true);
     baseline.prepareChart();

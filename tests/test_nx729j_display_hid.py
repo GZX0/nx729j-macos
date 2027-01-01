@@ -86,7 +86,7 @@ fake_sysctl() {
             if [ "$fault" = used ]; then echo "pipe=isolated gen=5"; return 0; fi
             if [ ! -f inspected ]; then echo pipe=idle; return 0; fi
             kind=checked; id=9; pair=4; phase=5; src=0; writes=0; reverse=0; hold=0; recovery=0
-            if [ "$fault" = split ]; then src=7; fi
+            case "$fault" in split|hbr*) src=7;; esac
             if [ "$fault" = flip ]; then reverse=1; fi
             if [ "$fault" = bad ]; then phase=6; fi
             if [ "$fault" = owner ] && [ -f two ]; then id=10; fi
@@ -110,11 +110,23 @@ fake_sysctl() {
         "-n kern.nxdp_session")
             if [ "$arg" != stop-desktop ] && [ ! -f started ]; then
                 if [ -f two ] && [ "$fault" = preempt ]; then echo desk=busy;return 0;fi
-                echo "desk=checked gen=9 state=0 lanes=0 width=0 height=0 hz=0 frames=0 client=0 checks=0 offers=0 latched=0 images=0 blanks=0 rejects=0 fault=0 detached=0 reason=0"
+                profile=
+                case "$fault" in hbr*) profile=" khz=0";; esac
+                echo "desk=checked gen=9 state=0 lanes=0 width=0 height=0 hz=0 frames=0 client=0 checks=0 offers=0 latched=0 images=0 blanks=0 rejects=0 fault=0 detached=0 reason=0$profile"
                 return 0
             fi
             five="lanes=4 width=1920 height=1080"
-            case "$fault" in split) five="lanes=2 width=1280 height=720";; mode) five="lanes=2 width=1920 height=1080";; esac
+            profile=
+            case "$fault" in
+                split) five="lanes=2 width=1280 height=720";;
+                mode) five="lanes=2 width=1920 height=1080";;
+                hbr*) five="lanes=2 width=1920 height=1080";profile=" khz=270000";;
+            esac
+            case "$fault" in
+                hbr-slow) profile=" khz=162000";;
+                hbr-lost) if [ -f observed ];then profile=;fi;;
+                hbr-fast) profile=" khz=540000";;
+            esac
             d=presenting;stage=2;detached=0;why=0;checks=1;frames=29;seen=30;g=10;images=7;faulted=0
             if [ -f observed ]; then
                 checks=2;frames=92;seen=93
@@ -131,7 +143,7 @@ fake_sysctl() {
                 stall) if [ -f observed ];then d=blocked;fi ;;
             esac
             : > observed
-            echo "desk=$d gen=$g state=$stage $five hz=60 frames=$frames client=$seen checks=$checks offers=8 latched=8 images=$images blanks=1 rejects=0 fault=$faulted detached=$detached reason=$why"
+            echo "desk=$d gen=$g state=$stage $five hz=60 frames=$frames client=$seen checks=$checks offers=8 latched=8 images=$images blanks=1 rejects=0 fault=$faulted detached=$detached reason=$why$profile"
             ;;
         "-n kern.nxdp_plane")
             provider=80000003
@@ -162,11 +174,20 @@ fake_sysctl() {
         "-n kern.nxdp_link")
             stable=1; remote=1; width=1920; height=1080; lanes=4; status=017777
             if [ "$fault" = split ]; then width=1280; height=720; lanes=2; status=010077; fi
+            profile=162000
+            case "$fault" in
+                hbr*) lanes=2;status=010077;profile=270000;;
+            esac
+            case "$fault" in
+                hbr-slow) profile=162000;;
+                hbr-fast) profile=540000;;
+                hbr-wrong) width=1280;height=720;;
+            esac
             if [ "$fault" = badlanes ]; then lanes=2; fi
             if [ "$fault" = badalignment ]; then status=010077; fi
             if [ "$fault" = nolock ]; then stable=0; fi
             if [ "$fault" = noreturn ]; then remote=0; fi
-            echo "rbr=trained gen=10 input=5 stage=10 phase=9 failed=0 khz=162000 width=$width height=$height hz=60 pll=00000001 common=00000003 phy=00000003 main=00000040 tps=4 swing=0 pre=0 cr=1 eq=1 status=$status stable=$stable sent=9 sink_idle=$remote source_idle=1 branches=4 tx_lanes=$lanes" ;;
+            echo "rbr=trained gen=10 input=5 stage=10 phase=9 failed=0 khz=$profile width=$width height=$height hz=60 pll=00000001 common=00000003 phy=00000003 main=00000040 tps=4 swing=0 pre=0 cr=1 eq=1 status=$status stable=$stable sent=9 sink_idle=$remote source_idle=1 branches=4 tx_lanes=$lanes" ;;
         "-n kern.nxaux")
             common="rail=2 page=000 reg=00000000 value=00000000 cold=1 parked=1 reverse=0 hw=10020000"
             if [ -f started ]; then
@@ -220,7 +241,7 @@ fake_sysctl() {
                 if [ "$fault" != new ]; then alt=$(printf '%s' "$alt" | sed "s/events=7/events=$x/"); fi
                 if [ "$fault" = low ]; then alt=$(printf '%s' "$alt" | sed 's/alt=dp/alt=dp-hpd-low/;s/hpd=1/hpd=0/'); fi ;;
             esac
-            if [ "$fault" = split ] || [ "$fault" = split-plan ] || { [ "$fault" = reassign ] && [ "$n" = 10 ]; }; then
+            if [ "$fault" = split ] || [ "$fault" = split-plan ] || [ "$fault" != "${fault#hbr}" ] || { [ "$fault" = reassign ] && [ "$n" = 10 ]; }; then
                 alt=$(printf '%s' "$alt" | sed 's/mux=2 pin=3/mux=3 pin=4/;s/dp_mux_lanes=4/dp_mux_lanes=2/')
                 if [ "$fault" != split-plan ]; then alt=$(printf '%s' "$alt" | sed 's/qmp_plan=dp4/qmp_plan=usb3-dp2/'); fi
             fi
@@ -302,7 +323,7 @@ case "$1" in track) ;; track-pin-d) pin=d ;; *) exit 93 ;; esac
 case "$problem" in
     timeout) exit 1 ;;
     short) echo "display_window=ready"; exit ;;
-    ok|split|new|swapped|generation|pulse)
+    ok|split|hbr*|new|swapped|generation|pulse)
         cc=cc1; gen=8
         if [ "$problem" = swapped ]; then cc=cc2; fi
         if [ "$problem" = generation ]; then gen=7; fi
@@ -405,6 +426,10 @@ class DisplayHid(unittest.TestCase):
         self.simulate("split",0,"measure aux-check measure aux-read",arg="probe-aux-pin-d")
         self.simulate("split",0,"measure aux-check measure train",arg="train-link-pin-d")
         self.simulate("split",0,"measure aux-check measure chart",arg="test-pattern-pin-d")
+        self.simulate("hbr",0,"measure aux-check measure train",arg="train-link-pin-d")
+        self.simulate("hbr",0,"measure aux-check measure chart",arg="test-pattern-pin-d")
+        for fault in ("hbr-slow","hbr-fast","hbr-wrong"):
+            self.simulate(fault,1,"measure aux-check measure train",arg="train-link-pin-d")
         self.simulate("ok",1,"",arg="test-pattern-pin-d")
         self.simulate("split",1,"",arg="train-link")
         for fault in ("badlanes","badalignment"):
@@ -435,6 +460,7 @@ class DisplayHid(unittest.TestCase):
         self.simulate("wrap",0,trace,arg="test-scanout")
         self.simulate("pulse",0,trace,arg="test-scanout")
         self.simulate("split",0,trace,arg="test-scanout-pin-d")
+        self.simulate("hbr",0,trace,arg="test-scanout-pin-d")
         for fault in ("pinned","missingframe","wrongsource","wrongmem","switched","baddim","badlanes","dirty"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace,arg="test-scanout")
@@ -447,6 +473,9 @@ class DisplayHid(unittest.TestCase):
         trace="measure desk-check measure desktop"
         self.simulate("ok",0,trace,arg="start-desktop")
         self.simulate("split",0,trace,arg="start-desktop-pin-d")
+        self.simulate("hbr",0,trace,arg="start-desktop-pin-d")
+        for fault in ("hbr-slow","hbr-lost","hbr-fast"):
+            self.simulate(fault,1,trace+" close",arg="start-desktop-pin-d")
         for fault in ("retained","bad_gen","failure","allblank","mismatch","mode","busy","stall"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace+" close",arg="start-desktop")
@@ -465,6 +494,7 @@ class DisplayHid(unittest.TestCase):
         trace="measure dock-check measure dock"
         self.simulate("ok",0,trace,arg="start-dock")
         self.simulate("split",0,trace,arg="start-dock-pin-d")
+        self.simulate("hbr",0,trace,arg="start-dock-pin-d")
         for fault in ("vacant","detached","late"):
             self.simulate(fault,0,trace,arg="start-dock")
         for fault in ("serial","extra","wrong","bad_gen","allblank","retained"):

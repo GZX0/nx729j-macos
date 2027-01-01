@@ -26,21 +26,21 @@ inline bool allowed(unsigned pa) {
 struct Plan {
     unsigned m,n,d,mvid,nvid,ht,vt,hstart,vstart,sync,active,tu,valid,valid2;
     unsigned endX,startY,endY;
-    bool select(const ShengDpTiming &t,unsigned lanes=4) {
+    bool select(const ShengDpTiming &t,unsigned lanes=4,unsigned rate=162000) {
         *this={};
         const auto h=unsigned(t.h_active)+t.h_blank, v=unsigned(t.v_active)+t.v_blank;
-        if ((lanes!=2 && lanes!=4) || !nx_dp_mode::fits(t,lanes,162000) || t.h_sync_neg || t.v_sync_neg ||
+        if (!rate || rate!=nx_dp_mode::streamRate(t,lanes) || t.h_sync_neg || t.v_sync_neg ||
             (t.refresh_hz!=50 && t.refresh_hz!=60) ||
             !((t.pixel_clock_khz==148500 && t.h_active==1920 && t.v_active==1080) ||
               (t.pixel_clock_khz==74250 && t.h_active==1280 && t.v_active==720)) ||
             h>3000 || v>1125 || h*v*t.refresh_hz!=t.pixel_clock_khz*1000u) return false;
         ShengDpTuParams params{};
-        if (!sheng_dp_calc_tu(&t,162000,lanes,&params) || params.tu_size<32 || params.tu_size>64 ||
+        if (!sheng_dp_calc_tu(&t,rate,lanes,&params) || params.tu_size<32 || params.tu_size>64 ||
             !params.valid_upper || params.valid_upper>params.tu_size) return false;
-        // 810 MHz RBR VCO/2. Wide bus uses half the pixel clock for
+        // VCO/2 is 810 MHz at RBR or 1350 MHz at HBR. Wide bus uses half the pixel clock for
         // PIXEL0 only. The MSA and link timings use the full pixel rate.
-        const unsigned divisor=t.pixel_clock_khz==148500 ? 120 : 240;
-        if (810000u*11u!=t.pixel_clock_khz/2*divisor) return false;
+        const unsigned divisor=rate==270000 ? 200 : t.pixel_clock_khz==148500 ? 120 : 240;
+        if (rate*5u*11u!=t.pixel_clock_khz/2*divisor) return false;
         m=11; n=(~(divisor-m))&0xffff; d=(~divisor)&0xffff;
         const unsigned scale=0x8000u/(divisor/2);
         mvid=5*m*scale;
@@ -53,7 +53,7 @@ struct Plan {
         startY=vstart*ht+hstart;
         endY=(vstart+t.v_active)*ht-t.h_front_porch-1;
         tu=params.tu_size-1;valid=params.valid_boundary;valid2=params.valid_boundary2;
-        return uint64_t(mvid)*162000==uint64_t(nvid)*t.pixel_clock_khz;
+        return uint64_t(mvid)*rate==uint64_t(nvid)*t.pixel_clock_khz;
     }
 };
 } // namespace chart
@@ -334,7 +334,7 @@ public:
         input=source;
         stream=live;
         r.stage=Video::Timing;
-        const bool ok=plan.select(t,p.r.before.count) && enable() && configure() && play(t);
+        const bool ok=plan.select(t,p.r.before.count,p.r.link.khz) && enable() && configure() && play(t);
         r.restored=stop();
         if (!r.restored) p.videoHeld=true;
         if (!ok || !r.restored || !r.idle || !current()) return false;

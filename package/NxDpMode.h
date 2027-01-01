@@ -427,6 +427,19 @@ inline bool advertised(const ShengDpEdidInfo &edid,const ShengDpTiming &mode) {
     for (unsigned i=0;i<edid.mode_count;++i) if (same(edid.modes[i],mode)) return true;
     return false;
 }
+// Constrain DPTX0 to the lowest validated SM8550 profile for each
+// progressive RGB888 timing. Pin D leaves the second pair with USB.
+inline unsigned streamRate(const ShengDpTiming &mode,unsigned count) {
+    if (count!=2 && count!=4) return 0;
+    for (const auto &entry:codes) {
+        if ((entry.vic==16 || entry.vic==31 || entry.vic==4 || entry.vic==19) &&
+            same(mode,entry.timing)) {
+            const unsigned khz=(count==2 && mode.pixel_clock_khz==148500)?270000u:162000u;
+            return fits(mode,count,khz)?khz:0u;
+        }
+    }
+    return 0;
+}
 // The external display gets the link actually trained, not the sink's
 // theoretical maximum. The owner must pin and translate the surface.
 inline uint32_t trainedClock(const ShengDpStatusSnapshot &s) {

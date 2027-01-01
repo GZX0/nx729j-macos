@@ -1864,9 +1864,9 @@ extern "C" int nx_desk_text(char *out,size_t n) {
         r.state!=nx_desk::Showing || rejected?"closing":r.images?"presenting":"waiting";
     const int k=snprintf(out,n,
         "desk=%s gen=%u state=%u lanes=%u width=%u height=%u hz=%u frames=%u client=%u checks=%u "
-        "offers=%u latched=%u images=%u blanks=%u rejects=%u fault=%u detached=%u reason=%u",
+        "offers=%u latched=%u images=%u blanks=%u rejects=%u fault=%u detached=%u reason=%u khz=%u",
         tag,gen,r.state,r.lanes,r.width,r.height,r.hz,r.frames,r.client,r.checks,
-        r.offers,r.shown,r.images,r.blanks,r.rejects,unsigned(rejected),unsigned(r.detached),reason);
+        r.offers,r.shown,r.images,r.blanks,r.rejects,unsigned(rejected),unsigned(r.detached),reason,r.khz);
     if (k<=0 || size_t(k)>=n) {out[0]=0;return 0;}
     return k;
 }

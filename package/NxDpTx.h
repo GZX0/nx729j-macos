@@ -156,9 +156,13 @@ class Rbr {
             !p.put(root,cmd|1) || !wait(root,1,0,cmd,2000,!run)) return false;
         return check(root+4,UINT32_MAX,value) && settled();
     }
+    const ShengQmpDpRegPair (&profile() const)[9] {
+        return p.r.link.khz==270000 ? kShengQmpV6DpSerdesHbr : kShengQmpV6DpSerdesRbr;
+    }
     bool ready() {
         using namespace rbr;
-        return check(pll+0x1f8,1,1) && check(pll+0x1d0,3,3) && check(lanes+0xe4,3,3);
+        for (const auto &reg:profile()) if (!check(pll+reg.off,UINT32_MAX,reg.val)) return false;
+        return check(lanes+0x70,255,1) && check(pll+0x1f8,1,1) && check(pll+0x1d0,3,3) && check(lanes+0xe4,3,3);
     }
     bool serializer() {
         using namespace rbr;
@@ -166,7 +170,7 @@ class Rbr {
         // qmp_combo_configure_dp_phy: on Pin D power only the pair
         // selected for DP by the actual Type-C orientation.
         const unsigned power=p.r.before.lanePower();
-        if (!apply(pll,kShengQmpV6DpSerdes) || !apply(pll,kShengQmpV6DpSerdesRbr) ||
+        if (!apply(pll,kShengQmpV6DpSerdes) || !apply(pll,profile()) ||
             !apply(a,kShengQmpV6DpTx) || !apply(b,kShengQmpV6DpTx) ||
             !set(lanes+0x14,15) || !set(lanes+0x18,power) ||
             !set(lanes+0x1c,p.r.before.direction ? 0x4c:0x5c) ||
@@ -220,6 +224,9 @@ public:
         using namespace rbr;
         if (started || s.phase!=TxStatus::None || p.r.before.count!=p.r.link.lanes ||
             (p.r.before.count!=4 && p.r.before.count!=2)) return false;
+        const auto &l=p.r.link;
+        if (l.khz>p.r.sink.rate || (l.khz!=162000 && !(l.khz==270000 && l.lanes==2 &&
+            l.width==1920 && l.height==1080 && (l.hz==50 || l.hz==60)))) return false;
         s.phase=TxStatus::Inherited;
         if (!p.attached() || !settled() || !check(root,3,0) || !p.get(root+4,original) ||
             (original&0x371e) || !check(lanes+0x10,UINT32_MAX,0) || !check(lanes+0x18,255,0x67) ||

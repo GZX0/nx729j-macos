@@ -27,7 +27,7 @@ extern "C" int nx_dpair_submit(unsigned);
 extern "C" int nx_screen_check_submit(unsigned);
 extern "C" int nx_screen_hid_submit(unsigned);
 static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
-static bool splitLanes;
+static bool splitLanes,highRate;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage, superFixture, losePipe;
 static const char *pcCase;
@@ -293,6 +293,10 @@ extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
 }
 static bool deskCase(const char *tag) {return desktopCase && strstr(desktopCase,tag);}
 static bool stopCompositor() {return deskCase("-vacant-long")?elapsed>=32000000u:beats>=200;}
+static const char *deskGeometry() {
+    return highRate?"lanes=2 width=1920 height=1080":splitLanes?"lanes=2 width=1280 height=720":
+           "lanes=4 width=1920 height=1080";
+}
 static bool deskRead(const char *text) {
     char buf[344];
     const auto k=nx_desk_text(buf,sizeof buf);
@@ -1128,7 +1132,7 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(watch && ended && cleanEnd && accepted>=190 && accepted==submitted && proofs>=4);
         if (deskCase("-pulse")) assert(serviceHold==5 && serviceChecked==1);
         assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
-        assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
+        assert(deskRead(deskGeometry()) && deskRead(highRate?"khz=270000":"khz=162000"));
         if (deskCase("-vacant")) {
             if (deskCase("-arrive")) {
                 assert(attachedHid==2 && inputsSent==2 && reportedHid==4 && watchKeys==1 && watchMouse==1);
@@ -1287,7 +1291,7 @@ static void desktopProbe(const char *arg,model::Screen &hw) {
         } else {
             assert(cleanEnd && proofs>=4 && accepted>=190 && accepted==submitted && beats>=200);
             assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1") && !deskRead("images=0"));
-            assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
+            assert(deskRead(deskGeometry()) && deskRead(highRate?"khz=270000":"khz=162000"));
             assert(mapped==closed && !hw.mem && !hw.fetching && !wired && !acquired && !hw.running);
             assert(nx_aux_text(line,sizeof line)>0 && strstr(line,"aux=desktop"));
             assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"chart=desktop"));
@@ -1367,7 +1371,7 @@ static void scanProbe(const char *arg,model::Screen &hw) {
             assert(fences==hw.writes+hw.stores && !hw.running);
             assert(nx_aux_text(line,sizeof line)>0 && strstr(line,"aux=scanout") && strstr(line,"step=dp-scan"));
             assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"chart=scanout") &&
-                   strstr(line,splitLanes?"width=1280 height=720":"width=1920 height=1080"));
+                   strstr(line,splitLanes && !highRate?"width=1280 height=720":"width=1920 height=1080"));
         }
     }
     assert(!nx_scan_text(line,16) && !line[0]);
@@ -1397,6 +1401,9 @@ static void monitorProbe(const char *arg) {
     const bool scan=desktop || !strncmp(arg,"aux-scan",8);
     model::Board &b=scan?static_cast<model::Board &>(hw):plain;
     if (splitLanes) b.split();
+    highRate=strstr(arg,"-hbr")!=nullptr;
+    if (highRate) b.wire.hbr(reverse?10:30);
+    else if (splitLanes && !scan && !train) b.wire.rateCode=30;
     if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
     if (!strcmp(arg,"aux-rbr-irq-second")) b.wire.serviceAt=2;
     if (warm) {b.word(0x139000)=0; b.word(0x139068)=1;}
@@ -1484,7 +1491,7 @@ static void monitorProbe(const char *arg) {
             result("aux=blocked");
         } else {
             assert(strstr(line,"chart=sent") && strstr(line,"ticks=120") && strstr(line,"idle=1"));
-            assert(strstr(line,splitLanes?"width=1280 height=720":"width=1920 height=1080"));
+            assert(strstr(line,splitLanes && !highRate?"width=1280 height=720":"width=1920 height=1080"));
             result("aux=pattern");result("step=dp-chart");
         }
         assert(b.firstFrame && b.pushes==1 && b.shutdowns==1 && !b.running);
@@ -1497,6 +1504,7 @@ static void monitorProbe(const char *arg) {
         } else {
             assert(strstr(line,"rbr=trained") && strstr(line,"stable=1") && strstr(line,"source_idle=1"));
             assert(strstr(line,splitLanes?"tx_lanes=2":"tx_lanes=4"));
+            assert(strstr(line,highRate?"khz=270000":"khz=162000"));
             result("aux=trained");result("step=dp-rbr");
             assert(b.wire.commands>66 && b.shutdowns==1 && b.writes==fences);
         }

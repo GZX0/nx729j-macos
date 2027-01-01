@@ -34,8 +34,9 @@ static bool run(Screen &hw,bool reverse=false) {
 int main() {
     assert(!readable(ctl+0x12c) && !readable(ctl+0x130) && !readable(ctl+3) &&
            !writable(dma+0x70) && !writable(mdp+0x14) && !writable(intf+0x125c));
-    for (unsigned i=0;i<8;++i) {
-        Screen hw(i&1,i&2,i&4);
+    for (unsigned i=0;i<12;++i) {
+        Screen hw(i&1,i&2,i>=4);
+        if (i>=8) hw.wire.hbr(i&1?10:30);
         if (i&1) hw.reg(intf+0x25c)=i&2 ? 0 : 15;
         if (i&2) hw.reg(intf+0xac)=0xfffffff0;
         Screen before=hw;
@@ -44,7 +45,8 @@ int main() {
         assert(plane.released && !plane.retained && !plane.active && plane.stores==hw.stores);
         assert(hw.maps==1 && hw.unmaps==1 && hw.release==1 && !result.dirty && result.restored &&
                result.video.sent && result.video.frames==60 && result.video.restored && result.video.idle);
-        assert(result.link.width==(i&4?1280:1920) && result.link.lanes==(i&4?2:4));
+        assert(result.link.width==(i&4?1280:1920) && result.link.lanes==(i>=4?2:4));
+        assert(result.link.khz==(i>=8?270000:162000));
     }
     unsigned conflict[]={mdp,mdp+0x14,merge,merge+4,ctl+0x10,ctl+0x18,ctl+0x30,ctl+0xa0,
                          ctl+0x24,ctl+0x134,ctl+0xfc,ctl+0xc8,0x180fc,0x180b8,0x180c8,

@@ -17,14 +17,16 @@ struct LinkResult {
     bool pending=false;
 };
 
-inline bool chartMode(const ShengDpEdidInfo &edid,ShengDpTiming &m,unsigned lanes=4) {
+inline bool chartMode(const ShengDpEdidInfo &edid,ShengDpTiming &m,unsigned lanes=4,
+                      unsigned limit=162000) {
     if (lanes!=4 && lanes!=2) return false;
     // Known progressive CTA timings, in order. Never synthesize a
     // fallback when no matching timing survived both EDID reads.
-    constexpr unsigned order[]={16,4,31,19};
+    constexpr unsigned order[]={16,31,4,19};
     for (auto id:order) for (const auto &entry:nx_dp_mode::codes) {
-        if (entry.vic==id && nx_dp_mode::advertised(edid,entry.timing) &&
-            nx_dp_mode::fits(entry.timing,lanes,162000)) {m=entry.timing; return true;}
+        if (entry.vic!=id || !nx_dp_mode::advertised(edid,entry.timing)) continue;
+        const unsigned khz=nx_dp_mode::streamRate(entry.timing,lanes);
+        if (khz && khz<=limit) {m=entry.timing; return true;}
     }
     return false;
 }
@@ -53,6 +55,11 @@ class Training {
         for (unsigned i=3;i<7;++i) if (!level(p[i])) return false;
         return true;
     }
+    uint8_t rateCode() const {
+        if (r.khz==162000) return 6;
+        return r.khz==270000 && r.lanes==2 && r.width==1920 && r.height==1080 &&
+               (r.hz==50 || r.hz==60) ? 10:0;
+    }
     bool write(unsigned index,uint8_t *p,unsigned n,bool returning=false) {
         // Permit only complete groups. A saved value may be written
         // back only to its original address on this same insertion.
@@ -61,7 +68,7 @@ class Training {
         if (returning) {
             if (memcmp(p,before+index,n) || !known(before)) return false;
         } else if (!index) {
-            if (p[0]!=6 || (p[1]&127)!=r.lanes) return false;
+            if (!p[0] || p[0]!=rateCode() || (p[1]&127)!=r.lanes) return false;
         } else if (index==2) {
             if (*p!=0 && *p!=0x21 && *p!=0x22 && *p!=0x23 && *p!=7) return false;
         } else if (index==3) {
@@ -122,7 +129,7 @@ class Training {
     }
     bool synchronize(const ShengDpDpcdCaps &cap,unsigned interval) {
         r.stage=LinkResult::Coding;
-        uint8_t link[2]={6,uint8_t(r.lanes|(cap.enhanced_frame?128:0))}, coding[2]={0,1};
+        uint8_t link[2]={rateCode(),uint8_t(r.lanes|(cap.enhanced_frame?128:0))}, coding[2]={0,1};
         if (!unchanged() || !write(0,link,2) || !write(7,coding,2) || !unchanged()) return false;
         const unsigned crUs=cap.rev>=0x14 || !interval ? 100 : interval*4000;
         const unsigned eqUs=interval ? interval*4000 : 400;
@@ -166,11 +173,15 @@ public:
         ShengDpTiming mode{};
         if (!caps || !s.dpcd_ok || !s.edid_bytes || (caps[14]&127)>4 || (caps[13]&1) ||
             (count!=2 && count!=4) || (s.dpcd.max_lanes!=2 && s.dpcd.max_lanes!=4) ||
-            s.dpcd.max_lanes<count || s.dpcd.max_link_rate_khz<162000 ||
-            !(chart?chartMode(s.edid,mode,count):nx_dp_mode::pick(s.edid,count,162000,mode)) ||
-            !sameSink()) return false;
+            s.dpcd.max_lanes<count || !nx_dp_mode::rate(s.dpcd.max_link_rate_khz) || !sameSink()) return false;
+        // On a split cable even a link-only trial exercises the same
+        // profile as the subsequent scan. Generic probes stay at RBR.
+        const bool video=(chart || count==2) && chartMode(s.edid,mode,count,s.dpcd.max_link_rate_khz);
+        if (!video && (chart || !nx_dp_mode::pick(s.edid,count,162000,mode))) return false;
         r.lanes=count;
-        r.khz=162000; r.width=mode.h_active; r.height=mode.v_active; r.hz=mode.refresh_hz;
+        r.khz=video?nx_dp_mode::streamRate(mode,count):162000;
+        if (!r.khz || r.khz>s.dpcd.max_link_rate_khz) return false;
+        r.width=mode.h_active; r.height=mode.v_active; r.hz=mode.refresh_hz;
         r.stage=LinkResult::Standby;
         if (auxiliary.result.frames>188 || !save(s.dpcd)) return false;
         r.stage=LinkResult::Source;

@@ -73,7 +73,7 @@ struct Desktop : Screen {
         assert(queue.visible() && !queue.mayUnmap());
         ShengDpTiming m{};
         assert(queue.mode(&m) && m.preferred);
-        const unsigned w=wire.assigned==2 ? 1280 : 1920,h=wire.assigned==2 ? 720 : 1080;
+        const unsigned w=wire.small() ? 1280 : 1920,h=wire.small() ? 720 : 1080;
         assert(m.h_active==w && m.v_active==h);
         if (queue.state()==Publishing) {
             if (problem==Hung && start) return true;
@@ -149,19 +149,22 @@ struct Desktop : Screen {
 }
 int main() {
     using namespace simulation;
-    for (unsigned i=0;i<4;++i) {
-        Desktop hw(i&1,i&2);
+    for (unsigned i=0;i<6;++i) {
+        Desktop hw(i&1,i>=2);
+        if (i>=4) hw.wire.hbr(i&1?20:10);
         if (!i) hw.duration=45000;
         auto before=hw;
         assert(hw.play() && hw.restored(before) && !hw.aux.dirty);
         auto v=hw.queue.view();
+        assert(v.khz==(i>=4?270000:162000) && v.lanes==(i>=2?2:4) && v.width==(i&2?1280:1920));
         assert(v.state==Disconnected && v.detached && v.offers==v.shown && v.shown==hw.changes);
         assert(v.frames>=hw.duration/18 && v.checks>=hw.duration/1100 && hw.why==Stopped &&
                hw.changes>=hw.duration/22 && v.blanks>=hw.duration/100 && v.client>160);
         assert(!hw.mem && !hw.mapped && !hw.fetching && hw.release==1 && hw.unmaps==1);
     }
-    for (unsigned i=1;i<=10;++i) for (unsigned lane=0;lane<2;++lane) {
+    for (unsigned i=1;i<=10;++i) for (unsigned lane=0;lane<3;++lane) {
         Desktop hw(i&1,lane);
+        if (lane==2) hw.wire.hbr();
         hw.irq=i;
         auto before=hw;
         assert(hw.play()==(i<=2));

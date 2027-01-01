@@ -71,7 +71,7 @@ class BoardIO(unittest.TestCase):
                             ROOT / f"tests/nx729j_{name}.cpp", "-o", exe], check=True,
                            cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
             if name=="dp_client":
-                for case in ("1080","720","retain","unmap","props","no-fence","timeout",
+                for case in ("1080","720","hbr","retain","unmap","props","no-fence","timeout",
                              "no-timer","no-map","no-memory","stopped","power","clock","early","quiesce"):
                     with self.subTest(case=case):
                         subprocess.run([exe,case],cwd=folder,check=True,timeout=15)

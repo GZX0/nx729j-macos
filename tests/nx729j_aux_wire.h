@@ -15,6 +15,13 @@ struct AuxWire {
     Channel channel=Clean;
     bool allowLink=false;
     unsigned assigned=4;
+    uint8_t rateCode=30, expectedCode=6;
+    bool small() const {return assigned==2 && expectedCode==6;}
+    void hbr(uint8_t code=10) {
+        assert(assigned==2);
+        rateCode=code;
+        expectedCode=10;
+    }
     unsigned linkReads=0, linkWrites=0, cr=0, eq=0, after=0, nackAt=0, changeAt=0;
     uint8_t version=0x14, types=3, interval=0, power=1, mst=0, lanes=4, laneCtrl[9]{}, assr=0;
     void native(unsigned a,bool reading) {
@@ -28,7 +35,7 @@ struct AuxWire {
             return;
         }
         if (a==0x202 && reading && n==6) {
-            assert(laneCtrl[0]==6 && (laneCtrl[1]&127)==assigned && laneCtrl[7]==0 && laneCtrl[8]==1);
+            assert(laneCtrl[0]==expectedCode && (laneCtrl[1]&127)==assigned && laneCtrl[7]==0 && laneCtrl[8]==1);
             if (laneCtrl[2]==0x21) {
                 ++cr;
                 if (channel==NoRecovery) return;
@@ -87,7 +94,7 @@ struct AuxWire {
                 assert(reading);
                 assert(n==15 && (!a || extended));
                 ++caps;
-                rx[0]=version;rx[1]=30;rx[2]=uint8_t(lanes|128|((types&1)<<6));rx[3]=uint8_t((types&2)<<6);
+                rx[0]=version;rx[1]=rateCode;rx[2]=uint8_t(lanes|128|((types&1)<<6));rx[3]=uint8_t((types&2)<<6);
                 rx[13]=assr;rx[14]=interval;
                 if (extended && !a) rx[14]=128;
                 if (fault==InvalidCaps) rx[2]=0x83;

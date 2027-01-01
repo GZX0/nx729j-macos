@@ -71,7 +71,30 @@ int main(int argc,char **argv) {
     status.edid.modes[0]=m;status.edid.mode_count=1;status.edid.width_cm=50;status.edid.height_cm=29;
     status.edid_bytes=128;
     uint8_t raw[128]={0,255,255,255,255,255,255,0};raw[127]=6;
-    assert(portal.publish(8,low?2:4,m,status,raw));
+    const unsigned lanes=(low || is("hbr"))?2:4;
+    assert(!portal.publish(8,lanes,m,status,raw));
+    status.active_mode=m;
+    status.dp_active=status.hpd_state=status.alt_valid=status.active_mode_valid=1;
+    status.trained=status.cr_ok=status.eq_ok=1;
+    status.four_lane=lanes==4;
+    status.link_lanes=uint8_t(lanes);
+    status.link_rate_khz=is("hbr")?270000:162000;
+    if (is("hbr")) {
+        assert(!portal.publish(8,lanes,m,status,raw)); // RBR-only capabilities
+        status.dpcd.max_link_rate_khz=810000;
+        status.link_rate_khz=162000;
+        assert(!portal.publish(8,lanes,m,status,raw)); // advertised but not trained
+        status.link_rate_khz=270000;
+    }
+    status.eq_ok=0;
+    assert(!portal.publish(8,lanes,m,status,raw));
+    status.eq_ok=1;
+    status.active_mode.h_blank++;
+    assert(!portal.publish(8,lanes,m,status,raw));
+    status.active_mode=m;
+    assert(!portal.publish(8,6-lanes,m,status,raw));
+    assert(portal.publish(8,lanes,m,status,raw));
+    assert(portal.view().khz==status.link_rate_khz);
     if(is("props"))model.failProps=true;
     if(is("early"))portal.suspend();
     assert(nx_external_signal(&screen));timers[0].fire();

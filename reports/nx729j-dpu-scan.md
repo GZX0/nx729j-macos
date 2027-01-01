@@ -15,7 +15,7 @@
 
 只有明确的 `nxdp_scan_check` 与后续 `nxdp_scan` 同时通过，才允许让 DPU 读取专属线性 BGRA 网格。两个阶段要求相邻的新供电和连接器样本，且有效的 Pin C 或 D、HPD 高、PD 数据合同、接线方向和端口状态连续。AUX、图案发生器和 USB 路径的预检无法授权扫描。检查通过也不会自动开外屏。
 
-通过受信任目录的同版 `nx729j-display-hid.sh` 执行 `check-scanout` 只核对资源。选择 `test-scanout` 会自行重做预检，然后申请一次约 1.2 秒的 DPU 扫描。Pin D 在命令后加 `-pin-d`。P0 内部图案发生器保持关闭。测试图没有读取手机桌面。四通道可选择 1080p 或 720p，两通道限 720p。只选择两次 EDID 均公布的时序，RBR 每通道 1.62 Gb/s。
+通过受信任目录的同版 `nx729j-display-hid.sh` 执行 `check-scanout` 只核对资源。选择 `test-scanout` 会自行重做预检，然后申请一次约 1.2 秒的 DPU 扫描。Pin D 在命令后加 `-pin-d`。P0 内部图案发生器保持关闭。测试图没有读取手机桌面。四通道可选择 1080p 或 720p，两通道在 HBR 训练通过时也可选择 1080p。只选择两次 EDID 均公布的时序。RBR 每通道 1.62 Gb/s，HBR 每通道 2.70 Gb/s。
 
 IOBufferMemoryDescriptor 完成 prepare 后，每个 4 KiB 页均与内核地址转换、普通缓存属性、16 KiB 物理页分组及重复页检查核对。只清理私有缓冲区的缓存，通过 NativeUfs 既有显示域槽 7 进行映射。1080p 需要 2028 个 4 KiB 页，720p 需要 900 个。没有额外 USB DMA、物理地址输入或用户可读的页表。
 

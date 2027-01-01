@@ -264,6 +264,18 @@ public:
                     }
                     return training.run(s,d,[&](const ShengDpTiming &m){
                         if (!pattern) return true;
+                        // The desktop consumer runs inside this callback. Bind
+                        // its mode to the live training result, not DPCD maxima.
+                        if (!r.link.stable || !r.link.recovered || !r.link.aligned || !attached() ||
+                            r.link.khz!=nx_dp_mode::streamRate(m,r.link.lanes)) return false;
+                        auto &live=storage.snap;
+                        live.dp_active=live.alt_valid=live.hpd_state=1;
+                        live.trained=live.cr_ok=live.eq_ok=1;
+                        live.four_lane=r.link.lanes==4;
+                        live.link_lanes=uint8_t(r.link.lanes);
+                        live.link_rate_khz=r.link.khz;
+                        live.active_mode=m;
+                        live.active_mode_valid=1;
                         Pattern<Probe> output(*this,*pattern,r.video);
                         return output.show(m,feed,stream);
                     },pattern!=nullptr,r.before.count);

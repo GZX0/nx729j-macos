@@ -53,7 +53,7 @@ struct Screen : Board {
                 assert(fetching && running && !reg(off));
                 const unsigned row=reg(dma+0x24);
                 const auto addr=reg(dma+0x14);
-                assert(row>=(wire.assigned==2?1280u:1920u)*4 && !(row&63) && row<=16384);
+                assert(row>=(wire.small()?1280u:1920u)*4 && !(row&63) && row<=16384);
                 assert(addr==0x20000000 || addr==0x24000000 || addr==0x28000000 || addr==0x2c000000);
                 ++swaps;reg(off)=v;
                 return stores!=uncertainAt;
@@ -63,7 +63,7 @@ struct Screen : Board {
                 assert(reg(ctl+0xfc)==16 && reg(ctl+0xf4)==1 && reg(ctl+0x134)==1 &&
                        reg(ctl+0x10)==0x1000000 && reg(ctl+0xc8)==2);
                 assert((reg(intf+0x25c)&15)==4 && reg(intf+0x90)==0x213f && reg(intf+0x60)==0x11);
-                const unsigned w=wire.assigned==2?1280:1920,h=wire.assigned==2?720:1080;
+                const unsigned w=wire.small()?1280:1920,h=wire.small()?720:1080;
                 assert(reg(dma+0x14)==0x2c000000 && reg(dma+0x24)==4*w && reg(dma)==((h<<16)|w));
                 assert(reg(dma+0x30)==0x237ff && reg(dma+0x38)==0x80000000 && reg(dma+0x34)==0x03020001);
                 assert(reg(lm+4)==reg(dma) && reg(lm+0x20)==0x100 && reg(lm+0x24)==0xff0000);
@@ -99,7 +99,7 @@ struct Screen : Board {
         return true;
     }
     bool dpuClean(unsigned bytes) {
-        const unsigned w=wire.assigned==2?1280:1920,h=wire.assigned==2?720:1080;
+        const unsigned w=wire.small()?1280:1920,h=wire.small()?720:1080;
         assert(bytes==mem && mem==((w*h*4+16383)&~16383u));
         if (desktop) {
             for (unsigned j=0;j<w*h;j+=16) assert(!pixels[j]);
