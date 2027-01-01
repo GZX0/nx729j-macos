@@ -245,6 +245,11 @@ jobs:
       - name: prepare macOS data seed
         if: inputs.target != 'kernel'
         working-directory: UniXNU
+        env:
+          # A macOS boot update must use the UUID of the installed Data volume.
+          # The install target intentionally leaves this empty and creates a
+          # fresh seed with a new UUID.
+          NX729J_DATA_UUID: ${{ inputs.target == 'macos' && secrets.NX729J_DATA_UUID || '' }}
         run: |
           OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
           mkdir -p "$OUT/runtime"
@@ -261,13 +266,16 @@ jobs:
           seed = pathlib.Path(sys.argv[1]) / 'runtime/data.dbr'
           account = json.dumps(dict(name='unixnu', password=secrets.token_hex(16))).encode()
           subprocess.run(['age', '-r', os.environ['AGE_RECIPIENT'], '-o', 'account.json.age'], input=account, check=True)
-          subprocess.run(['sudo', sys.executable, 'scripts/make-macos-data-seed.py', image, seed,
-                          '--gib', sys.argv[2], '--skip-setup', '--user-stdin'], input=account, check=True)
+          seed_args = ['sudo', sys.executable, 'scripts/make-macos-data-seed.py', image, seed,
+                       '--gib', sys.argv[2], '--skip-setup', '--user-stdin']
+          if os.environ.get('NX729J_DATA_UUID'):
+              seed_args += ['--volume-uuid', os.environ['NX729J_DATA_UUID']]
+          subprocess.run(seed_args, input=account, check=True)
           subprocess.run(['sudo', 'chown', str(os.getuid()), seed], check=True)
           PY
           python3 "$CHECK" --seed "$OUT/runtime/data.dbr"
       - name: Bind kernel to the existing installation
-        if: inputs.target == 'kernel'
+        if: inputs.target == 'kernel' || inputs.target == 'macos'
         working-directory: UniXNU
         env:
           NX729J_DATA_UUID: ${{ secrets.NX729J_DATA_UUID }}
@@ -329,6 +337,8 @@ jobs:
           path: nx729j-rotate.zst.age
       - name: Verify UFS menu, boot transport and root policy inputs
         if: inputs.target != 'kernel'
+        env:
+          NX729J_DATA_UUID: ${{ inputs.target == 'macos' && secrets.NX729J_DATA_UUID || '' }}
         run: |
           cd UniXNU/out/nx729j/macos-27.3-26C5035r/sheng_macos
           # The generic macOS release menu contains destructive Data setup and
@@ -338,7 +348,7 @@ jobs:
           python3 "$GITHUB_WORKSPACE/device/scripts/repack-nx729j-v4.py" boot/boot.img boot/boot.daily.img --menu-file "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml"
           mv boot/boot.daily.img boot/boot.img
           python3 - "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml" <<'PY'
-          import hashlib, importlib.util, json, pathlib, sys, tomllib
+          import hashlib, importlib.util, json, os, pathlib, sys, tomllib
           menu_path = pathlib.Path(sys.argv[1])
           spec = importlib.util.spec_from_file_location("nx729j_v4", pathlib.Path(sys.argv[1]).parents[2] / "scripts/repack-nx729j-v4.py")
           module = importlib.util.module_from_spec(spec)
@@ -351,6 +361,10 @@ jobs:
           payload.write_bytes(data)
           manifest_path = pathlib.Path("package.manifest.json")
           manifest = json.loads(manifest_path.read_text())
+          expected_uuid = os.environ.get("NX729J_DATA_UUID")
+          actual_uuid = manifest.get("runtime", {}).get("data_volume_uuid", "").upper()
+          if expected_uuid and actual_uuid != expected_uuid.upper():
+              raise SystemExit(f"Data UUID mismatch: package={actual_uuid} expected={expected_uuid.upper()}")
           menu = tomllib.loads(config)
           args = menu["entry"][0]["args"]
           for name in ("boot.img", "payload.img"):
