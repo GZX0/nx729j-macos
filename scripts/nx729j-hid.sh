@@ -15,8 +15,10 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|native-hub|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
 [ "$#" = 1 ] || usage
+native=0
+case "$1" in native-hub) native=1; set -- keep-hub ;; esac
 keep=0
 outlets=0
 case "$1" in keep-hub-ports) outlets=1 ;; esac
@@ -237,21 +239,29 @@ final=$(snapshot 2 "$before" "$sample") || stop 'Contact or power changed. No HI
 [ -n "$final" ] || stop 'Missing final contact. No HID request.'
 set -- $sample
 [ "$#" = 7 ] || stop 'Missing sample.'
-if [ "$outlets" = 1 ]; then
+if [ "$native" = 1 ]; then
+    [ "$otg" = 0 ] && native_available || stop 'Physical host controller unavailable or already used.'
+elif [ "$outlets" = 1 ]; then
     [ "$otg" = 0 ] && [ "$(/usr/sbin/sysctl -n kern.nxhid_outlets)" = 0 ] ||
         stop 'No external outlet provider.'
 fi
 if [ "$keep" = 1 ]; then
     watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
 fi
-if [ "$outlets" = 1 ]; then
+if [ "$native" = 1 ]; then
+    /usr/sbin/sysctl -w "kern.nxnative_start=$1" >/dev/null || stop 'Native HID rejected. No retry sent.'
+elif [ "$outlets" = 1 ]; then
     /usr/sbin/sysctl -w "kern.nxhid_outlets=$1" >/dev/null || stop 'Outlet HID rejected. No retry sent.'
 else
     /usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
 fi
 
 if [ "$keep" = 1 ]; then
-    watch_observe "$1" "$2" "$watch_mode" && exit 0
+    if [ "$native" = 1 ]; then
+        native_observe "$1" "$2" "$watch_mode" && exit 0
+    else
+        watch_observe "$1" "$2" "$watch_mode" && exit 0
+    fi
     /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
     stop 'No confirmed continuous input. Check nxhid_watch and nxhost before further tests.'
 fi

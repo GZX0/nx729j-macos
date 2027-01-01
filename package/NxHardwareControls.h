@@ -435,6 +435,38 @@ SYSCTL_PROC(_kern, OID_AUTO, nxreplug_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
             nx_replug_action, "I", d_nx_replug_start);
 SYSCTL_PROC(_kern, OID_AUTO, nxreplug, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 23,
             nx_connector_snapshot, "A", d_nx_replug_result);
+// Native IOUSBHostFamily and the private HID sink are mutually exclusive.
+// A new generation must be armed first. Status has no live hardware path.
+static int nx_native_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<3) return EINVAL;
+  if (!nx_native_submit || !nx_native_text || !nx_hid_watch_submit ||
+      !nx_hid_watch_text || !nx_host_text) return ENOTSUP;
+  const int rc=nx_native_submit((unsigned)value);
+  return rc<0?-rc:rc;
+}
+static int nx_native_read SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_native_text) return ENOTSUP;
+  char text[768]={0};
+  const int n=nx_native_text(text,sizeof text);
+  if (n<0) return -n;
+  if (!n || (size_t)n>=sizeof text || text[n]) return EOVERFLOW;
+  return SYSCTL_OUT(req,text,(size_t)n+1);
+}
+static const char d_nx_native_start[] BDE_DC="NX729J physical USB2 hub and HID on IOUSBHostFamily after audit and arm";
+static const char d_nx_native[] BDE_DC="NX729J cached host family requests without HID payloads";
+SYSCTL_PROC(_kern, OID_AUTO, nxnative_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_native_action, "I", d_nx_native_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxnative, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_native_read, "A", d_nx_native);
 static int nx_hid_outlet_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value=0;

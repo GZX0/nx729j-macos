@@ -221,6 +221,13 @@ static unsigned rearms;
 static int retire(unsigned g) { ++rearms; assert(!uid && g==3);return -EALREADY; }
 static int (*nx_hid_submit)(unsigned);
 static int (*nx_hid_outlet_submit)(unsigned);
+static int (*nx_native_submit)(unsigned);
+static int (*nx_native_text)(char *,unsigned);
+static int nativeText(char *p,unsigned cap) {
+    assert(cap==768);
+    if (shortReport) return shortReport;
+    return snprintf(p,cap,"native=idle");
+}
 static int (*nx_hid_diag_text)(char *,size_t);
 static int (*nx_hid_watch_text)(char *,size_t);
 static int (*nx_hid_watch_submit)(unsigned);
@@ -485,6 +492,20 @@ int main(void) {
     value=2; write.newlen=1; assert(run(nxhid_keep,&write)==EINVAL);
     write.newlen=sizeof value;
     assert(!run(nxhid_keep,&read) && !run(nxhid_watch,&read) && !watchCalls);
+    assert(!run(nxnative_start,&read) && run(nxnative,&read)==ENOTSUP);
+    assert(run(nxnative,&write)==EPERM && run(nxnative_start,&write)==EINVAL);
+    value=3; assert(run(nxnative_start,&write)==ENOTSUP);
+    nx_native_submit=try_one;
+    assert(run(nxnative_start,&write)==ENOTSUP);
+    nx_native_text=nativeText;
+    assert(!run(nxnative,&read) && !strcmp(output,"native=idle"));
+    uid=501;assert(run(nxnative_start,&write)==EPERM && !run(nxnative,&read));
+    uid=0;write.newlen=3;assert(run(nxnative_start,&write)==EINVAL);
+    write.newlen=sizeof value;write.copy_error=EFAULT;assert(run(nxnative_start,&write)==EFAULT);
+    write.copy_error=0;assert(run(nxnative_start,&write)==EBUSY && trial==3);
+    shortReport=768;assert(run(nxnative,&read)==EOVERFLOW);
+    shortReport=-EBUSY;assert(run(nxnative,&read)==EBUSY);
+    shortReport=0;trial=0;value=2;
     assert(!run(nxhid_keep,&write) && watchCalls==1);
     value=0; assert(!run(nxhid_keep,&write) && watchCalls==2);
     uid=501; assert(run(nxhid_start,&write)==EPERM);

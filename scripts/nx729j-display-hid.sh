@@ -25,8 +25,14 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|native-pin-c|native-pin-d|native-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
+native=0
+case "$1" in
+    native-pin-c) native=1; set -- keep-pin-c ;;
+    native-pin-d) native=1; set -- keep-pin-d ;;
+    native-usb2) native=1; set -- keep-usb2 ;;
+esac
 keep=0
 outlets=0
 case "$1" in keep-*-ports) outlets=1 ;; esac
@@ -587,7 +593,10 @@ set -- $second
 [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
     [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxhost_audit)" = "$checked" ] ||
     stop 'Preflight no longer covers this generation.'
-if [ "$outlets" = 1 ]; then
+if [ "$native" = 1 ]; then
+    native_available || stop 'Physical host controller unavailable or already used.'
+    start=nxnative_start
+elif [ "$outlets" = 1 ]; then
     [ "$(read_one kern.nxhid_outlets)" = 0 ] || stop 'External outlet control unavailable.'
     start=nxhid_outlets
 fi
@@ -596,7 +605,11 @@ if [ "$keep" = 1 ]; then
 fi
 /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'HID trial rejected.'
 if [ "$keep" = 1 ]; then
-    watch_observe "$1" "$2" "$watch_mode" && exit 0
+    if [ "$native" = 1 ]; then
+        native_observe "$1" "$2" "$watch_mode" && exit 0
+    else
+        watch_observe "$1" "$2" "$watch_mode" && exit 0
+    fi
     /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
     stop 'No confirmed continuous input. Check nxhid_watch and nxhost before further tests.'
 fi

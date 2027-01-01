@@ -34,6 +34,9 @@ extern "C" bool nx_desktop_proof(unsigned,unsigned);
 extern "C" void *nx_external_prepare();
 extern "C" bool nx_external_signal(void *);
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
+extern "C" bool nx_native_watch_ready(unsigned,unsigned,unsigned);
+extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned);
+extern "C" void nx_native_end(unsigned);
 extern "C" bool nx_hid_replug_arm(unsigned,unsigned,unsigned,unsigned,bool,bool);
 extern "C" int nx_hid_watch_live(unsigned);
 extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
@@ -239,7 +242,7 @@ class Machine final : public nx_dpu::Memory {
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
-    const bool busCheck,busPark,marker;
+    const bool busCheck,busPark,marker,systemInput;
     bool computer=false,pcLaunch=false;
     bool resuming=false,resetting=false;
     nx_eusb2::Tune resumeTune{};
@@ -726,7 +729,7 @@ public:
         return now>=hostSince && now-hostSince<800 && now>=since && now-since<1500;
     }
     Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display,
-            bool allowOutlets=false,bool coldStart=false,bool readMarker=false)
+            bool allowOutlets=false,bool coldStart=false,bool readMarker=false,bool system=false)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
@@ -734,7 +737,7 @@ public:
          training(display==6 || display==7 || display==10 || display==12 || display==14),
          chart(display==7 || display==10 || display==12 || display==14),scan(display>=9 && display<=14),
          desktop(display>=11 && display<=14),duplex(display==13 || display==14),
-         outlets(allowOutlets),busCheck(display==15 || display==32),busPark(display==32),marker(readMarker),previous(prior) {}
+         outlets(allowOutlets),busCheck(display==15 || display==32),busPark(display==32),marker(readMarker),systemInput(system),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. Neither standalone display pass maps writable USB registers.
@@ -1146,6 +1149,15 @@ public:
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
                               super?xhci::Wiring::InheritedPipe:xhci::Wiring::UtmiOnly);
         if (hidTrial && !super) probe.onInput(heartbeat);
+        if (systemInput) {
+            if (!hidTrial || sourcePort || duplex || super || outlets || auxOnly || resuming)
+                return Stopped;
+            auto *native=nx_native_open(gen);
+            if (!native || !probe.onNative(*native)) {
+                if (native) nx_native_end(gen);
+                return Stopped;
+            }
+        }
         if (duplex) {
             service.owner=this; service.display=dockVideo;
             if (!probe.onDesktop(service)) return Stopped;
@@ -1156,7 +1168,8 @@ public:
             super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
             dataOnly ? probe.runDataHid(*this) : assigned ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
-        if (hidTrial) sink.revoke(gen);
+        if (systemInput) nx_native_end(gen);
+        else if (hidTrial) sink.revoke(gen);
         report.trace=r.trace;
         report.read=r.media;
         report.elapsed=unsigned(nowMs()-hostSince);
@@ -1379,7 +1392,7 @@ public:
             auditing=0;
         } else {
             history=s.report;
-            s.offerResume(done);
+            if (!s.systemInput) s.offerResume(done);
         }
         if (unsafe) {
             history=s.report;
@@ -1550,6 +1563,13 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
+    // Native HC requests use the exact three measured USB2 sink paths.
+    // They do not grant port switching, a source path or SS lane access.
+    const bool system=display>=35 && display<=37;
+    if (system) {
+        if (audit || !hid || gen<3 || gen>=0x80000000u) return -EINVAL;
+        display-=35;
+    }
     const bool marker=display==33 || display==34;
     if (marker && (audit || hid || gen<4 || gen>=0x80000000u)) return -EINVAL;
     const bool outlets=display&16;
@@ -1605,7 +1625,9 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         if (!dataOnly) reverse=e.alt.orientation;
     }
     const bool source=(audit || hid) && word==nx_otg::sourceWord;
-    if (outlets && source) return -EINVAL;
+    if ((outlets || system) && source) return -EINVAL;
+    if (system && !nx_native_watch_ready(gen,token,dataOnly?nx_hid_watch::Quiet:
+                                       screen?nx_hid_watch::Screen:nx_hid_watch::Dock)) return -EAGAIN;
     if (!take()) return -EBUSY;
     const unsigned prior=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     if ((prior!=Idle && prior!=Retryable) || gen<=requested || gen<=auditHistory.generation ||
@@ -1677,7 +1699,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold,marker),&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold,marker,system),&thread)!=KERN_SUCCESS) {
         requested=old;
         auditing=displayBusy=desktopBusy=busBusy=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
@@ -1691,6 +1713,17 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
 }
 
 extern "C" int nx_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true); }
+extern "C" int nx_native_submit(unsigned gen) {
+    using namespace nx_usb::powered;
+    if (gen<3 || gen>=0x80000000u || !nx_online::allowed()) return -EINVAL;
+    if (!take()) return -EBUSY;
+    const bool plain=auditPassed && !auditHistory.display;
+    const bool candidate=auditHistory.generation==gen-1 && !auditHistory.otg &&
+        (plain || auditHistory.checked || auditHistory.dedicated);
+    const unsigned mode=auditHistory.dedicated ? 37u : auditHistory.checked ? 36u : 35u;
+    drop();
+    return candidate ? nxHostQueue(gen,false,true,mode):-EAGAIN;
+}
 extern "C" int nx_hid_outlet_submit(unsigned gen) {
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;

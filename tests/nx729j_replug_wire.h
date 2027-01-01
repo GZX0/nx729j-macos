@@ -49,6 +49,26 @@ static void testReplug(const char *name) {
     assert(auditResult(hpd?"audit=checked":screenFixture?"audit=dpair":"audit=pass"));
     next();
     passive=false;
+    if (rp("-native")) {
+        assert(nx_native_submit(generation)==-EAGAIN && !pending && !M::writes);
+        rpArmed=generation;
+        if (rp("-otg")) {
+            assert(nx_native_submit(generation)==-EAGAIN && !pending && !M::writes);
+            return;
+        }
+        a.children.nativeMode();
+        a.children.boardNative=true;
+        rpLost=rp("-drop");
+        assert(!nx_native_submit(generation) && pending && !natMock::opened);
+        assert(nx_native_submit(generation)<0);
+        run();
+        assert(natMock::opened==1 && natMock::ended==1 && natMock::totals.control==1);
+        assert(ended==1 && cleanEnd==!rpLost && !a.running && a.handoff && a.children.indications==1);
+        assert(!attachedHid && !detachedHid && !revoked && !M::frees && M::writes==16);
+        assert(rpText("replug=none") && reports(rpLost?"host=stopped":"host=hub"));
+        assert(nx_native_submit(generation)<0 && !pending);
+        return;
+    }
     rpLost=rp("-drop");
     if (rpLost) rpArmed=generation;
     assert(!(hpd?nx_screen_hid_submit(generation):screenFixture?nx_dpair_submit(generation):

@@ -942,18 +942,19 @@ if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDar
     compile_cpp(KITS / 'CameraProbe.cpp', CAM_OUT / 'CameraProbe.o', cam_flags)
     input_objects += [CAM_OUT / 'QcomCameraDarwin.o', CAM_OUT / 'CameraProbe.o']
     if MACOS and BUILD == '26C5035r' and (DEVICE / 'package/ShengVirtualUvc.cpp').exists():
-        import importlib.util
-        uvc_spec = importlib.util.spec_from_file_location('build_sheng_uvc', DEVICE / 'scripts/build-sheng-uvc.py')
-        uvc_mod = importlib.util.module_from_spec(uvc_spec)
-        uvc_spec.loader.exec_module(uvc_mod)
-        input_objects += uvc_mod.build_virtual_uvc(
-            DEVICE, ROOT, CAM, abi['kernelcache_sha256'], compile_cpp,
-            TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
-        )
         HAS_UVC = True
         print('Camera: SM8550 Titan 780 CAMSS + pure-kernel Virtual UVC 1.1 (NX729J requires opt-in cam=1)')
     else:
         print('Camera: SM8550 Titan 780 CAMSS dual-camera driver (gated by cam=1)')
+if MACOS:
+    import importlib.util
+    usb_spec = importlib.util.spec_from_file_location('build_host_family', DEVICE / 'scripts/build-sheng-uvc.py')
+    usb_mod = importlib.util.module_from_spec(usb_spec)
+    usb_spec.loader.exec_module(usb_mod)
+    input_objects += usb_mod.build_host_family(
+        DEVICE, ROOT, CAM if HAS_UVC else None, abi['kernelcache_sha256'], compile_cpp,
+        TRIPLE, sdk, llvm, slide, object_symbols, object_vtable, discriminator, require
+    )
 print(f'USB: {len(usb_bindings)} original bindings, {usb_vt} and {xhci_vt} match the original diversities')
 # macOS: the board's Ethernet controller en0 (ShengEthernet.cpp), an IOEthernetController of the original IONetworkingFamily compiled with
 # the macOS SDK's public family headers (after the kernel's own, so only IOKit/network comes from there). Its vtable must be the
@@ -1166,8 +1167,7 @@ sources += [KITS / 'VideoProbe.cpp', KITS / 'VideoToolboxProbe.cpp', ROOT / 'scr
 if (CAM / 'include/QcomCamPipeline.h').exists() and (CAM / 'kernel/QcomCameraDarwin.cpp').exists():
     sources += [KITS / 'CameraProbe.cpp', DEVICE / 'scripts/build-qcom-camera.py']
     if HAS_UVC:
-        sources += [DEVICE / 'package/ShengVirtualUvc.cpp', DEVICE / 'package/ShengUvcProto.h',
-                    DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
+        sources += [DEVICE / 'package/ShengVirtualUvc.cpp', DEVICE / 'package/ShengUvcProto.h']
     sources += [Path(name) for name in json.loads((board_dir / 'qcom-camera/c/report.json').read_text())['source']]
     for directory in ('include', 'kernel', 'src'):
         sources += sorted((CAM / directory).rglob('*.h')) + sorted((CAM / directory).glob('*.cpp'))
@@ -1205,6 +1205,8 @@ if MACOS:
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
     sources += [KITS / name for name in ('NxQupStart.cpp', 'NxQupClock.h', 'NxQupCheck.h')]
+    sources += [KITS / 'NxNativeController.cpp', KITS / 'NxNativeBinding.h',
+                DEVICE / 'scripts/build-sheng-uvc.py', DEVICE / 'scripts/usb-uvc-26C5035r.json']
     sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostReplug.inc', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',
                                           'NxDpTraining.h', 'NxDpTx.h', 'NxDpPattern.h', 'NxDpuScan.h', 'NxDpuMemory.h',
                                           'NxDesktop.h', 'NxDpPresenter.h', 'NxDesktopClient.inc', 'NxDeskInput.h', 'NxPipePark.h',

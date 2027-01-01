@@ -1156,6 +1156,8 @@ static void registerConnector() {
             }
             assert(nx_hid_watch_submit(1)==-EINVAL && nx_hid_watch_submit(4)<0);
             assert(!nx_hid_watch_submit(3) && nx_hid_watch_submit(3)<0 && !nx_ss_input(3));
+            assert(nx_native_watch_ready(3,1,1)==!usbMux && !nx_native_watch_ready(3,1,2) &&
+                   !nx_native_watch_ready(2,1,1) && !nx_native_watch_ready(3,2,1));
             assert(!nx_hid_watch_begin(2,1,1) && !nx_hid_watch_begin(3,2,1) &&
                    !nx_hid_watch_begin(3,1,2) && !nx_hid_watch_live(3));
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"watch=armed root=3"));

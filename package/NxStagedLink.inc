@@ -300,6 +300,20 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
     IOLockUnlock(lock);
     return rc;
 }
+// Validate a native request before the board starts. A copy tests the
+// arm, pair and connector evidence without consuming the real watch.
+extern "C" bool nx_native_watch_ready(unsigned gen,unsigned pair,unsigned mode) {
+    using namespace nx_hid_watch;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || gen<3 || !pair || (mode!=Dock && mode!=Quiet && mode!=Screen)) return false;
+    IOLockLock(lock);
+    Watch check=nxHidWatch;
+    const bool ok=!nxHidQueued && !nxManualBusy(true) && nxStagedPmicReady(false) &&
+        check.begin(gen,pair,mode,nxPortView,nxInputView,nxBatteryReading,
+                    nxAltReading,nxPanView,nxBatteryClock());
+    IOLockUnlock(lock);
+    return ok;
+}
 // Called after the board worker configures an input or validates an
 // empty, externally powered hub socket. No opt-in leaves the short test intact.
 extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {

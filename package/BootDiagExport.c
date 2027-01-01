@@ -1044,6 +1044,8 @@ extern int nx_replug_submit(unsigned) __attribute__((weak_import));
 extern int nx_replug_text(char *,size_t) __attribute__((weak_import));
 extern int nx_hid_submit(unsigned) __attribute__((weak_import));
 extern int nx_hid_outlet_submit(unsigned) __attribute__((weak_import));
+extern int nx_native_submit(unsigned) __attribute__((weak_import));
+extern int nx_native_text(char *, unsigned) __attribute__((weak_import));
 extern int nx_hid_diag_text(char *, size_t) __attribute__((weak_import));
 extern int nx_hid_watch_text(char *, size_t) __attribute__((weak_import));
 extern int nx_hid_watch_submit(unsigned) __attribute__((weak_import));

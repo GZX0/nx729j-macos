@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "NxNativeController.cpp"
+#define main transportCases
+#include "nx729j_hid_transfer.cpp"
+#undef main
+
+// Test only. IOKit enters the same adapter, which in turn drives the
+// real transfer implementation through the independent xHC simulator.
+static IOLock latch{};
+static IOService platform{};
+static IOWorkLoop loop{};
+static bool gated=false,gateFailure=false,wrongClass=false;
+static unsigned registered=0,created=0,woken=0,started=0,resetCount=0;
+static uint64_t tickCount=0;
+static NxNativeController *hc=nullptr;
+static IOService *hubDevice=nullptr;
+static bool selfClosing=false;
+kmod_info_t g_kernel_kmod_info{"nx-test"};
+static unsigned memory=0;
+void *operator new(size_t,void *p) noexcept {return p;}
+void *operator new(size_t n){auto *p=malloc(n);assert(p);++memory;return p;}
+void operator delete(void *p) noexcept {if (p) {--memory;free(p);}}
+void operator delete(void *p,size_t) noexcept {::operator delete(p);}
+IOLock *IOLockAlloc() {return &latch;}
+void IOLockLock(IOLock *l) {assert(!l->held);l->held=1;}
+void IOLockUnlock(IOLock *l) {assert(l->held);l->held=0;}
+void IOLockWakeup(IOLock *l,void *,bool) {assert(l->held);++woken;}
+int IOLockSleepDeadline(IOLock *,void *,uint64_t,int) {assert(false);return 0;}
+uint64_t mach_absolute_time(){return ++tickCount;}
+void absolutetime_to_nanoseconds(uint64_t v,uint64_t *n) {*n=v*125000;}
+void clock_interval_to_deadline(unsigned n,unsigned unit,uint64_t *p){*p=n*unit;}
+void IOSleep(unsigned){assert(!latch.held);}
+void OSKextLoadKextWithIdentifier(const char *s){assert(!latch.held && strstr(s,"USB"));}
+int kernel_thread_start(void (*entry)(void *,int),void *p,thread_t *t){
+    assert(!latch.held && p==nxb::current() && started<2);
+    assert(entry==(started?nxb::completeEntry:nxb::attachEntry));
+    ++started;*t=p;return KERN_SUCCESS;
+}
+void thread_deallocate(thread_t t){assert(t);}
+void thread_terminate(thread_t){}
+thread_t current_thread(){return nullptr;}
+void *OSMetaClass::preModLoad(const char *s) {assert(!strcmp(s,"nx-test"));return &latch;}
+int OSMetaClass::postModLoad(void *h) {assert(h==&latch && registered==1);return 0;}
+extern "C" void nx_host_family_init(){++registered;}
+const OSSymbol *OSSymbol::withCString(const char *s){static OSSymbol sym{};sym.text=s;return &sym;}
+void OSSymbol::release() const {}
+const OSMetaClass *OSMetaClass::getMetaClassWithName(const OSSymbol *s) {
+    static OSMetaClass meta{};
+    assert(!strcmp(s->text,"AppleUSBHostPort") || !strcmp(s->text,"AppleUSBHostController"));
+    meta.size=wrongClass?1:!strcmp(s->text,"AppleUSBHostController")?
+        sizeof(AppleUSBHostController):sizeof(AppleUSBHostPort);
+    return &meta;
+}
+OSData *OSData::withBytes(const void *p,size_t n){assert(n==4 && *(const unsigned *)p==1);return new OSData;}
+OSNumber *OSNumber::withNumber(uint64_t v,unsigned bits){
+    assert((v==9 || v==nxb::Binding::Root || v==nxb::Binding::Bus) && bits==32);
+    return new OSNumber;
+}
+OSDictionary *OSDictionary::withCapacity(unsigned){return new OSDictionary;}
+bool OSDictionary::setObject(const char *,OSObject *v) {return v!=nullptr;}
+IOReturn IOWorkLoop::runAction(Action a,OSObject *owner,void *b,void *c,void *d,void *e){
+    assert(!gated && !latch.held && this==&loop && owner==this);
+    if (gateFailure) return kIOReturnIOError;
+    gated=true;auto rc=a(owner,b,c,d,e);gated=false;
+    return rc;
+}
+size_t IOMemoryDescriptor::writeBytes(uint64_t off,const void *p,size_t n){
+    assert(gated && !latch.held && n+off<=size);memcpy(data+off,p,n);return n;
+}
+IOService *IOService::getPlatform(){return &platform;}
+void IOService::setName(const char *s) {assert(!strcmp(s,"nx729j-physical-usb2"));}
+void IOService::PMinit(){}
+void IOService::joinPMtree(IOService *){}
+IOReturn IOService::registerPowerDriver(IOService *,IOPMPowerState *,unsigned n){assert(n==2);return 0;}
+void IOService::makeUsable(){}
+void IOService::changePowerStateTo(unsigned n){assert(n==1);}
+void IOService::changePowerStateToPriv(unsigned n){assert(n==1);}
+unsigned IOService::getPowerState(){return 3;}
+void IOService::detach(IOService *){}
+
+IOService *mock_device(uint32_t speed,uint16_t addr,uint32_t options) {
+    assert(!latch.held && addr && addr<=5 && !options);
+    assert((addr==1 && speed==2) || (addr==2 && speed==0));
+    ++created;
+    auto *d=new IOService;d->addr=addr;d->gate=&loop;return d;
+}
+IOService *mock_port(uint32_t n) {
+    assert(hc && !latch.held);return hc->HC_CREATE_DEVICE(2,nxb::Binding::Root,n);
+}
+struct Pipe:OSObject {const void *desc;};
+struct Request {
+    IOService *dev;
+    void *pipe;
+    nxb::SetupPacket setup;
+    IOMemoryDescriptor buf{};
+    unsigned n;
+    unsigned done=0,bytes=0;
+    IOReturn status=0;
+    uint64_t time=0;
+    Request(IOService *d,void *p,nxb::SetupPacket s={},unsigned len=0)
+        :dev(d),pipe(p),setup(s),n(len?len:s.length) {}
+};
+extern "C" {
+void *uvc_req_get_pipe(const void *p){return static_cast<const Request *>(p)->pipe;}
+IOService *uvc_req_get_device(const void *p){return static_cast<const Request *>(p)->dev;}
+void uvc_req_complete(void *p){
+    auto &r=*static_cast<Request *>(p);
+    assert(!latch.held && gated && !r.done && r.time && r.bytes<=r.n);
+    ++r.done;
+    if (selfClosing) {
+        selfClosing=false;
+        assert(!hc->HC_CLOSE_PIPE_GATED(r.pipe));
+    }
+}
+IOMemoryDescriptor *uvc_req_get_buffer(const void *p){return &static_cast<Request *>(const_cast<void *>(p))->buf;}
+uint32_t uvc_req_get_io_length(const void *p){return static_cast<const Request *>(p)->n;}
+const void *uvc_req_get_setup(const void *p){return &static_cast<const Request *>(p)->setup;}
+void uvc_req_set_status(void *p,IOReturn v){static_cast<Request *>(p)->status=v;}
+void uvc_req_set_bytes_transferred(void *p,uint32_t n){static_cast<Request *>(p)->bytes=n;}
+void uvc_req_set_timestamp(void *p,uint64_t t){static_cast<Request *>(p)->time=t;}
+uint16_t uvc_dev_get_address(const IOService *d){return uint16_t(d->addr);}
+void *uvc_pipe_create(const void *ep,const void *,AppleUSBHostController *c,IOService *d,IOService *,
+                      uint8_t speed,uint16_t addr){
+    assert(c==hc && d->addr==addr && (addr==1?speed==2:!speed));
+    auto *p=new Pipe;p->desc=ep;return p;
+}
+const void *uvc_pipe_get_ep_desc(void *p,uint32_t){return static_cast<Pipe *>(p)->desc;}
+IOReturn uvc_port_reset(IOService *p,uint32_t delay,uint32_t reason) {
+    assert(!delay && !reason && !latch.held && !resetCount++ && hc && hc->rootPort==p);
+    auto *port=static_cast<NxNativePort *>(p);
+    assert(!port->PORT_POWER_ON() && port->PORT_GET_SPEED()==2);
+    hubDevice=port->PORT_RESET_AND_CREATE_DEVICE(0);
+    assert(hubDevice && !port->PORT_RESET_AND_CREATE_DEVICE(0));
+    return 0;
+}
+}
+
+static Pipe *openPipe(IOService *d,const uint8_t *ep,bool ok=true){
+    struct Args {const void *ep,*cfg;IOService *device,*interface;} args{ep,nullptr,d,nullptr};
+    void *p=nullptr;
+    IOReturn rc=hc->HC_CREATE_PIPE_GATED(&args,&p);
+    assert((rc==0)==ok && bool(p)==ok);
+    return static_cast<Pipe *>(p);
+}
+struct ModelKit {
+    Setup host;
+    nxb::Runtime &rt;
+    nxb::Engine<Transport<Model>,nxb::Portal> engine;
+    uint64_t time=0;
+    IOService *nub=nullptr;
+    explicit ModelKit(nxb::Runtime &r):rt(r),engine(host.tx,rt.service.portal,rt.service.state) {
+        host.hw.nativeMode();
+        assert(!registered && !started && host.start() &&
+            engine.begin(Model::generation,1,HostId(),config(),hub(2)) && started==1);
+        wrongClass=true;
+        assert(nxb::bringUp(rt,nub,hc)==3 && !registered);
+        wrongClass=false;
+        assert(!nxb::bringUp(rt,nub,hc) && registered==1 && resetCount==1 && created==1 && started==2);
+    }
+    static uint32_t HostId(){return 0x112218d1;}
+    void step(unsigned ms=4) {time+=ms;assert(engine.poll(time));}
+    bool flush() {
+        nxb::Work w{};
+        if (!rt.box.ready(w)) return false;
+        auto *wl=rt.owners[w.index].loop;
+        assert(wl && !wl->runAction(nxb::Runtime::complete,wl,&rt,&w));
+        return true;
+    }
+    void queue(Request &r) {assert(!hc->HC_IO_GATED(&r));}
+    void sync(Request &r,IOReturn rc=0){
+        queue(r);
+        for (unsigned i=0;i<100 && !r.done;++i) {step();while(flush()){}}
+        assert(r.done==1 && r.status==rc && !rt.box.count());
+    }
+    void ctl(Pipe *p,nxb::SetupPacket q) {Request r(hubDevice,p,q);sync(r);}
+    void exercise() {
+        assert(!hc->HC_CREATE_DEVICE(2,1,0));
+        auto *zero=openPipe(hubDevice,nullptr);
+        uint8_t status[]{7,5,0x81,3,2,0,12};
+        auto *irq=openPipe(hubDevice,status);
+        status[2]=0x01;openPipe(hubDevice,status,false);status[2]=0x81;
+        status[4]=1;openPipe(hubDevice,status,false);status[4]=2;
+        Request d(hubDevice,zero,{0x80,6,0x100,0,64});
+        sync(d);assert(d.bytes==18 && d.buf.data[8]==0xd1);
+        Request bad(hubDevice,zero,{0x80,6,0x300,0,64});sync(bad,kIOReturnUnsupported);
+        assert(!bad.bytes && rt.stats.subclass==0x8006);
+        Request write(hubDevice,zero,{0x21,9,0x200,0,1});
+        assert(hc->HC_IO_GATED(&write)==kIOReturnUnsupported && !rt.box.count());
+        Request over(hubDevice,zero,{0x80,6,0x100,0,18});
+        over.buf.size=1;
+        assert(hc->HC_IO_GATED(&over)==kIOReturnBadArgument && !over.done);
+        ctl(zero,{0,9,1,0,0});
+        Request change(hubDevice,irq,{},2);
+        queue(change);
+        assert(hc->HC_IO_GATED(&change)==kIOReturnBusy);
+        step();assert(!flush());
+        host.hw.attach(1,Keyboard,Low);host.hw.statusEvent(2);
+        step();assert(flush() && change.status==0 && change.done==1 && change.bytes==1 && change.buf.data[0]==2);
+        ctl(zero,{0xa3,0,0,1,4});ctl(zero,{0x23,1,16,1,0});ctl(zero,{0x23,3,4,1,0});
+        assert(!hc->HC_CREATE_DEVICE(0,1,0));
+        ctl(zero,{0xa3,0,0,1,4});ctl(zero,{0x23,1,20,1,0});
+        assert(!hc->HC_CREATE_DEVICE(1,1,0) && !hc->HC_CREATE_DEVICE(0,2,0));
+        auto *kid=hc->HC_CREATE_DEVICE(0,nxb::Binding::Root|0x10000u,0);
+        assert(kid && kid->addr==2 && created==2 && !hc->HC_CREATE_DEVICE(0,1,0));
+        auto *ctlPipe=openPipe(kid,nullptr);
+        Request pick(kid,ctlPipe,{0,9,1,0,0});sync(pick);
+        uint8_t desc[]{7,5,0x81,3,8,0,10};
+        auto *in=openPipe(kid,desc);
+        Request wrong(hubDevice,in,{},8);
+        assert(hc->HC_IO_GATED(&wrong)==kIOReturnNoDevice);
+        Request first(kid,in,{},8);
+        queue(first);step();
+        host.hw.report(1,0x81,8,0,0,5);step();
+        nxb::Work ticket{};
+        assert(rt.box.ready(ticket));
+        assert(!hc->HC_ABORT_PIPE_GATED(in,0,nullptr));
+        assert(flush() && first.status==kIOReturnAborted && !first.bytes && !first.buf.data[2]);
+        Request next(kid,in,{},8);
+        queue(next);
+        assert(!loop.runAction(nxb::Runtime::complete,&loop,&rt,&ticket) && !next.done);
+        step();host.hw.report(1,0x81,8,0,0,7);step();
+        selfClosing=true;
+        assert(flush() && next.bytes==8 && next.buf.data[2]==7 && !selfClosing && !next.status);
+        assert(hc->HC_IO_GATED(&next)==kIOReturnNoDevice);
+        in->release();
+        in=openPipe(kid,desc);
+        Request pending(kid,in,{},8);
+        queue(pending);
+        step();
+        assert(!hc->HC_DESTROY_DEVICE(kid));
+        assert(flush() && pending.status==kIOReturnNoDevice && pending.done==1 && !pending.bytes);
+        host.hw.unplug(1);step(20);step(20);
+        assert(!rt.box.find(2));
+        assert(!hc->HC_CREATE_DEVICE(0,1,0));
+        assert(ctlPipe->refs==1 && in->refs==1 && kid->refs==1);
+        ctlPipe->release();in->release();kid->release();
+        Request last(hubDevice,irq,{},2);
+        queue(last);step();
+        assert(!last.done && !flush() && host.hw.statusPending);
+        engine.stop();assert(host.tx.finish());
+        nx_native_end(Model::generation);
+        rt.drain();
+        assert(last.done==1 && last.status==kIOReturnNoDevice && !rt.box.count() && !rt.draining);
+        assert(rt.stats.posted==rt.stats.completed && woken && loop.refs==1);
+        assert(!hc->HC_DESTROY_DEVICE(hubDevice) && !rt.stats.active);
+        zero->release();irq->release();hubDevice->release();
+        hc->stop(nub);hc->release();nub->release();
+        char out[768]{};
+        assert(nx_native_text(out,sizeof out)>0 && strstr(out,"native=closed") &&
+            strstr(out,"devices=2 ") && strstr(out,"input=0 ") && strstr(out,"keys=2 "));
+    }
+};
+
+int main() {
+    char out[768]{};
+    assert(!nx_native_open(1) && nx_native_text(out,sizeof out)>0 && strstr(out,"native=idle"));
+    auto *service=nx_native_open(Model::generation);
+    assert(service && service->portal.available() && !nx_native_open(Model::generation));
+    auto *rt=nxb::current();
+    assert(rt && !rt->online() && !registered);
+    ModelKit kit(*rt);
+    kit.exercise();
+    assert(!memory);
+    return 0;
+}

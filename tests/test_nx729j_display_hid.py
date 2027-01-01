@@ -14,8 +14,19 @@ MOCK = r"""
 fake_uname() { echo Darwin; }
 fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
+fake_ioreg() {
+    [ "$*" = "-p IOService -r -n nx729j-physical-usb2 -w0" ] || exit 73
+    echo '+-o nx <class NxNativeController, id 1>'
+    echo '+-o input <class NxNativePort, id 2>'
+    echo '+-o private_string <class IOUSBHostDevice, id 3>'
+    echo '+-o intf <class IOUSBHostInterface, id 4>'
+    echo '+-o private_string <class IOUSBHostDevice, id 5>'
+    echo '+-o intf <class IOUSBHostInterface, id 6>'
+    if [ "${fault-}" != native_no_hid ]; then echo '+-o input <class IOUSBHostHIDDevice, id 7>'; fi
+}
 fake_sleep() {
     case "$arg" in
+        native-*) [ "$1" = 0.2 ] || exit 89 ;;
         listen-*) [ "$1" = 0.10 ] || exit 89 ;;
         *pipe*) [ "$1" = 0.10 ] || exit 89 ;;
         *desktop*|*dock*) [ "$1" = 0.20 ] || exit 89 ;;
@@ -25,7 +36,7 @@ fake_sleep() {
 fake_sysctl() {
     n=8
     token=4
-    case "$arg" in keep-usb2|test-usb2|keep-usb2-ports) token=3 ;; esac
+    case "$arg" in keep-usb2|test-usb2|keep-usb2-ports|native-usb2) token=3 ;; esac
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
     case "$arg" in
@@ -50,6 +61,13 @@ fake_sysctl() {
             esac ;;
     esac
     case "$*" in
+        "-n kern.nxnative_start") [ "$fault" != unavailable ] || return 1; echo 0 ;;
+        "-n kern.nxnative")
+            if [ ! -f started ]; then echo "native=idle gen=0 phase=0 err=0 port=0"
+            elif [ "$fault" = native_stale ]; then echo "native=running gen=9 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=4 addressed=2 isolated=0 selected=2 input=2 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
+            elif [ "$fault" = native_mixed ]; then echo "native=running gen=10 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=19 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=4 addressed=2 isolated=0 selected=2 input=2 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
+            else echo "native=running gen=10 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=4 addressed=2 isolated=0 selected=2 input=2 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"; fi ;;
+        "-w kern.nxnative_start=10") echo native >> calls; : > started ;;
         "-n kern.nxhid_outlets") [ "$fault" != unavailable ] || return 1; echo 0 ;;
         "-w kern.nxhid_outlets=10") echo ports >> calls; : > started ;;
         "-w kern.nxaux_check=9") echo aux-check >> calls ;;
@@ -347,7 +365,7 @@ class DisplayHid(unittest.TestCase):
             (kit/NAME).write_bytes((MOCK+source).encode("ascii"))
             watch=(ROOT/"scripts/nx729j-hid-watch.inc").read_text("ascii")
             (kit/"nx729j-hid-watch.inc").write_bytes(watch.replace("/usr/sbin/sysctl","fake_sysctl")
-                .replace("/bin/sleep","fake_sleep").encode("ascii"))
+                .replace("/usr/sbin/ioreg","fake_ioreg").replace("/bin/sleep","fake_sleep").encode("ascii"))
             (kit/"nx729j-host.sh").write_bytes(SAMPLE.encode("ascii"))
             (kit/"nx729j-display-window.sh").write_bytes(WINDOW.encode("ascii"))
             (kit/"mode").write_bytes((fault+"\n").encode())
@@ -356,6 +374,9 @@ class DisplayHid(unittest.TestCase):
                              env=dict(os.environ, fault=fault, mode=mode, user=user, arg=arg),timeout=50)
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
+            self.assertNotIn("private_string",p.stdout+p.stderr)
+            if not want and arg.startswith("native-"):
+                self.assertIn("usb_devices=2 usb_interfaces=2 hid_services=1",p.stdout)
             if not want:
                 expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
                 expects.update({"check-scanout":"plane=checked","test-scanout":"plane=scanned"})
@@ -515,6 +536,16 @@ class DisplayHid(unittest.TestCase):
             self.simulate("voltage",1,pre,arg=arg)
             for fault in ("serial","extra"):
                 self.simulate(fault,1,f"{pre} arm {start} cancel",arg=arg)
+
+    def test_native(self):
+        for arg,check,valid in (("native-pin-c","preflight","ok"),("native-pin-d","preflight","split"),
+                                ("native-usb2","pair-check","ok")):
+            pre=f"measure {check} measure"
+            self.simulate(valid,0,pre+" arm native",arg=arg)
+        for fault in ("native_stale","native_mixed","native_no_hid"):
+            self.simulate(fault,1,"measure preflight measure arm native cancel",arg="native-pin-c")
+        self.simulate("unavailable",1,"measure preflight measure",arg="native-pin-c")
+        self.simulate("ok",2,"",arg="native-pin-c-ports")
 
     def test_external_outlets(self):
         for arg,check in (("keep-usb2-ports","pair-check"),("keep-pin-c-ports","preflight")):

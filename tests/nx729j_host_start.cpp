@@ -667,6 +667,50 @@ static void run() {
     assert(!reenter && !M::locked && exits==created);
 }
 #include "nx729j_pc_wire.h"
+// No sysctl may bridge to the system without the exact measurement
+// pair. The physical controller model stays the same as the HID worker.
+namespace natMock {
+using namespace nx_usb::xhci::native;
+static Service bus{};
+static Mailbox nativeMail{};
+static unsigned opened=0,ended=0;
+static Work desc{};
+static Counts totals{};
+}
+extern "C" bool nx_native_watch_ready(unsigned g,unsigned input,unsigned mode) {
+    return rp("-native") && !M::locked && rpArmed==g && g==generation &&
+        input==pairId && mode==rpExpected && mode!=2;
+}
+extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
+    using namespace natMock;
+    assert(rp("-native") && g==generation && !M::locked && !opened && inputHub);
+    ++opened;
+    bus.portal={&nativeMail,
+        [](void *,const Route &r){
+            assert(r.slot==1 && r.speed==3);
+            Work irq{};
+            return nativeMail.publish(r) && nativeMail.post({1,0x81,2,{}},irq) &&
+                nativeMail.post({1,0,18,{0x80,6,0x100,0,18}},desc);
+        },
+        [](void *,uint64_t){assert(false);return false;},
+        [](void *){return nativeMail.online();},
+        [](void *,uint64_t t,Work &w){return nativeMail.take(t,w);},
+        [](void *,const Work &w,Result rc,const uint8_t *p,unsigned n){
+            return nativeMail.finish(w,rc,p,n);
+        },
+        [](void *){
+            Reply out{};
+            assert(nativeMail.pop(desc,out) && out.status==Result::Done && out.bytes==18 && out.data[8]==0x42);
+            nativeMail.stop();
+        },
+        [](void *,const Counts &s){totals=s;}
+    };
+    return &bus;
+}
+extern "C" void nx_native_end(unsigned g) {
+    assert(rp("-native") && g==generation && !natMock::nativeMail.online() && !natMock::ended);
+    ++natMock::ended;
+}
 #include "nx729j_replug_wire.h"
 static void retry(const char *step) {
     queue(); run();
@@ -1546,6 +1590,9 @@ int main(int argc,char **argv) {
     setup();
     assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
     assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
+    assert(nx_native_submit(2)==-EINVAL && nx_native_submit(3)==-EAGAIN);
+    assert(nxHostQueue(3,true,true,35)==-EINVAL && nxHostQueue(3,false,false,36)==-EINVAL);
+    assert(nxHostQueue(3,false,true,38)==-EINVAL);
     assert(nx_hid_outlet_submit(1)==-EINVAL && nx_hid_outlet_submit(2)==-EAGAIN);
     assert(nxHostQueue(2,false,false,16)==-EINVAL && nxHostQueue(2,true,true,17)==-EINVAL);
     assert(nxHostQueue(2,false,true,19)==-EINVAL && nxHostQueue(2,true,false,20)==-EINVAL);
