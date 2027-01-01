@@ -198,6 +198,28 @@ class HostTool(unittest.TestCase):
         result = self.check(0, WRITES[:2], "sample-input", contract=pd)
         self.assertIn("uv=5010000 ua=0",result.stdout)
 
+    def test_direct_computer_pairs(self):
+        opts=dict(pre=PC_EVENTS.replace("002a","202a"),after=PC_AFTER.replace("002a","202a"),
+                  prev=PREV.replace("3000","4000"),in0=INPUT.replace("2900","4000"),
+                  get=PC_GET.replace("002a","202a"),check=PC_CHECK.replace("002a","202a"),
+                  contract="pd_cache=ready gen=3 version=0110 status=202a0000 age_ms=310 rdo=00000000 bc=0")
+        first=self.check(0,WRITES[:2],"sample-pc-first",**opts)
+        self.assertIn("host_request=0\npd_cache=ready gen=3 rdo=00000000 bc=0",first.stdout)
+        self.check(2,[],"sample-pc-follow")
+        self.check(2,[],"sample-pc-follow","3","01")
+        self.check(1,[],"sample-pc-first",**dict(opts,pre=PC_EVENTS))
+        self.check(1,[],"sample-pc-first",**dict(opts,prev=opts["prev"].replace("0110","0120")))
+        args=("sample-pc-follow","2","3")
+        opts.update(prev=opts["get"].replace("gen=3","gen=2"),in0=PAIR.replace("gen=1","gen=3"),
+                    pair=PAIR.replace("gen=1","gen=4"))
+        p=self.check(0,WRITES[:2],*args,**opts)
+        self.assertIn("gen=3 input=4 status=202a0000",p.stdout)
+        for changes in (dict(prev=PREV),dict(in0=INPUT),dict(pre=PC_EVENTS),
+                        dict(in0=opts["in0"].replace("5010000","4749999")),
+                        dict(prev=opts["prev"].replace("202a0000","002a0000"))):
+            self.check(1,[],*args,**dict(opts,**changes))
+        self.check(1,[],*args,**dict(opts,refresh="1"))
+
     def test_sample_pc_only_reads_input(self):
         for status, history in (("002a0000", "002a5004"), ("202a0000", "202a5004"), ("202b0000", "202b5a44")):
             with self.subTest(status=status):

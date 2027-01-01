@@ -15,9 +15,9 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-first|sample-follow GEN INPUT|sample-pc-input|staged-hub|staged-dp-idle]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-first|sample-follow GEN INPUT|sample-pc-input|sample-pc-first|sample-pc-follow GEN INPUT|staged-hub|staged-dp-idle]' >&2; exit 2; }
 prior_g=0; prior_i=0; reserve=1500
-if [ "${1-}" = sample-follow ]; then
+if [ "${1-}" = sample-follow ] || [ "${1-}" = sample-pc-follow ]; then
     [ "$#" = 3 ] || usage
     for n in "$2" "$3"; do
         case "$n" in ''|0*|*[!0-9]*) usage ;; esac
@@ -36,6 +36,8 @@ case "${1-status}" in
     sample-first) dp=0; alt_key= ; measure=1; reserve=3600 ;;
     sample-follow) dp=0; alt_key= ; measure=1 ;;
     sample-pc-input) dp=0; alt_key= ; measure=1; pc=1 ;;
+    sample-pc-first) dp=0; alt_key= ; measure=1; pc=2; reserve=3600 ;;
+    sample-pc-follow) dp=0; alt_key= ; measure=1; pc=2 ;;
     staged-hub) dp=0; alt_key= ;;
     staged-dp-idle) dp=1; alt_key=kern.nxalt ;;
     *) usage ;;
@@ -120,6 +122,7 @@ snapshot() {
         # An expired GET alone cannot identify a PC. Require a previously
         # acknowledged matching connector event, without its error bit.
         if (pc && (!seen || raw!~/^(002a|202a|202b)[0-7][0-9a-f][0-9a-f][0-9a-f]$/)) exit 1
+        if (pc==2 && (host || raw!~/^202a/ || seen==max || (phase!="before" && last>=gen))) exit 1
         caps=NF==16 ? word(15,"features",4) "-" uint(16,"am_count",255) : "-"
         if (phase!="before" && (caps!=b[5] || seen<b[6] || seen>b[6]+1 || ((dp || pc) && seen!=b[6]) ||
             (seen==b[6] ? last!=b[7] || raw!=b[8] : last!=gen || reads<5 || substr(raw,5,1)~/[89a-f]/))) exit 1
@@ -147,13 +150,14 @@ snapshot() {
     row==8 {
         if (uint(2,"gen",max)!=gen || $3!~/^version=(0110|0120)$/) exit 1
         version=val(3,"version"); window=uint(NF,"window_ms",5000)
+        if (pc==2 && version!="0110") exit 1
         if ($1=="ucsi=ready") {
             if (NF!=6) exit 1
             status=word(4,"status",8); age=uint(5,"age_ms",3999)
             if (pc && (status!~/^(002a|202a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
         if (phase=="before" && previous && (gen!=previous || $1!="ucsi=ready" ||
-            age>=2500 || status!~/^([48]02b|406b)0000$/)) exit 1
+            age>=2500 || (pc==2 ? status!="202a0000" : status!~/^([48]02b|406b)0000$/))) exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
