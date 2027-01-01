@@ -13,6 +13,7 @@
 #include "NxUsbBus.h"
 #include "NxUsbWorker.h"
 #include "NxAcmPeripheral.h"
+#include "NxNcmWorker.h"
 
 extern "C" unsigned int pmap_cache_attributes(unsigned int);
 extern "C" vm_offset_t ml_vtophys(vm_offset_t);
@@ -200,11 +201,25 @@ struct OnlineController final {
     Worker<void,Device> worker{device,501};
     static void *operator new(size_t,void *where) noexcept {return where;}
 };
+extern "C" bool nx_pc_network_ready() {
+    if (!ncm::nx_ncm_available()) return false;
+    auto user=consoleUser(501);
+    const bool allowed=user.current();
+    user.release();
+    return allowed;
+}
 extern "C" bool nx_pc_run(const Backend *ops,Activity *out) {
     static unsigned claimed;
     if (!out || !ops || !ops->valid() ||
         __atomic_load_n(&nx_acm_status[0],__ATOMIC_ACQUIRE) ||
         __atomic_exchange_n(&claimed,1u,__ATOMIC_ACQ_REL)) return false;
+    // A single board reservation covers both wire personalities. No
+    // character node or additional SMMU mapping for Ethernet.
+    if (ops->network) {
+        using Net=NetworkWorker<nx_usb::Port>;
+        alignas(Net) static uint8_t networkStorage[sizeof(Net)];
+        return (new(networkStorage) Net{})->run(*ops,*out);
+    }
     alignas(OnlineController) static uint8_t onlineStorage[sizeof(OnlineController)];
     auto &c=*(new(onlineStorage) OnlineController{});
     const bool started=c.device.start(*ops);

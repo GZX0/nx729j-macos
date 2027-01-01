@@ -22,8 +22,22 @@ STOPPED = (ACTIVE.replace("running", "stopped").replace("stage=8", "stage=10").r
            .replace("scratch=2 halted=0", "scratch=4 halted=1"))
 WATCH = ("watch=port root=9 input=2 mode=8 port=11 pair=4 rounds=2 stop=0 reason=0 "
          "inputs=0 kbd_reports=0 mouse_reports=0")
+NETWORK = ("ncm=running gen=9 input=2 step=ethernet rail=2 fifo=2 misc=ab dma=2 pinned=1 stage=8 err=0 "
+           "writes=499 scratch=2 halted=0 connects=1 resets=1 speed=0 config=1 alt=1 notifications=2 polls=874 "
+           "node=1 unit=3 enabled=1 link=1 bps=480000000 changes=1 reason=0 rx=39 tx=41 in=22 out=21 bad=0 "
+           "filtered=37 full=0 cleared=0 submitted=41 delivered=38 nobuf=0")
+NET_END = (NETWORK.replace("running", "stopped").replace("stage=8", "stage=10")
+           .replace("scratch=2 halted=0", "scratch=4 halted=1").replace("node=1", "node=0")
+           .replace("alt=1", "alt=0").replace("enabled=1 link=1 bps=480000000", "enabled=0 link=0 bps=0"))
+IFACE = ("en3: flags=8863<UP,BROADCAST,RUNNING,SIMPLEX,MULTICAST> mtu 1500\n"
+         "\tether 02:4e:58:72:9a:01\n\tinet6 fe80::729:ff:fe9a:1%en3 prefixlen 64\n"
+         "\tinet 169.254.72.9 netmask 0xffff0000\n\tstatus: active\n")
 STUB = r"""
 mock_uname() { echo Darwin; }
+mock_ifconfig() {
+    [ "$#" = 1 ] && [ "$1" = en3 ] || exit 88
+    mock_read iface
+}
 mock_id() { echo "$who"; }
 mock_stat() { echo "$trust"; }
 mock_sleep() { :; }
@@ -39,6 +53,13 @@ mock_env() {
 }
 mock_sysctl() {
     case "$*" in
+        "-n kern.nxncm_start") echo 0 ;;
+        "-n kern.nxncm kern.nxhid_watch") echo status ;;
+        "-n kern.nxncm")
+            if [ -f stopped ]; then mock_read final
+            elif [ -f launched ] || [ "$already" = yes ]; then mock_read result
+            else echo ncm=idle; fi ;;
+        "-w kern.nxncm_start=9") echo network >> calls; : > launched; [ "$deny" = no ] ;;
         "-n kern.nxacm_check"|"-n kern.nxacm_start"|"-n kern.nxacm_stop") echo 0 ;;
         "-w kern.nxacm_check=8") echo check >> calls; : > checked ;;
         "-w kern.nxacm_start=9") echo start >> calls; : > launched; [ "$deny" = no ] ;;
@@ -61,16 +82,16 @@ mock_sysctl() {
 @unittest.skipUnless(SH, "requires sh")
 class PcTool(unittest.TestCase):
     def run_model(self, cmd="start", calls="measure check measure start", accept=False,
-                  first=FIRST, second=SECOND, proof=CHECK, result=ACTIVE, lease=WATCH, final=STOPPED, **settings):
+                  first=FIRST, second=SECOND, proof=CHECK, result=ACTIVE, lease=WATCH, final=STOPPED, iface=IFACE, **settings):
         source = (ROOT/"scripts"/NAME).read_text(encoding="ascii")
-        for name in ("/usr/bin/uname", "/usr/bin/id", "/usr/bin/stat", "/usr/bin/env", "/usr/sbin/sysctl", "/bin/sleep"):
+        for name in ("/usr/bin/uname", "/usr/bin/id", "/usr/bin/stat", "/usr/bin/env", "/usr/sbin/sysctl", "/bin/sleep", "/sbin/ifconfig"):
             source = source.replace(name, "mock_"+Path(name).name)
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as root:
             for name, value in ((NAME, STUB+source), ("calls", ""), ("first", first), ("second", second),
-                                ("proof", proof), ("result", result), ("lease", lease), ("final", final),
+                                ("proof", proof), ("result", result), ("lease", lease), ("final", final), ("iface", iface),
                                 ("nx729j-host.sh","exit 76")):
                 (Path(root)/name).write_bytes((value+"\n" if value else "").encode("ascii"))
-            env = dict(os.environ, trust="0:755", who="0", deny="no", before="watch=off")
+            env = dict(os.environ, trust="0:755", who="0", deny="no", already="no", before="watch=off")
             proc = subprocess.run([SH,NAME,*cmd.split()],text=True,capture_output=True,cwd=root,timeout=20,
                                   env=dict(env, **settings))
             self.assertEqual((Path(root)/"calls").read_text().splitlines(),calls.split(),proc.stderr)
@@ -86,6 +107,34 @@ class PcTool(unittest.TestCase):
         self.assertIn("acm=checked",self.run_model("check","measure check",True))
         self.run_model("status","",True,who="501")
         self.run_model(deny="yes")
+
+    def test_cable_network(self):
+        flow="measure check measure network"
+        out=self.run_model("network",flow,True,result=NETWORK)
+        self.assertIn("interface=en3 mbps=480 ipv4=169.254.72.9 ipv6=fe80::729:ff:fe9a:1",out)
+        slow=NETWORK.replace("speed=0","speed=3").replace("bps=480000000","bps=12000000")
+        self.assertIn("mbps=12",self.run_model("network",flow,True,result=slow))
+        self.run_model("network","",who="501")
+        self.run_model("network","",already="yes")
+        self.run_model("network","measure",first=FIRST.replace("4870000","4652000"))
+        self.run_model("network","measure check measure",second=SECOND.replace("gen=9","gen=10"))
+        self.run_model("network",flow,result=NETWORK,deny="yes")
+        self.run_model("net-status","",True,who="501")
+        self.run_model("net-stop 9","stop",True,already="yes",result=NETWORK,final=NET_END)
+        self.run_model("net-stop 9","stop",already="yes",result=NETWORK,final=NET_END.replace("link=0","link=1"))
+        self.run_model("net-stop 9","",already="yes",result=NETWORK.replace("gen=9","gen=7"))
+
+    def test_cable_rejects_stale_or_aliased_devices(self):
+        fail="measure check measure network stop"
+        for old,new in (("node=1","node=2"),("bps=480000000","bps=12000000"),("gen=9","gen=3"),
+                        ("input=2","input=4"),("misc=ab","misc=a9"),("unit=3","unit=0"),("err=0","err=1"),
+                        ("in=22","in=00"),("rx=39","rx=10"),("node=1","node=4294967296"),
+                        ("unit=3","unit=3 unit=1"),("delivered=38","delivered=unknown")):
+            self.run_model("network",fail,result=NETWORK.replace(old,new))
+        self.run_model("network",fail,result=NETWORK+"\nprivate")
+        self.run_model("network",fail,result=NETWORK,lease=WATCH.replace("pair=4","pair=5"))
+        self.run_model("network",fail,result=NETWORK,iface=IFACE.replace("9a:01","9a:02"))
+        self.run_model("network",fail,result=NETWORK,iface=IFACE.replace("en3","en0"))
 
     def test_stop(self):
         self.assertIn("halted=1",self.run_model("stop 9","stop",True))

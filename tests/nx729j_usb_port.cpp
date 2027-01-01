@@ -241,6 +241,7 @@ struct OnlineIo {
     uint64_t nowUs() {return port.nowUs();}
 };
 #include "nx729j_ncm_wire.h"
+#include "nx729j_ncm_worker.h"
 static void online() {
     using namespace sm8750usb::dwc3;
     using Dev=pc::Peripheral<OnlineIo>;
@@ -448,6 +449,7 @@ int main() {
     gadget();
     online();
     networkCases();
+    networkWorkers();
 #endif
     observer(); // leaves channels permanently retired after timeout
     return 0;

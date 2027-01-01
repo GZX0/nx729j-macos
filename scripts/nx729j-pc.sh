@@ -1,25 +1,89 @@
 #!/bin/sh
 # SPDX-License-Identifier: MIT
-# Explicit live USB2 CDC ACM on the observed direct USB-A connection.
+# Explicit USB2 CDC ACM or link-local CDC NCM on the direct USB-A connection.
 # No firmware start, xHC, role change, VBUS enable, SSH or relay launch.
 set -efu
 unset ENV BASH_ENV CDPATH
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 fail() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-pc.sh status|check|start|stop GEN' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-pc.sh status|check|start|stop GEN|network|net-status|net-stop GEN' >&2; exit 2; }
 case "$#-${1-}" in
     1-status) /usr/sbin/sysctl -n kern.nxacm kern.nxhid_watch; exit 0 ;;
-    1-check|1-start|2-stop) action=$1 ;;
+    1-net-status) /usr/sbin/sysctl -n kern.nxncm kern.nxhid_watch; exit 0 ;;
+    1-check|1-start|2-stop|1-network|2-net-stop) action=$1 ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] || fail 'Requires root on macOS.'
-if [ "$action" = stop ]; then
+net_state() {
+    rows=$(/usr/sbin/sysctl -n kern.nxncm && printf '#') || return 1
+    printf '%s\n' "$rows" | /usr/bin/awk -v g="$gen" -v p="$pair" -v expected="$side" -v goal="$1" '
+        NR==2 && $0=="#" {done=1;next}
+        NR!=1 || length($0)>767 || $0!~/^[a-z0-9=_ ]+$/ || $0~/^ |  | $/ {exit 1}
+        $0=="ncm=busy" || $0=="ncm=checking gen=" g {out="wait";next}
+        {
+            split("ncm gen input step rail fifo misc dma pinned stage err writes scratch halted connects resets speed config alt notifications polls node unit enabled link bps changes reason rx tx in out bad filtered full cleared submitted delivered nobuf",names," ")
+            if (NF!=39 || $2!="gen=" g || $4!="step=ethernet" || $5!="rail=2" ||
+                $6!="fifo=2" || $7!~/^misc=(a9|ab)$/ || $8!="dma=2" || $9!="pinned=1") exit 1
+            for (i=2;i<=39;++i) {
+                if (i==4 || i==7) continue
+                if (index($i,names[i] "=")!=1) exit 1
+                value=substr($i,length(names[i])+2)
+                if (length(value)>10 || value!~/^(0|[1-9][0-9]*)$/ || value+0>4294967295) exit 1
+                v[i]=value+0
+            }
+            if (!v[3] || v[14]>1 || v[18]>1 || v[19]>1 || v[22]>1 || v[23]>65535 ||
+                v[24]>1 || v[25]>1 || v[30]>v[37] || v[38]+v[39]>v[29]) exit 1
+            if (goal=="stop") {
+                if ($1=="ncm=running" || $1=="ncm=starting") {out="wait";next}
+                if ($1!="ncm=stopped" || v[10]!=10 || v[13]!=4 || v[14]!=1 || v[19] ||
+                    v[22] || v[24] || v[25] || v[26]) exit 1
+                out="halted";next
+            }
+            if ($3!="input=" p || $7!=expected || v[11] || v[14] || v[28]) exit 1
+            if ($1=="ncm=starting" && v[10]>=1 && v[10]<8) {out="wait";next}
+            if ($1!="ncm=running" || v[10]!=8 || !v[12] || v[13]!=2 || $17!~/^speed=(0|1|3|255)$/) exit 1
+            if (!v[18] || !v[19] || v[20]<2 || !v[22] || !v[24] || !v[25]) {out="wait";next}
+            if (!v[15] || !v[21] || v[17]==255 || !v[23] || !v[27] ||
+                v[26]!=(v[17]==0?480000000:12000000)) exit 1
+            out="en" v[23] " " v[26]/1000000
+        }
+        END {if (NR!=2 || !done || !out) exit 1;print out}'
+}
+net_port() {
+    # Only a read of the newly registered port. No DHCP command,
+    # forwarding, bridge, route, default gateway or service order edit.
+    detail=$(/sbin/ifconfig "$1") || return 1
+    printf '%s\n' "$detail" | /usr/bin/awk -v dev="$1" '
+        NR==1 && $1==dev ":" && dev!="en0" {ok=1}
+        $1=="ether" {mac++; if ($2!="02:4e:58:72:9a:01") exit 1}
+        $1=="status:" && $2=="active" {link=1}
+        $1=="inet" && $2~/^169\.254\.[0-9]+\.[0-9]+$/ {ip=$2}
+        $1=="inet6" && $2~/^fe80::[a-f0-9:]+%en[0-9]+$/ && $0!~/tentative|duplicated/ {
+            split($2,a,"%"); if (a[2]==dev) v6=a[1]
+        }
+        END {if (!ok || mac!=1) exit 1
+             if (link) print "ipv4=" (ip?ip:"pending") " ipv6=" (v6?v6:"pending")
+             else print "waiting"}'
+}
+if [ "$action" = stop ] || [ "$action" = net-stop ]; then
     case "$2" in ''|0*|*[!0-9]*) usage ;; esac
     [ "${#2}" -le 10 ] && [ "$2" -ge 4 ] && [ "$2" -le 2147483647 ] || usage
+    if [ "$action" = net-stop ]; then
+        gen=$2;pair=;side=
+        case "$(/usr/sbin/sysctl -n kern.nxncm)" in
+            "ncm=running gen=$gen "*|"ncm=starting gen=$gen "*) ;;
+            *) fail 'No matching active cable network.' ;;
+        esac
+    fi
     /usr/sbin/sysctl -w "kern.nxacm_stop=$2" >/dev/null || fail 'Stop rejected.'
     left=25
     while [ "$left" -gt 0 ]; do
+        if [ "$action" = net-stop ]; then
+            state=$(net_state stop) || fail 'Cable halt unconfirmed.'
+            if [ "$state" = halted ]; then printf 'ncm=stopped gen=%s halted=1 pinned=1\n' "$2"; exit 0; fi
+            left=$((left-1)); /bin/sleep 0.10; continue
+        fi
         rows=$(/usr/sbin/sysctl -n kern.nxacm && printf '#') || fail 'Session state unavailable.'
         case "$rows" in
             'acm=busy'*) ;;
@@ -53,6 +117,10 @@ case "$0" in
 esac
 [ ! -L "$dir" ] && cd -P -- "$dir" && trusted . && trusted ./nx729j-pc.sh &&
     [ -f ./nx729j-host.sh ] && trusted ./nx729j-host.sh || fail 'Need trusted helper files.'
+if [ "$action" = network ]; then
+    [ "$(/usr/sbin/sysctl -n kern.nxncm_start)" = 0 ] &&
+        [ "$(/usr/sbin/sysctl -n kern.nxncm)" = ncm=idle ] || fail 'Need unused Ethernet personality.'
+fi
 for key in nxacm_check nxacm_start nxacm_stop; do
     [ "$(/usr/sbin/sysctl -n "kern.$key")" = 0 ] || fail 'Missing ACM interface.'
 done
@@ -140,11 +208,35 @@ gen=$1; pair=$2; side=
 /usr/sbin/sysctl -w "kern.nxacm_check=$gen" >/dev/null || fail 'Board check rejected.'
 side=$(wait_for check 12) || fail 'No matching stopped peripheral. Inspect kern.nxacm.'
 printf 'acm=checked gen=%s input=%s %s\n' "$gen" "$pair" "$side"
-[ "$action" = start ] || exit 0
+[ "$action" != check ] || exit 0
 next=$(capture sample-pc-follow "$gen" "$pair") || fail 'Missing second PC pair.'
 set -- $next
 [ "$1" -eq "$((gen+1))" ] && [ "$2" -eq "$((pair+1))" ] || fail 'Nonconsecutive pair.'
 gen=$1; pair=$2
+if [ "$action" = network ]; then
+    /usr/sbin/sysctl -w "kern.nxncm_start=$gen" >/dev/null || fail 'Ethernet request rejected.'
+    printf 'ncm=requested gen=%s input=%s\n' "$gen" "$pair"
+    left=150
+    while [ "$left" -gt 0 ]; do
+        row=$(net_state live) || break
+        if [ "$row" != wait ]; then
+            lease=$(renewed) || break
+            if [ "$lease" = yes ]; then
+                set -- $row
+                details=$(net_port "$1") || break
+                confirm=$(net_state live) || break
+                [ "$confirm" = "$row" ] || break
+                if [ "$details" != waiting ] && { [ "$details" != 'ipv4=pending ipv6=pending' ] || [ "$left" -le 1 ]; }; then
+                    printf 'ncm=enumerated gen=%s input=%s interface=%s mbps=%s %s\n' "$gen" "$pair" "$1" "$2" "$details"
+                    exit 0
+                fi
+            fi
+        fi
+        left=$((left-1)); /bin/sleep 0.20
+    done
+    /usr/sbin/sysctl -w "kern.nxacm_stop=$gen" >/dev/null 2>&1 || :
+    fail 'Cable interface not confirmed. Stop requested only for this generation.'
+fi
 /usr/sbin/sysctl -w "kern.nxacm_start=$gen" >/dev/null || fail 'Start rejected.'
 printf 'acm=requested gen=%s input=%s\n' "$gen" "$pair"
 # Require configuration and two distinct renewals. Do not reissue start.

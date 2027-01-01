@@ -978,10 +978,13 @@ if MACOS:
     if not (ionet_include / 'network').exists():
         (ionet_include / 'network').symlink_to(ionet)
     # The family's instance sizes as the collection has them: the source asserts the SDK headers give the same.
-    compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o',
-                ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
+    net_flags = ('-I', str(ETH_OUT / 'include'), '-idirafter', f'{macsdk}/System/Library/Frameworks/Kernel.framework/Headers',
                  f'-DSHENG_ETHERNET_CONTROLLER_SIZE={eth_abi["instance_size"]}',
-                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}'))
+                 f'-DSHENG_ETHERNET_INTERFACE_SIZE={eth_abi["interface_instance_size"]}')
+    compile_cpp(KITS / 'ShengEthernet.cpp', ETH_OUT / 'ShengEthernet.o', net_flags)
+    compile_cpp(KITS / 'NxNcmEthernet.cpp', ETH_OUT / 'NxNcmEthernet.o', ('-Oz', *net_flags))
+    ncm_raw = (ETH_OUT / 'NxNcmEthernet.o').read_bytes()
+    ncm_found = object_symbols(ncm_raw)
     eth_raw = (ETH_OUT / 'ShengEthernet.o').read_bytes()
     eth_found = object_symbols(eth_raw)
     eth_pure = int(eth_abi['pure_target'], 16)
@@ -990,11 +993,11 @@ if MACOS:
                                            'IOEthernetInterface', 'IOOutputQueue'))
     eth_used = {n for n, _, k in eth_found if k == 1 and any(c in n for c in family)}
 
-    def family_vtable(cls, base, slots):
+    def family_vtable(cls, base, slots, raw=eth_raw, found=eth_found):
         """Check the vtable of cls, a subclass of the family's class base, against base's slots in the collection; the slots cls overrides."""
         vt = f'__ZTV{len(cls)}{cls}'
         own = (f'__ZN{len(cls)}{cls}', f'__ZNK{len(cls)}{cls}')
-        entries = object_vtable(eth_raw, eth_found, vt, len(slots) + 1)
+        entries = object_vtable(raw, found, vt, len(slots) + 1)
         require(all(entries[:len(slots)]) and not entries[len(slots)], f'{vt}: exactly the {len(slots)} {base} entries')
         override_slot = {}
         for i, (name, word) in enumerate(entries[:len(slots)]):
@@ -1022,6 +1025,8 @@ if MACOS:
     interface_slots = [(int(t, 16), int(d, 16)) for t, d in eth_abi['interface_slots']]
     eth_vt = family_vtable('ShengEthernet', 'IOEthernetController', eth_slots)
     interface_vt = family_vtable('ShengWifiInterface', 'IOEthernetInterface', interface_slots)
+    eth_used.update(n for n, _, k in ncm_found if k == 1 and any(c in n for c in family))
+    ncm_vt = family_vtable('NxNcmEthernet', 'IOEthernetController', eth_slots, ncm_raw, ncm_found)
     for name in sorted(eth_used - set(eth_bindings)):
         require(False, f'{name}: bound to the collection')
     eth_text, eth_addresses = '.text\n.p2align 2\n', ''
@@ -1039,7 +1044,11 @@ if MACOS:
     eth_late = ETH_OUT / 'ShengEthernet.late.o'
     run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_ShengEthernet.cpp',
          ETH_OUT / 'ShengEthernet.o', eth_late])
-    input_objects += [eth_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+    ncm_late = ETH_OUT / 'NxNcmEthernet.late.o'
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NxNcmEthernet.cpp',
+         ETH_OUT / 'NxNcmEthernet.o', ncm_late])
+    input_objects += [eth_late, ncm_late, ETH_OUT / 'eth-bindings.o', ETH_OUT / 'eth-addresses.o']
+    print(f'USB NCM: {ncm_vt} verified separately against all {len(eth_slots)} Ethernet slots')
     print(f'Ethernet: {len(eth_used)} original bindings, {eth_vt} matches the original {len(eth_slots)} diversities, '
           f'{interface_vt} the {len(interface_slots)} of IOEthernetInterface')
 # macOS: the software AES-CBC provider (UniXNU drivers/SoftwareAES, NativeAES.cpp), an IOAESAccelerator of the original
@@ -1221,6 +1230,7 @@ if MACOS:
                                         'NxUsbStart.cpp', 'NxUsbBus.h', 'NxUsbPort.h', 'NxUsbWorker.h', 'NxUsbNode.cpp',
                                         'NxAcmLive.h', 'NxAcmPeripheral.h',
                                         'NxUsbNode.h', 'NxUsbOwner.h', 'NxUsbAcm.h', 'NxUsbSerial.h', 'NxUsbStream.h',
+                                        'NxNcm.h', 'NxNcmBlock.h', 'NxNcmWorker.h', 'NxNcmKernel.h', 'NxNcmEthernet.cpp',
                                         'NxUsbFifo.h', 'NxUsbSession.h', 'NxUsbDualSession.h', 'NxSmmuIsolation.h',
                                         'NxWifiDma.h', 'NxWifiSelect.h', 'NxWifiStream.h', 'NxWifiAttach.inc', 'NxTouchVote.h', 'NxSensorRoutes.h',
                                         'NxBatteryRead.h', 'NxBatteryProbe.h', 'NxBatteryState.h', 'NxPowerSource.inc',

@@ -28,6 +28,7 @@
 extern "C" bool nx_desktop_begin(unsigned,unsigned);
 extern "C" unsigned nx_pc_input(unsigned);
 extern "C" bool nx_pc_begin(unsigned,unsigned);
+extern "C" bool nx_pc_network_ready();
 extern "C" bool nx_desktop_hid_begin(unsigned,unsigned);
 extern "C" int nx_desktop_attention(unsigned,unsigned *);
 extern "C" bool nx_desktop_proof(unsigned,unsigned);
@@ -243,7 +244,7 @@ class Machine final : public nx_dpu::Memory {
     Summary report{};
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
     const bool busCheck,busPark,marker,systemInput;
-    bool computer=false,pcLaunch=false;
+    bool computer=false,pcLaunch=false,pcNetwork=false;
     bool resuming=false,resetting=false;
     nx_eusb2::Tune resumeTune{};
     PcRecord peripheral{};
@@ -1296,6 +1297,10 @@ public:
         drop();
     }
     unsigned pcStart() {
+        if (pcNetwork) {
+            report.step="interface";
+            if (!nx_pc_network_ready()) return Idle;
+        }
         report.step="watch";
         if (!pcLaunch || !line() || !halted(this) || temperature()!=nx_hid_watch::Ok ||
             !nx_pc_begin(gen,pair)) return Idle;
@@ -1303,9 +1308,9 @@ public:
         report.step="dma";
         report.attemptedDma=true;
         if (!domain.prepare(gen,this,held,halted) || !pcMonitor(this) || !halted(this)) return Retained;
-        report.step="serial";
+        report.step=pcNetwork?"ethernet":"serial";
         const pc::Backend ops{this,peripheral.misc,peripheral.frame,domain.window(),domain.config(),
-                              pcLocal,pcVerify,pcMonitor,pcUpdate};
+                              pcLocal,pcVerify,pcMonitor,pcUpdate,pcNetwork};
         const bool stopped=pc::nx_pc_run(&ops,&peripheral.io);
         report.halted=peripheral.io.halted;
         report.writes=peripheral.io.writes+peripheral.io.scratch;
@@ -1325,6 +1330,7 @@ public:
             for (auto &w:s.pages) w.close();
         }
         auto &r=s.peripheral;
+        r.io.network=s.pcNetwork;
         r.gen=s.gen; r.pair=s.pair;
         r.rail=s.report.rails; r.page=s.report.page;
         r.pinned=s.report.pinned=s.domain.retained();
@@ -1341,15 +1347,16 @@ public:
         if (done!=Idle) {
             requested=s.gen;
             history=s.report;
-            history.step=done==Stopped?"acm-stopped":"acm-retained";
+            history.step=s.pcNetwork?(done==Stopped?"ncm-stopped":"ncm-retained"):
+                (done==Stopped?"acm-stopped":"acm-retained");
         }
         __atomic_store_n(&state,done,__ATOMIC_RELEASE);
         drop();
         thread_terminate(current_thread());
     }
-    static Machine *pcMachine(void *where,unsigned g,unsigned i,bool start) {
+    static Machine *pcMachine(void *where,unsigned g,unsigned i,unsigned mode) {
         auto *s=new(where) Machine(g,i,true,false,Idle,false,0);
-        s->computer=true; s->pcLaunch=start;
+        s->computer=true;s->pcLaunch=mode!=0;s->pcNetwork=mode==2;
         return s;
     }
     static void worker(void *p,wait_result_t) {
@@ -1464,9 +1471,10 @@ extern "C" int nx_replug_text(char *out,size_t n) {
         unsigned(r.reset.stage),r.reset.offset,r.reset.attempts,r.reset.polls,
         unsigned(r.owner && !r.busy));
 }
-static int nxPcQueue(unsigned gen,bool start) {
+static int nxPcQueue(unsigned gen,unsigned mode) {
     using namespace nx_usb::powered;
-    if (gen<3 || !nx_online::allowed()) return -EINVAL;
+    const bool start=mode!=0;
+    if (mode>2 || gen<(start?4u:3u) || !nx_online::allowed()) return -EINVAL;
     const auto token=nx_pc_input(gen);
     if (!token) return -EAGAIN;
     if (!take()) return -EBUSY;
@@ -1485,7 +1493,7 @@ static int nxPcQueue(unsigned gen,bool start) {
     pcBusy=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::pcWorker,Machine::pcMachine(storage,gen,token,start),&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::pcWorker,Machine::pcMachine(storage,gen,token,mode),&thread)!=KERN_SUCCESS) {
         pcBusy=0;
         __atomic_store_n(&state,Idle,__ATOMIC_RELEASE);
         drop();
@@ -1495,8 +1503,34 @@ static int nxPcQueue(unsigned gen,bool start) {
     thread_deallocate(thread);
     return 0;
 }
-extern "C" int nx_pc_check_submit(unsigned gen) {return nxPcQueue(gen,false);}
-extern "C" int nx_pc_submit(unsigned gen) {return nxPcQueue(gen,true);}
+extern "C" int nx_pc_check_submit(unsigned gen) {return nxPcQueue(gen,0);}
+extern "C" int nx_pc_submit(unsigned gen) {return nxPcQueue(gen,1);}
+extern "C" int nx_ncm_submit(unsigned gen) {return nxPcQueue(gen,2);}
+extern "C" int nx_ncm_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"ncm=busy");
+    const unsigned pending=pcBusy;
+    const auto r=pcRecord;
+    const auto current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    drop();
+    if (pending && r.gen!=pending) return snprintf(out,n,"ncm=checking gen=%u",pending);
+    if (!r.io.network) return snprintf(out,n,"ncm=idle");
+    const auto &a=r.io;
+    const auto &v=a.net;
+    const char *stateName=pending?(a.stage==nx_usb::pc::Ready?"running":"starting"):
+        !r.dma?"rejected":current==Stopped?"stopped":"retained";
+    return snprintf(out,n,"ncm=%s gen=%u input=%u step=%s rail=%d fifo=%d misc=%02x "
+        "dma=%d pinned=%u stage=%u err=%u writes=%u scratch=%u halted=%u "
+        "connects=%u resets=%u speed=%u config=%u alt=%u notifications=%u polls=%u "
+        "node=%u unit=%u enabled=%u link=%u bps=%u changes=%u reason=%u "
+        "rx=%u tx=%u in=%u out=%u bad=%u filtered=%u full=%u cleared=%u submitted=%u delivered=%u nobuf=%u",
+        stateName,r.gen,r.pair,r.step?r.step:"none",r.rail,int(r.frame.fifo),r.misc,r.dma,
+        unsigned(r.pinned),unsigned(a.stage),unsigned(a.error),a.writes,a.scratch,unsigned(a.halted),
+        a.connects,a.resets,a.speed,unsigned(a.configured),unsigned(a.dtr),a.notifications,a.polls,
+        unsigned(a.node),v.unit,unsigned(v.enabled),unsigned(v.active()),v.bps,v.links,v.reason,
+        v.rx,v.tx,a.inBlocks,a.outBlocks,a.badBlocks,v.blocked,v.full,v.cleared,v.framesOut,v.delivered,v.noBuffer);
+}
 extern "C" int nx_pc_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;
@@ -1506,6 +1540,7 @@ extern "C" int nx_pc_text(char *out,size_t n) {
     const auto current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     drop();
     if (pending && r.gen!=pending) return snprintf(out,n,"acm=checking gen=%u",pending);
+    if (r.io.network) return snprintf(out,n,"acm=reserved gen=%u",r.gen);
     const auto &a=r.io;
     const char *status=!r.gen?"idle":pending?(a.stage==nx_usb::pc::Ready?"running":"starting"):
         r.qualified?"checked":!r.dma?"rejected":current==Stopped?"stopped":"retained";

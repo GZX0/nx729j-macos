@@ -829,6 +829,38 @@ static inline __attribute__((always_inline)) int nx_pc_request SYSCTL_HANDLER_AR
                arg2==1 ? nx_pc_submit((unsigned)value) : nx_pc_check_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+// Reuse the checked PC lease, the same adjacent input samples and the
+// exact-generation stop action. No ACM node is created in network mode.
+static int nx_ncm_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value<4) return EINVAL;
+  if (!nx_ncm_submit || !nx_ncm_text || !nx_pc_check_submit || !nx_pc_text ||
+      !nx_pc_stop || !nx_host_text || !nx_hid_watch_text) return ENOTSUP;
+  const int rc=nx_ncm_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static int nx_ncm_read SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_ncm_text) return ENOTSUP;
+  char text[768];
+  const int n=nx_ncm_text(text,sizeof text);
+  if (n<=0 || (size_t)n>=sizeof text) return EOVERFLOW;
+  text[n]=0;
+  return SYSCTL_OUT(req,text,(size_t)n+1);
+}
+static const char d_nx_ncm_start[] BDE_DC="NX729J request USB link-local CDC NCM after computer preflight";
+static const char d_nx_ncm[] BDE_DC="NX729J cable Ethernet state and frame counts without contents";
+SYSCTL_PROC(_kern, OID_AUTO, nxncm_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_ncm_action, "I", d_nx_ncm_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxncm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_ncm_read, "A", d_nx_ncm);
 static int nx_pc_check_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_pc_request(oidp,arg1,0,req);

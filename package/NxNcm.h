@@ -79,7 +79,7 @@ struct Sync {
     bool valid() const {return context && enter && leave && signal;}
 };
 struct View {
-    unsigned unit=0,bps=0,links=0,reason=0;
+    unsigned unit=0,bps=0,links=0,reason=0,delivered=0,noBuffer=0;
     unsigned rx=0,tx=0,framesIn=0,framesOut=0,blocked=0,full=0,cleared=0;
     bool ready=false,enabled=false,ended=false;
     bool active() const {return ready && enabled && !ended && !reason && bps;}
@@ -194,6 +194,14 @@ public:
         p.epoch=epoch;p.size=uint16_t(n);
         ++v.framesIn;
         return true;
+    }
+    void submitted(uint64_t id,bool accepted) {
+        if (!prepared()) return;
+        Hold h(sync);
+        if (id && id==epoch && v.active()) {
+            if (accepted) ++v.delivered;
+            else ++v.noBuffer;
+        }
     }
     // Gadget HAL. Never make an ACM stream, even during USB reset.
     void lineState(unsigned,uint16_t) {}

@@ -22,7 +22,7 @@ static int sysctl_handle_int(void *oidp, int *v, int arg, struct sysctl_req *r) 
     }
     return 0;
 }
-static char output[512];
+static char output[768];
 static uint64_t ticks;
 static uint64_t mach_continuous_time(void) { return ticks; }
 static void absolutetime_to_nanoseconds(uint64_t time,uint64_t *ns) { *ns=time; }
@@ -259,6 +259,8 @@ static int (*nx_park_text)(char *, size_t);
 static int (*nx_pc_check_submit)(unsigned);
 static int (*nx_pc_submit)(unsigned);
 static int (*nx_pc_stop)(unsigned);
+static int (*nx_ncm_submit)(unsigned);
+static int (*nx_ncm_text)(char *, size_t);
 static int (*nx_pc_text)(char *, size_t);
 static int (*nx_desk_stop_submit)(unsigned);
 static int (*nx_desk_text)(char *, size_t);
@@ -303,6 +305,15 @@ static unsigned trial;
 static int try_one(unsigned id) { assert(!uid); trial=id; return -EBUSY; }
 static int queries;
 static int submit(void) { assert(uid==0); ++queries; return -EAGAIN; }
+static int ncm_status(char *s, size_t cap) {
+    assert(cap==768);
+    if (shortReport) {
+        if (shortReport>0 && (size_t)shortReport<cap) memset(s,'9',(size_t)shortReport);
+        return shortReport;
+    }
+    memcpy(s,"ncm=idle",8);
+    return 8;
+}
 static int alt(char *s, size_t cap) {
     assert(cap == 512);
     if (shortReport) return shortReport;
@@ -687,6 +698,27 @@ int main(void) {
     value=5; nx_pc_text=NULL;
     assert(run(nxacm_start,&write)==ENOTSUP && run(nxacm_stop,&write)==EBUSY && trial==5);
     nx_pc_text=alt;
+    trial=0;
+    assert(!run(nxncm_start,&read) && run(nxncm,&read)==ENOTSUP &&
+           run(nxncm_start,&write)==ENOTSUP && !trial);
+    nx_ncm_submit=try_one;nx_ncm_text=ncm_status;
+    uid=501;
+    assert(!run(nxncm,&read) && run(nxncm,&write)==EPERM &&
+           run(nxncm_start,&write)==EPERM && !trial);
+    assert(!strcmp(output,"ncm=idle"));
+    shortReport=767;
+    assert(!run(nxncm,&read) && strlen(output)==767);
+    shortReport=768;
+    assert(run(nxncm,&read)==EOVERFLOW);
+    shortReport=0;
+    uid=0;value=3;
+    assert(run(nxncm_start,&write)==EINVAL && !trial);
+    value=4;write.newlen=2;
+    assert(run(nxncm_start,&write)==EINVAL && !trial);
+    write.newlen=sizeof value;nx_pc_stop=NULL;
+    assert(run(nxncm_start,&write)==ENOTSUP && !trial);
+    nx_pc_stop=try_one;
+    assert(run(nxncm_start,&write)==EBUSY && trial==4);
     trial=0;
     assert(!run(nxreplug_start,&read) && !run(nxreplug_check,&read));
     assert(run(nxreplug_start,&write)==ENOTSUP && run(nxreplug_check,&write)==ENOTSUP &&

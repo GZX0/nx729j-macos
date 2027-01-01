@@ -91,7 +91,7 @@ class HostStart(unittest.TestCase):
                          "rp-deny", "rp-expire", "rp-clock", "rp-smmu", "rp-core", "rp-event", "rp-flip",
                          "rp-route", "rp-pd", "rp-context", "rp-regs", "rp-heat", "rp-clash", "rp-seq",
                          "rp-timeout", "rp-stale", "rp-owner", "rp-late", "rp-lost", "rp-oc", "rp-cold",
-                         "pc-ok", "pc-reverse", "pc-fifo", "pc-busy", "pc-flip", "pc-unplug", "pc-unknown",
+                         "pc-net", "pc-net-flip", "pc-net-lock", "pc-ok", "pc-reverse", "pc-fifo", "pc-busy", "pc-flip", "pc-unplug", "pc-unknown",
                          "pc-force", "pc-sm", "pc-tune", "pc-event", "pc-expire", "pc-change", "pc-fault",
                          "pc-lease", "pc-sid", "pc-corrupt", "pc-dma", "pc-cancel", "pc-thermal", "pc-td",
                          "pc-heat", "pc-share", "pc-interleave", "pc-rail", "pc-dead", "pc-claim",

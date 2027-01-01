@@ -36,7 +36,8 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxMediaCheck.h", "NxBulkOnly.h", "NxSuperRead.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
-                         "NxAcmLive.h", "NxAcmPeripheral.h",
+                         "NxAcmLive.h", "NxAcmPeripheral.h", "NxNcmEthernet.cpp", "NxNcmKernel.h",
+                         "NxNcmWorker.h", "NxNcm.h", "NxNcmBlock.h",
                          "NxDpPresenter.h", "NxDesktopClient.inc"} <= sources)
         self.assertIn("'NxUsbNode', 'NxHostStart'", SCRIPT.read_text(encoding="utf-8"))
         self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
@@ -75,6 +76,8 @@ class Manifest(unittest.TestCase):
                        "nxacm_check", "nxacm_start", "nxacm_stop", "nxacm",
                        "_nx_pc_check_submit", "_nx_pc_submit", "_nx_pc_stop", "_nx_pc_text",
                        "_nx_pc_input", "_nx_pc_begin", "_nx_pc_run",
+                       "nxncm_start", "nxncm", "_nx_ncm_submit", "_nx_ncm_text", "_nx_pc_network_ready",
+                       "_nx_ncm_available", "_nx_ncm_attach", "__ZTV13NxNcmEthernet", "NX729JUSBNetwork", "NX729JNCM",
                        "_nx_desktop_begin", "_nx_desktop_attention", "_nx_desktop_proof", "_nx_desktop_portal",
                        "_nx_external_prepare", "_nx_external_signal",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",

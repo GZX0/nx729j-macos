@@ -4,10 +4,20 @@
 #pragma once
 #if WITH_PC
 #include "NxAcmPeripheral.h"
+#include "nx729j_ncm_fixture.h"
 #endif
 extern "C" unsigned nx_pc_input(unsigned gen) {
     assert(!M::locked);
     return pcCase && !watch && gen==generation ? pairId : 0;
+}
+extern "C" bool nx_pc_network_ready() {
+    assert(pcCase && !M::locked && !watch && !M::maps && !M::writes);
+    return !pcIs("pc-net-lock");
+}
+static bool netReport(const char *tag) {
+    const int n=nx_ncm_text(line,sizeof line);
+    assert(n>0 && unsigned(n)==strlen(line) && unsigned(n)<sizeof line);
+    return strstr(line,tag);
 }
 extern "C" bool nx_pc_begin(unsigned gen,unsigned pair) {
     assert(pcCase && gen==generation && pair==pairId && !watch && !M::locked && !M::maps);
@@ -25,6 +35,7 @@ struct PcWire {
     unsigned step=0;
     bool prepare() {return !M::locked;}
     bool bindComputer(unsigned value) {return value==bytes[1][0x0b];}
+    bool networkOnly() {return !step && pcIs("pc-net");}
     bool healthy() {return true;}
     bool dualPeripheralReady() {
         return nx_usb::dual_detail::Pair{word(0xa6f8810),word(0xa6f8830)}.matches(step);
@@ -66,6 +77,27 @@ extern "C" bool nx_pc_run(const Backend *b,Activity *result) {
     auto w=window;
     ++w.data;
     assert(!b->local(b->context,w,b->config) && !b->verify(b->context,w,b->config,false));
+    if (pcIs("pc-net")) {
+        assert(b->network);
+#if WITH_PC
+        nx_ncm_test::Guard guard;
+        Peripheral<PcWire,ncm::Channel> nd;
+        assert(nd.pipe().prepare(guard.sync()) && nd.start(*b));
+        assert(nd.poll() && netReport("ncm=running") && netReport("node=0") &&
+               pcReport("acm=reserved") && !nd.pipe().inUse());
+        for (unsigned i=0;i<1210;++i) {IODelay(1000);assert(nd.poll());}
+        assert(trips>=2 && M::locks>=10);
+        pcQuit=true;
+        assert(!nd.poll() && nd.halt());
+        *result=nd.activity();
+        assert(result->network && result->halted && result->stage==Restored);
+#else
+        pcQuit=true;assert(!b->monitor(b->context));
+        result->network=true;result->stage=Restored;result->halted=true;
+#endif
+        return true;
+    }
+    assert(!b->network);
 #if WITH_PC
     Peripheral<PcWire> d;
     assert(d.start(*b) && d.phase()==Phase::Online);
@@ -105,6 +137,7 @@ extern "C" bool nx_pc_run(const Backend *b,Activity *result) {
 static void testComputer(const char *mode) {
     pcCase=mode; passive=true;
     assert(!nx_pc_text(nullptr,32) && !nx_pc_text(line,0) && pcReport("acm=idle"));
+    assert(!nx_ncm_text(nullptr,128) && !nx_ncm_text(line,0) && netReport("ncm=idle"));
     generation=8;
     negotiated=nx_hid_watch::computerWord;
     bytes[1][6]=8; bytes[1][10]=0x19;
@@ -117,7 +150,8 @@ static void testComputer(const char *mode) {
     word(0xa60c308)=0x3500083;
     word(0xa60c380)=0x313;
     word(0xa60c700)=4;
-    assert(nx_pc_check_submit(2)==-EINVAL && nx_pc_submit(2)==-EINVAL);
+    assert(nx_pc_check_submit(2)==-EINVAL && nx_pc_submit(2)==-EINVAL && nx_ncm_submit(3)==-EINVAL);
+    assert(nx_ncm_submit(generation)==-EAGAIN);
     assert(nx_pc_check_submit(generation-1)==-EAGAIN && nx_pc_submit(generation)==-EAGAIN);
     createFails=true;
     assert(nx_pc_check_submit(generation)==-ENOMEM && !pending && reports("host=idle"));
@@ -143,9 +177,24 @@ static void testComputer(const char *mode) {
     ++generation;
     assert(nx_pc_submit(generation)==-EALREADY);
     pairId+=2; ++epoch;
-    assert(nx_pc_submit(generation)==-EAGAIN);
+    assert(nx_pc_submit(generation)==-EAGAIN && nx_ncm_submit(generation)==-EAGAIN);
     --pairId;
     reenter=true;
+    if (pcIs("pc-net") || pcIs("pc-net-lock") || pcIs("pc-net-flip")) {
+        if (pcIs("pc-net-flip")) {word(0xf10b004)=1;bytes[1][11]=0xab;}
+        assert(!nx_ncm_submit(generation) && reports("host=busy") && netReport("ncm=checking gen=9"));
+        assert(nx_pc_submit(generation)==-EBUSY && nx_ncm_submit(generation)==-EBUSY);
+        run();
+        assert(!writes && !pending && !M::locked && !gated && pcReport("acm=reserved"));
+        if (pcIs("pc-net")) {
+            assert(netReport("ncm=stopped") && netReport("dma=2 pinned=1") &&
+                   netReport("halted=1") && reports("step=ncm-stopped"));
+            assert(cleanEnd && ended==1 && watch==generation && M::maps && M::writes==16);
+        } else assert(netReport("ncm=rejected") && !M::maps && !M::writes && !watch);
+        const int stale=watch?-EAGAIN:-EALREADY;
+        assert(nx_ncm_submit(generation)==stale && nx_pc_submit(generation)==stale && !pending);
+        return;
+    }
     if (pcIs("pc-interleave")) {
         negotiated=0x402b0000; bytes[1][6]=2; bytes[1][10]=0x39;
         assert(!nx_host_audit_submit(generation));run();
