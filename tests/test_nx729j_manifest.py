@@ -30,7 +30,7 @@ class Manifest(unittest.TestCase):
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
-        self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
+        self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
                          "NxAcmLive.h", "NxAcmPeripheral.h",

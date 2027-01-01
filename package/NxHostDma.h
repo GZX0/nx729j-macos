@@ -8,7 +8,7 @@
 #include "NxWifiSelect.h"
 
 namespace nx_usb::dma {
-// One serialized operation per boot, in permanent storage. The owner
+// One immutable domain per boot, in permanent storage. The owner
 // must hold DWC3/PHY exclusivity, exclude suspend and retain controller
 // mappings. Both callbacks are non-sleeping and independent of this
 // object and the SMMU lock. halted() checks either the device mode
@@ -192,6 +192,18 @@ public:
         if (verify(2)) return true;
         result=-24;
         return false;
+    }
+    // The same exclusively held USB2 controller completed HCRST. Do not
+    // allocate, unmap or change the stream. Only advance the software
+    // generation after re-walking the stopped domain under the SMMU lock.
+    [[nodiscard]] bool advance(void *owner,uint64_t prior,uint64_t next) {
+        if (owner!=client || !retain || prior!=plan.generation || next<=prior ||
+            next>=UINT32_MAX || !lockStream()) return false;
+        const bool ok=verify(2);
+        if (ok) plan.generation=next;
+        else result=-24;
+        unlockStream();
+        return ok && stopped();
     }
 private:
     bool acquire() {

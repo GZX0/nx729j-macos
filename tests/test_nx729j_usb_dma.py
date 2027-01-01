@@ -91,7 +91,7 @@ bool check(HostDma &s, void *owner, bool (*held)(void *), bool (*halted)(void *)
             header.write_text('#include "NxHub.h"\n', encoding="utf-8")
             subprocess.run([*compiler, *flags, "-ffreestanding", "-c", header, "-o", "header.o"],
                            cwd=folder, env=env, check=True)
-            for name in ("dma", "stream", "hub"):
+            for name in ("dma", "stream", "hub", "replug"):
                 with self.subTest(name=name):
                     exe = Path(folder) / (name + (".exe" if os.name == "nt" else ""))
                     subprocess.run([*compiler, *flags, ROOT / f"tests/nx729j_usb_{name}.cpp", "-o", exe],

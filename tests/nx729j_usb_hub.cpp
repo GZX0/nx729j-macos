@@ -587,6 +587,35 @@ struct PrivateDock : BoardDock {
 
 static void domains() {
     using M=HostWire;
+    for (unsigned f=0;f<=8;++f) {
+        PrivateDock b;
+        auto &domain=b.host;
+        assert(!domain.advance(&b,0,2) && b.publish());
+        const auto old=domain.config();
+        const auto w=domain.window();
+        auto rs=domain.reservation();
+        assert(!domain.advance(&b.host,1,3) && !domain.advance(&b,2,3) &&
+               !domain.advance(&b,1,1) && !domain.advance(&b,1,0) &&
+               !domain.advance(&b,1,UINT32_MAX) && !domain.advance(&b,1,uint64_t(1)<<32));
+        if (f==1) b.running=true;
+        if (f==2) M::idle=false;
+        if (f==3) M::reg(0x804)^=1;
+        if (f==4) M::reg(M::cb+0x58)|=1;
+        if (f==5) tables[1024+9]^=0x1000;
+        if (f==6) M::denied=true;
+        if (f==7) M::busy=true;
+        if (f==8) M::reg(M::cb+0x24)^=0x10000;
+        assert(domain.advance(&b,1,3)==!f && !M::locked && !M::frees &&
+               M::writes==16 && M::maps==1 && domain.retained());
+        if (f) {assert(domain.config().generation==1);continue;}
+        assert(!domain.owns(w,old,rs) && !domain.advance(&b,1,4));
+        auto current=old;
+        for (unsigned n=3;n<=129;n+=2) {
+            current.generation=n;
+            assert(domain.owns(w,current,rs) && domain.advance(&b,n,n+2));
+        }
+        assert(!M::locked && !M::frees && M::writes==16 && M::maps==1);
+    }
     for (unsigned id=3;id<=5;++id) {
         PrivateDock b(id);
         M::tbi=id>3;
