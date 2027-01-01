@@ -20,15 +20,37 @@ struct Desktop : Screen {
     Trouble problem=Good;
     unsigned signals=0, pending=0, previous=0, start=0, duration=3600;
     unsigned lastProof=0,changes=0;
+    unsigned irq=0,waits=0,paused=0,serialNow=4,irqProof=0;
     bool reversed=false;
     Desktop(bool rev,bool two) : Screen(rev,true,two),reversed(rev) {
         desktop=true;
         reg(intf+0xac)=0xffffff80;
     }
     uint64_t nowMs() {return 1000+since/1000;}
-    bool desktopCheck() {
+    int desktopEvent(unsigned &serial) {
+        serial=serialNow;
+        if (!irq || changes<5 || irqProof) return 1;
+        if (!waits) { paused=swaps;serial=++serialNow; }
+        assert(swaps==paused && lastProof && wire.serviceReads==1);
+        ++waits;
+        if (irq==3) return 0;
+        if (irq==4) serial=0;
+        if (irq==5 || (irq!=1 && waits<=4)) return 2;
+        if (irq==6) return 1;
+        if (irq==7) wire.serviceAt=2;
+        if (irq==8) wire.channel=AuxWire::ChangedPeer;
+        if (irq==10) wire.serviceAt=3;
+        return 3;
+    }
+    bool desktopCheck(unsigned serial) {
+        assert(serial==serialNow);
+        if (irq && serial==5 && !irqProof) {
+            assert(wire.serviceReads==3 && swaps==paused && since-lastProof<250000);
+            if (irq==9) return false; // raced a new event while reading DPCD
+            irqProof=serial;
+        }
         if (lastProof) {
-            assert(since-lastProof>=1000000 && since-lastProof<1200000);
+            assert((irq || since-lastProof>=1000000) && since-lastProof<1200000);
             if (problem==LostProof) return false;
         }
         lastProof=since;
@@ -137,6 +159,20 @@ int main() {
         assert(v.frames>=hw.duration/18 && v.checks>=hw.duration/1100 && hw.why==Stopped &&
                hw.changes>=hw.duration/22 && v.blanks>=hw.duration/100 && v.client>160);
         assert(!hw.mem && !hw.mapped && !hw.fetching && hw.release==1 && hw.unmaps==1);
+    }
+    for (unsigned i=1;i<=10;++i) for (unsigned lane=0;lane<2;++lane) {
+        Desktop hw(i&1,lane);
+        hw.irq=i;
+        auto before=hw;
+        assert(hw.play()==(i<=2));
+        assert(!hw.mapped && !hw.fetching && !hw.mem && hw.unmaps==1 && hw.release==1);
+        if (i<=2) {
+            assert(hw.irqProof==5 && hw.why==Stopped && hw.restored(before));
+            assert(hw.waits==(i==1?1u:5u) && hw.changes>=150 && hw.wire.serviceReads>=5);
+        } else {
+            assert(!hw.irqProof && hw.swaps==hw.paused && hw.waits<=11 && hw.why!=Stopped);
+            if (i==5) assert(hw.waits==11 && hw.wire.serviceReads==1);
+        }
     }
     for (unsigned i=1;i<=Misc;++i) {
         Desktop hw(true,true);

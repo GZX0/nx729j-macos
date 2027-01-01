@@ -106,6 +106,8 @@ class HostStart(unittest.TestCase):
                          "aux-desk-park-other","aux-desk-park-gate","aux-desk-park-loss",
                          "aux-desk-dock-utmi","aux-desk-dock-utmi-xo-split-reverse-small",
                          "aux-desk-dock-utmi-swap","aux-desk-dock-utmi-swap-xo-split-reverse-small",
+                         "aux-desk-dock-utmi-pulse","aux-desk-dock-utmi-pulse-xo-split-reverse-small",
+                         "aux-desk-dock-utmi-pulse-race","aux-desk-dock-utmi-pulse-vector",
                          "aux-desk-dock-utmi-vacant-long","aux-desk-dock-utmi-vacant-arrive",
                          "aux-desk-dock-utmi-vacant-arrive-xo-split-reverse-small","aux-desk-dock-utmi-vacant-unpowered",
                          "aux-desk-dock-utmi-warm-mixed","aux-desk-dock-utmi-irq",
@@ -136,4 +138,7 @@ class HostStart(unittest.TestCase):
                          "aux-rail", "aux-old", "aux-missing", "aux-contract", "aux-event",
                          "hub", "hub-dp-idle", "hub-changed", "hub-hpd", "hid-otg", "hid-flip", "hid-pd"):
                 with self.subTest(mode=mode):
-                    subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)
+                    # The 32-second idle monitor replay runs ~1,900 frame
+                    # callbacks alongside the full hub and DMA models.
+                    limit = 45 if mode.endswith("-vacant-long") else 10
+                    subprocess.run([exe, mode], cwd=folder, check=True, timeout=limit)

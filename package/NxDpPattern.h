@@ -83,10 +83,11 @@ struct Stream {
     void *context=nullptr;
     bool (*open)(void *,const ShengDpTiming &)=nullptr;
     int (*next)(void *)=nullptr; // 0 failure, 1 continue, 2 orderly stop
-    bool (*validated)(void *)=nullptr;
+    int (*event)(void *,unsigned &)=nullptr;
+    bool (*validated)(void *,unsigned)=nullptr;
     Scratch *scratch=nullptr;
     nx_dock::Pulse *input=nullptr;
-    bool valid() const {return context && open && next && validated && scratch;}
+    bool valid() const {return context && open && next && event && validated && scratch;}
 };
 template<class Port>
 class Pattern {
@@ -204,15 +205,22 @@ class Pattern {
         r.flags|=word;
         return true;
     }
-    bool receiver() {
-        Sink heartbeat{};
-        return Transfer<Port>{p,heartbeat,*stream->scratch}.verifyVideo(p.r.before.count,p.r.sink.converter) &&
-               stream->validated(stream->context);
+    bool receiver(unsigned serial,bool attention=false) {
+        if (!serial) return false;
+        for (unsigned n=0;n<(attention?2u:1u);++n) {
+            if (n) p.delayUs(200);
+            Sink heartbeat{};
+            if (!Transfer<Port>{p,heartbeat,*stream->scratch}.verifyVideo(p.r.before.count,p.r.sink.converter))
+                return false;
+        }
+        return stream->validated(stream->context,serial);
     }
     bool desktop(const ShengDpTiming &t) {
         using namespace chart;
-        if (!receiver() || !stream->open(stream->context,t)) return false;
-        unsigned previous=r.frames;
+        unsigned serial=0;
+        if (stream->event(stream->context,serial)!=1 || !receiver(serial) ||
+            !stream->open(stream->context,t)) return false;
+        unsigned previous=r.frames,held=0;
         for (unsigned cycle=1;;cycle=cycle==200?1:cycle+1) {
             p.delayUs(5000);
             if (!current() || !p.get(lnk+0x40,r.ready) || !(r.ready&1) || !collect(false)) return false;
@@ -220,7 +228,19 @@ class Pattern {
                 if (previous==r.frames) return false;
                 previous=r.frames;
             }
-            if (cycle==200 && !receiver()) return false;
+            // A DP Attention is neither a low HPD nor evidence of a healthy
+            // display. Freeze submissions until the GLINK owner has actually
+            // acknowledged it. Then inspect DPCD under that exact serial.
+            serial=0;
+            const int service=stream->event(stream->context,serial);
+            if (!serial || service<1 || service>3) return false;
+            if (service==2) {
+                if (++held>10) return false;
+                continue;
+            }
+            if (held && service!=3) return false;
+            held=0;
+            if ((cycle==200 || service==3) && !receiver(serial,service==3)) return false;
             if (stream->input && stream->input->tick()<0) return false;
             const int rc=stream->next(stream->context);
             if (rc!=1) return rc==2;

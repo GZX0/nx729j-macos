@@ -16,9 +16,9 @@ class Presenter {
     unsigned last=0,beat=0,ticket=0,when=0;
     uint64_t since=0,seen=0,frameAt=0,commit=0,check=0,now=0;
     bool failed(Exit e) {if (!reason) reason=e;return false;}
-    bool validated() {
+    bool validated(unsigned serial) {
         const auto t=b.nowMs();
-        if (!t || (check && (t<check || t-check>=2200)) || !b.desktopCheck())
+        if (!t || (check && (t<check || t-check>=2200)) || !b.desktopCheck(serial))
             return failed(Sink);
         check=t;
         port.checked();
@@ -78,7 +78,8 @@ public:
     nx_dp_aux::Stream stream() {
         return {this,[](void *p,const ShengDpTiming &t){return static_cast<Presenter *>(p)->open(t);},
             [](void *p){return static_cast<Presenter *>(p)->next();},
-            [](void *p){return static_cast<Presenter *>(p)->validated();},&receiver};
+            [](void *p,unsigned &serial){return static_cast<Presenter *>(p)->b.desktopEvent(serial);},
+            [](void *p,unsigned serial){return static_cast<Presenter *>(p)->validated(serial);},&receiver};
     }
     // No unmap request until the board has stopped INTF0 and withdrawn
     // CTL_FETCH_PIPE_ACTIVE. A failed release permanently pins mappings.

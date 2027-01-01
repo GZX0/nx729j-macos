@@ -750,7 +750,7 @@ static void registerConnector() {
             assert(!(pinClient?nx_dpair_input(4):nx_screen_hid_input(4)));
             if (scenario>=92) assert(nx_aux_input(4) && !nx_ss_input(4));
             if (desktop) {
-                assert(!nx_desktop_proof(4) && !nx_desktop_begin(4,2) && !nx_desktop_begin(3,1));
+                assert(!nx_desktop_proof(4,1) && !nx_desktop_begin(4,2) && !nx_desktop_begin(3,1));
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::Desktop));
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::DesktopHid));
                 assert(!nx_desktop_hid_begin(3,1) && !nx_desktop_hid_begin(4,2));
@@ -760,7 +760,7 @@ static void registerConnector() {
                 assert(!nx_desktop_begin(4,1) && !nx_desktop_hid_begin(4,1));
                 assert(nx_desk_stop_submit(2)==-EINVAL && nx_desk_stop_submit(3)==-EALREADY);
                 assert(nx_hid_watch_submit(0)==-EBUSY && nx_hid_watch_live(4)==1);
-                assert(!nx_desktop_proof(3) && nx_hid_watch_submit(4)==-EBUSY);
+                assert(!nx_desktop_proof(3,1) && nx_hid_watch_submit(4)==-EBUSY);
                 auto unproved=nxHidWatch;
                 assert(unproved.route(nxAltReading,nxPanView,nxPortView,tick));
                 assert(!unproved.route(nxAltReading,nxPanView,nxPortView,tick+2200));
@@ -768,14 +768,45 @@ static void registerConnector() {
                 assert(!nx_hid_watch_submit(4) && !nx_desktop_begin(4,1));
                 assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::Screen:nx_hid_watch::Quiet));
                 assert(nx_desk_stop_submit(4)==-EALREADY && nx_hid_watch_live(4)==1);
-                assert(!nx_desktop_proof(4));
+                assert(!nx_desktop_proof(4,1));
             }
             const auto start=tick;
+            auto lastEdge=eventTime;
+            const bool serviceIrqs=(scenario==98 || scenario==99 || scenario==102 || scenario==103);
+            unsigned pulses=0;
+            const auto race=[&](bool input) {
+                // The PMIC receives an IRQ before taking the next ordinary
+                // connector or input request off its local queue.
+                const unsigned packets=s.connectorPackets,reads=s.inputs;
+                const auto generation=nxPortView.generation;
+                const auto measured=nxInputView.generation;
+                assert(nxHidQueued && !nxHidWatch.pulseAt && nxHidWatch.displayProof);
+                dp[20]^=128;
+                ++tick;lastEdge=tick;
+                send(dp,sizeof dp);
+                unsigned serial=0;
+                assert(nx_desktop_attention(4,&serial)==2 && !nxPortPending && !nxInputPending && !nxHidQueued);
+                assert(nxPortView.generation==generation && nxInputView.generation==measured);
+                assert(nxLinkRead(nxUcsiState)==NxComplete && nxExpectedPort==generation);
+                assert(nxHidWatch.phase==(input?nx_hid_watch::PortWait:nx_hid_watch::Live));
+                ++tick;send(response,sizeof response);
+                assert(!nxHidQueued && nx_desktop_attention(4,&serial)==3);
+                assert(nx_desktop_proof(4,serial));
+                assert(s.connectorPackets==packets && s.inputs==reads);
+                nxStagedProgress(tick);
+                assert(nxHidQueued && bool(nxPortPending)==!input && nxInputPending==input);
+                assert(nxPortView.generation==generation && nxInputView.generation==measured);
+                assert(s.connectorPackets==packets && s.inputs==reads);
+            };
             unsigned tapered=0;
             for (unsigned r=1;r<=512;++r) {
                 for (unsigned n=0;!nxPortPending;++n) {
                     assert(n<25 && nx_hid_watch_live(4)==1);
-                    if (desktop && tick-nxHidWatch.displayProof>=1000) assert(nx_desktop_proof(4));
+                    if (desktop && tick-nxHidWatch.displayProof>=1000) {
+                        unsigned serial=0;
+                        assert(nx_desktop_attention(4,&serial)==1 && serial==nxAltReading.events);
+                        assert(nx_desktop_proof(4,serial));
+                    }
                     tick+=200+(r+n)%61; pump(s);
                     if (s.gets%6) {
                         assert(!nxInputPending && !nxPortPending && s.gets%6==1);
@@ -798,8 +829,10 @@ static void registerConnector() {
                     }
                 }
                 assert(nxHidQueued && nx_hid_watch_live(4)==1);
+                if (serviceIrqs && r==130) race(false);
                 retrieve();
                 assert(nxInputPending && nxHidQueued && nx_hid_watch_live(4)==1);
+                if (serviceIrqs && r==130) { race(true); ++pulses; }
                 pump(s);
                 tick+=30;
                 s.property(1,4798000,true); pump(s);
@@ -807,7 +840,77 @@ static void registerConnector() {
                 s.property(3,878000,true); pump(s);
                 assert(nxHidWatch.rounds==r && nx_hid_watch_live(4)==1 &&
                        nxHidWatch.port.generation==4+r && nxHidWatch.input.generation==1+r &&
-                       nxHidWatch.port.contract.rdo==0x1304b12c && nxAltReading.received==eventTime);
+                       nxHidWatch.port.contract.rdo==0x1304b12c && nxAltReading.received==lastEdge);
+                if (serviceIrqs && !(r%60)) {
+                    // Repeated Attention on the same live SST connection.
+                    // The recorded PAN ceased being fresh long ago. The
+                    // new IRQ cannot restart display or lend DMA ownership.
+                    assert(tick-eventTime>30000 && !nxHidWatch.pulseAt);
+                    const auto before=nxHidWatch;
+                    const unsigned packets=s.connectorPackets;
+                    for (unsigned high=1;;--high) {
+                        const auto previous=nxAltReading.events;
+                        dp[20]=uint8_t((dp[20]&0x7f)|(high<<7));
+                        tick+=2;lastEdge=tick;
+                        send(dp,sizeof dp);
+                        unsigned serial=0;
+                        assert(nxPanView.waiting && nxAltReading.irqChain && nxAltReading.irqSince==eventTime);
+                        assert(nx_desktop_attention(4,&serial)==2 && serial==previous+1);
+                        assert(!nx_desktop_proof(4,serial) && nxHidWatch.pulseAt);
+                        assert(nxHidWatch.displayProof==before.displayProof || !high);
+                        assert(!nx_desktop_attention(3,&serial) && !serial && !nx_desktop_attention(4,nullptr));
+                        assert(nx_hid_watch_live(4)==1 && nxHidWatch.awaitingAck);
+                        tick+=4;
+                        send(response,sizeof response);
+                        assert(nxPanView.confirmed==previous+1 && !nxPanView.waiting);
+                        assert(nx_desktop_attention(4,&serial)==3 && serial==previous+1);
+                        assert(!nx_desktop_proof(4,previous) && !nx_desktop_proof(4,0));
+                        assert(!nxHidWatch.awaitingAck && nxHidWatch.pulseAt);
+                        if (high) {
+                            // A second transition cannot extend a stuck ACK
+                            // or bypass service by advancing the event index.
+                            auto blocked=nxHidWatch;
+                            assert(!blocked.check(nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,
+                                                  blocked.pulseAt+60,true));
+                            assert(blocked.phase==nx_hid_watch::Lost && blocked.reason==nx_hid_watch::Event);
+                            for (unsigned fault=0;fault<18;++fault) {
+                                auto w=before;
+                                auto a=nxAltReading;
+                                auto pan=nxPanView;
+                                auto p=nxPortView;
+                                if (fault==0) a.hpd=0;
+                                if (fault==1) a.orientation^=1;
+                                if (fault==2) a.irq=0;
+                                if (fault==3) a.pin=5;
+                                if (fault==4) a.mux^=1;
+                                if (fault==5) a.svid=0;
+                                if (fault==6) ++a.irqSince;
+                                if (fault==7) a.irqChain=false;
+                                if (fault==8) ++a.events;
+                                if (fault==9) ++pan.confirmed;
+                                if (fault==10) --pan.notices;
+                                if (fault==11) ++p.events.indications;
+                                if (fault==12) w.displayProof=0;
+                                if (fault==13) w.ending=true;
+                                if (fault==14) a.received=tick+1;
+                                if (fault==15) a.received=tick-60;
+                                if (fault==16) w.mode=nx_hid_watch::Screen;
+                                if (fault==17) a.problem=nx_alt::Sample::Change;
+                                assert(!w.check(p,nxInputView,nxBatteryReading,a,pan,tick,true) && !w.running());
+                            }
+                        }
+                        ++tick;
+                        assert(nx_desktop_proof(4,serial) && !nxHidWatch.pulseAt && nxHidWatch.displayProof==tick);
+                        assert(nx_desktop_attention(4,&serial)==1 && serial==previous+1);
+                        assert(nxHidWatch.alt.received==eventTime && nxHidWatch.root==4);
+                        assert(nxHidWatch.port.generation==before.port.generation &&
+                               nxHidWatch.port.sampled==before.port.sampled &&
+                               nxHidWatch.input.sampled==before.input.sampled && nxHidWatch.rounds==r);
+                        if (!high) break;
+                    }
+                    assert(!nx_aux_input(4) && !nx_screen_hid_input(4) && s.connectorPackets==packets);
+                    ++pulses;
+                }
                 if (pinClient && r==40) {
                     assert(scenario!=90 || tapered==2);
                     assert(!nxAltReading.fresh(tick));
@@ -832,6 +935,7 @@ static void registerConnector() {
                 }
             }
             assert(tick-start>700000);
+            assert(pulses==(serviceIrqs?9u:0u));
             if (desktop && (scenario==101 || scenario==103)) {
                 assert(!nx_desk_stop_submit(4) && nx_desk_stop_submit(4)==-EALREADY && nx_hid_watch_live(4)==2);
                 nx_hid_watch_end(4,true,nx_hid_watch::Cancel);
@@ -840,14 +944,26 @@ static void registerConnector() {
             }
             nx_hid_watch_report(4,2,5,11);
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"inputs=2 kbd_reports=5 mouse_reports=11"));
-            // A new PAN invalidates the session even with identical data.
+            // An asserted IRQ may be repeated. The new event needs its
+            // own ACK and receiver proof. An actual drop always revokes.
+            if (scenario==100) {
+                unsigned serial=0;
+                ++tick;send(dp,sizeof dp);
+                assert(nx_desktop_attention(4,&serial)==2 && serial==2);
+                ++tick;send(response,sizeof response);
+                assert(nx_desktop_attention(4,&serial)==3 && !nx_desktop_proof(4,1));
+                assert(nx_desktop_proof(4,serial) && nx_desktop_attention(4,&serial)==1);
+                dp[20]&=0x3f;
+                ++tick;
+            }
+            // A new non-IRQ PAN invalidates even an identical session.
             if (scenario==91) dp[20]=3;
             if (scenario==93) {dp[14]=2;dp[20]=67;}
             send(dp,sizeof dp);
             assert(!nx_hid_watch_live(4) && nxHidWatch.phase==nx_hid_watch::Lost);
-            assert(!nx_desktop_proof(4));
+            assert(!nx_desktop_proof(4,1));
             send(response,sizeof response);
-            assert(!nx_hid_watch_live(4) && nxPanView.confirmed==2);
+            assert(!nx_hid_watch_live(4) && nxPanView.confirmed==2+2*pulses+(scenario==100));
             continue;
         }
         if (fault>=17) {

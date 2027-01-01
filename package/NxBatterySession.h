@@ -29,6 +29,10 @@ struct Session {
         return report.phase != Sample::Off && report.phase != Sample::Stopped && report.phase != Sample::Expired;
     }
     bool connectorOnly() const { return probe.phase == Probe::ConnectorOnly; }
+    void stream(unsigned serial,uint64_t now) {
+        probe.streamEvent=serial;
+        probe.streamAt=serial?now:0;
+    }
     // Only the worker reads the live state. While manual deadlines or
     // an ACK debt are outstanding retry deferred work within 20 ms. A
     // passive subscription and cached results retain the slow cadence.

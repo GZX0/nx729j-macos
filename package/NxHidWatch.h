@@ -55,6 +55,12 @@ struct Watch {
     Input input{};
     Alt alt{};
     uint32_t notices=0;
+    // Preserve the acquisition PAN. A live Attention can neither refresh
+    // its timestamp nor manufacture the supply readings used for a start.
+    Alt pulse{};
+    uint64_t pulseAt=0;
+    bool awaitingAck=false;
+    static constexpr uint64_t irqMs=60;
     // Expiry for the two independent heartbeats. Service polls every
     // 250 ms when quiet, the HID client checks on every transfer.
     static constexpr uint64_t beat=850, clientBeat=500, armMs=1600;
@@ -81,7 +87,44 @@ struct Watch {
                b.indications==b.confirmed && b.indications==a.indications &&
                b.confirmed!=UINT32_MAX && b.lastGen==a.lastGen && b.lastStatus==a.lastStatus;
     }
+    const Alt &observed() const {return pulse.events?pulse:alt;}
+    // IRQ can be asserted and cleared on an uninterrupted HPD high.
+    // No ordinary repeats, missing serials or mux/power changes qualify.
+    // A second edge may only close the same already acknowledged pulse.
+    bool attention(const Alt &a,const Pan::View &pan,uint64_t now) {
+        if (!isDisplay(mode) || !running() || !displayProof) return true;
+        const auto &old=observed();
+        if (a.events!=old.events) {
+            if (ending || now<displayProof || now-displayProof>=2200 ||
+                !a.irqChain || !a.irqSince || a.irqSince!=(old.irqChain?old.irqSince:old.received) ||
+                a.problem!=Alt::None || !a.listening || a.received<=old.received ||
+                a.received<displayProof || now<a.received || now-a.received>=irqMs ||
+                !old.events || old.events>=UINT32_MAX-1 || a.events!=old.events+1 ||
+                a.events!=pan.notices || pan.state!=Pan::Listening || pan.error ||
+                a.svid!=0xff01 || a.svid!=old.svid || a.mux!=old.mux || a.pin!=old.pin ||
+                !((a.mux==2 && a.pin==3) || (a.mux==3 && a.pin==4)) ||
+                a.orientation!=old.orientation || a.orientation>1 || old.hpd!=1 || a.hpd!=1 ||
+                (a.irq|old.irq)!=1 || (pulseAt && (awaitingAck || !old.irq || a.irq))) return false;
+            if (!pulseAt) pulseAt=a.received;
+            pulse=a;
+            awaitingAck=true;
+        }
+        if (!pulseAt) return true;
+        if (now<pulseAt || now-pulseAt>=irqMs || pan.notices!=pulse.events) return false;
+        if (!pan.waiting && pan.confirmed==pulse.events) awaitingAck=false;
+        else if (!awaitingAck || pan.confirmed!=pulse.events-1) return false;
+        return true;
+    }
     bool samePan(const Alt &a,const Pan::View &pan) const {
+        if (pulse.events) {
+            return running() && isDisplay(mode) && displayProof && pan.state==Pan::Listening && !pan.error &&
+                pan.notices==pulse.events && (awaitingAck ? pulseAt && pan.confirmed==pulse.events-1 :
+                                            (!pan.waiting && pan.confirmed==pulse.events)) &&
+                a.listening && a.problem==Alt::None && a.events==pulse.events && a.received==pulse.received &&
+                a.irq==pulse.irq && a.irqChain && a.irqSince==pulse.irqSince &&
+                a.svid==alt.svid && a.mux==alt.mux && a.pin==alt.pin &&
+                a.orientation==alt.orientation && a.hpd==1;
+        }
         return pan.state==Pan::Listening && !pan.error && !pan.waiting &&
                pan.notices==notices && pan.confirmed==notices && notices!=UINT32_MAX &&
                a.listening && a.events==alt.events && a.received==alt.received &&
@@ -119,14 +162,16 @@ struct Watch {
             case Desktop:
                 // An existing SST stream must also prove DPCD link health.
                 // A connector GET alone can neither recreate nor extend
-                // receiver state. The original PAN and every ACK are fixed.
+                // receiver state. Only an IRQ on the original allocation
+                // can request immediate DPCD revalidation while running.
                 if (running() && (now<(displayProof?displayProof:since) ||
                     now-(displayProof?displayProof:since)>=2200)) return false;
-                if (a.recent(now)) return nx_display_usb::assigned(a,pan,p,now,mode==Desktop);
-                return running() && displayProof && !paired && rounds && root && root<port.generation &&
+                if (!pulse.events && a.recent(now)) return nx_display_usb::assigned(a,pan,p,now,mode==Desktop);
+                return running() && displayProof && !paired && root &&
+                       (pulse.events ? root<=port.generation : rounds && root<port.generation) &&
                        since<=now && alt.fresh(since) && alt.hpd==1 && alt.svid==0xff01 &&
                        alt.orientation<2 && ((alt.mux==2 && alt.pin==3) || (alt.mux==3 && alt.pin==4)) &&
-                       p.status==nx_display_usb::partner && p.sampled>a.received && p.version==0x110 &&
+                       p.status==nx_display_usb::partner && p.sampled>alt.received && p.version==0x110 &&
                        p.events.capGen<=p.events.lastGen && p.events.lastGen<p.generation &&
                        (p.events.lastStatus&0xffff8000u)==p.status &&
                        !(p.contract.rdo&0x80000000u) && (p.contract.rdo&0x70000000u) && (p.contract.rdo&(1u<<25));
@@ -204,7 +249,7 @@ struct Watch {
         last=now;
         if (!port.fresh(now) || !input.fresh(now)) return lose(Aged);
         if (!battery(b,now) || i.voltageFault) return lose(Supply);
-        if (!samePan(a,pan) || !sameEvents(p)) return lose(Event);
+        if (!sameEvents(p) || !attention(a,pan,now) || !samePan(a,pan)) return lose(Event);
         if (!route(a,pan,port,now) || p.error || i.error || p.phase==Port::Expired ||
             i.phase==Input::Expired || i.phase==Input::Failed) return lose(Change);
         if (phase==PortWait && (p.generation==port.generation+1 || p.generation==port.generation) &&
@@ -223,7 +268,7 @@ struct Watch {
                 uint64_t now,bool peer,bool idle) {
         if (!check(p,i,b,a,pan,now,peer)) return Nothing;
         worker=now;
-        if (ending || !idle || b.phase!=6) return Nothing;
+        if (ending || pulseAt || !idle || b.phase!=6) return Nothing;
         const auto age=now-b.completedMs;
         if (phase==InputWait) {
             if (i.generation!=input.generation+1 || !measured(p,i,b,now)) {

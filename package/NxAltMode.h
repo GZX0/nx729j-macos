@@ -97,17 +97,22 @@ struct Sample {
     // verifying that its predecessor was already acknowledged. HPD IRQ
     // pulses (including a return to IRQ=0) are DP service requests. Keep
     // the original GET ordering only across a continuous high HPD, never
-    // a detach, a new lane assignment, an ordinary repeat or a stale PAN.
+    // a detach, a new lane assignment or an ordinary repeat. Only an active
+    // stream can retain an old anchor. It never becomes fresh evidence.
     // Each interrupt keeps its own event serial, timestamp and ACK debt.
-    bool carryDpIrq(const Sample &previous) {
-        if (irqChain || !fresh(received) || !previous.fresh(received) ||
+    bool carryDpIrq(const Sample &previous,unsigned liveDisplay=0) {
+        const bool held=liveDisplay && liveDisplay==previous.events && previous.listening &&
+            previous.problem==None && previous.received && (pin==3 || pin==4);
+        if (irqChain || !fresh(received) || (!held && !previous.fresh(received)) ||
             previous.events==UINT32_MAX || events!=previous.events+1 ||
             received<=previous.received || hpd!=1 || previous.hpd!=1 ||
             (irq|previous.irq)!=1 || orientation>1 || orientation!=previous.orientation ||
             svid!=0xff01 || svid!=previous.svid || mux!=previous.mux || pin!=previous.pin ||
             !((mux==2 && (pin==3 || pin==5)) || (mux==3 && (pin==4 || pin==6)))) return false;
         const uint64_t anchor=previous.irqChain ? previous.irqSince : previous.received;
-        if (anchor>previous.received || received-anchor>=freshnessMs) return false;
+        // A still-running, independently proved SST stream can outlast the
+        // initial 30 s acquisition. Do not make its old anchor fresh again.
+        if (anchor>previous.received || (!held && received-anchor>=freshnessMs)) return false;
         irqSince=anchor;
         irqChain=true;
         return true;

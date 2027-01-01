@@ -118,7 +118,38 @@ static void nxHidDequeue(uint64_t now) {
     nxHidQueued=false;
     const bool valid=nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,
         nxAltReading,nxPanView,now,nxHidWorkerPeer());
-    if (valid && !nxHidWatch.ending) return;
+    if (valid && !nxHidWatch.ending) {
+        // An acknowledged IRQ can race a queued renewal before it ever
+        // leaves this worker. Undo only that local queue transition. A
+        // completed GET is kept for its matching USBIN, never sent again.
+        // Test the unpublished pair on a copy so a concurrent display
+        // check cannot see the new edge with the previous PAN/GET views.
+        if (nxHidWatch.displayProof && nx_hid_watch::isDisplay(nxHidWatch.mode) &&
+            !nxHidWatch.pulseAt && gNxBattery.panView().notices!=nxPanView.notices) {
+            auto trial=nxHidWatch;
+            if (trial.check(nxPortView,nxInputView,nxBatteryReading,gNxBattery.altMode(),
+                            gNxBattery.panView(),now,nxHidWorkerPeer()) && trial.pulseAt) {
+                const auto gate=nxLinkRead(nxUcsiState);
+                if (nxPortPending==1 && !nxInputPending && gate==NxActive &&
+                    nxHidWatch.phase==nx_hid_watch::PortWait && nxExpectedPort &&
+                    nxExpectedPort-1==nxPortView.generation &&
+                    nxPortView.generation==nxHidWatch.port.generation) {
+                    nxPortPending=0;
+                    nxExpectedPort=nxPortView.generation;
+                    nxLinkSet(nxUcsiState,NxComplete);
+                    nxHidWatch.phase=nx_hid_watch::Live;
+                } else if (nxInputPending && !nxPortPending && gate==NxComplete &&
+                           nxHidWatch.phase==nx_hid_watch::InputWait &&
+                           nxExpectedPort==nxPortView.generation &&
+                           nxPortView.generation==nxHidWatch.port.generation+1 &&
+                           nxInputView.generation==nxHidWatch.input.generation) {
+                    nxInputPending=false;
+                    nxHidWatch.phase=nx_hid_watch::PortWait;
+                }
+            }
+        }
+        return;
+    }
     // No command was submitted. Restore only the preceding generation
     // and do not touch any independently outstanding wire transaction.
     if (nxPortPending==1 && nxLinkRead(nxUcsiState)==NxActive &&
@@ -134,6 +165,10 @@ static bool nxHidService(uint64_t now) {
     const bool idle=!nxManualBusy(true) && nxLinkRead(nxUcsiState)==NxComplete;
     const auto action=nxHidWatch.step(nxPortView,nxInputView,nxBatteryReading,
         nxAltReading,nxPanView,now,nxHidWorkerPeer(),idle);
+    // Only the GLINK thread updates this short-lived receive hint. An IRQ
+    // must still pass the connector, acknowledgement and DPCD checks.
+    gNxBattery.stream(nxHidWatch.running() && !nxHidWatch.ending && nxHidWatch.displayProof &&
+        nx_hid_watch::isDisplay(nxHidWatch.mode)?nxHidWatch.observed().events:0,now);
     if (action==nx_hid_watch::Nothing) return false;
     if (action==nx_hid_watch::Refresh)
         return gNxBattery.prepareRefresh() || nxHidWatch.lose(nx_hid_watch::Link);
@@ -297,17 +332,41 @@ static bool nxStartDesktop(unsigned gen,unsigned pair,bool input) {
 }
 extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {return nxStartDesktop(gen,pair,false);}
 extern "C" bool nx_desktop_hid_begin(unsigned gen,unsigned pair) {return nxStartDesktop(gen,pair,true);}
+// Poll on the display worker. 0 revoked, 1 steady, 2 waiting for the
+// owner's PAN_ACK, 3 requiring a new link check before the next flip.
+extern "C" int nx_desktop_attention(unsigned gen,unsigned *serial) {
+    if (!serial) return 0;
+    *serial=0;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !gen) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    int state=0;
+    if (nxHidWatch.root==gen && nx_hid_watch::isDisplay(nxHidWatch.mode) &&
+        nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,now,nxHidPeer())) {
+        *serial=nxHidWatch.observed().events;
+        state=nxHidWatch.awaitingAck ? 2 : nxHidWatch.pulseAt ? 3 : 1;
+    }
+    IOLockUnlock(lock);
+    return state;
+}
 // Only the worker that has just checked DEVICE_SERVICE_IRQ_VECTOR, the
 // receiver count (for a converter) and DPCD lane status may call this.
-extern "C" bool nx_desktop_proof(unsigned gen) {
+extern "C" bool nx_desktop_proof(unsigned gen,unsigned serial) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
-    if (!lock || !gen) return false;
+    if (!lock || !gen || !serial) return false;
     IOLockLock(lock);
     const auto now=nxBatteryClock();
     const bool ok=nxHidWatch.root==gen && nx_hid_watch::isDisplay(nxHidWatch.mode) &&
-        nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,now,nxHidPeer());
-    if (ok) nxHidWatch.displayProof=now;
+        nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,now,nxHidPeer()) &&
+        !nxHidWatch.awaitingAck && serial==nxHidWatch.observed().events;
+    const bool resume=ok && nxHidWatch.pulseAt;
+    if (ok) {
+        nxHidWatch.displayProof=now;
+        nxHidWatch.pulseAt=0;
+    }
     IOLockUnlock(lock);
+    if (resume) wake(kEvSend);
     return ok;
 }
 // A late cancellation must not touch a different worker, including a

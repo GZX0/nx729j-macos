@@ -264,6 +264,7 @@ static void checkBudget(uint32_t id,unsigned ma,bool external) {
 }
 static const char *desktopCase;
 static unsigned attached,watch,proofs,beats,submitted,accepted,signals,ended;
+static unsigned serviceHold,serviceChecked,servicePoll,serviceReads;
 static bool cleanEnd;
 static bool deskCase(const char *tag) {return desktopCase && strstr(desktopCase,tag);}
 static bool stopCompositor() {return deskCase("-vacant-long")?elapsed>=32000000u:beats>=200;}
@@ -299,7 +300,32 @@ extern "C" void nx_hid_watch_report(unsigned g,unsigned n,unsigned k,unsigned m)
     assert(watch==g && !M::locked && inputHub && inputHub->running && n<=2 && k>=watchKeys && m>=watchMouse);
     ++renewals;watchKeys=k;watchMouse=m;
 }
-extern "C" bool nx_desktop_proof(unsigned gen) {
+extern "C" int nx_desktop_attention(unsigned gen,unsigned *serial) {
+    assert(watch==gen && watch && !M::locked && serial);
+    if (dockFixture && deskCase("-pulse") && beats>=35) {
+        *serial=2;
+        if (serviceChecked) return 1;
+        if (!serviceHold) {
+            servicePoll=inputHub->nwrite;
+            serviceReads=scanModel->wire.serviceReads;
+        }
+        assert(beats==35 && servicePoll==inputHub->nwrite && serviceReads==scanModel->wire.serviceReads);
+        if (++serviceHold<=4) return 2;
+        if (deskCase("-pulse-vector")) scanModel->wire.serviceAt=serviceReads+2;
+        return 3;
+    }
+    *serial=1;
+    return 1;
+}
+extern "C" bool nx_desktop_proof(unsigned gen,unsigned serial) {
+    if (serviceHold) {
+        assert(serial==2 && serviceHold==5);
+        if (!serviceChecked) {
+            assert(beats==35 && servicePoll==inputHub->nwrite && scanModel->wire.serviceReads==serviceReads+2);
+            if (deskCase("-pulse-race")) return false;
+            ++serviceChecked;
+        }
+    } else assert(serial==1);
     assert(watch==gen && watch && !M::locked);
     ++proofs;
     return proofs==1 || !deskCase("-proof");
@@ -943,11 +969,15 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(watch && ended && !cleanEnd && !deskRead("desk=stopped") && beats>=15 && beats<50);
         if (ownershipLost) assert(reports("host=retained") && bus.nwrite==ownershipLost &&
                                   !hw.fetching && !hw.mem && !hw.mapped && !M::frees);
+    } else if (deskCase("-pulse-race") || deskCase("-pulse-vector")) {
+        assert(watch && ended && !cleanEnd && serviceHold==5 && !serviceChecked && beats==35);
+        assert(!hw.fetching && !hw.mem && !hw.mapped && hw.release==1);
     } else if (deskCase("-loss") || deskCase("-reject") || deskCase("-notify") || deskCase("-sink") ||
         deskCase("-proof") || deskCase("-heat") || deskCase("-no-latch") || deskCase("-pin")) {
         assert(watch && ended && !cleanEnd && !deskRead("desk=stopped"));
     } else {
         assert(watch && ended && cleanEnd && accepted>=190 && accepted==submitted && proofs>=4);
+        if (deskCase("-pulse")) assert(serviceHold==5 && serviceChecked==1);
         assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
         assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
         if (deskCase("-vacant")) {

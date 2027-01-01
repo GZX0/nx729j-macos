@@ -25,7 +25,8 @@
 #include "NxDpPresenter.h"
 extern "C" bool nx_desktop_begin(unsigned,unsigned);
 extern "C" bool nx_desktop_hid_begin(unsigned,unsigned);
-extern "C" bool nx_desktop_proof(unsigned);
+extern "C" int nx_desktop_attention(unsigned,unsigned *);
+extern "C" bool nx_desktop_proof(unsigned,unsigned);
 extern "C" void *nx_external_prepare();
 extern "C" bool nx_external_signal(void *);
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
@@ -830,8 +831,11 @@ public:
         // Only a pulse that actually saw the stop may retire both owners.
         return duplex && rc ? (cancelled?2:1) : rc;
     }
-    bool desktopCheck() {
-        return desktop && watching && auxDrive && current() && nx_desktop_proof(gen);
+    int desktopEvent(unsigned &serial) {
+        return desktop && watching && auxDrive && !invalid ? nx_desktop_attention(gen,&serial) : 0;
+    }
+    bool desktopCheck(unsigned serial) {
+        return desktop && watching && auxDrive && current() && nx_desktop_proof(gen,serial);
     }
     bool desktopSignal() {return client && nx_external_signal(client);}
     bool displayProbe() {
