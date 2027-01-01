@@ -140,6 +140,13 @@ class HostTool(unittest.TestCase):
         self.assertEqual((proc.returncode, actual), (code, writes), proc.stderr)
         return proc
 
+    def test_darwin_awk_conditionals(self):
+        # The system awk on the phone rejects an unescaped newline after
+        # either operand separator, even in a parenthesized expression.
+        for line in SOURCE.splitlines():
+            if "?" in line and not line.lstrip().startswith("#"):
+                self.assertFalse(line.rstrip().endswith(("?", ":")), line)
+
     def test_passive(self):
         subprocess.run([SH, "-n"], input=SOURCE, text=True, check=True)
         self.assertEqual(SOURCE.count("sysctl -w"), 3)
