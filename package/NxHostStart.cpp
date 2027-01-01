@@ -600,9 +600,10 @@ public:
             const auto kind=s.super ? nx_hid_watch::Companion : s.dataOnly ? nx_hid_watch::Quiet : s.assigned ? nx_hid_watch::Screen :
                             s.sourcePort ? nx_hid_watch::Source : nx_hid_watch::Dock;
             if (s.duplex) {
-                // Consume both grants only after an actual boot input
-                // was configured. An empty socket cannot start video.
-                if (!count || !s.service.available() || !s.client || !s.liveUtmi() ||
+                // The hub worker first proves a configured input or a
+                // powered, removable, idle socket. The display and its
+                // independent supply proof remain mandatory in both cases.
+                if (!s.service.available() || !s.client || !s.liveUtmi() ||
                     !nx_desktop_hid_begin(s.gen,s.pair)) return -1;
             } else if ((!count && s.sourcePort) || !nx_hid_watch_begin(s.gen,s.pair,kind)) return 0;
             s.watching=true;
@@ -615,13 +616,15 @@ public:
             s.verified=now;
             nx_hid_watch_report(s.gen,count,keys,mouse);
         }
-        // Bound the initial wait and any later keyboard/mouse swap.
+        // A HID-only session should not poll an empty hub indefinitely.
+        // A running desktop has a separate compositor and receiver lease;
+        // changing a keyboard must not interrupt the running display.
         if (count) s.vacant=0;
         else if (!s.vacant) s.vacant=now;
         const int rc=nx_hid_watch_live(s.gen);
         if (!rc) { s.invalid=true; return -1; }
         const auto heat=s.temperature();
-        const bool empty=s.vacant && now-s.vacant>=30000;
+        const bool empty=!s.duplex && s.vacant && now-s.vacant>=30000;
         if (heat!=nx_hid_watch::Ok || rc==2 || empty) {
             s.stopReason=heat!=nx_hid_watch::Ok ? heat : rc==2 ? nx_hid_watch::Cancel : nx_hid_watch::Idle;
             s.cancelled=true;
@@ -1070,7 +1073,7 @@ public:
             return Enumerated;
         }
         if (r.result!=xhci::Result::Hub || !r.config.number) return Stopped;
-        if (duplex && (!service.finished || !watching || !cancelled || !r.inputs || r.inputError ||
+        if (duplex && (!service.finished || !watching || !cancelled || r.inputs>8 || r.inputError ||
             !r.config.selfPowered || session!=nx_desk::Stopped || auxReport.dirty ||
             auxReport.stage!=nx_dp_aux::Report::Complete || !auxReport.restored ||
             !scanReport.released || scanReport.retained)) return Stopped;

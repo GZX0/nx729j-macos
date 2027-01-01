@@ -11,7 +11,7 @@
 # test-scanout uses a separate two-sample grant and private DPU memory.
 # start-desktop must receive a latched compositor image and advancing
 # hardware and gate counters. stop-desktop cancels only that generation.
-# start-dock additionally requires a powered HS hub with boot input,
+# start-dock requires a powered HS hub with boot input or a verified free port,
 # an already isolated PIPE and two real supply renewals under mode 7.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
@@ -213,14 +213,19 @@ desk_observe() {
             "desk=presenting gen=$1 "*)
                 if [ "$duplex" = 1 ]; then
                     observed=$(watch_state "$1" "$2" 7) || return 1
-                    [ "$observed" != empty ] || return 1
+                    case "$observed" in waiting|watch=*" mode=7 "*) ;; *) return 1 ;; esac
                 fi
                 if [ -z "$baseline" ]; then
                     desk_row "$snapshot" "$1" run '' >/dev/null || return 1
                     baseline=$snapshot
                 elif { [ "$duplex" = 0 ] || [ "$observed" != waiting ]; } &&
                      desk_row "$snapshot" "$1" run "$baseline" >/dev/null; then
-                    if [ "$duplex" = 1 ]; then printf '%s\n' "$observed"; fi
+                    if [ "$duplex" = 1 ]; then
+                        case " $observed " in
+                            *" inputs=0 "*) echo 'Desktop active. Hub has no keyboard or mouse attached.' >&2 ;;
+                        esac
+                        printf '%s\n' "$observed"
+                    fi
                     printf '%s\n' "$snapshot"
                     return 0
                 fi ;;

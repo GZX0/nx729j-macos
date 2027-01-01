@@ -235,6 +235,11 @@ fake_sysctl() {
                 fi
                 token=7
                 if [ "$fault" = wrong ]; then token=6; fi
+                if [ "$fault" = vacant ]; then
+                    if [ -f pulse ]; then r=2;else r=1; : > pulse;fi
+                    echo "watch=live root=10 input=5 mode=7 port=$((10+r)) pair=$((5+r)) rounds=$r stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+                    return 0
+                fi
                 if [ "$fault" = detached ] && [ -f pulse ]; then
                     echo "watch=live root=10 input=5 mode=7 port=12 pair=7 rounds=2 stop=0 reason=0 inputs=0 kbd_reports=1 mouse_reports=2"
                     return 0
@@ -360,6 +365,9 @@ class DisplayHid(unittest.TestCase):
                 expects.update({"listen-pipe":"pipe=checked","listen-aux":"aux=checked","listen-dock":"desk=checked"})
                 if arg.startswith("start-dock"):
                     self.assertIn("desk=presenting",p.stdout)
+                    if fault in ("vacant","detached"):
+                        self.assertIn("inputs=0",p.stdout)
+                        self.assertIn("no keyboard or mouse",p.stderr)
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -436,7 +444,9 @@ class DisplayHid(unittest.TestCase):
         trace="measure dock-check measure dock"
         self.simulate("ok",0,trace,arg="start-dock")
         self.simulate("split",0,trace,arg="start-dock-pin-d")
-        for fault in ("serial","extra","wrong","detached","bad_gen","allblank","retained"):
+        for fault in ("vacant","detached","late"):
+            self.simulate(fault,0,trace,arg="start-dock")
+        for fault in ("serial","extra","wrong","bad_gen","allblank","retained"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace+" close",arg="start-dock")
 

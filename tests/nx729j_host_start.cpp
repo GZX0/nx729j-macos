@@ -266,6 +266,7 @@ static const char *desktopCase;
 static unsigned attached,watch,proofs,beats,submitted,accepted,signals,ended;
 static bool cleanEnd;
 static bool deskCase(const char *tag) {return desktopCase && strstr(desktopCase,tag);}
+static bool stopCompositor() {return deskCase("-vacant-long")?elapsed>=32000000u:beats>=200;}
 static bool deskRead(const char *text) {
     char buf[344];
     const auto k=nx_desk_text(buf,sizeof buf);
@@ -286,7 +287,8 @@ extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {
 }
 extern "C" bool nx_desktop_hid_begin(unsigned gen,unsigned pair) {
     assert(attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
-    assert(dockFixture && inputHub && inputHub->running && inputHub->handoff && attachedHid && !detachedHid);
+    assert(dockFixture && inputHub && inputHub->running && inputHub->handoff && !detachedHid);
+    assert(deskCase("-vacant")?!attachedHid:bool(attachedHid));
     assert(!scanModel->writes && !scanModel->stores && !M::frees && M::writes==16);
     if (deskCase("-lease")) return false;
     testXhcSimultaneous=true;
@@ -305,7 +307,7 @@ extern "C" bool nx_desktop_proof(unsigned gen) {
 extern "C" int nx_hid_watch_live(unsigned gen) {
     assert(watch && watch==gen && !M::locked && !ended);
     if (deskCase("-loss") && beats>=8) return 0;
-    return beats>=200 && submitted==accepted ? 2 : 1;
+    return stopCompositor() && submitted==accepted ? 2 : 1;
 }
 extern "C" void nx_hid_watch_end(unsigned gen,bool clean,unsigned) {
     assert(watch && gen==watch && !ended && !M::locked);
@@ -352,7 +354,25 @@ extern "C" bool nx_external_signal(void *p) {
             children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Full);
         }
     }
-    if (dockFixture && beats%12==4 && beats<=180) {
+    if (dockFixture && deskCase("-vacant")) {
+        assert(inputHub->handoff && inputHub->running);
+        auto &children=inputHub->children;
+        if (deskCase("-arrive")) {
+            if (beats==12) {
+                assert(!attachedHid && scanModel->fetching);
+                children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Low);
+                children.attach(2,nx_usb::xhci::hid::Mouse,nx_usb::xhci::hid::Full);
+            }
+            if (beats==144) {
+                assert(attachedHid==2 && !detachedHid);
+                memcpy(children.data,data,sizeof children.data);
+                children.report(1,0x81,8,0,0,11);
+                children.report(2,0x82,3,0,11,10);
+                memcpy(data,children.data,sizeof children.data);
+                inputsSent+=2;
+            }
+        } else assert(!attachedHid && !children.assigned && !children.resets);
+    } else if (dockFixture && beats%12==4 && beats<=180) {
         assert(inputHub->handoff && inputHub->running);
         auto &children=inputHub->children;
         memcpy(children.data,data,sizeof children.data);
@@ -369,7 +389,7 @@ extern "C" bool nx_external_signal(void *p) {
     if (view.images && beats>3) assert(deskRead("desk=presenting"));
     if (submitted && port.latched(submitted)) accepted=submitted;
     if (beats==12 && deskCase("-reject")) { port.reject();return true; }
-    if (beats>=200 || submitted!=accepted) return true;
+    if (stopCompositor() || submitted!=accepted) return true;
     if (deskCase("-no-latch") && submitted==8)scanModel->stuckSwap=true;
     submitted=port.offer(4+accepted%4,view.width*4,view.width,view.height,view.width*4*view.height);
     assert(submitted==accepted+1);
@@ -887,6 +907,13 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         return;
     }
     monitor::InputHub bus(deskCase("-small")?32:64,monitor::upstream::Defect::None,generation);
+    if (deskCase("-vacant")) {
+        for (unsigned j=1;j<=2;++j) {
+            bus.children.device[j]={};
+            bus.children.inserted[j]=deskCase("-unpowered")?0:0x100;
+            bus.children.changes[j]=0;
+        }
+    }
     inputHub=&bus;
     memcpy(regions[9],bus.regs,sizeof bus.regs);
     if (deskCase("-change")) word(0x13906c)^=2;
@@ -902,7 +929,13 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(!attachedHid && !hw.writes && !hw.maps && !M::writes && !fences && !watch && deskRead("desk=blocked"));
         return;
     }
-    assert(revoked==1 && attachedHid && detachedHid==attachedHid && bus.handoff && M::writes==16 && writes==2);
+    if (deskCase("-vacant-unpowered")) {
+        assert(!attachedHid && !watch && !signals && !hw.writes && !hw.maps && !cleanEnd);
+        assert(!bus.children.assigned && !bus.children.resets && !bus.children.enabledOutlets);
+        return;
+    }
+    assert(revoked==1 && (attachedHid || deskCase("-vacant")) && detachedHid==attachedHid &&
+           bus.handoff && M::writes==16 && writes==2);
     if (deskCase("-lease")) {
         assert(!watch && !signals && !hw.writes && !hw.maps && !ended && !cleanEnd);
     } else if (deskCase("-xclock") || deskCase("-context") || deskCase("-xowner") || deskCase("-xport") ||
@@ -917,11 +950,20 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(watch && ended && cleanEnd && accepted>=190 && accepted==submitted && proofs>=4);
         assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
         assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
-        if (deskCase("-swap")) {
+        if (deskCase("-vacant")) {
+            if (deskCase("-arrive")) {
+                assert(attachedHid==2 && inputsSent==2 && reportedHid==4 && watchKeys==1 && watchMouse==1);
+            } else {
+                assert(!attachedHid && !inputsSent && !reportedHid && !watchKeys && !watchMouse);
+                assert(beats>1500 && elapsed>=32000000u && renewals>140);
+            }
+            assert(!bus.children.enabledOutlets);
+        } else if (deskCase("-swap")) {
             assert(attachedHid==3 && inputsSent==23 && reportedHid==28 && watchKeys>=9 &&
                    bus.children.closes==3 && bus.children.assigned==3);
         } else assert(attachedHid==2 && inputsSent==30 && reportedHid>=34 && watchKeys>=16);
-        assert(renewals>10 && watchMouse>=16 && duringDisplay==inputsSent && bus.children.consumed>256);
+        assert(renewals>10 && (watchMouse>=16 || deskCase("-vacant")) && duringDisplay==inputsSent &&
+               (bus.children.consumed>256 || deskCase("-vacant-arrive")));
         assert(bus.disabled && bus.releases==1 && bus.sets==1 && !bus.devConfig && !hw.fetching);
         assert(!hw.mem && !hw.mapped && !wired && !acquired && hw.release==1);
         assert(reports("host=hub") && reports("step=dp-dock") && reports("halted=1 mbps=480 config=3"));

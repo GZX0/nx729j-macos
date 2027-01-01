@@ -27,8 +27,8 @@ watch_state() {
                 r=num(7,"rounds"); count=num(10,"inputs")
                 if (num(5,"port")!=g+r || num(6,"pair")!=p+r || count>8 || ($1=="watch=armed" && (count || r || m==7))) exit 1
                 num(11,"kbd_reports"); num(12,"mouse_reports")
-                if (r>=2 && count) out=$0
-                else if (r && !count && m!=2) out="empty"
+                if (r>=2 && (count || m==7)) out=$0
+                else if (r && !count && m!=2 && m!=7) out="empty"
             }
             END {if (!done || NR!=2) exit 1; print out?out:"waiting"}'
 }

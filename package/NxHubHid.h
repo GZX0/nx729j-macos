@@ -644,7 +644,7 @@ public:
     }
     bool running() const { return active && !closing; }
     unsigned count() const { return total; }
-    // Let an explicitly renewed, self-powered hub wait briefly for
+    // Let an explicitly renewed, self-powered hub wait for
     // its first keyboard. Only a fully scanned, powered, removable
     // socket counts. Neither an internal function nor a half-complete
     // reset is a reason to retain the controller past the short test.
