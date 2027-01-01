@@ -85,6 +85,15 @@ static int acSync(int request) {
 static int (*nx_audio_status)(char *, unsigned);
 static int (*nx_bt_audit_status)(char *, unsigned);
 static int (*nx_bt_audit_snapshot)(char *, unsigned);
+static int (*nx_qup_submit)(unsigned);
+static int (*nx_qup_snapshot)(char *,unsigned);
+static unsigned qupCalls;
+static int qupSubmit(unsigned v) { assert(!uid && v==qupCalls+1); return ++qupCalls==4?-EBUSY:0; }
+static int qupSnapshot(char *s,unsigned size) {
+    assert(size==512);
+    if (shortReport) return shortReport;
+    return snprintf(s,size,"qup=%u",qupCalls);
+}
 static int (*nx_accessory_status)(char *, unsigned);
 static int (*nx_dp_switch_status)(char *, unsigned);
 static int (*nx_buses_status)(char *, unsigned);
@@ -357,7 +366,39 @@ static void checkHostAudit(void) {
     assert(run(nxscreen_audit_start,&write)==EBUSY && auditCalls==3 && hostCalls==2);
     assert(run(nxhost_audit_start,&write)==ENOTSUP);
 }
+static void checkQup(void) {
+    int value=1;
+    struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(nxqup.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
+    assert(nxqup_start.flags==(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED));
+    assert(!run(nxqup_start,&read) && run(nxqup,&read)==ENOTSUP);
+    assert(run(nxqup_start,&write)==ENOTSUP);
+    nx_qup_submit=qupSubmit;
+    assert(run(nxqup_start,&write)==ENOTSUP);
+    nx_qup_snapshot=qupSnapshot;
+    uid=501;
+    assert(run(nxqup_start,&write)==EPERM && run(nxqup,&write)==EPERM);
+    assert(!run(nxqup,&read) && !strcmp(output,"qup=0"));
+    uid=0;
+    assert(run(nxqup,&write)==EPERM);
+    write.newlen=1;
+    assert(run(nxqup_start,&write)==EINVAL);
+    write.newlen=sizeof value;
+    write.copy_error=EFAULT;
+    assert(run(nxqup_start,&write)==EFAULT);
+    write.copy_error=0;
+    for (value=-1;value<=7;++value)
+        assert(run(nxqup_start,&write)==(value<1||value>6?EINVAL:value==4?EBUSY:0));
+    assert(!run(nxqup,&read) && !strcmp(output,"qup=6"));
+    shortReport=-EBUSY;
+    assert(run(nxqup,&read)==EBUSY);
+    shortReport=512;
+    assert(run(nxqup,&read)==EOVERFLOW);
+    shortReport=0;
+    assert(qupCalls==6);
+}
 int main(void) {
+    checkQup();
     int value=1;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
     {

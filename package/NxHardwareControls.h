@@ -129,6 +129,37 @@ SYSCTL_PROC(_kern, OID_AUTO, nxepss_sample, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
 SYSCTL_PROC(_kern, OID_AUTO, nxepss, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_epss_snapshot, "A", d_nx_epss_cache);
 
+// Independent of nxprobe. A read can only retrieve a cached report.
+static int nx_qup_start SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int which=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof which) return EINVAL;
+  const int e=sysctl_handle_int(oidp,&which,0,req);
+  if (e || !req->newptr) return e;
+  if (which<1 || which>6) return EINVAL;
+  if (!nx_qup_submit || !nx_qup_snapshot) return ENOTSUP;
+  const int rc=nx_qup_submit((unsigned)which);
+  return rc<0?-rc:rc;
+}
+static int nx_qup_read SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (req->newptr) return EPERM;
+  if (!nx_qup_snapshot) return ENOTSUP;
+  char result[NX_REPORT_SIZE]={0};
+  const int n=nx_qup_snapshot(result,sizeof result);
+  if (n<0) return -n;
+  if (!n || n>=NX_REPORT_SIZE || result[n]) return EOVERFLOW;
+  return SYSCTL_OUT(req,result,(size_t)n+1);
+}
+static const char d_nx_qup_start[] BDE_DC="NX729J 1 UART14, 2 SE8, 3-5 I2C hub engines, 6 isolated UART loopback";
+static const char d_nx_qup[] BDE_DC="NX729J cached QUP result, no address or data access";
+SYSCTL_PROC(_kern, OID_AUTO, nxqup_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_qup_start, "I", d_nx_qup_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxqup, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_qup_read, "A", d_nx_qup);
+
 // Independent of nxprobe. Writing 1 requests one measurement, never a
 // desired AC value. Do not hold the hardware lease across user copyout.
 static int nx_ac_action SYSCTL_HANDLER_ARGS {

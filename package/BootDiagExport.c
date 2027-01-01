@@ -1017,6 +1017,8 @@ extern int nx_ac_sync(int) __attribute__((weak_import));
 extern int nx_audio_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_bt_audit_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_bt_audit_snapshot(char *, unsigned) __attribute__((weak_import));
+extern int nx_qup_submit(unsigned) __attribute__((weak_import));
+extern int nx_qup_snapshot(char *, unsigned) __attribute__((weak_import));
 extern int nx_accessory_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_buses_status(char *, unsigned) __attribute__((weak_import));
 extern int nx_adc_status(char *, unsigned) __attribute__((weak_import));

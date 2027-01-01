@@ -48,6 +48,8 @@ def stage(ctx, kernel, payload):
             b'nxreplug_check\0', b'nxreplug_start\0', b'nxreplug\0',
             b'_nx_replug_check_submit\0', b'_nx_replug_submit\0', b'_nx_replug_text\0', b'_nx_hid_replug_arm\0',
             b'nxepss_sample\0', b'nxepss\0', b'_nx_epss_status\0',
+            b'nxqup_start\0', b'nxqup\0', b'_nx_qup_submit\0', b'_nx_qup_snapshot\0',
+            b'_nx_bt_qup_ready\0', b'_nx_adsp_qup_live\0', b'_armcpu_nx_qup_poll\0',
             b'nxgamekeys\0', b'_nx_game_keys\0', b'_nx_game_enable\0', b'_nx_game_tick\0',
             b'_nx_usb_hid_ready\0', b'_nx_usb_hid_report\0', b'_nx_usb_hid_revoke\0',
             b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',

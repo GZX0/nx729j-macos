@@ -563,7 +563,7 @@ static void checkAudit() {
     }
     revokeAt=0;
     assert(clockReleases+3==clockRanges); // three failed opens above
-    assert(!liveChecks);
+    assert(!liveChecks && !nx_bt_qup_ready());
     nxAudit = {};
     const unsigned beforeRequest=requests;
     dspArg="02";
@@ -580,6 +580,12 @@ static void checkAudit() {
     reboot(0);
     const unsigned allChecks=liveChecks;
     assert(allChecks>10 && nxAudit.staged && strstr(out,"irq493=60 gcc=stable"));
+    assert(nx_bt_qup_ready());
+    nxAudit.clocks.votes|=1u<<10;
+    assert(!nx_bt_qup_ready());
+    nxAudit.clocks.votes=0;
+    linkLive=false;
+    assert(!nx_bt_qup_ready());
     for (unsigned fault=2;fault<=allChecks;++fault) {
         stopAt=fault; liveChecks=0; linkLive=true;
         reboot(EBUSY);

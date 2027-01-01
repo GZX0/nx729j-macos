@@ -1009,6 +1009,18 @@ void nxBtAudit(void *, wait_result_t) {
 }
 }
 
+// This is a prerequisite, never a grant. The QUP worker checks the pins,
+// branch, dispatcher, protocol, DMA and IRQ again under its own lease.
+extern "C" bool nx_bt_qup_ready() {
+    if (__atomic_load_n(&nxAudit.state,__ATOMIC_ACQUIRE)!=NxBtAudit::Done) return false;
+    const auto &a=nxAudit;
+    return a.staged && !a.error && a.files==46 && a.check==NxBtOk &&
+           a.pins.state==NxBtPins::Stable && !a.pins.unknown && !a.pins.egpio &&
+           a.irqValid && a.irqFlags==0x60 && a.clocks.state==nx_bt::UartClock::Stable &&
+           !a.clocks.updating && !a.clocks.dfs && !(a.clocks.votes&(1u<<10)) &&
+           (a.clocks.off&(1u<<10)) && nxBtReady();
+}
+
 extern "C" int nx_bt_audit_snapshot(char *text, unsigned capacity) {
     if (!text || capacity < 2) return -EINVAL;
     text[0] = 0;

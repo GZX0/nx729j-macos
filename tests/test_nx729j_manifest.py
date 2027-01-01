@@ -28,7 +28,8 @@ class Manifest(unittest.TestCase):
                 continue
             names.update(v.value for v in ast.walk(node.value) if isinstance(v, ast.Constant)
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
-        self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
+        self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h",
+                         "NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxMediaCheck.h", "NxBulkOnly.h", "NxSuperRead.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
@@ -50,6 +51,8 @@ class Manifest(unittest.TestCase):
                        "nxreplug", "nxreplug_check", "nxreplug_start", "_nx_replug_submit",
                        "_nx_replug_check_submit", "_nx_replug_text", "_nx_hid_replug_arm",
                        "nxepss_sample", "nxepss", "_nx_epss_status",
+                       "nxqup_start", "nxqup", "_nx_qup_submit", "_nx_qup_snapshot",
+                       "_nx_bt_qup_ready", "_nx_adsp_qup_live", "_armcpu_nx_qup_poll",
                        "nxgamekeys", "_nx_game_keys", "_nx_game_enable", "_nx_game_tick",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",
                        "_nx_aux_check_submit", "_nx_aux_submit", "_nx_aux_text",
