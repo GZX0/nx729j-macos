@@ -184,6 +184,7 @@ struct Host {
 };
 #include "nx729j_native_branch.h"
 #include "nx729j_native_receiver.h"
+#include "nx729j_native_lights.h"
 static void appleEnumeration(unsigned stride) {
     Host h(stride);
     assert(h.start());
@@ -375,7 +376,7 @@ static void framing() {
     }
 }
 int main() {
-    mailboxTests();framing();branchTests();receivers();
+    mailboxTests();framing();branchTests();receivers();indicators();
     appleEnumeration(32);appleEnumeration(64);abandoned();blocked();
     physical(64); physical(32); statusErrors();
     return 0;

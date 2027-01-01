@@ -10,7 +10,7 @@ class Framing {
         unsigned bits=0;
     } formats[16]{};
     unsigned used=0;
-    bool tagged=false;
+    bool tagged=false,leds=false;
 public:
     bool parse(const uint8_t *p,unsigned n,const hid::Endpoint &ep) {
         *this={};
@@ -20,6 +20,8 @@ public:
         struct Global {unsigned page,size,count,id;} g{},stack[4]{};
         unsigned depth=0,level=0,usage=0,apps=0;
         bool main=false;
+        unsigned low=0,high=0,ledStage=0;
+        bool otherLocal=false;
         for (unsigned off=0;off<n;) {
             const unsigned head=p[off++],tag=head>>4,type=(head>>2)&3;
             unsigned size=head&3;
@@ -42,7 +44,11 @@ public:
             }
             if (type==2) {
                 if (!size || tag>9 || tag==6) return false;
-                if (!tag && !level && !usage) usage=size==4?v:(g.page<<16)|v;
+                const auto code=size==4?v:(g.page<<16)|v;
+                if (!tag && !level && !usage) usage=code;
+                if (tag==1 && !low) low=code;
+                else if (tag==2 && !high) high=code;
+                else otherLocal=true;
                 continue;
             }
             if (tag==10) {
@@ -58,6 +64,14 @@ public:
             } else {
                 if (!level || (tag!=8 && tag!=9 && tag!=11) || !size ||
                     !g.size || !g.count || g.size*g.count>512 || (tagged && !g.id)) return false;
+                if (tag==9) {
+                    // Recognize exactly LED page usages 1..5 with
+                    // three constant padding bits and no Report ID.
+                    if (!ledStage && !g.id && g.page==8 && g.size==1 && g.count==5 &&
+                        v==2 && !otherLocal && low==0x80001 && high==0x80005) ledStage=1;
+                    else if (ledStage==1 && !g.id && (v&1) && g.size*g.count==3) ledStage=2;
+                    else ledStage=3;
+                }
                 if (tag==8) {
                     unsigned i=0;
                     while (i<used && formats[i].id!=g.id) ++i;
@@ -70,11 +84,14 @@ public:
                     if (!(v&1)) main=true;
                 }
             }
-            usage=0;
+            usage=low=high=0;otherLocal=false;
         }
-        return !depth && !level && used && main;
+        const bool valid=!depth && !level && used && main;
+        leds=valid && !tagged && ep.protocol==hid::Keyboard && ledStage==2;
+        return valid;
     }
     bool hasIds() const {return tagged;}
+    bool indicators() const {return leds;}
     bool matches(const uint8_t *p,unsigned n) const {
         if (!p || !n) return false;
         const unsigned id=tagged?p[0]:0u;

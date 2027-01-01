@@ -36,7 +36,8 @@ struct Model {
     struct Slot {
         bool enabled=false;
         unsigned port=0;
-        Ring ep0{},in[2]{};
+        Ring ep0{},in[2]{},led{};
+        unsigned indicator=0;
         unsigned dci[2]{};
         Pending pending[2]{};
     };
@@ -84,6 +85,15 @@ struct Model {
         assert(p.trb && s.enabled && s.dci[which]>1 && p.bytes>=residual);
         event(p.trb,id,s.dci[which],4,residual);
         p={};
+    }
+    unsigned controlLights=0,interruptLights=0,lastMask=0;
+    bool badLightLayout=false,badOUT=false;
+    void keyboardLights(unsigned at,unsigned target=3) {
+        auto &d=device[at];
+        assert(d.cfg[2]==34 && d.cfg[4]==1 && d.cfg[16]==1 && d.endpoints[0]==0x81);
+        const uint8_t out[]={7,5,uint8_t(target),3,1,0,6};
+        d.cfg[13]=2;d.cfg[2]+=7;
+        memcpy(d.cfg+34,out,7);
     }
     void secondHub(unsigned at,unsigned count,bool multi=false) {
         assert(at && at<=nports && count && count<=15);
@@ -266,7 +276,22 @@ struct Model {
                         auto &child=device[s.port];
                         unsigned found=0;
                         for (unsigned dci=2;dci<32;++dci) if (adds&(1u<<dci)) {
-                            assert((dci&1) && found<2);
+                            if (!(dci&1)) {
+                                assert(native && !s.indicator && child.cfg[13]==2 && dci==2u*child.cfg[36]);
+                                const auto ep=in+dci*stride,actual=dst+dci*stride;
+                                const unsigned interval=5;
+                                assert(mem.get(ep)==(interval<<16) && mem.get(ep+4)==((1u<<16)|(3u<<3)|6));
+                                assert(mem.get(ep+8)==(iova(dst+0x1c00)|1u) && !mem.get(ep+12));
+                                assert(mem.get(ep+16)==0x10001);
+                                assert(mem.get(dst+0x1c00+31*16)==iova(dst+0x1c00));
+                                assert(mem.get(dst+0x1c00+31*16+12)==((6u<<10)|3u));
+                                copy(actual,ep);
+                                mem.put(actual,(interval<<16)|1);
+                                if (badOUT) mem.put(actual+8,iova(dst+0x1200)|1u);
+                                s.indicator=dci;s.led.init(dst+0x1c00,32);
+                                continue;
+                            }
+                            assert(found<2);
                             const auto ep=in+dci*stride,actual=dst+dci*stride;
                             const auto ring=mem.get(ep+8);
                             assert(!mem.get(ep+12) && (ring&1));
@@ -387,6 +412,13 @@ struct Model {
                 memcpy(data+out,h,len);
                 if (shortHub && len==11) ++data[out+5];
             } else portCommand(type,req,value,index,len,out,true);
+        } else if (native && type==0x21 && req==9) {
+            assert(value==0x200 && len==1 && index<d.cfg[4] && d.features && d.reportReads);
+            unsigned j=0;
+            while (j<d.bootCount && d.interfaceIds[j]!=index) ++j;
+            assert(j<d.bootCount && d.endpoints[j]==0x81);
+            assert(data[out]<=31);
+            lastMask=data[out];++controlLights;
         } else if (native && ((type==0x21 && req==10) || (type==0xa1 && req==2))) {
             assert(d.features && d.reportReads);
             unsigned k=0;
@@ -409,6 +441,7 @@ struct Model {
                   8,0x15,0,0x25,0x65,5,7,0x19,0,0x29,0x65,0x81,0,0xc0};
                 static_assert(sizeof desc==63);
                 memcpy(data+out,desc,len); ++d.reportReads;
+                if (badLightLayout) data[out+31]=9; // Same bits, different Usage Page
             } else d.descriptor(index,len,data+out);
         } else if (type==0 && req==9) {
             assert(!index && value==1 && !len && configs);
@@ -435,17 +468,18 @@ struct Model {
         const unsigned ctrl=mem.get(start+12),setup=mem.get(start),high=mem.get(start+4);
         assert(((ctrl>>10)&63)==2 && (ctrl&64) && mem.get(start+8)==8);
         unsigned type=setup&255,req=(setup>>8)&255,value=setup>>16,index=high&65535,len=high>>16;
-        assert(((ctrl>>16)&3)==(len?3u:0u));
+        const bool light=native && id>1 && type==0x21 && req==9 && value==0x200 && len==1;
+        assert(((ctrl>>16)&3)==(light?2u:len?3u:0u));
         const unsigned buf=id==1?buffer:map(id)+0x1600;
         if (len) {
             const unsigned stage=ring.take(mem);
             assert(mem.get(stage)==iova(buf) && !mem.get(stage+4));
             assert((mem.get(stage+8)&0x1ffff)==len && len<=512);
-            assert(((mem.get(stage+12)>>10)&63)==3 && (mem.get(stage+12)&65536));
+            assert(((mem.get(stage+12)>>10)&63)==3 && bool(mem.get(stage+12)&65536)!=light);
         }
         const unsigned last=ring.take(mem),status=mem.get(last+12);
         assert(((status>>10)&63)==4 && (status&32) && !mem.get(last+8));
-        assert(bool(status&65536)==!len);
+        assert(bool(status&65536)==(!len || light));
         if (id==1) portCommand(type,req,value,index,len,buf);
         else deviceCommand(id,type,req,value,index,len,buf);
         event(last,id,1);
@@ -486,6 +520,14 @@ struct Model {
             return;
         }
         auto &s=slot[id];
+        if (native && dci && dci==s.indicator) {
+            const auto a=s.led.take(mem);
+            const auto dest=map(id)+0x1e00;
+            assert(mem.get(a)==iova(dest) && !mem.get(a+4) && mem.get(a+8)==1 &&
+                   (mem.get(a+12)&~1u)==((1u<<10)|32u) && data[dest]<=31);
+            lastMask=data[dest];++interruptLights;
+            event(a,id,dci);return;
+        }
         unsigned which=s.dci[0]==dci?0:1;
         assert(dci && s.dci[which]==dci && !s.pending[which].trb);
         unsigned off=s.in[which].take(mem);

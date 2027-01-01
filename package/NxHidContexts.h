@@ -57,7 +57,7 @@ class Contexts {
         return n;
     }
     static bool endpoints(unsigned speed,const Endpoint *eps,unsigned count,
-                          unsigned &last,unsigned &flags) {
+                          unsigned &last,unsigned &flags,const Endpoint *lamp=nullptr) {
         if (!eps || !count || count>2) return false;
         last=1; flags=1;
         for (unsigned i=0;i<count;++i) {
@@ -71,6 +71,17 @@ class Contexts {
             const unsigned id=dci(e);
             if (id>last) last=id;
             flags|=1u<<id;
+        }
+        if (lamp) {
+            if (lamp->protocol!=Keyboard || !lamp->address || lamp->address>15 ||
+                !lamp->packet || lamp->packet>(speed==Low?8u:64u) ||
+                !lamp->interval || lamp->interval>(speed==High?16u:255u)) return false;
+            unsigned j=0;
+            while (j<count && (eps[j].interface!=lamp->interface || eps[j].protocol!=Keyboard)) ++j;
+            if (j==count || lamp->reportBytes!=eps[j].reportBytes) return false;
+            const unsigned out=2*lamp->address;
+            flags|=1u<<out;
+            if (last<out) last=out;
         }
         return true;
     }
@@ -167,6 +178,15 @@ public:
     static constexpr unsigned input(unsigned slot,unsigned index) {
         return valid(slot) && index<2 ? child(slot)+0x1800+index*64 : dma::kBytes;
     }
+    // Separate from both keyboard/mouse IN buffers and the 1024-byte
+    // branch bitmap reservation. The only permitted OUT TD is one byte.
+    static constexpr unsigned indicatorRing(unsigned slot) {
+        return valid(slot)?child(slot)+0x1c00:dma::kBytes;
+    }
+    static constexpr unsigned indicatorByte(unsigned slot) {
+        return valid(slot)?child(slot)+0x1e00:dma::kBytes;
+    }
+    static_assert(0x1800+1024<=0x1c00 && 0x1c00+16*32<=0x1e00 && 0x1e00+64<=step);
     // Configure Endpoint, slot context only. Keep the parked interrupt
     // endpoint and the root control ring active and unchanged.
     bool hub(unsigned root,unsigned ports,unsigned bits) {
@@ -282,9 +302,10 @@ private:
     }
     // For a root function only the unused slot-2 interrupt rings and
     // packet buffers are borrowed. DCBAA[2] remains zero throughout.
-    bool add(unsigned slot,unsigned port,unsigned speed,const Endpoint *eps,unsigned count) {
+    bool add(unsigned slot,unsigned port,unsigned speed,const Endpoint *eps,unsigned count,
+             const Endpoint *lamp=nullptr) {
         unsigned last,flags;
-        if (!endpoints(speed,eps,count,last,flags)) return false;
+        if (!endpoints(speed,eps,count,last,flags,lamp) || (lamp && !port)) return false;
         const unsigned ctx=inCtx+c.stride;
         begin(flags);
         a.put(ctx,(last<<27)|(speed<<20)|port);
@@ -298,10 +319,26 @@ private:
             a.put(ep+8,iova(ring(slot,i+1))|1);
             a.put(ep+16,(e.packet<<16)|e.packet);
         }
+        if (lamp) {
+            const auto ep=ctx+2*lamp->address*c.stride,base=indicatorRing(slot);
+            a.put(ep,exponent(speed,lamp->interval)<<16);
+            a.put(ep+4,(lamp->packet<<16)|(3u<<3)|(3u<<1));
+            a.put(ep+8,iova(base)|1);
+            a.put(ep+16,(lamp->packet<<16)|1u);
+            a.trb(base+31*16,iova(base),0,0,(6u<<10)|3);
+        }
         return true;
     }
     // Check immediately after Configure Endpoint, before any IRQ doorbell.
-    bool checked(unsigned base,unsigned slot,unsigned speed,const Endpoint *eps,unsigned count) const {
+    bool checked(unsigned base,unsigned slot,unsigned speed,const Endpoint *eps,unsigned count,
+                 const Endpoint *lamp=nullptr) const {
+        if (lamp) {
+            const auto ep=base+2*lamp->address*c.stride;
+            if ((a.get(ep)&0xffffff07)!=((exponent(speed,lamp->interval)<<16)|1u) ||
+                (a.get(ep+4)&0xffffff38)!=((lamp->packet<<16)|(3u<<3)) ||
+                a.get(ep+8)!=(iova(indicatorRing(slot))|1u) || a.get(ep+12) ||
+                (a.get(ep+16)>>16)!=lamp->packet) return false;
+        }
         for (unsigned i=0;i<count;++i) {
             const auto &e=eps[i];
             const unsigned ep=base+dci(e)*c.stride;
@@ -313,15 +350,15 @@ private:
         return true;
     }
 public:
-    bool configure(unsigned slot,const Endpoint *eps,unsigned count) {
+    bool configure(unsigned slot,const Endpoint *eps,unsigned count,const Endpoint *lamp=nullptr) {
         unsigned port,speed,deq;
-        return device(slot,2,1,port,speed,deq) && add(slot,port,speed,eps,count);
+        return device(slot,2,1,port,speed,deq) && add(slot,port,speed,eps,count,lamp);
     }
-    bool configured(unsigned slot,const Endpoint *eps,unsigned count) const {
+    bool configured(unsigned slot,const Endpoint *eps,unsigned count,const Endpoint *lamp=nullptr) const {
         unsigned port,speed,deq,last,flags;
         return valid(slot) && layout(c.usb2) &&
-            endpoints((a.get(child(slot))>>20)&15,eps,count,last,flags) &&
-            device(slot,3,last,port,speed,deq) && checked(child(slot),slot,speed,eps,count);
+            endpoints((a.get(child(slot))>>20)&15,eps,count,last,flags,lamp) &&
+            device(slot,3,last,port,speed,deq) && checked(child(slot),slot,speed,eps,count,lamp);
     }
     bool rootAddressed(unsigned speed,unsigned mps) const {
         unsigned deq;

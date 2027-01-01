@@ -173,17 +173,16 @@ struct Runtime {
         if (!dev) return kIOReturnBadArgument;
         void *pipe=uvc_req_get_pipe(req);
         Request r{};
+        Route physical{};
         {
             Scoped g(lock);
             if (!binding.resolve(box,dev,pipe,r)) return kIOReturnNoDevice;
+            physical=*box.find(r.cookie);
         }
         if (!r.ep) {
             const auto *setup=static_cast<const uint8_t *>(uvc_req_get_setup(req));
             if (!setup) return kIOReturnBadArgument;
             r.setup=SetupPacket::read(setup);
-            if (r.setup.length && !(r.setup.type&128)) {
-                Scoped g(lock);++stats.denied;return kIOReturnUnsupported;
-            }
         }
         const auto ioLength=uvc_req_get_io_length(req);
         auto *buf=uvc_req_get_buffer(req);
@@ -191,6 +190,11 @@ struct Runtime {
             return kIOReturnBadArgument;
         if (ioLength>65535 || (!r.ep && r.setup.length>ioLength)) return kIOReturnBadArgument;
         r.capacity=ioLength;
+        if (r.output()) {
+            if (!r.indicator(physical)) { Scoped g(lock);++stats.denied;return kIOReturnUnsupported; }
+            if (!buf || buf->readBytes(0,&r.lights,1)!=1) return kIOReturnBadArgument;
+            if (r.lights>31) { Scoped g(lock);++stats.denied;return kIOReturnUnsupported; }
+        }
         auto *wl=dev->getWorkLoop();
         if (!wl) wl=controller->getWorkLoop();
         if (!wl) return kIOReturnNotReady;
@@ -251,7 +255,11 @@ struct Runtime {
         }
         auto status=a.abort?a.abort:translate(reply.status);
         unsigned n=0;
-        if (!status && reply.bytes) {
+        if (!status && w.request.output()) {
+            // Never overwrite the caller's outbound memory.
+            if (reply.bytes==1 && w.request.capacity==1) n=1;
+            else status=kIOReturnIOError;
+        } else if (!status && reply.bytes) {
             auto *buf=uvc_req_get_buffer(a.request);
             if (buf && reply.bytes<=uvc_req_get_io_length(a.request) &&
                 reply.bytes<=buf->getLength() && buf->writeBytes(0,reply.data,reply.bytes)==reply.bytes)

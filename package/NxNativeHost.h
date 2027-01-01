@@ -47,6 +47,7 @@ struct Portal {
 struct Function {
     Route route{};
     Device dev{};
+    hid::Endpoint indicator{};
     uint8_t identity[18]{}, config[MaxBytes]{}, report[2][MaxBytes]{};
     unsigned size=0;
     struct Interface {
@@ -303,6 +304,19 @@ class Engine {
                         !e.reportBytes || e.reportBytes>MaxBytes) return false;
                     d.iface[k].hidOffset=pos;
                     d.route.in[k]=input(e.address,e.interval,e.packet);
+                    if (e.protocol==hid::Keyboard) {
+                        d.route.keyboard=e.interface;
+                        for (unsigned index=0;index<iface[4];++index) {
+                            const auto off=pos+9+7*index;
+                            if (off+7>d.size) return false;
+                            const auto *p=body+off;
+                            if (p[2]&128) continue;
+                            if (d.indicator.address) return false;
+                            const auto packet=HubConfig::le16(p+4);
+                            d.indicator={e.interface,hid::Keyboard,p[2],packet,p[6],e.reportBytes};
+                            d.route.indicator=input(p[2],p[6],packet);
+                        }
+                    }
                     ++k;
                 }
                 pos+=9;
@@ -361,6 +375,9 @@ class Engine {
             p.slot=slot;
             ++s.allocated;
             auto &r=s.nodes[slot-2].route;
+            // Slots are wiped bytewise on unplug. Restore all sentinels,
+            // including the absence of a keyboard on a re-used hub slot.
+            r={};
             r.slot=slot; r.speed=speed; r.port=id; r.address=tx.assigned(slot);
             if (secondary(id)) {
                 r.parent=s.nodes[s.fork.slot-2].route.cookie;
@@ -509,7 +526,8 @@ class Engine {
         auto &dev=d.dev;
         if (d.selected) return Result::Done;
         if (!hubHealth() || (r.parent && !hubHealth(s.fork.slot)) ||
-            !tx.configure(r.slot,dev.endpoints,dev.count,dev.maxMa) ||
+            !tx.configure(r.slot,dev.endpoints,dev.count,dev.maxMa,
+                          d.indicator.address?&d.indicator:nullptr) ||
             !ctl(r.slot,0,9,dev.number,0)) return Result::Fault;
         uint8_t number=0;
         if (!ctl(r.slot,0x80,8,0,0,&number,1) || number!=dev.number ||
@@ -564,7 +582,7 @@ class Engine {
         const auto &r=w.request;
         const auto &q=r.setup;
         const auto port=local(d.route);
-        if (!r.ep && !status(port)) return Result::Fault;
+        if ((!r.ep || r.output()) && !status(port)) return Result::Fault;
         if (!s.ports[port].slot) return Result::Gone;
         if (!r.ep && !q.index) {
             if (q.type==0x80 && q.command==6 && q.value==0x100)
@@ -582,6 +600,16 @@ class Engine {
         for (unsigned i=0;i<d.dev.count;++i) {
             const auto &ep=d.dev.endpoints[i];
             auto &f=d.iface[i];
+            if (r.output()) {
+                if (ep.protocol!=hid::Keyboard || ep.interface!=d.route.keyboard) continue;
+                if (!r.indicator(d.route) || (f.protocol && !f.framing.indicators()))
+                    return Result::Unsupported;
+                if (!tx.nativeIndicators(d.route.slot,ep,r.ep,r.lights)) return Result::Fault;
+                if (!status(port)) return Result::Fault;
+                if (!s.ports[port].slot) return Result::Gone;
+                s.reply[0]=0;s.bytes=1; // transfer count only
+                return Result::Done;
+            }
             if (r.ep) {
                 if (r.ep==ep.address) return receive(w,d,i);
                 continue;
@@ -624,12 +652,16 @@ class Engine {
     }
     Result handle(const Work &w) {
         const auto &r=w.request;
-        if (!w.ticket || !r.cookie || r.capacity>65535 ||
-            (r.ep?(!r.setup.empty() || !r.capacity):
-            (r.setup.length>r.capacity || (r.setup.length && !(r.setup.type&128))))) return Result::Fault;
-        if (r.cookie==1) return hubRequest(r);
-        for (auto &d:s.nodes) if (d.route.cookie==r.cookie)
+        if (!w.ticket || !r.cookie || r.capacity>65535) return Result::Fault;
+        if (r.cookie==1) {
+            if (r.output() || r.lights || (r.ep?(!r.setup.empty() || !r.capacity):
+                r.setup.length>r.capacity)) return Result::Unsupported;
+            return hubRequest(r);
+        }
+        for (auto &d:s.nodes) if (d.route.cookie==r.cookie) {
+            if (!r.valid(d.route)) return Result::Unsupported;
             return d.route.hub?hubRequest(r,&d):childRequest(w,d);
+        }
         return Result::Gone;
     }
     void erase() {

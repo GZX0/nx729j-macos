@@ -26,6 +26,8 @@ class Transport {
         unsigned port=0,speed=0,n=0,ma=0;
         Cursor ep0{};
         Pipe pipes[2]{};
+        Endpoint indicator{};
+        Cursor indicatorRing{};
         bool fault=false;
     };
     struct Event {
@@ -399,8 +401,10 @@ public:
                 ctx.packet(slot,mps) && command(13,slot) && ctx.addressed(slot,root,ch->port,Full) &&
                 (mem.get(Contexts::child(slot)+caps.stride+4)>>16)==mps) || fail();
     }
-    bool configure(unsigned slot,const Endpoint *eps,unsigned count,unsigned ma) {
+    bool configure(unsigned slot,const Endpoint *eps,unsigned count,unsigned ma,
+                   const Endpoint *lamp=nullptr) {
         Child *d=find(slot);
+        if (lamp && (!hostNative || directSpeed || releasing)) return fail();
         if (!d || d->n || !eps || !count || count>2 || ma>perPort || (d->port>15 && ma>100) ||
             slot==forkSlot || !healthy()) return fail();
         unsigned budget=total-d->ma+(ma<100?100:ma);
@@ -409,8 +413,12 @@ public:
         if (directSpeed) {
             if (!ctx.rootConfigure(directSpeed,eps,count) || !command(12,1) ||
                 !ctx.rootConfigured(directSpeed,eps,count)) return fail();
-        } else if (!ctx.configure(slot,eps,count) || !command(12,slot) ||
-                   !ctx.configured(slot,eps,count)) return fail();
+        } else if (!ctx.configure(slot,eps,count,lamp) || !command(12,slot) ||
+                   !ctx.configured(slot,eps,count,lamp)) return fail();
+        if (lamp) {
+            d->indicator=*lamp;
+            d->indicatorRing={Contexts::indicatorRing(slot),32,0,1};
+        }
         for(unsigned j=0;j<count;++j) {
             d->pipes[j].ep=eps[j];
             d->pipes[j].ring={Contexts::ring(directSpeed?2:slot,j+1),32,0,1};

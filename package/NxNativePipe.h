@@ -24,11 +24,14 @@ struct Route {
     // nibble). Only a second-tier device needs a parent cookie.
     uint64_t parent=0;
     bool hub=false;
+    Input indicator{};
+    unsigned keyboard=255;
     unsigned socket() const {return parent?port>>4:port;}
     bool below(const Route &r) const {
         return parent && parent==r.cookie && r.hub && (port&15)==r.port;
     }
     const Input *pipe(unsigned ep) const {
+        if (ep && indicator.ep==ep) return &indicator;
         for (const auto &i:in) if (ep && i.ep==ep) return &i;
         return nullptr;
     }
@@ -37,6 +40,12 @@ struct Route {
             speed<1 || speed>3 || port>255 || (slot==1?port || speed!=3 || hub:!(port&15)) ||
             ((port>15)!=bool(parent)) || (parent && (hub || parent>=cookie)) ||
             !in[0].ep || in[0].ep==in[1].ep || ((slot==1 || hub) && (speed!=3 || in[1].ep))) return false;
+        if (keyboard!=255 && (slot==1 || hub || keyboard>=8)) return false;
+        if (indicator.ep) {
+            if (keyboard==255 || indicator.ep>15 || !indicator.packet ||
+                indicator.packet>(speed==2?8u:64u) || !indicator.interval ||
+                (speed==3 && indicator.interval>16)) return false;
+        } else if (indicator.packet || indicator.interval) return false;
         for (const auto &p:in) {
             if (!p.ep) {
                 if (p.packet || p.interval) return false;
@@ -62,10 +71,21 @@ struct Request {
     uint64_t cookie=0;
     unsigned ep=0,capacity=0;
     SetupPacket setup{};
+    uint8_t lights=0;
+    bool output() const {
+        return ep?!(ep&128):setup.length && !(setup.type&128);
+    }
+    bool indicator(const Route &r) const {
+        if (r.keyboard>=8 || capacity!=1 || lights>31) return false;
+        return ep?(ep==r.indicator.ep && setup.empty()):
+               (setup.type==0x21 && setup.command==9 && setup.value==0x200 &&
+                setup.index==r.keyboard && setup.length==1);
+    }
     bool valid(const Route &r) const {
         if (!cookie || r.cookie!=cookie || capacity>65535) return false;
+        if (output()) return indicator(r);
+        if (lights) return false;
         if (ep) return capacity && r.pipe(ep) && setup.empty();
-        // An OUT request with a payload cannot be represented at all.
         return setup.length<=capacity && (!setup.length || (setup.type&128));
     }
 };

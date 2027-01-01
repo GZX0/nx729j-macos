@@ -72,6 +72,49 @@
         }
         return false;
     }
+    // HID 1.11 keyboard lock indicators. No general OUT transfer or
+    // caller-supplied DMA target. The caller has proved either boot
+    // protocol or the complete, unnumbered five-LED report layout.
+    bool nativeIndicators(unsigned slot,const Endpoint &ep,unsigned out,uint8_t mask) {
+        auto *d=find(slot);
+        if (!hostNative || !d || d->fault || releasing || ep.protocol!=Keyboard ||
+            mask>31 || slot==forkSlot || slot==1 || !healthy()) return false;
+        unsigned j=0;
+        while (j<d->n && !same(ep,d->pipes[j].ep)) ++j;
+        if (j==d->n || !d->pipes[j].protocol || !d->pipes[j].descriptor) return false;
+        if (out) {
+            const auto &dir=d->indicator;
+            if (out!=dir.address || dir.interface!=ep.interface || !dir.packet || out>15) return false;
+            const auto a=Contexts::indicatorByte(slot);
+            mem.p[a]=mask;
+            const auto off=push(d->indicatorRing,iova(a),0,1,(1u<<10)|32,true);
+            if (!door(off,slot,out*2)) return false;
+            for (unsigned turn=0;turn<4000;++turn) {
+                Event e{};
+                const int rc=pop(e);
+                if (rc<0) return false;
+                if (!rc) {bus.delayUs(100);continue;}
+                if (e.kind==32 && e.slot==slot && e.id==2*out) {
+                    if (e.ptr!=iova(off) || e.code!=1 || e.residual) return fail();
+                    bus.fence();mem.p[a]=0;
+                    return !d->fault && healthy();
+                }
+                if (!other(e)) return false;
+            }
+            return fail();
+        }
+        // SET_REPORT(Output, ID 0) via the control pipe. TRT=OUT,
+        // data stage OUT and status IN. Do not generalize EP0 writes.
+        const auto a=Contexts::data(slot);
+        mem.p[a]=mask;
+        auto &ring=d->ep0;
+        const auto first=push(ring,0x02000921u,ep.interface|(1u<<16),8,(2u<<10)|64|(2u<<16),true);
+        push(ring,iova(a),0,1,3u<<10,false);
+        const auto last=push(ring,0,0,0,(4u<<10)|32|(1u<<16),false);
+        if (!door(first,slot,1) || !wait(last,slot,nullptr,true)) return false;
+        bus.fence();mem.p[a]=0;
+        return !d->fault && healthy();
+    }
     bool nativeIdle(unsigned slot,const Endpoint &ep,bool set,unsigned duration,uint8_t *value) {
         auto *d=find(slot);
         if (!hostNative || !d || d->fault || releasing || ep.protocol!=Keyboard ||

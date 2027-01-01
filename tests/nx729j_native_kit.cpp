@@ -71,6 +71,12 @@ IOReturn IOWorkLoop::runAction(Action a,OSObject *owner,void *b,void *c,void *d,
     gated=true;auto rc=a(owner,b,c,d,e);gated=false;
     return rc;
 }
+static bool shortLed=false;
+size_t IOMemoryDescriptor::readBytes(uint64_t off,void *p,size_t n){
+    assert(!latch.held && !off && n==1 && n<=size);
+    if (shortLed) return 0;
+    memcpy(p,data,n);return n;
+}
 size_t IOMemoryDescriptor::writeBytes(uint64_t off,const void *p,size_t n){
     assert(gated && !latch.held && n+off<=size);memcpy(data+off,p,n);return n;
 }
@@ -225,7 +231,7 @@ struct ModelKit {
         auto *status=openPipe(child,flag);
         Request irq(child,status,{},2);
         queue(irq);step();assert(!flush());
-        x.attach(20,Keyboard,Low);x.branchEvent(1u<<12);
+        x.attach(20,Keyboard,Low);x.keyboardLights(20);x.branchEvent(1u<<12);
         step();assert(flush() && !irq.status && irq.bytes==2 && irq.buf.data[1]==16);
         tx({0xa3,0,0,12,4});tx({0x23,1,16,12,0});tx({0x23,3,4,12,0});
         tx({0xa3,0,0,12,4});tx({0x23,1,20,12,0});
@@ -235,6 +241,23 @@ struct ModelKit {
         assert(kbd && kbd->addr==3 && created==4 && rt.stats.active==3);
         auto *setup=openPipe(kbd,nullptr);
         Request set(kbd,setup,{0,9,1,0,0});sync(set);
+        uint8_t led[]{7,5,3,3,1,0,6};
+        auto *lights=openPipe(kbd,led);
+        Request badLED(kbd,lights,{},1);
+        badLED.buf.data[0]=0x80;
+        assert(hc->HC_IO_GATED(&badLED)==kIOReturnUnsupported && !rt.box.count());
+        shortLed=true;
+        assert(hc->HC_IO_GATED(&badLED)==kIOReturnBadArgument && !rt.box.count());
+        shortLed=false;
+        Request caps(kbd,lights,{},1);caps.buf.data[0]=2;
+        sync(caps);
+        assert(caps.bytes==1 && x.lastMask==2 && x.interruptLights==1 && caps.buf.data[0]==2);
+        Request num(kbd,setup,{0x21,9,0x200,0,1});num.buf.data[0]=1;
+        sync(num);
+        assert(num.bytes==1 && x.lastMask==1 && x.controlLights==1 && num.buf.data[0]==1);
+        Request feature(kbd,setup,{0x21,9,0x300,0,1});
+        assert(hc->HC_IO_GATED(&feature)==kIOReturnUnsupported && !rt.box.count());
+        assert(!hc->HC_CLOSE_PIPE_GATED(lights));lights->release();
         uint8_t e[]={7,5,0x81,3,8,0,10};
         auto *in=openPipe(kbd,e);
         Request key(kbd,in,{},8);

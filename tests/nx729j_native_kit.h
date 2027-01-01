@@ -82,6 +82,7 @@ public:
     unsigned size=sizeof data;
     uint64_t getLength() const {return size;}
     size_t writeBytes(uint64_t,const void *,size_t);
+    size_t readBytes(uint64_t,void *,size_t);
 };
 class IOService : public OSObject {
 public:
