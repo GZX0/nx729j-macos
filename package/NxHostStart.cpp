@@ -93,6 +93,18 @@ Summary history{};
 // its measurement, never changes the published controller state and never
 // becomes a grant for a later host request.
 Summary auditHistory{};
+// A cached snapshot, never an authorization token. Published only by the
+// serial worker at completion under take()/drop(), including failures.
+struct SupplySample {
+    unsigned generation, input;
+    hostrails::Report values;
+    bool sameStep(const hostrails::Report &live) const {
+        const auto &saved=values.rail[hostrails::S6G], &now=live.rail[hostrails::S6G];
+        return values.ready() && live.ready() && values.verifiedStep==live.verifiedStep &&
+            (!live.verifiedStep || (saved.requested==now.requested && saved.applied==now.applied));
+    }
+};
+SupplySample railHistory{};
 unsigned auditing;
 bool auditPassed;
 struct PcRecord {
@@ -244,6 +256,7 @@ class Machine final : public nx_dpu::Memory {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
+    SupplySample sample{};
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
     const bool busCheck,busPark,marker,systemInput;
     bool computer=false,pcLaunch=false,pcNetwork=false;
@@ -362,10 +375,28 @@ class Machine final : public nx_dpu::Memory {
             return 0;
         };
         const auto r=(super || auxOnly)?hostrails::inspect<true,true>(arb,read):hostrails::inspect<true>(arb,read);
+        // Require the same verified FTS525 step throughout the handoff.
+        // A non-integral vote may never first appear on a writing path.
+        const bool follow=sample.generation==gen && sample.input==pair;
+        const bool changing=follow && !sample.sameStep(r);
+        const bool needsPrior=!follow && (!auditOnly || pcLaunch || auxDrive || busPark);
+        const bool adjacent=railHistory.generation && railHistory.generation+1==gen &&
+            railHistory.input+1==pair;
+        const bool needStep=r.verifiedStep || (adjacent && railHistory.values.verifiedStep);
+        const bool known=adjacent && railHistory.sameStep(r);
+        sample={gen,pair,r};
         report.rails=r.state; report.page=r.page;
+        if (r.ready() && (changing || (needsPrior && needStep && !known))) {
+            report.page=hostrails::pages[hostrails::S6G];
+            report.rails=hostrails::Report::Unstable;
+            sample.values.page=report.page; sample.values.state=report.rails;
+            invalid=true;
+            return false;
+        }
         // DTBO14 DP core supply target, distinct from the USB range.
         if ((cold || auxOnly) && r.ready() && r.rail[hostrails::L3F].applied!=912) {
             report.page=hostrails::pages[hostrails::L3F]; report.rails=hostrails::Report::Range;
+            sample.values.page=report.page; sample.values.state=report.rails;
             invalid=true;
             return false;
         }
@@ -1344,6 +1375,7 @@ public:
         r.step=r.qualified?"checked":s.report.step;
         while (!take()) IOSleep(1);
         pcRecord=r;
+        railHistory=s.sample;
         retiredPort=s.gen; retiredInput=s.pair;
         pcBusy=0;
         auditPassed=false;
@@ -1381,6 +1413,7 @@ public:
             for (auto &w:s.dpu) w.close();
         }
         while (!take()) IOSleep(1);
+        railHistory=s.sample;
         if (s.busCheck) {
             busRecord={s.busReport,s.gen,s.pair,s.report.rails,s.report.page,pass && !s.busPark};
             busBusy=0;
@@ -1979,6 +2012,30 @@ extern "C" int nx_aux_text(char *out,size_t n) {
         unsigned(d.restored),s.frames,s.returned,s.deferred,s.status,unsigned(s.error),s.edid,s.lanes,
         s.rate,s.modes,s.width,s.height,s.hz,unsigned(s.converter));
     if (size<=0 || size_t(size)>=n) {out[0]=0;return 0;}
+    return size;
+}
+extern "C" int nx_host_rails_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"supplies=busy");
+    const auto sample=railHistory;
+    const auto current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    drop();
+    if (current==Queued || current==Running) return snprintf(out,n,"supplies=busy");
+    if (!sample.generation) return snprintf(out,n,"supplies=none");
+    const auto &r=sample.values;
+    int size=snprintf(out,n,"supplies=cached gen=%u input=%u rail=%d page=%03x verified_step=%u",
+                      sample.generation,sample.input,r.state,r.page,unsigned(r.verifiedStep));
+    const char *const names[]={"s6g","l15b","l1e","l3e","l5b","l3f"};
+    static_assert(sizeof names/sizeof names[0]==nx_usb::hostrails::ComboCount);
+    for (unsigned i=0;i<nx_usb::hostrails::ComboCount;++i) {
+        if (size<=0 || size_t(size)>=n) { out[0]=0; return 0; }
+        const auto &v=r.rail[i];
+        const int add=snprintf(out+size,n-size_t(size)," %s=%04x/%08x/%02x/%u/%u",
+            names[i],v.kind,v.status,v.enable,v.requested,v.applied);
+        if (add<=0 || size_t(add)>=n-size_t(size)) { out[0]=0; return 0; }
+        size+=add;
+    }
     return size;
 }
 extern "C" int nx_host_audit_submit(unsigned gen) { return nxHostQueue(gen,true); }

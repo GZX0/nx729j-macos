@@ -79,6 +79,7 @@ HARDWARE_QUERIES = {
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
+    "host-rails": "/usr/sbin/sysctl -n kern.nxhost_rails",
     "epss": "/usr/sbin/sysctl -n kern.nxepss",
     "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
     # The only device-tree records returned by this command are counts
@@ -1600,6 +1601,70 @@ def _usb_link(data):
     return "\n".join(result)
 
 
+def _host_rails(data):
+    """Last completed host audit. No sampling, enabling or admission decision."""
+    error = "Invalid cached USB supply report. Raw output withheld."
+    if re.fullmatch(rb"supplies=(none|busy)\n?", data):
+        return data.removesuffix(b"\n").decode("ascii")
+    tags = (b"s6g", b"l15b", b"l1e", b"l3e", b"l5b", b"l3f")
+    pages = (0x6aa, 0x1cf, 0x4c1, 0x4c3, 0x1c5, 0x5c3)
+    unit = rb"=([0-9a-f]{4})/([0-9a-f]{8})/([0-9a-f]{2})/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})"
+    m = re.fullmatch(rb"supplies=cached gen=([1-9][0-9]{0,9}) input=([1-9][0-9]{0,9})"
+                     rb" rail=(2|-[1-9]) page=([0-9a-f]{3}) verified_step=([01])" +
+                     b"".join(b" " + tag + unit for tag in tags) + rb"\n?", data)
+    if not m or max(int(m[1]), int(m[2])) >= 1 << 31:
+        raise ValueError(error)
+    state, page, verified = int(m[3]), int(m[4], 16), int(m[5])
+    if page not in (0, *pages) or (not page) != (state in (2, -1)):
+        raise ValueError(error)
+    rows = []
+    for j in range(6, 36, 5):
+        kind, flags, enabled = (int(m[k], 16) for k in range(j, j+3))
+        req, valid = int(m[j+3]), int(m[j+4])
+        if max(req, valid) > 65535:
+            raise ValueError(error)
+        rows.append((kind, flags, enabled, req, valid))
+    full = state in (2, -8, -9) or any(v[3] or v[4] for v in rows)
+    if not full and verified:
+        raise ValueError(error)
+    if full:
+        failure = None
+        for i, (kind, flags, enabled, req, valid) in enumerate(rows):
+            if i == 5 and not any(rows[i]):
+                if page == pages[i]:
+                    raise ValueError(error)
+                continue
+            code = kind & 255
+            if i == 4:
+                kind_ok = kind >> 8 == 4 and (99 <= code <= 102 or 122 <= code <= 125 or
+                                               144 <= code <= 147 or code == 179)
+            else:
+                kind_ok = kind == (0x1c11, 0x04ae, 0x04ad, 0x04ad, 0, 0x04ad)[i]
+            status = flags.to_bytes(4, "little")
+            buck = i == 0 and set(status) <= {0x87, 0x8f}
+            if (not kind_ok or enabled != 0x80 or any(x & 0xe0 != 0x80 for x in status)
+                    or (not buck and len(set(status)) != 1)):
+                raise ValueError(error)
+            step = buck and req == 1860 and valid in (1856, 1864)
+            if i == 0 and verified != int(step):
+                raise ValueError(error)
+            in_range = not (valid & 7) and (1800 <= valid <= 2000, valid == 1800,
+                       880 <= valid <= 912, valid == 1200, valid == 3104, 880 <= valid <= 912)[i]
+            if failure is None:
+                if req != valid and not step:
+                    failure = (-9, pages[i])
+                elif not in_range:
+                    failure = (-8, pages[i])
+        # A previous handoff step changed, or DP specifically requires 912 mV.
+        if state == -7 and page == pages[0] and failure is None:
+            pass
+        elif state == -8 and page == pages[5] and failure is None and rows[5][4] != 912:
+            pass
+        elif (failure or (2, 0)) != (state, page):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def _usb_rails(data):
     """Cached regulator selectors only. No claim about present voltage or ownership."""
     error = "Invalid pre-claim USB rail snapshot. Raw output withheld."
@@ -1762,6 +1827,8 @@ def hardware_report(data, mode):
         return _cache_report(data)
     if mode == "io-plan":
         return _io_preview(data)
+    if mode == "host-rails":
+        return _host_rails(data)
     if mode == "usb-rails":
         return _usb_rails(data)
     if mode == "usb-link":

@@ -26,6 +26,7 @@ struct Report {
         // STATUS samples packed earliest first. Selectors are in mV,
         // published after both passes agree. No ADC measurement or lease.
     } rail[ComboCount];
+    bool verifiedStep; // Non-integral WLAN request confirmed by independent byte reads.
     bool ready() const { return state == Stable && !page; }
 };
 
@@ -54,6 +55,15 @@ constexpr bool inRange(unsigned i, unsigned mv) {
         case L5B: return mv == 3104;
         default: return false;
     }
+}
+
+// WifiProbe.cpp requests 1860 mV for smpg6. This is between two
+// representable FTS525 settings. PmicLib pm_pwr_volt_level_status_alg
+// uses VSET_VALID when VREG_READY is set. Limit the interpretation to
+// this exact request on this buck. Never round a read or change a vote.
+// The child L15B must independently report exactly 1800/1800.
+constexpr bool wlanStep(unsigned request,unsigned applied) {
+    return request==1860 && (applied==1856 || applied==1864);
 }
 
 // Resolve all selected PPIDs in a single pass through the uncached APID
@@ -171,6 +181,17 @@ template<bool packed=false,bool combo=false,class Read>
         if (!identity() || !enabled(second ? 2 : 0)) return out;
         uint32_t pair = 0;
         if (!group(0x40,4,pair)) return out;
+        if constexpr (packed) {
+            // Only the rare non-integral S6G vote gets four additional
+            // transactions. Read each byte inside the second STATUS bracket.
+            if (second && i==S6G && wlanStep(pair&0xffff,pair>>16)) {
+                for (unsigned byte=0;byte<4;++byte) {
+                    uint32_t value;
+                    if (!group(uint8_t(0x40+byte),1,value) ||
+                        value!=((pair>>(8*byte))&255)) return out;
+                }
+            }
+        }
         if (!enabled(second ? 3 : 1) || !identity() || (second && pair != pairs[i])) return out;
         pairs[i] = pair;
     }
@@ -181,12 +202,24 @@ template<bool packed=false,bool combo=false,class Read>
         if (route[i].apid!=end[i].apid || route[i].map!=end[i].map ||
             route[i].owner!=end[i].owner || !stable()) return out;
     }
+    // Publish all pairs only after the reverse pass and route check.
+    // A mismatch on the parent must not hide later rails from diagnosis.
+    for (unsigned i = 0; i < N; ++i) {
+        out.rail[i].requested = pairs[i] & 0xffff;
+        out.rail[i].applied = pairs[i] >> 16;
+    }
     for (unsigned i = 0; i < N; ++i) {
         out.page = pages[i];
-        auto &rail = out.rail[i];
-        rail.requested = pairs[i] & 0xffff;
-        rail.applied = pairs[i] >> 16;
-        if (rail.requested != rail.applied) { out.state = Report::Mismatch; return out; }
+        const auto &rail = out.rail[i];
+        if (rail.requested != rail.applied) {
+            const unsigned flags=rail.status&0xf7f7f7f7u;
+            if (i!=S6G || flags!=0x87878787 ||
+                !wlanStep(rail.requested,rail.applied)) {
+                out.state = Report::Mismatch;
+                return out;
+            }
+            out.verifiedStep=true;
+        }
         if (!inRange(i, rail.applied)) { out.state = Report::Range; return out; }
     }
     out.page = 0;

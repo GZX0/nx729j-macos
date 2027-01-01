@@ -122,6 +122,14 @@ void integrity() {
         else if (r==8) b.reject(S::Unstable,page,n<24 && n%12==2 ? n+7 : n+1);
         else b.reject(S::Unstable,page,i ? 36 : 48);
     }
+    for (unsigned n=2;n<48;n+=6) {
+        Fixture bit;
+        bit.fault=n; bit.flip=8;
+        const auto s=bit.run();
+        if (sequence[n/12]==0) {
+            assert(s.state==S::Stable && s.s6g.mv && bit.calls==48);
+        } else assert(s.state==S::Unstable && s.page==pages[1] && !s.s6g.mv && !s.l15b.mv);
+    }
     Fixture changed;
     changed.fault=47; changed.remap=5;
     changed.reject(S::Unstable,pages[0],48);

@@ -998,6 +998,28 @@ class HardwareReports(unittest.TestCase):
         with self.assertRaises(ValueError):
             fault(failure+trace,failure+trace.replace(b"4002",b"4003"))
 
+    def test_host_rails_are_read_only_and_bound_to_a_sample(self):
+        mode="host-rails"
+        sample=(b"supplies=cached gen=7 input=4 rail=2 page=000 verified_step=1"
+                b" s6g=1c11/878f8787/80/1860/1856 l15b=04ae/87878787/80/1800/1800"
+                b" l1e=04ad/80808080/80/896/896 l3e=04ad/80808080/80/1200/1200"
+                b" l5b=04b3/80808080/80/3104/3104 l3f=0000/00000000/00/0/0")
+        self.check_cache(mode,"/usr/sbin/sysctl -n kern.nxhost_rails",sample)
+        report=lambda x:live["hardware_report"](x,mode)
+        fail=sample.replace(b"2 page=000",b"-9 page=6aa").replace(b"step=1",b"step=0").replace(b"1856",b"1872")
+        for data in (fail,b"supplies=none",b"supplies=busy",sample.replace(b"1856",b"1864"),
+                     sample.replace(b"2 page=000",b"-7 page=6aa"),
+                     sample.replace(b"2 page=000",b"-8 page=5c3").replace(
+                         b"0000/00000000/00/0/0",b"04ad/80808080/80/896/896")):
+            self.assertEqual(report(data),data.decode())
+        for bad in (sample+b" extra",sample[:-3],sample.replace(b"gen=7",b"gen=2147483648"),
+                    sample.replace(b"step=1",b"step=0"),sample.replace(b"1856",b"1872"),
+                    sample.replace(b"1c11",b"1c12"),sample.replace(b"878f",b"87a7"),
+                    sample.replace(b"1800/1800",b"1800/1808"),sample.replace(b"1200/1200",b"1208/1208"),
+                    fail.replace(b"6aa",b"1cf"),sample.replace(b"3104/3104",b"99999/99999")):
+            with self.assertRaises(ValueError):
+                report(bad)
+
     def test_preclaim_usb_selectors_are_not_a_power_grant(self):
         valid=b"rails=preclaim st=2 page=000 l15b=04ae/80/80/1800/1800 s6g=1c11/80/80/1864/1864 applied=0"
         self.check_cache("usb-rails","/usr/sbin/sysctl -n kern.nxusbrails",valid,

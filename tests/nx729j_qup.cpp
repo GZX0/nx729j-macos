@@ -188,7 +188,14 @@ static void checks() {
             auto b=execute(f,n);
             assert(!b.ok() && b.retained && f.nonce && f.reads==i);
         }
-        for (unsigned i=0;i<14;++i) {
+        // A pre-existing bit 9 is retained and never treated as a peer.
+    for (unsigned id=1;id<=6;++id) {
+        Model keep(id);
+        keep.gccVotes|=1u<<9;
+        auto preserved=execute(keep,id);
+        assert(preserved.ok() && (keep.gccVotes&(1u<<9)) && preserved.taken==(keep.port.bit|keep.port.shared()));
+    }
+    for (unsigned i=0;i<14;++i) {
             Model f(n);
             switch (i) {
                 case 0:f.denied=true;break;

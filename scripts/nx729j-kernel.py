@@ -60,6 +60,7 @@ def stage(ctx, kernel, payload):
             b'_nx_usb_hid_ready\0', b'_nx_usb_hid_report\0', b'_nx_usb_hid_revoke\0',
             b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',
             b'_nx_host_audit_input\0', b'_nx_host_audit_text\0',
+            b'nxhost_rails\0', b'_nx_host_rails_text\0',
             b'nxss_hid\0', b'_nx_ss_hid_submit\0', b'_nx_ss_hid_input\0', b'nxss_check\0', b'nxss_start\0', b'_nx_ss_check_submit\0', b'_nx_ss_submit\0', b'_nx_ss_input\0',
             b'nxss_read\0', b'_nx_ss_read_submit\0', b'nxss_cold_read\0', b'_nx_ss_cold_read_submit\0',
             b'nxss_cold_check\0', b'nxss_cold\0', b'nxss_cold_hid\0',

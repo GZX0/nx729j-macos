@@ -87,7 +87,10 @@ template<class Read>
         const auto ready = [&] {
             uint8_t status, enable;
             if (!byte(8,status)) return false;
-            const bool changed=rail.status && rail.status!=status;
+            // Only the FTS525 buck has the observed 87/8f low-bit
+            // transition. Do not mask a transition on the child LDO.
+            const bool changed=rail.status && rail.status!=status &&
+                !(i==0 && (rail.status^status)==8 && (status&~8u)==0x87);
             rail.status=status;
             if ((status&0xe0)!=0x80) { out.state=S::NotReady; return false; }
             if (changed || !byte(0x46,enable)) return false;

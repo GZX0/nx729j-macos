@@ -347,7 +347,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 23 ? nx_replug_text : arg2 == 22 ? nx_pc_text :
+  int (*snapshot)(char *, size_t) = arg2 == 24 ? nx_host_rails_text :
+                                     arg2 == 23 ? nx_replug_text : arg2 == 22 ? nx_pc_text :
                                      arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
                                      arg2 == 19 ? nx_scan_text : arg2 == 18 ? nx_chart_text :
                                      arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
@@ -1001,6 +1002,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxss_cold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKE
             nx_ss_cold_action, "I", d_nx_ss_cold);
 SYSCTL_PROC(_kern, OID_AUTO, nxss_cold_hid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5,
             nx_ss_cold_hid_action, "I", d_nx_ss_cold_hid);
+static const char d_nx_host_rails[] BDE_DC = "Last completed USB supply checks incl. VSET and VSET_VALID in mV";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_rails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 24,
+            nx_connector_snapshot, "A", d_nx_host_rails);
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

@@ -277,6 +277,7 @@ static int (*nx_ss_cold_submit)(unsigned);
 static int (*nx_ss_cold_hid_submit)(unsigned);
 static int (*nx_dpair_check_submit)(unsigned);
 static int (*nx_host_audit_text)(char *, size_t);
+static int (*nx_host_rails_text)(char *, size_t);
 static unsigned auditCalls, auditReads, auditGen;
 static int submitAudit(unsigned gen) {
     assert(!uid && gen>=2);
@@ -338,6 +339,12 @@ static int run(struct registration reg, struct sysctl_req *req) {
 static void checkHostAudit(void) {
     int value=3;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(nxhost_rails.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
+    assert(run(nxhost_rails,&read)==ENOTSUP && run(nxhost_rails,&write)==EPERM);
+    nx_host_rails_text=auditText;
+    assert(!run(nxhost_rails,&read) && !strcmp(output,"audit=idle") && auditReads==1);
+    assert(run(nxhost_rails,&write)==EPERM && auditReads==1);
+    nx_host_rails_text=NULL; auditReads=0;
     assert(nxhost_audit.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
     assert(nxhost_audit_start.flags==(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED));
     assert(!run(nxhost_audit_start,&read) && run(nxhost_audit,&read)==ENOTSUP);

@@ -106,7 +106,7 @@ class HostStart(unittest.TestCase):
                          "hid-otg-utmi", "hid-otg-utmi-xo", "hid-otg-utmi-running-xo", "hid-otg-utmi-change",
                          "dpair-utmi", "dpair-utmi-xo", "pin-c-utmi", "pin-c-utmi-xo",
                          "dpair-utmi-running", "dpair-utmi-running-xo", "dpair-utmi-change",
-                         "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",
+                         "dpair-s6g", "dpair-s6g-changed", "dpair-edge", "dpair-repeat", "dpair-vsafe0", "dpair-direction",
                          "dpair", "dpair-pd", "dpair-event", "dpair-old", "dpair-flip", "dpair-after",
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",
                          "pin-d", "pin-d-changed", "pin-d-utmi", "pin-d-utmi-xo",
