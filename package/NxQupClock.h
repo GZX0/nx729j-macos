@@ -15,9 +15,7 @@ struct Port {
     constexpr unsigned wrapper() const { return hub()?0x9c0000:0x8c0000; }
     constexpr unsigned vote() const { return hub()?0x52008:0x52010; }
     constexpr unsigned shared() const { return hub()?0x180:15; }
-    // Linux gcc-sm8550.c uses bits 10..17 for the QUP I2C peers.
-    // Bit 9 is reserved and stays untouched in the observed vote word.
-    constexpr unsigned peers() const { return hub()?0x3fc00:0xdf0; }
+    constexpr unsigned peers() const { return hub()?0x3fe00:0xff0; }
     constexpr unsigned mask() const { return shared()|peers(); }
     constexpr unsigned gpio(unsigned i) const { return uart() && i==4?81:first+i; }
 };

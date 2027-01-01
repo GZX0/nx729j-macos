@@ -388,6 +388,24 @@ jobs:
           set -o pipefail
           tar -cf - boot/boot.img runtime/data.dbr package.manifest.json kernel/kernel.macho |
             zstd -T0 -3 | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/boot.tar.zst.age"
+      - name: Stage the verified boot_a image for fastboot
+        if: inputs.target != 'kernel'
+        working-directory: UniXNU
+        run: |
+          OUT=out/nx729j/macos-27.3-26C5035r/sheng_macos
+          # check-nx729j-boot.py ran immediately above.  Copy only that
+          # verified boot container so an existing installation can update
+          # boot_a without decrypting or unpacking the full package archive.
+          cp "$OUT/boot/boot.img" "$GITHUB_WORKSPACE/boot_a.img"
+          sha256sum "$GITHUB_WORKSPACE/boot_a.img"
+      - uses: actions/upload-artifact@v4
+        if: inputs.target != 'kernel'
+        with:
+          name: nx729j-boot-a
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+          path: boot_a.img
       - uses: actions/upload-artifact@v4
         if: inputs.target != 'kernel'
         with:
