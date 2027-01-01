@@ -750,7 +750,71 @@ static void uart_observer() {
     gSpiUsed--;
     assert(!armcpu_nx_uart14_irq(&flags) && flags == 0x60 && !stores && !lock.held);
 }
+static void qup_poll() {
+    uint64_t key=0, old=0;
+    for (unsigned n=0;n<1100;++n) {
+        if (n==405 || n==493 || n==499 || n==500 || n==501) continue;
+        assert(armcpu_nx_qup_poll(n,1,&key) && !key && !gNxQupId && !lock.held);
+    }
+    const unsigned ids[]={493,405,499,500,501};
+    for (unsigned n:ids) {
+        line={n,4*(n/32),1u<<(n%32),0xc00+4*(n/16),2u<<(2*(n%16)),0x6000+8*n};
+        for (unsigned flags=0;flags<128;++flags) {
+            if (flags==0x60) continue;
+            arrange(flags);
+            assert(armcpu_nx_qup_poll(n,1,&key) && !key && !gNxQupId && !stores && !lock.held);
+        }
+        const unsigned offsets[]={0,4,0x80+line.word,0x100+line.word,0x200+line.word,
+                                  0x300+line.word,line.cfg,line.router,0xff00};
+        for (const auto off:offsets) {
+            arrange(0x60); changeAt=off;
+            assert(armcpu_nx_qup_poll(n,1,&key) && !key && !gNxQupId && !stores && !lock.held);
+            sleeping=0;
+        }
+        arrange(0x60);
+        assert(armcpu_nx_qup_poll(n,1,nullptr) && armcpu_nx_qup_poll(n,2,&key));
+        assert(armcpu_nx_qup_poll(n,3,&key) && armcpu_nx_qup_poll(n,4,&key));
+        kIpiSpiBase=n;
+        assert(armcpu_nx_qup_poll(n,1,&key) && !key && !gNxQupId && !stores);
+        kIpiSpiBase=1004;
+        assert(!armcpu_nx_qup_poll(n,1,&key) && key>old && gNxQupId==n);
+        assert(!armcpu_nx_qup_poll(n,2,&key));
+        if (n==493) {
+            uint32_t flags=0;
+            assert(!armcpu_nx_uart14_irq(&flags) && flags==0x61);
+        }
+        for (unsigned other:ids) {
+            uint64_t extra=0;
+            assert(armcpu_nx_qup_poll(other,1,&extra) && !extra);
+            if (n!=other) assert(armcpu_nx_qup_poll(other,3,&key));
+        }
+        assert(armcpu_nx_qup_poll(n,1,&key));
+        assert(armcpu_nx_qup_poll(n,3,&old));
+        reject(n);
+#ifdef NX_GENERIC_SPI_TEST
+        exclusive(n);
+#endif
+        for (unsigned flags=0;flags<128;++flags) {
+            if (flags==0x60) continue;
+            arrange(flags);
+            assert(armcpu_nx_qup_poll(n,2,&key) && armcpu_nx_qup_poll(n,3,&key));
+            assert(gNxQupId==n && key==gNxQupSequence && !stores && !lock.held);
+        }
+        arrange(0x60);
+        old=key;
+        assert(!armcpu_nx_qup_poll(n,3,&key) && !key && !gNxQupId);
+        assert(armcpu_nx_qup_poll(n,2,&old) && armcpu_nx_qup_poll(n,3,&old));
+        assert(!armcpu_nx_qup_poll(n,1,&key) && key>old);
+        assert(armcpu_nx_qup_poll(n,3,&old));
+        old=key;
+        assert(!armcpu_nx_qup_poll(n,3,&key) && !key && !gNxQupId && !stores && !lock.held);
+    }
+    gNxQupSequence=UINT64_MAX;
+    assert(armcpu_nx_qup_poll(501,1,&key) && !key && !gNxQupId && !stores);
+    gNxQupSequence=0;
+}
 int main() {
+    qup_poll();
 #ifdef NX_GENERIC_SPI_TEST
     sharing();
 #endif
