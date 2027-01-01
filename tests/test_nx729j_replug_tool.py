@@ -18,7 +18,21 @@ FIRST = ("sample gen=8 input=6 status=402b0000 uv=4870000 ua=1000 port_ms=160 in
 SECOND = FIRST.replace("gen=8","gen=9").replace("input=6","input=7")
 LEASE = ("watch=port root=9 input=7 mode=1 port=11 pair=9 rounds=2 stop=0 reason=0 "
          "inputs=2 kbd_reports=3 mouse_reports=4")
+NATIVE = ("native=running gen=9 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 "
+          "requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 "
+          "setup=8006 ports=4 addressed=2 isolated=0 selected=2 input=2 lost=0 controls=12 bitmap=1 "
+          "blocked=2 stale=0 keys=3 mouse=4")
 STUB = r"""
+mock_ioreg() {
+    [ "$*" = "-p IOService -r -n nx729j-physical-usb2 -w0" ] || exit 73
+    echo '<class NxNativeController, id 1>'
+    echo '<class NxNativePort, id 2>'
+    echo 'private <class IOUSBHostDevice, id 3>'
+    echo '<class IOUSBHostInterface, id 4>'
+    echo 'private <class IOUSBHostDevice, id 5>'
+    echo '<class IOUSBHostInterface, id 6>'
+    if [ "$family" = yes ]; then echo '<class IOUSBHostHIDDevice, id 7>'; fi
+}
 mock_uname() { echo Darwin; }
 mock_id() { echo "$who"; }
 mock_stat() { echo "$trust"; }
@@ -39,6 +53,8 @@ mock_sysctl() {
         "-w kern.nxreplug_check=8") echo check >> calls; : > checked ;;
         "-w kern.nxreplug_start=9") echo start >> calls; : > running; [ "$deny" = no ] ;;
         "-n kern.nxhid_watch") echo "$lease" ;;
+        "-n kern.nxnative") echo "$evidence" ;;
+        "-w kern.nxhid_keep=0") echo stop >> calls ;;
         "-n kern.nxreplug")
             if [ -f running ]; then
                 if [ ! -f started ]; then : > started; echo "$starting"; else echo "$live"; fi
@@ -53,17 +69,19 @@ mock_sysctl() {
 
 @unittest.skipUnless(SH, "requires sh")
 class Replug(unittest.TestCase):
-    def model(self,cmd="start",calls="measure check measure start",ok=False,mode=1,**overrides):
+    def model(self,cmd="start",calls="measure check measure start",ok=False,mode=1,system=False,**overrides):
         kit=ROOT/"scripts"
         script=(kit/NAME).read_text(encoding="ascii")
         watch=(kit/"nx729j-hid-watch.inc").read_text(encoding="ascii")
-        for path in ("/usr/bin/uname","/usr/bin/id","/usr/bin/stat","/usr/bin/env","/usr/sbin/sysctl","/bin/sleep"):
+        for path in ("/usr/bin/uname","/usr/bin/id","/usr/bin/stat","/usr/bin/env","/usr/sbin/sysctl","/usr/sbin/ioreg","/bin/sleep"):
             script=script.replace(path,"mock_"+Path(path).name)
             watch=watch.replace(path,"mock_"+Path(path).name)
-        opts=dict(trust="0:755",who="0",deny="no",sample1=FIRST,sample2=SECOND,proof=CHECK,lease=LEASE,
+        opts=dict(family="yes",evidence=NATIVE,trust="0:755",who="0",deny="no",sample1=FIRST,sample2=SECOND,proof=CHECK,lease=LEASE,
                   live=LIVE,offered=BEFORE,method="source" if mode==2 else "replug",
                   starting=LIVE.replace("running","starting").replace("count=1","count=0"))
         for k,v in opts.items():
+            if system and k in ("proof","live","offered","starting"):
+                v+=" native=1"
             v=v.replace("mode=1","mode="+str(mode))
             if mode==2: v=v.replace("402b","403d").replace("1304b12c","00000000").replace("bc=2","bc=0")
             if mode in (3,4): v=v.replace("402b","406b")
@@ -83,6 +101,22 @@ class Replug(unittest.TestCase):
         self.assertIn("replug=checked",self.model("check","measure check",True))
         for m in range(1,5):
             self.assertIn("inputs=2",self.model(mode=m,ok=True))
+
+    def test_native_replug(self):
+        for mode in (1,3,4):
+            out=self.model(system=True,mode=mode,ok=True)
+            self.assertIn("hid_services=1",out)
+            self.assertIn("native=running gen=9",out)
+        fail="measure check measure start stop"
+        self.model(system=True,mode=2,calls="")
+        self.model(system=True,proof=CHECK+" native=0",calls="measure check")
+        self.model(system=True,live=LIVE)
+        self.model(system=True,offered=BEFORE+" native=2",calls="")
+        self.model(system=True,offered=BEFORE.replace("eligible=1","eligible=0")+" native=1",calls="")
+        self.model(system=True,evidence=NATIVE.replace("gen=9","gen=3"),calls=fail)
+        self.model(system=True,evidence=NATIVE.replace("completed=18","completed=17"),calls=fail)
+        self.model(system=True,family="no",calls=fail)
+        self.model(ok=True,offered=BEFORE+" native=0",proof=CHECK+" native=0",live=LIVE+" native=0")
 
     def test_before_reset(self):
         self.model("start 9","")

@@ -20,6 +20,8 @@ static uint64_t tickCount=0;
 static NxNativeController *hc=nullptr;
 static IOService *hubDevice=nullptr;
 static bool selfClosing=false;
+static nxb::Work lastTicket{};
+static unsigned classLoads=0;
 kmod_info_t g_kernel_kmod_info{"nx-test"};
 static unsigned memory=0;
 void *operator new(size_t,void *p) noexcept {return p;}
@@ -35,7 +37,7 @@ uint64_t mach_absolute_time(){return ++tickCount;}
 void absolutetime_to_nanoseconds(uint64_t v,uint64_t *n) {*n=v*125000;}
 void clock_interval_to_deadline(unsigned n,unsigned unit,uint64_t *p){*p=n*unit;}
 void IOSleep(unsigned){assert(!latch.held);}
-void OSKextLoadKextWithIdentifier(const char *s){assert(!latch.held && strstr(s,"USB"));}
+void OSKextLoadKextWithIdentifier(const char *s){assert(!latch.held && strstr(s,"USB"));++classLoads;}
 int kernel_thread_start(void (*entry)(void *,int),void *p,thread_t *t){
     assert(!latch.held && p==nxb::current() && started<2);
     assert(entry==(started?nxb::completeEntry:nxb::attachEntry));
@@ -194,11 +196,16 @@ struct ModelKit {
     IOService *nub=nullptr;
     explicit ModelKit(nxb::Runtime &r):rt(r),engine(host.tx,rt.service.portal,rt.service.state) {
         host.hw.nativeMode();
-        assert(!registered && !started && host.start() &&
-            engine.begin(Model::generation,1,HostId(),config(),hub(2)) && started==1);
-        wrongClass=true;
-        assert(nxb::bringUp(rt,nub,hc)==3 && !registered);
-        wrongClass=false;
+        const auto gen=rt.stats.generation;
+        const bool again=gen!=Model::generation;
+        assert(!started && !created && !resetCount && !rt.objects);
+        assert(registered==unsigned(again) && host.start(gen) &&
+            engine.begin(gen,1,HostId(),config(),hub(2)) && started==1);
+        if (!again) {
+            wrongClass=true;
+            assert(nxb::bringUp(rt,nub,hc)==3 && !registered);
+            wrongClass=false;
+        }
         assert(!nxb::bringUp(rt,nub,hc) && registered==1 && resetCount==1 && created==1 && started==2);
     }
     static uint32_t HostId(){return 0x112218d1;}
@@ -283,7 +290,14 @@ struct ModelKit {
         status[2]=0x01;openPipe(hubDevice,status,false);status[2]=0x81;
         status[4]=1;openPipe(hubDevice,status,false);status[4]=2;
         Request d(hubDevice,zero,{0x80,6,0x100,0,64});
-        sync(d);assert(d.bytes==18 && d.buf.data[8]==0xd1);
+        if (lastTicket.ticket) {
+            queue(d);
+            nxb::Work w{};
+            step();assert(rt.box.ready(w) && w.ticket>lastTicket.ticket && lastTicket.index==w.index);
+            assert(!loop.runAction(nxb::Runtime::complete,&loop,&rt,&lastTicket));
+            assert(!d.done && !rt.box.cancel(lastTicket) && flush() && d.done==1 && !d.status);
+        } else sync(d);
+        assert(d.bytes==18 && d.buf.data[8]==0xd1);
         Request bad(hubDevice,zero,{0x80,6,0x300,0,64});sync(bad,kIOReturnUnsupported);
         assert(!bad.bytes && rt.stats.subclass==0x8006);
         Request write(hubDevice,zero,{0x21,9,0x200,0,1});
@@ -344,13 +358,25 @@ struct ModelKit {
         queue(last);step();
         assert(!last.done && !flush() && host.hw.statusPending);
         engine.stop();assert(host.tx.finish());
-        nx_native_end(Model::generation);
+        const auto gen=rt.stats.generation;
+        nx_native_end(gen);
+        assert(!nx_native_drained(gen) && !nx_native_reopen(gen,gen+1));
+        assert(rt.box.ready(lastTicket));
         rt.drain();
         assert(last.done==1 && last.status==kIOReturnNoDevice && !rt.box.count() && !rt.draining);
         assert(rt.stats.posted==rt.stats.completed && woken && loop.refs==1);
         assert(!hc->HC_DESTROY_DEVICE(hubDevice) && !rt.stats.active);
         zero->release();irq->release();hubDevice->release();
-        hc->stop(nub);hc->release();nub->release();
+        auto *oldPort=hc->rootPort;
+        oldPort->retain();
+        hc->stop(nub);
+        assert(rt.objects==2 && !nx_native_drained(gen));
+        nxb::retire(rt,nub,hc);
+        assert(rt.objects==1 && rt.stats.phase==10 && !nx_native_drained(gen));
+        assert(oldPort->PORT_GET_SPEED()==8 && oldPort->PORT_POWER_ON()==kIOReturnNoDevice);
+        assert(!nx_native_reopen(gen,gen+2));
+        oldPort->release();
+        assert(!rt.objects && nx_native_drained(gen) && !nx_native_drained(gen+2));
         char out[768]{};
         assert(nx_native_text(out,sizeof out)>0 && strstr(out,"native=closed") &&
             strstr(out,"devices=4 ") && strstr(out,"input=0 ") && strstr(out,"keys=4 "));
@@ -404,8 +430,21 @@ int main() {
     assert(service && service->portal.available() && !nx_native_open(Model::generation));
     auto *rt=nxb::current();
     assert(rt && !rt->online() && !registered);
-    ModelKit kit(*rt);
-    kit.exercise();
-    assert(!memory);
+    for (unsigned i=0;i<3;++i) {
+        started=created=resetCount=0;
+        const unsigned generation=unsigned(Model::generation)+i*2;
+        assert(rt->stats.generation==generation && rt->stats.phase==1 && !rt->stats.posted);
+        ModelKit kit(*rt);
+        nx_native_end(generation-2);
+        assert(!nx_native_drained(generation) && !nx_native_reopen(generation,generation+2));
+        kit.exercise();
+        assert(!memory && registered==1 && classLoads==4 && nx_native_drained(generation));
+        assert(!nx_native_reopen(generation,generation) && !nx_native_reopen(generation-2,generation+2));
+        assert(!nx_native_reopen(generation,0x80000000u) && !nx_native_open(generation+2));
+        rt->stats.error=22;
+        assert(!nx_native_reopen(generation,generation+2));
+        rt->stats.error=0;
+        if (i<2) assert(nx_native_reopen(generation,generation+2)==service && !nx_native_drained(generation));
+    }
     return 0;
 }

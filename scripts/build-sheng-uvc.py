@@ -156,15 +156,23 @@ def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, objec
             elif not name.startswith(sub_prefixes):
                 require(i < base_slots, f"{sub_vt} slot {i} ({name}) inherited from IOService")
 
-        for idx, _orig_sym in c["ioservice_overrides"]:
+        undefined = {n for n, _, kind in found if kind == 1 and base_tag in n}
+        for idx, orig_sym in c["ioservice_overrides"]:
             if idx in (0, 1, 7):
                 continue
             name = entries[idx][0]
             require(base_tag in name or name.startswith(sub_prefixes),
                     f"{sub_vt} slot {idx} ({name}) must reach {base_cls} override")
 
+            # A qualified call to Base::free, start or stop is not an
+            # inherited vtable entry when the subclass overrides it. Bind
+            # it by the pinned IOService override name and original slot.
+            if orig_sym in undefined:
+                require(idx < base_slots and idx not in pure and
+                        bindings.setdefault(orig_sym, slots[idx][0] + slide) == slots[idx][0] + slide,
+                        f"{orig_sym}: concrete original IOService override")
         slot_by_div = {d: i for i, (_, d) in enumerate(slots)}
-        for name in sorted({n for n, _, k in found if k == 1 and base_tag in n} - set(bindings)):
+        for name in sorted(undefined - set(bindings)):
             slot = slot_by_div.get(discriminator(name[1:]))
             require(slot is not None and slot not in pure, f"{name}: concrete {base_cls} slot")
             bindings[name] = slots[slot][0] + slide

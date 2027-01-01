@@ -362,7 +362,15 @@ extern "C" bool nx_desktop_proof(unsigned gen,unsigned serial) {
 extern "C" int nx_hid_watch_live(unsigned gen) {
     assert(watch && watch==gen && !M::locked && !ended);
     if (replay) {
-        if (elapsed-rpAt<330000) return 1;
+        if (rp("-keys") && elapsed-rpAt>=440000 && inputsSent==rpResets*2) {
+            auto &children=inputHub->children;
+            memcpy(children.data,data,sizeof children.data);
+            children.report(1,0x81,8,0,0,4+rpResets);
+            children.report(2,0x82,5,7,rpResets+1,0xf8);
+            memcpy(data,children.data,sizeof children.data);
+            inputsSent+=2;
+        }
+        if (elapsed-rpAt<(rp("-keys")?530000u:330000u)) return 1;
         if (rpLost) return 0;
         return 2;
     }
@@ -689,6 +697,8 @@ static Service bus{};
 static Mailbox nativeMail{};
 static unsigned opened=0,ended=0;
 static Work desc{},portPower{};
+static bool blocked=false;
+static unsigned priorGen=0,reopens=0;
 static Counts totals{};
 #include "nx729j_native_dock.h"
 }
@@ -705,7 +715,7 @@ extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
     ++opened;
     bus.portal={&nativeMail,
         [](void *,const Route &r){
-            if (desktopCase) return client.publish(r);
+            if (desktopCase || rp("-keys")) return client.publish(r);
             assert(r.slot==1 && r.speed==3);
             Work irq{};
             return nativeMail.publish(r) && nativeMail.post({1,0x81,2,{}},irq) &&
@@ -715,14 +725,14 @@ extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
         [](void *,uint64_t){assert(false);return false;},
         [](void *){return nativeMail.online();},
         [](void *,uint64_t t,Work &w){
-            if (desktopCase) client.poll(t);
+            if (desktopCase || rp("-keys")) client.poll(t);
             return nativeMail.take(t,w);
         },
         [](void *,const Work &w,Result rc,const uint8_t *p,unsigned n){
             return nativeMail.finish(w,rc,p,n);
         },
         [](void *){
-            if (desktopCase) {nativeMail.stop();return;}
+            if (desktopCase || rp("-keys")) {nativeMail.stop();return;}
             Reply out{};
             assert(nativeMail.pop(desc,out) && out.status==Result::Done && out.bytes==18 && out.data[8]==0x42);
             if (rp("-outlets"))
@@ -736,6 +746,26 @@ extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned g) {
 extern "C" void nx_native_end(unsigned g) {
     assert((desktopCase?deskCase("-native"):rp("-native")) && g==generation && !natMock::nativeMail.online() && !natMock::ended);
     ++natMock::ended;
+    natMock::priorGen=g;
+    nx_usb::xhci::native::Work w{};
+    nx_usb::xhci::native::Reply reply{};
+    while (natMock::nativeMail.ready(w)) {
+        assert(natMock::nativeMail.pop(w,reply) && reply.status==nx_usb::xhci::native::Result::Gone);
+    }
+}
+extern "C" bool nx_native_drained(unsigned prior) {
+    assert(rp("-native") && !rp("-outlets") && !M::locked);
+    return !natMock::blocked && natMock::ended && prior==natMock::priorGen && !natMock::nativeMail.count();
+}
+extern "C" nx_usb::xhci::native::Service *nx_native_reopen(unsigned prior,unsigned g) {
+    assert(nx_native_drained(prior) && g==generation && prior<g && rpResets==1+natMock::reopens);
+    assert(natMock::nativeMail.restart() && !natMock::nativeMail.cancel(natMock::desc));
+    natMock::opened=natMock::ended=0;
+    natMock::bus.state.clear();
+    natMock::client={};
+    natMock::totals={};
+    ++natMock::reopens;
+    return nx_native_open(g);
 }
 #include "nx729j_replug_wire.h"
 static void retry(const char *step) {

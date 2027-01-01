@@ -20,7 +20,7 @@ KEY = b"sample host key for a transport fixture"
 FP = "SHA256:" + base64.b64encode(hashlib.sha256(KEY).digest()).decode("ascii").rstrip("=")
 IP4 = "169.254.24.7"
 IP6 = "fe80::6dc3:5"
-TAG = "7ea85473-199c-4a55-a34a-e3f6643810c0"
+TAG = "12345678-1234-4abc-9234-56789abcdef0"
 
 
 def port(target=IP4):
@@ -131,7 +131,7 @@ class NcmLink(TestCase):
 
     def test_scoped_destinations_only(self):
         with mock.patch.object(link, "query") as get:
-            for ip in ("", "loopback", "::1", "127.0.0.1", "100.64.0.4", "169.254.0.1",
+            for ip in ("", "loopback", "::1", "127.0.0.1", "100.73.16.19", "169.254.0.1",
                        "fe80::1%1", "fe80:1::3", IP6+";echo", IP4+"/16", "169.254.255.254"):
                 with self.assertRaises(ValueError):
                     link.prove(ip, FP)

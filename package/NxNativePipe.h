@@ -162,6 +162,19 @@ public:
         for (auto &r:routes) r={};
         for (auto &c:cells) if (c.state!=State::Empty) end(c,Result::Gone);
     }
+    // The owning IOKit objects and the delivery thread have to be
+    // gone first. Keep ticket numbers strictly monotonic across cables.
+    bool restart() {
+        if (!closed || !running || count() || seq==UINT64_MAX) return false;
+        for (auto &c:cells) {
+            c.work={};
+            c.attempted=0;
+            c.reply.erase();
+        }
+        serial=0;
+        running=closed=false;
+        return true;
+    }
     unsigned count() const {
         unsigned n=0;
         for (const auto &c:cells) if (c.state!=State::Empty) ++n;

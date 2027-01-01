@@ -68,6 +68,37 @@ struct Runtime {
     unsigned wake=0;
     thread_t creator=nullptr;
     bool closed=false,rootCall=false,portEnabled=true,draining=false;
+    // The module is registered once. Every controller and root port
+    // retain this generation until their final free, not just stop().
+    // No old object may call into a reopened mailbox.
+    unsigned objects=0;
+    bool registered=false,boardClosed=false,retired=false;
+    void join() {Scoped g(lock);++objects;}
+    void leave() {
+        Scoped g(lock);
+        if (objects) --objects;
+        else closeLocked(25);
+    }
+    bool drainedLocked(unsigned prior) const {
+        if (!prior || stats.generation!=prior || !registered || !boardClosed || !retired ||
+            objects || !closed || draining || creator || rootCall || stats.phase!=10 ||
+            stats.error || stats.active || stats.posted!=stats.completed || box.count() ||
+            binding.root() || binding.earlyDevice()) return false;
+        for (const auto &a:owners)
+            if (a.request || a.pipe || a.device || a.loop || a.work.ticket) return false;
+        return true;
+    }
+    bool restart(unsigned prior,unsigned next) {
+        Scoped g(lock);
+        if (next<=prior || next>=0x80000000u || !drainedLocked(prior) || !box.restart()) return false;
+        new (&binding) Binding();
+        service.state.clear();
+        stats={};
+        closed=boardClosed=retired=false;
+        portEnabled=true;
+        prepare(next);
+        return true;
+    }
     static Runtime &from(void *o) {return *static_cast<Runtime *>(o);}
     void signal() {IOLockWakeup(lock,&wake,false);}
     void closeLocked(unsigned error) {
@@ -323,6 +354,11 @@ class NxNativePort : public AppleUSBHostPort {
     OSDeclareDefaultStructors(NxNativePort)
 public:
     nxb::Runtime *rt=nullptr;
+    void free() override {
+        auto *owner=rt;
+        AppleUSBHostPort::free();
+        if (owner) owner->leave();
+    }
     IOReturn PORT_POWER_OFF() override {
         nxb::Scoped g(rt->lock);
         rt->portEnabled=false;
@@ -376,7 +412,9 @@ public:
     }
     void free() override {
         if (rootPort) {rootPort->release();rootPort=nullptr;}
+        auto *owner=rt;
         Base::free();
+        if (owner) owner->leave();
     }
     IOReturn HC_CREATE_PORTS() override {
         if (!rt || !rt->online()) return kIOReturnNotReady;
@@ -395,7 +433,7 @@ public:
         rc=kIOReturnNoMemory;
         if (d && n && loc && kind && p && d->setObject("usb-port-number",n) &&
             d->setObject("port",n) && d->setObject("locationID",loc) && d->setObject("UsbConnector",kind)) {
-            p->rt=rt;
+            rt->join();p->rt=rt;
             if (p->init(d) && p->attach(this)) {
                 if (p->start(this)) {
                     rootPort=p;
@@ -538,15 +576,23 @@ static bool verifyFamily(const char *name,unsigned bytes) {
 }
 static unsigned bringUp(Runtime &rt,IOService *&nub,NxNativeController *&hc) {
     if (!rt.stage(3)) return 0;
-    (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBCommon");
-    (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
+    bool load=false;
+    {Scoped g(rt.lock);load=!rt.registered;}
+    if (load) {
+        (void)OSKextLoadKextWithIdentifier("com.apple.driver.usb.AppleUSBCommon");
+        (void)OSKextLoadKextWithIdentifier("com.apple.iokit.IOUSBHostFamily");
+    }
     if (!verifyFamily("AppleUSBHostController",sizeof(AppleUSBHostController)) ||
         !verifyFamily("AppleUSBHostPort",sizeof(AppleUSBHostPort))) return 3;
     if (!rt.stage(4)) return 0;
-    void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
-    if (!handle) return 4;
-    nx_host_family_init();
-    if (OSMetaClass::postModLoad(handle)) return 5;
+    if (load) {
+        void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+        if (!handle) return 4;
+        nx_host_family_init();
+        if (OSMetaClass::postModLoad(handle)) return 5;
+        Scoped g(rt.lock);
+        rt.registered=true;
+    }
     if (!rt.stage(5)) return 0;
     IOService *platform=IOService::getPlatform();
     if (!platform) return 6;
@@ -570,7 +616,7 @@ static unsigned bringUp(Runtime &rt,IOService *&nub,NxNativeController *&hc) {
     auto *props=properties();
     if (!props) return 10;
     auto *c=new NxNativeController;
-    if (c) c->rt=&rt;
+    if (c) {rt.join();c->rt=&rt;}
     const bool init=c && c->init(props);
     props->release();
     if (!init || !c->attach(provider)) {if (c) c->release();return 11;}
@@ -600,6 +646,15 @@ static unsigned bringUp(Runtime &rt,IOService *&nub,NxNativeController *&hc) {
     rt.stage(9);
     return 0;
 }
+static void retire(Runtime &rt,IOService *nub,NxNativeController *hc) {
+    bool ok=hc && nub;
+    if (hc) {if (!hc->terminate()) ok=false;hc->release();}
+    if (nub) {if (!nub->terminate()) ok=false;nub->release();}
+    Scoped g(rt.lock);
+    if (!ok && !rt.stats.error) rt.stats.error=24;
+    rt.retired=ok && rt.stats.phase==9;
+    if (!rt.stats.error) rt.stats.phase=10;
+}
 static void attachEntry(void *o,wait_result_t) {
     auto &rt=Runtime::from(o);
     IOService *nub=nullptr;
@@ -621,15 +676,13 @@ static void attachEntry(void *o,wait_result_t) {
     if (held) {thread_terminate(current_thread());return;}
     // No outstanding requests. The board is free to revoke hardware
     // independently of service termination and PM.
-    if (hc) {hc->terminate();hc->release();}
-    if (nub) {nub->terminate();nub->release();}
-    {Scoped g(rt.lock);if (!rt.stats.error) rt.stats.phase=10;}
+    retire(rt,nub,hc);
     thread_terminate(current_thread());
 }
 } // namespace nx_usb::xhci::native
 
-// A single owner per boot. Late-loaded classes, their locks and the closed
-// mailbox outlive any final termination callback. No automatic retries.
+// A single owner, allocation and host-family registration per boot.
+// Re-enter only after both board and IOKit have retired the same owner.
 extern "C" nxb::Service *nx_native_open(unsigned generation) {
     uint32_t empty=0;
     if (generation<2 || !__atomic_compare_exchange_n(&nxb::claimed,&empty,1,false,
@@ -641,11 +694,24 @@ extern "C" nxb::Service *nx_native_open(unsigned generation) {
     __atomic_store_n(&nxb::active,r,__ATOMIC_RELEASE);
     return &r->service;
 }
+extern "C" bool nx_native_drained(unsigned prior) {
+    auto *r=nxb::current();
+    if (!r) return false;
+    nxb::Scoped g(r->lock);
+    return r->drainedLocked(prior);
+}
+extern "C" nxb::Service *nx_native_reopen(unsigned prior,unsigned generation) {
+    auto *r=nxb::current();
+    return r && r->restart(prior,generation)?&r->service:nullptr;
+}
 extern "C" void nx_native_end(unsigned generation) {
     auto *r=nxb::current();
     if (!r) return;
     nxb::Scoped g(r->lock);
-    if (r->stats.generation==generation) r->closeLocked(r->stats.phase==1?1:0);
+    if (r->stats.generation==generation) {
+        r->boardClosed=true;
+        r->closeLocked(r->stats.phase==1?1:0);
+    }
 }
 extern "C" int nx_native_text(char *out,unsigned capacity) {
     if (!out || !capacity) return 0;

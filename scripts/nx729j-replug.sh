@@ -33,11 +33,11 @@ for key in nxreplug_check nxreplug_start nxhid_keep; do
     [ "$(/usr/sbin/sysctl -n "kern.$key")" = 0 ] || fail 'Missing USB2 interface.'
 done
 
-base=0; born=0; mode=0; changed=0; count=0; gen=0; pair=0
+base=0; born=0; mode=0; changed=0; count=0; gen=0; pair=0; native=0
 snapshot() {
     row=$(/usr/sbin/sysctl -n kern.nxreplug && printf '#') || return 1
     printf '%s\n' "$row" | /usr/bin/awk -v phase="$1" -v b="$base" -v p="$born" -v m="$mode" \
-        -v d="$changed" -v c="$count" -v g="$gen" -v t="$pair" '
+        -v d="$changed" -v c="$count" -v g="$gen" -v t="$pair" -v os="$native" '
         function num(i,k,max, v) {
             if (index($i,k "=")!=1) exit 1
             v=substr($i,length(k)+2)
@@ -48,19 +48,20 @@ snapshot() {
         NR!=1 || length($0)>320 || $0!~/^[a-z0-9=_ ]+$/ || $0~/^ |  | $/ {exit 1}
         $0=="replug=busy" && phase!="before" {out="wait";next}
         {
-            if (NF!=13 || length($10)!=11 || $10!~/^offset=[0-9a-f]+$/) exit 1
+            if ((NF!=13 && NF!=14) || length($10)!=11 || $10!~/^offset=[0-9a-f]+$/) exit 1
             x=num(2,"base",2147483645); y=num(3,"original",4294967292); z=num(4,"mode",4)
             q=num(5,"changed",1); u=num(6,"gen",2147483647); v=num(7,"input",4294967294)
             n=num(8,"count",4294967294); stage=num(9,"stage",9); tries=num(11,"attempts",1)
             polls=num(12,"polls",2000); allow=num(13,"eligible",1)
-            if (x<3 || !y || !z) exit 1
+            system_hid=(NF==14 ? num(14,"native",1) : 0)
+            if (x<3 || !y || !z || (z==2 && system_hid)) exit 1
             if (phase=="before") {
                 if (!allow || $1!~/^replug=(parked|disconnected|checked|rejected)$/ ||
                     ($1=="replug=parked" && q) || ($1=="replug=disconnected" && !q)) exit 1
-                out=sprintf("%.0f %.0f %u %u %.0f",x,y,z,q,n)
+                out=sprintf("%.0f %.0f %u %u %.0f %u",x,y,z,q,n,system_hid)
                 next
             }
-            if (x!=b || y!=p || z!=m || q!=d || u!=g || v!=t) exit 1
+            if (x!=b || y!=p || z!=m || q!=d || u!=g || v!=t || os!=system_hid) exit 1
             if (phase=="check" && n==c && $1=="replug=checking" && !allow) out="wait"
             if (phase=="check" && n==c && $1=="replug=checked" && allow && stage==5 && !tries && !polls) out="checked"
             if (phase=="start" && n==c && $1=="replug=starting" && !allow) out="wait"
@@ -105,7 +106,7 @@ wait_state() {
 }
 initial=$(snapshot before) || fail 'No reusable stopped USB2 host.'
 set -- $initial
-base=$1; born=$2; mode=$3; changed=$4; count=$5
+base=$1; born=$2; mode=$3; changed=$4; count=$5; native=$6
 kind=replug
 [ "$mode" != 2 ] || kind=source
 first=$(capture "sample-$kind-first") || fail 'No first USB2 pair.'
@@ -123,6 +124,16 @@ gen=$1; pair=$2
 wait_state start || fail 'Controller reset not confirmed. No retry sent.'
 # Acknowledging HCRST never suffices. Only report a persistent session
 # after at least two fresh UCSI and USBIN rounds and one active HID.
-line=$(watch_observe "$gen" "$pair" "$mode") || fail 'Input not confirmed. Check status before stopping.'
+if [ "$native" = 1 ]; then
+    # A renewed watch alone cannot prove the second OS controller bound.
+    if ! line=$(native_observe "$gen" "$pair" "$mode"); then
+        if [ "$(snapshot start)" = running ]; then
+            /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
+        fi
+        fail 'No matching system HID after replug. Check nxnative and nxhost.'
+    fi
+else
+    line=$(watch_observe "$gen" "$pair" "$mode") || fail 'Input not confirmed. Check status before stopping.'
+fi
 [ "$(snapshot start)" = running ] || fail 'Host ended before confirmation.'
 printf '%s\n' "$line"

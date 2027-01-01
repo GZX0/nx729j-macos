@@ -96,6 +96,7 @@ class NativeKit(unittest.TestCase):
                 data = obj.read_bytes()
                 self.assertEqual(data[:8], bytes.fromhex("cf fa ed fe 0c 00 00 01"))
                 for key in ("_nx_native_open", "_nx_native_text", "_nx_native_end",
+                            "_nx_native_drained", "_nx_native_reopen",
                             "__ZTV18NxNativeController", "__ZTV12NxNativePort",
                             "__GLOBAL__sub_I_NxNativeController.cpp", *FIX["helpers"].keys()):
                     if "getEndpointDescriptor" in key:
@@ -110,6 +111,30 @@ class NativeKit(unittest.TestCase):
                                 ROOT / "tests/nx729j_native_kit.cpp", "-o", exe],
                                env=env, cwd=tmp, check=True, timeout=100)
                 subprocess.run([exe], env=env, cwd=tmp, check=True, timeout=15)
+
+    def test_qualified_calls(self):
+        # Mock only the Mach-O reader. All method names, slots and original
+        # addresses here are taken from the pinned family descriptions.
+        calls=[]
+        for key in ("controller","port"):
+            cls=FIX[key]
+            for i,name in cls["ioservice_overrides"]:
+                if i==22 or (key=="controller" and i in (190,191)):
+                    calls.append((name,int(cls["slots"][i][0],16)))
+        self.assertEqual(len(calls),4)
+        def symbols(_):
+            return [(name,0,1) for name,_ in calls]
+        def vtable(raw,found,vt,n):
+            kind="port" if "Port" in vt else "controller"
+            owner="12NxNativePort" if kind=="port" else "18NxNativeController"
+            return [("__ZN"+owner+"6methodEv",(1<<63)|(1<<48)|(int(d,16)<<32))
+                    for va,d in FIX[kind]["slots"]]
+        def require(ok,why):
+            self.assertTrue(ok,why)
+        bound,_=BUILD["verify_uvc_object"](FIX,Path(__file__),0x4000,symbols,vtable,
+                    lambda name:self.fail(name),require,("NxNativeController","NxNativePort"))
+        for name,va in calls:
+            self.assertEqual(bound[name],va+0x4000)
 
     def test_optional_camera(self):
         # The real builder must verify every linked subclass, resolve one

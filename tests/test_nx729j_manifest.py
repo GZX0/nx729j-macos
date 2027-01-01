@@ -53,6 +53,7 @@ class Manifest(unittest.TestCase):
                        "nxhost_rearm", "_nx_host_rearm",
                        "nxnative_outlets", "_nx_native_outlet_submit", "nxnative", "nxnative_start", "_nx_native_submit", "_nx_native_text",
                        "_nx_native_open", "_nx_native_end", "_nx_native_watch_ready",
+                       "_nx_native_drained", "_nx_native_reopen",
                        "__ZTV18NxNativeController", "__ZTV12NxNativePort", "nx729j-physical-usb2",
                        "nxreplug", "nxreplug_check", "nxreplug_start", "_nx_replug_submit",
                        "_nx_replug_check_submit", "_nx_replug_text", "_nx_hid_replug_arm",

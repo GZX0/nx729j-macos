@@ -11,6 +11,7 @@ struct Model {
     static constexpr unsigned op=0x40, db=0x1000, ir=0x820;
     static constexpr unsigned port1=op+0x400;
     static constexpr uint64_t generation=123;
+    uint64_t currentGeneration=generation;
     static constexpr unsigned childArea(unsigned slot) { return 0x18000+0x2000*(slot-2); }
     static constexpr unsigned map(unsigned slot) { return slot==1 ? outCtx : childArea(slot); }
     struct Ring {
@@ -138,7 +139,7 @@ struct Model {
         mem.trb(parked+16*(parkedSize-1),iova(parked),0,0,(6u<<10)|3);
     }
     uint32_t &reg(unsigned off) { assert(!(off&3) && off<aperture);return regs[off/4]; }
-    bool live(uint64_t g) const { return held && g==generation; }
+    bool live(uint64_t g) const { return held && g==currentGeneration; }
     bool power(unsigned total) { ma=total;return total<=limit && (fault!=Fault::Power || !total); }
     void delayUs(unsigned us) { assert(us && us<=10000);delay+=us;assert(delay<3000000); }
     void fence() { ++fences; }
@@ -571,8 +572,9 @@ struct Setup {
     Session<Transport<Model>,Sink> s;
     Setup(unsigned stride=64,unsigned c=0,unsigned e=0,unsigned t=0,bool outlets=false)
         :hw(stride,c,e,t),tx(hw,hw.mem,hw.caps,500,outlets),s(tx,sink,outlets) {}
-    bool start() {
-        return tx.begin(Model::generation,1,1,8,hw.command.position,hw.produced,
+    bool start(uint64_t g=Model::generation) {
+        hw.currentGeneration=g;
+        return tx.begin(g,1,1,8,hw.command.position,hw.produced,
                         hw.slot[1].ep0.position,hw.nports);
     }
     bool launch() {

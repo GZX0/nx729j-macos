@@ -49,7 +49,8 @@ static void testReplug(const char *name) {
     assert(auditResult(hpd?"audit=checked":screenFixture?"audit=dpair":"audit=pass"));
     next();
     passive=false;
-    if (rp("-native")) {
+    const bool system=rp("-native");
+    if (system) {
         const bool powered=rp("-outlets");
         auto submit=powered?nx_native_outlet_submit:nx_native_submit;
         assert(submit(generation)==-EAGAIN && !pending && !M::writes);
@@ -58,8 +59,16 @@ static void testReplug(const char *name) {
             assert(submit(generation)==-EAGAIN && !pending && !M::writes);
             return;
         }
-        a.children.nativeMode();
-        a.children.boardNative=true;
+        Fixture *collection[]{&a,&b,&c};
+        for (auto *item:collection) {
+            item->children.nativeMode();
+            item->children.boardNative=true;
+            if (rp("-keys")) {
+                item->children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Low);
+                item->children.attach(2,nx_usb::xhci::hid::Mouse,nx_usb::xhci::hid::Full);
+                item->children.device[2].wheel();
+            }
+        }
         if (powered) {
             a.children.device[1]={};
             a.children.inserted[1]=a.children.changes[1]=0;
@@ -68,7 +77,9 @@ static void testReplug(const char *name) {
         assert(!submit(generation) && pending && !natMock::opened);
         assert(submit(generation)<0);
         run();
-        assert(natMock::opened==1 && natMock::ended==1 && natMock::totals.control==(powered?2u:1u));
+        assert(natMock::opened==1 && natMock::ended==1);
+        if (rp("-keys")) assert(natMock::client.keys==1 && natMock::client.motion==1);
+        else assert(natMock::totals.control==(powered?2u:1u));
         assert(a.children.enabledOutlets==(powered?2u:0u));
         assert(a.children.restoredOutlets==(powered && !rpLost?2u:0u));
         char diag[448]{};
@@ -78,16 +89,21 @@ static void testReplug(const char *name) {
         else assert(!strstr(diag,"switched="));
         assert(ended==1 && cleanEnd==!rpLost && !a.running && a.handoff && a.children.indications==1);
         assert(!attachedHid && !detachedHid && !revoked && !M::frees && M::writes==16);
-        assert(rpText("replug=none") && reports(rpLost?"host=stopped":"host=hub"));
-        assert(submit(generation)<0 && !pending);
-        return;
+        assert(reports(rpLost?"host=stopped":"host=hub") && submit(generation)<0 && !pending);
+        if (powered) {assert(rpText("replug=none") && rpText("eligible=0"));return;}
+        assert(rpText("native=1"));
+        natMock::blocked=true;
+        assert(rpText("eligible=0") && nx_replug_check_submit(generation+1)==-EAGAIN && !pending);
+        natMock::blocked=false;
+    } else {
+        rpLost=rp("-drop");
+        if (rpLost) rpArmed=generation;
+        assert(!(hpd?nx_screen_hid_submit(generation):screenFixture?nx_dpair_submit(generation):
+                 nx_hid_submit(generation)));run();
+        assert(!!ended==rpLost && !cleanEnd && a.handoff && attachedHid==2 && detachedHid==2);
+        assert(rpText("native=0"));
     }
-    rpLost=rp("-drop");
-    if (rpLost) rpArmed=generation;
-    assert(!(hpd?nx_screen_hid_submit(generation):screenFixture?nx_dpair_submit(generation):
-             nx_hid_submit(generation)));run();
     assert(M::writes==16 && M::maps==1 && !M::frees && writes==2 && !a.running);
-    assert(!!ended==rpLost && !cleanEnd && a.handoff && attachedHid==2 && detachedHid==2);
     assert(reports(rpLost?"host=stopped":"host=hub"));
     assert(rpText("eligible=1") && rpText("base=11") && rpText("count=0"));
     assert(rpText(rpLost?"replug=disconnected":"replug=parked"));
@@ -138,6 +154,11 @@ static void testReplug(const char *name) {
         passive=false;
         afterReset=&bus;
         watchKeys=watchMouse=ended=watch=0;
+        if (rp("-drain")) {
+            natMock::blocked=true;
+            assert(system && nx_replug_submit(generation)==-EAGAIN && !pending && !rpResets);
+            return false;
+        }
         if (rp("-seq")) {
             ++pairId;
             assert(nx_replug_submit(generation)==-EAGAIN && !pending);
@@ -172,6 +193,16 @@ static void testReplug(const char *name) {
             return false;
         }
         assert(rpText("replug=parked") && rpText("stage=9 ") && rpText("eligible=1"));
+        if (system) {
+            assert(ended && cleanEnd && !rpArmed && watch==generation && bus.handoff && bus.resets==1);
+            assert(!attachedHid && !detachedHid && !revoked && natMock::ended && natMock::reopens==rpResets);
+            assert(rpText("native=1") && reports("host=hub") && reports("mbps=480"));
+            if (rp("-keys")) {
+                assert(natMock::client.keys==1 && natMock::client.motion==1 && inputsSent==(rpResets+1)*2);
+                assert(reports("inputs=2 input_err=0 unresolved=0 kbd_reports=1 mouse_reports=1"));
+            } else assert(natMock::totals.control==1);
+            return true;
+        }
         assert(ended && cleanEnd && !rpArmed && watch==generation && bus.disabled && bus.handoff &&
                bus.resets==1 && bus.order.completed && attachedHid==detachedHid &&
                attachedHid==2*(rpResets+1) && revoked==rpResets+1 && renewals>=2*rpResets);

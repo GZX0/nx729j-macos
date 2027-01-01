@@ -53,8 +53,9 @@ watch_observe() {
     return 1
 }
 # A live PD monitor can carry USB2 on its independent pair. Never use
-# the native input entry for OTG, a camera, external outlet power or video.
-# The combined desktop has its own entry and requires the same unused HC.
+# default native input entry for OTG, a camera, port switching or video.
+# Separate grants can cover desktop or protected port power, never both.
+# A replug uses the existing owner and is checked by the replug worker.
 native_available() {
     [ "$(/usr/sbin/sysctl -n kern.nxnative_start)" = 0 ] || return 1
     case "$(/usr/sbin/sysctl -n kern.nxnative)" in

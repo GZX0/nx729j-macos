@@ -44,6 +44,7 @@ def stage(ctx, kernel, payload):
             b'nxnative_outlets\0', b'_nx_native_outlet_submit\0',
             b'nxnative\0', b'nxnative_start\0', b'_nx_native_submit\0', b'_nx_native_text\0',
             b'_nx_native_open\0', b'_nx_native_end\0', b'_nx_native_watch_ready\0',
+            b'_nx_native_drained\0', b'_nx_native_reopen\0',
             b'__ZTV18NxNativeController\0', b'__ZTV12NxNativePort\0', b'nx729j-physical-usb2\0',
             b'nxhid_keep\0', b'nxhid_watch\0', b'_nx_hid_watch_text\0', b'_nx_hid_watch_submit\0',
             b'_nx_hid_watch_begin\0', b'_nx_hid_watch_live\0', b'_nx_hid_watch_end\0', b'_nx_hid_watch_report\0',

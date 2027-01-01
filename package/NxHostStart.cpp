@@ -38,6 +38,8 @@ extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
 extern "C" bool nx_native_watch_ready(unsigned,unsigned,unsigned);
 extern "C" nx_usb::xhci::native::Service *nx_native_open(unsigned);
 extern "C" void nx_native_end(unsigned);
+extern "C" bool nx_native_drained(unsigned);
+extern "C" nx_usb::xhci::native::Service *nx_native_reopen(unsigned,unsigned);
 extern "C" bool nx_hid_replug_arm(unsigned,unsigned,unsigned,unsigned,bool,bool);
 extern "C" int nx_hid_watch_live(unsigned);
 extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
@@ -139,7 +141,7 @@ struct ReplugProof {
 struct ReplugRecord {
     Machine *owner=nullptr;
     unsigned base=0,original=0,mode=0,gen=0,pair=0,count=0;
-    bool changed=false,busy=false,start=false,checked=false;
+    bool changed=false,busy=false,start=false,checked=false,native=false;
     const char *stage=nullptr;
     xhci::replug::Result reset{};
     ReplugProof proof{};
@@ -1155,9 +1157,11 @@ public:
             if (!systemInput && !probe.onDesktop(service)) return Stopped;
         }
         if (systemInput) {
-            if (!hidTrial || sourcePort || super || (outlets && auxOnly) || resuming ||
+            if (!hidTrial || sourcePort || super || (outlets && auxOnly) ||
+                (resuming && (auxOnly || outlets || !replug.native || !replug.start ||
+                    !replug.busy || replug.gen!=gen || replug.pair!=pair || replug.owner!=this)) ||
                 (auxOnly && (!duplex || !auxDrive || !desktop || !client))) return Stopped;
-            auto *native=nx_native_open(gen);
+            auto *native=resuming?nx_native_reopen(replug.base,gen):nx_native_open(gen);
             if (!native || !(duplex ? probe.onNativeDesktop(*native,service) :
                 outlets ? probe.onNativeOutlets(*native) : probe.onNative(*native))) {
                 if (native) nx_native_end(gen);
@@ -1400,7 +1404,7 @@ public:
             auditing=0;
         } else {
             history=s.report;
-            if (!s.systemInput) s.offerResume(done);
+            s.offerResume(done);
         }
         if (unsafe) {
             history=s.report;
@@ -1420,16 +1424,20 @@ static int nxReplugQueue(unsigned gen,bool start) {
     using namespace nx_usb::powered;
     if (gen<3 || gen>=0x80000000 || !nx_online::allowed()) return -EINVAL;
     if (!take()) return -EBUSY;
-    const auto mode=replug.mode;
+    const auto mode=replug.mode, base=replug.base;
+    const bool native=replug.native;
     const bool offered=replug.owner!=nullptr && !replug.busy;
     drop();
     if (!offered) return -EALREADY;
+    // No IOKit or staged-link call with the host snapshot lock held.
+    if (native && !nx_native_drained(base)) return -EAGAIN;
     const auto token=mode==nx_hid_watch::Screen ? nx_screen_hid_input(gen) :
         mode==nx_hid_watch::Quiet ? nx_dpair_input(gen) : nx_hid_input(gen);
     if (!token || token==UINT32_MAX) return -EAGAIN;
     if (!take()) return -EBUSY;
     const auto old=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
-    if (!replug.owner || mode!=replug.mode || replug.busy || pcBusy || auditing ||
+    if (!replug.owner || mode!=replug.mode || native!=replug.native || base!=replug.base ||
+        replug.busy || pcBusy || auditing ||
         busBusy || desktopBusy || displayBusy || replug.count==UINT32_MAX ||
         old!=unsigned(replug.changed?Stopped:Enumerated) || requested!=replug.base ||
         history.generation!=replug.base || history.pair!=replug.original ||
@@ -1465,12 +1473,13 @@ extern "C" int nx_replug_text(char *out,size_t n) {
     if (!take()) return snprintf(out,n,"replug=busy");
     const auto r=replug;
     drop();
+    const bool ready=r.owner && !r.busy && (!r.native || nx_native_drained(r.base));
     return snprintf(out,n,
         "replug=%s base=%u original=%u mode=%u changed=%u gen=%u input=%u count=%u "
-        "stage=%u offset=%04x attempts=%u polls=%u eligible=%u",
+        "stage=%u offset=%04x attempts=%u polls=%u eligible=%u native=%u",
         r.stage?r.stage:"none",r.base,r.original,r.mode,unsigned(r.changed),r.gen,r.pair,r.count,
         unsigned(r.reset.stage),r.reset.offset,r.reset.attempts,r.reset.polls,
-        unsigned(r.owner && !r.busy));
+        unsigned(ready),unsigned(r.native));
 }
 static int nxPcQueue(unsigned gen,unsigned mode) {
     using namespace nx_usb::powered;

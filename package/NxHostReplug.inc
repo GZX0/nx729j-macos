@@ -22,6 +22,7 @@
         replug.base=gen;
         replug.mode=resumeMode();
         replug.changed=detached;
+        replug.native=systemInput;
         replug.stage=detached?"disconnected":"parked";
     }
     // No register in the xHC window is touched until the powered host,
@@ -58,12 +59,14 @@
         return issued;
     }
     bool resumeTicket(const ReplugRecord &prior,bool install) {
-        return resumeCore() && nx_hid_replug_arm(prior.base,prior.mode,gen,pair,prior.changed,install);
+        return prior.native==systemInput && (!systemInput || nx_native_drained(prior.base)) &&
+            resumeCore() && nx_hid_replug_arm(prior.base,prior.mode,gen,pair,prior.changed,install);
     }
     bool prepareResume(const ReplugRecord &prior,ReplugProof &frame,xhci::replug::Result &result) {
         // The prior worker has ended. Its RAM, stream, controller and
         // mappings survive, never its policy, witness or clock deadline.
-        if (this!=prior.owner || !owner || !host || !mapped || !hidTrial || auxOnly ||
+        if (this!=prior.owner || !owner || !host || !mapped || !hidTrial || auxOnly || outlets ||
+            prior.native!=systemInput || (systemInput && (sourcePort || !nx_native_drained(prior.base))) ||
             !prior.base || !domain.ready() || domain.config().generation!=prior.base ||
             prior.gen<=prior.base || prior.pair<=prior.original || resumeMode()!=prior.mode) return false;
         resuming=true;
