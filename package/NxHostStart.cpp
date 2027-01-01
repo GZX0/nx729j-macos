@@ -71,6 +71,8 @@ struct Summary {
     unsigned keyboardReports, mouseReports;
     xhci::InputTrace trace;
     unsigned elapsed, directKbps, companionMbps;
+    bool marker;
+    xhci::ssread::Trace read;
     bool hid, unresolved, observed, checked, dedicated;
     nx_display_usb::Link link;
     bool super, qualified;
@@ -237,7 +239,7 @@ class Machine final : public nx_dpu::Memory {
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
-    const bool busCheck,busPark;
+    const bool busCheck,busPark,marker;
     bool computer=false,pcLaunch=false;
     bool resuming=false,resetting=false;
     nx_eusb2::Tune resumeTune{};
@@ -724,7 +726,7 @@ public:
         return now>=hostSince && now-hostSince<800 && now>=since && now-since<1500;
     }
     Machine(unsigned generation,unsigned inputGen,bool passive,bool source,unsigned prior,bool hid,unsigned display,
-            bool allowOutlets=false,bool coldStart=false)
+            bool allowOutlets=false,bool coldStart=false,bool readMarker=false)
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
@@ -732,7 +734,7 @@ public:
          training(display==6 || display==7 || display==10 || display==12 || display==14),
          chart(display==7 || display==10 || display==12 || display==14),scan(display>=9 && display<=14),
          desktop(display>=11 && display<=14),duplex(display==13 || display==14),
-         outlets(allowOutlets),busCheck(display==15 || display==32),busPark(display==32),previous(prior) {}
+         outlets(allowOutlets),busCheck(display==15 || display==32),busPark(display==32),marker(readMarker),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. Neither standalone display pass maps writable USB registers.
@@ -1027,6 +1029,8 @@ public:
         report.generation=gen;
         report.super=super;
         report.cold=cold;
+        report.marker=marker;
+        if (marker && (!super || auditOnly || hidTrial || screen || sourcePort || computer || outlets)) return false;
         report.hid=hidTrial;
         report.pair=pair;
         if (sourcePort) report.otg="unknown";
@@ -1148,11 +1152,13 @@ public:
         }
         if (outlets) probe.externalOutlets();
         hostSince=nowMs();
-        const auto r=super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
+        const auto r=marker ? probe.readMarker() :
+            super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
             dataOnly ? probe.runDataHid(*this) : assigned ? probe.runScreenHid(*this) :
             hidTrial ? probe.runHid(*this,sourcePort) : probe.run();
         if (hidTrial) sink.revoke(gen);
         report.trace=r.trace;
+        report.read=r.media;
         report.elapsed=unsigned(nowMs()-hostSince);
         report.inputs=r.inputs;
         report.keyboardReports=r.keyboardReports;
@@ -1172,7 +1178,12 @@ public:
             report.config=r.directConfig;
             return Enumerated;
         }
-        if (r.result!=xhci::Result::Hub || !r.config.number) return Stopped;
+        if (marker) {
+            report.step="marker";
+            if (r.result!=xhci::Result::Marker || !r.media.done() || !r.config.selfPowered ||
+                !r.config.number || r.inputs || r.companionMbps || r.trace.issued ||
+                temperature()!=nx_hid_watch::Ok) return Stopped;
+        } else if (r.result!=xhci::Result::Hub || !r.config.number) return Stopped;
         if (duplex && (!service.finished || !watching || !cancelled || r.inputs>8 || r.inputError ||
             !r.config.selfPowered || session!=nx_desk::Stopped || auxReport.dirty ||
             auxReport.stage!=nx_dp_aux::Report::Complete || !auxReport.restored ||
@@ -1539,9 +1550,11 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
+    const bool marker=display==33 || display==34;
+    if (marker && (audit || hid || gen<4 || gen>=0x80000000u)) return -EINVAL;
     const bool outlets=display&16;
-    const bool cold=display==8;
-    if (cold) display=3;
+    const bool cold=display==8 || display==34;
+    if (cold || marker) display=3;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
     const bool busCheck=display==15 || display==32,busPark=display==32;
@@ -1599,6 +1612,10 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         gen<=retiredPort || token<=retiredInput) {
         drop();
         return prior==Running || prior==Queued ? -EBUSY:-EALREADY;
+    }
+    if (marker && (auditHistory.display || auditHistory.otg || word!=auditHistory.status ||
+        auditHistory.writes || auditHistory.attemptedDma || gen-1!=auditHistory.generation)) {
+        drop(); return -EAGAIN;
     }
     if (super && !audit && (!auditHistory.qualified || cold!=auditHistory.cold || requested || !token ||
         token-1!=auditHistory.pair || !pipe.follows(auditHistory.ss,pipeAt))) {
@@ -1660,7 +1677,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
-    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold),&thread)!=KERN_SUCCESS) {
+    if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold,marker),&thread)!=KERN_SUCCESS) {
         requested=old;
         auditing=displayBusy=desktopBusy=busBusy=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
@@ -1717,6 +1734,8 @@ extern "C" int nx_dpair_submit(unsigned gen) { return nxHostQueue(gen,false,true
 extern "C" int nx_screen_audit_submit(unsigned gen) { return nxHostQueue(gen,true,false,1); }
 extern "C" int nx_screen_check_submit(unsigned gen) { return nxHostQueue(gen,true,true,1); }
 extern "C" int nx_screen_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true,1); }
+extern "C" int nx_ss_read_submit(unsigned gen) {return nxHostQueue(gen,false,false,33);}
+extern "C" int nx_ss_cold_read_submit(unsigned gen) {return nxHostQueue(gen,false,false,34);}
 extern "C" int nx_ss_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,3);}
 extern "C" int nx_ss_submit(unsigned gen) {return nxHostQueue(gen,false,false,3);}
 extern "C" int nx_ss_hid_submit(unsigned gen) {return nxHostQueue(gen,false,true,3);}
@@ -1929,6 +1948,20 @@ extern "C" int nx_host_text(char *out,size_t n) {
         const int paired=snprintf(out+at,n-size_t(at)," ss_mbps=%u",r.companionMbps);
         if (paired<0) return paired;
         at+=paired;
+    }
+    if (r.marker && size_t(at)<n) {
+        const auto &m=r.read;
+        const auto &t=m.scsi;
+        const auto &p=t.proof;
+        const auto verified=s==Enumerated && m.done() && r.halted && !r.unresolved &&
+                            (!r.cold || r.isolated);
+        const int detail=snprintf(out+at,n-size_t(at),
+            " media=%u port=%u downstream=%u cc=%u bot=%u tags=%u replies=%u "
+            "file=%u reads=%u matched=%u verified=%u unresolved=%u",
+            unsigned(m.stage),m.port,m.mbps,m.code,unsigned(t.stage),t.commands,t.answers,
+            unsigned(p.stage),p.transfers,p.matched,unsigned(verified),unsigned(r.unresolved));
+        if (detail<0) return detail;
+        at+=detail;
     }
     if (!r.cold || size_t(at)>=n) return at;
     const int wrote=snprintf(out+at,n-size_t(at)," cold=1 qmp=%u isolated=%u",r.qmpResult,unsigned(r.isolated));

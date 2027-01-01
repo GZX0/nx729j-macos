@@ -478,6 +478,7 @@ namespace worker_xhc {
 using namespace nx_usb::xhci;
 #include "xhc.inc"
 }
+#include "nx729j_media_wire.h"
 static worker_xhc::Bus *controller;
 static bool raiseHpd;
 static void xhcWrite(uint64_t pa,uint32_t v) {
@@ -505,7 +506,8 @@ static void xhcWrite(uint64_t pa,uint32_t v) {
     }
     controller->barriers=fences;
     controller->elapsed=elapsed;
-    assert(controller->store32(unsigned(pa-bases[9]),v));
+    if (mediaWire) mediaWire->write(unsigned(pa-bases[9]),v);
+    else assert(controller->store32(unsigned(pa-bases[9]),v));
     memcpy(regions[9],controller->regs,sizeof controller->regs);
     // The link changes after the final descriptor, before revalidation.
     if (raiseHpd && controller->bells==7) hpd=true;
@@ -787,6 +789,9 @@ static void superSpeed(const char *mode) {
     passive=true;
     const bool reverse=strstr(mode,"-reverse");
     const bool paired=strstr(mode,"-hid-other");
+    const bool disk=strstr(mode,"-read");
+    assert(nx_ss_read_submit(3)==-EINVAL && nx_ss_cold_read_submit(0)==-EINVAL);
+    assert(nx_ss_read_submit(4)<0 && nx_ss_cold_read_submit(4)<0 && !pending);
     const bool badPrefix=!strcmp(mode,"ss-bos-prefix"), missingRate=!strcmp(mode,"ss-bos-rate");
     const bool shortRead=!strcmp(mode,"ss-bos-short"), bosChanged=!strcmp(mode,"ss-bos-change");
     const bool gen2=strstr(mode,"-10") || missingRate || shortRead;
@@ -889,7 +894,15 @@ static void superSpeed(const char *mode) {
     }
     unsigned saved[0x4000/4]; memcpy(saved,regions[13],sizeof saved);
     worker_xhc::Bus bus(badConfig?worker_xhc::changedConfig:wrongSpeed?worker_xhc::wrongSpeed:worker_xhc::ok,
-                        gen2||capped?5:4);
+                        gen2||capped?5:4,false,strstr(mode,"-ctx32")?32:64,
+                        strstr(mode,"-pads")?18:2);
+    MediaWire drive(bus,mode);
+    if (disk) {
+        bus.mediaSlots=true;
+        mediaWire=&drive;
+        assert((coldFixture?nx_ss_read_submit:nx_ss_cold_read_submit)(generation)==-EAGAIN && !pending);
+        ++pairId;assert((coldFixture?nx_ss_cold_read_submit:nx_ss_read_submit)(generation)==-EAGAIN && !pending);--pairId;
+    }
     bus.addressedBos=true;
     if (paired) {bus.pairedSlots=true;bus.fault=worker_xhc::notHub;}
     if (badPrefix) bus.fault=worker_xhc::bosPrefix;
@@ -899,10 +912,44 @@ static void superSpeed(const char *mode) {
     controller=&bus; losePipe=loss;
     memcpy(regions[9],bus.regs,sizeof bus.regs);
     passive=false; reenter=true;
-    const auto submit=coldFixture?(paired?nx_ss_cold_hid_submit:nx_ss_cold_submit):
+    const auto submit=disk?(coldFixture?nx_ss_cold_read_submit:nx_ss_read_submit):
+                                 coldFixture?(paired?nx_ss_cold_hid_submit:nx_ss_cold_submit):
                                   (paired?nx_ss_hid_submit:nx_ss_submit);
     assert(!submit(generation) && pending);
     run(); controller=nullptr;
+    if (disk) {
+        mediaWire=nullptr;
+        assert(!pending && M::writes==16 && !M::frees && !bus.running && !bus.resets);
+        assert(reports("pinned=1") && !revoked && !attachedHid);
+        assert(nx_host_rearm(generation)==-EALREADY && nx_ss_read_submit(generation)<0);
+        if (drive.is("-pads")) {assert(!bus.bells && reports("host=stopped"));return;}
+        assert(reports("halted=1"));
+        if (coldFixture) assert(reports("isolated=1") && word(0xa6f8808)==13 && !word(0x88e9c44));
+        for (unsigned i=0x1b000;i<0x20000;++i) assert(!data[i]);
+        if (!strstr(mode,"-ok")) {
+            if (!reports("verified=0") || reports("host=hub")) fprintf(stderr,"%s %s\n",mode,line);
+            assert(!reports("host=hub") && reports("verified=0"));
+            if (drive.is("-tag") || drive.is("-short") || drive.is("-residue") ||
+                drive.is("-line") || drive.is("-previous") || drive.is("-pipe") ||
+                drive.is("-timeout") || drive.is("-hot")) assert(drive.drive.tag==6);
+            if (drive.is("-badfile") || drive.is("-stale")) assert(drive.disables==2 && reports("unresolved=0"));
+            if (drive.is("-disc") || drive.is("-uasp") || drive.is("-budget") || drive.is("-stream") ||
+                drive.is("-unsafe")) assert(!drive.drive.tag);
+            if (drive.is("-disc") || drive.is("-uasp") || drive.is("-stream") ||
+                drive.is("-maxep") || drive.is("-childbos") || drive.is("-budget"))
+                assert(drive.disables==2 && !drive.hub && !drive.config && !drive.drive.tag &&
+                       reports("unresolved=0"));
+            return;
+        }
+        if (!reports("verified=1")) fprintf(stderr,"%s %s\n",mode,line);
+        assert(reports("host=hub") && reports("step=marker") && reports("xhc=26 result=23") &&
+               reports("matched=65536 verified=1 unresolved=0") && reports("media=10 port=3"));
+        assert(reports(gen2?"mbps=10000 config=3":"mbps=5000 config=3") &&
+               reports(drive.child==5?"downstream=10000":"downstream=5000") &&
+               drive.drive.disk.payload==128 && drive.resets==1 && drive.disables==2 &&
+               !drive.config && !drive.hub && drive.events>80 && bus.event==bus.bells+2);
+        return;
+    }
     if (coldFixture) {
         assert(!pending && M::writes==16 && !M::frees && mapped-closed==15 && !bus.running);
         assert(nx_host_rearm(generation)==-EALREADY);

@@ -30,7 +30,7 @@ class Manifest(unittest.TestCase):
                          and isinstance(v.value, str) and re.fullmatch(r"Nx\w+\.(?:c|cpp|h|inc)", v.value))
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
-        self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxHubConfig.h", "NxHostStart.cpp",
+        self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxMediaCheck.h", "NxBulkOnly.h", "NxSuperRead.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
                          "NxAcmLive.h", "NxAcmPeripheral.h",
@@ -71,6 +71,7 @@ class Manifest(unittest.TestCase):
                        "_nx_external_prepare", "_nx_external_signal",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",
                        "nxss_hid", "_nx_ss_hid_submit", "_nx_ss_hid_input", "nxss_check", "nxss_start", "_nx_ss_check_submit", "_nx_ss_submit", "_nx_ss_input",
+                       "nxss_read", "_nx_ss_read_submit", "nxss_cold_read", "_nx_ss_cold_read_submit",
                        "nxss_cold_check", "nxss_cold", "nxss_cold_hid",
                        "_nx_ss_cold_check_submit", "_nx_ss_cold_submit", "_nx_ss_cold_hid_submit",
                        "nxdpair_check", "nxdpair_start", "_nx_dpair_input", "_nx_dpair_submit", "_nx_dpair_check_submit",

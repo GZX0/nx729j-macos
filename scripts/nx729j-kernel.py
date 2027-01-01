@@ -53,6 +53,7 @@ def stage(ctx, kernel, payload):
             b'nxhost_audit_start\0', b'nxhost_audit\0', b'_nx_host_audit_submit\0',
             b'_nx_host_audit_input\0', b'_nx_host_audit_text\0',
             b'nxss_hid\0', b'_nx_ss_hid_submit\0', b'_nx_ss_hid_input\0', b'nxss_check\0', b'nxss_start\0', b'_nx_ss_check_submit\0', b'_nx_ss_submit\0', b'_nx_ss_input\0',
+            b'nxss_read\0', b'_nx_ss_read_submit\0', b'nxss_cold_read\0', b'_nx_ss_cold_read_submit\0',
             b'nxss_cold_check\0', b'nxss_cold\0', b'nxss_cold_hid\0',
             b'_nx_ss_cold_check_submit\0', b'_nx_ss_cold_submit\0', b'_nx_ss_cold_hid_submit\0',
             b'nxaux_check\0', b'nxaux_probe\0', b'nxaux\0', b'_nx_aux_input\0',

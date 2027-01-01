@@ -1069,6 +1069,8 @@ extern int nx_park_text(char *, size_t) __attribute__((weak_import));
 extern int nx_desk_stop_submit(unsigned) __attribute__((weak_import));
 extern int nx_desk_text(char *, size_t) __attribute__((weak_import));
 extern int nx_scan_text(char *, size_t) __attribute__((weak_import));
+extern int nx_ss_read_submit(unsigned) __attribute__((weak_import));
+extern int nx_ss_cold_read_submit(unsigned) __attribute__((weak_import));
 extern int nx_ss_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_ss_submit(unsigned) __attribute__((weak_import));
 extern int nx_ss_hid_submit(unsigned) __attribute__((weak_import));

@@ -44,7 +44,7 @@ struct Bus : WireIo {
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
     unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
     bool cable=true, running=false, active=false, usb3;
-    bool addressedBos=false,afterSuper=false,pairedSlots=false;
+    bool addressedBos=false,afterSuper=false,pairedSlots=false,mediaSlots=false;
     Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2, unsigned ticket=1)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
         grant.generation=ticket;
@@ -109,7 +109,7 @@ struct Bus : WireIo {
         mem.trb(e,a,b,c,d);
     }
     void checkLayout() {
-        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==(pairedSlots?5u:1u));
+        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==(pairedSlots?5u:mediaSlots?2u:1u));
         assert(reg(op+0x18)==0x90003001 && !reg(op+0x1c));
         assert(reg(ir+8)==1 && reg(ir+16)==0x90000900 && reg(ir+24)==0x90004000);
         assert(!reg(ir) && !reg(ir+20) && !reg(ir+28));

@@ -799,7 +799,15 @@ static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_AR
   if (req->newptr && req->newlen!=sizeof value) return EINVAL;
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
-  if (value<2 || (unsigned)arg2>5u) return EINVAL;
+  if (value<2 || (unsigned)arg2>7u) return EINVAL;
+  if (arg2==6 || arg2==7) {
+    if (value<4) return EINVAL;
+    if (!nx_host_text || !nx_host_audit_text) return ENOTSUP;
+    if (arg2==7 ? (!nx_ss_cold_read_submit || !nx_ss_cold_check_submit) :
+                 (!nx_ss_read_submit || !nx_ss_check_submit)) return ENOTSUP;
+    const int rc=arg2==7 ? nx_ss_cold_read_submit((unsigned)value) : nx_ss_read_submit((unsigned)value);
+    return rc<0 ? -rc : rc;
+  }
   if (arg2>=3) {
     if (!nx_ss_cold_check_submit || !nx_ss_cold_submit || !nx_host_audit_text ||
         !nx_host_text || (arg2==5 && (!nx_ss_cold_hid_submit || !nx_hid_diag_text))) return ENOTSUP;
@@ -814,6 +822,20 @@ static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_AR
                arg2==0 ? nx_ss_check_submit((unsigned)value) : nx_ss_submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+static int nx_ss_read_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,6,req);
+}
+static int nx_ss_cold_read_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_ss_request(oidp,arg1,7,req);
+}
+static const char d_nx_ss_read[] BDE_DC = "NX729J read a fixed marker through one powered SuperSpeed hub";
+static const char d_nx_ss_cold_read[] BDE_DC = "NX729J cold USB PHY and one SuperSpeed marker read";
+SYSCTL_PROC(_kern, OID_AUTO, nxss_read, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 6,
+            nx_ss_read_action, "I", d_nx_ss_read);
+SYSCTL_PROC(_kern, OID_AUTO, nxss_cold_read, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 7,
+            nx_ss_cold_read_action, "I", d_nx_ss_cold_read);
 static int nx_ss_check_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg2)
   return nx_ss_request(oidp,arg1,0,req);

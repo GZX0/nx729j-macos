@@ -6,6 +6,7 @@
 // This object is intentionally independent of the gadget and AppleUSBXHCI.
 #pragma once
 #include "NxXhci.h"
+#include "NxSuperRead.h"
 #include "NxHostPath.h"
 #include "NxPipe.h"
 #include "NxHidTransfer.h"
@@ -19,12 +20,12 @@ template<class Platform, class Mapper, class Mapping=dma::Stream<Mapper>> class 
 enum class Result {
     Refused, Geometry, Busy, Access, Changed, Timeout, Controller, Port, Overcurrent,
     Speed, Completion, Unexpected, Address, Descriptor, OtherDevice, Hub, Retain,
-    Power, Configuration, Class, PortChanged, Capability, DirectInput
+    Power, Configuration, Class, PortChanged, Capability, DirectInput, Marker
 };
 enum class Step { Lease, Capabilities, Stopped, Setup, Start, Port, Test, Enable, Address, Read,
                   ConfigHeader, ConfigBody, Disable, Budget, Configure, Select, HubHeader,
                   HubBody, HubStatus, PortStatus, Release, Deconfigure, BosHeader, BosBody,
-                  HubContext, Input };
+                  HubContext, Input, Storage };
 // Opt-in only. check() is a live platform grant, never inferred from VID/PID,
 // a USB descriptor, a PD contract or a read of VBUS. It must also cover the
 // possibility that a hub switches on its sockets automatically on configuration.
@@ -57,6 +58,7 @@ struct Report {
     unsigned inputs=0, inputError=0;
     unsigned keyboardReports=0, mouseReports=0;
     InputTrace trace{};
+    ssread::Trace media{};
 };
 
 // owned(window,plan) checks the SAME controller, SID, ASID, active SMMU
@@ -87,6 +89,7 @@ class Probe {
     HubGrant grant{};
     unsigned cursor=Area::setup(3), requestedMa=0;
     bool granted=false;
+    bool storage=false;
     void *inputOwner=nullptr;
     bool (*inputRun)(Probe &,void *,HubConfig,uint32_t)=nullptr;
     // Only BoardHost may supply a separate, live D+/D- grant. No fallback
@@ -186,7 +189,7 @@ class Probe {
         if (!live()) return false;
         mem.init(caps);
         io.fence();
-        const unsigned slots=inputRun?5:1;
+        const unsigned slots=inputRun?5:storage?2:1;
         if (!stopped() || !set(op+0x38,slots) || !same(op+0x38,slots) ||
             !pair(op+0x30,iova(dcbaa)) || !commandRing() ||
             !set(ir+8,1) || !same(ir+8,1) || !pair(ir+16,iova(erst)) ||
@@ -254,7 +257,7 @@ class Probe {
         return fail(Result::Timeout);
     }
 
-    bool waitEvent(unsigned trb, unsigned slot, bool transfer) {
+    bool waitEvent(unsigned trb, unsigned slot, bool transfer, unsigned target=1) {
         unsigned changes=0;
         for (unsigned poll=0;poll<5000;++poll) {
             uint32_t s=0;
@@ -269,6 +272,7 @@ class Probe {
             const uint32_t a=mem.get(off), b=mem.get(off+4), c=mem.get(off+8), d=mem.get(off+12);
             const unsigned type=(d>>10)&63;
             if (inputRun) r.trace.code=c>>24;
+            if (storage) r.media.code=c>>24;
             if (!(d&1) || (c>>24)!=1) return fail(Result::Completion);
             if (type==34) {
                 const unsigned id=a>>24;
@@ -282,7 +286,7 @@ class Probe {
                 }
             } else {
                 if (type!=(transfer?32u:33u) || b || a!=iova(trb) || (d>>24)!=slot ||
-                    (c&0xffffff) || (transfer && (((d>>16)&31)!=1 || (d&4))))
+                    (c&0xffffff) || (transfer && (((d>>16)&31)!=target || (d&4))))
                     return fail(Result::Unexpected);
             }
             ++next;
@@ -294,14 +298,14 @@ class Probe {
         }
         return fail(Result::Timeout);
     }
-    bool submit(unsigned offset, bool transfer, unsigned slot, unsigned tail=32) {
+    bool submit(unsigned offset, bool transfer, unsigned slot, unsigned tail=32, unsigned target=1) {
         uint32_t s=0;
         if (!health() || !port(s)) return false;
         io.fence();
         mem.p[offset+12]|=1;
         io.fence();
-        if (!set(caps.door+(transfer?4:0),transfer?1:0)) return false;
-        return waitEvent(offset+(transfer?tail:0),slot,transfer);
+        if (!set(caps.door+(transfer?4*slot:0),transfer?target:0)) return false;
+        return waitEvent(offset+(transfer?tail:0),slot,transfer,target);
     }
     bool command(Step step, unsigned type, unsigned slot, unsigned arg=0, unsigned extra=0) {
         r.step=step;
@@ -364,7 +368,8 @@ class Probe {
         const unsigned n=HubBos::size(head);
         if (!n) return fail(Result::Capability);
         const bool complete=query(Step::BosBody,Query::Bos,0,n,body);
-        const bool ok=complete && HubBos::parse(head,body,n,speed);
+        const bool ok=complete && HubBos::parse(head,body,n,speed) &&
+            (!storage || r.media.rates.collect(body,n));
         // Erase opaque capabilities after the completed transfer. Do not
         // touch a DMA buffer after loss of its lease or a failed transfer.
         volatile uint8_t *bytes=body;
@@ -668,6 +673,42 @@ class Probe {
         r.result=Result::Hub;
         return true;
     }
+    struct MediaBus {
+        Probe &p;
+        bool live() {
+            uint32_t s=0;
+            return p.storage && p.pipeGrant && p.root==p.caps.usb3 &&
+                p.health() && p.port(s) && !(s&0x80fe0000u);
+        }
+        void fence() {p.io.fence();}
+        bool wait(unsigned ms) {
+            for (;ms;--ms) if (!p.delay(1000)) return false;
+            return live();
+        }
+        bool ring(unsigned off,unsigned id,unsigned target,unsigned tail) {
+            if (!live() || !id || id>2 || target>31 || (target>1 && id!=2) ||
+                (off&15) || tail>32 || off>=dma::kBytes-48) return false;
+            return p.submit(off,target!=0,id,tail,target);
+        }
+    };
+    bool marker(const HubConfig &config,uint32_t id) {
+        r.step=Step::Storage;
+        if (!storage || !pipeGrant || link!=Link::Usb3 || root!=caps.usb3 || inputRun ||
+            highSpeed || switches || desktop || grant.check || requestedMa || granted ||
+            !id || !(id&65535) || (id&65535)==65535 || !config.selfPowered ||
+            cmd!=3 || cursor!=Area::setup(5)) return fail(Result::Power);
+        MediaBus bus{*this};
+        ssread::Transport transfer(bus,mem,caps,root,speed,r.media,config,r.details);
+        const bool pass=transfer.run();
+        r.configurationUnresolved=transfer.unresolved();
+        if (!pass || r.configurationUnresolved || !r.media.done()) {
+            if (r.result==Result::Geometry) return fail(Result::Configuration);
+            return false;
+        }
+        r.config=config;
+        r.result=Result::Marker;
+        return true;
+    }
     bool inspect() {
         // The live stream grant must cover this exact Wire S1 layout, not
         // merely a matching SID or the presence of plausible tables.
@@ -693,6 +734,11 @@ class Probe {
         root=link==Link::Usb3?caps.usb3:caps.usb2;
         if (!root || (inputRun && link==Link::Usb3 && (!pipeGrant || !caps.usb2 ||
             switches || (!inheritedPipe && route.mode!=nx_qmp::Mode::Usb3)))) return false;
+        if (storage) {
+            uint32_t slots=0;
+            if (!pipeGrant || link!=Link::Usb3 || inputRun || highSpeed || switches ||
+                caps.pads>17 || !get(4,slots) || (slots&255)<2) return fail(Result::Geometry);
+        }
         if (inputRun) {
             uint32_t slots=0;
             if (caps.pads>17 || !get(4,slots) || (slots&255)<5) return fail(Result::Geometry);
@@ -723,6 +769,7 @@ class Probe {
         if (hub) {
             if (!readHubConfig(protocol,config)) return false;
             if (pipeGrant && !checkBos()) return false;
+            if (storage) return marker(config,identity);
             if (inputRun && pipeGrant) return companion(config);
             if (inputRun) {
                 if (!inputRun(*this,inputOwner,config,identity)) return false;
@@ -780,6 +827,13 @@ public:
         const bool done=inspect();
         if (r.touched) {
             r.halted=stop();
+            if (storage && r.halted && owned()) {
+                // Only the parked, still-owned mapping may be cleared,
+                // including when media validation failed after a read.
+                io.fence();
+                for (unsigned i=ssread::cbw;i<dma::kBytes;++i) mem.p[i]=0;
+                io.fence();
+            }
             if (!r.halted) r.result=Result::Retain;
             else if (done && live()) {
                 if (r.result==Result::DirectInput) r.directKbps=speed==hid::Low?1500:12000;
@@ -1024,6 +1078,17 @@ public:
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
         return execute([](Probe<BoardHost> &probe){return probe.run();});
+    }
+    // Explicit, bounded marker verification on a pure USB3 PD fixture.
+    // The ordinary descriptor, companion and desktop paths never opt in.
+    [[nodiscard]] Report readMarker() {
+        if (used || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe ||
+            pulse || desktop || switches || sourceInput || dataInput || screenInput) return {};
+        return execute([&](Probe<BoardHost> &probe){
+            if (!probe.pipeGrant || !pairedRoute()) return Report{};
+            probe.storage=true;
+            return probe.run();
+        });
     }
     template<class Owner> [[nodiscard]] Report runCompanionHid(Owner &owner,Pulse check=nullptr) {
         if (used || kind!=Link::Usb3 || wiring!=Wiring::InheritedPipe ||

@@ -77,7 +77,7 @@ class HostStart(unittest.TestCase):
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
             if QMP.exists():
-                for mode in ("ss-cold-5", "ss-cold-10-xo-reverse", "ss-cold-mux-10", "ss-cold-mux-reverse",
+                for mode in ("ss-cold-read-ok", "ss-cold-read-ok-10-mux-reverse", "ss-cold-5", "ss-cold-10-xo-reverse", "ss-cold-mux-10", "ss-cold-mux-reverse",
                              "ss-cold-deny", "ss-cold-change", "ss-cold-xo-timeout", "ss-cold-hid-other",
                              "ss-cold-xo-clockfail", "ss-cold-veto", "ss-cold-takeover", "ss-cold-drop",
                              "ss-cold-brownout", "ss-cold-gatefault-xo", "ss-cold-all-writes"):
@@ -103,6 +103,16 @@ class HostStart(unittest.TestCase):
                          "dpair", "dpair-pd", "dpair-event", "dpair-old", "dpair-flip", "dpair-after",
                          "pin-c", "pin-c-old", "pin-c-flip", "pin-c-hpd", "pin-c-after", "pin-c-event", "pin-c-pd",
                          "pin-d", "pin-d-changed", "pin-d-utmi", "pin-d-utmi-xo",
+                         "ss-read-ok", "ss-read-ok-10", "ss-read-ok-10-slow", "ss-read-ok-10-reverse",
+                         "ss-read-ok-ctx32", "ss-read-ok-fatter", "ss-read-ok-10-max", "ss-read-ok-wait",
+                         "ss-read-pads", "ss-read-addr", "ss-read-wrongctx", "ss-read-wrongslot",
+                         "ss-read-supply", "ss-read-unsafe", "ss-read-compound", "ss-read-empty", "ss-read-two",
+                         "ss-read-power", "ss-read-voltage", "ss-read-hang", "ss-read-repeat",
+                         "ss-read-10-asym", "ss-read-10-sid", "ss-read-10-x2", "ss-read-disc", "ss-read-uasp",
+                         "ss-read-budget", "ss-read-stream", "ss-read-maxep", "ss-read-childbos", "ss-read-overcurrent",
+                         "ss-read-unplug", "ss-read-nocap", "ss-read-short", "ss-read-residue", "ss-read-pipe",
+                         "ss-read-previous", "ss-read-line", "ss-read-hot", "ss-read-tag", "ss-read-timeout",
+                         "ss-read-stale", "ss-read-badfile",
                          "ss-hid-other", "ss-refuse", "ss-5", "ss-10", "ss-reverse", "ss-drop", "ss-mismatch",
                          "ss-descriptor", "ss-speed", "ss-cap", "ss-bos-prefix", "ss-bos-rate", "ss-bos-short", "ss-bos-change",
                          "aux-chart", "aux-chart-no-frame", "aux-chart-irq", "aux-irq", "aux-irq-lost",
