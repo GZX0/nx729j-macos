@@ -13,6 +13,7 @@
 #include "NxOtgContact.h"
 #include "NxDisplayUsb.h"
 #include "NxDeskInput.h"
+#include "NxNativeHost.h"
 
 namespace nx_usb::xhci {
 enum class Wiring { Routed, UtmiOnly, InheritedPipe };
@@ -97,6 +98,7 @@ class Probe {
     bool (*highSpeed)(Bus &)=nullptr;
     int (*keepInput)(Bus &,unsigned,unsigned,unsigned)=nullptr;
     nx_dock::Service *desktop=nullptr;
+    native::Service *systemBus=nullptr;
     // No synthetic PAN for an ordinary USB-only connector. The board
     // explicitly checks warm COM, PCS, PIPE and the physical orientation.
     bool inheritedPipe=false,pipeGrant=false;
@@ -494,7 +496,7 @@ class Probe {
         // Dual-powered products can report bus power in the default state.
         // A change after configuration is never a grant to draw more.
         cfg.selfPowered=bool(supply);
-        if (switches && !cfg.selfPowered) return fail(Result::Power);
+        if ((switches || systemBus) && !cfg.selfPowered) return fail(Result::Power);
         if (!owner.permit(id,500,cfg.selfPowered) || !live()) return fail(Result::Power);
         const unsigned addr=mem.get(outCtx+12)&255;
         if (!mem.interrupt(caps,root,speed,cfg)) return fail(Result::Configuration);
@@ -535,7 +537,39 @@ class Probe {
             r.trace.code=tx.completion();
             return fail(Result::Configuration);
         }
+        if (systemBus) return pollNative(owner,bus,tx,cfg);
         return pollInput(owner,bus,tx,cfg,false);
+    }
+    template<class Owner,class Transfer>
+    bool pollNative(Owner &owner,InputBus<Owner> &bus,Transfer &tx,const HubConfig &cfg) {
+        r.step=Step::Input;
+        if (!systemBus || !systemBus->portal.available() || !keepInput ||
+            !highSpeed || directAllowed || desktop || switches || pipeGrant ||
+            link!=Link::Usb2 || !cfg.selfPowered || !bus.external || speed!=hid::High ||
+            !owner.more() || !live() || keepInput(io,0,0,0)!=1) return fail(Result::Power);
+        native::Engine<Transfer,native::Portal> engine(tx,systemBus->portal,systemBus->state);
+        bool ok=engine.begin(plan.generation,root,bus.id,cfg,r.details);
+        bool closed=false;
+        while (ok && owner.more()) {
+            ok=engine.poll(owner.nowMs());
+            if (r.inputs<engine.count()) r.inputs=engine.count();
+            if (!ok) break;
+            const auto decision=keepInput(io,engine.count(),engine.keyboardReports(),engine.mouseReports());
+            if (decision==2) {closed=true;break;}
+            if (decision!=1 || !delay(4000)) ok=false;
+        }
+        engine.stop();
+        const auto &snapshot=engine.snapshot();
+        r.trace.powered=snapshot.powered; r.trace.connected=snapshot.connected;
+        r.trace.enabled=snapshot.enabled; r.trace.changed=snapshot.changed;
+        r.trace.code=tx.completion(); r.trace.portsc=tx.portStatus();
+        r.keyboardReports=engine.keyboardReports();
+        r.mouseReports=engine.mouseReports();
+        r.inputError=unsigned(engine.failure());
+        if (!ok || !closed || r.inputError || !tx.live(plan.generation)) return fail(Result::Changed);
+        if (!tx.finish()) {r.trace.code=tx.completion();return fail(Result::Controller);}
+        r.configurationUnresolved=false;
+        return true;
     }
     template<class Owner,class Transfer>
     bool pollInput(Owner &owner,InputBus<Owner> &bus,Transfer &tx,HubConfig cfg,bool direct) {
@@ -889,6 +923,7 @@ class BoardHost {
     bool watching=false;
     using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
     Pulse pulse=nullptr;
+    native::Service *systemBus=nullptr;
     nx_dock::Service *desktop=nullptr;
     bool switches=false;
     bool pairedRoute() const {
@@ -1065,9 +1100,16 @@ public:
     void onInput(Pulse check) {
         if (!used && wiring==Wiring::UtmiOnly && kind==Link::Usb2) pulse=check;
     }
+    bool onNative(native::Service &service) {
+        if (used || !pulse || switches || desktop || systemBus || !service.portal.available() ||
+            service.state.active || service.state.closing || wiring!=Wiring::UtmiOnly || kind!=Link::Usb2)
+            return false;
+        systemBus=&service;
+        return true;
+    }
     bool onDesktop(nx_dock::Service &service) {
         if (used || !pulse || switches || wiring!=Wiring::UtmiOnly || kind!=Link::Usb2 ||
-            desktop || !service.available()) return false;
+            desktop || systemBus || !service.available()) return false;
         desktop=&service;
         return true;
     }
@@ -1077,6 +1119,7 @@ public:
     BoardHost(const BoardHost &)=delete;
     BoardHost &operator=(const BoardHost &)=delete;
     [[nodiscard]] Report run() {
+        if (systemBus) return {};
         return execute([](Probe<BoardHost> &probe){return probe.run();});
     }
     // Explicit, bounded marker verification on a pure USB3 PD fixture.
@@ -1120,6 +1163,8 @@ private:
     template<class Check> Report execute(Check check) {
         if (used) return {};
         used=true;
+        if (systemBus && (sourceInput || desktop || switches || !pulse ||
+            kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly)) return {};
         if (desktop && (!screenInput || dataInput || sourceInput || !pulse || switches ||
             kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly)) return {};
         if ((kind!=Link::Usb2 && kind!=Link::Usb3) || !cfg.generation ||
@@ -1139,6 +1184,10 @@ private:
             probe.maxUsb3Mbps=(params&3)==1?5000:10000;
         }
         if (independent && pulse) probe.keepInput=heartbeat;
+        if (systemBus) {
+            if (!probe.keepInput || !independent) return {};
+            probe.systemBus=systemBus;
+        }
         if (desktop) {
             if (!independent || !probe.keepInput) return {};
             probe.desktop=desktop;

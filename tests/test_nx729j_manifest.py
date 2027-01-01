@@ -31,6 +31,7 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h",
                          "NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
+        self.assertTrue({"NxNativeReport.h", "NxNativePipe.h", "NxNativeHost.h", "NxHidNative.inc"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxMediaCheck.h", "NxBulkOnly.h", "NxSuperRead.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",

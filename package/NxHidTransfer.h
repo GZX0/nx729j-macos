@@ -405,7 +405,7 @@ public:
         d->n=count;
         return healthy();
     }
-    int interrupt(unsigned slot,const Endpoint &ep,uint8_t *dst,unsigned capacity) {
+    int interrupt(unsigned slot,const Endpoint &ep,uint8_t *dst,unsigned capacity,bool once=false) {
         auto *d=find(slot);
         if(!d || !dst || capacity<ep.packet || !ep.packet || ep.packet>64 || !healthy()) {fail();return -1;}
         for(unsigned n=0;n<16;++n) {
@@ -426,6 +426,10 @@ public:
                 got=p.bytes;
                 for(unsigned k=0;k<got;++k)dst[k]=mem.p[addr+k];
                 p.completed=false;
+                if (once && hostNative) {
+                    clear(addr,ep.packet);
+                    return healthy()?int(got):-1;
+                }
             }
             clear(addr,ep.packet);
             p.ptr=push(p.ring,iova(addr),0,ep.packet,(1u<<10)|36,true);

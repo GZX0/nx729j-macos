@@ -805,9 +805,11 @@ static void rejected() {
     }
 }
 #include "nx729j_hid_root.inc"
+#include "nx729j_native_board.h"
 int main() {
     IOService provider;
     nx_usb_hid_ready(&provider);
+    nativeBoard();
     dualDock();
     for (auto stride:{32u,64u}) {
         for (unsigned speed=3;speed<=5;++speed) {

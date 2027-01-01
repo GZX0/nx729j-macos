@@ -52,7 +52,7 @@ struct Model {
     unsigned bridge=0,downPorts=0,downSelected=0,downSupply=1,downFlags=0,downMa=30;
     unsigned downGood=5,downTt=24,parkedHubs=0,markedDown=0,bridgeSlot=0;
     bool shortHub=false,badChildAddress=false,badTranslator=false;
-    bool native=false,stopLate=false,noStop=false;
+    bool native=false,boardNative=false,stopLate=false,noStop=false;
     Ring statusIn{};
     unsigned statusPending=0,indications=0,acks=0;
     void nativeMode() {
@@ -280,12 +280,17 @@ struct Model {
             constexpr uint8_t cfg[]={9,2,25,0,1,1,0,0xc0,10,9,4,0,0,1,9,0,1,0,7,5,0x81,3,2,0,12};
             assert(!id && ((feature==0x100 && len==18) || (feature==0x200 && (len==9 || len==25))));
             memcpy(data+out,feature==0x100?dev:cfg,len);
+            if (boardNative && feature==0x100) mem.put(out+8,0x55010042);
+            if (boardNative && feature==0x200) {
+                data[out+5]=3;data[out+7]=0xe0;data[out+8]=50;
+            }
             return;
         }
         if (native && !below && type==0xa0 && req==6) {
             const uint8_t h[]={9,0x29,uint8_t(nports),9,0,50,0,0,255};
             assert(nports<=7 && len==9 && !id && feature==0x2900);
             memcpy(data+out,h,len);
+            if (boardNative) { data[out+3]=237;data[out+5]=5;data[out+6]=10; }
             return;
         }
         if (native && !below && !type && req==9) {
