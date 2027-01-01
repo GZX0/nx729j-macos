@@ -680,6 +680,8 @@ static void registerConnector() {
                 assert(!nx_desktop_proof(4) && !nx_desktop_begin(4,2) && !nx_desktop_begin(3,1));
                 assert(!nx_hid_watch_begin(4,1,nx_hid_watch::Desktop));
                 assert(nx_desktop_begin(4,1) && !nx_desktop_begin(4,1));
+                assert(nx_desk_stop_submit(2)==-EINVAL && nx_desk_stop_submit(3)==-EALREADY);
+                assert(nx_hid_watch_submit(0)==-EBUSY && nx_hid_watch_live(4)==1);
                 assert(!nx_desktop_proof(3) && nx_hid_watch_submit(4)==-EBUSY);
                 auto unproved=nxHidWatch;
                 assert(unproved.route(nxAltReading,nxPanView,nxPortView,tick));
@@ -687,6 +689,7 @@ static void registerConnector() {
             } else {
                 assert(!nx_hid_watch_submit(4) && !nx_desktop_begin(4,1));
                 assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::Screen:nx_hid_watch::Quiet));
+                assert(nx_desk_stop_submit(4)==-EALREADY && nx_hid_watch_live(4)==1);
                 assert(!nx_desktop_proof(4));
             }
             const auto start=tick;
@@ -751,6 +754,12 @@ static void registerConnector() {
                 }
             }
             assert(tick-start>700000);
+            if (desktop && scenario==101) {
+                assert(!nx_desk_stop_submit(4) && nx_desk_stop_submit(4)==-EALREADY && nx_hid_watch_live(4)==2);
+                nx_hid_watch_end(4,true,nx_hid_watch::Cancel);
+                assert(nxHidWatch.phase==nx_hid_watch::Closed && nxHidWatch.reason==nx_hid_watch::Cancel);
+                continue;
+            }
             nx_hid_watch_report(4,2,5,11);
             assert(nx_hid_watch_text(line,sizeof line)>0 && strstr(line,"inputs=2 kbd_reports=5 mouse_reports=11"));
             // A new PAN invalidates the session even with identical data.

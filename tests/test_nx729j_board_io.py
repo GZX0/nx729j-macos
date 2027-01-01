@@ -10,12 +10,24 @@ ROOT = Path(__file__).resolve().parents[1]
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("zig")
 QMP = Path(os.environ.get("NX729J_DWC3", ROOT / "drivers/QcomDwc3/QcomDwc3.cpp")).with_name("QcomQmpUsb3.h")
 UFS = Path(os.environ.get("NX729J_UFS_SOURCE", ROOT / "drivers/ShengUfs"))
+GOP = Path(os.environ.get("NX729J_GOP_SOURCE", ROOT / "drivers/GopFramebuffer"))
 
 
 @unittest.skipUnless(CXX, "requires a C++17 compiler")
 class BoardIO(unittest.TestCase):
     def exercise(self, name, extra=()):
         with tempfile.TemporaryDirectory() as folder:
+            if name=="dp_client":
+                # Substitute only the OS headers and import declarations.
+                # All production class methods, including start/stop and
+                # asynchronous vblank delivery, compile and run together.
+                ext=(ROOT/"package/ShengExternalDisplay.cpp").read_text(encoding="utf-8")
+                ext=ext[:ext.index('extern "C" {')] + ext[ext.index("namespace {"):]
+                ext="\n".join(line for line in ext.splitlines() if not
+                    line.startswith(('#include <','#include "OriginalLegacyFramebufferABI.h"')))
+                ext=ext.replace(" override {"," {").replace('__attribute__((section("__DATA_CONST,__const")))', '')
+                (Path(folder)/"nx_display_class.inc").write_text(ext,encoding="utf-8")
+                extra=(*extra,"-I",folder,"-I",GOP,"-DNX729J_PANEL=1","-DNX729J_DESKTOP=1")
             if name in ("dp_display", "dp_buffers", "dp_training"):
                 source = (ROOT / "package/ShengDp.cpp").read_text(encoding="utf-8")
                 ext = (ROOT / "package/ShengExternalDisplay.cpp").read_text(encoding="utf-8")
@@ -58,7 +70,13 @@ class BoardIO(unittest.TestCase):
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", ROOT / "package",
                             ROOT / f"tests/nx729j_{name}.cpp", "-o", exe], check=True,
                            cwd=folder, env=dict(os.environ, TMP=folder, TEMP=folder))
-            subprocess.run([exe], cwd=folder, check=True, timeout=15)
+            if name=="dp_client":
+                for case in ("1080","720","retain","unmap","props","no-fence","timeout",
+                             "no-timer","no-map","no-memory","stopped","power","clock","early","quiesce"):
+                    with self.subTest(case=case):
+                        subprocess.run([exe,case],cwd=folder,check=True,timeout=15)
+            else:
+                subprocess.run([exe], cwd=folder, check=True, timeout=15)
 
     def test_dp_route(self):
         self.exercise("dp_route")
@@ -78,6 +96,12 @@ class BoardIO(unittest.TestCase):
 
     def test_external_display_buffers(self):
         self.exercise("dp_buffers", ("-DNX729J_PANEL=1",))
+
+    @unittest.skipUnless((GOP/"NativeLegacyRequest.h").is_file(),"requires pinned GopFramebuffer")
+    def test_nx_iomfb_desktop(self):
+        self.exercise("dp_client")
+        cmd=(ROOT/"scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
+        self.assertEqual(cmd.count("-DNX729J_DESKTOP=1"),2)
 
     def test_external_display_training(self):
         self.exercise("dp_training", ("-DNX729J_PANEL=1",))

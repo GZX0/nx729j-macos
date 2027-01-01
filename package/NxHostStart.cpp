@@ -21,6 +21,11 @@
 #include "NxHidWatch.h"
 #include "NxDpProbe.h"
 #include "NxDpuMemory.h"
+#include "NxDpPresenter.h"
+extern "C" bool nx_desktop_begin(unsigned,unsigned);
+extern "C" bool nx_desktop_proof(unsigned);
+extern "C" void *nx_external_prepare();
+extern "C" bool nx_external_signal(void *);
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
 extern "C" int nx_hid_watch_live(unsigned);
 extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
@@ -82,9 +87,13 @@ struct DisplayResult {
     bool ready=false;
     bool scan=false;
     nx_dpu::Report plane{};
+    bool desktop=false;
+    nx_desk::Exit reason=nx_desk::None;
 };
 DisplayResult displayHistory{};
 unsigned displayBusy;
+nx_desk::Portal desktopPort{};
+unsigned desktopBusy;
 // A clean, fully restored operation may be followed by a strictly
 // higher stage on this same attachment. A failed drive is terminal
 // even if the local register journal succeeded. This is a restriction
@@ -95,17 +104,17 @@ struct DisplaySteps {
     nx_dp_aux::Snapshot before{};
     nx_dp_aux::Sink sink{};
     bool permits(unsigned op,const nx_display_usb::Link &next,unsigned notices,unsigned reverse) const {
-        return !level || (level<10 && ((level<7 && op==4) || op>level) && reverse==before.direction &&
+        return !level || (level<=10 && ((level<7 && op==4) || op>level) && reverse==before.direction &&
                notices==indications && next.sampled>link.sampled && next.sameAttachment(link));
     }
     void complete(bool pass,unsigned op,const Summary &p,const nx_dp_aux::Report &d) {
-        level=11;
-        if (!pass || op>=10 || d.dirty || !d.restored || d.link.pending ||
+        level=13;
+        if (!pass || op>10 || d.dirty || !d.restored || d.link.pending ||
             d.stage!=nx_dp_aux::Report::Complete || !d.writes ||
             d.sink.error || !d.sink.edid || !d.sink.modes) return;
         if (op>=6 && (d.link.stage!=nx_dp_aux::LinkResult::Done || !d.link.stable ||
                      !d.link.sourceRestored || !d.link.receiverRestored)) return;
-        if (op==7 && (d.video.stage!=nx_dp_aux::Video::Stopped || !d.video.sent ||
+        if (op>=7 && (d.video.stage!=nx_dp_aux::Video::Stopped || !d.video.sent ||
                       !d.video.idle || !d.video.restored)) return;
         link=p.link;
         indications=p.indications;
@@ -156,9 +165,11 @@ class Machine final : public nx_dpu::Memory {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, outlets;
     nx_dp_aux::Report auxReport{};
     nx_dpu::Report scanReport{};
+    nx_desk::Exit session=nx_desk::None;
+    void *client=nullptr;
     bool parked=false;
     bool monitoring=false;
     unsigned maxMbps=0;
@@ -447,7 +458,7 @@ public:
     static void *operator new(size_t,void *storage) noexcept { return storage; }
     void fence() { __asm__ volatile("dsb sy" ::: "memory"); }
     void delayUs(unsigned us) {
-        if ((us>=10000 || (hidTrial && host && us>=1000)) && us%1000==0) IOSleep(us/1000);
+        if ((us>=10000 || (hidTrial && host && us>=1000) || (desktop && us>=5000)) && us%1000==0) IOSleep(us/1000);
         else IODelay(us);
     }
     uint64_t nowMs() {
@@ -602,9 +613,10 @@ public:
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
-         auxOnly(display>=4),auxDrive((display>=5 && display<=7) || display==10),
-         training(display==6 || display==7 || display==10),chart(display==7 || display==10),
-         scan(display==9 || display==10),outlets(allowOutlets),previous(prior) {}
+         auxOnly(display>=4),auxDrive((display>=5 && display<=7) || display==10 || display==12),
+         training(display==6 || display==7 || display==10 || display==12),
+         chart(display==7 || display==10 || display==12),scan(display>=9 && display<=12),
+         desktop(display==11 || display==12),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. No writable USB aperture exists during either display pass.
@@ -702,6 +714,13 @@ public:
         fence();
         return true;
     }
+    int desktopLease() {
+        return desktop && watching && auxDrive && !invalid ? nx_hid_watch_live(gen) : 0;
+    }
+    bool desktopCheck() {
+        return desktop && watching && auxDrive && current() && nx_desktop_proof(gen);
+    }
+    bool desktopSignal() {return client && nx_external_signal(client);}
     bool displayProbe() {
         report.step="dp-handoff";
         uint32_t reset=0;
@@ -730,24 +749,36 @@ public:
         }
         if (target.generation!=gen || target.event!=report.link.event ||
             target.path!=(pin11()?nx_dp_switch::Path::Reverse:nx_dp_switch::Path::Normal)) return false;
-        report.step=scan?(auxDrive?"dp-scan":"dp-inspect"):chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        report.step=desktop?(auxDrive?"dp-desktop":"dp-desk-check"):
+            scan?(auxDrive?"dp-scan":"dp-inspect"):chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
         static nx_dpu::Storage scratch{};
-        nx_dpu::Plane<Machine> plane(*this,scratch,scanReport);
+        const bool live=desktop && auxDrive;
+        nx_dpu::Plane<Machine> plane(*this,scratch,scanReport,live);
         if (scan && !plane.inspect(auxDrive ? &displayHistory.plane.info : nullptr)) return false;
+        if (live) {
+            if (!client || !current() || !nx_desktop_begin(gen,pair)) {
+                session=nx_desk::Supply;
+                return false;
+            }
+            watching=true;
+        }
         auto feed=plane.feed();
         static nx_dp_aux::VideoBank fields{};
         static nx_dp_aux::TxBank bank{};
         static nx_dp_aux::Scratch storage{};
         nx_dp_aux::Probe<Machine> probe(*this,auxReport);
+        nx_desk::Presenter<Machine> present(*this,plane,desktopPort,storage,gen,target.lanes,session);
+        auto stream=present.stream();
         const auto &usb=report.displayClock;
         const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
                                 chart?&fields:nullptr,usb.independent()?usb.choice:0,
                                 auxDrive && displaySteps.level?&displaySteps.sink:nullptr,
-                                scan && auxDrive ? &feed : nullptr);
+                                scan && auxDrive ? &feed : nullptr,live ? &stream : nullptr);
+        const bool clean=!live || present.close(scanReport);
         if (scanReport.retained) auxReport.dirty=true;
         report.writes=auxReport.writes+scanReport.stores;
         report.reg=auxReport.reg; report.last=auxReport.value;
-        if (!ok || !line() || !owned() || (scan && (!dpuOwned() || scanReport.retained ||
+        if (!ok || !clean || !line() || !owned() || (scan && (!dpuOwned() || scanReport.retained ||
             (auxDrive && (scanReport.phase!=nx_dpu::Report::Done || !scanReport.released)))) ||
             (displaySteps.level && !displaySteps.before.same(auxReport.before))) {
             auxReport.sink.clearResult(); return false;
@@ -764,6 +795,15 @@ public:
         if (screen) {
             report.display="unknown";
             if (sourcePort || (!auditOnly && !((assigned || dataOnly) && hidTrial))) return false;
+        }
+        if (desktop && auxDrive) {
+            // Loading IOMFB can sleep. Do it before any hardware mapping
+            // and repeat all generation / supply checks after it returns.
+            report.step="dp-client";
+            if (nx_aux_input(gen)!=pair || !(client=nx_external_prepare())) {
+                session=nx_desk::Client;
+                return false;
+            }
         }
         since=nowMs();
         report.step="maps";
@@ -918,7 +958,8 @@ public:
         const bool pass=s.auditOnly && s.inspect();
         const unsigned done=s.auxReport.dirty ? unsigned(Retained) :
                             s.auditOnly ? s.previous : s.finishCold(unsigned(s.run()));
-        if (s.watching) nx_hid_watch_end(s.gen,s.cancelled && s.report.halted && done==Enumerated,s.stopReason);
+        if (s.watching) nx_hid_watch_end(s.gen,s.desktop ? pass && s.session==nx_desk::Stopped :
+                                       s.cancelled && s.report.halted && done==Enumerated,s.stopReason);
         if ((s.auditOnly && !s.auxReport.dirty) || done==Retryable) {
             s.owner=false;
             for (auto &w:s.pages) w.close();
@@ -932,9 +973,10 @@ public:
             if (s.auxOnly) {
                 s.auxReport.generation=s.gen;
                 s.auxReport.input=s.pair;
-                displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass,s.scan,s.scanReport};
-                displayBusy=0;
-                if (s.auxDrive) displaySteps.complete(pass,s.scan?10:s.chart?7:s.training?6:5,s.report,s.auxReport);
+                displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass,s.scan,s.scanReport,
+                                s.desktop,s.session};
+                displayBusy=desktopBusy=0;
+                if (s.auxDrive) displaySteps.complete(pass,s.desktop?12:s.scan?10:s.chart?7:s.training?6:5,s.report,s.auxReport);
                 if (s.auxReport.dirty) {
                     history=s.report;
                     history.step="dp-retained";
@@ -991,7 +1033,8 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // mux. Mode 6 trains an assigned 2/4-lane RBR link. Only mode 7 may additionally
 // run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
 // Mode 8 is a separate cold USB-only PHY request, never a fallback.
-// 9 audits an idle DPU path. Only 10 can pair with 9 and wire memory.
+// 9 and 10 are the isolated private grid, 11 and 12 the external IOMFB.
+// The two preparations cannot satisfy one another.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
@@ -1000,8 +1043,9 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (cold) display=3;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
-    const bool scan=display==9 || display==10;
-    const bool auxOnly=(display>=4 && display<=7) || scan,auxDrive=(display>=5 && display<=7) || display==10;
+    const bool desktop=display==11 || display==12;
+    const bool scan=display==9 || display==10 || desktop;
+    const bool auxOnly=(display>=4 && display<=7) || scan,auxDrive=(display>=5 && display<=7) || display==10 || display==12;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
     if ((display>7 && !scan) || (dataOnly && !hid) || (auxOnly && (!audit || hid))) return -EINVAL;
     using namespace nx_usb::powered;
@@ -1060,7 +1104,11 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (auxOnly && (requested || !displaySteps.permits(display,link,indications,reverse))) {
         drop();return -EALREADY;
     }
+    if (desktop && (desktopPort.state()!=nx_desk::Absent || desktopPort.broken())) {
+        drop();return -EALREADY;
+    }
     if (auxDrive && (!displayHistory.ready || !auditHistory.display || scan!=displayHistory.scan ||
+        desktop!=displayHistory.desktop ||
         (scan && displayHistory.plane.phase!=nx_dpu::Report::Idle) ||
         displayHistory.result.stage!=nx_dp_aux::Report::Qualified ||
         displayHistory.result.generation!=auditHistory.generation ||
@@ -1087,13 +1135,14 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     alignas(Machine) static uint8_t storage[sizeof(Machine)];
     const unsigned old=requested;
     if (auxOnly) displayBusy=gen;
+    if (desktop) desktopBusy=gen;
     if (audit) auditing=gen;
     else requested=gen;
     __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
     thread_t thread=nullptr;
     if (kernel_thread_start(Machine::worker,new(storage) Machine(gen,token,audit,source,prior,hid,display,outlets,cold),&thread)!=KERN_SUCCESS) {
         requested=old;
-        auditing=displayBusy=0;
+        auditing=displayBusy=desktopBusy=0;
         __atomic_store_n(&state,prior,__ATOMIC_RELEASE);
         drop();
         return -ENOMEM;
@@ -1158,6 +1207,35 @@ extern "C" int nx_aux_submit(unsigned gen) {return nxHostQueue(gen,true,false,5)
 extern "C" int nx_chart_submit(unsigned gen) {return nxHostQueue(gen,true,false,7);}
 extern "C" int nx_scan_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,9);}
 extern "C" int nx_scan_submit(unsigned gen) {return nxHostQueue(gen,true,false,10);}
+extern "C" int nx_desk_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,11);}
+extern "C" int nx_desk_submit(unsigned gen) {return nxHostQueue(gen,true,false,12);}
+extern "C" nx_desk::Portal *nx_desktop_portal() {return &nx_usb::powered::desktopPort;}
+extern "C" int nx_desk_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"desk=busy");
+    const unsigned pending=desktopBusy;
+    const bool prior=displayHistory.desktop;
+    const unsigned gen=pending?pending:prior?displayHistory.result.generation:0;
+    const bool ready=!pending && prior && displayHistory.ready;
+    const bool retained=!pending && prior && displayHistory.result.dirty;
+    const unsigned reason=!pending && prior?unsigned(displayHistory.reason):0;
+    const auto r=desktopPort.view();
+    const bool rejected=desktopPort.broken();
+    drop();
+    if (!gen) return snprintf(out,n,"desk=idle");
+    const char *tag=r.state==nx_desk::Pinned || retained?"retained":
+        !pending ? (!ready?"blocked":r.state==nx_desk::Absent?"checked":"stopped") :
+        r.state==nx_desk::Absent?"preparing":r.state==nx_desk::Publishing?"publishing":
+        r.state!=nx_desk::Showing || rejected?"closing":r.images?"presenting":"waiting";
+    const int k=snprintf(out,n,
+        "desk=%s gen=%u state=%u lanes=%u width=%u height=%u hz=%u frames=%u client=%u checks=%u "
+        "offers=%u latched=%u images=%u blanks=%u rejects=%u fault=%u detached=%u reason=%u",
+        tag,gen,r.state,r.lanes,r.width,r.height,r.hz,r.frames,r.client,r.checks,
+        r.offers,r.shown,r.images,r.blanks,r.rejects,unsigned(rejected),unsigned(r.detached),reason);
+    if (k<=0 || size_t(k)>=n) {out[0]=0;return 0;}
+    return k;
+}
 extern "C" int nx_scan_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;
@@ -1192,7 +1270,7 @@ extern "C" int nx_chart_text(char *out,size_t n) {
     const auto &v=d.video;
     if (!d.generation || !v.stage) return snprintf(out,n,"chart=idle");
     const char *outcome=d.dirty?"retained":snapshot.ready && v.stage==nx_dp_aux::Video::Stopped?
-                        (snapshot.scan?"scanout":"sent"):"blocked";
+                        (snapshot.desktop?"desktop":snapshot.scan?"scanout":"sent"):"blocked";
     const int k=snprintf(out,n,
         "chart=%s gen=%u input=%u stage=%u width=%u height=%u hz=%u frames=%u ticks=%u "
         "ready=%08x events=%08x idle=%u restored=%u",
@@ -1238,6 +1316,7 @@ extern "C" int nx_aux_text(char *out,size_t n) {
     const auto &s=d.sink;
     const char *label=d.dirty ? "retained" : !r.ready ? "blocked" :
                       d.stage==nx_dp_aux::Report::Qualified ? "checked":
+                      r.desktop && r.plane.phase==nx_dpu::Report::Done ? "desktop":
                       r.scan && r.plane.phase==nx_dpu::Report::Done ? "scanout":
                       d.video.stage==nx_dp_aux::Video::Stopped ? "pattern":
                       d.link.stage==nx_dp_aux::LinkResult::Done ? "trained":"read";

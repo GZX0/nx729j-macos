@@ -38,6 +38,11 @@
 #ifdef NX729J_PANEL
 #include "NxDpMode.h"
 #endif
+#ifdef NX729J_DESKTOP
+#include <IOKit/IOLocks.h>
+#include "NxDesktop.h"
+extern "C" nx_desk::Portal *nx_desktop_portal();
+#endif
 
 extern "C" {
 void flush_dcache64(addr64_t addr, unsigned count, int phys);
@@ -135,11 +140,13 @@ inline bool extIsBgra(uint32_t fmt, uint32_t planes) {
 
 // Solid background-only swap: bit 31 updated & disabled, no active layer bits, no unknown bits
 // (local helper to avoid depending on unmerged GopFramebuffer NativeLegacyRequest.h changes).
+#ifndef NX729J_DESKTOP
 inline int extBackgroundOnlyState(uint32_t updated, uint32_t disabled, uint32_t background) {
     const uint32_t known = 0x8000000fU;
     if (((updated | disabled) & ~known) || (updated & ~disabled)) return 0;
     return (updated & 0x80000000U) != 0U && (disabled & 0x80000000U) != 0U && background != 0U;
 }
+#endif
 
 inline bool extIsHalf(uint32_t fmt, uint32_t planes) {
     return (fmt == 0x52476841u && planes == 0u);
@@ -286,7 +293,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     bool fenceCaptured;
 
     const OriginalLegacySwapRequest *latchRequest;
+#ifndef NX729J_DESKTOP
     uint64_t latchStart;
+#endif
     uint32_t latchFrameCount;
 
     static constexpr unsigned kSwapInfoRing = 6;
@@ -295,6 +304,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     unsigned swapInfoWrite;
 
     IOService *childDisplay;
+#ifdef NX729J_DESKTOP
+#include "NxDesktopClient.inc"
+#endif
 
     static bool putNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 32) {
         OSNumber *n = OSNumber::withNumber(value, bits);
@@ -575,8 +587,14 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     bool publishEdidProperties() {
         ShengDpTiming raw[kExtMaxModes];
+#ifdef NX729J_DESKTOP
+        if (!nxPort().mode(raw)) return false;
+        const unsigned rawCount=1;
+        const uint32_t maxPclk=raw[0].pixel_clock_khz;
+#else
         const unsigned rawCount = sheng_dp_get_modes(raw, kExtMaxModes);
         const uint32_t maxPclk = sheng_dp_max_pclk_khz();
+#endif
 
         modeCount = 0;
 #ifdef NX729J_PANEL
@@ -621,7 +639,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         char name[16] = {};
         uint16_t prodId = 0;
         uint8_t wCm = 0, hCm = 0;
+#ifdef NX729J_DESKTOP
+        nxPort().identify(mfg,&prodId,&wCm,&hCm,name);
+#else
         sheng_dp_get_identity(mfg, &prodId, &wCm, &hCm, name);
+#endif
         if (!mfg[0]) { mfg[0] = 'D'; mfg[1] = 'P'; mfg[2] = 'X'; mfg[3] = 0; }
         if (!name[0]) strlcpy(name, "External DP", sizeof(name));
 
@@ -708,7 +730,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 !attributes->setObject("Chromaticity", chromaticity) ||
                 !attributes->setObject("DefaultColorSpaceIsSRGB", kOSBooleanTrue) ||
                 !attributes->setObject("DefaultWhitePoint", white) ||
+#ifdef NX729J_DESKTOP
+                !attributes->setObject("SupportsStandby", kOSBooleanFalse) ||
+#else
                 !attributes->setObject("SupportsStandby", kOSBooleanTrue) ||
+#endif
                 !putNumber(attributes, "ContinuousFrequencySupport", 3) ||
                 !putNumber(attributes, "NativeFormatHorizontalPixels", activeWidth) ||
                 !putNumber(attributes, "NativeFormatVerticalPixels", activeHeight) ||
@@ -749,11 +775,26 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         OSSafeReleaseNULL(color);
 
         uint8_t edid[512] = {};
+#ifdef NX729J_DESKTOP
+        const unsigned edidLen=nxPort().edid(edid,sizeof edid);
+        if (!done || edidLen<128) return false;
+#else
         const unsigned edidLen = sheng_dp_get_edid(edid, sizeof(edid));
+#endif
         if (edidLen >= 128u) {
             OSData *edidData = OSData::withBytes(edid, edidLen);
+#ifdef NX729J_DESKTOP
+            if (!edidData) return false;
+#endif
             if (edidData) {
+#ifdef NX729J_DESKTOP
+                if (!setProperty("NativeDisplayEDID", edidData)) {
+                    edidData->release();
+                    return false;
+                }
+#else
                 setProperty("NativeDisplayEDID", edidData);
+#endif
                 if (childDisplay) {
                     childDisplay->setProperty("IODisplayEDID", edidData);
                     childDisplay->setProperty("DisplayVendorID", static_cast<unsigned long long>((edid[8] << 8) | edid[9]), 32);
@@ -816,12 +857,20 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
     }
 
     void handleVblankOnGate() {
+#ifdef NX729J_DESKTOP
+        if (!nxDispatch()) return;
+        const auto absT=mach_absolute_time();
+        const auto contT=mach_continuous_time();
+        hwVblankAbs=absT;
+        hwVblankCont=contT;
+#else
         const uint32_t seq = __atomic_load_n(&hwVblankSeq, __ATOMIC_ACQUIRE);
         if (seq == lastHandledVblankSeq) return;
         lastHandledVblankSeq = seq;
 
         const uint64_t absT = hwVblankAbs ? hwVblankAbs : mach_absolute_time();
         const uint64_t contT = hwVblankCont ? hwVblankCont : mach_continuous_time();
+#endif
 
         if (connected && vsyncWanted()) {
             lastVsyncSent = absT;
@@ -861,7 +910,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         }
         if (!&native_adreno_fences) {
             fenceFor = nullptr;
+#ifdef NX729J_DESKTOP
+            nxPort().reject();
+            return false;
+#else
             return true;
+#endif
         }
         uint32_t submitted = 0, retired = 0;
         const bool known = native_adreno_fences(&submitted, &retired);
@@ -876,7 +930,12 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         if (!fenceSince) fenceSince = mach_absolute_time();
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - fenceSince, &ns);
+#ifdef NX729J_DESKTOP
+        if (ns>=500000000ull || !fenceTimer || fenceTimer->setTimeoutUS(500)!=kIOReturnSuccess)
+            nxPort().reject();
+#else
         if (fenceTimer) fenceTimer->setTimeoutUS(ns >= 250000000ull ? 8000 : 200);
+#endif
         return false;
     }
 
@@ -892,6 +951,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
     void checkLatchComplete() {
         if (!latchRequest) return;
+#ifdef NX729J_DESKTOP
+        if (!connected || !nxPort().latched(latchFrameCount)) return;
+        shownSlot=pendingSlot; // -1 is the private black frame
+        pendingSlot=-1;
+#else
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(mach_absolute_time() - latchStart, &ns);
         const bool pending = sheng_dp_dpu_flush_pending();
@@ -905,6 +969,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             shownSlot = pendingSlot;
             pendingSlot = -1;
         }
+#endif
         const OriginalLegacySwapRequest *req = latchRequest;
         latchRequest = nullptr;
         finishTransfer(req);
@@ -935,7 +1000,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         const OriginalLegacySwapRequest *request = pendingSwapRequest();
         if (!request || !isValidated(request)) return;
         if (!dispClockReady()) {
+#ifdef NX729J_DESKTOP
+            nxPort().reject();
+#else
             finishTransfer(request);
+#endif
             return;
         }
 
@@ -943,6 +1012,11 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
         OSObject *surface = nullptr;
         memcpy(&surface, bytes + kRequestSurfaces, sizeof(surface));
 
+#ifdef NX729J_DESKTOP
+        if (nxPort().state()!=nx_desk::Showing || nxPort().broken()) return;
+        if (surface && !gpuWrote(request)) { transferred=true; return; }
+        if (!nxEnqueue(request,surface)) nxPort().reject();
+#else
         if (!surface) {
             uint32_t masks[3] = {};
             memcpy(masks, bytes + kRequestMasks, sizeof(masks));
@@ -1053,6 +1127,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             OSSafeReleaseNULL(view);
         }
         finishTransfer(request);
+#endif
     }
 
     static void dpHotplugCallback(bool plug, void *ctx) {
@@ -1095,6 +1170,9 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             publishTiming();
 #endif
 
+#ifdef NX729J_DESKTOP
+            const bool dpuOk=nxPort().join(activeMode);
+#else
             bool dpuOk = false;
             if (ensureScratch(activeWidth, activeHeight)) {
                 dpuOk = sheng_dp_dpu_start(&activeMode, scratchIova, scratchStride, true);
@@ -1103,6 +1181,7 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
                 dpuOk = sheng_dp_dpu_start(&activeMode, 0u, activeWidth * 4u, true);
 #endif
             }
+#endif
             if (!dpuOk) {
                 IOLog("sheng ext: DPU start failed %ux%u@%u\n", activeWidth, activeHeight, vsyncHz);
                 return;
@@ -1149,8 +1228,10 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
             }
             clearValidated();
             transferred = false;
+#ifndef NX729J_DESKTOP
             sheng_dp_dpu_stop();
             releaseDirectSlots();
+#endif
             IOLog("sheng ext: unplug\n");
             announcePowered(false);
             native_legacy_hotplug_notify(this, 0);
@@ -1187,10 +1268,16 @@ class ShengExternalDisplay : public IOMobileFramebufferLegacy {
 
 public:
     void free() override {
+#ifdef NX729J_DESKTOP
+        nxDisarm();
+        nxRelease();
+        if (nxBell) { IOLockFree(nxBell); nxBell=nullptr; }
+#else
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_set_hotplug_cb(nullptr, nullptr);
         releaseDirectSlots();
         (void)releaseScratch();
+#endif
         if (pageList) {
             IOFreeData(pageList, kExtMaxPages * sizeof(uint64_t));
             pageList = nullptr;
@@ -1201,16 +1288,24 @@ public:
     }
 
     void stop(IOService *provider) override {
+#ifdef NX729J_DESKTOP
+        nxDisarm();
+#else
         if (&sheng_ext_vblank_register) sheng_ext_vblank_register(nullptr, nullptr);
         sheng_dp_set_hotplug_cb(nullptr, nullptr);
+#endif
         if (IOWorkLoop *loop = getWorkLoop()) {
             if (vblankTimer) { vblankTimer->cancelTimeout(); loop->removeEventSource(vblankTimer); OSSafeReleaseNULL(vblankTimer); }
             if (vsyncFallbackTimer) { vsyncFallbackTimer->cancelTimeout(); loop->removeEventSource(vsyncFallbackTimer); OSSafeReleaseNULL(vsyncFallbackTimer); }
             if (fenceTimer) { fenceTimer->cancelTimeout(); loop->removeEventSource(fenceTimer); OSSafeReleaseNULL(fenceTimer); }
             if (latchTimer) { latchTimer->cancelTimeout(); loop->removeEventSource(latchTimer); OSSafeReleaseNULL(latchTimer); }
         }
+#ifdef NX729J_DESKTOP
+        nxRelease();
+#else
         sheng_dp_dpu_stop();
         releaseDirectSlots();
+#endif
         if (logicalPM) { PMstop(); logicalPM = false; }
         IOMobileFramebufferLegacy::stop(provider);
     }
@@ -1271,6 +1366,24 @@ public:
             }
         }
 
+#ifdef NX729J_DESKTOP
+        // Only the DPTX worker signals real frame edges. No fallback
+        // pulses, tablet IRQ handler, HPD callback or DP register path.
+        nxBell=IOLockAlloc();
+        IOWorkLoop *loop=getWorkLoop();
+        if (nxBell && loop && logicalPM && &native_adreno_fences) {
+            vblankTimer=IOTimerEventSource::timerEventSource(this,&ShengExternalDisplay::vblankTimerFired);
+            fenceTimer=IOTimerEventSource::timerEventSource(this,&ShengExternalDisplay::fenceTimerFired);
+            if (vblankTimer && loop->addEventSource(vblankTimer)!=kIOReturnSuccess)
+                OSSafeReleaseNULL(vblankTimer);
+            if (fenceTimer && loop->addEventSource(fenceTimer)!=kIOReturnSuccess)
+                OSSafeReleaseNULL(fenceTimer);
+        }
+        if (!vblankTimer || !fenceTimer) { stop(provider); return false; }
+        IOLockLock(nxBell);
+        nxArmed=true;
+        IOLockUnlock(nxBell);
+#else
         if (IOWorkLoop *loop = getWorkLoop()) {
             vblankTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::vblankTimerFired);
             vsyncFallbackTimer = IOTimerEventSource::timerEventSource(this, &ShengExternalDisplay::fallbackVsyncFired);
@@ -1290,6 +1403,7 @@ public:
         if (sheng_dp_is_ready()) {
             dpHotplugCallback(true, this);
         }
+#endif
         IOLog("sheng ext: started pm=%u\n", logicalPM ? 1u : 0u);
         return true;
     }
@@ -1323,6 +1437,9 @@ public:
     IOReturn setPowerState(unsigned long ordinal, IOService *device) override {
         if (!logicalPM) return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
         if (ordinal > 1) return kIOReturnUnsupported;
+#ifdef NX729J_DESKTOP
+        if (!ordinal && nxPort().visible()) nxPort().reject();
+#else
         if (connected && dispClockReady()) {
             if (ordinal == 0) {
                 if (scratchIova) {
@@ -1334,6 +1451,7 @@ public:
                 armFallbackVsync();
             }
         }
+#endif
         return IOMobileFramebufferLegacy::setPowerState(ordinal, device);
     }
 
@@ -1342,6 +1460,12 @@ public:
         if (timingID < kExtTimingBase || timingID >= kExtTimingBase + modeCount) return kIOReturnBadArgument;
         const unsigned idx = timingID - static_cast<uint32_t>(kExtTimingBase);
         const ShengDpTiming &m = modes[idx];
+#ifdef NX729J_DESKTOP
+        if (!connected || nxPort().state()!=nx_desk::Showing || nxPort().broken() ||
+            !dispClockReady()) return kIOReturnNotReady;
+        return idx==activeModeIdx && nx_dp_mode::same(m,activeMode) ?
+            kIOReturnSuccess : kIOReturnBadArgument;
+#else
         const bool timingChanged = (idx != activeModeIdx) || (m.h_active != activeWidth) ||
                                    (m.v_active != activeHeight) || (m.refresh_hz != vsyncHz) ||
                                    (m.pixel_clock_khz != activeMode.pixel_clock_khz);
@@ -1422,6 +1546,7 @@ public:
             IOLog("sheng ext: mode %ux%u@%u tid=%u\n", activeWidth, activeHeight, vsyncHz, activeTimingID);
         }
         return kIOReturnSuccess;
+#endif
     }
 
     bool validateSwap(const OriginalLegacySwapRequest *request) override {
@@ -1434,7 +1559,11 @@ public:
         unsigned reason = 1;
         bool accepted = false;
 
-        if (logicalPM && connected && request) {
+        if (logicalPM && connected && request
+#ifdef NX729J_DESKTOP
+            && nxPort().state()==nx_desk::Showing && !nxPort().broken()
+#endif
+        ) {
             reason = 2;
             OSObject *surfaces[4] = {};
             memcpy(surfaces, bytes + kRequestSurfaces, sizeof(surfaces));
@@ -1461,6 +1590,10 @@ public:
                     word(kRequestDims) == width && word(kRequestDims + 4) == height) {
                     reason = 4;
                     IOMemoryDescriptor *memory = native_legacy_surface_descriptor(surface);
+#ifdef NX729J_DESKTOP
+                    if (memory && memory->metaCast("IOMemoryDescriptor") &&
+                        nxBounds(surface,memory,width,height)) {
+#else
                     const uint32_t fmt = native_legacy_surface_format(surface);
                     const uint32_t planes = native_legacy_surface_planes(surface);
                     const uint64_t stride = native_legacy_surface_stride(surface);
@@ -1472,6 +1605,7 @@ public:
                         native_legacy_surface_bounds_bpp(width, height, bpp, stride,
                                                          native_legacy_surface_allocation(surface),
                                                          memory->getLength())) {
+#endif
                         reason = 0;
                         accepted = true;
                     }
@@ -1486,8 +1620,11 @@ public:
                 const uint32_t bm2 = word(kRequestMasks + 8);
                 if (!surfaces[1] && !surfaces[2] && !surfaces[3] && width && height && optsOk &&
                     word(kRequestDims) == width && word(kRequestDims + 4) == height &&
-                    (native_legacy_blank_state(bm0, bm1, bm2) ||
-                     extBackgroundOnlyState(bm0, bm1, bm2))) {
+                    (native_legacy_blank_state(bm0, bm1, bm2)
+#ifndef NX729J_DESKTOP
+                     || extBackgroundOnlyState(bm0, bm1, bm2)
+#endif
+                    )) {
                     reason = 0;
                     accepted = true;
                 }
@@ -1517,6 +1654,7 @@ public:
     }
 
     bool cancelSwapsAfterTimeout() override {
+#ifndef NX729J_DESKTOP
         if (fenceTimer) fenceTimer->cancelTimeout();
         if (latchTimer) latchTimer->cancelTimeout();
         fenceFor = nullptr;
@@ -1527,6 +1665,7 @@ public:
         pendingSlot = -1;
         clearValidated();
         transferred = false;
+#endif
         // On macOS 27.3 slot 470 is are_timings_enabled: returning false matches
         // NativeLegacyDisplay/PadExternalDisplay so disp_has_no_clients_gated does not
         // reprogram an unplugged external display with a dummy swap.
@@ -1606,8 +1745,12 @@ public:
 
     IOReturn getDotPitch(uint32_t *pitch) override {
         if (!pitch) return kIOReturnBadArgument;
+#ifdef NX729J_DESKTOP
+        const auto wCm=nxPort().widthCm();
+#else
         uint8_t wCm = 0, hCm = 0;
         sheng_dp_get_identity(nullptr, nullptr, &wCm, &hCm, nullptr);
+#endif
         if (wCm && activeWidth) {
             *pitch = static_cast<uint32_t>((static_cast<uint64_t>(activeWidth) * 254ull + (wCm * 50ull)) / (wCm * 100ull));
             return kIOReturnSuccess;
@@ -1660,6 +1803,11 @@ public:
 OSDefineMetaClassAndStructors(ShengExternalDisplay, IOMobileFramebufferLegacy)
 
 extern "C" {
+#ifdef NX729J_DESKTOP
+bool nx_external_signal(void *p) {
+    return p && static_cast<ShengExternalDisplay *>(static_cast<IOService *>(p))->nxSignal();
+}
+#endif
 IOService *sheng_external_display_allocate(void) {
     return new ShengExternalDisplay;
 }

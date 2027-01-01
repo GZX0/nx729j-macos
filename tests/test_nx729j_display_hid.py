@@ -14,7 +14,12 @@ MOCK = r"""
 fake_uname() { echo Darwin; }
 fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
-fake_sleep() { [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89; }
+fake_sleep() {
+    case "$arg" in
+        *desktop*) [ "$1" = 0.20 ] || exit 89 ;;
+        *) [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89 ;;
+    esac
+}
 fake_sysctl() {
     n=8
     token=4
@@ -30,6 +35,36 @@ fake_sysctl() {
         "-w kern.nxdp_pattern=10") echo chart >> calls; : > started; : > chart ;;
         "-w kern.nxdp_scan_check=9") echo inspect >> calls; : > inspect ;;
         "-w kern.nxdp_scan=10") echo scan >> calls; : > started; : > scan ;;
+        "-w kern.nxdp_desk_check=9") echo desk-check >> calls; : > inspecting ;;
+        "-w kern.nxdp_desktop=10") echo desktop >> calls; : > started ;;
+        "-w kern.nxdp_stop=10") echo close >> calls; : > closing ;;
+        "-n kern.nxdp_stop") [ "$fault" != nostop ] || return 1;echo 0 ;;
+        "-n kern.nxdp_session")
+            if [ "$arg" != stop-desktop ] && [ ! -f started ]; then
+                if [ -f two ] && [ "$fault" = preempt ]; then echo desk=busy;return 0;fi
+                echo "desk=checked gen=9 state=0 lanes=0 width=0 height=0 hz=0 frames=0 client=0 checks=0 offers=0 latched=0 images=0 blanks=0 rejects=0 fault=0 detached=0 reason=0"
+                return 0
+            fi
+            five="lanes=4 width=1920 height=1080"
+            case "$fault" in split) five="lanes=2 width=1280 height=720";; mode) five="lanes=2 width=1920 height=1080";; esac
+            d=presenting;stage=2;detached=0;why=0;checks=1;frames=29;seen=30;g=10;images=7;faulted=0
+            if [ -f observed ]; then
+                checks=2;frames=92;seen=93
+                if [ "$fault" = retained ]; then d=retained;stage=5;fi
+            fi
+            if [ -f closing ]; then d=stopped;stage=4;detached=1;why=1;fi
+            case "$fault" in
+                pinned) if [ -f closing ];then d=retained;stage=5;fi ;;
+                bad_gen) g=11 ;;
+                failure) faulted=1 ;;
+                allblank) images=0 ;;
+                mismatch) images=9 ;;
+                busy) d=blocked;stage=4 ;;
+                stall) if [ -f observed ];then d=blocked;fi ;;
+            esac
+            : > observed
+            echo "desk=$d gen=$g state=$stage $five hz=60 frames=$frames client=$seen checks=$checks offers=8 latched=8 images=$images blanks=1 rejects=0 fault=$faulted detached=$detached reason=$why"
+            ;;
         "-n kern.nxdp_plane")
             provider=80000003
             if [ "$fault" = dead ]; then provider=dead0002; fi
@@ -78,6 +113,7 @@ fake_sysctl() {
             else
                 step=dp-check
                 if [ -f inspect ]; then step=dp-inspect; fi
+                if [ -f inspecting ]; then step=dp-desk-check; fi
                 echo "aux=checked gen=9 input=4 step=$step stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
             fi ;;
         "-n kern.nxpan_refresh_info")
@@ -93,6 +129,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxdp_desk_check kern.nxdp_desktop kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxdp_scan_check kern.nxdp_scan kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_pattern kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_train kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -196,6 +233,7 @@ class DisplayHid(unittest.TestCase):
             if not want:
                 expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
                 expects.update({"check-scanout":"plane=checked","test-scanout":"plane=scanned"})
+                expects.update({"check-desktop":"desk=checked","start-desktop":"desk=presenting","stop-desktop":"desk=stopped"})
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -245,6 +283,21 @@ class DisplayHid(unittest.TestCase):
         for fault in ("pinned","missingframe","wrongsource","wrongmem","switched","baddim","badlanes","dirty"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace,arg="test-scanout")
+
+    def test_desktop(self):
+        self.simulate("ok",0,"measure desk-check",arg="check-desktop")
+        self.simulate("ok",1,"",arg="start-desktop-pin-d")
+        self.simulate("nostop",1,"measure desk-check",arg="start-desktop")
+        self.simulate("preempt",1,"measure desk-check measure",arg="start-desktop")
+        trace="measure desk-check measure desktop"
+        self.simulate("ok",0,trace,arg="start-desktop")
+        self.simulate("split",0,trace,arg="start-desktop-pin-d")
+        for fault in ("retained","bad_gen","failure","allblank","mismatch","mode","busy","stall"):
+            with self.subTest(fault=fault):
+                self.simulate(fault,1,trace+" close",arg="start-desktop")
+        self.simulate("ok",0,"close",arg="stop-desktop")
+        self.simulate("busy",1,"",arg="stop-desktop")
+        self.simulate("pinned",1,"close",arg="stop-desktop")
 
     def test_pattern(self):
         self.simulate("ok",0,"measure aux-check measure chart",arg="test-pattern")

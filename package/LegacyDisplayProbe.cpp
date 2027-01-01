@@ -669,6 +669,23 @@ extern "C" int sheng_ext_display_attach(void) {
     OSSafeReleaseNULL(dtParent);
     return rc;
 }
+#ifdef NX729J_DESKTOP
+// The external class has no boot-time constructor and must not probe
+// the tablet's switch. Attach it disconnected only on explicit request.
+extern "C" void *nx_external_prepare() {
+    static unsigned state;
+    unsigned expected=0;
+    if (!__atomic_compare_exchange_n(&state,&expected,1u,false,__ATOMIC_ACQ_REL,__ATOMIC_ACQUIRE))
+        return expected==2 ? activeExternalDisplay : nullptr;
+    bool ok=false;
+    if (&sheng_external_display_static_init && &sheng_external_display_allocate && !activeExternalDisplay) {
+        sheng_external_display_static_init();
+        ok=sheng_ext_display_attach()==0 && activeExternalDisplay;
+    }
+    __atomic_store_n(&state,ok?2u:3u,__ATOMIC_RELEASE);
+    return ok ? activeExternalDisplay : nullptr;
+}
+#endif
 // IOKit's busy services while the registry is not quiet: the network configuration names interfaces only once IOKit is quiet (or after its
 // 240 s limit), and the TimeSync clock manager waits for quiet too, so a service whose matching never ends holds up the network, TimeSync
 // and everything waiting on them (macOS run28: en0 named after 240 s, WindowServer waiting on clocksyncd). Every 10 s for 10 minutes, while

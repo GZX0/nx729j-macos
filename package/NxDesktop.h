@@ -16,7 +16,7 @@ struct Frame {
 };
 struct View {
     unsigned state=0,gen=0,width=0,height=0,hz=0,lanes=0;
-    unsigned offers=0,shown=0,blanks=0,rejects=0,frames=0,client=0,checks=0;
+    unsigned offers=0,shown=0,blanks=0,rejects=0,frames=0,client=0,checks=0,images=0;
     bool detached=false;
 };
 class Portal {
@@ -24,7 +24,7 @@ class Portal {
     // Never publish identity or pixel data via the status interface.
     unsigned stage=Absent,gen=0,lanes=0,length=0;
     unsigned seq=0,ack=0,blanks=0,rejects=0,frames=0,client=0,checks=0;
-    unsigned offline=0,failed=0;
+    unsigned offline=0,failed=0,images=0;
     Frame next{};
     ShengDpTiming timing{};
     uint8_t raw[512]{};
@@ -121,6 +121,7 @@ public:
     }
     bool retire(unsigned ticket) {
         if (state()!=Showing || !ticket || read(seq)!=ticket || read(ack)!=ticket-1) return false;
+        if (next.index!=7) inc(images);
         put(ack,ticket);
         return true;
     }
@@ -144,7 +145,7 @@ public:
         const auto s=state();
         if (s==Absent) return {};
         return {unsigned(s),gen,timing.h_active,timing.v_active,timing.refresh_hz,lanes,
-                read(seq),read(ack),read(blanks),read(rejects),read(frames),read(client),read(checks),
+                read(seq),read(ack),read(blanks),read(rejects),read(frames),read(client),read(checks),read(images),
                 read(offline)!=0};
     }
 };

@@ -10,9 +10,7 @@
 
 using M=HostWire;
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned) { return false; }
-extern "C" int nx_hid_watch_live(unsigned) { assert(false); return 0; }
 extern "C" void nx_hid_watch_report(unsigned,unsigned,unsigned,unsigned) { assert(false); }
-extern "C" void nx_hid_watch_end(unsigned,bool,unsigned) { assert(false); }
 static int thermalResult;
 static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
@@ -231,6 +229,69 @@ static void xhcWrite(uint64_t pa,uint32_t v);
 #define br_read8 observation
 #define br_write8 repeater
 #include "entry.cpp"
+static const char *desktopCase;
+static unsigned attached,watch,proofs,beats,submitted,accepted,signals,ended;
+static bool cleanEnd;
+static bool deskCase(const char *tag) {return desktopCase && strstr(desktopCase,tag);}
+static bool deskRead(const char *text) {
+    char buf[344];
+    const auto k=nx_desk_text(buf,sizeof buf);
+    return k>0 && unsigned(k)==strlen(buf) && strstr(buf,text);
+}
+extern "C" void *nx_external_prepare() {
+    assert(desktopCase && !attached && mapped==closed && !watch && deskRead("desk=preparing"));
+    ++attached;
+    if (deskCase("-attach")) return nullptr;
+    if (deskCase("-expired")) hpd=false;
+    return &attached;
+}
+extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {
+    assert(attached && !watch && generation==gen && pairId==pair && !M::locked && !scanModel->mem);
+    if (deskCase("-lease")) return false;
+    watch=gen;
+    return true;
+}
+extern "C" bool nx_desktop_proof(unsigned gen) {
+    assert(watch==gen && watch && !M::locked);
+    ++proofs;
+    return proofs==1 || !deskCase("-proof");
+}
+extern "C" int nx_hid_watch_live(unsigned gen) {
+    assert(watch && watch==gen && !M::locked && !ended);
+    if (deskCase("-loss") && beats>=8) return 0;
+    return beats>=200 && submitted==accepted ? 2 : 1;
+}
+extern "C" void nx_hid_watch_end(unsigned gen,bool clean,unsigned) {
+    assert(watch && gen==watch && !ended && !M::locked);
+    ++ended;cleanEnd=clean;
+}
+extern "C" bool nx_external_signal(void *p) {
+    assert(watch && p==&attached && proofs && !M::locked && !ended);
+    auto &port=*nx_desktop_portal();
+    ++signals;
+    if (port.halted()) {
+        assert(!scanModel->fetching && (port.state()==nx_desk::Pinned || !scanModel->mapped));
+        port.leave();return true;
+    }
+    if (port.state()==nx_desk::Publishing) {
+        assert(deskRead("desk=publishing") && scanModel->fetching && scanModel->running && !beats);
+        ShengDpTiming mode{};
+        if (deskCase("-notify"))return false;
+        assert(port.mode(&mode) && port.join(mode));
+        assert(deskRead("desk=waiting"));
+    }
+    assert(port.state()==nx_desk::Showing && port.visible());
+    ++beats;port.heartbeat();
+    const auto view=port.view();
+    if (view.images && beats>3) assert(deskRead("desk=presenting"));
+    if (submitted && port.latched(submitted)) accepted=submitted;
+    if (beats==12 && deskCase("-reject")) { port.reject();return true; }
+    if (beats>=200 || submitted!=accepted) return true;
+    if (deskCase("-no-latch") && submitted==8)scanModel->stuckSwap=true;
+    submitted=port.offer(4+accepted%4,view.width*4,view.width,view.height,view.width*4*view.height);
+    assert(submitted==accepted+1);
+    return true;
+}
 static unsigned revoked;
 extern "C" bool nx_usb_hid_attach(uint64_t,unsigned,unsigned) {assert(false);return false;}
 extern "C" bool nx_usb_hid_report(uint64_t,unsigned,unsigned,const uint8_t *,unsigned) {assert(false);return false;}
@@ -672,6 +733,69 @@ static void superSpeed(const char *mode) {
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
     assert(revoked==unsigned(paired) && !pending);
 }
+static void desktopProbe(const char *arg,model::Screen &hw) {
+    desktopCase=arg;
+    scanModel=&hw;
+    displayModel=&hw;
+    const auto next=[](){ ++generation; ++pairId; epoch+=100; };
+    assert(deskRead("desk=idle") && !nx_desk_text(nullptr,0));
+    assert(nx_desk_submit(generation)==-EAGAIN && !pending && !hw.writes);
+    assert(!nx_scan_check_submit(generation));run();next();
+    assert(nx_desk_submit(generation)==-EAGAIN && !pending && !fences);
+    if (deskCase("-advance")) {
+        displayWriting=true;
+        assert(!nx_scan_submit(generation));run();next();
+        assert(nx_scan_text(line,sizeof line)>0 && strstr(line,"plane=scanned"));
+        assert(hw.release==1 && hw.maps==1 && hw.unmaps==1 && !hw.fetching && !hw.mem && !hw.mapped);
+        hw.stores=hw.release=hw.cleaned=0; // a new allocation, preserve hardware registers
+        displayWriting=false;
+    }
+    hw.desktop=true;
+    const auto before=fences;
+    assert(!nx_desk_check_submit(generation) && pending && nx_desk_submit(generation)==-EBUSY);
+    run();next();
+    assert(deskRead("desk=checked") && !attached && !watch && !hw.mem && fences==before && mapped==closed);
+    assert(nx_scan_submit(generation)<0 && nx_chart_submit(generation)<0 && !pending);
+    if (deskCase("-stale") || deskCase("-contract") || deskCase("-event")) {
+        if (deskCase("-stale")) ++pairId;
+        changeContract=deskCase("-contract");
+        changePan=deskCase("-event");
+        assert(nx_desk_submit(generation)<0 && !pending && !attached);
+        return;
+    }
+    if (deskCase("-heat"))scanHeating=true;
+    if (deskCase("-pin")) hw.fault=11;
+    if (deskCase("-sink")) hw.wire.serviceAt=2;
+    displayWriting=true;
+    assert(!nx_desk_submit(generation) && pending && deskRead("desk=preparing"));
+    run();next();
+    assert(!writes && !M::writes && !M::locks && !pending && attached==1);
+    assert(!nx_desk_text(line,16) && !line[0] && !nx_desk_text(line,0));
+    if (deskCase("-attach") || deskCase("-expired") || deskCase("-lease")) {
+        assert(!watch && !ended && !signals && !hw.maps && !hw.stores && !fences && deskRead("desk=blocked"));
+    } else {
+        assert(watch && ended);
+        if (hw.fault || hw.stuckSwap) {
+            assert(!cleanEnd && deskRead("desk=retained") && deskRead("detached=1"));
+            assert(wired && mapped>closed && reports("host=retained"));
+        } else if (scanHeating || deskCase("-reject") || deskCase("-loss") ||
+                   deskCase("-notify") || deskCase("-proof") || deskCase("-sink")) {
+            assert(!cleanEnd && !deskRead("desk=stopped"));
+            if (deskCase("-proof")) assert(proofs==2 && beats>40);
+            if (deskCase("-reject")) assert(deskRead("fault=1") && deskRead("reason=3"));
+            if (deskCase("-notify")) assert(deskRead("reason=3"));
+        } else {
+            assert(cleanEnd && proofs>=4 && accepted>=190 && accepted==submitted && beats>=200);
+            assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1") && !deskRead("images=0"));
+            assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
+            assert(mapped==closed && !hw.mem && !hw.fetching && !wired && !acquired && !hw.running);
+            assert(nx_aux_text(line,sizeof line)>0 && strstr(line,"aux=desktop"));
+            assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"chart=desktop"));
+        }
+    }
+    assert(nx_desk_submit(generation)<0 && nx_desk_check_submit(generation)<0 &&
+           nx_scan_check_submit(generation)<0 && nx_aux_check_submit(generation)<0 && !pending);
+}
 static void scanProbe(const char *arg,model::Screen &hw) {
     scanModel=&hw;
     displayModel=&hw;
@@ -769,7 +893,8 @@ static void monitorProbe(const char *arg) {
     if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
     model::Screen hw(reverse,!warm,splitLanes);
     model::Board plain(reverse,!warm);
-    const bool scan=!strncmp(arg,"aux-scan",8);
+    const bool desktop=!strncmp(arg,"aux-desk",8);
+    const bool scan=desktop || !strncmp(arg,"aux-scan",8);
     model::Board &b=scan?static_cast<model::Board &>(hw):plain;
     if (splitLanes) b.split();
     if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
@@ -794,7 +919,7 @@ static void monitorProbe(const char *arg) {
     for (unsigned i=0;i<b.size;++i) word(b.regs[i].addr)=b.regs[i].value;
     if (scan) {
         word(0xaf0800c)=strstr(arg,"-no-clock")?0:1;
-        scanProbe(arg,hw);
+        if (desktop) desktopProbe(arg,hw); else scanProbe(arg,hw);
         return;
     }
     if (!strcmp(arg,"aux-rail")) bytes[8][0x40]=bytes[8][0x42]=128;

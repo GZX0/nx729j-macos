@@ -230,7 +230,8 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
     IOLockLock(lock);
     int rc=0;
     if (!gen) {
-        if (nxHidWatch.running()) nxHidWatch.ending=true;
+        if (nxHidWatch.running() && nxHidWatch.mode==nx_hid_watch::Desktop) rc=-EBUSY;
+        else if (nxHidWatch.running()) nxHidWatch.ending=true;
         else if (nxHidWatch.phase==nx_hid_watch::Armed) nxHidWatch={};
         else rc=-EALREADY;
     } else if (gen<2) rc=-EINVAL;
@@ -284,6 +285,19 @@ extern "C" bool nx_desktop_proof(unsigned gen) {
     if (ok) nxHidWatch.displayProof=now;
     IOLockUnlock(lock);
     return ok;
+}
+// A late cancellation must not touch a different worker, including a
+// keyboard session. The display retains its mappings during cleanup.
+extern "C" int nx_desk_stop_submit(unsigned gen) {
+    if (gen<3) return -EINVAL;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock) return -ENOTSUP;
+    IOLockLock(lock);
+    const bool ok=nxHidWatch.running() && nxHidWatch.mode==nx_hid_watch::Desktop &&
+        !nxHidWatch.ending && nxHidWatch.root==gen;
+    if (ok) nxHidWatch.ending=true;
+    IOLockUnlock(lock);
+    return ok?0:-EALREADY;
 }
 // 1 active, 2 orderly cancellation requested, 0 authorization lost.
 // No MMIO, GLINK, sysctl or notification calls under the shared lock.

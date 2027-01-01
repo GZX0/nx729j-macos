@@ -5,6 +5,8 @@
 # train-link reports synchronization only.
 # Only test-pattern may request the built-in P0 video generator.
 # test-scanout uses a separate two-sample grant and private DPU memory.
+# start-desktop must receive a latched compositor image and advancing
+# hardware and gate counters. stop-desktop cancels only that generation.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
@@ -17,23 +19,26 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
 case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
 scan=0
+desktop=0
 refresh=0
 pin_d=0
 case "$1" in
     test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
-    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d)
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d)
         pin_d=1; set -- "${1%-pin-d}" ;;
 esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
+    stop-desktop) desktop=2 ;;
+    check-desktop|start-desktop) aux=$1; scan=1; desktop=1; independent=0; preflight=nxdp_desk_check; start=nxdp_desktop ;;
     check-scanout|test-scanout) aux=$1; scan=1; independent=0; preflight=nxdp_scan_check; start=nxdp_scan ;;
     test-pattern) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_pattern ;;
     train-link) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_train ;;
@@ -142,6 +147,84 @@ read_one() {
     END {if (!done || NR!=2 || !length(line)) exit 1; print line}'
 }
 
+desk_row() {
+    printf '%s\n' "$1" | /usr/bin/awk -v expected="$2" -v split_lanes="$pin_d" -v op="$3" -v prior="$4" '
+    BEGIN {split("gen state lanes width height hz frames client checks offers latched images blanks rejects fault detached reason",k)}
+    NR!=1 || NF!=18 {exit 1}
+    {
+        for (j=2;j<=18;j++) {
+            if (index($j,k[j-1]"=")!=1) exit 1
+            n=substr($j,length(k[j-1])+2)
+            if (n!~/^(0|[1-9][0-9]*)$/ || length(n)>10 || n+0>4294967295) exit 1
+            v[j]=n+0
+        }
+        if (v[2]<3 || v[2]>2147483647 || (expected && v[2]!=expected)) exit 1
+        if (op=="check") {
+            if ($1!="desk=checked") exit 1
+            for (j=3;j<=18;j++) if (v[j]) exit 1
+        } else if (op=="stop") {
+            if (($1!="desk=presenting" && $1!="desk=waiting" && $1!="desk=publishing") ||
+                (v[3]!=1 && v[3]!=2) || v[17] || v[18]) exit 1
+        } else if (op=="closed") {
+            if ($1!="desk=stopped" || v[3]!=4 || !v[17] || v[18]!=1) exit 1
+        } else {
+            if ($1!="desk=presenting" || v[3]!=2 || v[4]!=(split_lanes?2:4) ||
+                !((v[5]==1280 && v[6]==720) || (!split_lanes && v[5]==1920 && v[6]==1080)) ||
+                (v[7]!=50 && v[7]!=60) || !v[8] || !v[9] || !v[10] || !v[13] || v[15] ||
+                v[16] || v[17] || v[18] || v[11]<v[12] || v[11]>v[12]+1 || v[12]<v[13] ||
+                v[13]+v[14]>v[11] || v[13]+v[14]<v[12] || v[12]>v[8]) exit 1
+            if (length(prior)) {
+                split(prior,b," ")
+                for (j=2;j<=7;j++) if ($j!=b[j]) exit 1
+                for (j=8;j<=14;j++) {
+                    old=substr(b[j],length(k[j-1])+2)+0
+                    if (v[j]<old || (j<=10 && v[j]==old)) exit 1
+                }
+            }
+        }
+        printf "%.0f\n",v[2]
+    }
+    END {if (NR!=1) exit 1}'
+}
+desk_observe() {
+    countdown=60
+    baseline=
+    while [ "$countdown" -gt 0 ]; do
+        snapshot=$(read_one kern.nxdp_session) || return 1
+        case "$snapshot" in
+            "desk=preparing gen=$1 "*|"desk=publishing gen=$1 "*|"desk=waiting gen=$1 "*|desk=busy) ;;
+            "desk=presenting gen=$1 "*)
+                if [ -z "$baseline" ]; then
+                    desk_row "$snapshot" "$1" run '' >/dev/null || return 1
+                    baseline=$snapshot
+                elif desk_row "$snapshot" "$1" run "$baseline" >/dev/null; then
+                    printf '%s\n' "$snapshot"
+                    return 0
+                fi ;;
+            *) return 1 ;;
+        esac
+        countdown=$((countdown-1))
+        /bin/sleep 0.20
+    done
+    return 1
+}
+if [ "$desktop" = 2 ]; then
+    live=$(read_one kern.nxdp_session) || stop 'Cannot read external session.'
+    serial=$(desk_row "$live" 0 stop '') || stop 'No active external session.'
+    /usr/sbin/sysctl -w "kern.nxdp_stop=$serial" >/dev/null || stop 'Session changed before stop.'
+    left=30
+    while [ "$left" -gt 0 ]; do
+        row=$(read_one kern.nxdp_session) || break
+        if desk_row "$row" "$serial" closed '' >/dev/null; then
+            printf '%s\n' "$row"
+            exit 0
+        fi
+        case "$row" in desk=retained*|desk=blocked*) break ;; esac
+        left=$((left-1)); /bin/sleep 0.20
+    done
+    stop 'External shutdown unconfirmed. Check nxdp_session and nxdp_plane.'
+fi
+
 # Re-request the existing port-0 subscription only. Never send a second
 # enable on failure. A successful receipt is distinct from a new notice.
 if [ "$refresh" = 1 ]; then
@@ -194,14 +277,14 @@ aux_result() {
         case "$row" in
             aux=busy|"aux=running gen=$1") ;;
             *)
-                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v scan="$scan" '
+                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v scan="$scan" -v desk="$desktop" '
                 NF!=28 || $1!="aux=" stage || $2!="gen=" g || $3!="input=" i ||
                 $6!="rail=2" || $7!="page=000" || $8!="reg=00000000" || $9!="value=00000000" ||
                 $10!~/^cold=[01]$/ || $11!~/^parked=[01]$/ ||
                 $12!="reverse=" (side=="cc2"?1:0) || $13!~/^hw=1[0-9a-f]+$/ || length($13)!=11 ||
                 $20!="err=0" {exit 1}
                 stage=="checked" {
-                    if ($4!=(scan?"step=dp-inspect":"step=dp-check") || $5!="stage=5" || $14!="writes=0" ||
+                    if ($4!=(desk?"step=dp-desk-check":scan?"step=dp-inspect":"step=dp-check") || $5!="stage=5" || $14!="writes=0" ||
                         $15!="restored=0" || $16!="frames=0" || $17!="ok=0" || $18!="defer=0" ||
                         $19!="stat=00000000" || $21!="edid=0" || $22!="lanes=0" ||
                         $23!="rate=0" || $24!="modes=0" || $25!="width=0" || $26!="height=0" ||
@@ -266,6 +349,12 @@ if [ "$aux" != 0 ]; then
         plane=$(plane_result "$g" "$p" checked '' '') || stop 'DPU preflight did not pass.'
         printf '%s\n' "$plane"
         [ "$aux" != check-scanout ] || exit 0
+        if [ "$desktop" = 1 ]; then
+            prep=$(read_one kern.nxdp_session) && desk_row "$prep" "$g" check '' >/dev/null &&
+                [ "$(read_one kern.nxdp_stop)" = 0 ] || stop 'No matching external display service.'
+            printf '%s\n' "$prep"
+            [ "$aux" != check-desktop ] || exit 0
+        fi
     fi
     [ "$aux" != check-aux ] || exit 0
     second=$(measure sample-follow "$g" "$p") || stop 'Second display pair rejected.'
@@ -276,7 +365,16 @@ if [ "$aux" != 0 ]; then
     if [ "$scan" = 1 ]; then
         [ "$(read_one kern.nxdp_plane)" = "$plane" ] || stop 'DPU owner changed after preflight.'
     fi
+    if [ "$desktop" = 1 ]; then
+        [ "$(read_one kern.nxdp_session)" = "$prep" ] || stop 'Desktop preparation changed.'
+    fi
     /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'
+    if [ "$desktop" = 1 ]; then
+        desk_observe "$1" && exit 0
+        /usr/sbin/sysctl -w "kern.nxdp_stop=$1" >/dev/null 2>&1 || :
+        read_one kern.nxdp_session >&2 || :
+        stop 'No confirmed desktop presentation. Check nxdp_session and nxdp_plane before retrying.'
+    fi
     if [ "$aux" = train-link ] || [ "$aux" = test-pattern ] || [ "$scan" = 1 ]; then
         wanted=trained
         if [ "$scan" = 1 ]; then wanted=scanout; fi

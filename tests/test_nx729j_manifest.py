@@ -32,7 +32,8 @@ class Manifest(unittest.TestCase):
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxPipe.h",
-                         "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h"} <= sources)
+                         "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
+                         "NxDpPresenter.h", "NxDesktopClient.inc"} <= sources)
         self.assertIn("'NxUsbNode', 'NxHostStart'", SCRIPT.read_text(encoding="utf-8"))
         self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
         self.assertEqual(len(re.findall(r"(?m)^\s*obj\s*=", SCRIPT.read_text(encoding="utf-8"))), 1)
@@ -53,6 +54,11 @@ class Manifest(unittest.TestCase):
                        "nxdp_pattern", "nxdp_video", "_nx_chart_submit", "_nx_chart_text",
                        "nxdp_scan_check", "nxdp_scan", "nxdp_plane",
                        "_nx_scan_check_submit", "_nx_scan_submit", "_nx_scan_text",
+                       "nxdp_desk_check", "nxdp_desktop", "nxdp_session",
+                       "_nx_desk_check_submit", "_nx_desk_submit", "_nx_desk_text",
+                       "nxdp_stop", "_nx_desk_stop_submit",
+                       "_nx_desktop_begin", "_nx_desktop_proof", "_nx_desktop_portal",
+                       "_nx_external_prepare", "_nx_external_signal",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",
                        "nxss_hid", "_nx_ss_hid_submit", "_nx_ss_hid_input", "nxss_check", "nxss_start", "_nx_ss_check_submit", "_nx_ss_submit", "_nx_ss_input",
                        "nxss_cold_check", "nxss_cold", "nxss_cold_hid",
