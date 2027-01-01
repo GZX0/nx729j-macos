@@ -1758,6 +1758,70 @@ class HardwareReports(unittest.TestCase):
                 live["hardware_report"](row, "adsp")
 
 
+class EpssReports(unittest.TestCase):
+    # Same layout as nx729j_tsens_host.cpp. A feedback value can differ
+    # from every requested level, including after a change of voter.
+    header = b"gen=4 age_ms=230 epss=complete cpu_dc=403/312/315 alarm=0/0/0 writes=0"
+    d0 = b"d0=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=960000/960000"
+    d1 = b"d1=ok levels=4 top_khz=1152000 voters=4 req_khz=300000/1152000 lmh_khz=979200/979200"
+    d2 = b"d2=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=998400/998400"
+    empty = b" levels=0 top_khz=0 voters=0 req_khz=0/0 lmh_khz=0/0"
+    full = b" ".join((header, d0, d1, d2))
+
+    def parse(self, data):
+        return live["hardware_report"](data, "epss")
+
+    def test_cached_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = self.full + b"\n"
+            report = live["collect"](TARGET, hardware="epss")
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxepss\n")
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(report, self.parse(self.full))
+        self.assertIn("epss=complete gen=4 cached_ms=230 alarm_zones=0 writes=0", report)
+        self.assertIn("cpu=0-2 state=ok hottest=40.3C", report)
+        self.assertIn("cpu=3-6 state=ok hottest=31.2C", report)
+        self.assertIn("cpu=7 state=ok hottest=31.5C", report)
+        self.assertIn("voters=4 req_khz=300000/1152000 lmh_khz=979200/979200", report)
+
+    def test_partial_and_moving(self):
+        moving = b"d2=moving levels=40 top_khz=3187200 voters=1 req_khz=0/0 lmh_khz=0/2956800"
+        hdr = self.header.replace(b"complete", b"partial").replace(
+            b"403/312/315 alarm=0/0/0", b"-400/1500/0 alarm=ffff/ffff/1ff")
+        data = b" ".join((hdr, b"d0=off"+self.empty, b"d1=na"+self.empty, moving))
+        out = self.parse(data)
+        self.assertIn("alarm_zones=41", out)
+        self.assertIn("state=off hottest=-40.0C levels=0 top_khz=na", out)
+        self.assertIn("state=na hottest=150.0C", out)
+        self.assertIn("state=moving hottest=0.0C", out)
+        self.assertIn("req_khz=na/na lmh_khz=na/2956800", out)
+        for bad in [data.replace(b"partial", b"complete"), data.replace(b"moving", b"ok"),
+                    data.replace(moving, b"d2=na"+self.empty).replace(b"off", b"na"),
+                    data.replace(b"req_khz=0/0", b"req_khz=0/300000"),
+                    data.replace(b"d0=off levels=0", b"d0=off levels=1")]:
+            with self.assertRaises(ValueError):
+                self.parse(bad)
+
+    def test_corrupt_reports_do_not_echo(self):
+        for old, new in ((b"gen=4", b"gen=0"), (b"gen=4", b"gen=18446744073709551616"),
+                         (b"age_ms=230", b"age_ms=18446744073709551616"), (b"403", b"1501"),
+                         (b"403", b"-401"), (b"403", b"-0"), (b"complete", b"partial"),
+                         (b"0/0/0", b"0/0/200"), (b"0/0/0", b"00/0/0"), (b"writes=0", b"writes=1"),
+                         (b"d1=ok", b"d0=ok"), (b"d0=ok", b"d0=moving"), (b"levels=4", b"levels=41"),
+                         (b"levels=4", b"levels=1"), (b"top_khz=1152000", b"top_khz=4032000"),
+                         (b"voters=4", b"voters=3"), (b"voters=1", b"voters=2"),
+                         (b"300000/1152000", b"1152000/300000"), (b"300000/1152000", b"300000/1160000"),
+                         (b"768000/768000", b"768000/960000"), (b"300000/", b"299999/"),
+                         (b"960000/960000", b"4032000/0"), (b"979200/979200", b"300000/0"),
+                         (b"998400/998400", b"0/01"), (b"gen=4", b"gen=4 PRIVATE")):
+            self.assertIn(old, self.full)
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "output withheld"):
+                self.parse(self.full.replace(old, new, 1))
+        for row in (b"", self.full + b"\n\n", self.full + b"\x00PRIVATE", self.full*3):
+            with self.assertRaisesRegex(ValueError, r"^Unexpected EPSS snapshot\. Raw output withheld\.$"):
+                self.parse(row)
+
+
 class Temperatures(unittest.TestCase):
     full = (b"TSENS st=ok units=dC cpu=403 gpu=508 cpu0_2=403 cpu3_6=312 cpu7=315 ddr=409 "
             b"mapped=7 ready=7 valid=ffe0/20e/1fe enabled=ffe0/20e/1fe alarm=1000/0/0 v=20000000/20000000/20000000")

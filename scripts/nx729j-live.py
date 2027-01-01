@@ -79,6 +79,7 @@ HARDWARE_QUERIES = {
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
+    "epss": "/usr/sbin/sysctl -n kern.nxepss",
     # The only device-tree records returned by this command are counts
     # below our own provider. Bracket the registry walk with kernel counters.
     "usb-hid": r"""/bin/sh -c '
@@ -1213,6 +1214,61 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+def _epss_report(data):
+    """Only the kernel's last EPSS request and LMh samples, never a speed test."""
+    message = "Unexpected EPSS snapshot. Raw output withheld."
+
+    def check(ok):
+        if not ok:
+            raise ValueError(message)
+
+    def rate(khz):
+        return 0 < khz <= 4000000 and (khz == 300000 or not khz % 19200)
+
+    def observed(khz):
+        return str(khz) if khz else "na"
+
+    check(data and len(data) < 512)
+    parts = data.removesuffix(b"\n").split(b" ")
+    check(len(parts) == 24)
+    header = re.fullmatch(
+        rb"gen=([1-9][0-9]{0,19}) age_ms=(0|[1-9][0-9]{0,19}) epss=(complete|partial) "
+        rb"cpu_dc=(-?[0-9]{1,4})/(-?[0-9]{1,4})/(-?[0-9]{1,4}) "
+        rb"alarm=([0-9a-f]{1,4})/([0-9a-f]{1,4})/([0-9a-f]{1,3}) writes=0", b" ".join(parts[:6]))
+    check(header and int(header[1]) < 1 << 64 and int(header[2]) < 1 << 64 and int(header[9], 16) < 512)
+    temps = [int(header[i]) for i in (4, 5, 6)]
+    check(all(-400 <= t <= 1500 and str(t).encode() == header[i+4] for i, t in enumerate(temps)))
+    alarms = [int(header[i], 16) for i in (7, 8, 9)]
+    check(all(format(mask, "x").encode() == header[i+7] for i, mask in enumerate(alarms)))
+    summary = [f"epss={header[3].decode()} gen={int(header[1])} cached_ms={int(header[2])} "
+               f"alarm_zones={sum(m.bit_count() for m in alarms)} writes=0"]
+    received = 0
+    for i, (group, cores) in enumerate((("0-2", 3), ("3-6", 4), ("7", 1))):
+        start = 6 + 6*i
+        row = re.fullmatch(
+            rb"d" + str(i).encode() + rb"=(ok|moving|off|na) levels=([0-9]{1,2}) top_khz=([0-9]{1,7}) "
+            rb"voters=([0-9]) req_khz=([0-9]{1,7})/([0-9]{1,7}) lmh_khz=([0-9]{1,7})/([0-9]{1,7})",
+            b" ".join(parts[start:start+6]))
+        check(row and all(n == b"0" or not n.startswith(b"0") for n in row.groups()[1:]))
+        status = row[1].decode()
+        levels, top, voters, low, high, a, b = map(int, row.groups()[1:])
+        received += status != "na"
+        if status in ("off", "na"):
+            check(not any((levels, top, voters, low, high, a, b)))
+        else:
+            check(2 <= levels <= 40 and rate(top) and voters in (1, cores) and
+                  all(r <= 4000000 and not r % 19200 for r in (a, b)))
+            if status == "moving":
+                check(not low and not high)
+            else:
+                check(rate(low) and rate(high) and low <= high <= top and (voters > 1 or low == high))
+        summary.append(f"cpu={group} state={status} hottest={temps[i]/10:.1f}C levels={levels} "
+                       f"top_khz={observed(top)} voters={voters} req_khz={observed(low)}/{observed(high)} "
+                       f"lmh_khz={observed(a)}/{observed(b)}")
+    check(received and (received == 3) == (header[3] == b"complete"))
+    return "\n".join(summary)
+
+
 _NATIVE_FIELDS = ("native gen phase err port claims devices active pipes pending requests completed "
                   "aborted denied route_err route speed unsupported setup ports addressed isolated "
                   "selected input lost controls bitmap blocked stale keys mouse").split()
@@ -1661,6 +1717,8 @@ def hardware_report(data, mode):
         return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "epss":
+        return _epss_report(data)
     if mode == "usb-hid":
         return _usb_hid(data)
     if mode == "adsp-load":
