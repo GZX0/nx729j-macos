@@ -24,6 +24,9 @@ test_sysctl() {
     case "$*" in
         "-n kern.nxss_check"|"-n kern.nxss_start"|"-n kern.nxss_hid") echo 0 ;;
         "-n kern.nxss_cold_check"|"-n kern.nxss_cold"|"-n kern.nxss_cold_hid") echo 0 ;;
+        "-n kern.nxss_read"|"-n kern.nxss_cold_read") echo 0 ;;
+        "-w kern.nxss_read=10") echo marker >> actions ;;
+        "-w kern.nxss_cold_read=10") echo cold-marker >> actions ;;
         "-n kern.nxhost_audit") cat audit ;;
         "-n kern.nxhost") cat result ;;
         "-w kern.nxss_check=9") echo check >> actions ;;
@@ -69,6 +72,8 @@ class Pipe(unittest.TestCase):
                                cwd=td, env=dict(os.environ, trust=trust))
             prefix="cold-" if action.startswith("cold-") else ""
             expected=["measure", prefix+"check", "measure", prefix+("paired" if action.endswith("hid") else "start")]
+            if action.endswith("read-marker"):
+                expected[3:]=[prefix+"marker"]
             if action.endswith("keep-hid"):
                 expected[3:]=["arm",prefix+"paired","end"]
             self.assertEqual((Path(td)/"actions").read_text().splitlines(), expected[:calls], p.stderr)
@@ -100,6 +105,28 @@ class Pipe(unittest.TestCase):
         row=("watch=live root=10 input=6 mode=1 port=12 pair=8 rounds=2 stop=0 reason=0 "
              "inputs=2 kbd_reports=123 mouse_reports=458")
         self.simulate("cold-keep-hid",audit=audit,result=row,calls=5,success=True)
+
+    def test_marker(self):
+        proof=RESULT.replace("step=hub","step=marker").replace("xhc=12 result=15 completions=9",
+             "xhc=26 result=23 completions=142")+(" media=10 port=3 downstream=5000 cc=1 bot=6 "
+             "tags=17 replies=17 file=6 reads=14 matched=65536 verified=1 unresolved=0")
+        self.simulate("read-marker",result=proof,success=True)
+        high=proof.replace("mbps=5000","mbps=10000")
+        self.simulate("read-marker",result=high,success=True)
+        self.simulate("read-marker",result=high.replace("downstream=5000","downstream=10000"),success=True)
+        self.simulate("cold-read-marker",audit=AUDIT.replace("pipe","cold"),
+                      result=proof+" cold=1 qmp=0 isolated=1",success=True)
+        self.simulate("cold-read-marker",audit=AUDIT.replace("pipe","cold"),result=proof)
+        self.simulate("probe",result=proof)
+        self.simulate("read-marker",result=RESULT)
+        for before,after in (("halted=1","halted=0"),("verified=1","verified=0"),("cc=1","cc=13"),
+                             ("matched=65536","matched=65535"),("unresolved=0","unresolved=1"),
+                             ("replies=17","replies=16"),("reads=14","reads=11"),("gen=10","gen=9"),
+                             ("downstream=5000","downstream=10000"),("port=3","port=9"),
+                             ("media=10","media=9"),("file=6","file=4")):
+            self.simulate("read-marker",result=proof.replace(before,after))
+        self.simulate("read-marker",result=proof+" extra=0")
+        self.simulate("read-marker",result=proof+"\n"+proof)
 
     def test_continuous_companion(self):
         row=("watch=live root=10 input=6 mode=1 port=12 pair=8 rounds=2 stop=0 reason=0 "

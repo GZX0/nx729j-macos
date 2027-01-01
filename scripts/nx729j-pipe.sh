@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: MIT
 # Powered, plain USB 3 dock only. Leave it empty for audit/probe.
 # Only hid or keep-hid may configure the USB2 companion and its keyboard/mouse.
+# read-marker is separate: connect only a dedicated, already powered
+# test stick with NX729J.BIN. No media writes, mounts, or fallback.
 # Warm and cold requests are distinct. Only an explicit cold launch
 # programs USB QMP. No DP, VBUS requests, outlet switching or fallback.
 set -efu
@@ -9,14 +11,14 @@ unset CDPATH ENV BASH_ENV
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|[cold-]audit|[cold-]probe|[cold-]hid|[cold-]keep-hid'
-check=nxss_check; start=nxss_start; paired=nxss_hid; path=pipe
+[ "$#" = 1 ] || stop 'Usage: sh nx729j-pipe.sh status|[cold-]audit|[cold-]probe|[cold-]hid|[cold-]keep-hid|[cold-]read-marker'
+check=nxss_check; start=nxss_start; paired=nxss_hid; marker=nxss_read; path=pipe
 case "$1" in
     status) /usr/sbin/sysctl -n kern.nxhost_audit kern.nxhost; exit 0 ;;
-    audit|probe|hid|keep-hid) action=$1 ;;
-    cold-audit|cold-probe|cold-hid|cold-keep-hid)
+    audit|probe|hid|keep-hid|read-marker) action=$1 ;;
+    cold-audit|cold-probe|cold-hid|cold-keep-hid|cold-read-marker)
         action=${1#cold-}; path=cold
-        check=nxss_cold_check; start=nxss_cold; paired=nxss_cold_hid ;;
+        check=nxss_cold_check; start=nxss_cold; paired=nxss_cold_hid; marker=nxss_cold_read ;;
     *) stop 'Unknown operation.' ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -37,6 +39,9 @@ esac
 [ "$(/usr/sbin/sysctl -n "kern.$check")" = 0 ] &&
     [ "$(/usr/sbin/sysctl -n "kern.$start")" = 0 ] || stop 'No matching PIPE interface.'
 keep=0
+if [ "$action" = read-marker ]; then
+    [ "$(/usr/sbin/sysctl -n "kern.$marker")" = 0 ] || stop 'No SuperSpeed marker interface.'
+fi
 if [ "$action" = keep-hid ]; then
     [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
         stop 'Need a trusted HID watch helper.'
@@ -104,6 +109,7 @@ set -- $pair
 gen=$1; input=$2
 key=$start
 if [ "$action" = hid ]; then key=$paired; fi
+if [ "$action" = read-marker ]; then key=$marker; fi
 if [ "$keep" = 1 ]; then
     watch_arm "$gen" "$input" 1 || stop 'No renewal grant on this powered dock.'
 fi
@@ -124,6 +130,35 @@ if [ "$path" = cold ]; then
         *"$suffix") record=${record%"$suffix"} ;;
         *) stop 'Cold PHY completion or isolation not confirmed. Read status.' ;;
     esac
+fi
+if [ "$action" = read-marker ]; then
+    printf '%s\n' "$record" | /usr/bin/awk -v g="$gen" -v i="$input" '
+        function valid(n,k,low,high,  s) {
+            if (index($n,k "=")!=1) exit 1
+            s=substr($n,length(k)+2)
+            if (s!~/^[1-9][0-9]*$/ || length(s)>10 || s+0<low || s+0>high) exit 1
+            return s+0
+        }
+        NR==1 && NF==32 && $1=="host=hub" && $2==("gen=" g) && $3=="step=marker" &&
+            $4==("input=" i) && $5=="rail=2" && $6=="page=000" && $7=="dma=2" && $8=="pinned=1" &&
+            $9=="phy=10" && $10=="err=0" && $11~/^reg=[0-9a-f]+$/ && $12~/^value=[0-9a-f]+$/ &&
+            $13~/^writes=[1-9][0-9]*$/ && $14=="repeater=0" && $15=="xhc=26" &&
+            $16=="result=23" && $18=="halted=1" && $19~/^mbps=(5000|10000)$/ &&
+            $21=="media=10" && $22~/^port=[1-8]$/ && $23~/^downstream=(5000|10000)$/ &&
+            $24=="cc=1" && $25=="bot=6" && $28=="file=6" && $30=="matched=65536" &&
+            $31=="verified=1" && $32=="unresolved=0" {
+            valid(17,"completions",80,255); valid(20,"config",1,255)
+            if ($19=="mbps=5000" && $23!="downstream=5000") exit 1
+            tags=valid(26,"tags",13,21)
+            if (valid(27,"replies",13,21)!=tags) exit 1
+            reads=valid(29,"reads",10,14)
+            gap=tags-reads
+            if (reads%2 || (gap!=3 && gap!=5 && gap!=7)) exit 1
+            ok=1
+        }
+        END {if (NR!=1 || !ok) exit 1}' || stop 'No complete read-only marker check. Read status.'
+    printf '%s\n' "$line"
+    exit 0
 fi
 if [ "$action" = hid ]; then
     printf '%s\n' "$record" | /usr/bin/awk -v g="$gen" -v i="$input" '
