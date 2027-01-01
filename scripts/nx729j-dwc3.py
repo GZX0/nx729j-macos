@@ -47,10 +47,9 @@ constexpr uint32_t kIrq = 133 + 32;
     # An optional weak_import would still need to resolve at static link.
     # No boot argument may synthesize board ownership.
     replace("bool bringUp() {", "bool bringUp(bool (*claimResources)(nx_qmp::Grant &)) {")
-    replace("return bringUp();", "return bringUp(nullptr);")
     replace("    if (!gPhyMuxLock) gPhyMuxLock = IOLockAlloc();",
             "    nx_qmp::Grant grant{};\n"
-            "    if (!claimResources || !claimResources(grant) || !grant.device()) {stage(-18); return false;}")
+            "    if (!claimResources || !claimResources(grant) || !grant.valid()) {stage(-18); return false;}")
     section("    stage(2);", "    stage(3);")
     section("    stage(5);", "    stage(6);")
     # These SM8550 domains use POLL_CFG_GDSCR. Do not accept the down bit
@@ -108,11 +107,11 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     section("// PS5169 retimer on", "// QMP USB3/DP combo PHY")
     section("// The USB 3 path,", "}  // namespace")
     section("    gSuperSpeed = superSpeedInit();", "    stage(8);",
-            "    if (!grant.device() || !qmpInit(grant) || !grant.device()) {stage(-7); return false;}\n")
-    replace("    if (!gdsc(0x50018, 6)", "    if (!grant.device() || !gdsc(0x50018, 6)")
-    replace("    if (!clocksAndResets())", "    if (!grant.device() || !clocksAndResets())")
-    replace("    if (!repeater(true, false))", "    if (!grant.device() || !repeater(true, false))")
-    replace("    phyInit();", "    if (!grant.device()) {stage(-18); return false;}\n    phyInit();")
+            "    if (!grant.valid() || !qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n")
+    replace("    if (!gdsc(0x50018, 6)", "    if (!grant.valid() || !gdsc(0x50018, 6)")
+    replace("    if (!clocksAndResets())", "    if (!grant.valid() || !clocksAndResets())")
+    replace("    if (!repeater(true, false))", "    if (!grant.valid() || !repeater(true, false))")
+    replace("    phyInit();", "    if (!grant.valid()) {stage(-18); return false;}\n    phyInit();")
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;
@@ -167,35 +166,50 @@ bool qmpInit(const nx_qmp::Grant &grant) {
         ok = nx_eusb2::configure(init, host, owns, read, write,
                                  [](unsigned us) {IODelay(us);}) == nx_eusb2::Ready;
 """)
-    # Preserve both ABI classes. Only ever route the device controller.
-    section("bool gForceHost;", "void wantRole(", "QcomDwc3Nub *gDeviceNub;\n")
-    replace("    gRoleWanted = role;", "    gRoleWanted = role == kRoleDevice ? kRoleDevice : kRoleNone;")
-    replace("    wantRole(gForceHost ? kRoleHost : role);", "    wantRole(role);")
-    section("void forceHostThread(", "void leaveRole(")
-    section("    } else if (role == kRoleHost && gHostNub)", "        QcomDwc3Nub::route(gDeviceNub);", """\
-    }
-}
-void enterRole(int role) {
-    if (role == kRoleDevice) {
-""")
-    section("void hostStats()", "void roleThread(")
-    section("            if (gRoleApplied != kRoleHost)", "        const int role = gRoleWanted;", """\
-            IOLockSleep(gRoleLock, &gRoleWanted, THREAD_UNINT);
-        }
-""")
-    replace("        if (role == kRoleHost) gDeviceStackAllowed = false;\n", "")
-    replace("!gRoleLock || !mapRegion(gGlobals, kAppleWindow, 0x1000) || !mapRegion(gXhciRegs, kCore, 0x1000) ||",
-            "!gRoleLock ||")
-    section("// Board DisplayPort Alt-Mode", 'extern "C" void qcom_dwc3_host_load', """\
-extern "C" int qcom_ps5169_set_mode(uint8_t, bool, uint16_t *) {return -19;}
-extern "C" int qcom_qmp_set_dp_mode(bool, bool, bool) {return -19;}
-""")
-    section('extern "C" uint32_t qcom_ucsi_request_data_host(', 'extern "C" bool qcom_ucsi_connection(', """\
-extern "C" uint32_t qcom_ucsi_request_data_host(uint8_t *) {return 0;}
-extern "C" int qcom_ucsi_data_host(void) {return -95;}
-""")
-    section("        // usb-host=<seconds>", "        gRoleLock =")
-    section("        if (forced &&", "        __atomic_thread_fence(")
+    # Keep the upstream host-role implementation.  The old private build
+    # stripped it and forced kRoleDevice, which made a Hub impossible to
+    # enumerate even after the controller was brought up.  Host transitions
+    # are still serialized by roleThread and are only requested by the UCSI
+    # partner report below.
+    #
+    # Do not remove the host mappings or qcom_ucsi_data_host().  The board
+    # grant passed to bringUp() is the admission control for the first MMIO,
+    # while roleThread remains the single owner of subsequent role changes.
+
+    # Add a small board-owned Grant provider.  It derives only from a fresh
+    # UCSI connector status and revalidates the exact generation/status before
+    # every QMP access.  This intentionally admits USB3 only for the settled
+    # host contract which advertises the USB lane bit.  No VBUS or rail change
+    # is initiated by this callback.
+    replace('namespace {\n// The DWC3 global',
+            'extern QcomUcsi gUcsi;\n\nnamespace {\n'
+            'bool boardGrantCurrent(const nx_qmp::Grant &g) {\n'
+            '    return gUcsi.ready && gUcsi.status_valid && gUcsi.connected && gUcsi.usb &&\n'
+            '           gUcsi.connection_generation == g.route.generation &&\n'
+            '           gUcsi.status == g.route.status;\n'
+            '}\n'
+            'bool boardGrant(nx_qmp::Grant &g) {\n'
+            '    if (!gUcsi.ready || !gUcsi.status_valid || !gUcsi.connected || !gUcsi.usb) return false;\n'
+            '    const uint32_t s = gUcsi.status, gen = gUcsi.connection_generation;\n'
+            '    const unsigned power = (s >> 16) & 7u, peer = s >> 29;\n'
+            '    if (!gen || !nx_ucsi::View::stableForRouting(s) || !power || power > 5) return false;\n'
+            '    const bool source = s & (1u << 20);\n'
+            '    const nx_qmp::Data data = gUcsi.partner == kUcsiPartnerDfp ? nx_qmp::Data::Device :\n'
+            '        (gUcsi.partner == kUcsiPartnerUfp || gUcsi.partner == kUcsiPartnerCableUfp) ? nx_qmp::Data::Host : nx_qmp::Data::None;\n'
+            '    if (data == nx_qmp::Data::None) return false;\n'
+            '    if (data == nx_qmp::Data::Host && (!(s & (1u << 22)) || power != 3 || (peer != 2 && peer != 4))) return false;\n'
+            '    g.route = {nx_qmp::Mode::Usb3, data, false, source, gen, gen, s};\n'
+            '    const uint8_t sink = power == 5 ? 2 : power == 4 ? 4 : 8;\n'
+            '    g.cc = {gen, s, 0x29, source ? 0 : sink, source ? uint8_t(8) : uint8_t(0), 0x39, true};\n'
+            '    g.current = boardGrantCurrent;\n'
+            '    return g.valid();\n'
+            '}\n'
+            'extern "C" bool qcom_dwc3_claim_resources(nx_qmp::Grant &g) {return boardGrant(g);}\n'
+            '// The DWC3 global')
+    # Remove the old signature shim and call-site replacement.  The provider
+    # is now mandatory and is supplied by UsbProbe at the deferred start.
+    replace('extern "C" bool qcom_dwc3_bring_up(void) {return bringUp();}',
+            'extern "C" bool qcom_dwc3_bring_up(bool (*claimResources)(nx_qmp::Grant &)) {return bringUp(claimResources);}')
     return src
 
 
