@@ -185,7 +185,15 @@ static uint32_t native_wifi_stats[29], native_wifi_mhi[16];
 static uint64_t native_bluetooth_stats[32];
 static int native_gpu_addon_stage = 1;
 static unsigned requests, owners, btArg, terminated;
-static const char *radioArg;
+static const char *radioArg, *dspArg="0", *coArg="1";
+static unsigned liveChecks, stopAt;
+static bool linkLive;
+extern "C" bool nx_adsp_qup_live(bool admission) {
+    ++liveChecks;
+    if (stopAt==liveChecks) linkLive=false;
+    if (admission) assert(!strcmp(dspArg,"2") && !strcmp(coArg,"1") && !radioArg);
+    return linkLive;
+}
 static bool validNode, radioNode, malformedSpeed, sleepEnabled;
 static bool threadFail, hold;
 static uint64_t nowNs(void *) { return 0; }
@@ -243,7 +251,7 @@ static bool PE_parse_boot_argn(const char *name, unsigned *out, size_t) {
 static bool PE_parse_boot_arg_str(const char *name, char *out, size_t size) {
     assert(size == 3);
     const char *s = !strcmp(name, "bluetooth") ? radioArg : !strcmp(name, "wifi") ? "5" :
-                    !strcmp(name, "adsp") ? "0" :
+                    !strcmp(name, "adsp") ? dspArg : !strcmp(name,"nx-co") ? coArg :
                     !strcmp(name, "platform-sleep") && !sleepEnabled ? "0" : "1";
     if (!s) return false;
     memcpy(out, s, strlen(s) + 1);
@@ -555,6 +563,30 @@ static void checkAudit() {
     }
     revokeAt=0;
     assert(clockReleases+3==clockRanges); // three failed opens above
+    assert(!liveChecks);
+    nxAudit = {};
+    const unsigned beforeRequest=requests;
+    dspArg="02";
+    assert(nx_bt_audit_status(out,sizeof out)==-ENOTSUP);
+    dspArg="2"; coArg="0";
+    assert(nx_bt_audit_status(out,sizeof out)==-ENOTSUP);
+    coArg="1"; radioArg="0";
+    assert(nx_bt_audit_status(out,sizeof out)==-ENOTSUP);
+    radioArg=nullptr;
+    assert(!liveChecks && nx_bt_audit_status(out,sizeof out)==-EBUSY);
+    assert(requests==beforeRequest && nxAudit.state==NxBtAudit::Idle);
+    linkLive=true; liveChecks=0;
+    se[0x764/4]=0;
+    reboot(0);
+    const unsigned allChecks=liveChecks;
+    assert(allChecks>10 && nxAudit.staged && strstr(out,"irq493=60 gcc=stable"));
+    for (unsigned fault=2;fault<=allChecks;++fault) {
+        stopAt=fault; liveChecks=0; linkLive=true;
+        reboot(EBUSY);
+        assert(!linkLive && strstr(out,"pins=skipped irq493=na gcc=skipped") && !clockActive);
+    }
+    dspArg="0"; stopAt=0;
+    reboot(0);
     for (unsigned change = 0; change <= 5; ++change) {
         NxBtPins pins{};
         unsigned calls = 0;

@@ -81,6 +81,14 @@ static bool nxBoardOpen(const NxAuditLease &guard) {
     return guard.acquired && nxBoardLive() && nx_online::allowed() &&
            nx_online::digit("nx-panel",4) && nxBoardLive();
 }
+// Passive QUP checks take no RSC, clock or IRQ ownership. Never keep the
+// ADSP lease across FAT reads. Admission is serialized against the handoff,
+// then the independent worker rechecks only the published liveness bits.
+extern "C" bool nx_adsp_qup_live(bool admission) {
+    if (!admission) return nxBoardLive();
+    NxAuditLease guard;
+    return nxBoardOpen(guard);
+}
 extern "C" int nx_adsp_observe_pads(char *text, unsigned size,
                                     int (*sample)(char *, unsigned, bool (*)())) {
     if (!text || size<2 || !sample) return -EINVAL;

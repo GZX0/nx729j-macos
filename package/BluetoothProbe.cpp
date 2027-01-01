@@ -780,6 +780,7 @@ int processSeen(struct proc *process,void *found) {
     }
 }
 #if defined(NX729J_WCN) && NX729J_WCN && defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern "C" bool nx_adsp_qup_live(bool);
 namespace {
 // A separate executor, not a Bluetooth power state. No MAC publication,
 // TTY, UART access, DMA, IRQ attachment or WCN votes. Only after
@@ -865,7 +866,7 @@ struct NxBtAudit {
     int check, error;
     NxBtPins pins;
     unsigned irqFlags;
-    bool irqValid;
+    bool irqValid, staged;
     nx_bt::UartClock clocks;
 } nxAudit{};
 
@@ -879,6 +880,7 @@ struct NxBtBudget {
     bool expired;
     static int limited(void *opaque, uint64_t offset, void *out, size_t bytes) {
         auto &b = *static_cast<NxBtBudget *>(opaque);
+        if (nxAudit.staged && !nx_adsp_qup_live(false)) return EBUSY;
         if (!b.remaining || nowNs(nullptr) >= b.deadline) {
             b.expired = true;
             return EIO;
@@ -889,7 +891,8 @@ struct NxBtBudget {
 };
 
 bool nxBtReady() {
-    return native_gpu_addon_stage >= 1 && native_wifi_stats[0] == 17 &&
+    return (!nxAudit.staged || nx_adsp_qup_live(false)) &&
+           native_gpu_addon_stage >= 1 && native_wifi_stats[0] == 17 &&
            native_wifi_stats[15] == 0x110717cb && native_wifi_mhi[0] == 21 &&
            sheng_wcn_power_owners() == (1u << SHENG_WCN_WLAN);
 }
@@ -984,6 +987,7 @@ void nxBtAudit(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "nx729j-bt-audit");
     nxAudit.check = -1;
     nxAudit.error = nxBtVerify();
+    if (nxAudit.staged && !nxBtReady()) nxAudit.error = EBUSY;
     if (!nxAudit.error && nxAudit.check == NxBtOk && nxAudit.files == 46 && nxBtReady()) {
         nxAudit.pins.capture();
         uint32_t flags = 0;
@@ -993,6 +997,12 @@ void nxBtAudit(void *, wait_result_t) {
             nxAudit.irqValid = true;
             nxBtClocks();
         }
+    }
+    if (nxAudit.staged && !nxBtReady()) {
+        nxAudit.error = EBUSY;
+        nxAudit.pins = {};
+        nxAudit.irqValid = false;
+        nxAudit.clocks = {};
     }
     __atomic_store_n(&nxAudit.state, NxBtAudit::Done, __ATOMIC_RELEASE);
     thread_terminate(current_thread());
@@ -1039,17 +1049,22 @@ extern "C" int nx_bt_audit_status(char *text, unsigned capacity) {
         return PE_parse_boot_arg_str(name, buf, sizeof buf) && buf[0] == digit && !buf[1];
     };
     char radio[3] = {};
-    if ((PE_parse_boot_arg_str("bluetooth", radio, sizeof radio) && (radio[0] != '0' || radio[1])) ||
+    const bool staged = exact("adsp", '2');
+    if ((PE_parse_boot_arg_str("bluetooth", radio, sizeof radio) && (staged || radio[0] != '0' || radio[1])) ||
         !exact("wifi", '5') || !exact("nx-wcn-power", '1') || !exact("nx-dma", '1') ||
-        !exact("adsp", '0') || !exact("platform-sleep", '0') || !exact("native-ufs-root", '1'))
+        (staged ? !exact("nx-co", '1') : !exact("adsp", '0')) ||
+        !exact("platform-sleep", '0') || !exact("native-ufs-root", '1'))
         return -ENOTSUP;
     if (__atomic_load_n(&nxAudit.state, __ATOMIC_ACQUIRE) != NxBtAudit::Idle)
         return nx_bt_audit_snapshot(text, capacity);
     if (native_gpu_addon_stage < 1 || native_wifi_stats[0] != 17 || native_wifi_mhi[0] != 21)
         return -EBUSY;
+    // A busy ADSP start must not consume this boot's only inventory.
+    if (staged && !nx_adsp_qup_live(true)) return -EBUSY;
     uint32_t idle = NxBtAudit::Idle;
     if (__atomic_compare_exchange_n(&nxAudit.state, &idle, NxBtAudit::Running, false,
                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        nxAudit.staged = staged;
         thread_t thread = nullptr;
         if (kernel_thread_start(nxBtAudit, nullptr, &thread) == KERN_SUCCESS)
             thread_deallocate(thread);

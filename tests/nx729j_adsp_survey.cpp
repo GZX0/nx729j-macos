@@ -1052,6 +1052,7 @@ static void beforeClaimTests() {
 static unsigned boardFault,boardVisits;
 static int boardReader(char *text,unsigned size,bool (*ready)()) {
     assert(nxAuditBusy && ready() && nxOnlineState==3);
+    assert(!nx_adsp_qup_live(true) && nx_adsp_qup_live(false));
     ++boardVisits;
     char other[128];
     assert(nx_adsp_before_claim(other,sizeof other,beforeClaimReader)==-EBUSY && !*other);
@@ -1086,15 +1087,18 @@ static void boardTests(unsigned total) {
         native_adsp_stats[0]=StReady;
     };
     assert(!nxStagedClaim && !nxStagedState && !native_adsp_stats[0]);
+    assert(!nx_adsp_qup_live(true) && !nx_adsp_qup_live(false));
     assert(nx_adsp_observe_pads(nullptr,0,boardReader)==-EINVAL);
     assert(nx_adsp_observe_pads(text,sizeof text,nullptr)==-EINVAL);
     reset();
     if (nx_online::digit("nx-panel",4)) {
+        assert(nx_adsp_qup_live(true) && nx_adsp_qup_live(false) && !nxAuditBusy);
         assert(pads()==4 && !strcmp(text,"pads") && boardVisits==1);
         for (boardFault=1;boardFault<=12;++boardFault) {
             assert(pads()==(boardFault<10?-EBUSY:boardFault==10?-EIO:-EOVERFLOW));
             assert(!*text && !nxAuditBusy && boardVisits==boardFault+1);
             if (boardFault<10) {
+                assert(!nx_adsp_qup_live(true) && !nx_adsp_qup_live(false));
                 assert(pads()==-EBUSY && !*text && boardVisits==boardFault+1);
                 assert(nx_soc_status(text,sizeof text)==-EBUSY && !*text);
             }
@@ -1110,6 +1114,7 @@ static void boardTests(unsigned total) {
         sleepAt=0;
         assert(nx_soc_status(text,sizeof text)>0 && strstr(text,"hw=11 ver=65536 sub=0 mtp=0"));
     } else {
+        assert(!nx_adsp_qup_live(true));
         assert(pads()==-EBUSY && !*text && !boardVisits);
         assert(nx_soc_status(text,sizeof text)==-EBUSY && !*text && initial==maps);
     }
