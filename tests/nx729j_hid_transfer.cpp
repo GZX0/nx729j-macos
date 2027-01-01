@@ -53,7 +53,15 @@ struct Model {
     unsigned downGood=5,downTt=24,parkedHubs=0,markedDown=0,bridgeSlot=0;
     bool shortHub=false,badChildAddress=false,badTranslator=false;
     bool native=false,boardNative=false,stopLate=false,noStop=false;
-    Ring statusIn{};
+    Ring statusIn{},branchIn{};
+    unsigned branchPending=0,branchEvents=0,branchStops=0;
+    bool keepBranchCursor=false,lateBranch=false;
+    void branchEvent(unsigned mask,unsigned bytes=2,unsigned code=0) {
+        assert(native && bridgeSlot && branchPending && bytes && bytes<=2);
+        mem.put(map(bridgeSlot)+0x1800,mask);
+        event(branchPending,bridgeSlot,7,code?code:(bytes==2?1:13),2-bytes);
+        branchPending=0;
+    }
     unsigned statusPending=0,indications=0,acks=0;
     void nativeMode() {
         native=true;
@@ -182,6 +190,12 @@ struct Model {
                 if (failDisable==id) { transaction(id);failDisable=0; }
                 if (s.port==bridge && bridge) {
                     for (unsigned j=2;j<=5;++j) assert(!slot[j].enabled || slot[j].port<=8);
+                    if (branchPending) {
+                        assert(native && id==bridgeSlot);
+                        if (lateBranch) branchEvent(2);
+                        else event(branchPending,id,7,26,2);
+                        branchPending=0;++branchStops;
+                    }
                     bridgeSlot=downSelected=0;
                 }
                 if (ntorn<6) torn[ntorn++]=s.port;
@@ -246,6 +260,7 @@ struct Model {
                             assert(mem.get(dst+0x1200+31*16+12)==((6u<<10)|3));
                             copy(actual,ep);mem.put(actual,mem.get(actual)|1);
                             bridgeSlot=id; ++parkedHubs;
+                            if (native) branchIn.init(dst+0x1200,32);
                         }
                     } else {
                         auto &child=device[s.port];
@@ -440,6 +455,16 @@ struct Model {
         assert(id);complete(id,0);complete(id,1);
     }
     void intr(unsigned id,unsigned dci) {
+        if (native && id>1 && bridgeSlot==id) {
+            assert(!branchPending && dci==7 && markedDown && downSelected);
+            const auto a=branchIn.take(mem),dst=map(id);
+            assert(mem.get(a)==iova(dst+0x1800) && !mem.get(a+4) && mem.get(a+8)==2 &&
+                   (mem.get(a+12)&~1u)==((1u<<10)|36u));
+            if (!keepBranchCursor)
+                mem.put(dst+7*caps.stride+8,iova(dst+0x1200+16*branchIn.position)|unsigned(branchIn.cycle));
+            branchPending=a;++branchEvents;
+            return;
+        }
         if (id==1 && native) {
             assert(!statusPending && dci==3 && markedHub && selection);
             const auto a=statusIn.take(mem);

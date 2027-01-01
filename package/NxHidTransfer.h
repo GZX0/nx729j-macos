@@ -41,8 +41,8 @@ class Transport {
     // request's IOMemoryDescriptor. The hub bitmap is at most two bytes.
     static constexpr unsigned statusBuffer=buffer+0x800;
     static_assert(statusBuffer>=parked+16*parkedSize && statusBuffer+1024<=scratch);
-    Pipe statusPipe{};
-    bool hostNative=false, stoppingHub=false;
+    Pipe statusPipe{},branchPipe{};
+    bool hostNative=false, stoppingHub=false, disablingBranch=false;
     uint64_t epoch=0;
     unsigned root=0,tt=0,ports=0,dequeue=0,phase=1,total=0;
     unsigned perPort, directSpeed=0;
@@ -137,12 +137,21 @@ class Transport {
             return (id && id!=root && id<=caps.ports && !(e.ptr&0xffffff) && e.code==1 &&
                     read(caps.port(id),v) && !(v&0x100008)) || fail();
         }
-        if (hostNative && e.slot==1 && e.kind==32 && e.id==dci(statusPipe.ep)) {
-            auto &p=statusPipe;
+        const bool second=forkSlot && e.slot==forkSlot && forkPorts && branchPipe.ep.address;
+        if (hostNative && e.kind==32 && (e.slot==1 || second) &&
+            e.id==dci(second?branchPipe.ep:statusPipe.ep)) {
+            auto &p=second?branchPipe:statusPipe;
             if (!p.waiting || p.completed || iova(p.ptr)!=e.ptr || e.residual>p.ep.packet) return fail();
-            if (stoppingHub && (e.code==26 || e.code==27)) { p.waiting=false; return true; }
+            if ((second?disablingBranch:stoppingHub) && (e.code==26 || e.code==27)) {
+                p.waiting=false;return true;
+            }
+            if (second && e.code==4) {
+                auto *d=find(e.slot);
+                if (!d || releasing) return fail();
+                d->fault=true;p.waiting=false;return true;
+            }
             if ((e.code!=1 && e.code!=13) || ((e.code==1)!=(e.residual==0)) ||
-                p.ep.packet-e.residual<(ports+8)/8 || p.ep.packet-e.residual>2) return fail();
+                p.ep.packet-e.residual<((second?forkPorts:ports)+8)/8 || p.ep.packet-e.residual>2) return fail();
             p.bytes=p.ep.packet-e.residual;
             p.waiting=false; p.completed=true;
             return true;
@@ -369,6 +378,10 @@ public:
             !ctx.prepareBranch(slot,d->port,cfg) || !command(12,slot) || !ctx.branchParked())
             return fail();
         forkSlot=slot; forkRoute=d->port; forkConfig=cfg.number;
+        if (hostNative) {
+            branchPipe.ep={0,0,cfg.endpoint,cfg.packet,cfg.interval,0};
+            branchPipe.ring={Contexts::ring(slot,1),32,0,1};
+        }
         return healthy();
     }
     bool translator(unsigned slot,const HubDetails &details) {
@@ -442,13 +455,17 @@ public:
         auto *d=find(slot);
         if (directSpeed || !d || !healthy() || (d->fault && !removed)) {fail();return;}
         if (slot==forkSlot) for (const auto &child:devices) if (child.port>15) {fail();return;}
+        // Disable Slot fences the branch interrupt ring and all pipe
+        // contexts. Consume late status and stopped events before reuse.
+        disablingBranch=hostNative && slot==forkSlot;
         if (!command(10,slot) || (d->fault && !removed)) {fail();return;}
+        disablingBranch=false;
         bus.fence();
         mem.put(dcbaa+8*slot,0);mem.put(dcbaa+8*slot+4,0);
         if (slot==forkSlot) {
             if (!ctx.forgetBranch(slot)) {fail();return;}
             forkSlot=forkRoute=forkPorts=forkConfig=forkBits=0;
-            forkSelected=false;
+            forkSelected=false;branchPipe={};
         }
         total-=d->ma;
         clear(slotBase(slot),0x2000);

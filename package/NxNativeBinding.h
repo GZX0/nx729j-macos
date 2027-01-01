@@ -9,6 +9,7 @@ class Binding {
     struct DeviceLink {
         Route route{};
         void *device=nullptr;
+        bool orphan=false;
     } bound[MaxSlots]{};
     struct PipeLink {
         void *pipe=nullptr;
@@ -21,10 +22,18 @@ class Binding {
         if (r.slot==1)
             return rootCall && (!raw || raw==1 || raw==Root || raw==(Root&0xffffff));
         if (rootCall) return false;
-        // A single external hub. Accept a port/first route nibble or
-        // the exact descendant location ID of this bus and this root.
-        const unsigned location=Root | (r.port<<16);
+        // A compact xHC route or the exact IORegistry LocationID.
+        // A bare local socket is ambiguous on a two-tier tree and
+        // is never sufficient to bind a downstream device.
+        const unsigned location=Root | ((r.port&15)<<16) | ((r.port>>4)<<12);
         return raw==r.port || raw==location || raw==(location&0xffffff);
+    }
+    bool hasParent(const Route &r) const {
+        if (r.slot!=1 && !root()) return false;
+        if (!r.parent) return true;
+        if (r.slot && r.slot<=MaxSlots && bound[r.slot-1].orphan) return false;
+        for (const auto &b:bound) if (b.device && r.below(b.route)) return true;
+        return false;
     }
 public:
     static constexpr unsigned Bus=0x06000000,Root=Bus|0x00100000;
@@ -41,7 +50,7 @@ public:
         if (!creating || !d || device(d) || provisional) return false;
         const auto *r=m.find(creating);
         unsigned ep=0;
-        if (!r || addr!=r->address || !endpoint(*r,descriptor,ep) || ep) return false;
+        if (!r || !hasParent(*r) || addr!=r->address || !endpoint(*r,descriptor,ep) || ep) return false;
         provisional=d;
         return true;
     }
@@ -61,7 +70,7 @@ public:
             if (candidate) return false;
             candidate=p;
         }
-        if (!candidate || !candidate->valid()) return false;
+        if (!candidate || !candidate->valid() || !hasParent(*candidate)) return false;
         for (const auto &old:bound) if (old.device &&
             (old.route.slot==candidate->slot || old.route.address==candidate->address ||
              old.route.port==candidate->port)) return false;
@@ -72,7 +81,7 @@ public:
     bool bind(const Mailbox &m,uint64_t cookie,void *d) {
         if (!cookie || creating!=cookie) return false;
         const auto *r=m.find(cookie);
-        if (!d || !r || (provisional?d!=provisional:device(d)!=0) ||
+        if (!d || !r || !hasParent(*r) || (provisional?d!=provisional:device(d)!=0) ||
             bound[r->slot-1].device || (r->slot!=1 && !root())) {
             if (provisional) disable(provisional);
             creating=0;
@@ -92,6 +101,12 @@ public:
             return true;
         }
         for (auto &b:bound) if (d==b.device) {
+            if (b.route.hub) for (auto &child:bound) if (child.route.parent==b.route.cookie) {
+                // The same hub may be re-created by the host stack while
+                // a different workloop is still closing its old devices.
+                child.orphan=true;
+                for (auto &p:pipes) if (p.cookie==child.route.cookie) p={};
+            }
             for (auto &p:pipes) if (p.cookie==b.route.cookie) p={};
             b={};
             return true;
@@ -112,7 +127,7 @@ public:
     bool open(const Mailbox &m,void *d,void *pipe,uint64_t cookie,unsigned ep) {
         if (!d || !pipe || device(d)!=cookie || (d==provisional && ep)) return false;
         const auto *r=m.find(cookie);
-        if (!r || (ep && !r->pipe(ep))) return false;
+        if (!r || !hasParent(*r) || (ep && !r->pipe(ep))) return false;
         PipeLink *free=nullptr;
         for (auto &p:pipes) {
             if (pipe==p.pipe || ((ep || d==provisional) && p.cookie==cookie && p.ep==ep)) return false;
@@ -128,7 +143,8 @@ public:
     }
     bool resolve(const Mailbox &m,const void *d,const void *pipe,Request &r) const {
         const auto cookie=device(d);
-        if (!cookie || !m.find(cookie)) return false;
+        const auto *route=m.find(cookie);
+        if (!cookie || !route || !hasParent(*route)) return false;
         r={};r.cookie=cookie;
         if (!pipe) return true;
         for (const auto &p:pipes) if (pipe==p.pipe && cookie==p.cookie) {r.ep=p.ep;return true;}

@@ -72,31 +72,40 @@
         }
         return false;
     }
-    int bitmap(uint8_t *data,unsigned capacity) {
-        if (!hostNative || !data || !capacity || releasing || stoppingHub || !healthy()) return -1;
-        auto &p=statusPipe;
+    int bitmap(uint8_t *data,unsigned capacity,unsigned slot=1) {
+        if (!hostNative || !data || !capacity || releasing || stoppingHub || disablingBranch ||
+            !healthy()) return -1;
+        const bool second=slot!=1;
+        auto *d=second?find(slot):nullptr;
+        if (second && (!d || !forkPorts || slot!=forkSlot || !branchPipe.ep.address)) return -1;
+        auto &p=second?branchPipe:statusPipe;
+        const unsigned addr=second?Contexts::input(slot,0):statusBuffer;
+        const unsigned count=second?forkPorts:ports;
         for (unsigned n=0;n<16;++n) {
             Event event{};
             const int rc=pop(event);
             if (rc<0 || (rc && !other(event))) return -1;
             if (!rc) break;
         }
+        if (second && d->fault) return lostTransfer;
+        if (!(second?ctx.branchConfigured():ctx.hubConfigured(root,ports,tt))) {fail(); return -1;}
         if (p.waiting) return 0;
         if (p.completed) {
             if (!p.bytes || p.bytes>2 || p.bytes>capacity) { fail(); return -1; }
             bus.fence();
             unsigned mask=0;
-            for (unsigned i=0;i<p.bytes;++i) mask|=unsigned(mem.p[statusBuffer+i])<<(8*i);
-            if (!mask || (mask>>(1+ports)) || !healthy()) { fail(); return -1; }
+            for (unsigned i=0;i<p.bytes;++i) mask|=unsigned(mem.p[addr+i])<<(8*i);
+            if (!mask || (mask>>(1+count)) || !healthy()) { fail(); return -1; }
             for (unsigned i=0;i<p.bytes;++i) data[i]=uint8_t(mask>>(8*i));
             p.completed=false;
             return int(p.bytes);
         }
-        clear(statusBuffer,p.ep.packet);
-        if (!ctx.statusQueued(p.ring.at(),p.ring.cycle)) { fail(); return -1; }
-        p.ptr=push(p.ring,iova(statusBuffer),0,p.ep.packet,(1u<<10)|36,true);
+        clear(addr,p.ep.packet);
+        if (!(second?ctx.branchQueued(slot,p.ring.at(),p.ring.cycle):
+              ctx.statusQueued(p.ring.at(),p.ring.cycle))) {fail(); return -1;}
+        p.ptr=push(p.ring,iova(addr),0,p.ep.packet,(1u<<10)|36,true);
         p.waiting=true;
-        return door(p.ptr,1,dci(p.ep))?0:-1;
+        return door(p.ptr,slot,dci(p.ep))?0:-1;
     }
 private:
     bool retireBitmap() {

@@ -136,25 +136,31 @@ struct Host {
         f.hw.attach(id,prot,speed);
         if (wheel) f.hw.device[id].wheel();
         if (malformed) f.hw.device[id].cfg[9+5]=1;
-        const auto number=uint16_t(id);
-        const auto initial=ctrl(1,{0xa3,0,0,number,4});
+        return enumerate(1,id,speed,supported);
+    }
+    unsigned enumerate(unsigned via,unsigned id,unsigned speed,bool supported=true) {
+        const bool nested=via!=1;
+        const auto number=uint16_t(nested?id-8:id);
+        const auto initial=ctrl(via,{0xa3,0,0,number,4});
         assert(initial.bytes==4 && initial.data[0]==1 && initial.data[1]==1 && initial.data[2]==1);
-        ctrl(1,{0x23,1,16,number,0});
-        auto a=post(1,{0x23,3,4,number,0});
+        ctrl(via,{0x23,1,16,number,0});
+        auto a=post(via,{0x23,3,4,number,0});
         tick(80);nxn::Reply b{};assert(!io.pop(a,b));
         tick(24);get(a);
-        auto q=post(1,{0xa3,0,0,number,4});
+        auto q=post(via,{0xa3,0,0,number,4});
         tick(4); assert(!io.pop(q,b) && state.phase==nxn::State::Recover);
         tick(9); assert(!io.pop(q,b) && state.phase==nxn::State::Recover);
         tick(1); assert(!io.pop(q,b) && state.phase==nxn::State::Address);
         tick(2);
         auto reply=get(q);
         assert(reply.bytes==4 && reply.data[2]==16 && (reply.data[0]&2)==(supported?2:0));
-        ctrl(1,{0x23,1,20,number,0});
+        ctrl(via,{0x23,1,20,number,0});
         if (!supported) return 0;
         auto slot=f.hw.device[id].slot;
         auto *route=io.at(slot-1);
-        assert(route && route->address==slot && route->slot==slot && route->port==id &&
+        assert(route && route->address==slot && route->slot==slot &&
+               route->port==(nested?((unsigned(number)<<4)|f.hw.bridge):id) &&
+               route->parent==(nested?via:0) &&
                route->speed==speed && route->appleSpeed()==(speed==High?2u:speed==Low?0u:1u));
         const auto c=unsigned(route->cookie);
         auto desc=ctrl(c,{0x80,6,0x100,0,64});
@@ -176,6 +182,7 @@ struct Host {
                f.tx.finish() && !f.hw.selection && !f.hw.enabledOutlets && !f.hw.restoredOutlets);
     }
 };
+#include "nx729j_native_branch.h"
 static void appleEnumeration(unsigned stride) {
     Host h(stride);
     assert(h.start());
@@ -363,7 +370,7 @@ static void framing() {
     }
 }
 int main() {
-    mailboxTests();framing();
+    mailboxTests();framing();branchTests();
     appleEnumeration(32);appleEnumeration(64);abandoned();blocked();
     physical(64); physical(32); statusErrors();
     return 0;

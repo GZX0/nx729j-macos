@@ -20,20 +20,29 @@ struct Route {
     uint64_t cookie=0; // never a slot number or a reusable USB address
     unsigned slot=0, port=0, speed=0, address=0;
     Input in[2]{};
+    // Port uses actual xHC route order (first hop in the low
+    // nibble). Only a second-tier device needs a parent cookie.
+    uint64_t parent=0;
+    bool hub=false;
+    unsigned socket() const {return parent?port>>4:port;}
+    bool below(const Route &r) const {
+        return parent && parent==r.cookie && r.hub && (port&15)==r.port;
+    }
     const Input *pipe(unsigned ep) const {
         for (const auto &i:in) if (ep && i.ep==ep) return &i;
         return nullptr;
     }
     bool valid() const {
         if (!cookie || !slot || slot>MaxSlots || !address || address>127 ||
-            speed<1 || speed>3 || port>15 || (slot==1?port || speed!=3:!port) ||
-            !in[0].ep || in[0].ep==in[1].ep || (slot==1 && in[1].ep)) return false;
+            speed<1 || speed>3 || port>255 || (slot==1?port || speed!=3 || hub:!(port&15)) ||
+            ((port>15)!=bool(parent)) || (parent && (hub || parent>=cookie)) ||
+            !in[0].ep || in[0].ep==in[1].ep || ((slot==1 || hub) && (speed!=3 || in[1].ep))) return false;
         for (const auto &p:in) {
             if (!p.ep) {
                 if (p.packet || p.interval) return false;
             } else if (p.ep<0x81 || p.ep>0x8f || !p.interval ||
                 (speed==3 && p.interval>16) || !p.packet ||
-                p.packet>(slot==1?1024u:speed==2?8u:64u)) return false;
+                p.packet>((slot==1 || hub)?1024u:speed==2?8u:64u)) return false;
         }
         return true;
     }
@@ -107,8 +116,10 @@ public:
     }
     bool publish(const Route &r) {
         if (closed || !r.valid() || r.cookie<=serial || (r.slot==1)==running) return false;
+        const Route *via=r.parent?find(r.parent):nullptr;
+        if (r.parent && (!via || !r.below(*via))) return false;
         for (const auto &old:routes) if (old.cookie &&
-            (r.address==old.address || r.slot==old.slot || r.port==old.port)) return false;
+            (r.address==old.address || r.slot==old.slot || r.port==old.port || (r.hub && old.hub))) return false;
         serial=r.cookie;
         routes[r.slot-1]=r;
         running=true;
@@ -117,6 +128,9 @@ public:
     bool remove(uint64_t cookie) {
         auto *r=find(cookie);
         if (!r || r->slot==1) return false;
+        // A newly connected hub may reuse a port, slot and address.
+        // Its children may never inherit an old parent's requests.
+        for (const auto &other:routes) if (other.parent==cookie) return false;
         routes[r->slot-1]={};
         for (auto &c:cells)
             if (c.state!=State::Empty && c.work.request.cookie==cookie) end(c,Result::Gone);

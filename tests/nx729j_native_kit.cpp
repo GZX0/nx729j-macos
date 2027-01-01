@@ -90,10 +90,11 @@ static Pipe *earlyPipe=nullptr;
 static void earlyDefault(IOService *);
 IOService *mock_device(uint32_t speed,uint16_t addr,uint32_t options) {
     assert(!latch.held && addr && addr<=5 && !options);
-    assert((addr==1 && speed==2) || (addr==2 && speed==0));
+    assert((addr==1 && speed==2) || (addr==2 && speed==(created>=2?2u:0u)) ||
+           (addr==3 && speed==0 && created>=3));
     ++created;
     auto *d=new IOService;d->addr=addr;d->gate=&loop;
-    if (addr==2) earlyDefault(d);
+    if (addr==2 && speed==0) earlyDefault(d);
     return d;
 }
 IOService *mock_port(uint32_t n) {
@@ -133,7 +134,7 @@ void uvc_req_set_timestamp(void *p,uint64_t t){static_cast<Request *>(p)->time=t
 uint16_t uvc_dev_get_address(const IOService *d){return uint16_t(d->addr);}
 void *uvc_pipe_create(const void *ep,const void *,AppleUSBHostController *c,IOService *d,IOService *,
                       uint8_t speed,uint16_t addr){
-    assert(c==hc && d->addr==addr && (addr==1?speed==2:!speed));
+    assert(c==hc && d->addr==addr && (addr==1 || (addr==2 && created>=3) ? speed==2 : !speed));
     auto *p=new Pipe;p->desc=ep;return p;
 }
 const void *uvc_pipe_get_ep_desc(void *p,uint32_t){return static_cast<Pipe *>(p)->desc;}
@@ -210,6 +211,47 @@ struct ModelKit {
         assert(r.done==1 && r.status==rc && !rt.box.count());
     }
     void ctl(Pipe *p,nxb::SetupPacket q) {Request r(hubDevice,p,q);sync(r);}
+    void tree(Pipe *zero) {
+        auto &x=host.hw;
+        x.secondHub(2,12,true);
+        ctl(zero,{0xa3,0,0,2,4});ctl(zero,{0x23,1,16,2,0});ctl(zero,{0x23,3,4,2,0});
+        ctl(zero,{0xa3,0,0,2,4});ctl(zero,{0x23,1,20,2,0});
+        auto *child=hc->HC_CREATE_DEVICE(2,nxb::Binding::Root|0x20000u,0);
+        assert(child && child->addr==2 && created==3);
+        auto *ctrl=openPipe(child,nullptr);
+        auto tx=[&](nxb::SetupPacket q) {Request req(child,ctrl,q);sync(req);};
+        tx({0,9,4,0,0});
+        uint8_t flag[]{7,5,0x83,3,2,0,12};
+        auto *status=openPipe(child,flag);
+        Request irq(child,status,{},2);
+        queue(irq);step();assert(!flush());
+        x.attach(20,Keyboard,Low);x.branchEvent(1u<<12);
+        step();assert(flush() && !irq.status && irq.bytes==2 && irq.buf.data[1]==16);
+        tx({0xa3,0,0,12,4});tx({0x23,1,16,12,0});tx({0x23,3,4,12,0});
+        tx({0xa3,0,0,12,4});tx({0x23,1,20,12,0});
+        const auto route=nxb::Binding::Root|0x2c000u;
+        assert(!hc->HC_CREATE_DEVICE(0,12,0) && !hc->HC_CREATE_DEVICE(0,route^0x1000u,0));
+        auto *kbd=hc->HC_CREATE_DEVICE(0,route,0);
+        assert(kbd && kbd->addr==3 && created==4 && rt.stats.active==3);
+        auto *setup=openPipe(kbd,nullptr);
+        Request set(kbd,setup,{0,9,1,0,0});sync(set);
+        uint8_t e[]={7,5,0x81,3,8,0,10};
+        auto *in=openPipe(kbd,e);
+        Request key(kbd,in,{},8);
+        queue(key);step();x.report(20,0x81,8,0,0,27);step();
+        assert(flush() && key.bytes==8 && !key.status && key.buf.data[2]==27);
+        Request pending(kbd,in,{},8);
+        queue(pending);step();x.report(20,0x81,8,0,0,4);step();
+        assert(!pending.done && rt.box.count()==1 && !hc->HC_DESTROY_DEVICE(child));
+        assert(flush() && pending.status==kIOReturnNoDevice && !pending.bytes);
+        assert(hc->HC_IO_GATED(&pending)==kIOReturnNoDevice);
+        assert(!hc->HC_DESTROY_DEVICE(kbd) && rt.stats.active==1);
+        x.unplug(2);
+        ctl(zero,{0xa3,0,0,2,4});
+        assert(!x.bridgeSlot && !engine.count());
+        ctrl->release();status->release();setup->release();in->release();
+        kbd->release();child->release();
+    }
     void exercise() {
         assert(!hc->HC_CREATE_DEVICE(2,1,0));
         auto *zero=openPipe(hubDevice,nullptr);
@@ -274,6 +316,7 @@ struct ModelKit {
         assert(!hc->HC_CREATE_DEVICE(0,1,0));
         assert(ctlPipe->refs==1 && in->refs==1 && kid->refs==1);
         ctlPipe->release();in->release();kid->release();
+        tree(zero);
         Request last(hubDevice,irq,{},2);
         queue(last);step();
         assert(!last.done && !flush() && host.hw.statusPending);
@@ -287,7 +330,7 @@ struct ModelKit {
         hc->stop(nub);hc->release();nub->release();
         char out[768]{};
         assert(nx_native_text(out,sizeof out)>0 && strstr(out,"native=closed") &&
-            strstr(out,"devices=2 ") && strstr(out,"input=0 ") && strstr(out,"keys=2 "));
+            strstr(out,"devices=4 ") && strstr(out,"input=0 ") && strstr(out,"keys=4 "));
     }
 };
 

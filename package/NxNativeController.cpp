@@ -155,6 +155,13 @@ struct Runtime {
         const bool early=dev==binding.earlyDevice();
         if (binding.disable(dev)) {
             cancelLocked(nullptr,dev,kIOReturnNoDevice);
+            if (c>1) for (auto &a:owners) if (a.request) {
+                const auto *r=box.find(a.work.request.cookie);
+                if (r && r->parent==c && box.cancel(a.work)) {
+                    if (!a.abort) ++stats.cancelled;
+                    a.abort=kIOReturnNoDevice;
+                }
+            }
             if (!early && stats.active) --stats.active;
             if (c==1 && !closed) closeLocked(21);
         }

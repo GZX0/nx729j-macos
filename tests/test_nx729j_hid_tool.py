@@ -151,9 +151,10 @@ fake_sysctl() {
                 [ "$stage" = 3 ] || exit 94
                 echo "watch=input root=16 input=5 mode=$watch_mode port=19 pair=8 rounds=3 stop=0 reason=0 inputs=1 kbd_reports=3 mouse_reports=0"
             fi ;;
+        '-w kern.nxhid_keep=0') [ "$stage" = 3 ] && [ -f armed ] || exit 89; stage=4 ;;
         '-n kern.nxnative_start') echo 0 ;;
         '-n kern.nxnative')
-            if [ "$stage" = 3 ]; then echo "native=running gen=16 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=4 addressed=2 isolated=0 selected=2 input=1 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
+            if [ "$stage" = 3 ]; then echo "native=running gen=16 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=${native_ports-4} addressed=2 isolated=0 selected=2 input=1 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
             else echo "native=idle gen=0 phase=0 err=0 port=0"; fi ;;
         '-w kern.nxnative_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
         '-n kern.nxhid_outlets') echo 0 ;;
@@ -231,6 +232,7 @@ exit {helper_exit}
         if n==4 and args==("native-hub",): expect[3]="-w kern.nxnative_start=16"
         if n==4 and args in (("native-hub",),("keep-hub",),("keep-otg",),("keep-hub-ports",)): expect.insert(3,"-w kern.nxhid_keep=16")
         if chain:expect[2:2]=["-w kern.nxucsi_start=1","-w kern.nxusbinput_query=1"]
+        if n==4 and args==("native-hub",) and rc==1: expect.append("-w kern.nxhid_keep=0")
         calls=[s for s in p.stderr.splitlines() if s.startswith("-w ") or s in ("source-sense","sample-input")]
         self.assertEqual((p.returncode,calls),(rc,expect),p.stderr)
         if n<4:self.assertEqual(p.stdout,"")
@@ -240,6 +242,8 @@ exit {helper_exit}
         out=self.check(4,0,args=("native-hub",))
         self.assertIn("hid_services=1",out)
         self.assertNotIn("private_string",out)
+        self.assertIn("ports=30 ",self.check(4,0,args=("native-hub",),native_ports="30"))
+        self.check(4,1,args=("native-hub",),native_ports="31")
         self.check(0,2,args=("native-otg",))
         self.check(0,2,args=("native-hub-ports",))
 

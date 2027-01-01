@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One physical USB 2.0 hub, single TT, up to four boot HID functions.
+// One or two powered high-speed hubs at alternate 0. The four slots
+// below the root are shared by HID devices and at most one extra hub.
 // The existing DWC3/xHCI owner remains the only writer of the DMA window.
 // The operating system drives hub class requests and controls device
 // selection. Only complete, revalidated standard descriptors cross over.
@@ -63,7 +64,15 @@ struct State {
         uint32_t raw=0;
         unsigned slot=0;
         bool seen=false,ignored=false;
-    } ports[16]{};
+    } ports[32]{}; // 1..15 on the dock, 17..31 on the secondary hub
+    struct Branch {
+        unsigned upstream=0, slot=0;
+        uint64_t selectedAt=0;
+        HubConfig cfg{};
+        HubDetails hub{};
+        uint8_t descriptor[HubDetails::maxBytes]{};
+        bool enabled=false;
+    } fork{};
     Function nodes[MaxSlots-1]{};
     uint8_t identity[18]{}, config[HubConfig::maxBytes]{}, descriptor[HubDetails::maxBytes]{};
     uint8_t reply[MaxBytes]{};
@@ -108,11 +117,20 @@ class Engine {
              uint8_t *p=nullptr,unsigned n=0) {
         return (live() && tx.control(slot,type,req,value,index,p,n) && live()) || fail(Failure::Transfer);
     }
-    bool hubHealth() {
+    static bool secondary(unsigned id) {return id>16;}
+    static unsigned socket(unsigned id) {return id&15;}
+    unsigned through(unsigned id) const {return secondary(id)?s.fork.slot:1u;}
+    unsigned local(const Route &route) const {
+        return route.parent?16+route.socket():route.port;
+    }
+    HubDetails &details(unsigned id) {return secondary(id)?s.fork.hub:s.hub;}
+    bool hubHealth(unsigned slot=1) {
+        if (slot!=1 && (!slot || slot!=s.fork.slot)) return fail(Failure::Hub);
+        const auto number=slot==1?s.cfg.number:s.fork.cfg.number;
         uint8_t b[4]{};
-        if (!ctl(1,0x80,0,0,0,b,2) || (b[0]&0xfd)!=1 || b[1] ||
-            !ctl(1,0x80,8,0,0,b,1) || b[0]!=s.cfg.number ||
-            !ctl(1,0xa0,0,0,0,b,4) || b[0] || b[1] || b[2] || b[3])
+        if (!ctl(slot,0x80,0,0,0,b,2) || (b[0]&0xfd)!=1 || b[1] ||
+            !ctl(slot,0x80,8,0,0,b,1) || b[0]!=number ||
+            !ctl(slot,0xa0,0,0,0,b,4) || b[0] || b[1] || b[2] || b[3])
             return fail(Failure::Power);
         return true;
     }
@@ -146,7 +164,7 @@ class Engine {
     void idle(unsigned port) {
         if (s.owner==port) {s.owner=0; s.phase=State::Idle;}
     }
-    bool drop(unsigned port,bool removed) {
+    bool dropOne(unsigned port,bool removed) {
         auto &p=s.ports[port];
         idle(port);
         if (!p.slot) return true;
@@ -161,12 +179,28 @@ class Engine {
         --s.allocated;
         return live();
     }
-    bool status(unsigned id) {
+    bool drop(unsigned port,bool removed) {
+        // Revoke descendants and their pending replies before the TT.
+        // Never send a status query to a vanished downstream socket.
+        if (s.fork.slot && port==s.fork.upstream) {
+            for (unsigned j=17;j<32;++j) {
+                if (!dropOne(j,removed)) return false;
+                s.ports[j]={};
+            }
+            if (!dropOne(port,removed)) return false;
+            s.fork={};
+            s.totals.ports=s.hub.ports;
+            return true;
+        }
+        return dropOne(port,removed);
+    }
+    bool readPort(unsigned id) {
         uint8_t b[4]{};
-        if (!id || id>s.hub.ports || !ctl(1,0xa3,0,0,id,b,4)) return false;
+        if (id>=32 || !socket(id) || socket(id)>details(id).ports ||
+            !ctl(through(id),0xa3,0,0,socket(id),b,4)) return false;
         const uint32_t bits=HubConfig::le16(b),change=HubConfig::le16(b+2);
         const auto raw=bits|(change<<16);
-        const auto result=s.hub.port(id,High,raw);
+        const auto result=details(id).port(socket(id),High,raw);
         if (result==HubDetails::State::Fault || ((bits&1) && !(bits&0x100))) return fail(Failure::Power);
         if (result!=HubDetails::State::Ok || (bits&0x1804) || (change&0x24))
             return fail(Failure::Hub);
@@ -184,16 +218,69 @@ class Engine {
         }
         return true;
     }
+    bool branchPresent() {
+        if (!s.fork.slot || !readPort(s.fork.upstream)) return false;
+        if (!s.fork.slot) return true; // readPort retired the entire subtree
+        const auto &up=s.ports[s.fork.upstream];
+        return (up.slot==s.fork.slot && usable(up.raw) && rate(up.raw)==High &&
+                !(up.raw&(3u<<16))) || fail(Failure::Hub);
+    }
+    bool status(unsigned id) {
+        if (secondary(id)) {
+            if (!branchPresent()) return false;
+            if (!s.fork.slot) return true; // already retired
+            if (!s.fork.enabled) return fail(Failure::Hub);
+        }
+        return readPort(id);
+    }
     bool isolate(unsigned id) {
         // Do not release an address that could still answer traffic.
         if (!status(id)) return false;
         auto &p=s.ports[id];
         if (!p.slot) return true;
-        if (!usable(p.raw) || !ctl(1,0x23,1,1,id) || !drop(id,false) ||
+        if (!usable(p.raw) || !ctl(through(id),0x23,1,1,socket(id)) || !drop(id,false) ||
             !status(id) || (p.raw&2)) return fail(Failure::Hub);
         p.ignored=true;
         ++s.totals.isolates;
         return true;
+    }
+    bool announce(unsigned id) {
+        if (!status(id)) return false;
+        const auto &p=s.ports[id];
+        if (!p.slot) return true;
+        auto &r=s.nodes[p.slot-2].route;
+        if (tx.assigned(p.slot)!=r.address || !hubHealth() || !live() || s.serial==UINT64_MAX)
+            return fail(Failure::Slot);
+        if (secondary(id) && !hubHealth(s.fork.slot)) return false;
+        r.cookie=++s.serial;
+        if (!r.valid() || !io.publish(r)) {r.cookie=0;return fail(Failure::Slot);}
+        ++s.totals.address;
+        idle(id);
+        return true;
+    }
+    bool describeBranch(unsigned id,Function &d,const uint8_t (&cfg)[9]) {
+        auto &r=d.route;
+        const auto *dev=d.identity;
+        const auto bcd=HubConfig::le16(dev+2);
+        const unsigned protocol=dev[6];
+        if (s.fork.slot || secondary(id) || r.speed!=High || dev[4]!=9 || dev[5] ||
+            (protocol!=1 && protocol!=2) || (bcd!=0x200 && bcd!=0x201 && bcd!=0x210))
+            return isolate(id);
+        d.size=HubConfig::size(cfg,High,protocol);
+        if (!d.size || d.size>sizeof d.config) return isolate(id);
+        if (!ctl(r.slot,0x80,6,0x200,0,d.config,d.size)) return false;
+        HubConfig c{};
+        if (!HubConfig::parse(cfg,d.config,d.size,High,protocol,c) || !c.selfPowered ||
+            c.maxMa>100 || c.payload!=c.packet) return isolate(id);
+        uint8_t power[2]{},current=255;
+        if (!ctl(r.slot,0x80,8,0,0,&current,1) || current ||
+            !ctl(r.slot,0x80,0,0,0,power,2)) return fail(Failure::Transfer);
+        if (power[0]!=1 || power[1]) return isolate(id);
+        // The OS must choose the physical configuration before we
+        // configure the endpoints or activate a translator.
+        r.hub=true;r.in[0]=input(c.endpoint,c.interval,c.packet);
+        s.fork.upstream=id;s.fork.slot=r.slot;s.fork.cfg=c;
+        return announce(id);
     }
     bool describe(unsigned id) {
         auto &p=s.ports[id];
@@ -201,7 +288,9 @@ class Engine {
         auto &r=d.route;
         uint8_t head[8]{},cfg[9]{};
         if (!ctl(p.slot,0x80,6,0x100,0,head,8)) return false;
-        if (head[0]!=18 || head[1]!=1 || head[4] || head[5] || head[6] ||
+        const bool more=!secondary(id) && !s.fork.slot && r.speed==High &&
+            head[4]==9 && !head[5] && (head[6]==1 || head[6]==2);
+        if (head[0]!=18 || head[1]!=1 || (!more && (head[4] || head[5] || head[6])) ||
             !Device::packet(r.speed,head[7])) return isolate(id);
         if (r.speed==Full && head[7]!=8 && !tx.packet(p.slot,head[7])) return fail(Failure::Slot);
         if (!ctl(p.slot,0x80,6,0x100,0,d.identity,18) || !equal(head,d.identity,8))
@@ -209,6 +298,7 @@ class Engine {
         const auto vid=HubConfig::le16(d.identity+8);
         if (d.identity[17]!=1 || !vid || vid==65535) return isolate(id);
         if (!ctl(p.slot,0x80,6,0x200,0,cfg,9)) return false;
+        if (more) return describeBranch(id,d,cfg);
         d.size=Device::bytes(cfg);
         if (!d.size) return isolate(id);
         if (!ctl(p.slot,0x80,6,0x200,0,d.config,d.size)) return false;
@@ -225,15 +315,7 @@ class Engine {
             pos+=25;
         }
         if (pos!=d.size) return isolate(id);
-        if (!status(id)) return false;
-        if (!p.slot) return true;
-        if (tx.assigned(p.slot)!=r.address || !hubHealth() || !live() || s.serial==UINT64_MAX)
-            return fail(Failure::Slot);
-        r.cookie=++s.serial;
-        if (!io.publish(r)) {r.cookie=0;return fail(Failure::Slot);}
-        ++s.totals.address;
-        idle(id);
-        return true;
+        return announce(id);
     }
     bool advance() {
         if (!s.owner) return true;
@@ -252,12 +334,16 @@ class Engine {
         if (s.phase==State::Recover) {
             if (s.now-s.stage<10) return true;
             const unsigned speed=rate(p.raw);
-            const unsigned slot=tx.address(1,s.root,id,speed,s.hub.ttBits);
+            const unsigned slot=tx.address(through(id),s.root,socket(id),speed,details(id).ttBits);
             if (slot<2 || slot>MaxSlots || s.nodes[slot-2].route.slot) return fail(Failure::Slot);
             p.slot=slot;
             ++s.allocated;
             auto &r=s.nodes[slot-2].route;
             r.slot=slot; r.speed=speed; r.port=id; r.address=tx.assigned(slot);
+            if (secondary(id)) {
+                r.parent=s.nodes[s.fork.slot-2].route.cookie;
+                r.port=s.fork.upstream|(socket(id)<<4);
+            }
             if (!r.address) return fail(Failure::Slot);
             s.phase=State::Address; s.stage=s.now;
             return true;
@@ -272,16 +358,18 @@ class Engine {
         if (src!=s.reply) for (unsigned i=0;i<n;++i) s.reply[i]=src[i];
         return Result::Done;
     }
-    Result portControl(const Request &r) {
+    Result portControl(const Request &r,unsigned slot) {
         const auto &q=r.setup;
-        const unsigned id=q.index;
-        if (!id || id>s.hub.ports) return Result::Unsupported;
+        if (!q.index || q.index>(slot==1?s.hub:s.fork.hub).ports) return Result::Unsupported;
+        if (slot!=1 && s.now-s.fork.selectedAt<s.fork.hub.powerGoodMs) return Result::Pending;
+        const unsigned id=(slot==1?0u:16u)+q.index;
         const bool get=q.type==0xa3 && !q.command && !q.value && q.length==4;
         const bool set=q.type==0x23 && q.command==3 && !q.length && (q.value==4 || q.value==8);
         const bool clear=q.type==0x23 && q.command==1 && !q.length &&
             (q.value==1 || q.value==16 || q.value==17 || q.value==20);
         if (!(get || set || clear)) return Result::Unsupported;
         if (!status(id)) return Result::Fault;
+        if (slot!=1 && slot!=s.fork.slot) return Result::Gone;
         auto &p=s.ports[id];
         const auto raw=p.raw;
         if (get) {
@@ -298,7 +386,7 @@ class Engine {
         if (clear) {
             if (q.value!=1 && !(raw&(1u<<q.value))) return Result::Done;
             if (q.value==1 && !(raw&2)) return Result::Done;
-            if (!ctl(1,0x23,1,q.value,id)) return Result::Fault;
+            if (!ctl(slot,0x23,1,q.value,q.index)) return Result::Fault;
             if (q.value==1 && !drop(id,false)) return Result::Fault;
             if (!status(id)) return Result::Fault;
             if (q.value==1 && (p.raw&2)) return Result::Fault;
@@ -307,48 +395,90 @@ class Engine {
         if (p.ignored || (raw&0x111)!=0x101 || (raw>>16) || p.slot) return Result::Unsupported;
         if (s.allocated>=MaxSlots-1) return Result::Limit;
         if (s.owner || s.now-p.since<100) return Result::Pending;
-        if (!hubHealth() || !ctl(1,0x23,3,4,id)) return Result::Fault;
+        if (!hubHealth() || (slot!=1 && !hubHealth(slot)) ||
+            !ctl(slot,0x23,3,4,q.index)) return Result::Fault;
         s.resetAt=s.stage=s.now;
         s.owner=id;
         s.phase=State::Reset;
         return Result::Done;
     }
-    Result rootRequest(const Request &r) {
+    Result selectBranch(Function &d) {
+        auto &b=s.fork;
+        const unsigned slot=d.route.slot;
+        if (slot!=b.slot || slot<2 || !d.route.hub) return Result::Fault;
+        if (b.enabled) return hubHealth(slot)?Result::Done:Result::Fault;
+        if (!hubHealth() || !tx.branch(slot,b.cfg) || !ctl(slot,0,9,b.cfg.number,0) ||
+            !hubHealth(slot) || tx.assigned(slot)!=d.route.address) return Result::Fault;
+        uint8_t h[9]{};
+        if (!ctl(slot,0xa0,6,0x2900,0,h,9)) return Result::Fault;
+        const auto n=HubDetails::size(h,sizeof h,High);
+        if (n<9 || n>sizeof b.descriptor || h[2]>15) return Result::Fault;
+        if (n==9) {
+            for (unsigned i=0;i<9;++i) b.descriptor[i]=h[i];
+        } else if (!ctl(slot,0xa0,6,0x2900,0,b.descriptor,n) ||
+                   !equal(h,b.descriptor,9)) return Result::Fault;
+        if (!HubDetails::parse(b.descriptor,n,High,b.cfg,b.hub) || !b.hub.ttBits ||
+            b.hub.controllerMa>100 || !hubHealth(slot) || !branchPresent()) return Result::Fault;
+        if (!b.slot) return Result::Gone;
+        if (!live() || !tx.translator(slot,b.hub) || !live()) return Result::Fault;
+        b.enabled=true; b.selectedAt=s.now;
+        s.totals.ports=s.hub.ports+b.hub.ports;
+        return Result::Done;
+    }
+    Result hubRequest(const Request &r,Function *extra=nullptr) {
+        const unsigned slot=extra?extra->route.slot:1;
+        if (extra) {
+            if (slot!=s.fork.slot || !branchPresent()) return Result::Fault;
+            if (!s.fork.slot) return Result::Gone;
+        }
+        const auto &q=r.setup;
+        const auto &cfg=extra?s.fork.cfg:s.cfg;
+        const auto *des=extra?s.fork.descriptor:s.descriptor;
+        if (!r.ep && !q.index) {
+            if (q.type==0x80 && q.command==6 && q.value==0x100)
+                return copy(r,extra?extra->identity:s.identity,18);
+            if (q.type==0x80 && q.command==6 && q.value==0x200)
+                return copy(r,extra?extra->config:s.config,extra?extra->size:s.size);
+            if (!q.type && q.command==9 && q.value==cfg.number && !q.length) {
+                if (extra) return selectBranch(*extra);
+                return hubHealth()?Result::Done:Result::Fault;
+            }
+            if (q.type==0x80 && q.command==8 && !q.value && q.length==1) {
+                const unsigned expect=extra && !s.fork.enabled?0:cfg.number;
+                if (!ctl(slot,0x80,8,0,0,s.reply,1) || s.reply[0]!=expect) return Result::Fault;
+                return copy(r,s.reply,1);
+            }
+            if (q.type==0x80 && !q.command && !q.value && q.length==2) {
+                if (!ctl(slot,0x80,0,0,0,s.reply,2) || (s.reply[0]&0xfd)!=1 || s.reply[1])
+                    return Result::Fault;
+                return copy(r,s.reply,2);
+            }
+        }
+        if (extra && !s.fork.enabled) return Result::Unsupported;
         if (r.ep) {
-            if (r.ep!=s.cfg.endpoint) return Result::Unsupported;
-            const int n=tx.bitmap(s.reply,sizeof s.reply);
+            if (r.ep!=cfg.endpoint) return Result::Unsupported;
+            const int n=tx.bitmap(s.reply,sizeof s.reply,slot);
+            if (extra && n==hid::lostTransfer) return branchPresent() && !s.fork.slot?
+                Result::Gone:Result::Fault;
             if (n<0) return Result::Fault;
             if (!n) return Result::Pending;
+            if (extra) {
+                if (!branchPresent()) return Result::Fault;
+                if (!s.fork.slot) return Result::Gone;
+            }
             ++s.totals.bitmap;
             return copy(r,s.reply,unsigned(n));
         }
-        const auto &q=r.setup;
-        if (q.type==0x23 || q.type==0xa3) return portControl(r);
+        if (q.type==0x23 || q.type==0xa3) return portControl(r,slot);
         if (q.index) return Result::Unsupported;
         if (q.type==0xa0 && q.command==6 && q.value==0x2900)
-            return copy(r,s.descriptor,s.descriptor[0]);
-        if (q.type==0x80 && q.command==6 && q.value==0x100)
-            return copy(r,s.identity,18);
-        if (q.type==0x80 && q.command==6 && q.value==0x200)
-            return copy(r,s.config,s.size);
-        if (!q.type && q.command==9 && q.value==s.cfg.number && !q.length)
-            return hubHealth()?Result::Done:Result::Fault;
+            return copy(r,des,des[0]);
         if (q.type==1 && q.command==11 && !q.value && !q.length)
-            return hubHealth()?Result::Done:Result::Fault;
-        if (q.value) return Result::Unsupported;
-        if (q.type==0x80 && !q.command && q.length==2) {
-            if (!ctl(1,0x80,0,0,0,s.reply,2) || (s.reply[0]&0xfd)!=1 || s.reply[1])
-                return Result::Fault;
-            return copy(r,s.reply,2);
-        }
-        if (q.type==0xa0 && !q.command && q.length==4) {
-            if (!ctl(1,0xa0,0,0,0,s.reply,4) || s.reply[0] || s.reply[1] || s.reply[2] || s.reply[3])
+            return hubHealth(slot)?Result::Done:Result::Fault;
+        if (q.type==0xa0 && !q.command && !q.value && q.length==4) {
+            if (!ctl(slot,0xa0,0,0,0,s.reply,4) || s.reply[0] || s.reply[1] || s.reply[2] || s.reply[3])
                 return Result::Fault;
             return copy(r,s.reply,4);
-        }
-        if (q.type==0x80 && q.command==8 && q.length==1) {
-            if (!ctl(1,0x80,8,0,0,s.reply,1) || s.reply[0]!=s.cfg.number) return Result::Fault;
-            return copy(r,s.reply,1);
         }
         return Result::Unsupported;
     }
@@ -356,7 +486,8 @@ class Engine {
         auto &r=d.route;
         auto &dev=d.dev;
         if (d.selected) return Result::Done;
-        if (!hubHealth() || !tx.configure(r.slot,dev.endpoints,dev.count,dev.maxMa) ||
+        if (!hubHealth() || (r.parent && !hubHealth(s.fork.slot)) ||
+            !tx.configure(r.slot,dev.endpoints,dev.count,dev.maxMa) ||
             !ctl(r.slot,0,9,dev.number,0)) return Result::Fault;
         uint8_t number=0;
         if (!ctl(r.slot,0x80,8,0,0,&number,1) || number!=dev.number ||
@@ -366,11 +497,11 @@ class Engine {
             if (!tx.reportDescriptor(r.slot,ep,d.report[i],ep.reportBytes)) return Result::Fault;
             if (!d.iface[i].framing.parse(d.report[i],ep.reportBytes,ep)) {
                 // A malformed descriptor must not reach the host parser.
-                return isolate(r.port)?Result::Gone:Result::Fault;
+                return isolate(local(r))?Result::Gone:Result::Fault;
             }
             d.iface[i].protocol=1;
         }
-        const auto port=r.port;
+        const auto port=local(r);
         if (!status(port)) return Result::Fault;
         if (!s.ports[port].slot) return Result::Gone;
         d.selected=true;
@@ -381,7 +512,7 @@ class Engine {
     Result receive(const Work &w,Function &d,unsigned i) {
         auto &p=d.iface[i];
         auto &ep=d.dev.endpoints[i];
-        const auto port=d.route.port;
+        const auto port=local(d.route);
         const auto n=tx.interrupt(d.route.slot,ep,s.reply,sizeof s.reply,true);
         if (n==hid::lostTransfer)
             return status(port) && !s.ports[port].slot ? Result::Gone:Result::Fault;
@@ -410,7 +541,7 @@ class Engine {
     Result childRequest(const Work &w,Function &d) {
         const auto &r=w.request;
         const auto &q=r.setup;
-        const auto port=d.route.port;
+        const auto port=local(d.route);
         if (!r.ep && !status(port)) return Result::Fault;
         if (!s.ports[port].slot) return Result::Gone;
         if (!r.ep && !q.index) {
@@ -461,8 +592,9 @@ class Engine {
         if (!w.ticket || !r.cookie || r.capacity>65535 ||
             (r.ep?(!r.setup.empty() || !r.capacity):
             (r.setup.length>r.capacity || (r.setup.length && !(r.setup.type&128))))) return Result::Fault;
-        if (r.cookie==1) return rootRequest(r);
-        for (auto &d:s.nodes) if (d.route.cookie==r.cookie) return childRequest(w,d);
+        if (r.cookie==1) return hubRequest(r);
+        for (auto &d:s.nodes) if (d.route.cookie==r.cookie)
+            return d.route.hub?hubRequest(r,&d):childRequest(w,d);
         return Result::Gone;
     }
     void erase() {
@@ -495,14 +627,18 @@ public:
         if (!advance()) return fail(Failure::Reset);
         if (s.turn==1 || now-s.check>=200) {
             if (!hubHealth()) return false;
+            if (s.fork.enabled && (!branchPresent() || (s.fork.enabled && !hubHealth(s.fork.slot))))
+                return false;
             s.check=now;
         }
         // Even with no queued interrupt, detect a removal on a quiet
         // pipe. Never clear change bits without the OS's request.
         if (s.turn==1 || now-s.lastPort>=16) {
-            s.walker=s.walker%s.hub.ports+1;
+            const bool walkBelow=s.fork.enabled && now-s.fork.selectedAt>=s.fork.hub.powerGoodMs;
+            const auto count=s.hub.ports+(walkBelow?s.fork.hub.ports:0u);
+            s.walker=s.walker%count+1;
             s.lastPort=now;
-            if (!status(s.walker)) return false;
+            if (!status(s.walker>s.hub.ports?16+s.walker-s.hub.ports:s.walker)) return false;
         }
         for (unsigned i=0;i<12;++i) {
             Work w{};

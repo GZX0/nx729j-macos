@@ -25,13 +25,24 @@ class Contexts {
     // Accept only cursors already reached by this owner's producer,
     // including DCS and the closing Link. Never dereference this value.
     static_assert(parkedSize==32);
-    unsigned statusAfter=iova(parked)|1u;
-    uint32_t published[2]={0u,1u};
-    bool publishedStatus(unsigned cursor) const {
-        const auto offset=cursor-iova(parked);
-        return !(offset&14u) && offset<parkedSize*16 &&
-               (published[offset&1u]&(1u<<(offset>>4)));
-    }
+    struct Progress {
+        unsigned next=0;
+        uint32_t published[2]={0u,1u};
+        bool accepts(unsigned base,unsigned cursor) const {
+            const auto offset=cursor-iova(base);
+            return !(offset&14u) && offset<parkedSize*16 &&
+                   (published[offset&1u]&(1u<<(offset>>4)));
+        }
+        bool queued(unsigned base,unsigned ptr,unsigned cycle) {
+            if (cycle>1 || (ptr&15) || ptr<base || ptr>=base+16*(parkedSize-1) ||
+                (iova(ptr)|cycle)!=(next?next:(iova(base)|1u))) return false;
+            const bool wrap=ptr==base+16*(parkedSize-2);
+            published[cycle]|=1u<<(((ptr-base)>>4)+1);
+            if (wrap) published[cycle^1u]|=1u;
+            next=wrap?(iova(base)|(cycle^1u)):(iova(ptr+16)|cycle);
+            return true;
+        }
+    } rootProgress{},branchProgress{};
     unsigned translator(unsigned route,unsigned speed) const {
         if (speed==High) return 0;
         return route>15 ? forkSlot|((route>>4)<<8) : 1u|(route<<8);
@@ -94,7 +105,7 @@ class Contexts {
         const unsigned ep=outCtx+c.stride*id;
         const unsigned cursor=a.get(ep+8);
         return (a.get(ep)&7)==1 && (a.get(ep+4)&0x38)==(7u<<3) &&
-               publishedStatus(cursor) &&
+               rootProgress.accepts(parked,cursor) &&
                !a.get(ep+12);
     }
     bool branchState(bool marked) const {
@@ -113,7 +124,7 @@ class Contexts {
             !a.get(ep0+12) && !(deq&14) && deq-iova(ring(forkSlot,0))<0x200 &&
             (a.get(ep)&0xffffff07)==(((forkCfg.interval-1)<<16)|1u) &&
             (a.get(ep+4)&0xffffff38)==((forkCfg.packet<<16)|(7u<<3)) &&
-            a.get(ep+8)==(iova(ring(forkSlot,1))|1) && !a.get(ep+12) &&
+            branchProgress.accepts(ring(forkSlot,1),a.get(ep+8)) && !a.get(ep+12) &&
             (a.get(ep+16)>>16)==forkCfg.payload;
     }
     bool routeValid(unsigned slot,unsigned route,unsigned ports) const {
@@ -168,13 +179,11 @@ public:
         return true;
     }
     bool statusQueued(unsigned ptr,unsigned cycle) {
-        if (cycle>1 || (ptr&15) || ptr<parked || ptr>=parked+16*(parkedSize-1) ||
-            (iova(ptr)|cycle)!=statusAfter) return false;
-        const bool wrap=ptr==parked+16*(parkedSize-2);
-        published[cycle]|=1u<<(((ptr-parked)>>4)+1);
-        if (wrap) published[cycle^1u]|=1u;
-        statusAfter=wrap?(iova(parked)|(cycle^1u)):(iova(ptr+16)|cycle);
-        return true;
+        return rootProgress.queued(parked,ptr,cycle);
+    }
+    bool branchQueued(unsigned slot,unsigned ptr,unsigned cycle) {
+        return slot==forkSlot && branchConfigured() &&
+               branchProgress.queued(ring(slot,1),ptr,cycle);
     }
     bool hubConfigured(unsigned root,unsigned ports,unsigned bits) const {
         return parent(root,ports,bits,true);
@@ -203,8 +212,8 @@ public:
         unsigned route,rate,deq;
         return root==c.usb2 && device(slot,2,1,route,rate,deq) && route==port && rate==speed;
     }
-    // No interrupt TD is posted to a hub. Its change latches are polled
-    // through EP0. Allocate its ring inside this slot's existing aperture.
+    // Only IOUSBHostFamily may use the branch interrupt endpoint.
+    // The boot-HID worker keeps this ring parked and polls EP0.
     bool prepareBranch(unsigned slot,unsigned upstream,const HubConfig &cfg) {
         unsigned port,speed,deq;
         if (forkSlot || !upstream || upstream>15 || !device(slot,2,1,port,speed,deq) ||
@@ -241,7 +250,7 @@ public:
         if (!valid(slot) || slot!=forkSlot || a.get(dcbaa+8*slot) || a.get(dcbaa+8*slot+4))
             return false;
         forkSlot=forkPort=forkPorts=forkBits=forkAddress=0;
-        forkCfg={};
+        forkCfg={}; branchProgress={};
         return true;
     }
     // Evaluate Context, EP0 only. Rebuild clean input fields, dropping the
