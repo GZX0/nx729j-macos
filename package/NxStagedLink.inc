@@ -313,6 +313,38 @@ extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
     if (ok) wake(kEvSend);
     return ok;
 }
+// Called only by the parked xHC worker. A new manual start can replace a
+// finished USB2-only lease. The old watch is never edited on rejection.
+// An interrupted configuration also needs independent hardware CSC and
+// a new, acknowledged UCSI change. Never use a display/SS/peripheral lease.
+extern "C" bool nx_hid_replug_arm(unsigned prior,unsigned mode,unsigned gen,unsigned pair,
+                                  bool changed,bool install) {
+    using namespace nx_hid_watch;
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || prior<2 || gen<=prior || !pair ||
+        (mode!=Dock && mode!=Source && mode!=Quiet && mode!=Screen)) return false;
+    IOLockLock(lock);
+    const Watch &old=nxHidWatch;
+    const auto &events=nxPortView.events;
+    const bool finished=old.phase==Closed && (old.reason==Cancel || old.reason==Idle);
+    const bool pulled=(old.phase==Lost && (old.reason==Change || old.reason==Event ||
+        old.reason==Supply)) || (old.phase==Closed && old.reason==Host);
+    const bool unused=old.phase==Off && !old.root && !changed;
+    const bool retired=old.root==prior && old.mode==mode && !old.paired &&
+        gen>old.port.generation && pair>old.input.generation && old.port.events.capGen==events.capGen &&
+        events.confirmed>=old.port.events.confirmed &&
+        (changed ? pulled && events.confirmed>old.port.events.confirmed &&
+                   events.lastGen>=old.port.generation && events.lastGen<gen : finished);
+    Watch candidate{};
+    const bool ok=(unused || retired) && nxStagedBoot() && !nxHidQueued && !nxManualBusy(true) &&
+        !nxTrialView.uncertain && nxHidPeer() && nxStagedPmicReady(false) &&
+        !nxInputView.voltageFault && nxPortView.version==0x110 &&
+        candidate.arm(gen,nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,nxBatteryClock()) &&
+        candidate.first==pair && candidate.mode==mode && !candidate.usbMux();
+    if (ok && install) nxHidWatch=candidate;
+    IOLockUnlock(lock);
+    return ok;
+}
 // A peripheral session cannot be acquired through the keyboard controls.
 // Pair lookup is passive. The owner has to present that same pair again
 // after checking the board, without holding any MMIO or SMMU lock.

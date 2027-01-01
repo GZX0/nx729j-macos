@@ -1112,6 +1112,48 @@ static void registerConnector() {
             nxPanView.waiting=true; denyPipe();
             nxPortView.trace.cci|=2; denyPipe();
             nxAltReading.problem=nx_alt::Sample::Change; denyPipe();
+            {
+                // Passive replug authorization never touches GLINK or the
+                // original watch. Only the identical USB2 mode may re-arm.
+                using namespace nx_hid_watch;
+                const auto none=nxHidWatch;
+                assert(nx_hid_replug_arm(2,Dock,3,1,false,false)==!usbMux);
+                assert(nxHidWatch.phase==Off && !nx_hid_replug_arm(2,Dock,3,1,true,true));
+                for (unsigned m=2;m<=9;++m) assert(!nx_hid_replug_arm(2,m,3,1,false,true));
+                assert(!nx_hid_replug_arm(3,Dock,3,1,false,true) &&
+                       !nx_hid_replug_arm(2,Dock,3,2,false,true));
+                if (!usbMux) {
+                    assert(nx_hid_replug_arm(2,Dock,3,1,false,true));
+                    assert(nxHidWatch.phase==Armed && !nx_hid_replug_arm(2,Dock,3,1,false,true));
+                    nxHidWatch.phase=Closed; nxHidWatch.reason=Cancel;
+                    nxPortView.generation=nxPortView.contract.generation=5;
+                    nxInputView.generation=3;
+                    const auto done=nxHidWatch;
+                    assert(!nx_hid_replug_arm(3,Dock,5,3,false,false));
+                    nxExpectedPort=5;
+                    assert(nx_hid_replug_arm(3,Dock,5,3,false,false) && nxHidWatch.root==3);
+                    assert(!nx_hid_replug_arm(3,Dock,5,3,true,true));
+                    nxInputView.uv=4749999;
+                    assert(!nx_hid_replug_arm(3,Dock,5,3,false,true));
+                    nxInputView.uv=pair.uv;
+                    nxHidWatch.phase=Lost;
+                    nxHidWatch.reason=Event;
+                    assert(!nx_hid_replug_arm(3,Dock,5,3,true,true));
+                    ++nxPortView.events.indications; ++nxPortView.events.confirmed;
+                    nxPortView.events.lastGen=4;
+                    assert(!nx_hid_replug_arm(3,Dock,5,3,false,true));
+                    for (unsigned why=0;why<=13;++why) {
+                        nxHidWatch.reason=static_cast<Reason>(why);
+                        assert(nx_hid_replug_arm(3,Dock,5,3,true,false)==
+                               (why==Event || why==Change || why==Supply));
+                    }
+                    nxHidWatch=done;
+                    assert(nx_hid_replug_arm(3,Dock,5,3,false,true) &&
+                           nxHidWatch.phase==Armed && nxHidWatch.root==5 && nxHidWatch.first==3);
+                }
+                nxHidWatch=none;nxPortView=inserted;nxInputView=pair;nxExpectedPort=3;
+                assert(!guard.held && s.connectorPackets==sent0);
+            }
             assert(nx_hid_watch_submit(1)==-EINVAL && nx_hid_watch_submit(4)<0);
             assert(!nx_hid_watch_submit(3) && nx_hid_watch_submit(3)<0 && !nx_ss_input(3));
             assert(!nx_hid_watch_begin(2,1,1) && !nx_hid_watch_begin(3,2,1) &&
