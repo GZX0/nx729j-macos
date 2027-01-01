@@ -84,6 +84,11 @@ class HostStart(unittest.TestCase):
                     with self.subTest(mode=mode):
                         subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
+                         "rp-ok", "rp-small", "rp-quiet", "rp-screen", "rp-flipped", "rp-long", "rp-otg", "rp-drop-otg",
+                         "rp-drop", "rp-drop-quiet", "rp-drop-screen", "rp-drop-csc", "rp-drop-missing",
+                         "rp-deny", "rp-expire", "rp-clock", "rp-smmu", "rp-core", "rp-event", "rp-flip",
+                         "rp-route", "rp-pd", "rp-context", "rp-regs", "rp-heat", "rp-clash", "rp-seq",
+                         "rp-timeout", "rp-stale", "rp-owner", "rp-late", "rp-lost", "rp-oc", "rp-cold",
                          "pc-ok", "pc-reverse", "pc-fifo", "pc-busy", "pc-flip", "pc-unplug", "pc-unknown",
                          "pc-force", "pc-sm", "pc-tune", "pc-event", "pc-expire", "pc-change", "pc-fault",
                          "pc-lease", "pc-sid", "pc-corrupt", "pc-dma", "pc-cancel", "pc-thermal", "pc-td",

@@ -1204,7 +1204,7 @@ if MACOS:
                          'QcomFastrpcListener.h', 'QcomFastrpcProto.h', 'NxWcnClock.h', 'NxWcnPower.h',
                          'NxWcnReadiness.h', 'NxWcnVrm.h')]
     sources += [KITS / 'NxAdspRequests.h', KITS / 'NxHardwareControls.h', KITS / 'NxScrollControls.h']
-    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',
+    sources += [KITS / name for name in ('NxHostStart.cpp', 'NxHostReplug.inc', 'NxHostDma.h', 'NxHostPhy.h', 'NxPipe.h', 'NxPipeCold.h', 'NxDpAux.h', 'NxDpProbe.h',
                                           'NxDpTraining.h', 'NxDpTx.h', 'NxDpPattern.h', 'NxDpuScan.h', 'NxDpuMemory.h',
                                           'NxDesktop.h', 'NxDpPresenter.h', 'NxDesktopClient.inc', 'NxDeskInput.h', 'NxPipePark.h',
                                         'NxHostRails.h', 'BoardClock.h', 'BootResetCore.h', 'NxHub.h', 'NxHubConfig.h', 'NxXhci.h', 'NxXhciReplug.h', 'NxOtgSense.h', 'NxOtgContact.h', 'NxDisplayUsb.h', 'NxHidWatch.h',

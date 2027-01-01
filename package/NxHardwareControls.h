@@ -316,7 +316,7 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 22 ? nx_pc_text :
+  int (*snapshot)(char *, size_t) = arg2 == 23 ? nx_replug_text : arg2 == 22 ? nx_pc_text :
                                      arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
                                      arg2 == 19 ? nx_scan_text : arg2 == 18 ? nx_chart_text :
                                      arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
@@ -371,6 +371,39 @@ static int nx_host_rearm_action SYSCTL_HANDLER_ARGS {
 static const char d_nx_host_rearm[] BDE_DC = "NX729J retire a pre-DMA rejection by exact generation, no restart";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_rearm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_host_rearm_action, "I", d_nx_host_rearm);
+// This path may only reuse an existing, verified halted USB2 host. It
+// can never retire the host, create a new domain or perform a role switch.
+static inline __attribute__((always_inline)) int nx_replug_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if ((unsigned)arg2>1u || value<(arg2?4:3)) return EINVAL;
+  if (!nx_replug_check_submit || !nx_replug_submit || !nx_replug_text ||
+      !nx_hid_watch_submit || !nx_hid_watch_text || !nx_host_text) return ENOTSUP;
+  const int rc=arg2 ? nx_replug_submit((unsigned)value) : nx_replug_check_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static int nx_replug_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_replug_request(oidp,arg1,0,req);
+}
+static int nx_replug_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_replug_request(oidp,arg1,1,req);
+}
+static const char d_nx_replug_check[] BDE_DC = "NX729J inspect a stopped private USB2 ring";
+static const char d_nx_replug_start[] BDE_DC = "NX729J reset only the matched USB2 host and restart input";
+static const char d_nx_replug_result[] BDE_DC = "NX729J USB2 input restart status";
+SYSCTL_PROC(_kern, OID_AUTO, nxreplug_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_replug_check_action, "I", d_nx_replug_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxreplug_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_replug_action, "I", d_nx_replug_start);
+SYSCTL_PROC(_kern, OID_AUTO, nxreplug, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 23,
+            nx_connector_snapshot, "A", d_nx_replug_result);
 static int nx_hid_outlet_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value=0;

@@ -9,7 +9,10 @@
 #include "BootResetCore.h"
 
 using M=HostWire;
-extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned) { return false; }
+static const char *replay;
+static bool rp(const char *tag) {return replay && strstr(replay,tag);}
+static unsigned rpAt,rpResets,rpChanges,rpArmed,rpExpected;
+static bool rpLost;
 static int thermalResult;
 static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
@@ -254,6 +257,7 @@ namespace monitor {
 #include "nx729j_input_hub.h"
 }
 static monitor::InputHub *inputHub;
+static monitor::InputHub *afterReset;
 static unsigned attachedHid,detachedHid,reportedHid,renewals,watchKeys,watchMouse;
 static unsigned duringDisplay,inputsSent;
 static unsigned ownershipLost;
@@ -269,6 +273,24 @@ static const char *desktopCase;
 static unsigned attached,watch,proofs,beats,submitted,accepted,signals,ended;
 static unsigned serviceHold,serviceChecked,servicePoll,serviceReads;
 static bool cleanEnd;
+extern "C" bool nx_hid_replug_arm(unsigned prior,unsigned mode,unsigned gen,unsigned pair,bool pulled,bool install) {
+    assert(replay && !M::locked && mode==rpExpected && gen==generation && pair==pairId && gen>prior);
+    if (pulled && !rpChanges) return false;
+    if (rp("-deny") || (install && rp("-late"))) return false;
+    if (install) {
+        assert(rpResets && !rpArmed);
+        rpArmed=gen;
+    }
+    return true;
+}
+extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
+    if (!replay || rpArmed!=gen) return false;
+    assert(!M::locked && mode==rpExpected && pair==pairId && inputHub && inputHub->running);
+    rpArmed=0;
+    watch=gen;rpAt=elapsed;
+    watchKeys=watchMouse=0;
+    return true;
+}
 static bool deskCase(const char *tag) {return desktopCase && strstr(desktopCase,tag);}
 static bool stopCompositor() {return deskCase("-vacant-long")?elapsed>=32000000u:beats>=200;}
 static bool deskRead(const char *text) {
@@ -335,6 +357,11 @@ extern "C" bool nx_desktop_proof(unsigned gen,unsigned serial) {
 }
 extern "C" int nx_hid_watch_live(unsigned gen) {
     assert(watch && watch==gen && !M::locked && !ended);
+    if (replay) {
+        if (elapsed-rpAt<330000) return 1;
+        if (rpLost) return 0;
+        return 2;
+    }
     if (pcCase) return pcLost?0:pcQuit?2:1;
     if (deskCase("-loss") && beats>=8) return 0;
     return stopCompositor() && submitted==accepted ? 2 : 1;
@@ -439,7 +466,7 @@ extern "C" bool nx_usb_hid_report(uint64_t gen,unsigned port,unsigned proto,cons
 }
 extern "C" void nx_usb_hid_detach(uint64_t gen,unsigned port,unsigned proto) {
     assert(dockFixture && inputHub->running && generation==gen && port==proto);
-    assert(!scanModel->fetching || nx_desktop_portal()->state()==nx_desk::Pinned ||
+    assert(replay || !scanModel->fetching || nx_desktop_portal()->state()==nx_desk::Pinned ||
            (deskCase("-swap") && port==1 && !detachedHid && beats>=30 && beats<60));
     ++detachedHid;
 }
@@ -458,6 +485,18 @@ static void xhcWrite(uint64_t pa,uint32_t v) {
     assert(pa>=bases[9] && pa<bases[9]+sizes[9] && word(unsigned(pa))==v);
     if (inputHub) {
         assert(!ownershipLost);
+        if (replay && pa==bases[9]+inputHub->op && v==2) {
+            assert(!inputHub->running && afterReset && !afterReset->running && !rpArmed);
+            ++rpResets;
+            if (rp("-timeout")) return;
+            inputHub=afterReset;
+            afterReset=nullptr;
+            memcpy(regions[9],inputHub->regs,sizeof inputHub->regs);
+            if (rp("-stale")) word(bases[9]+inputHub->ir+8)=1;
+            if (rp("-owner")) M::reg(0x804)^=1;
+            if (rp("-lost")) power=false;
+            return;
+        }
         inputHub->barriers=fences;
         inputHub->elapsed=elapsed;
         assert(inputHub->store32(unsigned(pa-bases[9]),v));
@@ -526,6 +565,12 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
             bytes[1][0xb]^=2;
             word(0xf10b004)^=1;
         }
+    }
+    if (replay) {
+        port->trace.cci=0x20000000;
+        port->events={true,true,1,6+rpChanges,6+rpChanges,negotiated|0xa44,7+rpChanges};
+        port->events.capGen=2;
+        port->contract={generation,rpExpected==2?0u:0x1304b12c+unsigned(changeContract),uint8_t(rpExpected==2?0:2)};
     }
     *ms=mach_continuous_time(); return true;
 }
@@ -620,6 +665,7 @@ static void run() {
     assert(!reenter && !M::locked && exits==created);
 }
 #include "nx729j_pc_wire.h"
+#include "nx729j_replug_wire.h"
 static void retry(const char *step) {
     queue(); run();
     assert(reports("host=retry") && reports(step) && reports("pinned=0"));
@@ -1461,6 +1507,7 @@ int main(int argc,char **argv) {
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (!strncmp(argv[1],"rp-",3)) {testReplug(argv[1]);return 0;}
     if (!strncmp(argv[1],"pc-",3)) {testComputer(argv[1]);return 0;}
     if (!strncmp(argv[1],"aux-",4)) {monitorProbe(argv[1]);return 0;}
     if (!strncmp(argv[1],"ss-",3)) { superSpeed(argv[1]);return 0; }

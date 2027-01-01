@@ -18,6 +18,7 @@
 #include "NxHostRails.h"
 #include "BoardClock.h"
 #include "NxHub.h"
+#include "NxXhciReplug.h"
 #include "NxUsbHid.h"
 #include "NxHidWatch.h"
 #include "NxDpProbe.h"
@@ -33,6 +34,7 @@ extern "C" bool nx_desktop_proof(unsigned,unsigned);
 extern "C" void *nx_external_prepare();
 extern "C" bool nx_external_signal(void *);
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
+extern "C" bool nx_hid_replug_arm(unsigned,unsigned,unsigned,unsigned,bool,bool);
 extern "C" int nx_hid_watch_live(unsigned);
 extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
 extern "C" int nx_usb_thermals(void);
@@ -107,6 +109,36 @@ struct PcRecord {
     }
 };
 PcRecord pcRecord{};
+class Machine;
+struct ReplugProof {
+    nx_display_usb::Link link{};
+    xhci::replug::Evidence ring{};
+    unsigned gen=0,pair=0,misc=0,word=0,changes=0,choice=0;
+    nx_eusb2::Tune tune{};
+    uint32_t sm=0,sink=0,src=0;
+    bool follows(const ReplugProof &first,uint64_t now,bool display) const {
+        if (!first.gen || gen<=first.gen || gen-first.gen!=1 || pair<=first.pair ||
+            pair-first.pair!=1 || word!=first.word || changes!=first.changes ||
+            misc!=first.misc || !nx_display_usb::sameSm(sm,first.sm,display) ||
+            sink!=first.sink || src!=first.src || !(tune==first.tune) ||
+            choice!=first.choice || !ring.matches(first.ring) || !first.link.sampled ||
+            link.sampled<=first.link.sampled || now<link.sampled || now-first.link.sampled>=30000)
+            return false;
+        if (display) return link.follows(first.link,now);
+        return !first.link.notices && !link.notices && !first.link.received && !link.received &&
+            link.rdo==first.link.rdo && link.bc==first.link.bc && link.capGen==first.link.capGen &&
+            link.lastGen==first.link.lastGen && link.lastStatus==first.link.lastStatus;
+    }
+};
+struct ReplugRecord {
+    Machine *owner=nullptr;
+    unsigned base=0,original=0,mode=0,gen=0,pair=0,count=0;
+    bool changed=false,busy=false,start=false,checked=false;
+    const char *stage=nullptr;
+    xhci::replug::Result reset{};
+    ReplugProof proof{};
+};
+ReplugRecord replug{};
 unsigned pcBusy;
 struct DisplayResult {
     nx_dp_aux::Report result{};
@@ -207,6 +239,8 @@ class Machine final : public nx_dpu::Memory {
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
     const bool busCheck,busPark;
     bool computer=false,pcLaunch=false;
+    bool resuming=false,resetting=false;
+    nx_eusb2::Tune resumeTune{};
     PcRecord peripheral{};
     nx_pipe::park::Result busReport{};
     nx_dp_aux::Report auxReport{};
@@ -415,7 +449,7 @@ class Machine final : public nx_dpu::Memory {
                 if (!(dataOnly ? nx_display_usb::dataContact(a,port,b,u) :
                                  nx_display_usb::inputContact(a,port,b,u,auxOnly && !duplex && !busCheck))) return false;
                 report.link=nx_display_usb::Link::from(b);
-                if ((hidTrial || auxDrive || busPark) && !report.link.follows(auditHistory.link,u)) return false;
+                if (!resuming && (hidTrial || auxDrive || busPark) && !report.link.follows(auditHistory.link,u)) return false;
             } else if (!auditOnly || !nx_display_usb::contact(a,port,b,u)) return false;
             report.display=port.pin11?"cc2":"cc1";
         } else if (sourcePort) {
@@ -432,8 +466,16 @@ class Machine final : public nx_dpu::Memory {
             !nx_display_usb::sameSm(connector.sm,c.sm,screen) || connector.status!=c.status)) return false;
         // A passive audit is a prerequisite, never the live grant. A
         // subsequent GET must refer to the same undisturbed connector.
-        if ((hidTrial || auxDrive || busPark) && (auditHistory.misc!=c.misc || auditHistory.status!=c.status ||
+        if (!resuming && (hidTrial || auxDrive || busPark) && (auditHistory.misc!=c.misc || auditHistory.status!=c.status ||
             auditHistory.indications!=b.port.events.indications)) return false;
+        if (resuming) {
+            if (port.repeater.force!=0x40 || port.repeater.value!=0x40 ||
+                !b.port.events.capGen || b.port.events.indications!=b.port.events.confirmed ||
+                (connector.valid && (!(resumeTune==port.repeater.tune) ||
+                 report.indications!=b.port.events.indications || c.src!=connector.src))) return false;
+            resumeTune=port.repeater.tune;
+            report.link=nx_display_usb::Link::from(b);
+        }
         report.misc=c.misc;
         report.status=c.status;
         report.indications=b.port.events.indications;
@@ -574,6 +616,7 @@ public:
         if (host) {
             if (duplex && !utmiOwner()) return false;
             if (pa<core || pa>=core+xhci::aperture) return false;
+            if (pa==core+op && word==2 && !resetting) return false;
             // Teardown may only clear RS on the owned controller when
             // the cable is gone. No fallback to a different connector.
             if (pa==core+op && !word) {
@@ -1091,6 +1134,9 @@ public:
         op=pages[Core].va[0]&255;
         report.step="verify";
         if (!halted(this) || !rails() || !dock()) return Retained;
+        return runHub();
+    }
+    State runHub() {
         report.step="hub";
         xhci::BoardHost probe(*this,domain,domain.stream(),domain.reservation(),
                               domain.window(),domain.config(),super?xhci::Link::Usb3:xhci::Link::Usb2,
@@ -1144,6 +1190,7 @@ public:
         report.config=r.config.number;
         return Enumerated;
     }
+#include "NxHostReplug.inc"
     unsigned finishCold(unsigned done) {
         if (!cold || auditOnly || !coldPhy.writes) return done;
         report.qmpResult=unsigned(coldPhy.result);
@@ -1319,7 +1366,10 @@ public:
             auditHistory.qualified=pass && s.super;
             auditPassed=pass && !s.screen && !s.super;
             auditing=0;
-        } else history=s.report;
+        } else {
+            history=s.report;
+            s.offerResume(done);
+        }
         if (unsafe) {
             history=s.report;
             history.step=s.busReport.dirty?"pipe-retained":"dp-retained";
@@ -1332,6 +1382,64 @@ public:
 } // namespace
 } // namespace nx_usb::powered
 
+// A separate post-halt request never clears the one-shot state for
+// nxHostQueue, the peripheral path, other roles or display operations.
+static int nxReplugQueue(unsigned gen,bool start) {
+    using namespace nx_usb::powered;
+    if (gen<3 || gen>=0x80000000 || !nx_online::allowed()) return -EINVAL;
+    if (!take()) return -EBUSY;
+    const auto mode=replug.mode;
+    const bool offered=replug.owner!=nullptr && !replug.busy;
+    drop();
+    if (!offered) return -EALREADY;
+    const auto token=mode==nx_hid_watch::Screen ? nx_screen_hid_input(gen) :
+        mode==nx_hid_watch::Quiet ? nx_dpair_input(gen) : nx_hid_input(gen);
+    if (!token || token==UINT32_MAX) return -EAGAIN;
+    if (!take()) return -EBUSY;
+    const auto old=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if (!replug.owner || mode!=replug.mode || replug.busy || pcBusy || auditing ||
+        busBusy || desktopBusy || displayBusy || replug.count==UINT32_MAX ||
+        old!=unsigned(replug.changed?Stopped:Enumerated) || requested!=replug.base ||
+        history.generation!=replug.base || history.pair!=replug.original ||
+        gen<=replug.base || gen<=replug.gen || token<=replug.original || token<=replug.pair) {
+        drop(); return -EALREADY;
+    }
+    if (start && (!replug.checked || gen-replug.gen!=1 || token-replug.pair!=1)) {
+        drop(); return -EAGAIN;
+    }
+    const auto before=replug;
+    replug.gen=gen; replug.pair=token; replug.busy=true; replug.start=start;
+    replug.stage=start?"starting":"checking";
+    if (start) requested=gen;
+    else auditing=gen;
+    __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
+    thread_t thread=nullptr;
+    if (kernel_thread_start(Machine::resumeWorker,replug.owner,&thread)!=KERN_SUCCESS) {
+        replug=before;
+        requested=replug.base;
+        auditing=0;
+        __atomic_store_n(&state,old,__ATOMIC_RELEASE);
+        drop(); return -ENOMEM;
+    }
+    drop();
+    thread_deallocate(thread);
+    return 0;
+}
+extern "C" int nx_replug_check_submit(unsigned gen) {return nxReplugQueue(gen,false);}
+extern "C" int nx_replug_submit(unsigned gen) {return nxReplugQueue(gen,true);}
+extern "C" int nx_replug_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"replug=busy");
+    const auto r=replug;
+    drop();
+    return snprintf(out,n,
+        "replug=%s base=%u original=%u mode=%u changed=%u gen=%u input=%u count=%u "
+        "stage=%u offset=%04x attempts=%u polls=%u eligible=%u",
+        r.stage?r.stage:"none",r.base,r.original,r.mode,unsigned(r.changed),r.gen,r.pair,r.count,
+        unsigned(r.reset.stage),r.reset.offset,r.reset.attempts,r.reset.polls,
+        unsigned(r.owner && !r.busy));
+}
 static int nxPcQueue(unsigned gen,bool start) {
     using namespace nx_usb::powered;
     if (gen<3 || !nx_online::allowed()) return -EINVAL;

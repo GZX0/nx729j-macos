@@ -45,6 +45,8 @@ def stage(ctx, kernel, payload):
             b'_nx_hid_watch_begin\0', b'_nx_hid_watch_live\0', b'_nx_hid_watch_end\0', b'_nx_hid_watch_report\0',
             b'_nx_usb_thermals\0',
             b'nxhost_rearm\0', b'_nx_host_rearm\0',
+            b'nxreplug_check\0', b'nxreplug_start\0', b'nxreplug\0',
+            b'_nx_replug_check_submit\0', b'_nx_replug_submit\0', b'_nx_replug_text\0', b'_nx_hid_replug_arm\0',
             b'nxepss_sample\0', b'nxepss\0', b'_nx_epss_status\0',
             b'nxgamekeys\0', b'_nx_game_keys\0', b'_nx_game_enable\0', b'_nx_game_tick\0',
             b'_nx_usb_hid_ready\0', b'_nx_usb_hid_report\0', b'_nx_usb_hid_revoke\0',

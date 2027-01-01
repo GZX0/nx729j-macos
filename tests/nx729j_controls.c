@@ -205,6 +205,9 @@ static int (*nx_pd_contract_text)(char *, size_t);
 static int (*nx_host_text)(char *, size_t);
 static int (*nx_host_submit)(unsigned);
 static int (*nx_host_rearm)(unsigned);
+static int (*nx_replug_check_submit)(unsigned);
+static int (*nx_replug_submit)(unsigned);
+static int (*nx_replug_text)(char *, size_t);
 static unsigned rearms;
 static int retire(unsigned g) { ++rearms; assert(!uid && g==3);return -EALREADY; }
 static int (*nx_hid_submit)(unsigned);
@@ -609,6 +612,24 @@ int main(void) {
     value=5; nx_pc_text=NULL;
     assert(run(nxacm_start,&write)==ENOTSUP && run(nxacm_stop,&write)==EBUSY && trial==5);
     nx_pc_text=alt;
+    trial=0;
+    assert(!run(nxreplug_start,&read) && !run(nxreplug_check,&read));
+    assert(run(nxreplug_start,&write)==ENOTSUP && run(nxreplug_check,&write)==ENOTSUP &&
+           run(nxreplug,&read)==ENOTSUP && !trial);
+    nx_replug_check_submit=nx_replug_submit=try_one;
+    assert(run(nxreplug_start,&write)==ENOTSUP && !trial);
+    nx_replug_text=alt;
+    uid=501;
+    assert(run(nxreplug_start,&write)==EPERM && run(nxreplug_check,&write)==EPERM &&
+           run(nxreplug,&write)==EPERM && !run(nxreplug,&read) && !trial);
+    uid=0; value=2;
+    assert(run(nxreplug_check,&write)==EINVAL && !trial);
+    value=3;
+    assert(run(nxreplug_start,&write)==EINVAL && !trial);
+    assert(run(nxreplug_check,&write)==EBUSY && trial==3);
+    value=4; write.newlen=1; assert(run(nxreplug_start,&write)==EINVAL && trial==3);
+    write.newlen=sizeof value;
+    assert(run(nxreplug_start,&write)==EBUSY && trial==4 && hostCalls==7);
     trial=0;
     value=1;
     assert(!run(nxusbrails_sample,&read) && run(nxusbrails,&read)==ENOENT);

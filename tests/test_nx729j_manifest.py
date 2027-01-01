@@ -31,7 +31,7 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxHubConfig.h", "NxHostStart.cpp",
-                         "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxPipe.h",
+                         "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
                          "NxAcmLive.h", "NxAcmPeripheral.h",
                          "NxDpPresenter.h", "NxDesktopClient.inc"} <= sources)
@@ -47,6 +47,8 @@ class Manifest(unittest.TestCase):
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "_nx_usb_thermals",
                        "nxhost_rearm", "_nx_host_rearm",
+                       "nxreplug", "nxreplug_check", "nxreplug_start", "_nx_replug_submit",
+                       "_nx_replug_check_submit", "_nx_replug_text", "_nx_hid_replug_arm",
                        "nxepss_sample", "nxepss", "_nx_epss_status",
                        "nxgamekeys", "_nx_game_keys", "_nx_game_enable", "_nx_game_tick",
                        "nxaux_check", "nxaux_probe", "nxaux", "_nx_aux_input",
