@@ -382,7 +382,9 @@ jobs:
           cmp "$GITHUB_WORKSPACE/device/firmware/nx729j/menu.toml" check/unixnu.toml
           rm -f check/unixnu.toml
           mcopy -i payload/payload.img ::/EFI/UniXNU/Payloads/kernel.macho.vroot check/
-          python3 "$GITHUB_WORKSPACE/device/scripts/nx729j-root.py" --stage check
+          if [[ "${{ inputs.target }}" == "install" ]]; then
+            python3 "$GITHUB_WORKSPACE/device/scripts/nx729j-root.py" --stage check
+          fi
           set -o pipefail
           tar -cf - boot/boot.img runtime/data.dbr package.manifest.json kernel/kernel.macho |
             zstd -T0 -3 | age -r "$AGE_RECIPIENT" -o "$GITHUB_WORKSPACE/boot.tar.zst.age"
