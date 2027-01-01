@@ -245,13 +245,44 @@ extern "C" int nx_hid_watch_submit(unsigned gen) {
 // empty, externally powered hub socket. No opt-in leaves the short test intact.
 extern "C" bool nx_hid_watch_begin(unsigned gen,unsigned pair,unsigned mode) {
     auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
-    if (!lock) return false;
+    if (!lock || mode==nx_hid_watch::Desktop) return false;
     IOLockLock(lock);
     const bool ok=!nxHidQueued && !nxManualBusy(true) && nxStagedPmicReady(false) &&
         nxHidWatch.begin(gen,pair,mode,nxPortView,nxInputView,nxBatteryReading,
                          nxAltReading,nxPanView,nxBatteryClock());
     IOLockUnlock(lock);
     if (ok) wake(kEvSend);
+    return ok;
+}
+// No manual HID opt-in can start a desktop. The only caller holds the
+// active scanout grant and has already checked the DPU and both CC samples.
+extern "C" bool nx_desktop_begin(unsigned gen,unsigned pair) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || gen<3 || !pair) return false;
+    IOLockLock(lock);
+    nx_hid_watch::Watch candidate{};
+    const auto at=nxBatteryClock();
+    const bool ok=nxHidWatch.phase==nx_hid_watch::Off && !nxHidQueued && !nxManualBusy(true) &&
+        nxStagedPmicReady(false) && nxHidPeer() &&
+        candidate.arm(gen,nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,at,true) &&
+        candidate.begin(gen,pair,nx_hid_watch::Desktop,nxPortView,nxInputView,nxBatteryReading,
+                        nxAltReading,nxPanView,at);
+    if (ok) nxHidWatch=candidate;
+    IOLockUnlock(lock);
+    if (ok) wake(kEvSend);
+    return ok;
+}
+// Only the worker that has just checked DEVICE_SERVICE_IRQ_VECTOR, the
+// receiver count (for a converter) and DPCD lane status may call this.
+extern "C" bool nx_desktop_proof(unsigned gen) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !gen) return false;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const bool ok=nxHidWatch.root==gen && nxHidWatch.mode==nx_hid_watch::Desktop &&
+        nxHidWatch.check(nxPortView,nxInputView,nxBatteryReading,nxAltReading,nxPanView,now,nxHidPeer());
+    if (ok) nxHidWatch.displayProof=now;
+    IOLockUnlock(lock);
     return ok;
 }
 // 1 active, 2 orderly cancellation requested, 0 authorization lost.

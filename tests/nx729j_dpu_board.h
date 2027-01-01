@@ -13,7 +13,8 @@ struct Screen : Board {
     unsigned ds=0,mem=0,cleaned=0,mapped=0,release=0,maps=0,unmaps=0;
     unsigned provider=0x80000003,fault=0,droppedAt=0,cutAt=0,uncertainAt=0,stores=0;
     unsigned frameUs=0;
-    bool power=true;
+    bool power=true,desktop=false,stuckSwap=false;
+    unsigned swaps=0;
     unsigned &reg(unsigned off) {
         assert(readable(off));
         for (unsigned j=0;j<ds;++j) if (dregs[j].addr==off) return dregs[j].value;
@@ -48,6 +49,15 @@ struct Screen : Board {
         ++stores;
         if (stores==droppedAt) return false;
         if (off==ctl+0x18) {
+            if (v==0x22400 && desktop) {
+                assert(fetching && running && !reg(off));
+                const unsigned row=reg(dma+0x24);
+                const auto addr=reg(dma+0x14);
+                assert(row>=(wire.assigned==2?1280u:1920u)*4 && !(row&63) && row<=16384);
+                assert(addr==0x20000000 || addr==0x24000000 || addr==0x28000000 || addr==0x2c000000);
+                ++swaps;reg(off)=v;
+                return stores!=uncertainAt;
+            }
             assert(v==0xc0022400 || v==0x80020000);
             if (v==0xc0022400) {
                 assert(reg(ctl+0xfc)==16 && reg(ctl+0xf4)==1 && reg(ctl+0x134)==1 &&
@@ -91,8 +101,12 @@ struct Screen : Board {
     bool dpuClean(unsigned bytes) {
         const unsigned w=wire.assigned==2?1280:1920,h=wire.assigned==2?720:1080;
         assert(bytes==mem && mem==((w*h*4+16383)&~16383u));
-        assert(pixels[0]==0xffffffff && pixels[12*w+12]==0xfff1f4f6 && pixels[12*w+w/2]==0xffffffff);
-        assert(pixels[12*w+w-12]==0xff172a40 && pixels[h*w-1]==0xffffffff);
+        if (desktop) {
+            for (unsigned j=0;j<w*h;j+=16) assert(!pixels[j]);
+        } else {
+            assert(pixels[0]==0xffffffff && pixels[12*w+12]==0xfff1f4f6 && pixels[12*w+w/2]==0xffffffff);
+            assert(pixels[12*w+w-12]==0xff172a40 && pixels[h*w-1]==0xffffffff);
+        }
         for (unsigned j=w*h;j<bytes/4;++j) assert(!pixels[j]);
         cleaned=bytes;
         if (fault==25) cable=false;
@@ -129,6 +143,7 @@ struct Screen : Board {
             frameUs+=us;
             if (frameUs>=16667) {
                 frameUs-=16667;
+                if (!stuckSwap && reg(ctl+0x18)==0x22400) reg(ctl+0x18)=0;
                 if (fault!=15) reg(intf+0xac)+=fault==16?12:1;
                 if (fault==17) reg(mdp+0x14)=underflow;
                 if (fault==18) power=false;

@@ -411,8 +411,9 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned scenario=0;scenario<98;++scenario) {
-        const bool usbMux=scenario>=94;
+    for (unsigned scenario=0;scenario<102;++scenario) {
+        const bool desktop=scenario>=98;
+        const bool usbMux=scenario>=94 && !desktop;
         const bool pinClient=scenario>=90 && !usbMux;
         const bool paired=scenario>=76 && !pinClient;
         const unsigned fault=usbMux?17:pinClient?31:paired?scenario-76+17:scenario;
@@ -551,7 +552,8 @@ static void registerConnector() {
             read(status,0x406b0000); command(0x20004); read(ack);
             uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
             if (pinClient) dp[20]=67;
-            if (scenario>=92) {dp[14]=3;dp[20]=68;}
+            if (scenario>=92 && (!desktop || (scenario&1))) {dp[14]=3;dp[20]=68;}
+            if (desktop && scenario>=100) dp[20]|=128;
             ++tick; send(dp,sizeof dp); send(response,sizeof response);
             const auto eventTime=tick;
             assert(nxPanView.notices==1 && nxPanView.confirmed==1 && nxAltReading.received==tick);
@@ -671,16 +673,28 @@ static void registerConnector() {
                 assert(route.consistent() && aux.routed() && aux.hpd==(fault!=70) && s.enables==2 && s.acks==2);
                 continue;
             }
-            assert((pinClient?nx_screen_hid_input(4):nx_dpair_input(4))==1);
+            assert((desktop?nx_aux_input(4):pinClient?nx_screen_hid_input(4):nx_dpair_input(4))==1);
             assert(!(pinClient?nx_dpair_input(4):nx_screen_hid_input(4)));
-            assert(!nx_hid_watch_submit(4));
             if (scenario>=92) assert(nx_aux_input(4) && !nx_ss_input(4));
-            assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::Screen:nx_hid_watch::Quiet));
+            if (desktop) {
+                assert(!nx_desktop_proof(4) && !nx_desktop_begin(4,2) && !nx_desktop_begin(3,1));
+                assert(!nx_hid_watch_begin(4,1,nx_hid_watch::Desktop));
+                assert(nx_desktop_begin(4,1) && !nx_desktop_begin(4,1));
+                assert(!nx_desktop_proof(3) && nx_hid_watch_submit(4)==-EBUSY);
+                auto unproved=nxHidWatch;
+                assert(unproved.route(nxAltReading,nxPanView,nxPortView,tick));
+                assert(!unproved.route(nxAltReading,nxPanView,nxPortView,tick+2200));
+            } else {
+                assert(!nx_hid_watch_submit(4) && !nx_desktop_begin(4,1));
+                assert(nx_hid_watch_begin(4,1,pinClient?nx_hid_watch::Screen:nx_hid_watch::Quiet));
+                assert(!nx_desktop_proof(4));
+            }
             const auto start=tick;
             unsigned tapered=0;
             for (unsigned r=1;r<=512;++r) {
                 for (unsigned n=0;!nxPortPending;++n) {
                     assert(n<25 && nx_hid_watch_live(4)==1);
+                    if (desktop && tick-nxHidWatch.displayProof>=1000) assert(nx_desktop_proof(4));
                     tick+=200+(r+n)%61; pump(s);
                     if (s.gets%6) {
                         assert(!nxInputPending && !nxPortPending && s.gets%6==1);
@@ -721,6 +735,14 @@ static void registerConnector() {
                     assert(!nx_qmp::Route::select(w.alt,nxPanView,w.port,false,tick).consistent());
                     assert(w.route(w.alt,nxPanView,w.port,tick));
                     auto invalid=w;
+                    if (desktop) {
+                        invalid.displayProof=tick-2200;
+                        assert(!invalid.route(w.alt,nxPanView,w.port,tick));
+                        invalid=w;
+                        auto other=w.alt;
+                        other.irq^=1;
+                        assert(!invalid.route(other,nxPanView,w.port,tick));
+                    }
                     invalid.rounds=0; assert(!invalid.route(w.alt,nxPanView,w.port,tick));
                     invalid=w; invalid.phase=nx_hid_watch::Armed;
                     assert(!invalid.route(w.alt,nxPanView,w.port,tick));
@@ -736,6 +758,7 @@ static void registerConnector() {
             if (scenario==93) {dp[14]=2;dp[20]=67;}
             send(dp,sizeof dp);
             assert(!nx_hid_watch_live(4) && nxHidWatch.phase==nx_hid_watch::Lost);
+            assert(!nx_desktop_proof(4));
             send(response,sizeof response);
             assert(!nx_hid_watch_live(4) && nxPanView.confirmed==2);
             continue;

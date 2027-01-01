@@ -4,6 +4,7 @@
 // intf,lm}.c and catalog/dpu_9_0_sm8550.h. No DSI or IRQ writes.
 #pragma once
 #include "NxDpPattern.h"
+#include "NxDesktop.h"
 namespace nx_dpu {
 constexpr unsigned mdp=0x1000, ctl=SHENG_DPU_CTL1, dma=SHENG_DPU_DMA4, lm=SHENG_DPU_LM4,
                    pp=SHENG_DPU_PP4, intf=SHENG_DPU_INTF0, merge=SHENG_DPU_MERGE3D2;
@@ -95,6 +96,9 @@ class Plane {
     Storage &data;
     Report &r;
     unsigned count=0,anchor=0;
+    bool external=false;
+    unsigned width=0,height=0;
+    nx_desk::Frame shown{};
     bool attempted=false,started=false,latched=false,opened=false,finished=false;
     bool bad(unsigned off,unsigned value=UINT32_MAX) {
         if (!r.reg) {r.reg=base+off;r.value=off==dma+0x14 ? 0 : value;}
@@ -117,10 +121,28 @@ class Plane {
     bool field(unsigned off,unsigned v) {
         unsigned old=0;
         if (!b.current() || !read(off,old)) return false;
-        if (v==old) return true;
+        const bool tracked=external && (off==dma+0x14 || off==dma+0x24);
+        if (v==old && !tracked) return true;
         if (count==sizeof data.records/sizeof *data.records) return false;
         data.records[count++]={off,old,v};
-        return put(off,v) && match(off,UINT32_MAX,v);
+        return v==old || (put(off,v) && match(off,UINT32_MAX,v));
+    }
+    // Update the same two journal entries for every real presentation.
+    // Retain the boot values, not a history of user surfaces.
+    bool replace(unsigned off,unsigned from,unsigned to) {
+        if ((off!=dma+0x14 && off!=dma+0x24) || !b.current() || !match(off,UINT32_MAX,from)) return false;
+        if (from==to) return true;
+        for (unsigned j=0;j<count;++j) {
+            auto &s=data.records[j];
+            if (s.off!=off) continue;
+            if (s.value!=from) return false;
+            const bool sent=put(off,to);
+            unsigned v=0;
+            if (!read(off,v)) return false;
+            if (v==to) s.value=to;
+            return (sent && v==to) || bad(off,v);
+        }
+        return false;
     }
     bool undo() {
         while (count) {
@@ -185,7 +207,7 @@ class Plane {
         auto *dst=b.dpuBuffer(bytes);
         if (!dst || (uintptr_t(dst)&(tile-1))) return false;
         memset(dst,0,bytes);
-        render(dst,t.h_active,t.v_active);
+        if (!external) render(dst,t.h_active,t.v_active);
         const unsigned n=bytes/4096;
         for (unsigned j=0;j<n;++j) {
             if (!(j&255) && !b.current()) return false;
@@ -263,15 +285,22 @@ class Plane {
             !wait(ctl+0x18,UINT32_MAX,0,false) || !b.current()) return false;
         r.active=true;
         r.last=anchor=r.first;
+        width=t.h_active; height=t.v_active;
+        shown={slot,width*4};
         r.phase=Report::Video;
         return true;
     }
-    bool advancing(unsigned tick) {
-        if (finished || !r.active || tick>120 || tick!=r.ticks+1 || !b.current() || !ours() ||
+    bool output(unsigned &frame) {
+        if (finished || !r.active || !b.current() || !ours() ||
             !match(ctl+0xfc,UINT32_MAX,fetch) || !match(ctl+0xf4,UINT32_MAX,1) ||
             !match(ctl+0xc8,UINT32_MAX,2) || !match(intf+0x26c,1,1) ||
             !match(intf+0x25c,UINT32_MAX,(r.info.mux&~15u)|4) || !match(mdp+0x14,underflow,0) ||
-            !match(dma+0x14,UINT32_MAX,address) || !read(intf+0xac,r.last)) return false;
+            !match(dma+0x14,UINT32_MAX,shown.address()) || !match(dma+0x24,UINT32_MAX,shown.stride) ||
+            !match(dma+0x70,UINT32_MAX,0) || !read(intf+0xac,frame)) return false;
+        return true;
+    }
+    bool advancing(unsigned tick) {
+        if (tick>120 || tick!=r.ticks+1 || !output(r.last)) return false;
         if (!(tick%10)) {
             const unsigned delta=r.last-anchor;
             if (delta<3 || delta>16) return bad(intf+0xac,r.last);
@@ -297,6 +326,12 @@ class Plane {
         if (attempted && (r.retained || !ours() || b.dpuMap(slot,nullptr,0)!=address)) return false;
         return b.dpuRelease();
     }
+    bool drain() {
+        if (!external || !r.active) return true;
+        unsigned status=0;
+        return ours() && read(ctl+0x18,status) && !(status&~latch) &&
+               (!status || wait(ctl+0x18,UINT32_MAX,0,true));
+    }
     bool finish() {
         if (finished) return r.released;
         finished=true;
@@ -306,7 +341,29 @@ class Plane {
         return r.released;
     }
 public:
-    Plane(Bus &io,Storage &s,Report &out):b(io),data(s),r(out) {}
+    Plane(Bus &io,Storage &s,Report &out,bool desktop=false):b(io),data(s),r(out),external(desktop) {}
+    bool qualified() const {
+        return external && !finished && r.active && r.phase==Report::Video && r.ticks==120 &&
+               r.frames>=48 && r.frames<=110 && !r.reg && !r.retained;
+    }
+    static constexpr unsigned latch=SHENG_DPU_FLUSH_DMA4 | SHENG_DPU_FLUSH_LM4 | SHENG_DPU_FLUSH_CTL;
+    bool observe(unsigned &frame,bool &busy) {
+        unsigned flags=0;
+        if (!qualified() || !output(frame) || !read(ctl+0x18,flags) || (flags&~latch)) return false;
+        busy=flags!=0;
+        return true;
+    }
+    bool swap(const nx_desk::Frame &f,unsigned &when) {
+        bool busy=false;
+        if (!f.valid(width,height) || !observe(when,busy) || busy ||
+            !replace(dma+0x24,shown.stride,f.stride) ||
+            !replace(dma+0x14,shown.address(),f.address()) || !ours() ||
+            !match(ctl+0x18,UINT32_MAX,0) || !b.current() || !put(ctl+0x18,latch)) return false;
+        shown=f;
+        // Even if CTL_FLUSH clears immediately, require a later hardware
+        // frame before allowing the previous IOSurface to be unmapped.
+        return read(intf+0xac,when);
+    }
     bool inspect(const Info *prior=nullptr) {
         if (r.phase!=Report::Off) return false;
         r.phase=Report::Inspect;
@@ -327,7 +384,8 @@ public:
         if (!opened || finished || r.phase!=Report::Idle) return {};
         return {this,[](void *p,const ShengDpTiming &t){return static_cast<Plane *>(p)->begin(t);},
                      [](void *p,unsigned n){return static_cast<Plane *>(p)->advancing(n);},
-                     [](void *p){return static_cast<Plane *>(p)->finish();}};
+                     [](void *p){return static_cast<Plane *>(p)->finish();},
+                     [](void *p){return static_cast<Plane *>(p)->drain();}};
     }
 };
 } // namespace nx_dpu

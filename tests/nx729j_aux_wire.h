@@ -93,7 +93,7 @@ struct AuxWire {
                 if (fault==InvalidCaps) rx[2]=0x83;
                 if (fault==Changed && caps>=2) rx[1]=20;
             } else if (a==0x201) {
-                assert(reading && n==1 && !linkWrites);
+                assert(reading && n==1 && (!linkWrites || (allowLink && after && !laneCtrl[2])));
                 rx[0]=uint8_t(++serviceReads==serviceAt?2:0);
             } else native(a,reading);
         } else if (flags==0xb00) {

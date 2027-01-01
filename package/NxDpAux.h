@@ -126,6 +126,15 @@ private:
         return true;
     }
 public:
+    // Independent bounded heartbeat for a link already in video mode.
+    // It has its own packet counters and no EDID writes or retraining.
+    bool verifyVideo(unsigned lanes,bool converter) {
+        if ((lanes!=2 && lanes!=4) || result.frames || result.error || !noService()) return false;
+        uint8_t count=0,st[6]{};
+        if (converter && (packet(true,true,0x200,&count,1,false)!=1 || (count&0xbf)!=1)) return false;
+        return packet(true,true,0x202,st,6,false)==6 && !(st[2]&0x40) &&
+               sheng_dp_check_cr(st,lanes) && sheng_dp_check_eq(st,lanes) && io.attached();
+    }
     bool discover(bool attention=false,unsigned available=4) {
         return discover([](const ShengDpStatusSnapshot &,const uint8_t *) {return true;},attention,available);
     }

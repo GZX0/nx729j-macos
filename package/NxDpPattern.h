@@ -73,7 +73,18 @@ struct Feed {
     bool (*begin)(void *,const ShengDpTiming &)=nullptr;
     bool (*tick)(void *,unsigned)=nullptr;
     bool (*end)(void *)=nullptr;
+    bool (*drain)(void *)=nullptr;
     bool valid() const {return context && begin && tick && end;}
+};
+// Poll the private IOMFB queue on the owning worker. Stop the stream as
+// soon as either the display lease or the hardware frame counter stalls.
+struct Stream {
+    void *context=nullptr;
+    bool (*open)(void *,const ShengDpTiming &)=nullptr;
+    int (*next)(void *)=nullptr; // 0 failure, 1 continue, 2 orderly stop
+    bool (*validated)(void *)=nullptr;
+    Scratch *scratch=nullptr;
+    bool valid() const {return context && open && next && validated && scratch;}
 };
 template<class Port>
 class Pattern {
@@ -84,6 +95,7 @@ class Pattern {
     unsigned n=0,rootWrites=0;
     bool clockOn=false,started=false,command=false;
     Feed *input=nullptr;
+    Stream *stream=nullptr;
     bool engaged=false;
     bool check(unsigned pa,unsigned field,unsigned expected) {return p.match(pa,field,expected);}
     bool local() {
@@ -190,6 +202,27 @@ class Pattern {
         r.flags|=word;
         return true;
     }
+    bool receiver() {
+        Sink heartbeat{};
+        return Transfer<Port>{p,heartbeat,*stream->scratch}.verifyVideo(p.r.before.count,p.r.sink.converter) &&
+               stream->validated(stream->context);
+    }
+    bool desktop(const ShengDpTiming &t) {
+        using namespace chart;
+        if (!receiver() || !stream->open(stream->context,t)) return false;
+        unsigned previous=r.frames;
+        for (unsigned cycle=1;;cycle=cycle==200?1:cycle+1) {
+            p.delayUs(5000);
+            if (!current() || !p.get(lnk+0x40,r.ready) || !(r.ready&1) || !collect(false)) return false;
+            if (!(cycle%20)) {
+                if (previous==r.frames) return false;
+                previous=r.frames;
+            }
+            if (cycle==200 && !receiver()) return false;
+            const int rc=stream->next(stream->context);
+            if (rc!=1) return rc==2;
+        }
+    }
     bool play(const ShengDpTiming &t) {
         using namespace chart;
         r.stage=Video::Play;
@@ -221,7 +254,7 @@ class Pattern {
             }
         }
         r.sent=r.frames>=12;
-        return r.sent;
+        return r.sent && (!stream || desktop(t));
     }
     bool stopVideo() {
         using namespace chart;
@@ -247,11 +280,14 @@ class Pattern {
     }
     bool stop() {
         using namespace chart;
+        // Let the last flip cross an INTF0 vblank before SEND_IDLE. Once
+        // the link is idle a pending CTL latch need not clear any more.
+        const bool drained=!engaged || !input->drain || input->drain(input->context);
         const bool quiet=stopVideo();
         // Even after HPD loss stop the local fetch engine if we retain
         // ownership. Never turn off PIXEL0 beneath a running INTF0.
         if (engaged && !input->end(input->context)) return false;
-        if (!quiet || !started) return quiet;
+        if (!quiet || !drained || !started) return quiet && drained;
         if (clockOn) {
             unsigned v=0;
             if (!p.get(branch,v)) return false;
@@ -268,9 +304,10 @@ class Pattern {
     }
 public:
     Pattern(Port &port,VideoBank &storage,Video &status):p(port),bank(storage),r(status) {}
-    bool show(const ShengDpTiming &t,Feed *source=nullptr) {
-        if (source && !source->valid()) return false;
+    bool show(const ShengDpTiming &t,Feed *source=nullptr,Stream *live=nullptr) {
+        if ((source && !source->valid()) || (live && (!source || !live->valid()))) return false;
         input=source;
+        stream=live;
         r.stage=Video::Timing;
         const bool ok=plan.select(t,p.r.before.count) && enable() && configure() && play(t);
         r.restored=stop();

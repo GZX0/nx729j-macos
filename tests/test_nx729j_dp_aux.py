@@ -36,5 +36,8 @@ class Aux(unittest.TestCase):
     def test_scanout(self):
         self.replay("dp_scan")
 
+    def test_desktop(self):
+        self.replay("dp_desktop")
+
     def test_transport(self):
         self.replay("dp_aux")

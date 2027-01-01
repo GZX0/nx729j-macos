@@ -12,7 +12,7 @@ using Input=nx_battery::UsbInput::View;
 using Battery=nx_battery::Reading;
 using Alt=nx_alt::Sample;
 using Pan=nx_alt::Subscription;
-enum Mode : unsigned { Dock=1, Source, Quiet, Screen, Companion };
+enum Mode : unsigned { Dock=1, Source, Quiet, Screen, Companion, Desktop };
 enum Phase : unsigned { Off, Armed, Live, PortWait, InputWait, Closed, Lost };
 enum Reason : unsigned { Ok, Cancel, Aged, Link, Event, Supply, Change, Pair, Clock, Idle, Host, Heat, Sensor };
 enum Action : unsigned { Nothing, GetPort, GetInput, Refresh };
@@ -49,7 +49,7 @@ struct Watch {
     Phase phase=Off;
     Reason reason=Ok;
     bool ending=false, paired=false;
-    uint64_t since=0, worker=0, client=0, last=0;
+    uint64_t since=0, worker=0, client=0, last=0, displayProof=0;
     Port port{};
     Input input{};
     Alt alt{};
@@ -84,7 +84,9 @@ struct Watch {
         return pan.state==Pan::Listening && !pan.error && !pan.waiting &&
                pan.notices==notices && pan.confirmed==notices && notices!=UINT32_MAX &&
                a.listening && a.events==alt.events && a.received==alt.received &&
-               a.problem==Alt::None && !a.irq && !a.irqChain && !a.irqSince &&
+               a.problem==Alt::None && (mode==Desktop ?
+                   a.irq==alt.irq && a.irqChain==alt.irqChain && a.irqSince==alt.irqSince :
+                   !a.irq && !a.irqChain && !a.irqSince) &&
                a.svid==alt.svid && a.mux==alt.mux && a.pin==alt.pin &&
                a.orientation==alt.orientation && a.hpd==alt.hpd;
     }
@@ -112,6 +114,20 @@ struct Watch {
                 return nx_qmp::idlePoweredUsb2(a,pan,p,now) &&
                        (!paired || (!pan.notices && nx_pipe::port(a,pan,p,now)));
             case Quiet: return nx_display_usb::quietData(a,pan,p,now);
+            case Desktop:
+                // An existing SST stream must also prove DPCD link health.
+                // A connector GET alone can neither recreate nor extend
+                // receiver state. The original PAN and every ACK are fixed.
+                if (running() && (now<(displayProof?displayProof:since) ||
+                    now-(displayProof?displayProof:since)>=2200)) return false;
+                if (a.recent(now)) return nx_display_usb::assigned(a,pan,p,now,true);
+                return running() && displayProof && !paired && rounds && root && root<port.generation &&
+                       since<=now && alt.fresh(since) && alt.hpd==1 && alt.svid==0xff01 &&
+                       alt.orientation<2 && ((alt.mux==2 && alt.pin==3) || (alt.mux==3 && alt.pin==4)) &&
+                       p.status==nx_display_usb::partner && p.sampled>a.received && p.version==0x110 &&
+                       p.events.capGen<=p.events.lastGen && p.events.lastGen<p.generation &&
+                       (p.events.lastStatus&0xffff8000u)==p.status &&
+                       !(p.contract.rdo&0x80000000u) && (p.contract.rdo&0x70000000u) && (p.contract.rdo&(1u<<25));
             case Screen:
                 if (a.recent(now)) return nx_display_usb::assigned(a,pan,p,now);
                 // PAN is edge-triggered. Its absence after 30 s must
@@ -143,11 +159,11 @@ struct Watch {
             (mode!=Source || nx_otg::inspect(p,i,b,now)==nx_otg::Observation::Near5V);
     }
     bool arm(uint32_t gen,const Port &p,const Input &i,const Battery &b,
-             const Alt &a,const Pan::View &pan,uint64_t now) {
+             const Alt &a,const Pan::View &pan,uint64_t now,bool desktop=false) {
         if (running() || phase==Closed || phase==Lost || (phase==Armed && now>=since && now-since<armMs) ||
             gen<2 || gen!=p.generation || !p.fresh(now) || now-p.sampled>=armMs) return false;
         Watch next{};
-        next.mode=p.status==nx_otg::sourceWord ? Source :
+        next.mode=desktop ? Desktop : p.status==nx_otg::sourceWord ? Source :
             nx_display_usb::quietData(a,pan,p,now) ? Quiet :
             nx_display_usb::assigned(a,pan,p,now) ? Screen : Dock;
         next.port=p; next.input=i; next.alt=a; next.notices=pan.notices;
