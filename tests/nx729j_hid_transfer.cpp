@@ -54,7 +54,7 @@ struct Model {
     bool shortHub=false,badChildAddress=false,badTranslator=false;
     bool native=false,boardNative=false,stopLate=false,noStop=false;
     Ring statusIn{},branchIn{};
-    unsigned branchPending=0,branchEvents=0,branchStops=0;
+    unsigned branchPending=0,branchEvents=0,branchStops=0,idleRates[6]{},idleOps=0;
     bool keepBranchCursor=false,lateBranch=false;
     void branchEvent(unsigned mask,unsigned bytes=2,unsigned code=0) {
         assert(native && bridgeSlot && branchPending && bytes && bytes<=2);
@@ -387,10 +387,20 @@ struct Model {
                 memcpy(data+out,h,len);
                 if (shortHub && len==11) ++data[out+5];
             } else portCommand(type,req,value,index,len,out,true);
+        } else if (native && ((type==0x21 && req==10) || (type==0xa1 && req==2))) {
+            assert(d.features && d.reportReads);
+            unsigned k=0;
+            while (k<d.bootCount && d.interfaceIds[k]!=index) ++k;
+            assert(k<d.bootCount && d.endpoints[k]==0x81);
+            if (type==0x21) {assert(!len && !(value&255));idleRates[slotId]=value>>8;}
+            else {assert(!value && len==1);data[out]=uint8_t(idleRates[slotId]);}
+            ++idleOps;
         } else if (type==0x81) {
             assert(req==6 && value==0x2200 && d.features);
             if (native && index!=d.mouseInterface()) {
-                assert(!index && len==63 && d.endpoints[0]==0x81);
+                unsigned k=0;
+                while (k<d.bootCount && d.interfaceIds[k]!=index) ++k;
+                assert(len==63 && k<d.bootCount && d.endpoints[k]==0x81);
                 // Standard boot keyboard, no report IDs.
                 constexpr uint8_t desc[]={
                   5,1,9,6,0xa1,1,5,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,

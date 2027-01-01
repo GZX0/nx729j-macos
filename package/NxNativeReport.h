@@ -74,6 +74,7 @@ public:
         }
         return !depth && !level && used && main;
     }
+    bool hasIds() const {return tagged;}
     bool matches(const uint8_t *p,unsigned n) const {
         if (!p || !n) return false;
         const unsigned id=tagged?p[0]:0u;

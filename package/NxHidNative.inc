@@ -72,6 +72,18 @@
         }
         return false;
     }
+    bool nativeIdle(unsigned slot,const Endpoint &ep,bool set,unsigned duration,uint8_t *value) {
+        auto *d=find(slot);
+        if (!hostNative || !d || d->fault || releasing || ep.protocol!=Keyboard ||
+            duration>255 || (!set && (!value || duration)) || !healthy()) return false;
+        for (unsigned i=0;i<d->n;++i) {
+            const auto &p=d->pipes[i];
+            if (!same(ep,p.ep) || !p.protocol || !p.descriptor) continue;
+            return set?ep0Transfer(slot,0x21,10,duration<<8,ep.interface,nullptr,0):
+                       ep0Transfer(slot,0xa1,2,0,ep.interface,value,1);
+        }
+        return false;
+    }
     int bitmap(uint8_t *data,unsigned capacity,unsigned slot=1) {
         if (!hostNative || !data || !capacity || releasing || stoppingHub || disablingBranch ||
             !healthy()) return -1;

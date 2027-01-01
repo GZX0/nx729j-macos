@@ -282,6 +282,38 @@ class Engine {
         s.fork.upstream=id;s.fork.slot=r.slot;s.fork.cfg=c;
         return announce(id);
     }
+    bool mapHid(Function &d,bool composite) {
+        // Device::parse has verified every descriptor boundary, endpoint
+        // address, association range and power request. Walk the actual
+        // offsets instead of assuming a packed, fixed-size interface.
+        const auto *body=d.config;
+        unsigned pos=9,k=0,groups=0;
+        for (unsigned j=0;j<body[4];++j) {
+            if (pos+2<=d.size && body[pos+1]==0x0b) {pos+=8;++groups;}
+            if (pos+9>d.size) return false;
+            const auto *iface=body+pos;
+            pos+=9;
+            if (iface[5]!=0xff) {
+                if (pos+9>d.size || body[pos]!=9 || body[pos+1]!=0x21 || body[pos+5]!=1 ||
+                    HubConfig::le16(body+pos+7)>MaxBytes) return false;
+                if (iface[6]==1) {
+                    if (k>=d.dev.count) return false;
+                    const auto &e=d.dev.endpoints[k];
+                    if (iface[2]!=e.interface || iface[7]!=e.protocol ||
+                        !e.reportBytes || e.reportBytes>MaxBytes) return false;
+                    d.iface[k].hidOffset=pos;
+                    d.route.in[k]=input(e.address,e.interval,e.packet);
+                    ++k;
+                }
+                pos+=9;
+            }
+            // The OS gets the original configuration. Siblings do not
+            // acquire a control grammar, transfer ring or class reports.
+            pos+=7u*iface[4];
+            if (pos>d.size) return false;
+        }
+        return k && k==d.dev.count && pos==d.size && (!composite || groups);
+    }
     bool describe(unsigned id) {
         auto &p=s.ports[id];
         auto &d=s.nodes[p.slot-2];
@@ -290,7 +322,8 @@ class Engine {
         if (!ctl(p.slot,0x80,6,0x100,0,head,8)) return false;
         const bool more=!secondary(id) && !s.fork.slot && r.speed==High &&
             head[4]==9 && !head[5] && (head[6]==1 || head[6]==2);
-        if (head[0]!=18 || head[1]!=1 || (!more && (head[4] || head[5] || head[6])) ||
+        const bool composite=r.speed!=Low && head[4]==0xef && head[5]==2 && head[6]==1;
+        if (head[0]!=18 || head[1]!=1 || (!more && !composite && (head[4] || head[5] || head[6])) ||
             !Device::packet(r.speed,head[7])) return isolate(id);
         if (r.speed==Full && head[7]!=8 && !tx.packet(p.slot,head[7])) return fail(Failure::Slot);
         if (!ctl(p.slot,0x80,6,0x100,0,d.identity,18) || !equal(head,d.identity,8))
@@ -302,19 +335,8 @@ class Engine {
         d.size=Device::bytes(cfg);
         if (!d.size) return isolate(id);
         if (!ctl(p.slot,0x80,6,0x200,0,d.config,d.size)) return false;
-        if (!Device::parse(cfg,d.config,d.size,r.speed,d.dev) || d.dev.count!=cfg[4])
-            return isolate(id);
-        // No hidden/unowned interfaces, alternates, OUT pipes or IADs.
-        unsigned pos=9;
-        for (unsigned i=0;i<d.dev.count;++i) {
-            const auto &ep=d.dev.endpoints[i];
-            if (pos+25>d.size || d.config[pos]!=9 || d.config[pos+1]!=4 || d.config[pos+4]!=1 ||
-                d.config[pos+9]!=9 || !ep.reportBytes || ep.reportBytes>MaxBytes) return isolate(id);
-            d.iface[i].hidOffset=pos+9;
-            r.in[i]=input(ep.address,ep.interval,ep.packet);
-            pos+=25;
-        }
-        if (pos!=d.size) return isolate(id);
+        if (!Device::parse(cfg,d.config,d.size,r.speed,d.dev) ||
+            (secondary(id) && d.dev.maxMa>100) || !mapHid(d,composite)) return isolate(id);
         return announce(id);
     }
     bool advance() {
@@ -575,6 +597,19 @@ class Engine {
                 if (!tx.nativeProtocol(d.route.slot,ep,q.value)) return Result::Fault;
                 f.protocol=q.value;
                 return Result::Done;
+            }
+            // HID 1.11 7.2.4/7.2.5. Only the keyboard's required
+            // idle-rate requests for all reports. No vendor command.
+            if (ep.protocol==hid::Keyboard &&
+                ((q.type==0x21 && q.command==10 && !(q.value&255) && !q.length) ||
+                 (q.type==0xa1 && q.command==2 && !q.value && q.length==1 && !f.framing.hasIds()))) {
+                const bool set=q.command==10;
+                if (!tx.nativeIdle(d.route.slot,ep,set,q.value>>8,s.reply)) return Result::Fault;
+                return set?Result::Done:copy(r,s.reply,1);
+            }
+            if (q.type==0x81 && q.command==10 && !q.value && q.length==1) {
+                s.reply[0]=0; // Only alternate 0 can have been selected.
+                return copy(r,s.reply,1);
             }
             if (q.type==0xa1 && q.command==3 && !q.value && q.length==1) {
                 // The default follows HID 1.11 7.2.6. A change requires

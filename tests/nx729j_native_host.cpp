@@ -183,6 +183,7 @@ struct Host {
     }
 };
 #include "nx729j_native_branch.h"
+#include "nx729j_native_receiver.h"
 static void appleEnumeration(unsigned stride) {
     Host h(stride);
     assert(h.start());
@@ -214,7 +215,11 @@ static void appleEnumeration(unsigned stride) {
     assert(b.bytes==1 && !b.data[0]);
     h.ctrl(k,{0x21,11,1,0,0});
     h.ctrl(k,{0x21,11,2,0,0},NR::Unsupported);
-    h.ctrl(k,{0x21,10,0,0,0},NR::Unsupported);
+    h.ctrl(k,{0x21,10,0,0,0});
+    h.ctrl(k,{0x21,10,1,0,0},NR::Unsupported);
+    h.ctrl(k,{0x21,10,0xff00,0,0});
+    assert(h.ctrl(k,{0xa1,2,0,0,1}).data[0]==255 && h.f.hw.idleOps==3);
+    assert(!h.ctrl(k,{0x81,10,0,0,1}).data[0]);
     h.ctrl(k,{0x81,6,0x2200,1,9},NR::Unsupported);
     auto m=h.plug(2,Mouse,Full,true);
     h.choose(m);
@@ -370,7 +375,7 @@ static void framing() {
     }
 }
 int main() {
-    mailboxTests();framing();branchTests();
+    mailboxTests();framing();branchTests();receivers();
     appleEnumeration(32);appleEnumeration(64);abandoned();blocked();
     physical(64); physical(32); statusErrors();
     return 0;
