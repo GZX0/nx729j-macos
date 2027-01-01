@@ -2,6 +2,7 @@
 // Included in AdspProbe.cpp in the NX729J branch. Sysctl callers can only
 // enqueue a single query. All GLINK calls stay on the existing ADSP worker.
 #include "NxQmp.h"
+#include "NxDisplayUsb.h"
 #include "NxOtgSense.h"
 #include "NxSensorRequest.h"
 static nx_ucsi::View nxPortView{};
@@ -12,8 +13,12 @@ static unsigned nxPortPending; // 0 empty, 1 GET, 5 basic handshake, 6 connector
 // expired in our own queue before handing it to the GLINK query machine.
 // Do not infer this from an idle transport or the absence of a response.
 static bool nxPortUnsent;
+#include "NxHidWatch.h"
+static nx_hid_watch::Watch nxHidWatch{};
+static bool nxHidQueued;
 namespace {
 static bool nxStagedPmicReady(bool dequeue);
+static void nxHidDequeue(uint64_t now);
 static bool nxStagedPanReady(bool dequeue);
 static bool nxStagedYieldToPan(const nx_alt::Subscription::View &pan);
 }
@@ -27,14 +32,35 @@ static NxInputView nxInputView{};
 static bool nxInputPending;
 using NxPower = nx_battery::PowerSensors;
 static NxPower::View nxPowerView{};
+static nx_battery::CycleCache nxCycles{};
 static unsigned nxPowerPending;
 using NxPan = nx_alt::Subscription;
 static NxPan::View nxPanView{};
 static nx_battery::PanCause nxPanCause{};
 static bool nxPanPending;
+static unsigned nxPanRefresh;
+static nx_display_usb::Resubscribe nxPanPairs{};
 using NxSensors = nx_qsh::Survey;
 static NxSensors::View nxSensorsView{};
 static bool nxSensorsPending;
+using NxDomains=nx_qsh::DomainCheck;
+static NxDomains::View nxDomainView{};
+static unsigned nxDomainPending;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+// Under nxBatteryLock. A completed UCSI exchange checks the transport,
+// never the existence of SSC or an audio endpoint. A live display event,
+// an HID session or an uncertain PMIC owner takes priority over discovery.
+static bool nxDomainReady(bool worker) {
+    const auto &e=nxPortView.events;
+    return !nxHidWatch.running() && nxHidWatch.phase!=nx_hid_watch::Armed &&
+        !nxHidQueued && nxStagedPmicReady(worker) && nxPortView.generation &&
+        nxPortView.version==0x110 && e.basic && e.enabled && e.connectors==1 &&
+        e.capGen && e.capGen<=nxPortView.generation && e.indications==e.confirmed &&
+        nxAltReading.listening && nxPanView.state==NxPan::Listening && !nxPanView.error &&
+        nxBatteryReading.publishable() && nxBatteryReading.deciC>=50 &&
+        nxBatteryReading.deciC<=420 && nxBatteryReading.percent>=20;
+}
+#endif
 using NxTrial = nx_qsh::Burst;
 static_assert(NxSensors::rounds==16 && nx_qsh::Count==6,"check guarded sensor request layout");
 static NxTrial::View nxTrialView{};
@@ -70,6 +96,8 @@ static void nxBatteryInterrupted() {
     IOLockLock(lock);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     nxPortUnsent = false;
+    nxHidQueued=false;
+    nxHidWatch.lose(nx_hid_watch::Link);
 #endif
     nxPortPending = false;
     nxPortDiagnostic = false;
@@ -78,10 +106,15 @@ static void nxBatteryInterrupted() {
     nxInputView = gNxBattery.inputView();
     nxPowerPending = 0;
     nxPowerView = gNxBattery.powerView();
+    nxCycles = {};
     nxPanPending = false;
+    nxPanRefresh=0;
+    nxPanPairs={};
     nxPanView = gNxBattery.panView();
     nxSensorsPending = false;
     nxSensorsView = gNxBattery.sensorView();
+    nxDomainPending=0;
+    nxDomainView=gNxBattery.domainView();
     nxTrialPending = 0;
     nxTrialView = gNxBattery.trialView();
     nxAltReading = {};
@@ -105,11 +138,28 @@ static unsigned nxConnectorWindow(uint64_t now) {
     return unsigned(1000 - (now-nxPortVerifiedAt));
 }
 
-enum class NxManual { Connector, Current, Notifications, Sensors, Trial, Power };
+enum class NxManual { Connector, Current, Notifications, Sensors, Trial, Power, Domain, Refresh };
+static nx_display_usb::Resubscribe::Pair nxDisplayPair(uint64_t now) {
+    return nx_display_usb::Resubscribe::capture(nxAltReading,nxPanView,nxPortView,
+                                                nxInputView,nxBatteryReading,now);
+}
+static bool nxRefreshReady(uint64_t now,unsigned gen,bool dequeue) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    return gen && gen==nxPortView.generation && nxStagedBoot() && nxStagedPmicReady(dequeue) &&
+        !nxHidWatch.running() && nxHidWatch.phase!=nx_hid_watch::Armed &&
+        !nxTrialView.uncertain && !nxSensorsView.live(now) && !nxTrialView.running() &&
+        nxPortWindow(now)>NxPan::timeoutMs-nx_ucsi::Query::budgetMs &&
+        nxPanPairs.accepts(nxDisplayPair(now),now);
+#else
+    (void)now; (void)gen; (void)dequeue;
+    return false;
+#endif
+}
 // Requires nxBatteryLock. Never enqueue a sensor request while a PAN
 // notification or a command for a different client is outstanding.
 static bool nxManualBusy(bool sensors) {
     return nxPortPending || nxInputPending || nxPanPending || nxSensorsPending ||
+           nxDomainPending || nxDomainView.running() ||
            nxPowerPending || nxPowerView.phase==NxPower::View::Running ||
            nxTrialPending || nxTrialView.running() ||
            nxPanView.state == NxPan::Enabling ||
@@ -126,15 +176,16 @@ static unsigned nxPmicWindow(uint64_t now) {
 #endif
     return nxPortWindow(now);
 }
-static int nxManualSubmit(NxManual kind, unsigned request=0) {
+static int nxManualSubmit(NxManual kind, unsigned request=0, bool initial=false) {
     // Acquire the published worker before reading its immutable mode.
     if (nx_battery_request(0) != 3) return -ENOTSUP;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    // UCSI still owns its separate gate. PAN additionally requires
-    // a successful UCSI transaction. SSC remains unavailable.
     const bool staged = nxStagedBoot();
-    if (staged && kind!=NxManual::Current && kind!=NxManual::Power &&
-        kind!=NxManual::Notifications) return -ENOTSUP;
+    const bool extra=kind==NxManual::Sensors || kind==NxManual::Trial || kind==NxManual::Domain;
+    if (staged && kind==NxManual::Connector) return -ENOTSUP;
+    if (!staged && (kind==NxManual::Domain || kind==NxManual::Refresh)) return -ENOTSUP;
+#else
+    if (kind==NxManual::Domain || kind==NxManual::Refresh) return -ENOTSUP;
 #endif
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return -ENOTSUP;
@@ -143,15 +194,27 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     int rc = 0;
     const bool input = kind == NxManual::Current;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (staged && (kind==NxManual::Notifications ? !nxStagedPanReady(false) :
+    if (nxHidWatch.running() || (extra && nxHidWatch.phase==nx_hid_watch::Armed)) rc = -EBUSY;
+    else if (staged && extra && !nxDomainReady(false)) rc=-ENOTSUP;
+    else if (staged && (kind==NxManual::Notifications ? !nxStagedPanReady(false) :
                                                    !nxStagedPmicReady(false))) rc = -ENOTSUP;
     else
 #endif
-    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial || kind == NxManual::Power ||
+    if (nxManualBusy(kind == NxManual::Sensors || kind == NxManual::Trial || kind == NxManual::Domain ||
+                     kind == NxManual::Power ||
                      kind == NxManual::Current)) rc = -EBUSY;
+    else if (kind==NxManual::Domain) {
+        if (request!=1 && request!=2) rc=-EINVAL;
+        else if (!nxDomainView.available(request)) rc=-EALREADY;
+        else if (nxTrialView.uncertain || nxTrialView.error) rc=-EIO;
+        else if (!nxPortWindow(now) || nxSensorsView.live(now)) rc=-EAGAIN;
+        else {nxPortRequestedAt=now; nxDomainPending=request;}
+    }
     else if (kind == NxManual::Power) {
         const unsigned field=request;
         if (!NxPower::bit(field)) rc=-EINVAL;
+        else if (initial && (field!=NxPower::Cycles || nxPowerView.generation ||
+                             nxCycles.accepted || !nxBatteryReading.publishable())) rc=-EALREADY;
         else if ((nxPowerView.blocked&NxPower::bit(field)) || nxPowerView.generation==UINT32_MAX) rc=-EIO;
         else if (!nxPortWindow(now) || nxPowerView.phase==NxPower::View::Offline) rc=-EAGAIN;
         else {
@@ -162,6 +225,9 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
     else if (kind == NxManual::Trial) {
         const unsigned trial=nx_trial_kind(request);
         if (!nx_trial_request_valid(request)) rc = -EINVAL;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        else if (staged && !nx_trial_round(request)) rc=-EINVAL;
+#endif
         else if (nxTrialView.uncertain) rc = -EIO;
         else if (nxTrialView.attempted & (1u << (trial-1))) rc = -EALREADY;
         else if (nx_trial_round(request) &&
@@ -185,6 +251,11 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
             nxPortRequestedAt = now;
             nxSensorsPending = true;
         }
+    }
+    else if (kind==NxManual::Refresh) {
+        if (nxPanView.refreshBase) rc=-EALREADY;
+        else if (!nxRefreshReady(now,request,false)) rc=-EAGAIN;
+        else {nxPortRequestedAt=now; nxPanPending=true; nxPanRefresh=request;}
     }
     else if (kind == NxManual::Notifications) {
         if (nxPanView.state == NxPan::Failed) rc = -EIO;
@@ -213,7 +284,66 @@ static int nxManualSubmit(NxManual kind, unsigned request=0) {
 extern "C" int nx_ucsi_submit(void) { return nxManualSubmit(NxManual::Connector); }
 extern "C" int nx_usb_input_submit(void) { return nxManualSubmit(NxManual::Current); }
 extern "C" int nx_power_sensor_submit(unsigned field) { return nxManualSubmit(NxManual::Power,field); }
+// The staged power publisher may enqueue this optional GET only after
+// becoming live. Any manual property request takes precedence. No wire
+// transaction can be retried by the publisher, even if it later expires.
+extern "C" int nx_battery_cycle_start(void) {
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxStagedBoot()) return nxManualSubmit(NxManual::Power,NxPower::Cycles,true);
+#endif
+    return -ENOTSUP;
+}
 extern "C" int nx_pan_submit(void) { return nxManualSubmit(NxManual::Notifications); }
+extern "C" int nx_pan_refresh_submit(unsigned gen) {return nxManualSubmit(NxManual::Refresh,gen);}
+extern "C" int nx_pan_refresh_text(char *buf,size_t bytes) {
+    if (!buf || !bytes) return 0;
+    const char *state="offline";
+    unsigned gen=0, base=0, notices=0;
+    if (auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        const auto now=nxBatteryClock();
+        const auto &pan=nxPanView;
+        base=pan.refreshBase;
+        notices=pan.notices;
+        if (pan.state==NxPan::Failed) state="failed";
+        else if (nxPanRefresh) state="pending";
+        else if (base) state=pan.state==NxPan::Enabling ? "enabling" :
+            pan.waiting || pan.confirmed!=notices ? "acking" :
+            notices==base ? "quiet" : "notified";
+        else if (!nxManualBusy(true) && nxRefreshReady(now,nxPortView.generation,false)) {
+            gen=nxPortView.generation; state="ready";
+        } else if (pan.state==NxPan::Listening) state="idle";
+        IOLockUnlock(lock);
+    }
+    const int n=snprintf(buf,bytes,"pan_refresh=%s gen=%u base=%u notices=%u",state,gen,base,notices);
+    if (n<=0 || size_t(n)>=bytes) {buf[0]=0; return 0;}
+    return n;
+}
+extern "C" int nx_domain_submit(unsigned which) {return nxManualSubmit(NxManual::Domain,which);}
+extern "C" int nx_domains_text(char *buf,size_t size) {
+    if (!buf || !size) return 0;
+    NxDomains::View v{};
+    unsigned pending=0,window=0;
+    uint64_t now=0;
+    if (auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE)) {
+        IOLockLock(lock);
+        now=nxBatteryClock();
+        v=nxDomainView;
+        pending=nxDomainPending;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (nxStagedBoot() && nxDomainReady(false) && !nxManualBusy(true) &&
+            !nxSensorsView.live(now) && !nxTrialView.uncertain && !nxTrialView.error &&
+            (v.available(1) || v.available(2))) window=nxPortWindow(now);
+#endif
+        IOLockUnlock(lock);
+    }
+    const int n=snprintf(buf,size,"pdr=1 sensor=%s audio=%s error=%u/%u closed=%u/%u window_ms=%u",
+        pending==1?"pending":v.sensor.label(now),pending==2?"pending":v.audio.label(now),
+        unsigned(v.sensor.error),unsigned(v.audio.error),unsigned(v.sensor.closed),
+        unsigned(v.audio.closed),window);
+    if (n<=0 || size_t(n)>=size) {buf[0]=0;return -1;}
+    return n;
+}
 extern "C" int nx_sensors_submit(void) { return nxManualSubmit(NxManual::Sensors); }
 extern "C" int nx_trial_submit(unsigned which) { return nxManualSubmit(NxManual::Trial, which); }
 extern "C" int nx_trial_text(char *buf, size_t size) {
@@ -230,6 +360,9 @@ extern "C" int nx_trial_text(char *buf, size_t size) {
         online = nxSensorsView.live(now);
         if (!nxManualBusy(true)) {
             options = NxTrial::options(nxSensorsView, v, now);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+            if (nxStagedBoot() && !nxDomainReady(false)) options=0;
+#endif
             if (options) window = nxPortWindow(now);
         }
         IOLockUnlock(lock);
@@ -258,6 +391,9 @@ extern "C" int nx_sensors_text(char *buf, size_t size) {
         v = nxSensorsView;
         pending = nxSensorsPending;
         if ((v.phase == NxSensors::Idle || v.canRenew(now)) && !nxManualBusy(true)) window = nxPortWindow(now);
+#if defined(NX729J_ADSP) && NX729J_ADSP
+        if (nxStagedBoot() && !nxDomainReady(false)) window=0;
+#endif
         IOLockUnlock(lock);
     }
     if (pending || !v.live(now))
@@ -364,11 +500,14 @@ static void nxPortService() {
     bool quiet = true;
     bool yielded = false;
 #if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxHidQueued) nxHidDequeue(now);
     // GLINK may already have received a new port-0 event since the
     // sysctl caller saw the previous, fully acknowledged notification.
     // Only this worker may inspect the live subscription. Do not block
     // maintenance of requests which were already submitted to the wire.
-    if (nxStagedBoot() && (nxPortPending || nxInputPending || nxPowerPending || nxPanPending)) {
+    const bool extra=nxSensorsPending || nxTrialPending || nxDomainPending ||
+                     nxSensorsView.phase==NxSensors::Running || nxTrialView.running() || nxDomainView.running();
+    if (nxStagedBoot() && (nxPortPending || nxInputPending || nxPowerPending || nxPanPending || extra)) {
         const auto live = gNxBattery.panView();
         quiet = live.state==nxPanView.state && live.state!=NxPan::Failed &&
                 live.state!=NxPan::Enabling && !live.error && !live.waiting &&
@@ -400,10 +539,18 @@ static void nxPortService() {
     const unsigned expiredPower = pmic ? 0 : nxPowerPending;
     bool takePan = nxPanPending && quiet && timely;
 #if defined(NX729J_ADSP) && NX729J_ADSP
-    if (takePan && nxStagedBoot()) takePan = nxStagedPanReady(true);
+    if (takePan && nxStagedBoot())
+        takePan = nxPanRefresh ? nxRefreshReady(now,nxPanRefresh,true) : nxStagedPanReady(true);
 #endif
-    const bool takeSensors = nxSensorsPending && timely;
-    const unsigned trial = timely ? nxTrialPending : 0;
+    bool permit=true;
+#if defined(NX729J_ADSP) && NX729J_ADSP
+    if (nxStagedBoot() && extra) permit=quiet && nxDomainReady(true);
+#endif
+    const bool takeSensors = nxSensorsPending && timely && permit;
+    const unsigned domain=timely && permit ? nxDomainPending : 0;
+    if (domain) (domain==1?nxDomainView.sensor:nxDomainView.audio).phase=NxDomains::Waiting;
+    nxDomainPending=0;
+    const unsigned trial = timely && permit ? nxTrialPending : 0;
     const bool newTrial = nxTrialPending != 0;
     const bool expiredPort = nxPortPending && !take;
 #if defined(NX729J_ADSP) && NX729J_ADSP
@@ -423,7 +570,12 @@ static void nxPortService() {
                        nxPowerView.generation+unsigned(power!=0),nxPowerPending,nxPowerView.blocked};
         nxPowerPending=0;
     }
-    if (takePan) nxPanView.state = NxPan::Enabling;
+    const unsigned refresh=takePan ? nxPanRefresh : 0;
+    nxPanRefresh=0;
+    if (takePan) {
+        nxPanView.state = NxPan::Enabling;
+        if (refresh) nxPanPairs={};
+    }
     if (takeSensors) {
         nxSensorsView = {};
         nxSensorsView.phase = NxSensors::Running;
@@ -452,7 +604,7 @@ static void nxPortService() {
     // A retained HPD IRQ may have left the worker's old GET intact.
     // A request yielded before dispatch must never republish that role.
     gNxBattery.expireQueued(expiredPort || yielded,expiredInput,newTrial,expiredPower);
-    auto pan = gNxBattery.notifications(gGlink, takePan, queuedAt);
+    auto pan = gNxBattery.notifications(gGlink, takePan, queuedAt, refresh);
 #if defined(NX729J_ADSP) && NX729J_ADSP
     bool late=false;
     auto view = gNxBattery.connector(gGlink, take, queuedAt, enableNotifications,
@@ -462,8 +614,9 @@ static void nxPortService() {
 #endif
     auto input = gNxBattery.input(gGlink, takeInput);
     auto powerView = gNxBattery.power(gGlink,power);
-    auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow);
-    auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow);
+    auto domains=gNxBattery.checkDomains(gGlink,domain,permit,nxSensorSendNow);
+    auto sensors = gNxBattery.discover(gGlink, takeSensors, nxSensorSendNow,permit);
+    auto sample = gNxBattery.trial(gGlink, trial, nxSensorSendNow,permit);
     auto alt = gNxBattery.altMode();
     const auto cause = gNxBattery.panCause();
     IOLockLock(lock);
@@ -476,6 +629,7 @@ static void nxPortService() {
     if (nxBatteryReading.phase == nx_battery::Sample::Stopped) {
         if (!nxPortDiagnostic) view = {};
         input = {}; alt = {}; pan = {}; sensors = {}; powerView = {};
+        domains.invalidate();
         nxTrialWithdraw();
         sample = nxTrialView;
     }
@@ -485,7 +639,14 @@ static void nxPortService() {
     nxPanView = pan;
     nxPortView = view;
     nxInputView = input;
+    nxPanPairs.record(nxDisplayPair(nxBatteryClock()));
     nxPowerView = powerView;
+    if (nxBatteryReading.phase==nx_battery::Sample::Stopped ||
+        nxBatteryReading.phase==nx_battery::Sample::Expired || nxPortDiagnostic)
+        nxCycles={};
+    else nxCycles.observe(powerView,nxBatteryClock());
+    nxBatteryReading.cycles=nxCycles.value;
+    nxDomainView=domains;
     nxSensorsView = sensors;
     nxTrialView = sample;
     IOLockUnlock(lock);
@@ -624,10 +785,79 @@ extern "C" uint32_t nx_hid_input(uint32_t generation) {
     IOLockUnlock(lock);
     return result;
 }
+// Plain powered dock, no display assignment. This token does not imply
+// running QMP hardware. The owner must independently establish it.
+static uint32_t nxPipeGeneration(uint32_t generation,bool companion) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool ready=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        !nxHidQueued && !nxHidWatch.running() &&
+        (nxHidWatch.phase!=nx_hid_watch::Armed ||
+         (companion && nxHidWatch.mode==nx_hid_watch::Dock && nxHidWatch.root==generation &&
+          (!nxHidWatch.notices || nxHidWatch.usbMux()) &&
+          nxHidWatch.samePan(nxAltReading,nxPanView) && nxHidWatch.first==i.generation &&
+          now>=nxHidWatch.since && now-nxHidWatch.since<nxHidWatch.armMs &&
+          p.sampled==nxHidWatch.port.sampled && nxHidWatch.sameEvents(p) &&
+          i.sampled==nxHidWatch.input.sampled && nxHidWatch.input.uv==i.uv &&
+          nxHidWatch.input.ua==i.ua && nxHidWatch.route(nxAltReading,nxPanView,p,now))) &&
+        p.generation==generation && nx_pipe::port(nxAltReading,nxPanView,p,now) &&
+        b.publishable() && b.usb==1 && b.completedMs && b.completedMs<=p.sampled &&
+        p.sampled-b.completedMs<5000 && b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+        i.fresh(now) && !i.error && i.sampled>p.sampled && i.ua>=0 && i.ua<INT32_MAX &&
+        i.uv>=4750000 && i.uv<=5250000;
+    const uint32_t result=ready?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
+}
+extern "C" uint32_t nx_ss_input(uint32_t generation) {return nxPipeGeneration(generation,false);}
+extern "C" uint32_t nx_ss_hid_input(uint32_t generation) {return nxPipeGeneration(generation,true);}
 // Passive audit only. A powered dock measured at 8502000 uV may be
 // inspected, but remains ineligible for the live host operation.
 extern "C" uint32_t nx_host_audit_input(uint32_t generation) {
     return nxHostInputGeneration<true>(generation);
+}
+// Dedicated telemetry only. A high, expired or withdrawn HPD indication
+// must never masquerade as an idle DP mux for nx_hid_input or nx_host_input.
+template<bool trial,bool independent=false,bool aux=false>
+static uint32_t nxScreenInputGeneration(uint32_t generation) {
+    auto *lock=__atomic_load_n(&nxBatteryLock,__ATOMIC_ACQUIRE);
+    if (!lock || !generation) return 0;
+    IOLockLock(lock);
+    const auto now=nxBatteryClock();
+    const auto &p=nxPortView;
+    const auto &i=nxInputView;
+    const auto b=nxBatteryReading.fresh(now,nx_battery::Reading::maxAgeMs);
+    const bool valid=nxStagedBoot() && nxStagedPmicReady(false) && !nxManualBusy(true) &&
+        (!aux || (!nxHidQueued && nxHidWatch.phase==nx_hid_watch::Off)) &&
+        p.generation==generation && (independent ? nx_display_usb::quietData(nxAltReading,nxPanView,p,now) :
+                                   trial ? nx_display_usb::assigned(nxAltReading,nxPanView,p,now,aux)
+                                          : nx_display_usb::port(nxAltReading,nxPanView,p,now)) &&
+        b.phase==6 && b.publishable() && b.usb==1 && b.completedMs &&
+        b.completedMs<=p.sampled && p.sampled-b.completedMs<5000 &&
+        b.deciC>=50 && b.deciC<=420 && b.percent>=20 &&
+        i.fresh(now) && !i.error && i.sampled>p.sampled &&
+        i.uv>=(trial?4750000:4500000) && i.uv<=(trial?5250000:9500000) &&
+        i.ua>=0 && i.ua<INT32_MAX;
+    const uint32_t result=valid?i.generation:0;
+    IOLockUnlock(lock);
+    return result;
+}
+extern "C" uint32_t nx_screen_audit_input(uint32_t generation) {
+    return nxScreenInputGeneration<false>(generation);
+}
+extern "C" uint32_t nx_dpair_input(uint32_t generation) {
+    return nxScreenInputGeneration<true,true>(generation);
+}
+extern "C" uint32_t nx_aux_input(uint32_t generation) {
+    return nxScreenInputGeneration<true,false,true>(generation);
+}
+extern "C" uint32_t nx_screen_hid_input(uint32_t generation) {
+    return nxScreenInputGeneration<true>(generation);
 }
 extern "C" bool nx_port_evidence(nx_alt::Sample *alt, NxPan::View *pan,
                                  nx_ucsi::View *port, uint64_t *at) {

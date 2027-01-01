@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <assert.h>
 #include <string.h>
-#include "NxDpRoute.h"
+#include "NxDpSwitch.h"
 
 namespace {
 using namespace nx_dp_switch;
@@ -175,6 +175,137 @@ struct Bus {
         return writes!=failed;
     }
 };
+// NX729J fbbecf0: GPIO11, 90 and 91 all inherited as inputs. The
+// supervisor can revoke a grant at any step. No reads follow revocation.
+struct InitialPins {
+    uint32_t cfg[3]={1,1,1}, raw[3]={0,1,2};
+    unsigned reads=0, writes=0, observed=0, lostAt=0, badAt=0, dropAt=0, errorAt=0;
+    unsigned order[12]{};
+    bool revoked=false, granted=true;
+    bool owned() {
+        assert(!revoked);
+        revoked=++observed==lostAt;
+        return !revoked;
+    }
+    bool ownsIsolation() const { assert(!revoked); return granted; }
+    uint32_t read(unsigned pin,unsigned offset) {
+        assert(!revoked && (pin==11 || pin==90 || pin==91) && (!offset || offset==4));
+        const unsigned i=pin==11 ? 0 : pin-89;
+        if (++reads==badAt) return ~0u;
+        return offset ? raw[i] : cfg[i];
+    }
+    bool write(unsigned pin,unsigned offset,uint32_t value) {
+        assert(!revoked && granted && (pin==90 || pin==91) && (!offset || offset==4));
+        const unsigned i=pin-89;
+        assert(writes<12);
+        order[writes++]=pin*10+offset;
+        if (pin==91) assert(cfg[1]==0x201 && raw[1]==3); // EN_N must be isolated
+        if (!offset) {
+            assert(value==0x201 && cfg[i]==1 && raw[i]==(raw[i]&1u)*3u);
+            if (writes!=dropAt) cfg[i]=value;
+        } else if (cfg[i]==1) {
+            assert(value==(raw[i]&1u)*3u);
+            if (writes!=dropAt) raw[i]=value;
+        } else {
+            assert(cfg[i]==0x201 && (value==0 || value==2));
+            if (writes!=dropAt) raw[i]=value ? 3 : 0;
+        }
+        return writes!=errorAt;
+    }
+};
+struct ReadWindow {
+    unsigned pin=0;
+    static inline InitialPins board{};
+    static inline unsigned flip=0;
+    bool open(uint64_t address) {
+        pin=unsigned((address-0xf100000)/4096);
+        return pin==11 || pin==90 || pin==91;
+    }
+    uint32_t read(unsigned offset) {
+        const auto v=board.read(pin,offset);
+        return board.reads==flip ? v^1u : v;
+    }
+};
+void observeInputs() {
+    auto &pins=ReadWindow::board;
+    char text[256];
+    auto read=[&](){
+        return snapshot<ReadWindow>(text,sizeof text,[&](){return !pins.owned();});
+    };
+    for (unsigned v=0;v<64;++v) {
+        pins={};
+        for (unsigned i=0;i<3;++i) pins.raw[i]=(v>>(2*i))&3u;
+        assert(read()>0 && !pins.writes);
+        char expected[256];
+        snprintf(expected,sizeof expected,"DPSW st=partial cfg11=00000001 cfg90=00000001 cfg91=00000001 "
+                 "in11=%u en_latch=na mode_latch=na aux_latch=unknown pad90=%u pad91=%u applied=0",
+                 v&1u,(v>>2)&1u,(v>>4)&1u);
+        assert(!strcmp(text,expected));
+    }
+    const unsigned reads=pins.reads, checks=pins.observed;
+    for (unsigned i=1;i<=reads;++i) {
+        pins={}; pins.badAt=i;
+        assert(read()==-EIO && !*text && !pins.writes);
+        pins={}; ReadWindow::flip=i;
+        assert(read()>0 && !strcmp(text,"DPSW st=changed applied=0") && !pins.writes);
+        ReadWindow::flip=0;
+    }
+    for (unsigned i=1;i<=checks;++i) {
+        pins={}; pins.lostAt=i;
+        assert(read()==-EBUSY && !*text && pins.revoked && !pins.writes);
+    }
+    pins={}; pins.cfg[2]=0x801; pins.raw[2]=UINT32_MAX;
+    assert(read()>0 && !strstr(text,"pad90=") && !strstr(text,"pad91=") && !pins.writes);
+}
+void prepareInputs() {
+    auto live=[](const Target &) {return true;};
+    const Target a=Cable().get();
+    for (unsigned dir=0;dir<=1;++dir) for (unsigned raw=0;raw<8;++raw) {
+        const Target t=Cable(dir).get();
+        InitialPins b{};
+        b.raw[0]=dir; b.raw[1]=1 | (raw&2); b.raw[2]=(raw&1) | ((raw>>1)&2);
+        Switch s{};
+        assert(s.prepareInputs(b,t,live)==Switch::Prepared);
+        assert(s.applied==Path::Isolated && s.acquired && b.raw[1]==3);
+        assert(s.prepareInputs(b,t,live)==Switch::Contended);
+        assert(s.set(b,t,live)==Switch::Ready && s.applied==t.path);
+        assert(!b.raw[1] && b.raw[2]==dir*3);
+        assert(s.set(b,{},live)==Switch::Disconnected && b.raw[1]==3);
+    }
+    InitialPins ref{}; Switch route{};
+    assert(route.prepareInputs(ref,a,live)==Switch::Prepared && ref.writes==4);
+    assert(ref.order[0]==904 && ref.order[1]==900 && ref.order[2]==914 && ref.order[3]==910);
+    for (unsigned i=0;i<10;++i) {
+        Switch sw{}; InitialPins b{}; Target t=a;
+        switch (i) {
+            case 0: b.granted=false; break;
+            case 1: b.raw[0]=1; break;
+            case 2: b.raw[1]=0; break; // EN_N could be externally asserted
+            case 3: b.cfg[1]=0x801; break;
+            case 4: b.cfg[2]=0x201; break;
+            case 5: b.cfg[0]=5; break;
+            case 6: t.generation=0; break;
+            case 7: t.hpd=false; break;
+            case 8: t.irq=true; break;
+            case 9: t={}; break;
+        }
+        assert(sw.prepareInputs(b,t,live)!=Switch::Prepared && !b.writes);
+    }
+    for (unsigned i=1;i<=ref.writes;++i) for (unsigned j=0;j<2;++j) {
+        Switch sw{}; InitialPins b{};
+        (j ? b.errorAt : b.dropAt)=i;
+        assert(sw.prepareInputs(b,a,live)==Switch::Failed && sw.fault && b.writes==i);
+        assert(sw.prepareInputs(b,a,live)==Switch::Failed && sw.set(b,a,live)==Switch::Failed && b.writes==i);
+    }
+    for (unsigned i=1;i<=ref.observed;++i) {
+        Switch sw{}; InitialPins b{}; b.lostAt=i;
+        assert(sw.prepareInputs(b,a,live)!=Switch::Prepared && b.revoked);
+    }
+    for (unsigned i=1;i<=ref.reads;++i) {
+        Switch sw{}; InitialPins b{}; b.badAt=i;
+        assert(sw.prepareInputs(b,a,live)!=Switch::Prepared && b.reads==i);
+    }
+}
 void switches() {
     auto live=[](const Target &) {return true;};
     Target a=Cable().get(), b=Cable(1,4).get(), off{};
@@ -247,4 +378,4 @@ void switches() {
     assert(s.set(x,a,[](const Target &){return false;})==Switch::Stale && x.val[0]==2);
 }
 }
-int main() {notifications(); irqOrder(); switches();}
+int main() {notifications(); irqOrder(); observeInputs(); prepareInputs(); switches();}

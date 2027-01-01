@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Called by the single, ordered USB host worker only. The worker has set
-// boot protocol, owns the live slot and has checked its transfer completion.
+// the HID protocol, owns the live slot and checked the transfer completion.
 // Discard completions from retired xHC slots before calling this bridge.
 #pragma once
 #include <stdint.h>
@@ -14,7 +14,7 @@ extern "C" void nx_usb_hid_detach(uint64_t generation, unsigned port, unsigned p
 extern "C" void nx_usb_hid_revoke(uint64_t generation);
 
 namespace nx_usb_hid {
-enum : unsigned { Keyboard = 1, Mouse = 2, LastPort = 15 };
+enum : unsigned { Keyboard = 1, Mouse = 2, Wheel = 4, LastPort = 31 };
 
 // No IOService, report memory or DMA address crosses the worker boundary.
 // Revoke all children before releasing the hub session, also on errors.

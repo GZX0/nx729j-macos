@@ -12,7 +12,19 @@ enum Fault { ok, missingLease, stale, tablet, tablesDamaged, notHalted, stuckSta
              notHub, wrongProtocol, wrongPacket, staleCycle, flood, badPort, droppedStore, crcrZero,
              badLength, noConfig, staleRing, slowTrain, dropTraining, multiTT, noTT,
              shortHeader, oldHeader, largeConfig, changedConfig, badEndpoint, outEndpoint,
-             badCompanion, changedBody, badAlternate, invalidPower, zeroConfig, excessIface };
+             badCompanion, changedBody, badAlternate, invalidPower, zeroConfig, excessIface, bosPrefix, bosRate, bosShort, bosChange };
+
+// Match the Linux 6.18 xHCI SuperSpeed descriptors, but deliberately
+// number the 10 Gbit/s RX/TX sublinks differently from the root port.
+static void makeBos(uint8_t *p) {
+    const uint8_t wire[]={
+        5,15,50,0,3, 7,16,2,2,0,0,0,
+        10,16,3,0,8,0,3,0,0,0,
+        28,16,10,0,35,0,0,0,4,0x11,0,0,
+        0x34,0,5,0, 0xb4,0,5,0, 0x39,0x40,10,0, 0xb9,0x40,10,0
+    };
+    for (unsigned i=0;i<sizeof wire;++i) p[i]=wire[i];
+}
 
 // The model publishes SID 0x40 using the same Wire ATOSNS fixture as
 // nx729j_usb_stream.cpp. Only the xHC side sees its separate 32 KiB view.
@@ -32,8 +44,10 @@ struct Bus : WireIo {
     unsigned nread=0, nwrite=0, bells=0, event=0, resets=0, elapsed=0, barriers=0;
     unsigned badRead=0, badWrite=0, lostAt=0, goneAt=0, calls=0, epochs=0;
     bool cable=true, running=false, active=false, usb3;
-    Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2)
+    bool addressedBos=false,afterSuper=false,pairedSlots=false,mediaSlots=false;
+    Bus(Fault f=ok, unsigned id=3, bool reverse=false, unsigned ctx=64, unsigned pads=2, unsigned ticket=1)
         : fault(f), speed(id), stride(ctx), requestedPads(pads), usb3(id!=3) {
+        grant.generation=ticket;
         assert(build(*this,window,console,cfg)==Status::Ok);
         assert(stream.attach({1,2},window,cfg,true));
         assert(stream.state()==StreamState::Mapped);
@@ -63,7 +77,7 @@ struct Bus : WireIo {
     uint32_t &reg(unsigned off) { assert(!(off&3) && off<sizeof regs); return regs[off/4]; }
     bool owned(Window w,const Config &c) {
         if (++calls==lostAt) lease=false;
-        return lease && w.data==data && w.tables==tables && c.generation==1 && c.sid==0x40 &&
+        return lease && w.data==data && w.tables==tables && c.generation==grant.generation && c.sid==0x40 &&
                c.ttbr0==cfg.ttbr0 && c.dataPa==cfg.dataPa && at(0x804)==0x80000040 &&
                at(0xc04)==2 && at(cb)==0xc01027 && !at(cb+0x58);
     }
@@ -95,7 +109,7 @@ struct Bus : WireIo {
         mem.trb(e,a,b,c,d);
     }
     void checkLayout() {
-        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==1);
+        assert(reg(op+0x30)==0x90000000 && !reg(op+0x34) && reg(op+0x38)==(pairedSlots?5u:mediaSlots?2u:1u));
         assert(reg(op+0x18)==0x90003001 && !reg(op+0x1c));
         assert(reg(ir+8)==1 && reg(ir+16)==0x90000900 && reg(ir+24)==0x90004000);
         assert(!reg(ir) && !reg(ir+20) && !reg(ir+28));
@@ -108,8 +122,8 @@ struct Bus : WireIo {
         assert(!mem.get(0x1fffc) && !mem.get(0x400c) && !mem.get(0x500c));
     }
     void commandEvent() {
-        assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:7u));
-        const unsigned off=0x3000+16*(bells>3?3:bells-1);
+        assert(bells==1 || bells==2 || bells==3 || bells==(fault==notHub?5u:addressedBos?9u:7u));
+        const unsigned off=(afterSuper?0x3030:0x3000)+16*(bells>3?3:bells-1);
         const unsigned cmd=mem.get(off+12);
         const unsigned type=(cmd>>10)&63;
         assert((cmd&1) && !mem.get(off+4) && !mem.get(off+8));
@@ -120,7 +134,7 @@ struct Bus : WireIo {
             assert(mem.get(off)==0x90001000 && !mem.get(inCtx) && mem.get(inCtx+4)==3);
             const unsigned slot=inCtx+stride, ep=slot+stride;
             assert(mem.get(slot)==((1u<<27)|(speed<<20)) && mem.get(slot+4)==(root<<16));
-            assert(mem.get(ep+4)==((usb3?512u:64u)<<16|38) && mem.get(ep+8)==0x90005001);
+            assert(mem.get(ep+4)==((usb3?512u:64u)<<16|38) && mem.get(ep+8)==(afterSuper?0x900050f1u:0x90005001u));
             assert(!mem.get(ep+12) && mem.get(ep+16)==8);
             mem.put(outCtx,mem.get(slot)); mem.put(outCtx+4,mem.get(slot+4));
             mem.put(outCtx+12,fault==wrongState?1:0x10000001);
@@ -142,10 +156,29 @@ struct Bus : WireIo {
              (fault==failed?5u:1u)<<24,(slot<<24)|(33<<10)|unsigned(fault!=staleCycle));
     }
     void transferEvent() {
+        if (addressedBos && bells>=7) {
+            assert(active && usb3 && (bells==7 || bells==8));
+            const unsigned off=0x5000+48*(bells-4);
+            const unsigned total=speed==5?50:22, bytes=bells==7?5:total;
+            assert(mem.get(off)==0x0f000680 && mem.get(off+4)==bytes<<16);
+            assert(mem.get(off+8)==8 && mem.get(off+12)==0x30841);
+            assert(mem.get(off+16)==0x90006000 && !mem.get(off+20) && mem.get(off+24)==bytes);
+            assert(mem.get(off+28)==0x10c05 && mem.get(off+44)==0x1021);
+            for (unsigned i=0;i<256;++i) assert(!data[0x6000+i]);
+            uint8_t wire[50]{};
+            makeBos(wire);
+            if (speed==4) {wire[2]=22; wire[4]=2;}
+            if (bells==8 && fault==bosPrefix) ++wire[4];
+            if (fault==bosRate) wire[44]=wire[48]=5;
+            for (unsigned i=0;i<bytes;++i) data[0x6000+i]=wire[i];
+            if (fault==bosChange && bells==8) reg(selected)|=1u<<17;
+            push(0x90000000+off+32,0,(fault==bosShort && bells==8)?0x0d000001:0x01000000,0x01018001);
+            return;
+        }
         assert(bells>=4 && bells<=6 && active);
         const bool multi=fault==multiTT || fault==badAlternate;
         const unsigned total=usb3?31:multi?41:25;
-        const unsigned off=0x5000+48*(bells-4), n=bells==4?18: bells==5?9:total;
+        const unsigned off=(afterSuper?0x50f0:0x5000)+48*(bells-4), n=bells==4?18: bells==5?9:total;
         assert(mem.get(off)==(bells==4?0x01000680u:0x02000680u) && mem.get(off+4)==n<<16);
         assert(mem.get(off+8)==8 && mem.get(off+12)==0x30841);
         assert(mem.get(off+16)==0x90006000 && !mem.get(off+20) && mem.get(off+24)==n);
@@ -187,7 +220,7 @@ struct Bus : WireIo {
         if (fault==wrongPacket) data[0x6007]=usb3?64:9;
         if (fault==badLength) data[0x6000]=8;
         if (fault==noConfig) data[0x6011]=0;
-        push(fault==badPointer?0x90020000:0x90005020,0,((fault==shortData?13u:1u)<<24) |
+        push(fault==badPointer?0x90020000:0x90000000+off+32,0,((fault==shortData?13u:1u)<<24) |
              unsigned(fault==residual),0x01008001|((fault==wrongEp?2:1)<<16)|(fault==eventData?4:0));
     }
     bool store32(unsigned off,uint32_t v) {
@@ -212,7 +245,7 @@ struct Bus : WireIo {
             } else assert(false);
             return !drop;
         } else if (off==db || off==db+4) {
-            assert(running && ++bells<=7);
+            assert(running && ++bells<=(addressedBos?9u:7u));
             if (off==db) { assert(!v); commandEvent(); }
             else { assert(v==1); transferEvent(); }
             return !drop;
@@ -554,6 +587,35 @@ struct PrivateDock : BoardDock {
 
 static void domains() {
     using M=HostWire;
+    for (unsigned f=0;f<=8;++f) {
+        PrivateDock b;
+        auto &domain=b.host;
+        assert(!domain.advance(&b,0,2) && b.publish());
+        const auto old=domain.config();
+        const auto w=domain.window();
+        auto rs=domain.reservation();
+        assert(!domain.advance(&b.host,1,3) && !domain.advance(&b,2,3) &&
+               !domain.advance(&b,1,1) && !domain.advance(&b,1,0) &&
+               !domain.advance(&b,1,UINT32_MAX) && !domain.advance(&b,1,uint64_t(1)<<32));
+        if (f==1) b.running=true;
+        if (f==2) M::idle=false;
+        if (f==3) M::reg(0x804)^=1;
+        if (f==4) M::reg(M::cb+0x58)|=1;
+        if (f==5) tables[1024+9]^=0x1000;
+        if (f==6) M::denied=true;
+        if (f==7) M::busy=true;
+        if (f==8) M::reg(M::cb+0x24)^=0x10000;
+        assert(domain.advance(&b,1,3)==!f && !M::locked && !M::frees &&
+               M::writes==16 && M::maps==1 && domain.retained());
+        if (f) {assert(domain.config().generation==1);continue;}
+        assert(!domain.owns(w,old,rs) && !domain.advance(&b,1,4));
+        auto current=old;
+        for (unsigned n=3;n<=129;n+=2) {
+            current.generation=n;
+            assert(domain.owns(w,current,rs) && domain.advance(&b,n,n+2));
+        }
+        assert(!M::locked && !M::frees && M::writes==16 && M::maps==1);
+    }
     for (unsigned id=3;id<=5;++id) {
         PrivateDock b(id);
         M::tbi=id>3;
@@ -564,6 +626,21 @@ static void domains() {
         const auto r=b.runPrivate();
         assert(r.result==Result::Hub && r.halted && r.completions==7 && r.linkMbps==mbps(id));
         assert(M::locks==3 && M::writes==16 && M::reg(0x804)==0x80000040);
+    }
+    for (unsigned fault=0;fault<7;++fault) {
+        PrivateDock b;
+        assert(!b.host.checkActive() && b.publish());
+        M::idle=false;
+        b.running=true;
+        const auto writes=M::writes;
+        if (fault==1) M::reg(0x804)^=1;
+        if (fault==2) M::reg(M::cb+0x58)|=1;
+        if (fault==3) M::reg(M::cb+0x24)^=0x10000;
+        if (fault==4) M::denied=true;
+        if (fault==5) M::busy=true;
+        if (fault==6) tables[1024+31]^=4096;
+        assert(b.host.checkActive()==!fault && !M::locked && M::writes==writes);
+        assert(!b.host.lockStream()); // publication routines still require HCHalted
     }
     for (unsigned i=0;i<12;++i) {
         PrivateDock b;
@@ -783,25 +860,14 @@ enum class Defect {
     Interval, Mult, MaxEsit, EsitHi, Burst, Cycle, FinalOcp, FinalPower, FinalConfig,
     BosSize, BosPrefix, BosSlow, BosLanes, BosCorrupt
 };
-// Match the Linux 6.18 xHCI SuperSpeed descriptors, but deliberately
-// number the 10 Gbit/s RX/TX sublinks differently from the root port.
-static void makeBos(uint8_t *p) {
-    const uint8_t wire[]={
-        5,15,50,0,3, 7,16,2,2,0,0,0,
-        10,16,3,0,8,0,3,0,0,0,
-        28,16,10,0,35,0,0,0,4,0x11,0,0,
-        0x34,0,5,0, 0xb4,0,5,0, 0x39,0x40,10,0, 0xb9,0x40,10,0
-    };
-    for (unsigned i=0;i<sizeof wire;++i) p[i]=wire[i];
-}
 struct Dock : Bus {
     unsigned ports, offset=0x5090, nextCmd=0x3030, classReads=0, snapshots=0, sets=0, releases=0;
     unsigned devConfig=0, portReads=0, denyAt=0, endpt;
     unsigned changePort=0, flip=0, bosReads=0;
     mutable unsigned checked=0;
     Defect defect;
-    Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1)
-        : Bus(ok,id,false,stride),ports(n),endpt(endpoint),defect(f) {}
+    Dock(unsigned id,unsigned n,Defect f=Defect::None,unsigned stride=64,unsigned endpoint=1,unsigned ticket=1)
+        : Bus(ok,id,false,stride,2,ticket),ports(n),endpt(endpoint),defect(f) {}
     static bool verify(const void *ctx,const nx_qmp::Route &path,Link kind,uint32_t identity,unsigned ma) {
         const Dock &b=*static_cast<const Dock *>(ctx);
         assert(b.lease && b.cable && b.path==path && !path.source && (kind==Link::Usb3)==b.usb3);
@@ -813,7 +879,7 @@ struct Dock : Bus {
         const unsigned type=(ctrl>>10)&63, id=endpt*2+1;
         const unsigned input=0x1000+stride, inputEp=input+stride*id, output=0x2000+id*stride;
         assert(!mem.get(nextCmd+4) && !mem.get(nextCmd+8) && ctrl>>24==1 && (ctrl&1));
-        if (nextCmd==0x3030) {
+        if (nextCmd==(afterSuper?0x3060u:0x3030u)) {
             assert(type==12 && !(ctrl&512) && !devConfig && checked && active && !sets);
             assert(mem.get(nextCmd)==0x90001000 && !mem.get(0x1000) &&
                    mem.get(0x1004)==(1u|(1u<<id)));
@@ -890,7 +956,7 @@ struct Dock : Bus {
             if (defect==Defect::FinalPower && snapshots==2) data[0x6000]=0;
             break;
         case 0x30900:
-            assert(!n && !devConfig && !sets++ && nextCmd==0x3040);
+            assert(!n && !devConfig && !sets++ && nextCmd==(afterSuper?0x3070u:0x3040u));
             devConfig=3;
             if (defect==Defect::Unplugged) cable=false;
             break;

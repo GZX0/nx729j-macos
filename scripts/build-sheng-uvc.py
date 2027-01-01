@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build and PAC-verify the sheng pure-kernel Virtual UVC 1.1 camera driver against IOUSBHostFamily."""
+"""Verify both IOUSBHostFamily subclasses. The physical hub is independent of camera support."""
 import json
 import subprocess
 from pathlib import Path
@@ -118,18 +118,18 @@ IOReturn uvc_port_reset(IOService *port, uint32_t delayMs, uint32_t reason)
     out_path.write_text(header)
 
 
-def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, object_vtable, discriminator, require):
+def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, object_vtable, discriminator, require,
+                      classes=("ShengVirtualUvcController", "ShengVirtualUvcPort")):
     raw = obj_path.read_bytes()
     found = object_symbols(raw)
     bindings = {sym: int(va_s, 16) + slide for sym, va_s in fixture["helpers"].items()}
     data_syms = set()
 
-    for key, sub_vt, sub_prefixes in (
-        ("controller", "__ZTV25ShengVirtualUvcController",
-         ("__ZN25ShengVirtualUvcController", "__ZNK25ShengVirtualUvcController")),
-        ("port", "__ZTV19ShengVirtualUvcPort",
-         ("__ZN19ShengVirtualUvcPort", "__ZNK19ShengVirtualUvcPort")),
-    ):
+    require(len(classes) == 2 and classes[0] != classes[1], "USB controller and port subclasses")
+    for key, name in zip(("controller", "port"), classes):
+        tag = f"{len(name)}{name}"
+        sub_vt = f"__ZTV{tag}"
+        sub_prefixes = (f"__ZN{tag}", f"__ZNK{tag}")
         c = fixture[key]
         base_cls = c["class"]
         base_tag = f"{len(base_cls)}{base_cls}"
@@ -156,15 +156,23 @@ def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, objec
             elif not name.startswith(sub_prefixes):
                 require(i < base_slots, f"{sub_vt} slot {i} ({name}) inherited from IOService")
 
-        for idx, _orig_sym in c["ioservice_overrides"]:
+        undefined = {n for n, _, kind in found if kind == 1 and base_tag in n}
+        for idx, orig_sym in c["ioservice_overrides"]:
             if idx in (0, 1, 7):
                 continue
             name = entries[idx][0]
             require(base_tag in name or name.startswith(sub_prefixes),
                     f"{sub_vt} slot {idx} ({name}) must reach {base_cls} override")
 
+            # A qualified call to Base::free, start or stop is not an
+            # inherited vtable entry when the subclass overrides it. Bind
+            # it by the pinned IOService override name and original slot.
+            if orig_sym in undefined:
+                require(idx < base_slots and idx not in pure and
+                        bindings.setdefault(orig_sym, slots[idx][0] + slide) == slots[idx][0] + slide,
+                        f"{orig_sym}: concrete original IOService override")
         slot_by_div = {d: i for i, (_, d) in enumerate(slots)}
-        for name in sorted({n for n, _, k in found if k == 1 and base_tag in n} - set(bindings)):
+        for name in sorted(undefined - set(bindings)):
             slot = slot_by_div.get(discriminator(name[1:]))
             require(slot is not None and slot not in pure, f"{name}: concrete {base_cls} slot")
             bindings[name] = slots[slot][0] + slide
@@ -172,23 +180,39 @@ def verify_uvc_object(fixture, obj_path: Path, slide: int, object_symbols, objec
     return bindings, data_syms
 
 
-def build_virtual_uvc(device, tree, cam_dir, abi_sha256, compile_cpp, triple, sdk, llvm_dir,
+def build_host_family(device, tree, cam_dir, abi_sha256, compile_cpp, triple, sdk, llvm_dir,
                       slide, object_symbols, object_vtable, discriminator, require):
     fixture = json.loads((device / "scripts/usb-uvc-26C5035r.json").read_text())
-    require(fixture["kernelcache_sha256"] == abi_sha256, "Virtual UVC fixture matches kernelcache SHA-256")
+    require(fixture["kernelcache_sha256"] == abi_sha256, "USB host ABI fixture matches kernelcache SHA-256")
 
     out = tree / "build/sheng-uvc"
     out.mkdir(parents=True, exist_ok=True)
     emit_uvc_abi_header(fixture, out / "OriginalUsbUvcABI.h")
 
-    obj = out / "ShengVirtualUvc.o"
-    compile_cpp(device / "package/ShengVirtualUvc.cpp", obj,
-                ("-Oz", "-I", str(out), "-I", str(device / "package"), "-I", str(cam_dir / "kernel"),
-                 "-I", str(cam_dir / "include")))
-
-    bindings, data_syms = verify_uvc_object(
-        fixture, obj, slide, object_symbols, object_vtable, discriminator, require
-    )
+    units = [("NxNativeController", ("NxNativeController", "NxNativePort"), ())]
+    if cam_dir is not None:
+        units.append(("ShengVirtualUvc", ("ShengVirtualUvcController", "ShengVirtualUvcPort"),
+                      ("-I", str(cam_dir / "kernel"), "-I", str(cam_dir / "include"))))
+    bindings, data_syms, objects = {}, set(), []
+    for stem, classes, extra in units:
+        obj = out / (stem + ".o")
+        compile_cpp(device / "package" / (stem + ".cpp"), obj,
+                    ("-Oz", "-I", str(out), "-I", str(device / "package"), *extra))
+        checked, data = verify_uvc_object(fixture, obj, slide, object_symbols, object_vtable,
+                                          discriminator, require, classes)
+        for sym, value in checked.items():
+            require(sym not in bindings or (bindings[sym] == value and
+                    (sym in data) == (sym in data_syms)), f"{sym}: consistent shared USB family binding")
+            bindings[sym] = value
+        data_syms.update(data)
+        late_obj = out / (stem + ".late.o")
+        subprocess.run(
+            [str(llvm_dir / "llvm-objcopy"), "--remove-section=__DATA,__mod_init_func",
+             "--globalize-symbol=__GLOBAL__sub_I_" + stem + ".cpp", str(obj), str(late_obj)],
+            check=True,
+        )
+        objects.append(late_obj)
+        print(f"{stem}: verified {len(fixture['controller']['slots'])} HC + {len(fixture['port']['slots'])} Port PAC vtable slots")
 
     asm_text = ".text\n.p2align 2\n"
     asm_addr = ""
@@ -208,11 +232,4 @@ def build_virtual_uvc(device, tree, cam_dir, abi_sha256, compile_cpp, triple, sd
             check=True,
         )
 
-    late_obj = out / "ShengVirtualUvc.late.o"
-    subprocess.run(
-        [str(llvm_dir / "llvm-objcopy"), "--remove-section=__DATA,__mod_init_func",
-         "--globalize-symbol=__GLOBAL__sub_I_ShengVirtualUvc.cpp", str(obj), str(late_obj)],
-        check=True,
-    )
-    print(f"Virtual UVC: verified {len(fixture['controller']['slots'])} HC + {len(fixture['port']['slots'])} Port PAC vtable slots")
-    return [late_obj, out / "uvc-bindings.o", out / "uvc-addresses.o"]
+    return [*objects, out / "uvc-bindings.o", out / "uvc-addresses.o"]

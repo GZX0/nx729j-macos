@@ -49,6 +49,10 @@ struct Probe {
     nx_ucsi::Query connector{};
     UsbInput input{};
     PowerSensors power{};
+    // Set only on the GLINK owner thread while both display and connector
+    // leases are live. This never revives an old HPD for a new acquisition.
+    unsigned streamEvent=0;
+    uint64_t streamAt=0;
 
     // Independent GLINK owner. Service ACKs across battery refreshes but
     // do not start a subscription from a refresh or unsolicited traffic.
@@ -156,10 +160,10 @@ struct Probe {
     }
 
 private:
-    void invalidatePort() {
+    void invalidatePort(uint32_t stableDpEdge=0) {
         input.invalidate();
         power.invalidate();
-        connector.cableChanged();
+        connector.cableChanged(stableDpEdge);
         if (phase==ConnectorOnly) changed=true;
     }
     void withdrawAlt(nx_alt::Sample::Problem why, PanCause::Source source, uint64_t now,
@@ -273,8 +277,15 @@ private:
                         !p.error && !p.waiting && p.notices && p.notices==p.confirmed &&
                         p.notices==previous.events;
                     self.pan.observed(now);
+                    const bool active=self.periodic && !self.changed && self.streamAt &&
+                        now>=self.streamAt && now-self.streamAt<500;
                     if (settled && p.state==Pan::Listening && p.notices==self.alt.events &&
-                        self.alt.carryDpIrq(previous)) return;
+                        self.alt.carryDpIrq(previous,active?self.streamEvent:0)) return;
+                    if (outstanding && settled && !self.changed && self.phase==Done && self.online==1 &&
+                        p.state==Pan::Listening && p.notices==self.alt.events && self.alt.hpdEdge(previous)) {
+                        self.invalidatePort(self.alt.events);
+                        return;
+                    }
                     // A port-0 PAN can be the first or only indication of
                     // a detach. HPD and DP lane changes alone say nothing
                     // about the power source. Do not disturb the ACK debt.

@@ -38,6 +38,40 @@ inline int orientation(Read read) {
     return int(first&1u);
 }
 
+// fbbecf0: all three pads start in function 0, pull-down, OE clear.
+// SM8550 TLMM IO bit 0 samples the pin, bit 1 retains the output latch
+// even when OE is clear. Never interpret the latter as the wiring state.
+// Require two matching samples including the inactive latch. Only the
+// input levels may be published or used to pre-load an isolated switch.
+struct InputPads {
+    enum Result { Stable, Changed, Invalid, Busy };
+    uint32_t io[3]{};
+    static constexpr unsigned pin(unsigned i) { return i ? 89+i : 11; }
+    unsigned level(unsigned i) const { return io[i]&1; }
+    template<class Read, class Allowed>
+    Result sample(Read read, Allowed allowed) {
+        *this={};
+        uint32_t raw[3]{};
+        for (unsigned j=0; j<6; ++j) {
+            const unsigned i=j<3 ? j : 5-j;
+            if (!allowed()) return Busy;
+            const auto cfg=read(pin(i),0);
+            if (cfg!=1) return cfg==UINT32_MAX ? Invalid : Changed;
+            if (!allowed()) return Busy;
+            const auto word=read(pin(i),4);
+            if (word&~3u) return Invalid;
+            if (!allowed()) return Busy;
+            const auto end=read(pin(i),0);
+            if (end==UINT32_MAX) return Invalid;
+            if (end!=cfg || (j>=3 && raw[i]!=word)) return Changed;
+            raw[i]=word;
+        }
+        if (!allowed()) return Busy;
+        for (unsigned i=0;i<3;++i) io[i]=raw[i];
+        return Stable;
+    }
+};
+
 // Only a matching, acknowledged Alt Mode notification and a *later*
 // complete connector query may nominate a new route. This never
 // acquires pins or supplies. HPD low keeps the mux but disallows AUX I/O.
@@ -47,6 +81,9 @@ struct Target {
     uint32_t event = 0, generation = 0;
     uint8_t lanes = 0;
     bool hpd = false, irq = false;
+    // Only the dedicated DPTX0 owner can service an acknowledged high
+    // HPD attention. Ordinary routes never acquire this permission.
+    bool service = false;
     bool routed() const { return path==Path::Normal || path==Path::Reverse; }
     static Target select(const nx_alt::Sample &a, const nx_alt::Subscription::View &pan,
                          const nx_ucsi::View &port, bool pending, uint64_t now) {
@@ -73,15 +110,63 @@ struct Target {
 };
 
 // Single worker, exclusive board lease. No code changes a pin mux,
-// direction, pull or ownership bit. Bus provides read-only pin 11 and
+// pull or ownership bit. Bus provides read-only pin 11 and
 // outputs 90 (EN_N) and 91 (MODE). It must serialize with sleep and teardown,
 // and enforce a write barrier before a readback. Never write GPIO11.
 struct Switch {
-    enum Result : uint8_t { Ready, Disconnected, Unavailable, Contended, Stale, Failed };
+    enum Result : uint8_t { Ready, Disconnected, Unavailable, Contended, Stale, Failed, Prepared };
     Path applied = Path::Unknown;
     bool fault = false;
     bool acquired = false;
     uint32_t config[2]{};
+    // Optional first use for the phone's inherited *inputs*. An existing
+    // output lease is insufficient. ownsIsolation() must separately hold
+    // exclusive board authority for both direction changes, stable switch
+    // power, no other pad users and idle lanes with no AUX packets. Never
+    // call from the read-only diagnostic. A low EN_N could be a firmware
+    // connection or external drive. Do not disturb it, even with a lease.
+    template<class Bus, class Current>
+    Result prepareInputs(Bus &bus, const Target &target, Current current) {
+        if (fault) return Failed;
+        if (acquired) return Contended;
+        if (!target.routed() || !target.event || !target.generation || !target.hpd ||
+            (target.irq && !target.service) ||
+            (target.lanes!=2 && target.lanes!=4) || !current(target)) return Stale;
+        auto permitted=[&]() { return bus.owned() && bus.ownsIsolation() && current(target); };
+        InputPads pads{};
+        if (pads.sample([&](unsigned pin,unsigned off){ return bus.read(pin,off); },permitted)
+                !=InputPads::Stable) return Unavailable;
+        if (pads.level(0)!=unsigned(target.path==Path::Reverse)) return Stale;
+        if (!pads.level(1)) return Contended;
+        uint32_t cfg[3]={1,1,1};
+        auto same=[&]() {
+            for (unsigned i=0;i<3;++i) {
+                const unsigned pin=InputPads::pin(i);
+                if (!permitted() || bus.read(pin,0)!=cfg[i] ||
+                    !permitted() || bus.read(pin,4)!=pads.io[i] ||
+                    !permitted() || bus.read(pin,0)!=cfg[i]) return false;
+            }
+            return permitted();
+        };
+        if (!same()) return Stale;
+        // Linux msm_gpio_direction_output: pre-load bit 1, then OE bit 9.
+        // Retain each observed level, EN_N high before touching MODE. An
+        // ambiguous write leaves the lease pinned with no further writes.
+        for (unsigned i=1;i<=2;++i) {
+            const unsigned pin=InputPads::pin(i);
+            const uint32_t desired=pads.level(i)*3u;
+            if (pads.io[i]!=desired) {
+                pads.io[i]=desired;
+                if (!permitted() || !bus.write(pin,4,desired) || !same()) { fault=true; return Failed; }
+            }
+            cfg[i]|=1u<<9;
+            if (!permitted() || !bus.write(pin,0,cfg[i]) || !same()) { fault=true; return Failed; }
+            config[i-1]=cfg[i];
+        }
+        acquired=true;
+        applied=Path::Isolated;
+        return Prepared;
+    }
     template<class Bus, class Current>
     Result set(Bus &bus, const Target &target, Current current) {
         if (fault) return Failed;

@@ -13,8 +13,12 @@ enum Fault { Ok, Reversed, Unmapped, Short, Misaligned, Asleep, NoPowerHook, Sle
 static Fault fault;
 enum Plug { Computer, PoweredHub, Source };
 static Plug plug=Computer;
-static uint32_t connectorWord=0x406b0000;
+static uint32_t connectorWord=0x406b0000,connectorGen=42;
 static bool noPanEvents;
+enum DpFault { Stable, AckWait, UcsiAck, PanOld, UcsiOld, Edge, Irq, WrongDirection, Busy,
+               Withdrawn, WithdrawnOld, ForeignRx };
+static DpFault dpFault;
+static unsigned dpAssignment,dpHpd;
 static unsigned sampleCount() {return plug==Source ? 18u : 16u;}
 static unsigned stopAt;
 static unsigned nxWcnStackStarted=1, mapped, samples, requested;
@@ -37,7 +41,7 @@ static bool PE_parse_boot_arg_str(const char *key,char *v,unsigned size) {
     return true;
 }
 static auto nx_ucsi_connection=+[](uint32_t *gen,uint32_t *status) {
-    *gen=42; *status=connectorWord;
+    *gen=connectorGen; *status=connectorWord;
     return fault!=Offline;
 };
 static bool (*qcom_ucsi_connection)(uint32_t *,uint32_t *);
@@ -91,6 +95,7 @@ static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
     const unsigned i=samples++%(sampleCount()/2);
     assert(apid==(i<2 ? 0 : 767) && reg==(plug==Source ? sourceRegs[i] : regs[i]));
     *value=bytes[plug][i];
+    if (dpAssignment && reg==11) *value=pin[1] ? 0xab : 0xa9;
     *failure=0;
     if (fault==SleepDuring && samples==stopAt) awake=false;
     if (fault==FlipDuring) pin[1]=0;
@@ -100,11 +105,14 @@ static int dock(volatile uint32_t *obs,const br_arbiter *,int apid,uint8_t reg,
 #include "NxTypeC.h"
 #undef br_read8_status
 #include "NxHostPath.h"
+#include "NxDisplayUsb.h"
+static uint64_t pBootNs() { return 290000000; }
+#include "NxDpUsbEvidence.h"
 static unsigned evidenceStep, evidenceFault;
 static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View *pan,
                                   nx_ucsi::View *port,uint64_t *at) {
     const bool second=samples==sampleCount();
-    if (evidenceFault) {
+    if (evidenceFault || dpAssignment) {
         assert(samples==0 || second);
         assert(evidenceStep++==unsigned(second));
     }
@@ -116,7 +124,44 @@ static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View 
         alt->mux=1; alt->orientation=1;
         pan->notices=pan->confirmed=1;
     }
-    *port={nx_ucsi::View::Ready,42,connectorWord,0x110,0,200};
+    *port={nx_ucsi::View::Ready,connectorGen,connectorWord,0x110,0,200};
+    if (dpAssignment) {
+        port->events={true,true,1,2,2,connectorWord|0x5a44,connectorGen-1,0,2,2};
+        port->contract={connectorGen,0x12340000,2};
+        alt->svid=0xff01; alt->pin=dpAssignment; alt->mux=dpAssignment==3 ? 2 : 3;
+        alt->orientation=pin[1]^(dpFault==WrongDirection);
+        alt->hpd=dpHpd;
+        if (dpFault==PanOld) { *at+=29800; port->sampled+=29800; }
+        if (dpFault==UcsiOld) *at+=3900;
+        if (dpFault==Withdrawn || dpFault==WithdrawnOld || dpFault==ForeignRx) {
+            // The CCI at t=4177 invalidated the t=100 PAN. Gen 8 then
+            // completed at t=4180 with no new assignment from the monitor.
+            uint8_t msg[32]={12,128,0,0,2,0,0,0,0x16,0,1,255};
+            msg[13]=alt->orientation; msg[14]=alt->mux; msg[20]=alt->pin|0x40;
+            pan->rx.accepted=alt->events=8;
+            assert(pan->rx.indication(msg,sizeof msg,100,true)==nx_alt::PanRx::Port0);
+            assert(alt->observe(msg,sizeof msg,100));
+            pan->notices=pan->confirmed=9;
+            alt->withdraw(nx_alt::Sample::Change);
+            const uint64_t delay=dpFault==WithdrawnOld ? 25900 : 0;
+            port->sampled=4180+delay; *at=(second ? 4200 : 4190)+delay;
+            if (dpFault==ForeignRx) {
+                msg[12]=1;
+                assert(pan->rx.indication(msg,sizeof msg,4178,true)==nx_alt::PanRx::Foreign);
+            }
+        }
+        if (second) {
+            if (dpFault==Busy) return false;
+            if (dpFault==AckWait) pan->waiting=true;
+            if (dpFault==UcsiAck) --port->events.confirmed;
+            if (dpFault==Irq) alt->irq=1;
+            if (dpFault==Edge) {
+                alt->hpd^=1; ++alt->events; ++pan->notices; ++pan->confirmed;
+                alt->received=290; port->phase=nx_ucsi::View::Expired;
+            }
+        }
+        return port->fresh(*at);
+    }
     if (second && evidenceFault==1) ++alt->events;
     if (second && evidenceFault==2) ++port->generation;
     if (second && evidenceFault==3) *at=289;
@@ -125,6 +170,64 @@ static auto nx_port_evidence=+[](nx_alt::Sample *alt,nx_alt::Subscription::View 
 };
 uint32_t nx_usb::ObserverGuard::state=0;
 #include "nx_port_impl.inc"
+
+static void displayBridge() {
+    plug=PoweredHub;
+    char line[512]={};
+    const auto run=[&](unsigned capacity) {
+        requested=samples=evidenceStep=0;
+        const int n=nx_port_status(line,capacity);
+        assert(!mapped && requested==4 && samples==16 && evidenceStep==2);
+        if (n>0) assert(unsigned(n)==strlen(line) && unsigned(n)<capacity);
+        else assert(n<0 && !line[0]);
+        return n;
+    };
+    for (dpAssignment=3;dpAssignment<=4;++dpAssignment)
+    for (dpHpd=0;dpHpd<=1;++dpHpd)
+    for (pin[1]=0;pin[1]<=1;++pin[1]) {
+        const int n=run(sizeof line);
+        assert(n>0 && strstr(line,"ucsi=1/406b0000"));
+        assert(strstr(line,pin[1] ? "cc=cc2" : "cc=cc1"));
+        assert(strstr(line,pin[1] ? "misc=ab" : "misc=a9"));
+        assert(strstr(line,dpAssignment==3 ? " path=pd-host gate=ok usb2=1 usb3=0 dp_sig=" :
+                                            " path=pd-host gate=ok usb2=1 usb3=1 dp_sig="));
+        assert(strstr(line,dpHpd ? " dp_sig=high " : " dp_sig=low "));
+        assert(strstr(line,dpAssignment==3 ? " dp_pin=c dp_dpair=independent dp_ss=occupied" :
+                                            " dp_pin=d dp_dpair=independent dp_ss=shared"));
+        assert(run(unsigned(n))<0 && run(unsigned(n)+1)==n);
+    }
+    dpAssignment=3; dpHpd=pin[1]=1;
+    const struct {DpFault fault; const char *signal;} cases[]={
+        {AckWait,"pan-ack"}, {UcsiAck,"ucsi-ack"}, {PanOld,"pan-expired"}, {UcsiOld,"ucsi-expired"},
+        {Edge,"edge"}, {Irq,"irq"}, {WrongDirection,"contact"}, {Busy,"pending"}
+    };
+    for (const auto &c:cases) {
+        dpFault=c.fault;
+        assert(run(sizeof line)>0);
+        const auto *suffix=strstr(line," dp_sig=");
+        assert(suffix && !strncmp(suffix+8,c.signal,strlen(c.signal)));
+        assert(!strcmp(suffix+8+strlen(c.signal)," dp_pin=unknown dp_dpair=unknown dp_ss=unknown"));
+    }
+    connectorGen=8;
+    for (dpAssignment=3;dpAssignment<=4;++dpAssignment)
+    for (pin[1]=0;pin[1]<=1;++pin[1]) {
+        for (unsigned stale=0;stale<=1;++stale) {
+            dpFault=stale ? WithdrawnOld : Withdrawn;
+            const int n=run(sizeof line);
+            assert(n>0 && strstr(line,"ucsi_gen=8 path=blocked gate=alt usb2=0 usb3=0"));
+            assert(strstr(line,stale ? " dp_sig=pan-expired " : " dp_sig=pan-invalid "));
+            assert(strstr(line," dp_pin=unknown dp_dpair=unknown dp_ss=unknown"));
+            assert(run(unsigned(n))<0 && run(unsigned(n)+1)==n);
+        }
+        dpFault=ForeignRx;
+        assert(run(sizeof line)>0 && !strstr(line," dp_sig="));
+        dpFault=Withdrawn; connectorWord=0x402b0000;
+        assert(run(sizeof line)>0 && !strstr(line," dp_sig="));
+        connectorWord=0x406b0000;
+    }
+    connectorGen=42; pin[1]=1;
+    dpAssignment=0; dpFault=Stable; plug=Computer;
+}
 
 static void noEventBridge() {
     // A quiet subscription can supply no SuperSpeed or DP evidence.
@@ -210,6 +313,7 @@ int main() {
         if (fault==NoTouch || fault==DpInUse) assert(requested<=3);
         else assert(requested==4);
         assert(samples==16 && rc>0 && strstr(line,"power=sink vbus=present"));
+        assert(!strstr(line," dp_sig="));
         assert(strstr(line,fault==Ok ? "data=host" : "data=unknown"));
         assert(strstr(line,fault==Ok ? " path=pd-host gate=ok usb2=1 usb3=1" : " path=blocked gate="));
         assert(strstr(line,(fault==Ok || fault==Offline) ? "in11=1 cc_match=1" :
@@ -227,6 +331,7 @@ int main() {
         assert(nx_port_status(line,unsigned(n))<0 && !line[0] && !mapped);
     }
     noEventBridge();
+    displayBridge();
     nx_port_evidence=nullptr;
     requested=samples=0;
     char legacy[512]{};

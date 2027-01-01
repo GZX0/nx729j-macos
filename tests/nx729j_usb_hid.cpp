@@ -185,6 +185,43 @@ static void testDetach(Sink &sink) {
     expect({0,0,0});
     assert(terminatedServices==4);
 }
+static void testWheel(Sink &sink) {
+    const auto wheel=nx_usb_hid::Wheel;
+    const uint8_t down[]={25,0,0,255};
+    assert(sink.attach(10,2,wheel));
+    assert(!sink.attach(10,2,Mouse));
+    auto *d=nx_usb_hid::lookup(10,2,wheel)->device;
+    IOMemoryDescriptor *desc=nullptr;
+    assert(d->newReportDescriptor(&desc)==kIOReturnSuccess);
+    unsigned bits=0,width=0,count=0;
+    bool z=false,five=false;
+    for (size_t i=0;i<desc->length;i+=2) {
+        const unsigned item=desc->data[i]; if (item==0xc0) break;
+        const unsigned arg=desc->data[i+1];
+        assert(item!=0x85 && item!=0x91 && item!=0xb1);
+        if (item==0x95) count=arg;
+        if (item==0x75) width=arg;
+        if (item==0x81) bits+=width*count;
+        if (item==0x09 && arg==0x38) z=true;
+        if (item==0x29 && arg==5) five=true;
+    }
+    assert(bits==32 && z && five);
+    desc->release();
+    sink.detach(10,2,Mouse);
+    assert(!sink.report(10,2,Mouse,down,4) && sink.report(10,2,wheel,down,4));
+    expect({25,0,0,255});
+    for (unsigned i=0;i<4;++i) {
+        uint8_t bad[4]={};
+        bad[i]=128;
+        assert(!sink.report(10,2,wheel,bad,4));
+        expect({0,0,0,0});
+    }
+    assert(!sink.report(10,2,wheel,down,3) && !sink.report(10,2,wheel,down,5));
+    assert(sink.report(10,2,wheel,down,4));
+    sink.revoke(10);
+    expect({0,0,0,0});
+    assert(!sink.report(10,2,wheel,down,4));
+}
 static void testDelayedStop(Sink &sink) {
     assert(sink.attach(8,1,Keyboard));
     assert(sink.report(8,1,Keyboard,key,8));
@@ -211,6 +248,7 @@ int main() {
     testInput(sink);
     testDetach(sink);
     testDelayedStop(sink);
+    testWheel(sink);
     assert(liveObjects==1);
 }
 #endif

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J warm USB2-only handoff. See SM8550 gcc, tcsrcc and sm8550.dtsi,
+// NX729J warm USB handoff. USB2 unless explicitly given a live PIPE. See SM8550 gcc, tcsrcc and sm8550.dtsi,
 // phy-snps-eusb2.c, dwc3 core.c (__dwc3_set_mode), dwc3-qcom.c and
 // UniXNU QcomDwc3.cpp. No VBUS, QMP, retimer, port power or DMA writes.
 #pragma once
 #include "NxUsbHandoff.h"
 #include "NxHostPath.h"
+#include "NxPipe.h"
 #include "NxOtgContact.h"
+#include "NxDisplayUsb.h"
 
 namespace nx_usb::hostphy {
 enum Stage : unsigned { Initial, Connection, Handoff, Clocks, Repeater, Reset, Analog,
@@ -18,6 +20,7 @@ struct Report {
     uint64_t pa=0;
     uint32_t value=0, writes=0;
     int repeater=0;
+    detail::DisplayClock display{};
     bool ready() const { return stage==Ready && !error; }
 };
 
@@ -33,7 +36,8 @@ class Transition {
     static constexpr uint64_t base=0x0a600000, dwc=base+0xc000, qs=base+0xf8800;
     static constexpr uint64_t phy=0x088e3000, gcc=0x100000, bcr=gcc+0x12000;
     Bus &hw;
-    bool auditOnly=false,sourceHid=false;
+    bool auditOnly=false,sourceHid=false,screenHid=false,dataHid=false;
+    bool inheritedPipe=false, allowIndependent=false;
     uint64_t generation, since=0, last=0;
     Report out{};
     nx_ucsi::View insertion{};
@@ -54,7 +58,7 @@ class Transition {
         last=now;
         return true;
     }
-    bool contact(bool sourceAudit=false) {
+    bool contact(bool sourceAudit=false,bool displayAudit=false,bool aux=false) {
         nx_host_path::Evidence a{},b{};
         nx_port_live::Status cc{};
         uint64_t begin=0,end=0;
@@ -64,7 +68,19 @@ class Transition {
         // A dock may retain its pin D assignment with HDMI unplugged.
         // Only the wired D+/D- pair is in scope. The display is idle.
         const auto &p=b.port;
-        if (sourceAudit || sourceHid) {
+        if (inheritedPipe) {
+            if (sourceHid || screenHid || dataHid || sourceAudit || displayAudit ||
+                !nx_pipe::contact(a,cc,b,last)) return fail(Stale);
+        } else if (dataHid) {
+            if (auditOnly || sourceHid || screenHid || sourceAudit || displayAudit ||
+                !nx_display_usb::dataContact(a,cc,b,last)) return fail(Stale);
+        } else if (screenHid) {
+            if (auditOnly || sourceHid || sourceAudit || displayAudit ||
+                !nx_display_usb::inputContact(a,cc,b,last)) return fail(Stale);
+        } else if (displayAudit) {
+            if (!auditOnly || sourceAudit || sourceHid ||
+                !nx_display_usb::contact(a,cc,b,last,aux)) return fail(Stale);
+        } else if (sourceAudit || sourceHid) {
             if ((sourceAudit!=auditOnly) || !nx_otg::sourceContact(a,cc,b,last)) return fail(Stale);
         } else if (!nx_qmp::idlePoweredUsb2(b.alt,b.pan,p,last) ||
                    !nx_host_path::assess(a,cc,b,last).usb2) return fail(Stale);
@@ -72,7 +88,8 @@ class Transition {
         if (insertion.generation) {
             if (insertion.generation!=p.generation || insertion.status!=p.status ||
                 insertion.version!=p.version || insertion.sampled!=p.sampled ||
-                pins.misc!=t.misc || pins.sm!=t.sm || pins.sink!=t.sink || pins.src!=t.src)
+                pins.misc!=t.misc || pins.sink!=t.sink || pins.src!=t.src ||
+                !nx_display_usb::sameSm(pins.sm,t.sm,displayAudit || screenHid || dataHid))
                 return fail(Stale);
         } else {
             insertion=p;
@@ -107,7 +124,7 @@ class Transition {
         // collapse, forced branch, vote or core BCR on a warm handoff.
         nx_usb::Report r{};
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
-        if (nx_usb::detail::clocks(load,r)) return fail(Power);
+        if (nx_usb::detail::clocks(load,r,nullptr,out.display.independent()?&out.display:nullptr)) return fail(Power);
         uint32_t m,u,div;
         if (!expect(gcc+0x3902c,1,0) || !read(gcc+0x39030,m)) return false;
         // gcc-sm8550.c, ftbl_gcc_usb30_prim_master_clk_src: GPLL0
@@ -132,16 +149,22 @@ class Transition {
     }
     bool handoff() {
         auto load=[&](uint64_t pa,uint32_t &v){ return read(pa,v); };
-        const auto r=nx_usb::sample(load);
+        nx_usb::detail::ClockFault first{};
+        const auto r=nx_usb::sample(load,auditOnly ? &first : nullptr,allowIndependent?&out.display:nullptr);
+        if (auditOnly && (r.state==nx_usb::ClocksUnavailable || r.state==nx_usb::Unstable) && first.pa) {
+            out.pa=first.pa; out.value=first.value;
+            return fail(Power);
+        }
         // DEVCTRLHLT, RX FIFO empty, idle, no save/restore or DCNRD.
         if (r.state!=nx_usb::Halted || r.id!=0x33313130 || r.hw!=0x4020400a ||
             (r.dev&0xc0000000) || (r.status&0x23c20000)!=0xc20000) return fail(Busy);
         uint32_t hs;
         if (!expect(dwc+0x118,0xf3,0) || !expect(dwc+0x40c,UINT32_MAX,0) ||
             !expect(dwc+0x200,(1u<<31)|(1u<<17)|(1u<<4),0) ||
-            !expect(qs+8,UINT32_MAX,4) || !expect(qs+0x30,UINT32_MAX,0) ||
+            !expect(qs+8,UINT32_MAX,out.display.independent()?13:4) || !expect(qs+0x30,UINT32_MAX,0) ||
             !read(qs+0x10,hs) || (hs&~(1u<<28)) || !read(dwc+0x1a0,version))
             return fail(Busy);
+        if (inheritedPipe && (((r.cap&3)!=1 && (r.cap&3)!=2) || !expect(dwc+0x2c0,0x80020000,0))) return fail(Busy);
         // DWC_usb31 revisions listed by Linux drivers/usb/dwc3/core.h.
         switch (version) {
             case 0x3131302a: case 0x3132302a: case 0x3136302a: case 0x3137302a:
@@ -188,14 +211,22 @@ class Transition {
         return expect(phy+0x54,0x7f,0x4b) && expect(phy+0x64,0x1d,0x14);
     }
     bool role() {
-        // High-speed only. The select-utmi handshake only changes the
-        // USB controller's local clock input, not QMP or its lane mux.
-        if (!expect(qs+8,UINT32_MAX,4) || !write(qs+8,0x100,0x100)) return false;
-        hw.delayUs(1000);
-        if (!write(qs+8,9,9)) return false;
-        hw.delayUs(1000);
-        if (!write(qs+8,0x100,0) || !write(qs+0x10,1u<<28,0) ||
-            !expect(qs+0x10,UINT32_MAX,0) || !contact()) return false;
+        if (!expect(qs+8,UINT32_MAX,out.display.independent()?13:4)) return false;
+        if (out.display.independent()) {
+            // The independent clock is already selected. Never gate
+            // that only live source or touch a DP-owned companion.
+            if (inheritedPipe || !allowIndependent || !clocks(false)) return false;
+        } else if (inheritedPipe) {
+            // Retain the original PIPE. Never use UTMI fallback on loss of SS.
+            if (!expect(dwc+0x2c0,0x80020000,0)) return false;
+        } else {
+            if (!write(qs+8,0x100,0x100)) return false;
+            hw.delayUs(1000);
+            if (!write(qs+8,9,9)) return false;
+            hw.delayUs(1000);
+            if (!write(qs+8,0x100,0)) return false;
+        }
+        if (!write(qs+0x10,1u<<28,0) || !expect(qs+0x10,UINT32_MAX,0) || !contact()) return false;
         out.stage=Role;
         if (!expect(dwc+0x110,0x3800,0x2000) || !expect(dwc+0x118,0xf3,0) ||
             !expect(dwc+0x704,0xc0000000,0) || !expect(dwc+0x70c,0x23c20000,0xc20000))
@@ -221,7 +252,8 @@ class Transition {
         return expect(dwc+0x200,0x140,0);
     }
     bool halted() {
-        if (!clocks(false) || !expect(qs+8,UINT32_MAX,13) ||
+        if (!clocks(false) || !expect(qs+8,UINT32_MAX,inheritedPipe?4:13) ||
+            (inheritedPipe && !expect(dwc+0x2c0,0x80020000,0)) ||
             !expect(qs+0x10,UINT32_MAX,0) || !expect(qs+0x30,UINT32_MAX,0) ||
             !expect(dwc+0x110,0x3800,0x1000) || !expect(dwc+0x118,0x33,1) ||
             !expect(dwc+0x200,0x80020150,0)) return false;
@@ -244,23 +276,66 @@ public:
     Transition &operator=(const Transition &)=delete;
     // Audit inherited clocks, aperture, core ID, DSTS and revision before
     // reserving an SMMU context. Always repeat the full check after mapping.
-    Report audit(bool sourceAudit=false) {
-        if (out.stage!=Initial) { fail(Busy); return out; }
+    Report audit(bool sourceAudit=false,bool displayAudit=false,bool independent=false,bool aux=false) {
+        if (aux && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
+        if (independent && (!displayAudit || sourceAudit || inheritedPipe)) {fail(Busy);return out;}
+        return inspect(sourceAudit,displayAudit,independent,aux);
+    }
+    // The dedicated D+/D- clock may also have been selected before
+    // attaching a non-display dock. This grants no PIPE/DP ownership.
+    Report auditUsb2(bool source) {
+        if (inheritedPipe) { fail(Busy); return out; }
+        return inspect(source,false,true,false);
+    }
+private:
+    Report inspect(bool sourceAudit,bool displayAudit,bool independent,bool aux) {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        allowIndependent=independent;
         auditOnly=true;
         since=last=hw.nowMs();
         out.stage=Connection;
-        if (!contact(sourceAudit)) return out;
+        if (!contact(sourceAudit,displayAudit,aux)) return out;
         out.stage=Handoff;
         if (!handoff()) return out;
         out.stage=Clocks;
-        if (!clocks(true) || !contact(sourceAudit)) return out;
+        if (!clocks(true) || !contact(sourceAudit,displayAudit,aux)) return out;
         return out;
     }
-    // Only a dedicated USB2 input owner can select this path. Its
-    // independent live power and DMA grants are checked on each access.
-    Report runSourceHid() {
+public:
+    // Require the SS contact, caps and idle GUSB3PIPECTL, but sample
+    // the independent UTMI path before attempting a cold USB-only PHY.
+    // This entry never writes and never grants a host role by itself.
+    Report auditColdPipe() {
+        if (out.stage!=Initial || auditOnly || inheritedPipe) { fail(Busy); return out; }
+        inheritedPipe=true;
+        return inspect(false,false,true,false);
+    }
+    // The board provider continuously checks the warm, unmodified PHY.
+    Report pipe(bool passive) {
         if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
-        sourceHid=true;
+        inheritedPipe=true;
+        return passive ? audit() : run();
+    }
+    Report runScreenHid(detail::DisplayClock prior={}) {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        screenHid=true;
+        allowIndependent=prior.choice!=detail::DisplayClock::unknown;
+        out.display=prior;
+        return run();
+    }
+    Report runDataHid(detail::DisplayClock prior={}) {
+        if (out.stage!=Initial || auditOnly) { fail(Busy); return out; }
+        dataHid=true;
+        allowIndependent=prior.choice!=detail::DisplayClock::unknown;
+        out.display=prior;
+        return run();
+    }
+    Report runUsb2Hid(bool source,detail::DisplayClock prior) {
+        if (out.stage!=Initial || auditOnly || inheritedPipe ||
+            prior.choice==detail::DisplayClock::unknown) { fail(Busy); return out; }
+        sourceHid=source;
+        allowIndependent=true;
+        out.display=prior;
         return run();
     }
     Report run() {

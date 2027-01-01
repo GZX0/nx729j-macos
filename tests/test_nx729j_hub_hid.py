@@ -29,9 +29,13 @@ struct Transport {
     bool control(unsigned,unsigned,unsigned,unsigned,unsigned,uint8_t *,unsigned);
     unsigned address(unsigned,unsigned,unsigned,unsigned,unsigned);
     bool packet(unsigned,unsigned);
+    bool branch(unsigned,const nx_usb::xhci::HubConfig &);
+    bool outlet(unsigned,unsigned,bool);
+    bool translator(unsigned,const nx_usb::xhci::HubDetails &);
     bool configure(unsigned,const Endpoint *,unsigned,unsigned);
     int interrupt(unsigned,const Endpoint &,uint8_t *,unsigned);
-    void close(unsigned);
+    bool quarantined(unsigned);
+    void close(unsigned,bool);
 };
 using Connection=nx_usb::xhci::hid::Session<Transport,nx_usb_hid::Sink>;
 static_assert(sizeof(Connection)<=2560,"session storage");

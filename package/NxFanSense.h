@@ -425,13 +425,40 @@ inline Snapshot decode(uint32_t before, uint32_t io, uint32_t after, Pwm pwm = {
 // Window has the same read-only interface as nx_tsens::Region. No access
 // to INTR_CFG (+8), INTR_STATUS (+12), neighboring pins or PMIC windows.
 template<class Window>
-inline Snapshot sample(Pwm pwm = {}) {
-    Window pin;
+inline Snapshot readPin(Window &pin, Pwm pwm = {}) {
     if (!pin.open(tachAddress)) return {};
     const uint32_t before = pin.read(0);
     if (before == ~0u) return {};
     const uint32_t io = configuration(before) == State::Ok ? pin.read(4) : 0;
     const uint32_t after = pin.read(0);
     return decode(before, io, after, pwm);
+}
+
+template<class Window>
+inline Snapshot sample(Pwm pwm = {}) {
+    Window pin;
+    return readPin(pin,pwm);
+}
+
+// A full pre-claim LPG/route/rail observation spans several SPMI
+// transactions. Recheck ownership across that interval using CONFIG only.
+// Never combine a former owner's input level with the new configuration.
+template<class Window, class Ready, class Observe>
+int observe(char *text,unsigned size,Ready ready,Observe observer) {
+    if (!text || size<2) return -EINVAL;
+    text[0]=0;
+    if (!ready()) return -EBUSY;
+    Window pin;
+    const auto first=readPin(pin);
+    if (!ready()) return -EBUSY;
+    if (first.state==State::Invalid) return -EIO;
+    if (first.state==State::Changed) return first.report(text,size);
+    Lpg lpg{};
+    if (const int rc=observer(&lpg,ready)) return rc;
+    if (!ready()) return -EBUSY;
+    const uint32_t end=pin.read(0);
+    if (!ready()) return -EBUSY;
+    if (end!=first.cfg) return decode(first.cfg,0,end).report(text,size);
+    return first.report(text,size,{},lpg);
 }
 } // namespace nx_fan

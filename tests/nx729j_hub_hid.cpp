@@ -32,6 +32,9 @@ struct Bus {
         if (fault==Fault::StopDuringAddress) valid=false;
         return child[id].slot=id+1;
     }
+    bool branch(unsigned,const HubConfig &) { assert(false);return false; }
+    bool outlet(unsigned,unsigned,bool) { assert(false);return false; }
+    bool translator(unsigned,const HubDetails &) { assert(false);return false; }
     bool packet(unsigned slot,unsigned mps) {
         auto &d=child[slot-1];
         assert(valid && slot==d.slot && d.speed==Full && mps==16);
@@ -108,7 +111,10 @@ struct Bus {
             }
             return fault!=Fault::Short;
         }
-        if (!kind && req==9) {
+        if (kind==0x81) {
+            assert(req==6 && arg==0x2200 && d.features==1);
+            d.descriptor(index,n,data);
+        } else if (!kind && req==9) {
             assert(!n && !index && arg==1 && configured);
             ++d.features;
         } else if (kind==0x80 && req==8) {
@@ -131,7 +137,8 @@ struct Bus {
         d.ep=0;
         return d.size;
     }
-    void close(unsigned slot) {
+    bool quarantined(unsigned) { return false; }
+    void close(unsigned slot,bool) {
         assert(opened && child[slot-1].slot==slot);
         child[slot-1].slot=0;
         --opened;++closures;
@@ -155,6 +162,27 @@ struct Fixture {
     }
 };
 
+static void testLateInput() {
+    for (unsigned mode=0;mode<4;++mode) {
+        Fixture f;
+        auto cfg=config();
+        auto h=hub(2);
+        if (mode==1) {cfg.selfPowered=false;f.bus.deviceStatus=0;}
+        if (mode==2) h.fixed=2;
+        f.bus.bits[1]=mode==3?0:0x100;
+        assert(f.s.start(123,1,2,cfg,h) && !f.s.waitingForInput());
+        assert(f.tick(0) && f.s.waitingForInput()==(mode==0));
+        if (!mode) {
+            assert(f.tick(3200) && f.s.waitingForInput() && !f.s.count());
+            f.bus.add(1,Keyboard);
+            assert(f.tick(3300) && !f.s.waitingForInput());
+            for (unsigned t=3310;t<=3580;t+=10) assert(f.tick(t));
+            assert(f.s.count()==1 && !f.s.waitingForInput());
+        }
+        f.stopped();
+        assert(!f.s.waitingForInput());
+    }
+}
 static void testInputs() {
     Fixture f;
     f.bus.add(1,Keyboard);
@@ -322,7 +350,102 @@ static void testDescriptors() {
     assert(!Device::parse(hdr,c.cfg,hdr[2],Low,d));
     assert(!Device::packet(Low,16) && !Device::packet(High,8));
 }
+static void testAssociations() {
+    Child c;
+    c.initReceiver();
+    Device d;
+    const auto parse=[&]() {
+        uint8_t header[9]; memcpy(header,c.cfg,sizeof header);
+        return Device::parse(header,c.cfg,c.cfg[2],c.speed,d);
+    };
+    assert(parse() && d.number==1 && d.maxMa==100 && d.count==2);
+    assert(d.endpoints[0].interface==1 && d.endpoints[0].protocol==Mouse && d.endpoints[0].address==0x82);
+    assert(d.endpoints[1].interface==2 && d.endpoints[1].protocol==Keyboard && d.endpoints[1].address==0x81);
+    const struct {unsigned at; uint8_t value;} broken[]={
+        {12,1},{13,0},{14,8},{14,9},{18,6},{20,0x82},{21,2},{27,0x81},{27,6},{28,1},
+        {32,7},{33,0x0a},{34,0},{34,2},{35,0},{35,1},{35,4},{36,0xff},{37,1},{38,1},
+        {42,2},{67,3},{92,1},{95,0xff},{110,0x85},{110,0x82}
+    };
+    for (auto change:broken) {
+        const auto old=c.cfg[change.at];
+        c.cfg[change.at]=change.value;
+        assert(!parse() && !d.count && !d.number);
+        c.cfg[change.at]=old;
+    }
+    const auto n=c.cfg[2];
+    for (unsigned length=34;length<n;++length) {
+        c.cfg[2]=uint8_t(length);
+        assert(!parse() && !d.count);
+    }
+    c.cfg[2]=n;
+    // A well-formed vendor interface with boot-looking protocol numbers
+    // cannot become a keyboard even when no real boot interface remains.
+    c.cfg[46]=c.cfg[71]=0;
+    assert(!parse() && !d.count);
+    c.initReceiver();
+    // Both variants also occur independently on composite peripherals.
+    memmove(c.cfg+32,c.cfg+40,c.cfg[2]-40); c.cfg[2]-=8;
+    assert(parse() && d.count==2);
+    c.initReceiver();
+    memmove(c.cfg+9,c.cfg+32,c.cfg[2]-32); c.cfg[2]-=23;
+    --c.cfg[4]; --c.cfg[11]; --c.cfg[19]; --c.cfg[44]; --c.cfg[69];
+    assert(parse() && d.count==2 && d.endpoints[0].interface==0);
+}
+static void testPointer() {
+    Pointer p;
+    uint8_t out[4]{};
+    constexpr auto n=sizeof Child::scroll;
+    const uint8_t wire[]={7,0xfd,1,0xff,0x81};
+    for (unsigned i=0;i<n;++i)
+        assert(!p.parse(Child::scroll,i,8) && !p.active());
+    assert(!p.parse(Child::scroll,n,4));
+    assert(p.parse(Child::scroll,n,8) && p.decode(wire,sizeof wire,out));
+    assert(out[0]==29 && out[1]==1 && out[2]==255 && out[3]==129);
+    for (unsigned i=0;i<65;++i) if (i!=5) assert(!p.decode(wire,i,out));
+    assert(!p.decode(nullptr,5,out));
+    for (unsigned i=0;i<256;++i) {
+        const uint8_t wrong[]={uint8_t(i),0,0,0,0};
+        assert(p.decode(wrong,5,out)==(i==7));
+        const uint8_t axis[]={7,0,0,0,uint8_t(i)};
+        assert(p.decode(axis,5,out)==(i!=128));
+        if (i!=128) assert(out[3]==i);
+    }
+    const uint8_t packed[]={
+        5,1,9,2,0xa1,1,5,9,0x19,1,0x29,3,0x15,0,0x25,1,0x75,1,0x95,3,0x81,2,
+        0x75,5,0x95,1,0x81,1,5,1,9,0x31,9,0x30,0x16,0,0xf8,0x26,0xff,7,
+        0x75,12,0x95,2,0x81,6,9,0x38,0x15,0x81,0x25,127,0x75,8,0x95,1,0x81,6,0xc0
+    };
+    assert(p.parse(packed,sizeof packed,5) && !p.id && p.length==5);
+    for (unsigned i=0;i<4096;++i) {
+        const auto j=4095-i;
+        const uint8_t split[]={0xe6,uint8_t(i),uint8_t(i>>8 | j<<4),uint8_t(j>>4),2};
+        auto value=[](unsigned a) {
+            const int v=a<2048?int(a):int(a)-4096;
+            return uint8_t(v< -127?-127:v>127?127:v);
+        };
+        assert(p.decode(split,5,out) && out[0]==6 && out[1]==value(j) && out[2]==value(i) && out[3]==2);
+    }
+    // Each malformed item either falls back or still describes fields
+    // entirely contained in the same interrupt endpoint.
+    uint8_t scratch[n]{};
+    for (unsigned i=0;i<n;++i) for (unsigned j=0;j<=255;++j) {
+        memcpy(scratch,Child::scroll,n); scratch[i]=uint8_t(j);
+        if (!p.parse(scratch,n,8)) {assert(!p.active()); continue;}
+        assert(p.length>0 && p.length<=8 && p.x.width && p.y.width && p.buttons<=8);
+        uint8_t frame[8]{}; if (p.id) frame[0]=p.id;
+        assert(p.decode(frame,p.length,out) && !out[0] && !out[1] && !out[2] && !out[3]);
+    }
+    // A three-byte boot layout with no extra controls is left alone.
+    const uint8_t boot[]={
+        5,1,9,2,0xa1,1,5,9,0x19,1,0x29,3,0x15,0,0x25,1,0x75,1,0x95,3,0x81,2,
+        0x75,5,0x95,1,0x81,1,5,1,9,0x30,9,0x31,0x15,0x81,0x25,0x7f,
+        0x75,8,0x95,2,0x81,6,0xc0
+    };
+    assert(!p.parse(boot,sizeof boot,8) && !p.active());
+}
 int main() {
+    testLateInput();
     testInputs();testReceiver();testErrors();testBounds();testSupply();testDescriptors();
+    testAssociations();testPointer();
     return 0;
 }

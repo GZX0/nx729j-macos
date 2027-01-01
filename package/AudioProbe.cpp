@@ -2093,7 +2093,7 @@ extern "C" int nx_audio_status(char *text, unsigned size) {
         }
     };
     if (!nx_audio::profile()) {
-        return nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+        return nx_before_claim::runPads(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
             return nx_audio::observe<Window>(s,cap,[&] {
                 return !ready() || native_audio_stats[0] || native_mic_stats[0] || gAudioStorage;
             });

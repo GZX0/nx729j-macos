@@ -102,12 +102,22 @@ fake_stat() {
     case "$3" in
         .) echo "$dir_mode" ;;
         ./nx729j-hid.sh) echo "$test_mode" ;;
-        ./nx729j-otg.sh|./nx729j-host.sh) echo "$helper_mode" ;;
+        ./nx729j-otg.sh|./nx729j-host.sh|./nx729j-hid-watch.inc) echo "$helper_mode" ;;
         *) echo unexpected >&3; exit 83 ;;
     esac
 }
 stage=0
 ticks=0
+fake_ioreg() {
+    [ "$*" = "-p IOService -r -n nx729j-physical-usb2 -w0" ] || exit 73
+    echo '+-o nx <class NxNativeController, id 1>'
+    echo '+-o input <class NxNativePort, id 2>'
+    echo '+-o private_string <class IOUSBHostDevice, id 3>'
+    echo '+-o intf <class IOUSBHostInterface, id 4>'
+    echo '+-o private_string <class IOUSBHostDevice, id 5>'
+    echo '+-o intf <class IOUSBHostInterface, id 6>'
+    if [ "${fault-}" != native_no_hid ]; then echo '+-o input <class IOUSBHostHIDDevice, id 7>'; fi
+}
 fake_sleep() {
     case "$1" in
         4) [ "$stage" = 1 ] && : > drained ;;
@@ -132,7 +142,25 @@ fake_sysctl() {
                 "$bat" "$pan" "$event" 3 "$audit" "$host"
             if [ "$stage" != 0 ]; then echo "$cc"; fi ;;
         '-w kern.nxprobe=2') stage=$((stage+1)) ;;
-        '-w kern.nxhid_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
+        '-w kern.nxhid_keep=16') [ "$stage" = 2 ] || exit 94; : > armed ;;
+        '-n kern.nxhid_watch')
+            [ -f armed ] || exit 94
+            if [ "$stage" = 2 ]; then
+                echo "watch=armed root=16 input=5 mode=$watch_mode port=16 pair=5 rounds=0 stop=0 reason=0 inputs=0 kbd_reports=0 mouse_reports=0"
+            else
+                [ "$stage" = 3 ] || exit 94
+                echo "watch=input root=16 input=5 mode=$watch_mode port=19 pair=8 rounds=3 stop=0 reason=0 inputs=1 kbd_reports=3 mouse_reports=0"
+            fi ;;
+        '-w kern.nxhid_keep=0') [ "$stage" = 3 ] && [ -f armed ] || exit 89; stage=4 ;;
+        '-n kern.nxnative_start') echo 0 ;;
+        '-n kern.nxnative_outlets') echo 0 ;;
+        '-w kern.nxnative_outlets=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
+        '-n kern.nxnative')
+            if [ "$stage" = 3 ]; then echo "native=running gen=16 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=${native_ports-4} addressed=2 isolated=0 selected=2 input=1 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
+            else echo "native=idle gen=0 phase=0 err=0 port=0"; fi ;;
+        '-w kern.nxnative_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
+        '-n kern.nxhid_outlets') echo 0 ;;
+        '-w kern.nxhid_outlets=16'|'-w kern.nxhid_start=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
         '-n kern.nxhost')
             [ "$stage" = 3 ] || exit 90
             if [ "$ticks" -ge "$delay" ]; then echo "$result"
@@ -146,7 +174,8 @@ fake_sysctl() {
 @unittest.skipUnless(SH,"requires POSIX sh")
 class HidTool(unittest.TestCase):
     def check(self,n,rc=1,args=("test-otg",),sample=None,helper_exit=0,missing=False,dp=False,chain=False,**opts):
-        pd=args==("test-hub",)
+        physical=args in (("native-hub",),("native-hub","--enable-port-power"))
+        pd=physical or args in (("test-hub",),("keep-hub",),("keep-hub-ports",))
         helper,action=("nx729j-host.sh","sample-input") if pd else ("nx729j-otg.sh","source-sense")
         env=dict(keys=KEYS,platform="Darwin",uid="0",dir_mode="0:755",test_mode="0:0644",helper_mode="0:600",
                  gate="0",host=IDLE,audit=OTG,pan=PAN,event=EVENT,bat=BAT,port=PORT,input=INPUT,cc=CC,
@@ -178,6 +207,9 @@ class HidTool(unittest.TestCase):
             folder.mkdir()
             path=folder/"nx729j-hid.sh"
             path.write_bytes((MOCK+source).encode("ascii"))
+            watch=(ROOT/"scripts/nx729j-hid-watch.inc").read_text("ascii")
+            (folder/"nx729j-hid-watch.inc").write_bytes(watch.replace("/usr/sbin/sysctl","fake_sysctl")
+                .replace("/usr/sbin/ioreg","fake_ioreg").replace("/bin/sleep","fake_sleep").encode("ascii"))
             if not missing:
                 script=f"""[ "$#" = 1 ] && [ "$1" = {action} ] && [ "$0" = ./{helper} ] &&
     [ -z "$LEAK_ME$CDPATH" ] && [ "$LC_ALL" = C ] || {{ echo unexpected >&3; exit 92; }}
@@ -199,13 +231,34 @@ exit {helper_exit}
                              env=dict(os.environ,**env),timeout=25)
         self.assertNotIn("unexpected",p.stderr)
         expect=[CC_READ,action,CC_READ,TRIAL][:n]
+        if n==4 and args==("keep-hub-ports",): expect[3]="-w kern.nxhid_outlets=16"
+        if n==4 and physical: expect[3]="-w kern.nxnative_start=16" if len(args)==1 else "-w kern.nxnative_outlets=16"
+        if n==4 and (physical or args in (("keep-hub",),("keep-otg",),("keep-hub-ports",))): expect.insert(3,"-w kern.nxhid_keep=16")
         if chain:expect[2:2]=["-w kern.nxucsi_start=1","-w kern.nxusbinput_query=1"]
+        if n==4 and physical and rc==1: expect.append("-w kern.nxhid_keep=0")
         calls=[s for s in p.stderr.splitlines() if s.startswith("-w ") or s in ("source-sense","sample-input")]
         self.assertEqual((p.returncode,calls),(rc,expect),p.stderr)
         if n<4:self.assertEqual(p.stdout,"")
         return p.stdout
 
+    def test_native(self):
+        out=self.check(4,0,args=("native-hub",))
+        self.assertIn("hid_services=1",out)
+        self.assertNotIn("private_string",out)
+        self.assertIn("ports=30 ",self.check(4,0,args=("native-hub",),native_ports="30"))
+        self.check(4,1,args=("native-hub",),native_ports="31")
+        self.check(0,2,args=("native-otg",))
+        self.check(0,2,args=("native-hub-ports",))
+        self.check(4,0,args=("native-hub","--enable-port-power"))
+        self.check(4,1,args=("native-hub","--enable-port-power"),native_ports="31")
+        self.check(0,2,args=("keep-otg","--enable-port-power"))
+        self.check(0,2,args=("native-hub","--enable"))
+        self.check(0,2,args=("native-hub","--enable-port-power","--enable-port-power"))
+
     def test_short_usb2_trial(self):
+        self.check(0,2,args=("keep-otg-ports",))
+        for cmd in ("keep-otg","keep-hub","keep-hub-ports"):
+            self.assertIn("rounds=3",self.check(4,0,args=(cmd,)))
         self.assertEqual(SOURCE.count("nxhid_start="),1)
         self.assertNotIn("nxhost_start",SOURCE)
         self.assertNotIn("nxhost_audit_start",SOURCE)
@@ -215,12 +268,27 @@ exit {helper_exit}
         for dp in (False,True):
             self.check(4,0,args=("test-hub",),dp=dp)
 
+    def test_direct_unit_load(self):
+        direct=(HUB.replace("host=hub","host=direct").replace("step=hub","step=direct")
+                .replace("result=15","result=22").replace("mbps=480","kbps=1500"))
+        self.assertEqual(self.check(4,0,result=direct),direct+"\n")
+        self.check(4,0,result=direct.replace("kbps=1500","kbps=12000"))
+        self.check(4,args=("test-hub",),result=direct)
+        for old,bad in (("kbps=1500","kbps=1000"),("kbps=1500","mbps=12"),("result=22","result=15"),
+                        ("step=direct","step=hub"),("halted=1","halted=0"),("unresolved=0","unresolved=1")):
+            self.check(4,result=direct.replace(old,bad))
+        for n in ("0","3","8"):
+            self.check(4,result=direct.replace("inputs=2","inputs="+n))
+
     def test_real_otg_sampler(self):
         self.assertEqual(self.check(4,0,chain=True),HUB+"\n")
 
     def test_real_pd_sampler_without_expiry_delay(self):
         for pin in ("c","d"):
+            cc=PD_CC if pin=="c" else PD_CC.replace("usb3=0","usb3=1")
+            lanes="occupied" if pin=="c" else "shared"
             self.check(4,0,args=("test-hub",),dp=pin,chain=True,
+                       cc=cc+f" dp_sig=low dp_pin={pin} dp_dpair=independent dp_ss={lanes}",
                        next_alt=(PIN_C if pin=="c" else PIN_D).replace("gen=15","gen=16").replace("1440","1900"))
 
     def test_pin_c_stale_or_mixed_records(self):

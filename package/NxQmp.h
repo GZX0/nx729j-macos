@@ -135,13 +135,13 @@ struct Snapshot {
 // recovery. Do not attempt a second lane switch, reset or power vote here.
 // Bus includes a full barrier after each register write. pipe() selects
 // the external pipe and starts its branch. Check running after PCS starts.
-template<class Bus, class Entry, size_t N>
-Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
+namespace detail {
+template<class Bus, class Current, class Entry, size_t N>
+Snapshot sequence(Bus &io,Mode mode,bool reverse,Current current,const Entry (&seq)[N]) {
     static_assert(N==165,"recheck QMP tables against the NX729J vendor DT");
     Snapshot out{};
-    if (!g.valid()) return out;
-    const auto mode=g.route.mode;
-    const bool usb=g.route.usb3();
+    const bool usb=mode==Mode::Usb3 || mode==Mode::Usb3Dp2;
+    if ((!usb && mode!=Mode::Dp4) || !current()) return out;
     // Pinned table, USB subregions only. Never write DP registers through
     // this table or start the PCS before the reference source is stable.
     unsigned split=0;
@@ -156,7 +156,7 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     }
     if (split!=48) return out;
     auto live=[&]() {
-        if (g.valid()) return true;
+        if (current()) return true;
         out.result=Result::Lost;
         return false;
     };
@@ -182,7 +182,7 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     // Common power, hold both, select orientation and lane mode, then
     // release only the clients selected by the current pin assignment.
     if (!update(8,1,1) || !update(0x1c,15,15) ||
-        !update(0x10,3,g.route.reverse?3:2) || !update(0,3,unsigned(mode)) ||
+        !update(0x10,3,reverse?3:2) || !update(0,3,unsigned(mode)) ||
         !update(0x1c,15,hold) || !update(0xc,3,0) || !update(4,1,0) ||
         !update(0x1c40,1,1)) return out;
     if (usb) {
@@ -206,10 +206,50 @@ Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
     // Do not hand out a live path following a concurrent reorientation.
     uint32_t direction=0,reset=0,observed=0;
     if (!read(0x10,direction) || !read(0x1c,reset) || !read(0,observed)) return out;
-    if ((direction&3)!=(g.route.reverse?3u:2u) || (reset&15)!=hold || (observed&3)!=unsigned(mode)) {
+    if ((direction&3)!=(reverse?3u:2u) || (reset&15)!=hold || (observed&3)!=unsigned(mode)) {
         out.result=Result::Mismatch; return out;
     }
     out.result=Result::Ready;
     return out;
 }
+} // namespace detail
+template<class Bus, class Entry, size_t N>
+Snapshot start(Bus &io,const Grant &g,const Entry (&seq)[N]) {
+    const auto expected=g.route;
+    return detail::sequence(io,expected.mode,expected.reverse,
+                            [&]() {return g.route==expected && g.valid();},seq);
+}
 } // namespace nx_qmp
+
+// Admission to the read-only PIPE check. This is not a hardware grant.
+namespace nx_pipe {
+using Pan=nx_alt::Subscription;
+// Shared by a fresh launch and a continuing USB-only contract. It
+// deliberately grants no lanes and checks no historical ALT sample.
+inline bool dockState(const Pan::View &pan,const nx_ucsi::View &p,uint64_t now) {
+    const auto &e=p.events;
+    const auto &d=p.contract;
+    if (!p.fresh(now) || !p.sampled || p.version!=0x110 || p.error ||
+        (p.status!=0x402b0000 && p.status!=0x802b0000) ||
+        p.trace.cci!=0x20000000 || !e.basic || !e.enabled || e.connectors!=1 ||
+        !e.capGen || e.capGen>=p.generation || e.lastGen>=p.generation ||
+        e.indications!=e.confirmed || e.indications==UINT32_MAX ||
+        (e.indications && (!e.lastGen || (e.lastStatus&0xffff8000u)!=p.status)) ||
+        (!e.indications && (e.lastGen || e.lastStatus)) ||
+        d.generation!=p.generation || !((d.rdo>>28)&7) || (d.rdo>>31) ||
+        !(d.rdo&(1u<<25)) || d.bc>3 ||
+        pan.state!=Pan::Listening || pan.waiting || pan.error ||
+        pan.notices!=pan.confirmed || pan.notices==UINT32_MAX) return false;
+    return true;
+}
+inline bool port(const nx_alt::Sample &a,const Pan::View &pan,
+                 const nx_ucsi::View &p,uint64_t now) {
+    if (!dockState(pan,p,now)) return false;
+    if (!pan.notices) return a.listening && !a.events && !a.received && !a.irqChain && !a.irqSince &&
+        a.problem==nx_alt::Sample::None && a.orientation==2 && !a.mux && !a.svid && !a.pin && !a.hpd && !a.irq;
+    const auto r=nx_qmp::Route::select(a,pan,p,false,now);
+    return r.mode==nx_qmp::Mode::Usb3 && r.data==nx_qmp::Data::Host &&
+           !r.source && !a.irqChain && !a.irqSince;
+}
+
+} // namespace nx_pipe

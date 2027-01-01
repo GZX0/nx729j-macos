@@ -2,6 +2,11 @@
 // NX729J, buttons=2 only. Keep Consumer Control and the single accessibility
 // shortcut on separate devices from each other and the direct touchscreen.
 #include "NxKeyFilter.h"
+#ifdef KERNEL
+#include <sys/errno.h>
+#else
+#include <errno.h>
+#endif
 
 namespace nxkeys {
 constexpr uint8_t consumerDescriptor[] = {
@@ -15,7 +20,7 @@ constexpr uint8_t shortcutDescriptor[] = {
     0x05,0x07, 0x19,0xe0, 0x29,0xe7, 0x15,0x00, 0x25,0x01,
     0x75,0x01, 0x95,0x08, 0x81,0x02,
     0x75,0x08, 0x95,0x01, 0x81,0x03,
-    0x19,0x00, 0x29,0x65, 0x25,0x65, 0x95,0x06, 0x81,0x00, 0xc0
+    0x19,0x00, 0x29,0x6e, 0x25,0x6e, 0x95,0x06, 0x81,0x00, 0xc0
 };
 } // namespace nxkeys
 
@@ -30,10 +35,13 @@ class NxSideKeys : public IOHIDDevice {
     unsigned held = 0;
 
     IOReturn send(unsigned mask) {
-        // No external keyboard data. The only nonzero keyboard report that
-        // can be emitted is left Option + left Command + F5.
+        // Fixed hardware actions only. No keycodes from a sysctl.
         uint8_t data[8] = {};
-        if (shortcut && mask) { data[0] = 0x0c; data[2] = 0x3e; }
+        if (shortcut && mask) {
+            if (mask==1) {data[0]=0x0c;data[2]=0x3e;} // Option + Command + F5
+            else if (mask==2 || mask==3) data[2]=mask==2?0x6d:0x6e; // F18 / F19
+            else return kIOReturnBadArgument;
+        }
         if (!shortcut) data[0] = uint8_t((mask >> 1) & 7);
         const unsigned n = shortcut ? sizeof data : 1;
         sending = true;
@@ -164,9 +172,24 @@ extern "C" int nx_keys_attach(IOService *resource) {
 
 extern "C" {
 bool nx_display_active(void);
+int nx_game_enable(int value);
+void nx_game_tick(uint64_t now,bool allowed,int (*send)(unsigned));
 // Debounced power state transitions, then eligible display-off taps.
 // No raw key states or absolute timestamps.
 volatile uint32_t nx_power_key_stats[3];
+}
+
+extern "C" int nx_game_keys(int value) {
+    if (value==1 && (!nxkeys::consumer || !nxkeys::accessibility ||
+        nx_screen_stage()!=11 || !nx_display_active())) return -EBUSY;
+    return nx_game_enable(value);
+}
+static int nx_game_send(unsigned edge) {
+    if ((edge!=1 && edge!=2) || !nx_display_active() || nx_screen_stage()!=11)
+        return kIOReturnNotReady;
+    const int rc=nxkeys::accessibility->deliver(edge+1);
+    native_hid_input_observed(5,rc);
+    return rc;
 }
 
 // Read-only, short-lived sequence. A delayed reader cannot replay an old
@@ -249,5 +272,7 @@ extern "C" int nx_keys_sample(unsigned raw, bool valid) {
         native_hid_input_observed(5, rc);
         IOLog("NXKEYS accessibility result=%d\n", rc);
     }
+    nx_game_tick(ms, continuous && lit && !raw && !next.mask && !changed && !next.shortcut && !rc,
+                 nx_game_send);
     return rc;
 }

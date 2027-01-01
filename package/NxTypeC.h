@@ -52,6 +52,7 @@ struct Status {
     // A mismatched SM pair can still carry negative CC evidence.
     // This is printed only, never a role, detach or power decision.
     bool openHint = false;
+    bool resampled5V = false; // fresh pair only, never the mismatched word
 };
 
 // Linux v6.18 drivers/usb/typec/tcpm/qcom/qcom_pmic_typec_port.c:47-59,
@@ -178,7 +179,7 @@ inline void inspectRepeater(Status &s, const br_arbiter &arb, const nx_usb::Sens
 // lease as the startup USB and charger samplers. A timeout retires the
 // observer rather than risking collision with an outstanding command.
 template<class Read>
-inline Status sample(const br_arbiter &arb, Read read) {
+inline Status sample(const br_arbiter &arb, Read read, nx_usb::SenseChannels *edge = nullptr) {
     nx_usb::ObserverGuard guard;
     if (!guard.ready()) {
         Status r{};
@@ -198,7 +199,7 @@ inline Status sample(const br_arbiter &arb, Read read) {
     uint8_t src = 0;
     nx_usb::SenseMismatch why{};
     uint32_t failedPpid = 0;
-    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why, &failedPpid);
+    const auto raw = nx_usb::sensePort(arb, observe, &channels, &src, &why, &failedPpid, edge);
     auto result = decode(raw, src);
     result.failedPpid = failedPpid;
     if (raw.state == -7) {
@@ -219,7 +220,8 @@ inline Status sample(const br_arbiter &arb, Read read) {
 // exact status from br_wait_status. Neither needs a second access.
 namespace detail {
 template<class Ready>
-inline Status mappedOnce(const br_arbiter &arb, volatile uint32_t *observer, Ready &ready, bool &dropped) {
+inline Status mappedOnce(const br_arbiter &arb, volatile uint32_t *observer, Ready &ready, bool &dropped,
+                         nx_usb::SenseChannels *edge = nullptr) {
     dropped = false;
     if (!ready()) return {};
     int failedApid = -1;
@@ -239,7 +241,7 @@ inline Status mappedOnce(const br_arbiter &arb, volatile uint32_t *observer, Rea
             completedDrop = rc == 2 && failure == 0x09;
         }
         return rc;
-    });
+    }, edge);
     if (stopped || !ready()) return {};
     s.failedApid = failedApid;
     s.failedReg = failedReg;
@@ -247,17 +249,23 @@ inline Status mappedOnce(const br_arbiter &arb, volatile uint32_t *observer, Rea
     dropped = completedDrop;
     return s;
 }
+inline bool retryDrop(const Status &first, bool dropped) {
+    return dropped && ((first.failedPpid == 0x72b && first.failedReg == 0x0b) ||
+                       (first.failedPpid == 0x7fd &&
+                        (first.failedReg == 0x04 || first.failedReg == 0x46)));
+}
 } // namespace detail
 
-// The powered-host check always gets a single attempt.
+// Plain powered hosts and OTG always get a single attempt.
 template<class Ready>
 inline Status sampleMapped(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
     bool dropped;
     return detail::mappedOnce(arb, observer, ready, dropped);
 }
 
-// Desktop diagnostics only. These two non-destructive reads were dropped
-// on NX729J. Discard the entire observation, including any completed CC
+// Desktop diagnostics only. The fbbecf0 powered display also dropped
+// RPTR_PERPH_TYPE (7fd:04), before the existing enable read (7fd:46).
+// Discard the entire observation, including any completed CC
 // pair. Reacquire the observer and rediscover the APIDs before starting
 // at REVID again. The caller brackets both attempts with the same GPIO,
 // UCSI and PAN freshness checks. Never retry a byte inside a sample.
@@ -265,9 +273,47 @@ template<class Ready>
 inline Status sampleInteractive(const br_arbiter &arb, volatile uint32_t *observer, Ready ready) {
     bool dropped;
     const auto first = detail::mappedOnce(arb, observer, ready, dropped);
-    if (!dropped || !((first.failedPpid == 0x72b && first.failedReg == 0x0b) ||
-                      (first.failedPpid == 0x7fd && first.failedReg == 0x46))) return first;
+    if (!detail::retryDrop(first,dropped)) return first;
     return detail::mappedOnce(arb, observer, ready, dropped);
+}
+
+// Exact powered monitor only. The caller brackets both observations
+// with GPIO11 and fresh UCSI/PAN, and the host also requires a live
+// paired USBIN measurement. An edge is NEVER a valid sample. Reopen
+// the observer at REVID once, without sharing any CC or repeater data.
+// The desktop-only DONE|DROPPED rule cannot chain a third attempt.
+template<class Ready,class Pin,class Clock>
+inline Status sampleDisplayMapped(const br_arbiter &arb, volatile uint32_t *observer,
+                                  Ready ready, Pin pin, Clock clock, bool desktop=false) {
+    const uint64_t start=clock();
+    uint64_t last=start;
+    const auto inTime=[&]() {
+        const uint64_t now=clock();
+        if (now<last || now-start>=100) return false;
+        last=now;
+        return ready();
+    };
+    bool dropped;
+    nx_usb::SenseChannels edge{};
+    const auto first=detail::mappedOnce(arb,observer,inTime,dropped,&edge);
+    if (desktop && detail::retryDrop(first,dropped))
+        return detail::mappedOnce(arb,observer,inTime,dropped);
+    if (!edge.initialized || first.state!=-7 || !first.mismatch.smPair || dropped ||
+        first.failedApid>=0 || first.failedPpid || first.failedStatus) return first;
+    const auto misc=first.mismatch.miscEnd1;
+    const auto samePort=[&]() {
+        return inTime() && pin()==int((misc>>1)&1) && nx_usb::sense_detail::layout(arb) &&
+               edge.revision.valid(arb) && edge.port.valid(arb);
+    };
+    if (!samePort()) return first;
+    auto current=detail::mappedOnce(arb,observer,inTime,dropped);
+    if (current.state!=2 || current.failedApid>=0 || current.failedPpid || current.failedStatus)
+        return current;
+    if (current.attach!=Status::Attached || current.raw.misc!=misc || current.raw.sink!=2 ||
+        current.src || !nx_usb::sense_detail::displaySm(current.raw.sm) || !samePort())
+        return first;
+    current.resampled5V=true;
+    return current;
 }
 
 // Optional snapshots from qcom_ucsi_connection and sheng_dp_is_active.
@@ -405,6 +451,12 @@ inline int format(char *buf, unsigned capacity, const Status &s, Print print) {
             buf[0] = 0;
             return -1;
         }
+        n += extra;
+    }
+    if (s.state == 2 && s.resampled5V) {
+        const unsigned room = capacity - unsigned(n);
+        const int extra = print(buf+n, room, " v5_resample=1");
+        if (extra < 0 || unsigned(extra) >= room) {buf[0]=0; return -1;}
         n += extra;
     }
     if (s.state == 2 && s.repeater.tuned) {

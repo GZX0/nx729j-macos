@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// NX729J SE8 and Hub 3/4/5. Host candidate: no physical IO provider.
-// The eventual owner must exclusively prepare a 400 kHz polled engine.
+// NX729J SE8 and Hub 3/4/5. NxQupDevices supplies the physical IO.
+// The owner must exclusively prepare a 400 kHz polled engine.
 // Only fixed, non-clearing register reads. No generic client access,
 // pin/clock setup, interrupt enable, DMA, GPIO, bus-clear or chip writes.
 #pragma once
@@ -112,19 +112,22 @@ template<class IO> class Probe final {
     }
     bool config() {
         unsigned rev=0,disabled=0,hw0=0,hw1=0;
-        if (!read(GENI_FW_REVISION,rev) || ((rev>>8)&255u)!=GENI_PROTO_I2C ||
-            !read(GENI_IF_DISABLE,disabled) || (disabled&1) ||
-            !read(GENI_HW_PARAM_0,hw0) || !read(GENI_HW_PARAM_1,hw1)) return false;
-        // Accept only unambiguous depths across the two parameter layouts.
-        const unsigned params[]={hw0,hw1};
-        for (auto hw:params) {
-            if (((hw>>24)&63)!=32 || ((hw>>16)&255)<2 || ((hw>>16)&255)>63) return false;
+        if (!read(GENI_FW_REVISION,rev) || ((rev>>8)&255u)!=GENI_PROTO_I2C) return false;
+        // The three SM8550 I2C master hub engines have a fixed FIFO
+        // interface and no HW_PARAM_0. A transaction fits in one word.
+        // SE8 can instead be GPI-only, so both parameters are mandatory.
+        if (!lease.rtl) {
+            if (!read(GENI_IF_DISABLE,disabled) || (disabled&1) ||
+                !read(GENI_HW_PARAM_0,hw0) || !read(GENI_HW_PARAM_1,hw1)) return false;
+            const unsigned params[]={hw0,hw1};
+            for (auto hw:params)
+                if (((hw>>24)&63)!=32 || ((hw>>16)&255)<2 || ((hw>>16)&255)>63) return false;
         }
         // i2c-msm-geni.ko: 400000, div 2, SCL high 7, low 10, cycle 24.
         // geni_se_config_packing(8,4,true,true,true) for I2C, not UART.
         constexpr unsigned expected[][2]={
             {GENI_DMA_MODE,0},{Gsi,0},{GENI_SE_IRQ_EN,0},{GENI_M_IRQ_EN,0},{SecondaryEnable,0},
-            {GENI_CLK_CFG,0x21},{GENI_SCL_COUNTERS,(7u<<20)|(10u<<10)|24u},
+            {0x7c,0},{GENI_CLK_CFG,0x21},{GENI_SCL_COUNTERS,(7u<<20)|(10u<<10)|24u},
             {GENI_BYTE_GRAN,0},{GENI_TX_PACK0,0x7f8fe},{GENI_TX_PACK1,0xffefe},
             {GENI_RX_PACK0,0x7f8fe},{GENI_RX_PACK1,0xffefe}
         };

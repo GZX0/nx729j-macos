@@ -83,6 +83,9 @@ struct Subscription {
         unsigned notices = 0, confirmed = 0;
         bool waiting = false;
         PanRx rx{};
+        // Number of notifications before the explicit, single re-enable.
+        // A successful 0x15 response never advances the event counter.
+        unsigned refreshBase=0;
         const char *name() const {
             return state == Enabling ? "enabling" : state == Listening ? "listening" :
                    state == Failed ? "failed" : "off";
@@ -94,6 +97,25 @@ struct Subscription {
         view.state = Enabling;
         since = last = now;
         return true;
+    }
+    // Only the PMIC worker calls this, once, on an already enabled
+    // display. No transaction ID is present on the response. Never
+    // replace a pending ACK or retry a packet which entered the FIFO.
+    bool refresh(uint64_t now) {
+        if (view.state!=Listening || view.error || view.waiting || view.refreshBase ||
+            !view.notices || view.notices==UINT32_MAX || view.notices!=view.confirmed ||
+            !check(now)) return false;
+        view.refreshBase=view.notices;
+        view.state=Enabling;
+        since=now;
+        return true;
+    }
+    // Only for an unsent request on the same worker pass. The original
+    // subscription is still live and its entire ACK history survives.
+    void unsent() {
+        if (view.state!=Enabling || view.waiting) return;
+        view.state=view.refreshBase ? Listening : Off;
+        view.refreshBase=0;
     }
     bool active() const { return view.state == Enabling || view.state == Listening; }
     void disconnect() { if (active()) stop(Link); }

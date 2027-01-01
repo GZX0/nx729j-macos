@@ -16,7 +16,7 @@ constexpr unsigned dcbaa=0, scratchList=0x800, erst=0x900, inCtx=0x1000,
                    buffer=0x6000, scratch=0x7000, ringSize=256;
 constexpr unsigned maxScratch=(dma::kBytes-scratch)/dma::kPage;
 // A parked interrupt ring, separate from both the EP0 buffer and the
-// scratchpads. It never receives a transfer or an endpoint doorbell.
+// scratchpads. Only an explicitly handed-off native USB2 hub may use it.
 constexpr unsigned parked=buffer+0x400, parkedSize=32;
 static_assert(buffer+HubConfig::maxBytes<=parked && buffer+HubBos::maxBytes<=parked &&
               parked+16*parkedSize<=scratch &&
@@ -29,6 +29,8 @@ enum class Link { Usb2, Usb3 };
 struct Caps {
     unsigned op=0, door=0, runtime=0, ports=0, usb2=0, usb3=0, stride=0, pads=0;
     unsigned hsSlot=0, ssSlot=0, speeds=0;
+    // Bit n means the USB2 port advertises standard xHCI Speed ID n.
+    unsigned usb2Speeds=0;
     unsigned port(unsigned id) const { return op+0x400+16*(id-1); }
     unsigned ir() const { return runtime+32; }
 };
@@ -87,16 +89,21 @@ bool identify(Read read, Caps &out) {
             covered|=1u<<(port-1);
             if (major==2) {
                 if (c.usb2) return false;
-                bool hs=!psi; // standard USB2 speed IDs if PSIC is zero
+                // USB2 default IDs apply only when the PSI table is absent.
+                // Never treat an unrecognised local ID as low/full speed.
+                c.usb2Speeds=psi?0u:14u;
                 for (unsigned i=0;i<psi;++i) {
                     uint32_t speed=0;
                     if (!read(pos+16+4*i,speed) || !speed || speed==UINT32_MAX) return false;
-                    if ((speed&15)==3) {
-                        if (hs || (speed&255)!=0x23 || (speed>>16)!=480) return false;
-                        hs=true;
+                    const unsigned sid=speed&15;
+                    if (sid>=1 && sid<=3) {
+                        const unsigned expected=sid==1?0x000c0021u:
+                            sid==2?0x05dc0012u:0x01e00023u;
+                        if ((c.usb2Speeds&(1u<<sid)) || (speed&0xffff00ffu)!=expected) return false;
+                        c.usb2Speeds|=1u<<sid;
                     }
                 }
-                if (!hs) return false;
+                if (!(c.usb2Speeds&8)) return false;
                 c.usb2=port;
                 c.hsSlot=slot&31;
             } else {
@@ -150,13 +157,17 @@ struct Area {
         trb(control+16*(ringSize-1),iova(control),0,0,(6u<<10)|3);
     }
     // No TT. Negotiate the real port speed before preparing EP0.
-    void address(const Caps &c, unsigned port, unsigned speed) {
+    void address(const Caps &c, unsigned port, unsigned speed,bool afterBos=false) {
         const unsigned slot=inCtx+c.stride, ep=slot+c.stride;
         put(inCtx+4,3);
         put(slot,(1u<<27)|(speed<<20));
         put(slot+4,port<<16);
-        put(ep+4,((speed==3?64u:512u)<<16)|(4u<<3)|(3u<<1));
-        put(ep+8,iova(control)|1);
+        // For a directly attached LS/FS function start at 8 bytes and
+        // evaluate EP0 after the first eight descriptor bytes (USB 2 §9.6.1).
+        put(ep+4,((speed<=2?8u:speed==3?64u:512u)<<16)|(4u<<3)|(3u<<1));
+        // The SS companion consumed five complete GET_DESCRIPTOR TDs.
+        // An old status event must never complete the new EP0 transfer.
+        put(ep+8,iova(afterBos ? setup(5) : control)|1);
         put(ep+16,8);
     }
     bool addressed(const Caps &c, unsigned port, unsigned speed) const {
@@ -238,10 +249,10 @@ struct Area {
     // EP0 packet and gets its own three TRBs. A late completion for the
     // preceding transfer must not match this status stage.
     static unsigned setup(unsigned index) { return control+48*index; }
-    bool request(unsigned index,unsigned bytes) {
+    bool request(unsigned index,unsigned bytes,bool afterBos=false) {
         if (index>2 || (index==0 ? bytes!=18 : index==1 ? bytes!=9 :
             (bytes!=25 && bytes!=31 && bytes!=HubConfig::maxBytes))) return false;
-        const unsigned off=setup(index);
+        const unsigned off=setup((afterBos?5:0)+index);
         for (unsigned i=0;i<HubConfig::maxBytes;++i) p[buffer+i]=0;
         // Leave setup C clear until both following stages are visible.
         trb(off,index?0x02000680:0x01000680,bytes<<16,8,(2u<<10)|(3u<<16)|64);

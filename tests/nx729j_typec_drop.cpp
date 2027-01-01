@@ -66,7 +66,8 @@ int main() {
     auto take = [&] {return sampleInteractive(arb, obs, ready);};
     for (unsigned at = 1; at <= total; ++at) {
         const auto b = byteAt(at - 1);
-        const bool allowed = (b.apid == cc && b.reg == 11) || (b.apid == rep && b.reg == 0x46);
+        const bool allowed = (b.apid == cc && b.reg == 11) ||
+                             (b.apid == rep && (b.reg == 4 || b.reg == 0x46));
         m = {at};
         const auto host = sampleMapped(arb, obs, ready);
         assert(m.calls == at && host.failedStatus == 9 && host.failedReg == b.reg);

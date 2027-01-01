@@ -44,6 +44,10 @@ constexpr uint32_t typeC = 0x02ae;
 // pm_scpq_typec.c:99-104. Kohala's MISC bit 2 reports VCONN overcurrent,
 // independently of VBUS_ERROR (bit 4). Do not query SRC_STATUS on a fault.
 constexpr uint32_t vconnOc = 1u << 2;
+// The two complete sink states seen on the powered one-cable monitor.
+// VSAFE5V (bit 5) is not a USBIN ADC reading. Never clear bits in a
+// rejected measurement or apply this to a source or VBUS decision.
+constexpr bool displaySm(uint32_t sm) { return sm==0x19 || sm==0x39; }
 // Capture the first failed comparison at the point of use. In particular,
 // do not reread volatile map, ownership or status words to log failures.
 inline bool same(SenseMismatch *why, const char *field, uint32_t before, uint32_t after) {
@@ -98,9 +102,10 @@ struct SenseChannels {
 template<class Read>
 [[nodiscard]] Sense sensePort(const br_arbiter &a, Read read, SenseChannels *channels = nullptr,
                               uint8_t *sourceStatus = nullptr, SenseMismatch *why = nullptr,
-                              uint32_t *failedPpid = nullptr) {
+                              uint32_t *failedPpid = nullptr, SenseChannels *edge = nullptr) {
     using namespace sense_detail;
     if (failedPpid) *failedPpid = 0;
+    if (edge) *edge = {};
     if (why) *why = {};
     if (sourceStatus) *sourceStatus = 0;
     Sense result{};
@@ -155,6 +160,14 @@ template<class Read>
             !byte(tc, 0x0a, voltage)) return result;
         if (pass && sm != voltage) {
             if (why) *why = {"sm", sm, voltage, true, misc, before};
+            // Optional monitor reader only. Keep state=-7 even if the
+            // second bracket closes. Save the channel identity solely to
+            // reject remapping during an independent new observation.
+            if (edge && why && !cached && sourceStatus && sink==2 &&
+                (before==0xa9 || before==0xab) && displaySm(sm) && displaySm(voltage) &&
+                byte(tc,0x0b,after) && same(why,"misc-end2",before,after) &&
+                layout(a,why) && rev.valid(a,why) && tc.valid(a,why))
+                *edge={rev,tc,true};
             return result;
         }
         if (!byte(tc, 0x0b, after) || !same(why, pass ? "misc-end2" : "misc-end1", before, after) ||

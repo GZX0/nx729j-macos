@@ -26,8 +26,9 @@ class Port final {
     };
     Mapping windows[Count]{};
     SenseChannels channels{};
-    bool attempted = false, ready = false;
+    bool attempted = false, ready = false, network = false;
     unsigned dualStep = 0;
+    uint32_t computerMisc = 0;
     Vbus previous = Vbus::Unknown;
     uint32_t pending = 0, par1 = 0, par0 = 0;
 
@@ -148,7 +149,7 @@ class Port final {
                    load(Dwc, 0x408) == 0x80001000u && load(Dwc, 0x720) == 3;
         }
         case 0xc708: return v == 0x20f;
-        case 0xc720: return v == 3 || v == 0x3b;
+        case 0xc720: return v == 3 || v == 0x3b || (network && v==0x0b);
         default:
             return off >= 0xc800 && off < 0xc860 && endpoint(off, v);
         }
@@ -158,6 +159,22 @@ public:
     Port(const Port &) = delete;
     Port &operator=(const Port &) = delete;
     bool healthy() const { return ready; }
+    // Optional, one-time binding for the later USB-A route. Apply it
+    // within the existing checks immediately before RUN and each write
+    // to the paired session. A detached safe-zero observation remains
+    // usable only for the orderly, stopped-controller restore.
+    bool bindComputer(uint32_t misc) {
+        if (!ready || dualStep || computerMisc || (misc!=0xa9 && misc!=0xab)) return false;
+        computerMisc=misc;
+        return true;
+    }
+    // NCM alternate 0 has only EP0 and the notification endpoint.
+    // No FIFO resizing or expansion of the endpoint register aperture.
+    bool networkOnly() {
+        if (!computerMisc || network || dualStep || !dualPeripheralReady() || !stopped()) return false;
+        network=true;
+        return true;
+    }
     bool prepare() {
         if (attempted) return false;
         attempted = true;
@@ -201,7 +218,10 @@ public:
         if (initial) *initial = sample;
         if (sample.state == -3) guard.poison();
         switch (portSignal(sample)) {
-        case PortSignal::Sink5V: return Vbus::Present;
+        case PortSignal::Sink5V:
+            if (computerMisc && (sample.misc!=computerMisc || sample.sm!=0x19 || sample.sink!=8))
+                return Vbus::Unknown;
+            return Vbus::Present;
         case PortSignal::Safe0V: return Vbus::Absent;
         default: return Vbus::Unknown;
         }

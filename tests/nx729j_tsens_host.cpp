@@ -23,18 +23,25 @@ static bool PE_parse_boot_arg_str(const char *key, char *dst, int n) {
 enum { kIOMapAnywhere = 1, kIOMapInhibitCache = 2, kIOMapReadOnly = 4 };
 static unsigned mapped, live, refs, fail, shortMap;
 struct IOMemoryMap {
-    uint32_t words[64];
+    uint32_t words[0x330/4];
     unsigned length;
     unsigned getLength() const { return length; }
     uintptr_t getVirtualAddress() const { return reinterpret_cast<uintptr_t>(words); }
     void release() { assert(live); --live; }
 };
-static IOMemoryMap regs[10];
+static IOMemoryMap regs[13];
 struct IODeviceMemory {
     unsigned i;
     static IODeviceMemory *withRange(uint64_t pa, unsigned size) {
         static IODeviceMemory mem;
-        assert(!refs && live < 3 && size == 0x100);
+        assert(!refs && live < 3);
+        if (pa>=0x17d91000 && pa<=0x17d93000) {
+            assert(!(pa&4095) && size==0x330 && !live);
+            mem.i=10+unsigned((pa-0x17d91000)/4096);
+            ++refs;
+            return &mem;
+        }
+        assert(size==0x100);
         const uint64_t allowed[] = {0xc222000,0xc223000,0xc224000,0xc271000,0xc272000,0xc273000,0xf1ae000,
                                     0xf10b000,0xf15a000,0xf15b000};
         for (unsigned i = 0; i < 10; ++i) if (pa == allowed[i]) {
@@ -49,7 +56,7 @@ struct IODeviceMemory {
         assert(flags == (kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly));
         mapped |= 1u << i;
         if (fail & (1u << i)) return nullptr;
-        regs[i].length = (shortMap & (1u << i)) ? 0x40 : 0x100;
+        regs[i].length = (shortMap & (1u << i)) ? 0x40 : i<10 ? 0x100 : 0x330;
         ++live;
         return &regs[i];
     }
@@ -75,6 +82,7 @@ static void setup() {
 struct CheckedWindow {
     bool control = false;
     static unsigned count, ctrlReads;
+    static uint32_t early;
     static bool change;
     bool open(uint64_t pa) {
         assert(pa == 0xc224000 || pa == 0xc273000);
@@ -90,10 +98,11 @@ struct CheckedWindow {
         }
         assert(offset == 0xa0 + 4*8);
         ++count;
-        return count == 3 ? word(603) : 500;
+        return count == 3 ? word(603) : early;
     }
 };
 unsigned CheckedWindow::count, CheckedWindow::ctrlReads;
+uint32_t CheckedWindow::early=500;
 bool CheckedWindow::change;
 
 struct SwitchWindow {
@@ -190,7 +199,118 @@ static void zones() {
     assert(nx_tsens_status(text,sizeof text)==-EIO && !*text && mapped==7 && !refs && !live);
 }
 
+static void epss() {
+    setup();
+    char text[416];
+    assert(nx_epss_status(nullptr,sizeof text)==-EINVAL && nx_epss_status(text,1)==-EINVAL);
+    const char *keys[]={"cpufreq","cpufreq-boost","thermal","platform-sleep"};
+    for (const char *key : keys) {
+        overrideKey=key; overrideValue="1";
+        assert(nx_epss_status(text,sizeof text)==-ENOTSUP && !mapped);
+    }
+    overrideKey=nullptr; asleep=true;
+    assert(nx_epss_status(text,sizeof text)==-EBUSY && !mapped);
+    asleep=false;
+    for (unsigned d=0;d<3;++d) {
+        auto r=regs[10+d].words;
+        r[0]=1; r[0x20/4]=50+d; r[0xb0/4]=d!=0;
+        r[0x100/4]=0;
+        for (unsigned j=1;j<4;++j) r[0x100/4+j]=0x40030000u+20*j;
+        r[0x110/4]=r[0x10c/4];
+        r[0x320/4]=2; r[0x324/4]=3; r[0x328/4]=1; r[0x32c/4]=0;
+    }
+    const int n=nx_epss_status(text,sizeof text);
+    assert(n>0 && unsigned(n)==strlen(text) && mapped==0x1c3f && !live && !refs);
+    assert(strstr(text,"epss=complete cpu_dc=403/312/315 alarm=0/0/0 writes=0"));
+    assert(strstr(text,"d0=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=960000/960000"));
+    assert(strstr(text,"d1=ok levels=4 top_khz=1152000 voters=4 req_khz=300000/1152000 lmh_khz=979200/979200"));
+    assert(strstr(text,"d2=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=998400/998400"));
+    assert(nx_epss_status(text,n)==-EOVERFLOW && !*text && !live && !refs);
+    assert(nx_epss_status(text,n+1)==n);
+    regs[10].words[0]=0;
+    shortMap=1u<<11;
+    assert(nx_epss_status(text,sizeof text)>0 && strstr(text,"epss=partial") && strstr(text,"d0=off") &&
+        strstr(text,"d1=na") && strstr(text,"d2=ok"));
+    fail=7u<<10;
+    assert(nx_epss_status(text,sizeof text)==-EIO && !*text && !live && !refs);
+    mapped=fail=shortMap=0;
+    regs[5].words[40]=0;
+    assert(nx_epss_status(text,sizeof text)==-EIO && !*text && !(mapped&~63u));
+    assert(!live && !refs);
+    // Verify every read, including the last row and the four per-core
+    // requests. Failures must not be hidden by another load.
+    for (unsigned fault=0;fault<11;++fault) {
+        unsigned calls=0, first=0, enabled=0, vote=0, state=0;
+        const auto run=[&](unsigned failAt) {
+            calls=first=enabled=vote=state=0;
+            return nx_epss::inspect(1,[&](unsigned off,uint32_t &v) {
+                if (++calls==failAt) return false;
+                if (off==0) v=++enabled==2 && fault==1 ? 0 : 1;
+                else if (off==0xb0) v=fault==8 ? ~0u : 1;
+                else if (off==0x20) v=56+(++state);
+                else if (off>=0x320 && off<=0x32c) v=++vote==5 && fault==2 ? 1 :
+                    fault==3 ? 40 : fault==7 ? 39 : 2;
+                else {
+                    assert(off>=0x100 && off<=0x19c && !(off&3));
+                    const auto j=(off-0x100)/4;
+                    v=0x40030000u+20+j*3;
+                    if (!j && ++first==2 && fault==4) v^=0x10000u;
+                    if (j==7 && fault==5) v=0x40030014u;
+                    if (j==7 && fault==6) v=0x40030000u;
+                    if (j==39 && fault==7) v-=3;
+                    if (j==39 && fault==9) v=0x400300fe;
+                    if (fault==10) v=0;
+                }
+                return true;
+            });
+        };
+        const auto r=run(0);
+        if (!fault) {
+            assert(r.status==nx_epss::Ready && r.levels==40 && r.first!=r.last && r.lo==r.hi);
+            const unsigned total=calls;
+            for (unsigned j=1;j<=total;++j)
+                assert(run(j).status==nx_epss::Missing && calls==j);
+        } else if (fault==2) assert(r.status==nx_epss::Changed && !r.lo && !r.hi);
+        else assert(r.status==nx_epss::Missing);
+    }
+}
+static void portThermals() {
+    setup();
+    asleep=true;
+    assert(nx_usb_thermals()==-EBUSY && !mapped);
+    asleep=false;
+    overrideKey="thermal"; overrideValue="1";
+    assert(nx_usb_thermals()==-ENOTSUP && !mapped);
+    overrideKey=nullptr;
+    assert(!nx_usb_thermals() && mapped==63 && !refs && !live);
+    for (unsigned i=0;i<6;++i) {
+        setup(); fail=1u<<i;
+        assert(nx_usb_thermals()==-EIO && !refs && !live);
+        fail=0; shortMap=1u<<i;
+        assert(nx_usb_thermals()==-EIO && !refs && !live);
+    }
+    for (unsigned c=0;c<3;++c) for (unsigned n=0;n<nx_tsens::slots[c];++n) {
+        setup();
+        auto &slot=regs[c+3].words[40+n];
+        slot=word(849);
+        assert(!nx_usb_thermals());
+        slot=word(850);
+        assert(nx_usb_thermals()==1);
+        for (unsigned shift=18;shift<=20;++shift) {
+            slot=word(550)|(1u<<shift); assert(nx_usb_thermals()==1);
+        }
+        slot=~0u;
+        assert(nx_usb_thermals()==-EIO && !live && !refs);
+        slot=0;
+        assert(nx_usb_thermals()==-EIO);
+    }
+    setup();
+    regs[4].words[40]=word(900); fail=1;
+    assert(nx_usb_thermals()==1 && !live && !refs);
+}
 int main() {
+    epss();
+    portThermals();
     dpSwitch();
     zones();
     char text[512];
@@ -270,5 +390,17 @@ int main() {
         assert(CheckedWindow::count == 3 && CheckedWindow::ctrlReads == 2);
         assert(snap.valid[2] == (k ? 0u : 0x100u));
         assert(snap.hottest[THERMAL_GROUP_GPU] == (k ? THERMAL_NONE : 603));
+    }
+    // A bad transaction or a VALID out-of-range result is not the same
+    // as a pending conversion. Never retry it into a lower "ok" value.
+    const uint32_t faults[]={~0u,word(-401),word(1501),word(1501)|(1u<<19)};
+    for (uint32_t bad:faults) {
+        nx_tsens::Snapshot snap;
+        CheckedWindow::count=CheckedWindow::ctrlReads=0;
+        CheckedWindow::change=false;
+        CheckedWindow::early=bad;
+        snap.sample<CheckedWindow>(2);
+        assert(CheckedWindow::count==1 && CheckedWindow::ctrlReads==2);
+        assert(!snap.valid[2] && snap.hottest[THERMAL_GROUP_GPU]==THERMAL_NONE);
     }
 }

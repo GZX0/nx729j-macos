@@ -23,12 +23,21 @@ static bool PE_parse_boot_arg_str(const char *key,char *out,unsigned size) {
 }
 #include "../package/NxAudio.h"
 #define NX_BEFORE_CLAIM_TEST 1
+#define NX_RUNTIME_PADS_TEST 1
 #include "../package/NxBeforeClaim.h"
 static bool ready() { return grant && (!loseAt || ++checks<loseAt); }
 extern "C" int nx_adsp_before_claim(char *s,unsigned n,nx_before_claim::Reader fn) {
     ++attempts;
     if (!grant) return -EBUSY;
     return fn(s,n,ready);
+}
+static bool live;
+static unsigned postCalls;
+static bool runtimeReady() { return live && (!loseAt || ++checks<loseAt); }
+extern "C" int nx_adsp_observe_pads(char *s,unsigned n,nx_before_claim::Reader fn) {
+    ++postCalls;
+    if (!live) return -EBUSY;
+    return fn(s,n,runtimeReady);
 }
 enum { PAGE_SIZE=16384,kIOMapInhibitCache=1,kIOMapReadOnly=2 };
 struct Mapping { unsigned getLength() const {return PAGE_SIZE;} };
@@ -62,7 +71,14 @@ int main() {
     native_mic_stats[0]=1;assert(run()==-EBUSY && !mapped);native_mic_stats[0]=0;
     gAudioStorage=text;assert(run()==-EBUSY && !mapped);gAudioStorage=nullptr;
     for (loseAt=1;loseAt<=37;++loseAt) assert(run()==-EBUSY && checks==loseAt);
+    grant=false; live=true; loseAt=postCalls=0;
+    assert(run()>0 && attempts==1 && postCalls==1 && mapped==5 && strstr(text,"AUDIO st=stable"));
+    native_audio_stats[0]=1;assert(run()==-EBUSY && !mapped);native_audio_stats[0]=0;
+    native_mic_stats[0]=1;assert(run()==-EBUSY && !mapped);native_mic_stats[0]=0;
+    gAudioStorage=text;assert(run()==-EBUSY && !mapped);gAudioStorage=nullptr;
+    for (loseAt=1;loseAt<=37;++loseAt) assert(run()==-EBUSY && checks==loseAt);
     loseAt=0;
+    postCalls=0;
     for (profileType=2;profileType<=3;++profileType)
-        assert(run()==-ENOTSUP && !attempts && !mapped);
+        assert(run()==-ENOTSUP && !attempts && !mapped && !postCalls);
 }

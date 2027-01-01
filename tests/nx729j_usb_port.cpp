@@ -9,6 +9,7 @@ static int observed(volatile uint32_t *, const br_arbiter *, int, uint8_t, uint8
 #if WITH_GADGET
 #include "NxUsbAcm.h"
 #include "Dwc3Gadget.h"
+#include "NxAcmPeripheral.h"
 #endif
 using namespace nx_usb;
 bool otherObserver();
@@ -211,6 +212,179 @@ static void lifecycle() {
     assert(!b.port.writeDualScratch(0xa6f8810, 0x10100000));
 }
 #if WITH_GADGET
+static void commit(Port &port,uint32_t off,uint32_t v) {
+    port.wr(off,v);
+    assert(port.healthy() && core(off)==v);
+    if (off==0xc704) {
+        core(off)&=~(1u<<30);
+        core(0xc70c)=(v>>31)?0:0xd24a74;
+    }
+    if (off==0xc40c) core(off)=0;
+    if (off>=0xc800 && (off&15)==12) core(off)&=~0x400u;
+}
+// The same device-mode port guard, registers, paired scratch writes and
+// real gadget. Only the physical completion of volatile stores is faked.
+struct OnlineIo {
+    Port port;
+    bool prepare() {return port.prepare();}
+    bool healthy() {return port.healthy();}
+    bool bindComputer(unsigned m) {return port.bindComputer(m);}
+    bool networkOnly() {return port.networkOnly();}
+    bool dualPeripheralReady() {return port.dualPeripheralReady();}
+    bool readPhysical(uint64_t a,uint32_t &v) {return port.readPhysical(a,v);}
+    bool writeDualScratch(uint64_t a,uint32_t v) {return port.writeDualScratch(a,v);}
+    Vbus physicalVbus() {return port.physicalVbus();}
+    uint32_t rd(uint32_t off) {return port.rd(off);}
+    void wr(uint32_t off,uint32_t v) {commit(port,off,v);}
+    void barrier() {port.barrier();}
+    void udelay(unsigned us) {port.udelay(us);}
+    uint64_t nowUs() {return port.nowUs();}
+};
+#include "nx729j_ncm_wire.h"
+#include "nx729j_ncm_worker.h"
+static void online() {
+    using namespace sm8750usb::dwc3;
+    using Dev=pc::Peripheral<OnlineIo>;
+    static uint8_t allocation[dma::kBytes+2*dma::kTableBytes];
+    static uint8_t *bytes;
+    static uint64_t *root;
+    bytes=reinterpret_cast<uint8_t *>((uintptr_t(allocation)+16383)&~uintptr_t(16383));
+    root=reinterpret_cast<uint64_t *>(bytes+dma::kBytes);
+    struct State {
+        unsigned verifies=0,failAt=0;
+        unsigned transient=0;
+        bool owned=true,healthy=true;
+        pc::Activity log{};
+    };
+    for (unsigned f=0;f<34;++f) {
+        reset(); sink=8; sm=0x19; misc=f&1?0xab:0xa9;
+        State s{};
+        memset(bytes,0xa5,dma::kBytes);
+        pc::Frame frame{};
+        {
+            Port proof;
+            assert(proof.prepare());
+            assert(frame.capture([&](uint64_t a,uint32_t &v){return proof.readPhysical(a,v);}));
+            assert(proof.bindComputer(misc) && !proof.bindComputer(misc));
+            allocated=mapped=released=dropped=0;
+        }
+        pc::Backend b{&s,misc,frame,{bytes,dma::kBytes,root,dma::kTableBytes},
+            {6,0x80000000,0x1000090000000,dma::kSid,dma::kIova,dma::kBytes,0x80a03020,0x38001,
+             0xff44,0xc01027,0x1f303,1},
+            [](void *p,dma::Window w,const dma::Config &c){
+                auto &r=*static_cast<State *>(p);
+                if (r.transient && !--r.transient) return false;
+                return r.owned && c.generation==6 && w.data==bytes && w.tables==root;},
+            [](void *p,dma::Window w,const dma::Config &c,bool running){
+                State &r=*static_cast<State *>(p);
+                assert(w.data==bytes && w.tables==root && c.generation==6 && r.owned);
+                assert(running==(r.verifies==4));
+                return ++r.verifies!=r.failAt;},
+            [](void *p){return static_cast<State *>(p)->healthy;},
+            [](void *p,const pc::Activity &t){static_cast<State *>(p)->log=t;}};
+        Dev d{};
+        if (f<18) {
+            switch(f) {
+                case 0: b.config.cbar=0x1f300; break;
+                case 1: b.config.tcr=0x803020; break;
+                case 2: b.config.sid^=1; break;
+                case 3: b.window.bytes-=4096; break;
+                case 4: b.window.data++; break;
+                case 5: b.verify=nullptr; break;
+                case 6: b.witness.valid=false; break;
+                case 7: b.misc^=2; break;
+                case 8: core(0xc308)^=1; break;
+                case 9: core(GEVNTCOUNT)=4; break;
+                case 10: glue(0x810)|=0x100000; break;
+                case 11: sink=4; break;
+                case 12: sm=0x39; break;
+                case 13: b.witness.idle.cfg^=1; break;
+                default: s.failAt=f-13;
+            }
+            assert(!d.start(b) && !d.start(b) && !(core(DCTL)>>31));
+            if (f<15) assert(!d.activity().writes && bytes[0]==0xa5);
+            if (f>=14) assert(s.verifies==f-13 && d.activity().error==pc::Domain);
+            if (f==17) assert(!d.halt() && d.activity().scratch==2);
+            continue;
+        }
+        assert(d.start(b) && !d.start(b) && d.phase()==Phase::Online && s.verifies==4);
+        assert(s.log.stage==pc::Ready && !s.log.node && s.log.scratch==2 && core(DCTL)>>31);
+        Dev::registered(&d);
+        assert(s.log.node && d.poll());
+        if (f==18) {
+            for (unsigned j=0;j<110 && d.poll();++j) ns+=300000000;
+            assert(d.activity().error==pc::WaitHost && d.halt()); continue;
+        }
+        if (f==19) {ns+=500000000;assert(!d.poll() && d.halt());continue;}
+        unsigned pos=0;
+        auto event=[&](uint32_t e) {
+            memcpy(bytes+pos,&e,4); pos+=4;
+            core(GEVNTCOUNT)=4;
+            assert(d.poll() && !core(GEVNTCOUNT));
+        };
+        auto trb=[&](unsigned ep) {
+            auto *t=reinterpret_cast<uint32_t *>(bytes+sm8750usb::Layout::kTrbs+32*ep);
+            assert(t[3]&TRB_HWO);
+            return t;
+        };
+        auto done=[&](unsigned ep,unsigned residual=0) {
+            auto *t=trb(ep); t[3]&=~TRB_HWO; t[2]=residual;
+            event((ep<<1)|(EPT_XFER_COMPLETE<<6));
+        };
+        auto setup=[&](uint8_t type,uint8_t op,uint8_t value) {
+            const uint8_t data[]={type,op,value,0,0,0,0,0};
+            memcpy(bytes+sm8750usb::Layout::kSetup,data,8);
+            done(0); event(2|EPT_XFER_NOT_READY<<6|EP0_NOTREADY_STATUS<<12); done(1);
+        };
+        event(1|DEVT_RESET<<8); event(1|DEVT_CONNECT_DONE<<8);
+        setup(0,5,42); setup(0,9,1);
+        assert(s.log.configured && !s.log.open && s.log.resets==1 && s.log.speed==0);
+        if (f==20) {
+            for (unsigned j=0;j<310 && d.poll();++j) ns+=300000000;
+            assert(d.activity().error==pc::WaitClient && d.halt()); continue;
+        }
+        setup(0x21,0x22,1);
+        const auto id=d.pipe().acquire();
+        assert(id && !d.pipe().acquire() && d.poll() && s.log.open && s.log.dtr);
+        const uint8_t outgoing[]={0,1,0xfe,0xff,7};
+        const uint8_t incoming[]={4,5,0,7,0x81};
+        uint8_t out[5]{};
+        assert(d.pipe().write(id,outgoing,5)==5 && d.poll());
+        assert(!memcmp(bytes+(trb(5)[0]-dma::kIova),outgoing,5));
+        done(5);
+        auto *t=trb(4);
+        memcpy(bytes+(t[0]-dma::kIova),incoming,5);
+        done(4,(t[2]&0xffffff)-5);
+        assert(d.pipe().read(id,out,5)==5 && !memcmp(out,incoming,5));
+        const auto stores=d.activity().writes;
+        switch(f) {
+            case 21: setup(0x21,0x22,0); assert(!d.pipe().live(id)); break;
+            case 22: s.healthy=false; break;
+            case 23: sink=0;sm=0xc0;misc=0;break;
+            case 24: misc^=2; break;
+            case 25: s.owned=false; break;
+            case 26: core(GCTL)=0x1000; break;
+            case 27: glue(0x830)=0; break;
+            case 28: memory[0][0x1068/4]=0; break;
+            case 29: s.failAt=5; break;
+            case 30: s.failAt=6; break;
+            case 31: core(GEVNTCOUNT)=4097; break;
+            case 32: sm=0x39; break;
+            case 33: s.transient=4; break; // one failed lease check inside device()
+        }
+        if (f!=21 && f!=29 && f!=30) assert(!d.poll());
+        if (f<24) {
+            assert(d.halt() && !d.halt() && !d.poll() && d.activity().halted && s.verifies==6);
+            assert(!s.log.node && s.log.scratch==4 && s.log.stage==pc::Restored && !(core(DCTL)>>31));
+            assert(glue(0x810)==0x10000000 && !glue(0x830));
+        } else {
+            assert(!d.halt() && !d.halt() && d.activity().scratch==2);
+            if (f>=25 && f<=29) assert(stores==d.activity().writes);
+            if (f==33) assert(!s.transient && stores==d.activity().writes && d.activity().error==pc::Owner);
+        }
+        assert(!d.pipe().live(id));
+    }
+}
 struct Hal : Lease, Acm {
     alignas(64) uint8_t bytes[0x20000]{};
     uint8_t *dma() { return bytes; }
@@ -221,15 +395,7 @@ struct Hal : Lease, Acm {
     void udelay(unsigned us) { port.udelay(us); }
     uint32_t rd(uint32_t off) { return port.rd(off); }
     void wr(uint32_t off, uint32_t v) {
-        port.wr(off, v);
-        assert(port.healthy() && core(off) == v);
-        // Simulate the hardware completing commands after the real store.
-        if (off == 0xc704) {
-            core(off) &= ~(1u << 30);
-            core(0xc70c) = (v >> 31) ? 0 : 0xd24a74;
-        }
-        if (off == 0xc40c) core(off) = 0;
-        if (off >= 0xc800 && (off & 15) == 12) core(off) &= ~0x400u;
+        commit(port,off,v);
     }
 };
 static void gadget() {
@@ -281,6 +447,9 @@ int main() {
     lifecycle();
 #if WITH_GADGET
     gadget();
+    online();
+    networkCases();
+    networkWorkers();
 #endif
     observer(); // leaves channels permanently retired after timeout
     return 0;

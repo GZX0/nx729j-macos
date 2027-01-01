@@ -31,6 +31,7 @@ class Acm {
     uint64_t epoch = 0;
     bool dtr = false, claimed = false, closed = true;
 public:
+    static constexpr bool network=false;
     // A single local reader/writer per DTR assertion. A stale file handle
     // cannot read from or inject into a later SSH exchange.
     uint64_t acquire() {
@@ -39,6 +40,8 @@ public:
         return epoch;
     }
     bool live(uint64_t id) const { return id && id == epoch && claimed && !closed; }
+    bool lineOpen() const { return dtr && !closed; }
+    bool inUse() const { return live(epoch); }
     void close(uint64_t id) {
         if (live(id)) stop();
     }

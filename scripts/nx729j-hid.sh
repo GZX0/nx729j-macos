@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: MIT
 # Manual, one-shot NX729J USB2 HID test. Run immediately after the matching
 # successful audit in the same root shell. Keep the phone awake, connection
-# unchanged and HDMI disconnected. No power, role, reset or automatic retry.
-# test-otg uses a bus-powered hub. test-hub requires a 5 V powered dock.
+# unchanged and HDMI disconnected. No Type-C supply, role or automatic retry.
+# Only keep-hub-ports or native-hub --enable-port-power can enable ports on a
+# self-powered hub. Disconnect storage and non-input devices first.
+# test-otg accepts a bus-powered hub or one direct LS/FS boot HID
+# function rated up to 100 mA. test-hub requires a 5 V powered dock.
 # An idle pin C or D assignment can coexist with D+/D-. No AUX, PIPE,
 # QMP, display, SuperSpeed or assignment change is requested here.
 set -efu
@@ -12,11 +15,22 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|native-hub [--enable-port-power]|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
+native_start=nxnative_start
+if [ "$#" = 2 ] && [ "$1" = native-hub ] && [ "$2" = --enable-port-power ]; then
+    native_start=nxnative_outlets
+    set -- native-hub
+fi
 [ "$#" = 1 ] || usage
+native=0
+case "$1" in native-hub) native=1; set -- keep-hub ;; esac
+keep=0
+outlets=0
+case "$1" in keep-hub-ports) outlets=1 ;; esac
+case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
-    test-otg) otg=1; helper=./nx729j-otg.sh; action=source-sense ;;
-    test-hub) otg=0; helper=./nx729j-host.sh; action=sample-input ;;
+    test-otg|keep-otg) watch_mode=2; otg=1; helper=./nx729j-otg.sh; action=source-sense ;;
+    test-hub|keep-hub|keep-hub-ports) watch_mode=1; otg=0; helper=./nx729j-host.sh; action=sample-input ;;
     *) usage ;;
 esac
 [ "$(/usr/bin/uname -s)" = Darwin ] && [ "$(/usr/bin/id -u)" = 0 ] ||
@@ -39,6 +53,12 @@ esac
     [ -f ./nx729j-hid.sh ] && trusted ./nx729j-hid.sh &&
     [ -f "$helper" ] && trusted "$helper" ||
     stop 'Need both trusted scripts in the same root-owned directory.'
+
+if [ "$keep" = 1 ]; then
+    [ -f ./nx729j-hid-watch.inc ] && trusted ./nx729j-hid-watch.inc ||
+        stop 'Need the trusted HID renewal helper.'
+    . ./nx729j-hid-watch.inc
+fi
 
 # Step 0 checks the untouched audit and its still-live port/input pair.
 # Step 1 checks a new CC observation of the audit generation, not the old
@@ -224,11 +244,39 @@ final=$(snapshot 2 "$before" "$sample") || stop 'Contact or power changed. No HI
 [ -n "$final" ] || stop 'Missing final contact. No HID request.'
 set -- $sample
 [ "$#" = 7 ] || stop 'Missing sample.'
-/usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
+if [ "$native" = 1 ]; then
+    [ "$otg" = 0 ] && native_available || stop 'Physical host controller unavailable or already used.'
+    if [ "$native_start" = nxnative_outlets ]; then
+        [ "$(/usr/sbin/sysctl -n kern.nxnative_outlets)" = 0 ] || stop 'Native port power unavailable.'
+    fi
+elif [ "$outlets" = 1 ]; then
+    [ "$otg" = 0 ] && [ "$(/usr/sbin/sysctl -n kern.nxhid_outlets)" = 0 ] ||
+        stop 'No external outlet provider.'
+fi
+if [ "$keep" = 1 ]; then
+    watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
+fi
+if [ "$native" = 1 ]; then
+    /usr/sbin/sysctl -w "kern.$native_start=$1" >/dev/null || stop 'Native HID rejected. No retry sent.'
+elif [ "$outlets" = 1 ]; then
+    /usr/sbin/sysctl -w "kern.nxhid_outlets=$1" >/dev/null || stop 'Outlet HID rejected. No retry sent.'
+else
+    /usr/sbin/sysctl -w "kern.nxhid_start=$1" >/dev/null || stop 'HID request rejected. No retry sent.'
+fi
+
+if [ "$keep" = 1 ]; then
+    if [ "$native" = 1 ]; then
+        native_observe "$1" "$2" "$watch_mode" && exit 0
+    else
+        watch_observe "$1" "$2" "$watch_mode" && exit 0
+    fi
+    /usr/sbin/sysctl -w kern.nxhid_keep=0 >/dev/null 2>&1 || :
+    stop 'No confirmed continuous input. Check nxhid_watch and nxhost before further tests.'
+fi
 
 result() {
     wire=$(/usr/sbin/sysctl -n kern.nxhost && printf '#') || return 1
-    printf '%s\n' "$wire" | /usr/bin/awk -v gen="$1" -v pair="$2" '
+    printf '%s\n' "$wire" | /usr/bin/awk -v gen="$1" -v pair="$2" -v otg="$otg" '
     NR==2 && $0=="#" {done=1; next}
     NR!=1 || length($0)>511 || $0!~/^[a-z0-9=_ -]+$/ || $0~/^ |  | $/ {exit 1}
     $0=="host=busy" {out="pending"; next}
@@ -237,11 +285,16 @@ result() {
         if ($1=="host=running" && NF==20 && $3=="step=none" && $4=="input=0") {
             out="pending"; next
         }
-        if (NF!=26 || $1!~/^host=(hub|retry|stopped|retained)$/ || $4!="input=" pair ||
+        if (NF!=26 || $1!~/^host=(hub|direct|retry|stopped|retained)$/ || $4!="input=" pair ||
             $6!~/^page=[0-9a-f]+$/ || length($6)!=8 || $9!~/^phy=[0-9]+$/ ||
             $11!~/^reg=[0-9a-f]+$/ || length($11)!=12 || $12!~/^value=[0-9a-f]+$/ || length($12)!=14 ||
             $21!="hid=1" || $22!~/^inputs=[0-8]$/ || $24!~/^unresolved=[01]$/) exit 1
         split("host gen step input rail page dma pinned phy err reg value writes repeater xhc result completions halted mbps config hid inputs input_err unresolved kbd_reports mouse_reports",keys," ")
+        if ($1=="host=direct") {
+            if (otg!=1 || $3!="step=direct" || $16!="result=22" ||
+                ($19!="kbps=1500" && $19!="kbps=12000") || $22!~/^inputs=[12]$/) exit 1
+            keys[19]="kbps"
+        }
         for (j=1;j<=26;j++) {
             if (index($j,keys[j] "=")!=1) exit 1
             if (j==1 || j==3 || j==6 || j==11 || j==12) continue
@@ -264,6 +317,7 @@ while :; do
             # inputs counts discovered interfaces. The two report counts
             # separately record input traffic. No key or motion data here.
             case "$line" in
+                host=direct\ *' step=direct '*' rail=2 page=000 dma=2 pinned=1 '*' err=0 '*' result=22 '*' halted=1 kbps='*' config='[1-9]*' hid=1 inputs='[12]' input_err=0 unresolved=0 kbd_reports='*' mouse_reports='*) exit 0 ;;
                 host=hub\ *' step=hub '*' rail=2 page=000 dma=2 pinned=1 '*' err=0 '*' result=15 '*' halted=1 mbps=480 config='[1-9]*' hid=1 inputs='[1-8]' input_err=0 unresolved=0 kbd_reports='*' mouse_reports='*) exit 0 ;;
                 *) exit 1 ;;
             esac ;;

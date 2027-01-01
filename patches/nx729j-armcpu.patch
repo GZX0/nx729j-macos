@@ -1,6 +1,6 @@
 --- a/ArmCpu.cpp
 +++ b/ArmCpu.cpp
-@@ -422,6 +422,20 @@
+@@ -422,6 +422,28 @@
  static volatile uint32_t gSpiParkedToBoot = 0;
  static uint32_t gSpiNormalTargetMask = 0;
  static IOLock *gSpiRegistrationLock;
@@ -9,6 +9,14 @@
 +// to use the normal release-published route table without taking a lock.
 +struct NxAdspOwner { uint32_t route; void (*handler) (void *); };
 +static NxAdspOwner gNxAdspOwners[3];
++// One polling client at a time across QUP2 and the I2C hub. These are
++// software reservations only. Never place a dummy handler in gSpi.
++static uint32_t gNxQupId;
++static uint64_t gNxQupSequence;
++static bool nxQupId (uint32_t id)
++{
++  return id == 493 || id == 405 || id == 499 || id == 500 || id == 501;
++}
 +static NxAdspOwner *nxAdspOwnerLocked (uint32_t id)
 +{
 +  switch (id) {
@@ -21,25 +29,28 @@
  extern "C" {
  volatile uint32_t armcpu_spi_target_mask = 0;
  volatile uint32_t armcpu_spi_retargeted = 0;
-@@ -1876,6 +1890,8 @@
+@@ -1876,6 +1898,8 @@
                                     uint32_t *readback, uint64_t *router)
  {
    if (gDist == 0 || armcpu_gic_ready == 0 || handler == nullptr) { return kIOReturnNotReady; }
 +  const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
-+  if (owner && owner->route) { return kIOReturnExclusiveAccess; }
++  if ((owner && owner->route) || (gNxQupId && intid == gNxQupId)) { return kIOReturnExclusiveAccess; }
    const unsigned interrupts = ((read32 (gDist, 4) & 31) + 1) * 32;
    if (intid < 32 || intid >= 1020 || intid >= interrupts) { return kIOReturnBadArgument; }
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
-@@ -1928,6 +1944,8 @@
+@@ -1928,6 +1952,11 @@
    IOLock *lock = spiRegistrationLock ();
    if (lock == nullptr) { return kIOReturnNoResources; }
    IOLockLock (lock);
 +  const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
-+  if (owner && owner->route) { IOLockUnlock (lock); return kIOReturnExclusiveAccess; }
++  if ((owner && owner->route) || (gNxQupId && intid == gNxQupId)) {
++    IOLockUnlock (lock);
++    return kIOReturnExclusiveAccess;
++  }
    const uint32_t used = __atomic_load_n (&gSpiUsed, __ATOMIC_ACQUIRE);
    bool found = false; IOReturn result = kIOReturnSuccess;
    for (uint32_t slot = 0; slot < used; ++slot) {
-@@ -1955,6 +1973,10 @@
+@@ -1955,6 +1984,10 @@
  {
    if (!gDist || !armcpu_gic_ready || intid < 32 || intid >= 1020) { return kIOReturnNotReady; }
    if (!__atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { return kIOReturnNotFound; }
@@ -50,12 +61,12 @@
    write32 (gDist, (masked ? 0x180U : 0x100U) + (intid / 32) * 4, 1U << (intid % 32));
    __asm__ volatile ("dsb sy" ::: "memory");
    return kIOReturnSuccess;
-@@ -1969,6 +1991,467 @@
+@@ -1969,6 +2002,500 @@
    return 0;
  }
 
 +// NX729J diagnostics, thread context only. RSC, IPCC and PDC6, or
-+// a separate read-only UART14 query. No IAR, mask or ACK in either query.
++// separate QUP polling checks. No IAR, mask or ACK in these queries.
 +// A non-secure read can be RAZ. A clear group bit or zero IROUTER is
 +// not evidence of ownership. This snapshot does not reserve an IRQ.
 +static bool nxAdspIrqAwake (void)
@@ -70,11 +81,11 @@
 +         !__atomic_load_n (&gSpiParkedToBoot, __ATOMIC_ACQUIRE);
 +}
 +
-+static int nxAdspReadLocked (uint32_t intid, uint32_t *flags, uint64_t *route, bool uart = false)
++static int nxAdspReadLocked (uint32_t intid, uint32_t *flags, uint64_t *route, bool qup = false)
 +{
 +  if (flags != nullptr) { *flags = 0; }
 +  if (route != nullptr) { *route = 0; }
-+  if (!flags || !route || (uart ? intid != 493 : (intid != 37 && intid != 261 && intid != 518))) { return -1; }
++  if (!flags || !route || (qup ? !nxQupId (intid) : (intid != 37 && intid != 261 && intid != 518))) { return -1; }
 +  if (!nxAdspIrqAwake ()) { return -2; }
 +  int rc = -2;
 +  do {
@@ -86,7 +97,7 @@
 +      if (gSpi[slot].id == intid) { routes |= 1U << slot; }
 +    }
 +    if (routes != __atomic_load_n (&gSpiRoutes[intid], __ATOMIC_ACQUIRE)) { break; }
-+    if (!uart) {
++    if (!qup) {
 +      const NxAdspOwner *owner = nxAdspOwnerLocked (intid);
 +      if (!owner || (routes && (routes & (routes - 1U)))) { break; }
 +      if (owner->route) {
@@ -101,7 +112,7 @@
 +    // handoff. Registered lines are independently checked for conflicts.
 +    const uint32_t ids[] = {37U, 261U, 518U};
 +    unsigned need = 0; for (const uint32_t id : ids) { need += !__atomic_load_n (&gSpiRoutes[id], __ATOMIC_ACQUIRE); }
-+    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < need + unsigned (uart)) { break; }
++    if (!routes && !ipi && ARMCPU_SPI_SLOTS - used < need + unsigned (qup)) { break; }
 +    const uint32_t word = 4 * (intid / 32), bit = 1U << (intid % 32);
 +    const uint32_t cfg = 0xc00 + 4 * (intid / 16), edge = 2U << (2 * (intid % 16));
 +    const uintptr_t base = gDist;
@@ -155,6 +166,39 @@
 +  uint64_t route = 0;
 +  IOLockLock (lock);
 +  const int rc = nxAdspReadLocked (493U, flags, &route, true);
++  if (!rc && gNxQupId == 493U) { *flags |= 1U; }
++  IOLockUnlock (lock);
++  return rc;
++}
++
++// Thread context only. 1 acquires, 2 checks and 3 retires a single
++// polling session. A failed check or release preserves exclusion. The
++// caller must quiesce its engine before release. The AP never modifies
++// the distributor here, even to clear a pending level after a fault.
++extern "C" int armcpu_nx_qup_poll (uint32_t id, uint32_t op, uint64_t *key)
++{
++  if (!key || !nxQupId (id) || op < 1 || op > 3 || ((op == 1) != (*key == 0))) { return -1; }
++  IOLock *lock = __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE);
++  if (!lock || !nxAdspIrqAwake ()) { return -2; }
++  IOLockLock (lock);
++  int rc = -2;
++  do {
++    if (op == 1 ? gNxQupId != 0 || gNxQupSequence == ~0ULL :
++        gNxQupId != id || gNxQupSequence != *key) { break; }
++    uint32_t flags = 0;
++    uint64_t affinity = 0;
++    if (nxAdspReadLocked (id, &flags, &affinity, true) || flags != 0x60 ||
++        affinity != gBootAffinity || !nxAdspIrqAwake () ||
++        __atomic_load_n (&gSpiRegistrationLock, __ATOMIC_ACQUIRE) != lock) { break; }
++    if (op == 1) {
++      gNxQupId = id;
++      *key = ++gNxQupSequence;
++    } else if (op == 3) {
++      gNxQupId = 0;
++      *key = 0;
++    }
++    rc = 0;
++  } while (false);
 +  IOLockUnlock (lock);
 +  return rc;
 +}

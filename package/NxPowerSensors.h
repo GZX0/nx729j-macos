@@ -131,4 +131,23 @@ private:
         return true;
     }
 };
+// The NX729J has a fixed battery. Keep only the most recent confirmed
+// counter within this charger_pd session, never across link interruptions.
+// The property ID is also used by USB_PRESENT under a different opcode.
+struct CycleCache {
+    int value=-1;
+    uint32_t accepted=0;
+    void observe(const PowerSensors::View &v,uint64_t now) {
+        if (v.blocked & PowerSensors::bit(PowerSensors::Cycles)) {
+            value=-1;
+            return;
+        }
+        if (v.field!=PowerSensors::Cycles || v.generation<=accepted ||
+            !v.fresh(now) || v.error) return;
+        accepted=v.generation;
+        // Exclude error sentinels and implausible counts. Never turn
+        // missing information into a replacement pack or a zero count.
+        if (v.raw>=0 && v.raw<65535 && v.raw>=value) value=v.raw;
+    }
+};
 } // namespace nx_battery

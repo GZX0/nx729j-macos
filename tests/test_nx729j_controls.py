@@ -58,6 +58,9 @@ class DesktopControls(unittest.TestCase):
     def test_typec(self):
         self.compile_run("nx729j_typec.cpp")
 
+    def test_typec_powered_monitor_resample(self):
+        self.compile_run("nx729j_typec_edge.cpp")
+
     def test_typec_dropped_read(self):
         self.compile_run("nx729j_typec_drop.cpp")
 
@@ -100,7 +103,7 @@ class DesktopControls(unittest.TestCase):
 
     def test_adc(self):
         # Each observer timeout retires the shared guard until the next boot.
-        self.compile_run("nx729j_adc.cpp", cases=range(36))
+        self.compile_run("nx729j_adc.cpp", cases=range(68))
 
     def test_bcl(self):
         self.compile_run("nx729j_bcl.cpp", cases=range(74))

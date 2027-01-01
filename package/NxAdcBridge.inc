@@ -3,6 +3,7 @@
 // ThermalProbe supplies the board and awake checks. Only the requested
 // observation runs. This path never programs a peripheral.
 #include "NxUsbSharedRails.h"
+#include "NxTriggerSupply.h"
 template<class Sample>
 static int nx_monitor_call(bool (*awake)(void),Sample sample) {
     if (!awake) return -EINVAL;
@@ -32,6 +33,22 @@ static int nx_monitor_call(bool (*awake)(void),Sample sample) {
     release(core);
     return ready() ? rc : -EBUSY;
 }
+// The QUP worker supplies its own live admission predicate. The
+// trigger request never runs as part of a USB, fan or ADC sample.
+extern "C" int nx_trigger_rail(nx_trigger::Rail *out,bool (*awake)()) {
+    if (!out) return -EINVAL;
+    using R=nx_trigger::Rail;
+    *out={};
+    if (!awake) return -EINVAL;
+    R observed{};
+    const int rc=nx_monitor_call(awake,[&](const br_arbiter &arb,auto read,auto ready) {
+        observed=nx_trigger::observe(arb,read,ready);
+        return ready()?0:-EBUSY;
+    });
+    if (!rc) *out=observed;
+    return rc;
+}
+
 template<class Sample>
 static int nx_monitor_observe(char *text,unsigned size,bool (*awake)(void),Sample sample) {
     if (!text || size<2) return -EINVAL;

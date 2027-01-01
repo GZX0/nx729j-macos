@@ -11,6 +11,8 @@ struct Reading {
     int uv = INT32_MIN, ua = INT32_MIN, deciC = INT32_MIN;
     uint64_t sampledMs = 0;
     uint64_t completedMs = 0;
+    // Optional pack metadata. A new battery can legitimately report zero.
+    int cycles = -1;
 
     template<class View> static Reading capture(const View &v) {
         return {unsigned(v.phase), v.capacity, v.usbOnline, v.status, v.voltageUv,

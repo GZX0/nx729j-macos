@@ -43,7 +43,7 @@ using IOByteCount = uint64_t;
 using vm_offset_t = uintptr_t;
 enum { kIODirectionInOut=3, kIOMemoryPhysicallyContiguous=16, kIOMemoryMapperNone=32,
        kIOReturnSuccess=0, PAGE_SIZE=16384, PAGE_SHIFT=14 };
-void bzero(void *, size_t);
+extern "C" void bzero(void *, size_t);
 """,
     "IOKit/IOBufferMemoryDescriptor.h": """
 struct IOBufferMemoryDescriptor {
@@ -99,6 +99,9 @@ class UsbPort(unittest.TestCase):
                 dest = folder / h
                 dest.parent.mkdir(exist_ok=True)
                 dest.write_text(IOKIT if h == "IOKit/IOLib.h" else "", encoding="utf-8")
+            if gadget:
+                for name in ("IOKit/IOLocks.h", "kern/thread.h", "kern/clock.h"):
+                    (folder / name).write_text(START_HEADERS[name], encoding="utf-8")
             (folder / "lock.cpp").write_text(
                 '#include "NxUsbObserver.h"\n'
                 'uint32_t nx_usb::ObserverGuard::state = 0;\n'
@@ -140,6 +143,9 @@ class UsbPort(unittest.TestCase):
             # Mach-O 64-bit little-endian magic and CPU_TYPE_ARM64.
             data = obj.read_bytes()
             self.assertEqual(data[:8], bytes.fromhex("cf fa ed fe 0c 00 00 01"))
+            for literal in (b"NX729JNCM\0", b"_nx_ncm_available\0", b"_nx_ncm_attach\0",
+                            b"_nx_pc_network_ready\0", b"_nx_pc_run\0"):
+                self.assertIn(literal, data, literal)
             # The PMIC guard must be an undefined external reference,
             # resolved once by WifiProbe, even under kernel linkage.
             pos = 32

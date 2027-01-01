@@ -63,8 +63,15 @@ audit_row() {
     !want && $0=="audit=idle" {out="0 0"; next}
     want && ($0=="audit=busy" || $0==("audit=running gen=" want)) {out="pending"; next}
     {
-        if ((NF!=12 && NF!=13) || (NF==13 && $13!~/^otg=(cc1|cc2|unknown)$/) ||
-            (want && NF!=12+otg) || $1!~/^audit=(pass|blocked)$/ || $4!~/^step=(maps|rails|dock|handoff)$/ ||
+        # The display observer shares this history. A previous report
+        # supplies two serial numbers only, never the requested audit.
+        screen=(!want && NF==13 && $13~/^display=(cc1|cc2|unknown)$/)
+        if (screen && $1=="audit=observed") {
+            if ($4!="step=handoff" || $5!="rail=2" || $6!="page=000" ||
+                $7!="phy=3" || $8!="err=0" || $13=="display=unknown") exit 1
+        } else if (screen && $1!="audit=blocked") exit 1
+        if ((NF!=12 && NF!=13) || (NF==13 && !screen && $13!~/^otg=(cc1|cc2|unknown)$/) ||
+            (want && NF!=12+otg) || (!screen && $1!~/^audit=(pass|blocked)$/) || $4!~/^step=(maps|rails|dock|handoff)$/ ||
             $6!~/^page=[0-9a-f]+$/ || length($6)!=8 ||
             $9!~/^reg=[0-9a-f]+$/ || length($9)!=12 ||
             $10!~/^value=[0-9a-f]+$/ || length($10)!=14 ||

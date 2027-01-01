@@ -14,6 +14,7 @@ struct UsbInput {
         uint32_t generation = 0, error = 0;
         int32_t uv = 0, ua = 0;
         uint64_t sampled = 0;
+        bool voltageFault = false; // revoke live USB2 before the current reply
         bool fresh(uint64_t now) const {
             return phase == Ready && now >= sampled && now - sampled < budgetMs;
         }
@@ -80,6 +81,7 @@ struct UsbInput {
         if (changed) invalidate();
         else if (property == Query::UsbVoltage) {
             voltage = int32_t(value);
+            view.voltageFault = voltage<4750000 || voltage>5250000;
             sampled = now; // age the pair from the earlier reply
             property = Query::UsbCurrent;
         } else {

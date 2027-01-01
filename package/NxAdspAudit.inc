@@ -66,14 +66,52 @@ extern "C" int nx_adsp_before_claim(char *text, unsigned size,
     return n;
 }
 
+// A running staged link permits only the existing TLMM/GCC observations
+// and SMEM identity reader. Do not relax nxAuditGate or nxBeforeClaimReady.
+// No worker-owned peer, ring, IPCC or regulator state is read here.
+static bool nxBoardLive() {
+#ifdef KERNEL
+    if (!nx_ac_awake) return false;
+#endif
+    return __atomic_load_n(&nxOnlineState,__ATOMIC_ACQUIRE)==3 &&
+           __atomic_load_n(&nxStagedState,__ATOMIC_ACQUIRE)==3 &&
+           nxLinkRead(nxGlinkState)==NxComplete && nxLinkLive() && nx_ac_awake();
+}
+static bool nxBoardOpen(const NxAuditLease &guard) {
+    return guard.acquired && nxBoardLive() && nx_online::allowed() &&
+           nx_online::digit("nx-panel",4) && nxBoardLive();
+}
+// Passive QUP checks take no RSC, clock or IRQ ownership. Never keep the
+// ADSP lease across FAT reads. Admission is serialized against the handoff,
+// then the independent worker rechecks only the published liveness bits.
+extern "C" bool nx_adsp_qup_live(bool admission) {
+    if (!admission) return nxBoardLive();
+    NxAuditLease guard;
+    return nxBoardOpen(guard);
+}
+extern "C" int nx_adsp_observe_pads(char *text, unsigned size,
+                                    int (*sample)(char *, unsigned, bool (*)())) {
+    if (!text || size<2 || !sample) return -EINVAL;
+    text[0]=0;
+    NxAuditLease guard;
+    if (!nxBoardOpen(guard)) return -EBUSY;
+    const int n=sample(text,size,nxBoardLive);
+    if (!nxBoardLive()) { text[0]=0; return -EBUSY; }
+    if (n<=0 || unsigned(n)>=size || text[n]) { text[0]=0; return n<0?n:-EOVERFLOW; }
+    return n;
+}
+
 extern "C" int nx_soc_status(char *text, unsigned size) {
     static_assert(kSmem == 0x81d00000 && kSmemSize == nx_soc::bytes, "NX729J SMEM layout");
     if (!text || size < 2) return -EINVAL;
     text[0] = 0;
     NxAuditLease guard;
     unsigned gate = 0;
-    if (const int rc = nxAuditGate(guard, gate)) return rc;
-    const auto ready = [gate]() { return nxAuditStillReady(gate); };
+    if (__atomic_load_n(&nxOnlineState,__ATOMIC_ACQUIRE)==3) {
+        if (!nxBoardOpen(guard)) return -EBUSY;
+        gate=3;
+    } else if (const int rc=nxAuditGate(guard,gate)) return rc;
+    const auto ready = [gate]() { return gate==3 ? nxBoardLive() : nxAuditStillReady(gate); };
     if (!ready()) return -EBUSY;
     Window obs{};
     if (!mapWindow(obs, kSmem, kSmemSize, kIOMapInhibitCache | kIOMapReadOnly) ||

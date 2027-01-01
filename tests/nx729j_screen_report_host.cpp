@@ -143,11 +143,52 @@ static void checkWirePan() {
     assert(!nxgoodix::points(move,sizeof move,count,points));
 }
 
+static void checkSlowPan() {
+    using Pan = nxscreen::VerticalPan;
+    for (int direction = -1; direction <= 1; direction += 2) {
+        for (unsigned landscape = 0; landscape < 2; ++landscape) {
+            Pan pan;
+            auto sample = [&](unsigned ms, int vertical, int drift = 0) {
+                const uint16_t x = uint16_t(8000 + 16*drift);
+                const uint16_t y = uint16_t(9000 + 16*vertical*direction);
+                const uint16_t x2 = uint16_t(x+3200);
+                nxgoodix::Point p[2] = {
+                    {landscape ? y : x, landscape ? x : y, 7},
+                    {landscape ? y : x2, landscape ? x2 : y, 4}
+                };
+                return pan.step(p,2,landscape,ms);
+            };
+            // A held pair should not start scrolling when it moves late.
+            assert(sample(0,0)==Pan::Direct && sample(110,0)==Pan::Direct);
+            assert(sample(220,11)==Pan::Direct && sample(221,33)==Pan::Direct);
+            assert(!pan.scrolling() && pan.step(nullptr,0,landscape,230)==Pan::Direct);
+            // Exact limits on admission. A previous early-moving pair
+            // must never extend a later stationary pair's time window.
+            for (unsigned t=450; t<=451; ++t) {
+                assert(sample(0,0)==Pan::Direct && sample(110,0)==Pan::Direct);
+                assert(sample(220,12)==Pan::Direct && sample(340,31)==Pan::Direct);
+                assert(sample(t,32)==(t==450 ? Pan::Begin : Pan::Direct));
+                assert(pan.step(nullptr,0,landscape,t+1)==(t==450 ? Pan::Finish : Pan::Direct));
+            }
+            assert(sample(0,0)==Pan::Direct && sample(100,0)==Pan::Direct);
+            assert(sample(210,0)==Pan::Direct && sample(230,40)==Pan::Direct);
+            assert(pan.step(nullptr,0,landscape,240)==Pan::Direct);
+            // A diagonal cannot start a vertical drag. Once underway,
+            // common drift is tolerated only within a bounded envelope.
+            assert(sample(0,0)==Pan::Direct && sample(30,32,17)==Pan::Direct);
+            assert(sample(60,48,18)==Pan::Begin);
+            assert(sample(90,160,38)==Pan::Move && sample(120,250,60)==Pan::Move);
+            assert(sample(150,350,84)==Pan::Move && sample(180,410,96)==Pan::Move);
+            assert(sample(210,430,97)==Pan::Abort);
+        }
+    }
+}
 int main() {
     checkDescriptor(false);
     checkDescriptor(true);
     checkLandscape();
     checkWirePan();
+    checkSlowPan();
     nxscreen::Router r;
     uint8_t storage[nxscreen::bytes + 2];
     std::memset(storage, 0xa5, sizeof storage);

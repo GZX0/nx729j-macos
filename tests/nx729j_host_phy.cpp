@@ -156,6 +156,57 @@ void valid() {
         assert(!t.run().ready() && b.writes==r.writes);
     }
 }
+void inheritedUtmi() {
+    using Clock=nx_usb::detail::DisplayClock;
+    for (unsigned scenario=0;scenario<64;++scenario) {
+        Bus b;
+        const unsigned mux=scenario&3u, off=(scenario>>2)&1u, on=(scenario>>3)&1u;
+        const unsigned scratch=scenario>>4;
+        b.reg(0x13906c)=mux;
+        b.reg(0x139068)=on|(off<<31);
+        const unsigned options[]={4,13,0x10d,0x105};
+        b.reg(qs+8)=options[scratch];
+        unsigned coreReads=0;
+        auto get=[&](uint64_t pa,uint32_t &value) {
+            if (pa>=dwc && pa<dwc+0x800) ++coreReads;
+            value=b.reg(pa);
+            return true;
+        };
+        const bool pipe=!mux && !off && on;
+        const bool utmi=scratch==1 && (mux==0 || mux==2) && off!=on;
+        const bool normal=pipe && !scratch;
+        const auto ordinary=nx_usb::sample(get);
+        assert((ordinary.state==nx_usb::Halted)==pipe);
+        coreReads=0;
+        Clock detected{};
+        const auto s=nx_usb::sample(get,nullptr,&detected);
+        assert((s.state==nx_usb::Halted)==(utmi || normal));
+        assert(detected.independent()==utmi);
+        if (!utmi && !normal) assert(!coreReads);
+        if (utmi) {
+            const auto original=detected;
+            b.reg(0x13906c)^=2;coreReads=0;
+            assert(nx_usb::sample(get,nullptr,&detected).state!=nx_usb::Halted && !coreReads);
+            b.reg(0x13906c)^=2;
+            constexpr unsigned changes[]={0x139044u,0x139048u,0x13905cu,0x139000u,0x139060u,
+                              0x139064u,0x1fd5108u,0x1fd5118u,0x150000u,0x150008u};
+            for (auto change:changes) {
+                b.reg(change)^=change==0x139048?256:1;
+                assert(nx_usb::sample(get,nullptr,&detected).state!=nx_usb::Halted && !coreReads);
+                b.reg(change)^=change==0x139048?256:1;
+            }
+            assert(detected.agrees(original));
+            unsigned reads=0;
+            auto changed=[&](uint64_t pa,uint32_t &value) {
+                get(pa,value);
+                if (pa==qs+8 && ++reads==3) value=4;
+                return true;
+            };
+            assert(nx_usb::sample(changed,nullptr,&detected).state!=nx_usb::Halted && !coreReads);
+        }
+        assert(!b.writes);
+    }
+}
 void divider() {
     // Only bits [3:0] select the ratio. HID encodings 0 and 1 both
     // pass the XO through, but post-divider encoding 1 halves the rate.
@@ -235,4 +286,4 @@ void revoke() {
     Bus y; y.drop=3; assert(y.run().error==Verify && y.writes==3);
 }
 }
-int main() { valid(); divider(); blocked(); revoke(); }
+int main() { inheritedUtmi(); valid(); divider(); blocked(); revoke(); }

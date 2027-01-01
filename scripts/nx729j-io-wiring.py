@@ -484,7 +484,7 @@ def check_overlay(root):
     # qti-ocp-notifier.c encodes SID:PID, not an RPMh vote address.
     ocp = fragment(13) + "/regulator-ocp-notifier"
     require(o.get(ocp).strings("compatible") == ["qcom,regulator-ocp-notifier"], "unknown OCP table")
-    for pid, label in ((0x1c5, "L5B"), (0x1cf, "L15B"), (0x1d0, "L16B")):
+    for pid, label in ((0x1c5, "L5B"), (0x1c9, "L9B"), (0x1cf, "L15B"), (0x1d0, "L16B"), (0x5c3, "L3F")):
         o.external(ocp, f"periph-{pid:03x}-supply", label)
     o.external(fan, "fan,speed-gpio", "tlmm")
     f = o.get(fan)
@@ -727,10 +727,33 @@ def sensor_routes(t, overlay):
                                    "/soc/remoteproc-adsp@03000000/glink-edge/qcom,msm_fastrpc_rpmsg"])
 
 
+def epss_routes(t, overlay):
+    path = "/soc/qcom,cpufreq-hw"
+    hw = t.symbol("cpufreq_hw")
+    require(hw is t.get(path) and hw.enabled() and hw.strings("compatible") == ["qcom,cpufreq-epss"]
+            and hw.cells("reg") == [0x17d91000, 0x1000, 0x17d92000, 0x1000, 0x17d93000, 0x1000]
+            and hw.strings("reg-names") == [f"freq-domain{i}" for i in range(3)]
+            and hw.strings("clock-names") == ["xo", "alternate"]
+            and hw.cells("clocks") == t.symbol("rpmhcc").cells("phandle") + [0]
+                                     + t.symbol("gcc").cells("phandle") + [24]
+            and hw.cells("#freq-domain-cells") == [1]
+            and hw.cells("interrupts") == [0, 30, 4, 0, 31, 4, 0, 19, 4], "unexpected CPU frequency controller")
+    names = [f"/cpus/cpu@{i*256:x}" for i in range(8)]
+    require(set(names) == {p for p in t.nodes if p.startswith("/cpus/cpu@") and p.count("/") == 2},
+            "unexpected CPU count")
+    for i, domain in enumerate((0, 0, 0, 1, 1, 1, 1, 2)):
+        node = t.get(names[i])
+        require(node is t.symbol(f"CPU{i}") and node.enabled()
+                and node.cells("qcom,freq-domain") == hw.cells("phandle") + [domain],
+                "unexpected CPU frequency domain")
+    unmodified_routes(t, overlay, [path, *names])
+
+
 def check_base(root, overlay, qmp=None):
     t = Tree(root)
     sensor_routes(t, overlay)
     thermal_routes(t, overlay)
+    epss_routes(t, overlay)
     require(root.strings("compatible") in (["qcom,kalama"], ["qcom,kalamap"]), "not Kalama")
     for label in ("soc", "spmi_bus", "tlmm", "usb0", "apps_smmu", "eusb2_phy0", "usb_qmp_dp_phy",
                   "altmode", "ucsi", "fsa4480", "gcc_usb3_phy_gdsc", "VDD_MXA_LEVEL",
@@ -847,6 +870,8 @@ def check(boot, table, qmp=None):
     require(n > 0, "no base DTBs")
     return {"base_dtbs": n, "dtbo_count": count, "nx729j_index": index,
             "overlays_applied": False, "runtime_checked": False,
+            "epss": {"cpus": [3, 4, 1], "base": ["17d91000", "17d92000", "17d93000"],
+                     "clock_names": ["xo", "alternate"], "frequency_sampled": False},
             "audio": {"rx_id": "240217010d00", "tx_id": "230217010d00", "reset": 108,
                       "rx_master_ports": [1, 2, 3, 4, 5], "tx_master_ports": [2, 2, 3, 4],
                       "tfa_i2c": ["34", "35"], "motor_i2c": "5a", "amp_revision": None},

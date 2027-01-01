@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Included once by ThermalProbe.cpp. Only the explicit root probe reaches
-// these windows. Status queries use the cached text in NxHardwareControls.h.
+// Included once by ThermalProbe.cpp. Only an explicit root request opens
+// windows. The optional game binding retains two read-only pad mappings.
 #pragma once
 #include "ThermalProbe.h"
 #include "NxFanSense.h"
 #include "NxGameSwitch.h"
+#include "NxEpss.h"
 #include "NxAccessoryPads.h"
 #include "NxDpSwitch.h"
 #ifdef KERNEL
@@ -47,14 +48,17 @@ struct Region {
     Region(const Region &) = delete;
     Region &operator=(const Region &) = delete;
     ~Region() { if (mapping) mapping->release(); }
-    bool open(uint64_t pa) {
-        // All offsets fit the first 0x100 bytes of the smaller vendor
-        // windows. IOKit handles the physical offset within a 16 KiB page.
-        IODeviceMemory *mem = IODeviceMemory::withRange(pa, 0x100);
+    bool open(uint64_t pa,unsigned bytes=0x100) {
+        // TSENS and pad windows use 0x100 bytes. The three EPSS windows
+        // extend to the last possible per-CPU request. IOKit preserves
+        // the offset within a 16 KiB page.
+        if (bytes!=0x100 && (bytes!=nx_epss::span || pa<nx_epss::start ||
+            pa>nx_epss::start+0x2000 || (pa&0xfff))) return false;
+        IODeviceMemory *mem = IODeviceMemory::withRange(pa, bytes);
         if (!mem) return false;
         mapping = mem->map(kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly);
         mem->release();
-        if (!mapping || mapping->getLength() < 0x100) return false;
+        if (!mapping || mapping->getLength() < bytes) return false;
         base = reinterpret_cast<const volatile uint32_t *>(mapping->getVirtualAddress());
         return base && !(reinterpret_cast<uintptr_t>(base) & 3u);
     }
@@ -86,11 +90,13 @@ struct Snapshot {
             if (!(enabled[c] & (1u << s))) continue;
             for (unsigned n = 0; n < THERMAL_READ_TRIES; ++n) {
                 const uint32_t word = tm.read(THERMAL_TM_STATUS + 4u * s);
-                // A floating bus can look like a valid -0.1 C. Unlike the
-                // legacy sampler, never trust repeated invalid readings.
-                if (word == ~0u || !(word & THERMAL_STATUS_VALID)) continue;
+                // Retry only a conversion whose VALID bit is still clear.
+                // A floating bus can look like a valid -0.1 C. Do not let
+                // a later cool read conceal a bus fault or VALID overrange.
+                if (word == ~0u) break;
+                if (!(word & THERMAL_STATUS_VALID)) continue;
                 const int32_t dC = thermal_status_mc(word) / 100;
-                if (dC < -400 || dC > 1500) continue;
+                if (dC < -400 || dC > 1500) break;
                 values[s] = dC;
                 seen |= 1u << s;
                 if ((word >> THERMAL_STATUS_FLAGS_SHIFT) & 0x1cu) flags |= 1u << s;
@@ -184,14 +190,7 @@ extern "C" int nx_fan_status(char *text, unsigned size) {
 #ifdef KERNEL
         if (!nx_fan_lpg_observe) return -ENOTSUP;
 #endif
-        if (!ready()) return -EBUSY;
-        const auto pin=nx_fan::sample<nx_tsens::Region>();
-        if (!ready()) return -EBUSY;
-        if (pin.state==nx_fan::State::Invalid) return -EIO;
-        nx_fan::Lpg lpg{};
-        if (const int rc=nx_fan_lpg_observe(&lpg,ready)) return rc;
-        if (!ready()) return -EBUSY;
-        return pin.report(s,cap,{},lpg);
+        return nx_fan::observe<nx_tsens::Region>(s,cap,ready,nx_fan_lpg_observe);
     });
     if (leased!=-ENOTSUP && leased!=-EBUSY) return leased;
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
@@ -218,6 +217,81 @@ extern "C" int nx_game_status(char *text, unsigned size) {
     });
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return pins.report(text, size);
+}
+
+// No timer, polling thread, IRQ or PMIC transaction of our own. The
+// existing key poller visits the mapped pads only on opt-in. The short
+// try-lock also protects against teardown during IOHID delivery. Never
+// wait for the control thread while processing the physical power key.
+namespace nx_tsens {
+struct GameBinding {
+    struct Pad {
+        IOMemoryMap *map=nullptr;
+        const volatile uint32_t *base=nullptr;
+        uint32_t read(unsigned off) const {return base[off/4];}
+        bool bind(uint64_t pa) {
+            Region r;
+            if (!r.open(pa)) return false;
+            map=r.mapping; base=r.base; r.mapping=nullptr;
+            return true;
+        }
+        void close() {
+            if (map) map->release();
+            *this={};
+        }
+    } a{},b{};
+    unsigned busy=0, enabled=0;
+    nx_game::Snapshot original{};
+    nx_game::Edges edges{};
+    bool take() {return !__atomic_exchange_n(&busy,1u,__ATOMIC_ACQUIRE);}
+    void drop() {__atomic_store_n(&busy,0u,__ATOMIC_RELEASE);}
+    bool active() const {return __atomic_load_n(&enabled,__ATOMIC_ACQUIRE)!=0;}
+    void stop() {
+        __atomic_store_n(&enabled,0u,__ATOMIC_RELEASE);
+        a.close(); b.close(); original={}; edges={};
+    }
+    int start() {
+        using namespace nx_game;
+        if (!profile()) return -ENOTSUP;
+        if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+        if (!a.bind(address17) || !b.bind(address85)) return -EIO;
+        if (native_thermal_info[0] || readSleeping()) return -EBUSY;
+        original=contacts(a,b);
+        if (original.state!=State::Ok || native_thermal_info[0] || readSleeping()) return -EBUSY;
+        __atomic_store_n(&enabled,1u,__ATOMIC_RELEASE);
+        return 0;
+    }
+    void tick(uint64_t now,bool allowed,int (*send)(unsigned)) {
+        if (!allowed || !send || native_thermal_info[0] || readSleeping()) {edges={};return;}
+        const auto p=nx_game::contacts(a,b);
+        if (p.cfg17!=original.cfg17 || p.cfg85!=original.cfg85 ||
+            p.state==nx_game::State::Invalid || p.state==nx_game::State::Config) {
+            stop(); return;
+        }
+        if (native_thermal_info[0] || readSleeping()) {edges={};return;}
+        const unsigned edge=edges.next(p,now);
+        // Never repeat a failed key-down. Release recovery is owned by IOHID.
+        if (edge && send(edge)) stop();
+    }
+};
+static GameBinding game{};
+}
+extern "C" int nx_game_enable(int value) {
+    auto &g=nx_tsens::game;
+    if (value==-1) return g.active();
+    if (value!=0 && value!=1) return -EINVAL;
+    if (!g.take()) return -EBUSY;
+    int rc=0;
+    if (!value) g.stop();
+    else if (!g.active() && (rc=g.start())!=0) g.stop();
+    g.drop();
+    return rc;
+}
+extern "C" void nx_game_tick(uint64_t now,bool allowed,int (*send)(unsigned)) {
+    auto &g=nx_tsens::game;
+    if (!g.active() || !g.take()) return;
+    if (g.active()) g.tick(now,allowed,send);
+    g.drop();
 }
 
 // Separate manual snapshot. A game switch or temperature query cannot
@@ -261,6 +335,51 @@ static int monitorStatus(char *text,unsigned size,Observer observe) {
 extern "C" bool nx_ac_profile(void) { return nx_tsens::passiveProfile(); }
 extern "C" bool nx_ac_awake(void) { return !native_thermal_info[0] && !readSleeping(); }
 
+// Same NX-only profile as the TSENS reader, including cpufreq=0.
+// A control write requests one snapshot, never an OPP or CPU mask.
+extern "C" int nx_epss_status(char *text,unsigned size) {
+    if (!text || size<2) return -EINVAL;
+    *text=0;
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    nx_epss::Domain cpu[3]{};
+    nx_tsens::Snapshot heat;
+    for (unsigned c=0;c<3;++c) {
+        if (!nx_ac_awake()) return -EBUSY;
+        heat.sample<nx_tsens::Region>(c);
+        if (!nx_ac_awake()) return -EBUSY;
+        if (heat.valid[c]!=nx_tsens::wanted[c]) return -EIO;
+    }
+    unsigned captured=0;
+    for (unsigned d=0;d<3;++d) {
+        if (!nx_ac_awake()) return -EBUSY;
+        nx_tsens::Region r;
+        if (!r.open(nx_epss::start+0x1000u*d,nx_epss::span)) continue;
+        bool lost=false;
+        cpu[d]=nx_epss::inspect(d,[&](unsigned offset,uint32_t &value) {
+            if (!nx_ac_awake()) {lost=true;return false;}
+            value=r.read(offset);
+            return true;
+        });
+        if (lost || !nx_ac_awake()) return -EBUSY;
+        if (cpu[d].status!=nx_epss::Missing) captured|=1u<<d;
+    }
+    if (!nx_ac_awake()) return -EBUSY;
+    if (!captured) return -EIO;
+    int n=snprintf(text,size,"epss=%s cpu_dc=%d/%d/%d alarm=%x/%x/%x writes=0",
+        captured==7?"complete":"partial",int(heat.hottest[0]),int(heat.hottest[1]),
+        int(heat.hottest[2]),heat.alarm[0],heat.alarm[1],heat.alarm[2]);
+    if (n<=0 || unsigned(n)>=size) {*text=0;return -EOVERFLOW;}
+    for (unsigned d=0;d<3;++d) {
+        const auto &x=cpu[d];
+        const auto left=size-unsigned(n);
+        const int extra=snprintf(text+n,left," d%u=%s levels=%u top_khz=%u voters=%u req_khz=%u/%u lmh_khz=%u/%u",
+            d,x.name(),x.levels,x.max,x.requests,x.lo,x.hi,x.first,x.last);
+        if (extra<=0 || unsigned(extra)>=left) {*text=0;return -EOVERFLOW;}
+        n+=extra;
+    }
+    return n;
+}
+
 extern "C" int nx_adc_status(char *text,unsigned size) {
 #ifdef KERNEL
     return nx_tsens::monitorStatus(text,size,nx_adc_observe);
@@ -298,7 +417,7 @@ extern "C" int nx_buses_status(char *text, unsigned size) {
     text[0] = 0;
     if (!nx_tsens::passiveProfile()) {
         if (!nx_tsens::profile()) return -ENOTSUP;
-        return nx_before_claim::run(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
+        return nx_before_claim::runPads(text,size,[](char *s,unsigned cap,nx_before_claim::Ready ready) {
             return nx_pads::snapshot<nx_tsens::Region>(s,cap,[&]() {
                 return !ready() || native_thermal_info[0] || readSleeping();
             });
@@ -334,4 +453,23 @@ extern "C" int nx_tsens_status(char *text, unsigned size) {
     }
     if (native_thermal_info[0] || readSleeping()) return -EBUSY;
     return snap.report(text, size);
+}
+
+// A bounded, private snapshot for the port worker. No polling outside
+// an explicit owner, no sysctl/cache mutation, no trip or cooling writes.
+// Return positive for an actual trip, negative for unavailable evidence.
+extern "C" int nx_usb_thermals() {
+    if (!nx_tsens::profile()) return -ENOTSUP;
+    nx_tsens::Snapshot snap;
+    bool incomplete=false,trip=false;
+    for (unsigned c=0;c<THERMAL_CONTROLLERS;++c) {
+        if (!nx_ac_awake()) return -EBUSY;
+        snap.sample<nx_tsens::Region>(c);
+        if (!nx_ac_awake()) return -EBUSY;
+        if (snap.valid[c]!=nx_tsens::wanted[c]) incomplete=true;
+        if (snap.alarm[c]) trip=true;
+        for (unsigned i=0;i<nx_tsens::slots[c];++i)
+            if ((snap.valid[c]&(1u<<i)) && snap.zone[c][i]>=850) trip=true;
+    }
+    return trip ? 1 : incomplete ? -EIO : 0;
 }

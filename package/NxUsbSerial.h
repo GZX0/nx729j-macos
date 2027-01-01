@@ -15,7 +15,8 @@ enum class Phase { Fresh, Rejected, Retained, Online, Stopped };
 // Board::installed must confirm ownership, SMMU readback, SID translation,
 // PHY/session and FIFO capacity. Board::held must cover every access,
 // including the whole poll. The device and pipe have a single owner.
-template<class Board> class Serial final : private Acm {
+template<class Board,bool Online=false,class Pipe=Acm> class Serial final : private Pipe {
+    static_assert(!Pipe::network || Online,"USB Ethernet needs a current UCSI and PMIC lease");
     Board *board = nullptr;
     dma::Window area{};
     dma::Config config{};
@@ -47,7 +48,7 @@ template<class Board> class Serial final : private Acm {
                core.stats.cmdErrors || core.stats.startErrors;
     }
     bool retain() {
-        stop();
+        this->stop();
         state = Phase::Retained;
         return false;
     }
@@ -56,15 +57,45 @@ public:
     Serial(const Serial &) = delete;
     Serial &operator=(const Serial &) = delete;
     Phase phase() const { return state; }
-    Acm &pipe() { return *this; }
+    Pipe &pipe() { return *this; }
+    // Only publish counts and connection state. No control packet fields,
+    // host addresses, DMA pointers, or data from either character ring.
+    template<class Trace> void activity(Trace &s) const {
+        s.connects=core.stats.connects;
+        s.resets=core.stats.resets;
+        s.events=core.stats.events;
+        s.setups=core.stats.setups;
+        s.speed=core.stats.connects ? unsigned(core.stats.speed) : 255u;
+        s.configured=core.configured();
+        if constexpr (Pipe::network) {
+            s.network=true;
+            s.net=this->view();
+            s.node=s.net.ready;
+            s.dtr=s.net.bps!=0;
+            s.open=s.net.active();
+            s.inBlocks=core.netStats.txNtbs;
+            s.outBlocks=core.netStats.rxNtbs;
+            s.badBlocks=core.netStats.ntbErrors;
+            s.notifications=core.netStats.notifications;
+        } else {
+            s.dtr=this->lineOpen();
+            s.open=this->inUse();
+        }
+    }
     bool start(Board &owner, dma::Window memory, const dma::Config &plan) {
         if (state != Phase::Fresh) return false;
         state = Phase::Rejected;
-        if (!owner.lockStream()) return false;
-        const bool valid = dma::audit(owner, memory, {1, false}, plan) == dma::Status::Ok &&
-                           owner.installed(plan);
-        owner.unlockStream(); // never hold the shared SMMU lock across USB reset
-        if (!valid) return false;
+        if constexpr (Online) {
+            // A private ASID/VMID on a live phone has a different TCR
+            // and bank policy from the early, empty-domain handoff.
+            if (!owner.verifyPeripheral(memory,plan)) return false;
+        } else {
+            if (!owner.lockStream()) return false;
+            const bool valid = dma::audit(owner, memory, {1, false}, plan) == dma::Status::Ok &&
+                               owner.installed(plan);
+            owner.unlockStream(); // never hold the shared SMMU lock across USB reset
+            if (!valid) return false;
+        }
         board = &owner;
         area = memory;
         config = plan;
@@ -78,7 +109,8 @@ public:
         // Only the fresh, dedicated data region may be scrubbed.
         for (unsigned i = 0; i < nx_usb::dma::kBytes; ++i) area.data[i] = 0;
         barrier();
-        core.bind(this, 1, sm8750usb::kProduct, 0, false);
+        core.bind(this, Pipe::network?0:1, sm8750usb::kProduct, 0, Pipe::network);
+        if (core.net()!=Pipe::network || core.ports()!=(Pipe::network?0u:1u)) return retain();
         uint32_t waited = 0;
         if (!core.softReset((rd(GSNPSID) >> 16) != 0x5533, &waited) ||
             !quiescent() || !owner.afterReset(config) || !quiescent() || !core.init() ||
@@ -105,8 +137,11 @@ public:
     // stream and invalidate translations before releasing the allocation.
     bool halt() {
         if (state != Phase::Online && state != Phase::Retained) return false;
-        stop();
+        this->stop();
         if (!device() || !core.halt(10)) return retain();
+        if constexpr (Online) {
+            if (!quiescent()) return retain();
+        }
         state = Phase::Stopped;
         return true;
     }

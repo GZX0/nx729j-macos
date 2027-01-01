@@ -77,6 +77,7 @@ static void IOSleep(unsigned ms) {
     if (action == 5) regs[0].words[1] = ~0u;
 }
 #define NX_BEFORE_CLAIM_TEST 1
+#define NX_RUNTIME_PADS_TEST 1
 #include "../package/NxTsens.h"
 static bool awakeBeforeClaim() { return granted && !asleep && !native_thermal_info[0]; }
 static unsigned fanReads;
@@ -93,6 +94,14 @@ extern "C" int nx_adsp_before_claim(char *text, unsigned size, nx_before_claim::
     const int n=reader(text,size,awakeBeforeClaim);
     if (!awakeBeforeClaim()) { text[0]=0; return -EBUSY; }
     return n;
+}
+static bool padLive;
+static unsigned padCalls,padChecks,padLoseAt;
+static bool runtimeReady() { return padLive && ++padChecks!=padLoseAt; }
+extern "C" int nx_adsp_observe_pads(char *s,unsigned n,nx_before_claim::Reader fn) {
+    ++padCalls;
+    if (!padLive) return -EBUSY;
+    return fn(s,n,runtimeReady);
 }
 
 static void reset() {
@@ -368,6 +377,15 @@ static void adcQuery() {
     assert(nx_buses_status(text,sizeof text)>0 && attempts==4 && opened==14 && !live && !refs);
     reset(); badBusArg=3; buses=true; granted=false;
     assert(nx_buses_status(text,sizeof text)==-EBUSY && !*text && !opened && attempts==5);
+    padLive=true; padCalls=0;
+    assert(run()==-EBUSY && !*text && !opened && !padCalls); // No ADC access.
+    assert(nx_buses_status(text,sizeof text)>0 && opened==14 && padCalls==1 && !refs && !live);
+    for (padLoseAt=1;padLoseAt<=55;++padLoseAt) {
+        reset(); badBusArg=3; buses=true; padChecks=0;
+        assert(nx_buses_status(text,sizeof text)==-EBUSY && !*text && !live && !refs);
+        assert(padChecks==padLoseAt && opened==(padLoseAt<=14 ? padLoseAt-1 : 14));
+    }
+    padLive=false;
     online=false;
     reset();
 }
@@ -389,7 +407,67 @@ static void fanQuery() {
     }
     reset(); online=granted=false;
 }
+static unsigned emitted;
+static bool badHid;
+static int sendEdge(unsigned edge) {
+    assert(edge==1 || edge==2);
+    // Reentrant disable cannot unmap a pad in the middle of an edge.
+    assert(nx_game_enable(0)==-EBUSY);
+    emitted=10*emitted+edge;
+    return badHid ? -EIO : 0;
+}
+static void gameBinding() {
+    reset();
+    assert(!nx_game_enable(-1) && nx_game_enable(2)==-EINVAL);
+    nx_game_tick(100,true,sendEdge);
+    assert(!opened && !emitted);
+    for (unsigned i=1;i<=2;++i) {
+        reset();fail=i;
+        assert(nx_game_enable(1)==-EIO && !live && !refs);
+        reset();shortMap=i;
+        assert(nx_game_enable(1)==-EIO && !live && !refs);
+    }
+    reset();badProfile=true;
+    assert(nx_game_enable(1)==-ENOTSUP && !opened);
+    reset();asleep=true;
+    assert(nx_game_enable(1)==-EBUSY && !opened);
+    reset();regs[1].words[1]=0;
+    assert(nx_game_enable(1)==-EBUSY && !live);
+    reset();regs[0].words[0]=0x801;
+    assert(nx_game_enable(1)==-EBUSY && !live);
+    reset();
+    assert(!nx_game_enable(1) && !nx_game_enable(1) && live==2 && opened==2);
+    assert(nx_game_enable(-1)==1 && !emitted);
+    uint64_t ms=0;
+    auto hold=[&](unsigned dir,unsigned n,bool allowed=true) {
+        regs[0].words[1]=dir==2;
+        regs[1].words[1]=dir==1;
+        for (unsigned i=0;i<n;++i) nx_game_tick(ms+=10,allowed,sendEdge);
+    };
+    hold(1,100);hold(2,5);hold(1,1);hold(0,2);hold(2,5);
+    assert(!emitted && !pauses && live==2);
+    hold(2,1);assert(emitted==2);
+    hold(2,100);hold(0,4);hold(1,10);hold(1,50);assert(emitted==21);
+    hold(2,4);hold(2,1,false);hold(2,8);assert(emitted==21);
+    asleep=true;hold(1,15);asleep=false;hold(1,10);assert(emitted==21);
+    ms+=100;hold(2,6);ms=10;hold(1,10);assert(emitted==21);
+    hold(0,26);hold(2,6);assert(emitted==21);
+    hold(1,6);assert(emitted==211);
+    regs[1].words[0]=0x43;
+    hold(1,1);
+    assert(!nx_game_enable(-1) && !live && !refs);
+    reset();
+    assert(!nx_game_enable(1));
+    badHid=true;
+    hold(1,10);hold(2,20);hold(1,12);
+    assert(!nx_game_enable(-1) && !live && emitted==2112);
+    badHid=false;
+    reset();assert(!nx_game_enable(1));hold(2,9);
+    assert(!nx_game_enable(0) && !live && !refs);
+    hold(1,40);assert(emitted==2112);
+}
 int main() {
+    gameBinding();
     adcQuery();
     fanQuery();
     accessoryQuery();

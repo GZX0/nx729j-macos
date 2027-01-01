@@ -32,6 +32,8 @@
 #include "NxUsbObserver.h"
 #include "NxTypeC.h"
 #include "NxHostPath.h"
+#include "NxDisplayUsb.h"
+#include "NxDpUsbEvidence.h"
 #include "NxScpq.h"
 #include "NxAcSync.h"
 #include "NxAdc.h"
@@ -2510,6 +2512,11 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
             return qcom_ucsi_connection && qcom_ucsi_connection(generation, status);
         }, [&] {
             return nx_port_live::withDirection(pin,[&]() {
+                if (check && !before.pending &&
+                    nx_display_usb::port(before.alt,before.pan,before.port,began))
+                    return nx_port_live::sampleDisplayMapped(arb,observer.va,ready,
+                        [&]() {return nx_dp_switch::orientation(pin);},
+                        []() {return pBootNs()/1000000;},true);
                 return nx_port_live::sampleInteractive(arb, observer.va, ready);
             });
         }, sheng_dp_is_active && sheng_dp_is_active());
@@ -2530,7 +2537,13 @@ extern "C" int nx_port_status(char *text, unsigned capacity) {
     const int added=snprintf(text+n,room," path=%s gate=%s usb2=%u usb3=%u",
                              result.path,result.reason,unsigned(result.usb2),unsigned(result.usb3));
     if (added<=0 || unsigned(added)>=room) {text[0]=0; return -1;}
-    return n+added;
+    if (!nx_dp_usb::relevant(before.alt) && !nx_dp_usb::relevant(after.alt) &&
+        !nx_dp_usb::withdrawn(after,port)) return n+added;
+    const auto report=nx_dp_usb::inspect(before,port,after,ended);
+    const unsigned left=room-unsigned(added);
+    const int extra=report.format(text+n+added,left,snprintf);
+    if (extra<=0 || unsigned(extra)>=left) {text[0]=0; return -1;}
+    return n+added+extra;
 }
 
 #include "NxBeforeClaim.h"

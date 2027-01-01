@@ -9,6 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+QMP = Path(os.environ.get("NX729J_DWC3", ROOT / "drivers/QcomDwc3/QcomDwc3.cpp")).with_name("QcomQmpUsb3.h")
 CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or shutil.which("zig")
 
 
@@ -22,6 +23,9 @@ class UsbDma(unittest.TestCase):
         stubs = runpy.run_path(str(ROOT / "tests/test_nx729j_usb_port.py"))["START_HEADERS"]
         with tempfile.TemporaryDirectory(dir=ROOT if os.name == "nt" else None) as tmp:
             folder = Path(tmp)
+            if not QMP.exists():
+                (folder / QMP.name).write_text(
+                    "static const struct {unsigned offset,value;} kQmpUsb3Init[165]={};\n")
             for name, code in stubs.items():
                 path = folder / name
                 path.parent.mkdir(exist_ok=True)
@@ -58,10 +62,21 @@ bool check(HostDma &s, void *owner, bool (*held)(void *), bool (*halted)(void *)
                 "#pragma once\n#include <stddef.h>\nint snprintf(char *, size_t, const char *, ...);\n")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Oz", "-fapple-kext",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-ffreestanding", "-DKERNEL=1",
-                            "-I", folder, "-I", ROOT / "package", "-c", ROOT / "package/NxHostStart.cpp",
+                            "-I", folder, "-I", ROOT / "package", "-I", QMP.parent, "-c", ROOT / "package/NxHostStart.cpp",
                             "-o", obj], cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             raw = obj.read_bytes()
             for marker in (b"_nx_host_submit\x00", b"_nx_host_text\x00", b"_nx_host_input\x00",
+                           b"_nx_hid_watch_begin\x00", b"_nx_hid_watch_live\x00", b"_nx_hid_watch_end\x00",
+                           b"_nx_usb_thermals\x00",
+                           b"_nx_host_rearm\x00",
+                           b"_nx_replug_submit\x00", b"_nx_replug_check_submit\x00",
+                           b"_nx_replug_text\x00", b"_nx_hid_replug_arm\x00",
+                           b"_nx_ss_read_submit\x00", b"_nx_ss_cold_read_submit\x00",
+                           b"_nx_ss_cold_submit\x00", b"_nx_ss_cold_check_submit\x00", b"_nx_ss_cold_hid_submit\x00",
+                           b"_nx_ss_input\x00", b"_nx_ss_submit\x00", b"_nx_ss_check_submit\x00",
+                           b"_nx_hid_watch_report\x00", b"_nx_dpair_input\x00", b"_nx_dpair_submit\x00", b"_nx_dpair_check_submit\x00",
+                           b"_nx_screen_hid_submit\x00", b"_nx_screen_check_submit\x00",
+                           b"_nx_screen_hid_input\x00", b"_nx_screen_audit_submit\x00", b"_nx_screen_audit_input\x00",
                            b"_nx_host_audit_submit\x00", b"_nx_host_audit_text\x00", b"_nx_host_audit_input\x00",
                            b"_nx_port_evidence\x00", b"_sm8550_apps_smmu_lock\x00", b"nx_host\x00",
                            b"host=%s gen=%u step=%s"):
@@ -79,7 +94,7 @@ bool check(HostDma &s, void *owner, bool (*held)(void *), bool (*halted)(void *)
             header.write_text('#include "NxHub.h"\n', encoding="utf-8")
             subprocess.run([*compiler, *flags, "-ffreestanding", "-c", header, "-o", "header.o"],
                            cwd=folder, env=env, check=True)
-            for name in ("dma", "stream", "hub"):
+            for name in ("dma", "stream", "hub", "replug"):
                 with self.subTest(name=name):
                     exe = Path(folder) / (name + (".exe" if os.name == "nt" else ""))
                     subprocess.run([*compiler, *flags, ROOT / f"tests/nx729j_usb_{name}.cpp", "-o", exe],

@@ -76,6 +76,8 @@ class Retail(unittest.TestCase):
         with (IMAGES / "vendor_boot.img").open("rb") as boot, (IMAGES / "dtbo.img").open("rb") as table:
             result = wire["check"](boot, table)
         self.assertEqual([result[k] for k in ("base_dtbs", "dtbo_count", "nx729j_index")], [7, 29, 14])
+        self.assertEqual(result["epss"]["cpus"], [3, 4, 1])
+        self.assertFalse(result["epss"]["frequency_sampled"])
         self.assertEqual(result["thermal"], {"banks": [16, 16, 9], "zones": 41,
                          "direct_cpu0": [1, 1], "ddr": [1, 9], "hardware_sampled": False})
         self.assertFalse(result["fan"]["raise_voltage"] or result["runtime_checked"] or result["overlays_applied"])
@@ -206,6 +208,14 @@ class Retail(unittest.TestCase):
                     wire["check_overlay"](self.o)
         finally:
             node.properties[key] = orig
+
+    def test_epss(self):
+        ctrl = self.base.symbol("cpufreq_hw")
+        for key in ("reg", "clocks", "#freq-domain-cells", "interrupts"):
+            self.reject(ctrl, key, props(*ctrl.cells(key)[:-1], 99), base=True)
+        for index in range(8):
+            self.reject(self.base.symbol(f"CPU{index}"), "qcom,freq-domain",
+                        props(*ctrl.cells("phandle"), 3), base=True)
 
     def test_bad_base_references(self):
         for symbol, key in (("usb0", "phandle"), ("eusb2_phy0", "vdd-supply"),
@@ -389,6 +399,8 @@ class Retail(unittest.TestCase):
 
     def test_swapped_external_and_local_fixups(self):
         fix = self.overlay.get("/__fixups__")
+        self.reject(fix, "L3F", fix.properties["L3F"].replace(b"periph-5c3-", b"periph-4c3-"))
+        self.reject(fix, "L9B", fix.properties["L9B"].replace(b"periph-1c9-", b"periph-1ce-"))
         self.reject(fix, "L16B", fix.properties["L16B"].replace(b"periph-1d0-", b"periph-1de-"))
         self.reject(self.base.get("/__symbols__"), "L16B", self.base.get("/__symbols__").properties["L15B"], True)
         self.reject(self.base.symbol("L16B").parent, "qcom,regulator-type", b"pmic4-ldo\0", True)

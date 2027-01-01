@@ -82,6 +82,56 @@ struct Fixture {
     }
 };
 
+void retireDpEdge() {
+    for (unsigned edge=0;edge<=10;++edge) for (unsigned fault=0;fault<8;++fault) {
+        Fixture f;
+        f.data[30]=0x6b;
+        f.get(); f.read(complete|0x900); f.verify(); f.read(ack);
+        auto &v=f.q.view;
+        v.events.basic=v.events.enabled=true;
+        v.events.connectors=1; v.events.capGen=1;
+        v.events.indications=v.events.confirmed=2; v.events.lastGen=1;
+        v.events.lastStatus=0x406b0a44;
+        if (fault==1) ++v.events.indications;
+        if (fault==2) v.events.lastStatus=0x202b0000;
+        if (fault==3) v.events.capGen=0;
+        assert(f.q.start(++f.now));
+        const auto begin=f.sent;
+        unsigned at=0;
+        auto event=[&](){
+            if (at++!=edge) return;
+            f.q.cableChanged(fault==4?UINT32_MAX:42u);
+            if (fault==5) f.q.cableChanged(43);
+            if (fault==6) f.q.cableChanged();
+            assert(!v.drainedPan || !f.q.running());
+        };
+        event();
+        if (f.q.running()) {f.tick(1); event(); f.read(ack); event();}
+        if (f.q.running()) {
+            f.tick(2); event(); f.done(); event(); f.now+=20;
+            f.tick(1); event();
+            if (fault==7) f.data[30]=0x2b;
+            f.read(complete|0x900); event();
+            f.tick(3); event(); f.done(); event(); f.now+=20;
+            f.tick(1); event(); f.read(ack); event();
+        }
+        const bool valid=edge<10 && (!fault || (fault==7 && edge<3));
+        assert(v.drained(42)==valid && bool(v.drainedPan)==valid);
+        assert(!v.drained(0) && !v.drained(43) && !v.drained(UINT32_MAX));
+        assert(v.phase==View::Expired && !v.status && !v.fresh(f.now) &&
+               !v.contract.generation && !v.contract.rdo);
+        assert(f.sent-begin==(edge==0?0u:edge<=2?1u:5u));
+        if (valid) {
+            auto bad=v; bad.trace.cci|=2; assert(!bad.drained(42));
+            bad=v; bad.status=0x406b0000; assert(!bad.drained(42));
+            bad=v; bad.trace.ackRx^=1; assert(!bad.drained(42));
+            bad=v; bad.contract.generation=v.generation; assert(!bad.drained(42));
+            bad=v; bad.phase=View::Ready; assert(!bad.drained(42));
+            assert(f.q.start(++f.now) && !v.drainedPan && !v.status);
+        }
+    }
+}
+
 void rawStatus() {
     for (unsigned v=0x110;v<=0x120;v+=0x10) for (unsigned bc=0;bc<4;++bc) {
         Fixture f(v);
@@ -482,6 +532,7 @@ void nubiaNotices(unsigned version, unsigned size) {
 }
 }
 int main() {
+    retireDpEdge();
     rawStatus();
     crossedAck();
     failureTrace();
