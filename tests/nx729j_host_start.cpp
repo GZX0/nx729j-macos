@@ -339,14 +339,31 @@ extern "C" bool nx_external_signal(void *p) {
         if (deskCase("-xclock") || deskCase("-xowner") || deskCase("-xport") ||
             deskCase("-xid") || deskCase("-xlink")) ownershipLost=inputHub->nwrite;
     }
+    if (dockFixture && deskCase("-swap") && (beats==30 || beats==60)) {
+        auto &children=inputHub->children;
+        if (beats==30) {
+            assert(attachedHid==2 && !detachedHid && scanModel->fetching);
+            memcpy(children.data,data,sizeof children.data);
+            children.unplug(1);
+            children.transaction(children.device[1].slot,0,8);
+            memcpy(data,children.data,sizeof children.data);
+        } else {
+            assert(attachedHid==2 && detachedHid==1 && scanModel->fetching);
+            children.attach(1,nx_usb::xhci::hid::Keyboard,nx_usb::xhci::hid::Full);
+        }
+    }
     if (dockFixture && beats%12==4 && beats<=180) {
-        assert(inputHub->handoff && inputHub->running && attachedHid==2 && !detachedHid);
+        assert(inputHub->handoff && inputHub->running);
         auto &children=inputHub->children;
         memcpy(children.data,data,sizeof children.data);
-        children.report(1,0x81,8,0,0,4+beats/12);
+        if (!deskCase("-swap") || beats<30 || beats>=124) {
+            assert(attachedHid-detachedHid==2);
+            children.report(1,0x81,8,0,0,4+beats/12);
+            ++inputsSent;
+        }
         children.report(2,0x82,3,0,beats/12+1,0xf8);
         memcpy(data,children.data,sizeof children.data);
-        inputsSent+=2;
+        ++inputsSent;
     }
     const auto view=port.view();
     if (view.images && beats>3) assert(deskRead("desk=presenting"));
@@ -372,7 +389,8 @@ extern "C" bool nx_usb_hid_report(uint64_t gen,unsigned port,unsigned proto,cons
 }
 extern "C" void nx_usb_hid_detach(uint64_t gen,unsigned port,unsigned proto) {
     assert(dockFixture && inputHub->running && generation==gen && port==proto);
-    assert(!scanModel->fetching || nx_desktop_portal()->state()==nx_desk::Pinned);
+    assert(!scanModel->fetching || nx_desktop_portal()->state()==nx_desk::Pinned ||
+           (deskCase("-swap") && port==1 && !detachedHid && beats>=30 && beats<60));
     ++detachedHid;
 }
 extern "C" void nx_usb_hid_revoke(uint64_t g) {assert(g==generation); ++revoked;}
@@ -899,8 +917,11 @@ static void duplexProbe(const char *arg,model::Screen &hw) {
         assert(watch && ended && cleanEnd && accepted>=190 && accepted==submitted && proofs>=4);
         assert(deskRead("desk=stopped") && deskRead("detached=1 reason=1"));
         assert(deskRead(splitLanes?"lanes=2 width=1280 height=720":"lanes=4 width=1920 height=1080"));
-        assert(attachedHid==2 && reportedHid>=34 && renewals>10 && watchKeys>=16 && watchMouse>=16);
-        assert(inputsSent==30 && duringDisplay==inputsSent && bus.children.consumed>256);
+        if (deskCase("-swap")) {
+            assert(attachedHid==3 && inputsSent==23 && reportedHid==28 && watchKeys>=9 &&
+                   bus.children.closes==3 && bus.children.assigned==3);
+        } else assert(attachedHid==2 && inputsSent==30 && reportedHid>=34 && watchKeys>=16);
+        assert(renewals>10 && watchMouse>=16 && duringDisplay==inputsSent && bus.children.consumed>256);
         assert(bus.disabled && bus.releases==1 && bus.sets==1 && !bus.devConfig && !hw.fetching);
         assert(!hw.mem && !hw.mapped && !wired && !acquired && hw.release==1);
         assert(reports("host=hub") && reports("step=dp-dock") && reports("halted=1 mbps=480 config=3"));

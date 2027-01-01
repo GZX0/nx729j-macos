@@ -55,6 +55,14 @@ struct Model {
     unsigned torn[6]{},ntorn=0;
     uint32_t enabledOutlets=0,restoredOutlets=0;
     unsigned latchFault=0;
+    unsigned failDisable=0,failDuringStatus=0,flipAfterStatus=0;
+    void transaction(unsigned id,unsigned which=0,unsigned residual=0) {
+        assert(id>1 && id<=5 && which<=1);
+        auto &s=slot[id];auto &p=s.pending[which];
+        assert(p.trb && s.enabled && s.dci[which]>1 && p.bytes>=residual);
+        event(p.trb,id,s.dci[which],4,residual);
+        p={};
+    }
     void secondHub(unsigned at,unsigned count,bool multi=false) {
         assert(at && at<=nports && count && count<=15);
         bridge=at;downPorts=count;downSelected=0;
@@ -151,6 +159,7 @@ struct Model {
             const unsigned dst=map(id),in=inCtx+stride;
             if (type==10) {
                 assert(id>1 && !mem.get(off));
+                if (failDisable==id) { transaction(id);failDisable=0; }
                 if (s.port==bridge && bridge) {
                     for (unsigned j=2;j<=5;++j) assert(!slot[j].enabled || slot[j].port<=8);
                     bridgeSlot=downSelected=0;
@@ -259,7 +268,10 @@ struct Model {
         auto &status=inserted[id],&change=changes[id];
         if (type==0xa3) {
             assert(!req && !feature && len==4);
-            mem.put(out,status|(change<<16));return;
+            mem.put(out,status|(change<<16));
+            if (failDuringStatus) { transaction(failDuringStatus,1);failDuringStatus=0; }
+            if (flipAfterStatus==id) { flipAfterStatus=0;status^=1; }
+            return;
         }
         if (feature==8) {
             assert(type==0x23 && !len && (req==1 || req==3));
@@ -597,6 +609,120 @@ static void staleDevices() {
         f.s.stop();
     }
 }
+// Error order varies by TT, hub polling interval and xHC. Cover both
+// context strides and a full TD residual (no bytes transferred).
+static void interruptedRemoval(unsigned stride) {
+    Setup f(stride,4,249,15);
+    f.hw.attach(1,Keyboard);
+    f.hw.attach(2,Mouse,Full);
+    assert(f.launch() && f.s.count()==2);
+    unsigned now=220;
+    for (unsigned i=0;i<48;++i) {
+        f.hw.report(1,0x81,8,2,0,4);
+        assert(f.s.poll(++now) && f.sink.key[2]==4);
+        const unsigned slot=f.hw.device[1].slot;
+        assert(slot==2 && f.hw.device[2].slot==3);
+        f.hw.unplug(1);
+        if (i&1) f.hw.changes[1]|=2;
+        const auto before=f.hw.interrupts;
+        // Arrive before a new scan, during a regular EP0 scan, or just
+        // before Disable Slot completion with another device still alive.
+        if (i%3==2) f.hw.failDisable=slot;
+        else f.hw.transaction(slot,0,(i&1)?8:0);
+        f.hw.report(2,0x82,3,1,10,11);
+        now+=i%3?120:1;
+        assert(f.s.poll(now) && f.s.count()==1 && !f.hw.failDisable && !f.sink.key[2]);
+        assert(f.sink.closed==i+1 && f.hw.closes==i+1 && f.hw.interrupts==before+1);
+        assert(f.sink.open[2][Mouse] && f.sink.mouse[1]==10 && f.hw.ma==100);
+        assert(!f.hw.mem.get(dcbaa+8*slot) && f.hw.slot[3].enabled);
+        f.hw.attach(1,Keyboard);
+        for (unsigned k=0;k<32;++k) { now+=10;assert(f.s.poll(now)); }
+        assert(f.s.count()==2 && f.hw.ma==200);
+    }
+    assert(f.s.keyboardReports()==48 && f.s.mouseReports()==48 && f.hw.produced>1024);
+    f.s.stop();
+    assert(f.tx.live(Model::generation) && !f.hw.ma && f.hw.closes==50);
+}
+static void interruptedBranch(unsigned stride) {
+    for (unsigned j=0;j<4;++j) {
+        Setup f(stride);
+        f.hw.attach(1,Keyboard);
+        f.hw.secondHub(2,15,true);
+        f.hw.attach(23,Mouse,Full);
+        assert(f.launch());
+        for (unsigned t=230;t<=600;t+=10) assert(f.s.poll(t));
+        assert(f.s.count()==2 && f.hw.device[23].slot==4);
+        f.hw.report(23,0x82,3,3,8,8);
+        assert(f.s.poll(601) && f.sink.mouse[0]==3);
+        f.hw.unplug(j&1?2:23);f.hw.transaction(4,0,2);
+        assert(f.s.poll(j<2?602:750) && !f.sink.mouse[0] && f.s.count()==1);
+        assert(f.hw.closes==1+(j&1) && f.hw.torn[0]==23 && f.hw.ma==((j&1)?100u:200u));
+        f.hw.report(1,0x81,8,0,0,6);
+        assert(f.s.poll(800) && f.sink.key[2]==6);
+        f.s.stop();
+        assert(f.tx.live(Model::generation) && !f.hw.ma);
+    }
+}
+static void interruptedComposite() {
+    for (unsigned i=0;i<5;++i) {
+        Setup f;
+        f.hw.attach(1,3,Full);
+        assert(f.launch() && f.s.count()==2);
+        if (i==0) { f.hw.report(1,0x81,8,2,0,7);f.hw.transaction(2,1); }
+        if (i==1) { f.hw.transaction(2,0);f.hw.report(1,0x82,3,1,10,8); }
+        if (i==2) { f.hw.transaction(2,0);f.hw.transaction(2,1); }
+        if (i>=3) { f.hw.report(1,0x81,8,2,0,7);f.hw.failDuringStatus=2; }
+        if (i<4) f.hw.unplug(1);
+        assert(f.s.poll(221)==(i<4) && !f.s.count());
+        assert(!f.s.keyboardReports() && !f.s.mouseReports() && f.sink.closed==2 && f.sink.reports==2);
+        assert(!f.sink.key[2] && !f.sink.mouse[0] && !f.hw.failDuringStatus);
+        assert(f.tx.live(Model::generation)==(i<4));
+        f.s.stop();
+    }
+}
+static void rejectedLoss() {
+    for (unsigned i=0;i<24;++i) {
+        Setup f;
+        f.hw.attach(1,Keyboard);
+        assert(f.launch() && f.s.count()==1);
+        const auto pending=f.hw.slot[2].pending[0];
+        const auto dci=f.hw.slot[2].dci[0],pos=events+16*(f.hw.produced%256);
+        assert(pending.trb && dci>1);
+        f.hw.unplug(1);
+        auto &b=f.hw.inserted[1],&c=f.hw.changes[1];
+        if (i==0) b=0x303;              // still enabled
+        if (i==1) b=0x101;              // replacement, not an empty socket
+        if (i==2) c=0;
+        if (i==3) b=0;
+        if (i==4) c|=8;
+        if (i==5) b|=4;
+        if (i==6) b|=16;
+        if (i==7) c|=16;
+        if (i==8) f.hw.deviceStatus=0;
+        if (i==9) f.hw.hubStatus=1;
+        if (i==10) f.hw.flipAfterStatus=1;
+        if (i==11) f.hw.fault=Fault::EventHigh;
+        if (i==12) f.hw.fault=Fault::EventData;
+        if (i==13) f.hw.fault=Fault::OldInterrupt;
+        if (i==14) f.hw.fault=Fault::EventSlot;
+        if (i==15) f.hw.fault=Fault::EventEndpoint;
+        if (i==16) f.hw.fault=Fault::Stall;
+        if (i==17) f.hw.fault=Fault::PortOverCurrent;
+        f.hw.event(pending.trb,2,i==18?1:i==19?0:dci,i==20?3:4,i==21?9:0);
+        if (i==22) f.hw.mem.put(pos+12,f.hw.mem.get(pos+12)|0x200000);
+        if (i==23) f.hw.event(pending.trb,2,dci,4);
+        assert(!f.s.poll(221) && !f.s.count() && !f.s.running() && !f.s.keyboardReports());
+        assert(f.s.failure()!=Failure::None && f.sink.closed==1 && !f.tx.live(Model::generation));
+        assert(f.hw.mem.get(dcbaa+16)==iova(Model::map(2)));
+    }
+    // A shutdown with no prior removal must not consume transaction errors
+    // as successful releases, even if the controller completed Disable Slot.
+    Setup f;
+    f.hw.attach(1,Keyboard);
+    assert(f.launch());
+    f.hw.failDisable=2;f.s.stop();
+    assert(!f.tx.live(Model::generation) && !f.hw.failDisable && f.hw.mem.get(dcbaa+16));
+}
 static void earlyFaults() {
     const Fault faults[]={Fault::OldCommand,Fault::EventSlot,Fault::EventHigh,
                           Fault::Silent,Fault::Revoked,Fault::PortOverCurrent,Fault::Detached};
@@ -783,6 +909,8 @@ static void reportBoundaries() {
     }
 }
 int main() {
+    interruptedRemoval(32);interruptedRemoval(64);interruptedBranch(32);interruptedBranch(64);
+    interruptedComposite();rejectedLoss();
     subordinate(32,1,false);subordinate(64,7,true);subordinate(64,15,false);badHubs();
     transfers(64);transfers(32);receiver();crossing();powerGuards();staleDevices();earlyFaults();lateFaults();
     mixedReceiver(32);mixedReceiver(64);invalidReceiver();reportBoundaries();outlets();

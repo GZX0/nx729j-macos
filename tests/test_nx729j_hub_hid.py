@@ -34,7 +34,8 @@ struct Transport {
     bool translator(unsigned,const nx_usb::xhci::HubDetails &);
     bool configure(unsigned,const Endpoint *,unsigned,unsigned);
     int interrupt(unsigned,const Endpoint &,uint8_t *,unsigned);
-    void close(unsigned);
+    bool quarantined(unsigned);
+    void close(unsigned,bool);
 };
 using Connection=nx_usb::xhci::hid::Session<Transport,nx_usb_hid::Sink>;
 static_assert(sizeof(Connection)<=2560,"session storage");

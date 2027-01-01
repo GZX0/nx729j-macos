@@ -105,6 +105,7 @@ class HostStart(unittest.TestCase):
                          "aux-desk-park-pair","aux-desk-park-event","aux-desk-park-contract",
                          "aux-desk-park-other","aux-desk-park-gate","aux-desk-park-loss",
                          "aux-desk-dock-utmi","aux-desk-dock-utmi-xo-split-reverse-small",
+                         "aux-desk-dock-utmi-swap","aux-desk-dock-utmi-swap-xo-split-reverse-small",
                          "aux-desk-dock-utmi-warm-mixed","aux-desk-dock-utmi-irq",
                          "aux-desk-dock-deny","aux-desk-dock-warm-deny","aux-desk-dock-utmi-xo-live-deny",
                          "aux-desk-dock-utmi-change","aux-desk-dock-utmi-lease","aux-desk-dock-utmi-stale",

@@ -137,7 +137,8 @@ struct Bus {
         d.ep=0;
         return d.size;
     }
-    void close(unsigned slot) {
+    bool quarantined(unsigned) { return false; }
+    void close(unsigned slot,bool) {
         assert(opened && child[slot-1].slot==slot);
         child[slot-1].slot=0;
         --opened;++closures;

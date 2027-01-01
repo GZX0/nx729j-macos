@@ -26,6 +26,7 @@ class Transport {
         unsigned port=0,speed=0,n=0,ma=0;
         Cursor ep0{};
         Pipe pipes[2]{};
+        bool fault=false;
     };
     struct Event {
         unsigned ptr=0, residual=0, kind=0, id=0, slot=0, code=0;
@@ -111,7 +112,8 @@ class Transport {
         uint32_t a=mem.get(pos),b=mem.get(pos+4),c=mem.get(pos+8),d=mem.get(pos+12);
         e={a,c&0xffffff,(d>>10)&63,(d>>16)&31,d>>24,c>>24};
         lastCode=e.code;
-        if ((d&1)!=phase || b || (d&4) || (e.kind!=32 && e.kind!=33 && e.kind!=34)) {
+        if ((d&1)!=phase || b || (d&4) || (e.code==4 && (d&0x00e003fe)) ||
+            (e.kind!=32 && e.kind!=33 && e.kind!=34)) {
             fail(); return -1;
         }
         if (++dequeue==ringSize) { dequeue=0;phase^=1; }
@@ -130,12 +132,21 @@ class Transport {
                     read(caps.port(id),v) && !(v&0x100008)) || fail();
         }
         Child *ch=find(e.slot);
-        if (!ch || e.kind!=32 || (e.code!=1 && e.code!=13)) return fail();
+        if (!ch || e.kind!=32 || (e.code!=1 && e.code!=13 && e.code!=4)) return fail();
         for (unsigned j=0;j<ch->n;++j) {
             auto &p=ch->pipes[j];
             if (e.id!=dci(p.ep)) continue;
-            if (!p.waiting || p.completed || iova(p.ptr)!=e.ptr || e.residual>=p.ep.packet ||
-                ((e.code==1)!=(e.residual==0))) return fail();
+            if (!p.waiting || p.completed || iova(p.ptr)!=e.ptr || e.residual>p.ep.packet)
+                return fail();
+            if (e.code==4) {
+                // xHCI USB Transaction Error. The hub class worker must prove
+                // an actual disconnect. Never reset or retry this endpoint.
+                if (directSpeed || releasing || !ch->port || e.slot==forkSlot || !p.protocol)
+                    return fail();
+                ch->fault=true;
+                for (auto &q:ch->pipes) { q.completed=false; q.bytes=0; }
+            } else if (e.residual==p.ep.packet || ((e.code==1)!=(e.residual==0))) return fail();
+            if (ch->fault) { p.waiting=false; return true; }
             p.bytes=p.ep.packet-e.residual;
             p.waiting=false; p.completed=true;
             return true;
@@ -232,6 +243,10 @@ public:
     Transport &operator=(const Transport &)=delete;
     unsigned completion() const {return lastCode;}
     unsigned portStatus() const {return lastPort;}
+    bool quarantined(unsigned slot) {
+        const auto *d=find(slot);
+        return !d || d->fault;
+    }
     bool begin(uint64_t generation,unsigned hubSlot,unsigned rootPort,unsigned ttBits,
                unsigned firstCommand,unsigned firstEvent,unsigned firstControl,unsigned numPorts) {
         if (invalid || epoch || !mem.p || !generation || (perPort!=100 && perPort!=500) ||
@@ -378,6 +393,7 @@ public:
         for(unsigned j=0;j<d->n;++j) {
             Pipe &p=d->pipes[j];
             if (!same(p.ep,ep)) continue;
+            if (d->fault) return lostTransfer;
             if (p.waiting) return 0;
             const unsigned addr=Contexts::input(directSpeed?2:slot,j);
             unsigned got=0;
@@ -394,11 +410,11 @@ public:
         }
         fail(); return -1;
     }
-    void close(unsigned slot) {
+    void close(unsigned slot,bool removed) {
         auto *d=find(slot);
-        if (directSpeed || !d || !healthy()) {fail();return;}
+        if (directSpeed || !d || !healthy() || (d->fault && !removed)) {fail();return;}
         if (slot==forkSlot) for (const auto &child:devices) if (child.port>15) {fail();return;}
-        if (!command(10,slot)) {fail();return;}
+        if (!command(10,slot) || (d->fault && !removed)) {fail();return;}
         bus.fence();
         mem.put(dcbaa+8*slot,0);mem.put(dcbaa+8*slot+4,0);
         if (slot==forkSlot) {

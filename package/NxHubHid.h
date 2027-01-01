@@ -105,6 +105,9 @@ struct Device {
 };
 
 enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Input, Unsupported };
+// Only the transport can identify an exact outstanding interrupt IN TD.
+// A USB Transaction Error is not itself proof that the plug was removed.
+constexpr int lostTransfer=-2;
 
 // One serialized worker. Its owner keeps the controller and hub configured
 // and independently verifies VBUS, protection, load and the current insertion.
@@ -115,8 +118,9 @@ enum class Failure { None, Lease, Clock, Hub, Power, Reset, Transfer, Slot, Inpu
 // branch() parks a hub endpoint, translator() installs the checked TT.
 // configure() reserves the declared load and interrupt endpoints before
 // SET_CONFIGURATION. interrupt() never blocks: pending=0, failure<0, else
-// returns a completed report length. close() must retire pending transfers and
-// release the budget, even after revocation; never reuse unconfirmed DMA.
+// returns a completed report length. A quarantined slot may only be retired
+// after the parent hub independently confirms the removal. No retries or
+// reuse of DMA before Disable Slot completion, even after revocation.
 // No phone VBUS or role changes. Only an explicit switched-hub grant
 // permits class PORT_POWER on a self-powered, per-port protected hub.
 template<class Transport,class Sink>
@@ -210,7 +214,7 @@ class Session {
         return bits&0x200 ? Low : bits&0x400 ? High : Full;
     }
     static bool usable(unsigned bits) { return (bits&0x117)==0x103; }
-    void discard(unsigned id) {
+    void discard(unsigned id,bool removed=false) {
         Port &p=ports[id-1];
         uint8_t up[8]{};
         for (unsigned j=0;j<p.attached;++j) {
@@ -219,20 +223,20 @@ class Session {
             sink.detach(epoch,id,proto);
             --total;
         }
-        if (p.slot && !direct) { bus.close(p.slot); --children; }
+        if (p.slot && !direct) { bus.close(p.slot,removed); --children; }
         if (p.node) *p.node={};
         p={};
         if (resetting==id) resetting=0;
     }
-    void retire(unsigned id) {
+    void retire(unsigned id,bool removed=false) {
         if (id==fork.upstream) {
             // Lost upstream identity. Never send CLEAR_FEATURE to a
             // replacement hub or reapply an old grant after reconnection.
             if (raised&0xfffe0000u) fail(Failure::Power);
-            for (unsigned j=1;j<=fork.hub.ports;++j) discard(tier+j);
+            for (unsigned j=1;j<=fork.hub.ports;++j) discard(tier+j,removed);
             fork={}; secondarySwitch={};
         }
-        discard(id);
+        discard(id,removed);
     }
     bool feature(unsigned id,unsigned req,unsigned value) {
         return tx(through(id),0x23,req,value,socket(id));
@@ -244,6 +248,35 @@ class Session {
     }
     bool stableHub(unsigned base) {
         return (!base || bridgeHeld()) && boundary(base+1) && health(base+1);
+    }
+    // A downstream unplug can complete an interrupt with CC=4 before the
+    // regular 100 ms scan, during GET_STATUS, or even during Disable Slot.
+    // Qualify the route while it still belongs to the old child. Never infer
+    // removal from an error, a disabled but attached socket or loss of power.
+    bool withdraw(unsigned id,unsigned bits,unsigned change,bool required=false) {
+        const auto state=ports[id-1].state;
+        const bool gone=(state==State::Online || state==State::Hub) &&
+            bits==0x100 && (change==1 || change==3);
+        if (gone) {
+            unsigned b,c;
+            if (!stableHub(0) || (id>tier && !stableHub(tier)) ||
+                !status(id,b,c) || b!=bits || c!=change || (id>tier && !bridgeHeld()))
+                return fail(Failure::Hub);
+        } else if (required) return fail(Failure::Transfer);
+        retire(id,gone);
+        return error==Failure::None && live();
+    }
+    bool lost(unsigned id) {
+        if (direct || closing) return fail(Failure::Transfer);
+        unsigned bits,change;
+        if (id>tier) {
+            // Check the route first. A removed branch can no longer answer
+            // a control transfer. Release all its descendants, child first.
+            if (!fork.slot || !status(fork.upstream,bits,change)) return fail(Failure::Hub);
+            if (change || !usable(bits) || speed(bits)!=High)
+                return withdraw(fork.upstream,bits,change,true);
+        }
+        return status(id,bits,change) && withdraw(id,bits,change,true);
     }
     // No silent request for power. The grant applies to this insertion
     // only. Neither an always-on hub nor a gang switch qualifies. Check
@@ -418,7 +451,7 @@ class Session {
         unsigned bits,change;
         if (!status(id,bits,change)) return false;
         if (change&1 || !(bits&1)) {
-            retire(id);
+            if (!withdraw(id,bits,change)) return false;
             if ((change&1) && !feature(id,1,16)) return false;
             if ((change&2) && !feature(id,1,17)) return false;
             if ((change&16) && !feature(id,1,20)) return false;
@@ -473,6 +506,7 @@ class Session {
             if (!live()) return false;
             int n=bus.interrupt(p.slot,ep,data,sizeof data);
             if (!live()) return false;
+            if (n==lostTransfer) return lost(id);
             if (!n) continue;
             unsigned size=ep.protocol==Keyboard?8u:3u;
             if (n<0 || unsigned(n)<size || unsigned(n)>ep.packet || (ep.protocol==Keyboard && n!=8))
@@ -482,9 +516,12 @@ class Session {
             if (!direct) {
                 unsigned bits,change;
                 if (!status(id,bits,change)) return false;
-                if ((change&1) || !(bits&1)) { retire(id); return true; }
+                if ((change&1) || !(bits&1)) return withdraw(id,bits,change);
                 if (change || !usable(bits) || speed(bits)!=p.speed) return fail(Failure::Hub);
                 if (id>tier && !bridgeHeld()) return false;
+                // EP0 waits can also drain a failed transfer for the other
+                // endpoint of a composite receiver. Do not forward this TD.
+                if (bus.quarantined(p.slot)) return lost(id);
             }
             bool rollover=false;
             if (ep.protocol==Keyboard) {
