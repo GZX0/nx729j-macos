@@ -1155,15 +1155,16 @@ public:
             if (!systemInput && !probe.onDesktop(service)) return Stopped;
         }
         if (systemInput) {
-            if (!hidTrial || sourcePort || super || outlets || resuming ||
+            if (!hidTrial || sourcePort || super || (outlets && auxOnly) || resuming ||
                 (auxOnly && (!duplex || !auxDrive || !desktop || !client))) return Stopped;
             auto *native=nx_native_open(gen);
-            if (!native || !(duplex ? probe.onNativeDesktop(*native,service) : probe.onNative(*native))) {
+            if (!native || !(duplex ? probe.onNativeDesktop(*native,service) :
+                outlets ? probe.onNativeOutlets(*native) : probe.onNative(*native))) {
                 if (native) nx_native_end(gen);
                 return Stopped;
             }
         }
-        if (outlets) probe.externalOutlets();
+        if (outlets && !systemInput) probe.externalOutlets();
         hostSince=nowMs();
         const auto r=marker ? probe.readMarker() :
             super && hidTrial ? probe.runCompanionHid(*this,heartbeat) :
@@ -1601,10 +1602,12 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     // Native HC uses only measured sink paths. Mode 38 also requires
     // both display proofs from mode 13 and a live independent UTMI.
     // It does not grant port switching, a source path or SS lane access.
-    const bool system=display>=35 && display<=38;
+    // Modes 39..41 explicitly grant individual, protected downstream
+    // outlets to native USB2. Never inherit that option on desktop or SS.
+    const bool system=display>=35 && display<=41;
     if (system) {
         if (audit || !hid || gen<3 || gen>=0x80000000u) return -EINVAL;
-        display=display==38 ? 14 : display-35;
+        display=display==38 ? 14 : display>=39 ? 16+(display-39) : display-35;
     }
     const bool marker=display==33 || display==34;
     if (marker && (audit || hid || gen<4 || gen>=0x80000000u)) return -EINVAL;
@@ -1749,17 +1752,19 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
 }
 
 extern "C" int nx_hid_submit(unsigned gen) { return nxHostQueue(gen,false,true); }
-extern "C" int nx_native_submit(unsigned gen) {
+static inline __attribute__((always_inline)) int nxNativeQueue(unsigned gen,bool sockets) {
     using namespace nx_usb::powered;
     if (gen<3 || gen>=0x80000000u || !nx_online::allowed()) return -EINVAL;
     if (!take()) return -EBUSY;
     const bool plain=auditPassed && !auditHistory.display;
     const bool candidate=auditHistory.generation==gen-1 && !auditHistory.otg &&
         (plain || auditHistory.checked || auditHistory.dedicated);
-    const unsigned mode=auditHistory.dedicated ? 37u : auditHistory.checked ? 36u : 35u;
+    const unsigned mode=(sockets ? 39u : 35u)+(auditHistory.dedicated ? 2u : auditHistory.checked ? 1u : 0u);
     drop();
     return candidate ? nxHostQueue(gen,false,true,mode):-EAGAIN;
 }
+extern "C" int nx_native_submit(unsigned gen) {return nxNativeQueue(gen,false);}
+extern "C" int nx_native_outlet_submit(unsigned gen) {return nxNativeQueue(gen,true);}
 extern "C" int nx_hid_outlet_submit(unsigned gen) {
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;

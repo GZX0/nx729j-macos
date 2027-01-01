@@ -61,6 +61,8 @@ fake_sysctl() {
             esac ;;
     esac
     case "$*" in
+        "-n kern.nxnative_outlets") [ "$fault" != outlet_missing ] || return 1; echo 0 ;;
+        "-w kern.nxnative_outlets=10") echo powered-native >> calls; : > started ;;
         "-n kern.nxnative_start") [ "$fault" != unavailable ] || return 1; echo 0 ;;
         "-n kern.nxnative")
             if [ ! -f started ]; then echo "native=idle gen=0 phase=0 err=0 port=0"
@@ -379,7 +381,7 @@ echo "pd_cache=ready gen=$gen rdo=$rdo bc=2"
 
 @unittest.skipUnless(SH, "requires POSIX sh")
 class DisplayHid(unittest.TestCase):
-    def simulate(self, fault, want, trace, *, arg="test-pin-c", user="0", mode="0:600"):
+    def simulate(self, fault, want, trace, *, arg="test-pin-c", user="0", mode="0:600", power=False):
         source = SCRIPT
         for name in ("uname","id","stat","sleep","sysctl"):
             prefix = "/usr/sbin/" if name=="sysctl" else "/bin/" if name=="sleep" else "/usr/bin/"
@@ -395,7 +397,7 @@ class DisplayHid(unittest.TestCase):
             (kit/"nx729j-display-window.sh").write_bytes(WINDOW.encode("ascii"))
             (kit/"mode").write_bytes((fault+"\n").encode())
             (kit/"calls").write_bytes(b"")
-            p=subprocess.run([SH, NAME, arg], text=True, capture_output=True, cwd=kit,
+            p=subprocess.run([SH, NAME, arg]+(["--enable-port-power"] if power else []), text=True, capture_output=True, cwd=kit,
                              env=dict(os.environ, fault=fault, mode=mode, user=user, arg=arg),timeout=50)
             self.assertEqual((p.returncode,(kit/"calls").read_text().split()), (want,trace.split()),
                              f"{fault} {p.stderr} {p.stdout}")
@@ -593,6 +595,10 @@ class DisplayHid(unittest.TestCase):
                                 ("native-usb2","pair-check","ok")):
             pre=f"measure {check} measure"
             self.simulate(valid,0,pre+" arm native",arg=arg)
+            self.simulate(valid,0,pre+" arm powered-native",arg=arg,power=True)
+        self.simulate("outlet_missing",1,"measure preflight measure",arg="native-pin-c",power=True)
+        for bad in ("start-dock","start-native-dock","start-native-dock-pin-d","test-pin-c","keep-usb2"):
+            self.simulate("ok",2,"",arg=bad,power=True)
         for fault in ("native_stale","native_mixed","native_no_hid"):
             self.simulate(fault,1,"measure preflight measure arm native cancel",arg="native-pin-c")
         self.simulate("unavailable",1,"measure preflight measure",arg="native-pin-c")

@@ -109,12 +109,13 @@ struct Host {
     nxn::Engine<Transport<Model>,PortalTest> pump;
     uint64_t now=30;
     static constexpr uint32_t identity=0x112218d1;
-    Host(unsigned stride=64):f(stride,7,239,248),pump(f.tx,io,state) {
+    const bool grant;
+    Host(unsigned stride=64,bool power=false):f(stride,7,239,248,power),pump(f.tx,io,state),grant(power) {
         f.hw.nativeMode();
         assert(f.start());
     }
     bool start(uint32_t id=identity) {
-        return pump.begin(Model::generation,1,id,config(),hub(f.hw.nports));
+        return pump.begin(Model::generation,1,id,config(),hub(f.hw.nports),grant);
     }
     void tick(unsigned plus=4) {now+=plus;assert(pump.poll(now));}
     nxn::Work post(unsigned cookie,nxn::SetupPacket setup,unsigned ep=0,unsigned capacity=0) {
@@ -145,8 +146,14 @@ struct Host {
         assert(initial.bytes==4 && initial.data[0]==1 && initial.data[1]==1 && initial.data[2]==1);
         ctrl(via,{0x23,1,16,number,0});
         auto a=post(via,{0x23,3,4,number,0});
-        tick(80);nxn::Reply b{};assert(!io.pop(a,b));
-        tick(24);get(a);
+        // The first connection sample can predate SET_FEATURE's
+        // completion when a switched outlet is still settling.
+        const auto key=nested?id+8:id;
+        const bool settled=now-state.ports[key].since>=100;
+        nxn::Reply b{};
+        if (!settled) {tick(80);assert(!io.pop(a,b));tick(24);}
+        else tick(4);
+        get(a);
         auto q=post(via,{0xa3,0,0,number,4});
         tick(4); assert(!io.pop(q,b) && state.phase==nxn::State::Recover);
         tick(9); assert(!io.pop(q,b) && state.phase==nxn::State::Recover);
@@ -183,6 +190,7 @@ struct Host {
     }
 };
 #include "nx729j_native_branch.h"
+#include "nx729j_native_outlets.h"
 #include "nx729j_native_receiver.h"
 #include "nx729j_native_lights.h"
 static void appleEnumeration(unsigned stride) {
@@ -376,7 +384,7 @@ static void framing() {
     }
 }
 int main() {
-    mailboxTests();framing();branchTests();receivers();indicators();
+    mailboxTests();framing();branchTests();receivers();indicators();outletTests();
     appleEnumeration(32);appleEnumeration(64);abandoned();blocked();
     physical(64); physical(32); statusErrors();
     return 0;

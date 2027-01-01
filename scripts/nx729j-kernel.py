@@ -41,6 +41,7 @@ def stage(ctx, kernel, payload):
             b'nxscroll\0', b'nxscroll_diag\0', b'_nx_scroll_mode\0', b'_nx_scroll_counters\0',
             b'nxhid_diag\0', b'_nx_hid_diag_text\0',
             b'nxhid_outlets\0', b'_nx_hid_outlet_submit\0',
+            b'nxnative_outlets\0', b'_nx_native_outlet_submit\0',
             b'nxnative\0', b'nxnative_start\0', b'_nx_native_submit\0', b'_nx_native_text\0',
             b'_nx_native_open\0', b'_nx_native_end\0', b'_nx_native_watch_ready\0',
             b'__ZTV18NxNativeController\0', b'__ZTV12NxNativePort\0', b'nx729j-physical-usb2\0',

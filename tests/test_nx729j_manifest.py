@@ -31,7 +31,7 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxQupStart.cpp", "NxQupClock.h", "NxQupCheck.h", "NxQupDevices.h", "NxAccessoryBus.h", "NxTriggerRail.h", "NxTriggerSupply.h",
                          "NxAdspRequests.h", "NxHardwareControls.h", "NxEpss.h", "NxWcd.h", "NxBtCommand.c",
                          "NxAdc.h", "NxAcSync.h", "NxBcl.h", "NxAdcBridge.inc", "NxSocInfo.h", "NxPowerSensors.h", "NxDomainCheck.h"} <= sources)
-        self.assertTrue({"NxNativeReport.h", "NxNativePipe.h", "NxNativeHost.h", "NxHidNative.inc",
+        self.assertTrue({"NxNativeReport.h", "NxNativePipe.h", "NxNativeHost.h", "NxHidNative.inc", "NxNativeOutlets.inc",
                          "NxNativeController.cpp", "NxNativeBinding.h"} <= sources)
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxXhciReplug.h", "NxMediaCheck.h", "NxBulkOnly.h", "NxSuperRead.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxHostReplug.inc", "NxPipe.h",
@@ -51,7 +51,7 @@ class Manifest(unittest.TestCase):
                        "_nx_hid_watch_begin", "_nx_hid_watch_live", "_nx_hid_watch_end", "_nx_hid_watch_report",
                        "_nx_usb_thermals",
                        "nxhost_rearm", "_nx_host_rearm",
-                       "nxnative", "nxnative_start", "_nx_native_submit", "_nx_native_text",
+                       "nxnative_outlets", "_nx_native_outlet_submit", "nxnative", "nxnative_start", "_nx_native_submit", "_nx_native_text",
                        "_nx_native_open", "_nx_native_end", "_nx_native_watch_ready",
                        "__ZTV18NxNativeController", "__ZTV12NxNativePort", "nx729j-physical-usb2",
                        "nxreplug", "nxreplug_check", "nxreplug_start", "_nx_replug_submit",

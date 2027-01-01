@@ -13,8 +13,8 @@
   USB 2 主 Hub 下有四个设备槽。第二层 Hub 占用其中一个，可混接第一层和第二层
   的键鼠，每个设备可提供一到两个 boot HID 输入接口。复位在下游端口防抖后进行。
 - [设备状态机](../package/NxNativeHost.h) 在配置前复核身份、供电、TT 与路由。
-  隔离不支持的设备。禁止存储、任意控制写、外部供电切换和直接透传 DMA。
-  不给原先关着的 Hub 下游口送电。系统路径不向专用 HID 通路重复发送输入。
+  隔离不支持的设备。禁止存储、任意控制写、手机供电角色切换和直接透传 DMA。
+  默认保持原先关闭的 Hub 下游口断电。系统路径不向专用 HID 通路重复发送输入。
 - [适配器](../package/NxNativeController.cpp) 只在真实根设备核验成功后异步装载
   IOUSBHostFamily，核对类大小，再附加 NxNativeController 和 NxNativePort。
   编译时按 macOS 27.3 的 ABI 分别检查 385 和 343 个虚函数槽位。与相机共用
@@ -78,6 +78,11 @@
 或单次 4.75–5.25 V 读数替代两轮合格的输入电压。脚本完成审计后先绑定
 `kern.nxhid_keep`，再请求同代 `kern.nxnative_start`。这些命令只申请独立
 USB 2 主机。不会启动 DP 画面、USB 3、OTG 供电、PD 协商或外部端口开关。
+
+若已确认是独立供电的逐口开关型 Hub，且确实需要系统启用插口，可在上表所选
+命令后显式追加 `--enable-port-power`。这会改用 `kern.nxnative_outlets`，
+只处理系统发起的、满足条件的 PORT_POWER 请求。先看[适用范围与退出检查](nx729j-usb2-outlets.md)。
+首次验证需有人在场。外接桌面、USB 3、手机给 Hub 供电时都不能使用这个选项。
 
 ## 判定和停机
 

@@ -153,6 +153,8 @@ fake_sysctl() {
             fi ;;
         '-w kern.nxhid_keep=0') [ "$stage" = 3 ] && [ -f armed ] || exit 89; stage=4 ;;
         '-n kern.nxnative_start') echo 0 ;;
+        '-n kern.nxnative_outlets') echo 0 ;;
+        '-w kern.nxnative_outlets=16') [ "$stage" = 2 ] || exit 89; stage=3 ;;
         '-n kern.nxnative')
             if [ "$stage" = 3 ]; then echo "native=running gen=16 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=5 pending=2 requests=20 completed=18 aborted=0 denied=0 route_err=0 route=00000000 speed=0 unsupported=2 setup=8006 ports=${native_ports-4} addressed=2 isolated=0 selected=2 input=1 lost=0 controls=12 bitmap=1 blocked=2 stale=0 keys=0 mouse=2"
             else echo "native=idle gen=0 phase=0 err=0 port=0"; fi ;;
@@ -172,7 +174,8 @@ fake_sysctl() {
 @unittest.skipUnless(SH,"requires POSIX sh")
 class HidTool(unittest.TestCase):
     def check(self,n,rc=1,args=("test-otg",),sample=None,helper_exit=0,missing=False,dp=False,chain=False,**opts):
-        pd=args in (("native-hub",),("test-hub",),("keep-hub",),("keep-hub-ports",))
+        physical=args in (("native-hub",),("native-hub","--enable-port-power"))
+        pd=physical or args in (("test-hub",),("keep-hub",),("keep-hub-ports",))
         helper,action=("nx729j-host.sh","sample-input") if pd else ("nx729j-otg.sh","source-sense")
         env=dict(keys=KEYS,platform="Darwin",uid="0",dir_mode="0:755",test_mode="0:0644",helper_mode="0:600",
                  gate="0",host=IDLE,audit=OTG,pan=PAN,event=EVENT,bat=BAT,port=PORT,input=INPUT,cc=CC,
@@ -229,10 +232,10 @@ exit {helper_exit}
         self.assertNotIn("unexpected",p.stderr)
         expect=[CC_READ,action,CC_READ,TRIAL][:n]
         if n==4 and args==("keep-hub-ports",): expect[3]="-w kern.nxhid_outlets=16"
-        if n==4 and args==("native-hub",): expect[3]="-w kern.nxnative_start=16"
-        if n==4 and args in (("native-hub",),("keep-hub",),("keep-otg",),("keep-hub-ports",)): expect.insert(3,"-w kern.nxhid_keep=16")
+        if n==4 and physical: expect[3]="-w kern.nxnative_start=16" if len(args)==1 else "-w kern.nxnative_outlets=16"
+        if n==4 and (physical or args in (("keep-hub",),("keep-otg",),("keep-hub-ports",))): expect.insert(3,"-w kern.nxhid_keep=16")
         if chain:expect[2:2]=["-w kern.nxucsi_start=1","-w kern.nxusbinput_query=1"]
-        if n==4 and args==("native-hub",) and rc==1: expect.append("-w kern.nxhid_keep=0")
+        if n==4 and physical and rc==1: expect.append("-w kern.nxhid_keep=0")
         calls=[s for s in p.stderr.splitlines() if s.startswith("-w ") or s in ("source-sense","sample-input")]
         self.assertEqual((p.returncode,calls),(rc,expect),p.stderr)
         if n<4:self.assertEqual(p.stdout,"")
@@ -246,6 +249,11 @@ exit {helper_exit}
         self.check(4,1,args=("native-hub",),native_ports="31")
         self.check(0,2,args=("native-otg",))
         self.check(0,2,args=("native-hub-ports",))
+        self.check(4,0,args=("native-hub","--enable-port-power"))
+        self.check(4,1,args=("native-hub","--enable-port-power"),native_ports="31")
+        self.check(0,2,args=("keep-otg","--enable-port-power"))
+        self.check(0,2,args=("native-hub","--enable"))
+        self.check(0,2,args=("native-hub","--enable-port-power","--enable-port-power"))
 
     def test_short_usb2_trial(self):
         self.check(0,2,args=("keep-otg-ports",))

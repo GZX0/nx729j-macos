@@ -437,8 +437,8 @@ SYSCTL_PROC(_kern, OID_AUTO, nxreplug, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOC
             nx_connector_snapshot, "A", d_nx_replug_result);
 // Native IOUSBHostFamily and the private HID sink are mutually exclusive.
 // A new generation must be armed first. Status has no live hardware path.
-static int nx_native_action SYSCTL_HANDLER_ARGS {
-#pragma unused(arg1, arg2)
+static inline __attribute__((always_inline)) int nx_native_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
   int value=0;
   const int auth=unixnu_require_root(req);
   if (auth) return auth;
@@ -446,10 +446,23 @@ static int nx_native_action SYSCTL_HANDLER_ARGS {
   const int err=sysctl_handle_int(oidp,&value,0,req);
   if (err || !req->newptr) return err;
   if (value<3) return EINVAL;
-  if (!nx_native_submit || !nx_native_text || !nx_hid_watch_submit ||
-      !nx_hid_watch_text || !nx_host_text) return ENOTSUP;
+  if (!nx_native_text || !nx_hid_watch_submit || !nx_hid_watch_text || !nx_host_text) return ENOTSUP;
+  if (arg2) {
+    if (!nx_native_outlet_submit || !nx_hid_diag_text) return ENOTSUP;
+    const int rc=nx_native_outlet_submit((unsigned)value);
+    return rc<0?-rc:rc;
+  }
+  if (!nx_native_submit) return ENOTSUP;
   const int rc=nx_native_submit((unsigned)value);
   return rc<0?-rc:rc;
+}
+static int nx_native_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_native_request(oidp,arg1,0,req);
+}
+static int nx_native_outlet_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_native_request(oidp,arg1,1,req);
 }
 static int nx_native_read SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -465,6 +478,9 @@ static const char d_nx_native_start[] BDE_DC="NX729J physical USB2 hub and HID o
 static const char d_nx_native[] BDE_DC="NX729J cached host family requests without HID payloads";
 SYSCTL_PROC(_kern, OID_AUTO, nxnative_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_native_action, "I", d_nx_native_start);
+static const char d_nx_native_outlets[] BDE_DC="NX729J native USB2 HID with explicit protected external port power";
+SYSCTL_PROC(_kern, OID_AUTO, nxnative_outlets, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_native_outlet_action, "I", d_nx_native_outlets);
 SYSCTL_PROC(_kern, OID_AUTO, nxnative, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_native_read, "A", d_nx_native);
 static int nx_hid_outlet_action SYSCTL_HANDLER_ARGS {

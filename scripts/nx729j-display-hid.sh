@@ -25,7 +25,14 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|native-pin-c|native-pin-d|native-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|start-native-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|native-pin-c [--enable-port-power]|native-pin-d [--enable-port-power]|native-usb2 [--enable-port-power]|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|start-native-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
+native_start=nxnative_start
+if [ "$#" = 2 ] && [ "$2" = --enable-port-power ]; then
+    case "$1" in
+        native-pin-c|native-pin-d|native-usb2) native_start=nxnative_outlets; set -- "$1" ;;
+        *) usage ;;
+    esac
+fi
 [ "$#" = 1 ] || usage
 native=0
 case "$1" in
@@ -635,7 +642,10 @@ set -- $second
     stop 'Preflight no longer covers this generation.'
 if [ "$native" = 1 ]; then
     native_available || stop 'Physical host controller unavailable or already used.'
-    start=nxnative_start
+    start=$native_start
+    if [ "$start" = nxnative_outlets ]; then
+        [ "$(read_one kern.nxnative_outlets)" = 0 ] || stop 'Native port power unavailable.'
+    fi
 elif [ "$outlets" = 1 ]; then
     [ "$(read_one kern.nxhid_outlets)" = 0 ] || stop 'External outlet control unavailable.'
     start=nxhid_outlets

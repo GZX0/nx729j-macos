@@ -50,23 +50,36 @@ static void testReplug(const char *name) {
     next();
     passive=false;
     if (rp("-native")) {
-        assert(nx_native_submit(generation)==-EAGAIN && !pending && !M::writes);
+        const bool powered=rp("-outlets");
+        auto submit=powered?nx_native_outlet_submit:nx_native_submit;
+        assert(submit(generation)==-EAGAIN && !pending && !M::writes);
         rpArmed=generation;
         if (rp("-otg")) {
-            assert(nx_native_submit(generation)==-EAGAIN && !pending && !M::writes);
+            assert(submit(generation)==-EAGAIN && !pending && !M::writes);
             return;
         }
         a.children.nativeMode();
         a.children.boardNative=true;
+        if (powered) {
+            a.children.device[1]={};
+            a.children.inserted[1]=a.children.changes[1]=0;
+        }
         rpLost=rp("-drop");
-        assert(!nx_native_submit(generation) && pending && !natMock::opened);
-        assert(nx_native_submit(generation)<0);
+        assert(!submit(generation) && pending && !natMock::opened);
+        assert(submit(generation)<0);
         run();
-        assert(natMock::opened==1 && natMock::ended==1 && natMock::totals.control==1);
+        assert(natMock::opened==1 && natMock::ended==1 && natMock::totals.control==(powered?2u:1u));
+        assert(a.children.enabledOutlets==(powered?2u:0u));
+        assert(a.children.restoredOutlets==(powered && !rpLost?2u:0u));
+        char diag[448]{};
+        assert(nx_hid_diag_text(diag,sizeof diag)>8);
+        if (powered) assert(strstr(diag,rpLost?"switched=00000002 unconfirmed=00000002":
+                                               "switched=00000002 unconfirmed=00000000"));
+        else assert(!strstr(diag,"switched="));
         assert(ended==1 && cleanEnd==!rpLost && !a.running && a.handoff && a.children.indications==1);
         assert(!attachedHid && !detachedHid && !revoked && !M::frees && M::writes==16);
         assert(rpText("replug=none") && reports(rpLost?"host=stopped":"host=hub"));
-        assert(nx_native_submit(generation)<0 && !pending);
+        assert(submit(generation)<0 && !pending);
         return;
     }
     rpLost=rp("-drop");

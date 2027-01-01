@@ -222,6 +222,7 @@ static int retire(unsigned g) { ++rearms; assert(!uid && g==3);return -EALREADY;
 static int (*nx_hid_submit)(unsigned);
 static int (*nx_hid_outlet_submit)(unsigned);
 static int (*nx_native_submit)(unsigned);
+static int (*nx_native_outlet_submit)(unsigned);
 static int (*nx_native_text)(char *,unsigned);
 static int nativeText(char *p,unsigned cap) {
     assert(cap==768);
@@ -515,6 +516,14 @@ int main(void) {
     uid=0;write.newlen=3;assert(run(nxnative_start,&write)==EINVAL);
     write.newlen=sizeof value;write.copy_error=EFAULT;assert(run(nxnative_start,&write)==EFAULT);
     write.copy_error=0;assert(run(nxnative_start,&write)==EBUSY && trial==3);
+    trial=0;
+    assert(!run(nxnative_outlets,&read) && run(nxnative_outlets,&write)==ENOTSUP && !trial);
+    nx_native_outlet_submit=try_one;
+    uid=501;assert(run(nxnative_outlets,&write)==EPERM && !trial);
+    uid=0;value=2;assert(run(nxnative_outlets,&write)==EINVAL && !trial);
+    value=3;write.newlen=1;assert(run(nxnative_outlets,&write)==EINVAL && !trial);
+    write.newlen=sizeof value;write.copy_error=EFAULT;assert(run(nxnative_outlets,&write)==EFAULT && !trial);
+    write.copy_error=0;assert(run(nxnative_outlets,&write)==EBUSY && trial==3);
     shortReport=768;assert(run(nxnative,&read)==EOVERFLOW);
     shortReport=-EBUSY;assert(run(nxnative,&read)==EBUSY);
     shortReport=0;trial=0;value=2;

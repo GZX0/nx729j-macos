@@ -86,6 +86,8 @@ class HostStart(unittest.TestCase):
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
                          "rp-native", "rp-native-small", "rp-native-screen", "rp-native-quiet",
                          "rp-native-screen-flipped", "rp-native-cold", "rp-native-drop", "rp-native-otg",
+                         "rp-native-outlets", "rp-native-outlets-screen", "rp-native-outlets-quiet",
+                         "rp-native-outlets-screen-flipped", "rp-native-outlets-drop", "rp-native-outlets-otg",
                          "rp-ok", "rp-small", "rp-quiet", "rp-screen", "rp-flipped", "rp-long", "rp-otg", "rp-drop-otg",
                          "rp-drop", "rp-drop-quiet", "rp-drop-screen", "rp-drop-csc", "rp-drop-missing",
                          "rp-deny", "rp-expire", "rp-clock", "rp-smmu", "rp-core", "rp-event", "rp-flip",

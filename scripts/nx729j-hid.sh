@@ -3,7 +3,7 @@
 # Manual, one-shot NX729J USB2 HID test. Run immediately after the matching
 # successful audit in the same root shell. Keep the phone awake, connection
 # unchanged and HDMI disconnected. No Type-C supply, role or automatic retry.
-# Only keep-hub-ports may enable individual protected outlets on a
+# Only keep-hub-ports or native-hub --enable-port-power can enable ports on a
 # self-powered hub. Disconnect storage and non-input devices first.
 # test-otg accepts a bus-powered hub or one direct LS/FS boot HID
 # function rated up to 100 mA. test-hub requires a 5 V powered dock.
@@ -15,7 +15,12 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|native-hub|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-hid.sh test-otg|test-hub|native-hub [--enable-port-power]|keep-otg|keep-hub|keep-hub-ports' >&2; exit 2; }
+native_start=nxnative_start
+if [ "$#" = 2 ] && [ "$1" = native-hub ] && [ "$2" = --enable-port-power ]; then
+    native_start=nxnative_outlets
+    set -- native-hub
+fi
 [ "$#" = 1 ] || usage
 native=0
 case "$1" in native-hub) native=1; set -- keep-hub ;; esac
@@ -241,6 +246,9 @@ set -- $sample
 [ "$#" = 7 ] || stop 'Missing sample.'
 if [ "$native" = 1 ]; then
     [ "$otg" = 0 ] && native_available || stop 'Physical host controller unavailable or already used.'
+    if [ "$native_start" = nxnative_outlets ]; then
+        [ "$(/usr/sbin/sysctl -n kern.nxnative_outlets)" = 0 ] || stop 'Native port power unavailable.'
+    fi
 elif [ "$outlets" = 1 ]; then
     [ "$otg" = 0 ] && [ "$(/usr/sbin/sysctl -n kern.nxhid_outlets)" = 0 ] ||
         stop 'No external outlet provider.'
@@ -249,7 +257,7 @@ if [ "$keep" = 1 ]; then
     watch_arm "$1" "$2" "$watch_mode" || stop 'Cannot arm HID renewal for this pair.'
 fi
 if [ "$native" = 1 ]; then
-    /usr/sbin/sysctl -w "kern.nxnative_start=$1" >/dev/null || stop 'Native HID rejected. No retry sent.'
+    /usr/sbin/sysctl -w "kern.$native_start=$1" >/dev/null || stop 'Native HID rejected. No retry sent.'
 elif [ "$outlets" = 1 ]; then
     /usr/sbin/sysctl -w "kern.nxhid_outlets=$1" >/dev/null || stop 'Outlet HID rejected. No retry sent.'
 else

@@ -2,8 +2,8 @@
 // Member functions of xhci::hid::Transport. Only the independent 480
 // Mbit/s host on a powered hub may opt into the native control grammar.
 // The existing limited probes do not ring the hub interrupt doorbell.
-    bool handoff(const HubConfig &cfg) {
-        if (hostNative || outlets || directSpeed || releasing || !epoch || total || perPort!=500 ||
+    bool handoff(const HubConfig &cfg,bool allowOutlets=false) {
+        if (hostNative || outlets!=allowOutlets || directSpeed || releasing || !epoch || total || perPort!=500 ||
             !cfg.number || !cfg.selfPowered || (cfg.protocol!=1 && cfg.protocol!=2) ||
             cfg.endpoint<0x81 || cfg.endpoint>0x8f || !cfg.interval || cfg.interval>16 ||
             cfg.packet<(ports+8)/8 || cfg.packet>1024 || cfg.packet!=cfg.payload ||

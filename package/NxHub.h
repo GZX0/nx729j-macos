@@ -544,11 +544,11 @@ class Probe {
     bool pollNative(Owner &owner,InputBus<Owner> &bus,Transfer &tx,const HubConfig &cfg) {
         r.step=Step::Input;
         if (!systemBus || !systemBus->portal.available() || !keepInput ||
-            !highSpeed || directAllowed || (desktop && !desktop->available()) || switches || pipeGrant ||
+            !highSpeed || directAllowed || (desktop && (switches || !desktop->available())) || pipeGrant ||
             link!=Link::Usb2 || !cfg.selfPowered || !bus.external || speed!=hid::High ||
             !owner.more() || !live() || keepInput(io,0,0,0)!=1) return fail(Result::Power);
         native::Engine<Transfer,native::Portal> engine(tx,systemBus->portal,systemBus->state);
-        bool ok=engine.begin(plan.generation,root,bus.id,cfg,r.details);
+        bool ok=engine.begin(plan.generation,root,bus.id,cfg,r.details,switches);
         bool closed=false;
         // Exactly one poller owns DMA throughout setup, scanout and
         // teardown. The IOKit work loop only accesses the mailbox.
@@ -573,7 +573,8 @@ class Probe {
         r.keyboardReports=engine.keyboardReports();
         r.mouseReports=engine.mouseReports();
         r.inputError=unsigned(engine.failure());
-        if (!ok || !closed || r.inputError || !tx.live(plan.generation)) return fail(Result::Changed);
+        r.trace.issued=engine.switchesIssued(); r.trace.raised=engine.switchesPending();
+        if (!ok || !closed || r.inputError || r.trace.raised || !tx.live(plan.generation)) return fail(Result::Changed);
         if (!tx.finish()) {r.trace.code=tx.completion();return fail(Result::Controller);}
         r.configurationUnresolved=false;
         return true;
@@ -931,6 +932,7 @@ class BoardHost {
     using Pulse=int (*)(Platform &,unsigned,unsigned,unsigned);
     Pulse pulse=nullptr;
     native::Service *systemBus=nullptr;
+    bool nativePower=false;
     nx_dock::Service *desktop=nullptr;
     bool switches=false;
     bool pairedRoute() const {
@@ -1114,6 +1116,11 @@ public:
         systemBus=&service;
         return true;
     }
+    bool onNativeOutlets(native::Service &bus) {
+        if (!onNative(bus)) return false;
+        nativePower=switches=true;
+        return true;
+    }
     bool onNativeDesktop(native::Service &bus,nx_dock::Service &service) {
         if (!service.available() || !onNative(bus)) return false;
         desktop=&service;
@@ -1175,7 +1182,7 @@ private:
     template<class Check> Report execute(Check check) {
         if (used) return {};
         used=true;
-        if (systemBus && (sourceInput || switches || !pulse ||
+        if (systemBus && (sourceInput || switches!=nativePower || !pulse ||
             kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly)) return {};
         if (desktop && (!screenInput || dataInput || sourceInput || !pulse || switches ||
             kind!=Link::Usb2 || wiring!=Wiring::UtmiOnly)) return {};

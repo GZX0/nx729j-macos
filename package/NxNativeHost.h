@@ -74,6 +74,12 @@ struct State {
         uint8_t descriptor[HubDetails::maxBytes]{};
         bool enabled=false;
     } fork{};
+    struct Outlets {
+        uint64_t since=0, checked=0;
+        uint32_t issued=0, raised=0, blocked=0;
+        unsigned warming=0;
+        bool allow=false, timing=false;
+    } power{};
     Function nodes[MaxSlots-1]{};
     uint8_t identity[18]{}, config[HubConfig::maxBytes]{}, descriptor[HubDetails::maxBytes]{};
     uint8_t reply[MaxBytes]{};
@@ -135,6 +141,7 @@ class Engine {
             return fail(Failure::Power);
         return true;
     }
+#include "NxNativeOutlets.inc"
     bool identity(uint32_t id) {
         uint8_t h[9]{};
         const auto &c=s.cfg;
@@ -188,6 +195,9 @@ class Engine {
                 if (!dropOne(j,removed)) return false;
                 s.ports[j]={};
             }
+            if (s.power.raised&0xfffe0000u) {
+                if (removed || !s.closing || !restorePower(16)) return fail(Failure::Power);
+            }
             if (!dropOne(port,removed)) return false;
             s.fork={};
             s.totals.ports=s.hub.ports;
@@ -205,6 +215,10 @@ class Engine {
         if (result==HubDetails::State::Fault || ((bits&1) && !(bits&0x100))) return fail(Failure::Power);
         if (result!=HubDetails::State::Ok || (bits&0x1804) || (change&0x24))
             return fail(Failure::Hub);
+        const auto bit=1u<<id;
+        if (raw) s.power.blocked|=bit;
+        if (!s.closing && (s.power.raised&bit) && s.power.warming!=id && !(bits&0x100))
+            return fail(Failure::Power);
         auto &p=s.ports[id];
         if (!p.seen || ((bits^p.raw)&1) || ((change&1) && !(p.raw&(1u<<16)))) p.since=s.now;
         p.seen=true;
@@ -407,6 +421,7 @@ class Engine {
         const bool clear=q.type==0x23 && q.command==1 && !q.length &&
             (q.value==1 || q.value==16 || q.value==17 || q.value==20);
         if (!(get || set || clear)) return Result::Unsupported;
+        if (s.power.warming) return Result::Pending;
         if (!status(id)) return Result::Fault;
         if (slot!=1 && slot!=s.fork.slot) return Result::Gone;
         auto &p=s.ports[id];
@@ -418,9 +433,10 @@ class Engine {
             for (unsigned j=0;j<4;++j) s.reply[j]=uint8_t(raw>>(8*j));
             return copy(r,s.reply,4);
         }
-        // Never energize a socket, clear power, switch TT mode, suspend
-        // the tree or alter Type-C state. "Already powered" is idempotent.
-        if (set && q.value==8) return raw&0x100?Result::Done:Result::Unsupported;
+        // The ordinary path still refuses all new power requests.
+        if (set && q.value==8) return raw&0x100?Result::Done:requestPower(id);
+        if (clear && q.value==1 && id==s.fork.upstream && (s.power.raised&0xfffe0000u))
+            return Result::Unsupported;
         if (s.owner==id) return Result::Pending;
         if (clear) {
             if (q.value!=1 && !(raw&(1u<<q.value))) return Result::Done;
@@ -671,10 +687,12 @@ class Engine {
     }
 public:
     Engine(Transfer &t,Bridge &p,State &storage): tx(t),io(p),s(storage) {}
-    bool begin(uint64_t generation,unsigned root,uint32_t id,const HubConfig &cfg,const HubDetails &hub) {
+    bool begin(uint64_t generation,unsigned root,uint32_t id,const HubConfig &cfg,const HubDetails &hub,
+               bool allowOutlets=false) {
         if (s.active || s.closing || !generation || !root || !hub.ports || hub.ports>15 ||
-            !hub.ttBits || !cfg.selfPowered || !tx.live(generation) || !tx.handoff(cfg))
+            !hub.ttBits || !cfg.selfPowered || !tx.live(generation) || !tx.handoff(cfg,allowOutlets))
             return fail(Failure::Lease);
+        s.power.allow=allowOutlets;
         s.active=true; s.epoch=generation; s.root=root; s.cfg=cfg; s.hub=hub;
         if (!identity(id)) return fail(Failure::Hub);
         Route r{};
@@ -690,7 +708,7 @@ public:
     // keyboard. Require a healthy powered downstream socket first. This
     // scan only reads the ports. Leave every change bit for the OS.
     bool displayReady(uint64_t now) {
-        if (!s.active || s.closing || s.error!=Failure::None || s.turn || s.now ||
+        if (s.power.allow || !s.active || s.closing || s.error!=Failure::None || s.turn || s.now ||
             !now || !io.online() || !live() || !s.cfg.selfPowered || !hubHealth()) return false;
         s.now=now;
         for (unsigned port=1;port<=s.hub.ports;++port)
@@ -704,6 +722,7 @@ public:
         if (now<s.now || (s.turn && now-s.now>=500) || s.turn==UINT64_MAX) return fail(Failure::Clock);
         s.now=now;
         ++s.turn;
+        if (!advancePower()) return false;
         if (!advance()) return fail(Failure::Reset);
         if (s.turn==1 || now-s.check>=200) {
             if (!hubHealth()) return false;
@@ -743,6 +762,7 @@ public:
             for (unsigned port=1;port<=s.hub.ports;++port) if (s.ports[port].slot) {
                 if (!tx.live(s.epoch) || !drop(port,false)) { fail(Failure::Lease);break; }
             }
+            if (!restorePower(0) || s.power.raised) fail(Failure::Power);
         }
         erase();
         s.active=false;
@@ -750,6 +770,8 @@ public:
     unsigned count() const {return s.totals.online;}
     unsigned keyboardReports() const {return s.totals.keys;}
     unsigned mouseReports() const {return s.totals.mouse;}
+    uint32_t switchesIssued() const {return s.power.issued;}
+    uint32_t switchesPending() const {return s.power.raised;}
     const HubDetails &snapshot() const {return s.hub;}
     Failure failure() const {return s.error;}
 };
