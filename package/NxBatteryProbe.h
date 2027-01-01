@@ -156,10 +156,10 @@ struct Probe {
     }
 
 private:
-    void invalidatePort() {
+    void invalidatePort(uint32_t stableDpEdge=0) {
         input.invalidate();
         power.invalidate();
-        connector.cableChanged();
+        connector.cableChanged(stableDpEdge);
         if (phase==ConnectorOnly) changed=true;
     }
     void withdrawAlt(nx_alt::Sample::Problem why, PanCause::Source source, uint64_t now,
@@ -275,6 +275,11 @@ private:
                     self.pan.observed(now);
                     if (settled && p.state==Pan::Listening && p.notices==self.alt.events &&
                         self.alt.carryDpIrq(previous)) return;
+                    if (outstanding && settled && !self.changed && self.phase==Done && self.online==1 &&
+                        p.state==Pan::Listening && p.notices==self.alt.events && self.alt.hpdEdge(previous)) {
+                        self.invalidatePort(self.alt.events);
+                        return;
+                    }
                     // A port-0 PAN can be the first or only indication of
                     // a detach. HPD and DP lane changes alone say nothing
                     // about the power source. Do not disturb the ACK debt.

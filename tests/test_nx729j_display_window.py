@@ -41,6 +41,20 @@ def frame(final=False):
     return row.replace("age_ms=30", "age_ms=60") if final else row
 
 
+def pin_d(s):
+    return (s.replace("mux=2","mux=3").replace("pin=3","pin=4")
+            .replace("dp_mux_lanes=4","dp_mux_lanes=2").replace("qmp_plan=dp4","qmp_plan=usb3-dp2"))
+
+
+def withdrawn():
+    first="alt=invalid port=0 events=10 age_ms=600 reason=change"
+    old=PAIRED.replace("age_ms=300","age_ms=600")
+    trigger="pan_cause=1 events=10 reason=ucsi-read delay_ms=401 gen=9 in_flight=1 cci=20000002 cc=-1 status=00000000 err=0"
+    return (frame(True).replace("indications=6 confirmed=6 last_gen=7", "indications=7 confirmed=7 last_gen=9")
+            .replace("reads=3","reads=5").replace(CAUSE,trigger).replace(old,first)
+            .replace(old.replace("600","602"),first.replace("600","602")))
+
+
 MOCK = r"""
 exec 3>&2
 phase=0
@@ -108,6 +122,44 @@ class DisplayWindow(unittest.TestCase):
                      ("wait=0 notices=10 confirmed=10", "wait=1 notices=10 confirmed=9"),
                      ("notices=10 confirmed=10", "notices=9 confirmed=9")):
             self.check(0, 1, initial=frame().replace(a, b), waiting=frame(), output=READY)
+
+    def test_two_lane_capture(self):
+        self.check(0,1,args=("watch-pin-d",),initial=pin_d(frame()),completed=pin_d(frame(True)),
+                   output=READY.replace("pin=c","pin=d"))
+        self.check(1,0,args=("watch-pin-d",))
+        self.check(1,1,args=("watch-pin-d",),initial=pin_d(frame()),completed=frame(True))
+        self.check(1,1,completed=frame(True).replace("rdo=12340000","rdo=10340000"))
+        self.check(1,0,initial=frame().replace("age_ms=300","age_ms=7"))
+
+    def test_ack_withdraws_same_notification(self):
+        info="display_window=withdrawn gen=9 events=10 notices=10 cause=ucsi-read former=cc1\n"
+        self.check(0,1,args=("track",),output=info,completed=withdrawn())
+        self.check(0,1,args=("track-pin-d",),output=info,initial=pin_d(frame()),completed=pin_d(withdrawn()))
+        self.check(0,1,args=("track",),output=READY)
+        self.check(1,1,completed=withdrawn())
+        for a,b in (("cci=20000002","cci=20000000"),("reads=5","reads=3"),("in_flight=1","in_flight=0"),
+                    ("reason=ucsi-read","reason=ucsi-bell"),("delay_ms=401","delay_ms=301"),
+                    ("reason=change","reason=irq"),("events=10","events=11"),("orientation=0","orientation=1"),
+                    ("notices=10 confirmed=10","notices=11 confirmed=11"),("last_gen=9","last_gen=8"),
+                    ("last_status=406b","last_status=202b"),("status=406b0000","status=406b0800")):
+            self.check(1,1,args=("track",),completed=withdrawn().replace(a,b))
+
+    def test_sync_drained_hpd_get(self):
+        start=PAN+"\n"+ALT+"\n"+PAN
+        first=frame().splitlines()
+        first[2]=first[-1]="1"
+        active="\n".join(first)
+        self.check(0,1,args=("sync",),baseline=start,initial=active,output=READY)
+        self.check(0,1,args=("sync-pin-d",),baseline=pin_d(start),initial=pin_d(active),
+                   completed=pin_d(frame(True)),output=READY.replace("pin=c","pin=d"))
+        early=active.replace("reads=3 bells=2","reads=1 bells=0")
+        self.check(0,1,args=("sync",),baseline=start,initial=early,output=READY)
+        self.check(1,0,args=("sync",),baseline=start)
+        self.check(1,0,args=("sync",),initial=active)
+        self.check(1,0,args=("watch",),initial=active)
+        for a,b in (("bells=0","bells=1"),("reads=1","reads=2"),("cci=20000000","cci=20000002"),
+                    ("last_gen=7","last_gen=8"),("irq_event=0","irq_event=1"),("events=10","events=11")):
+            self.check(1,0,args=("sync",),baseline=start,initial=early.replace(a,b))
 
     def test_full_battery_split_frame_before_get_only(self):
         full="phase=6 percent=100 usb=1 details=1 status=1 uv=8724000 ua=-26000 decic=328"

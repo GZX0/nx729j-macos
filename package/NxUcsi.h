@@ -38,6 +38,22 @@ struct View {
         uint32_t generation = 0, rdo = 0;
         uint8_t bc = 0;
     } contract{};
+    // A DP hotplug may retire a GET after its last READ_BUF has already
+    // been queued. This serial is evidence for asking for another GET
+    // only. It never supplies a role, polarity, contract or input token.
+    uint32_t drainedPan = 0;
+    bool drained(uint32_t serial) const {
+        if (!serial || drainedPan!=serial || serial==UINT32_MAX || phase!=Expired ||
+            error || status || sampled || contract.generation || contract.rdo || contract.bc ||
+            version!=0x110 || !events.basic || !events.enabled || events.connectors!=1 ||
+            !events.capGen || events.capGen>events.lastGen || events.lastGen>=generation ||
+            !events.indications || events.indications!=events.confirmed ||
+            events.confirmed==UINT32_MAX || (events.lastStatus&0xffff8000u)!=0x406b0000u ||
+            trace.step || trace.elapsedMs || trace.reads==UINT32_MAX) return false;
+        return trace.getRx==0 && trace.ackRx==0 ?
+            trace.reads<=1 && !trace.notify && (!trace.cci || (trace.reads && trace.cci==0x20000000)) :
+            trace.getRx==1 && trace.ackRx==1 && trace.reads>=3 && trace.cci==0x20000000;
+    }
     static constexpr uint64_t validMs = 4000;
     bool fresh(uint64_t now) const {
         return phase == Ready && now >= sampled && now - sampled < validMs;
@@ -104,6 +120,7 @@ struct Query {
         portHint = eventSeen = ackEvent = ackPortBell = followed = false;
         bell = enableNotifications || registerPort || session.enabled ? Bell::AwaitComplete : Bell::Disabled;
         changed = false;
+        pendingPan = 0;
         return true;
     }
     void stop(Error error) {
@@ -125,6 +142,7 @@ struct Query {
         view.error = error;
     }
     void invalidate() {
+        view.drainedPan=0;
         if (view.phase == View::Ready) {
             view.phase = View::Expired;
             view.status = 0;
@@ -146,11 +164,20 @@ struct Query {
     // An external USB/Alt Mode event is not a UCSI command-complete
     // doorbell. Even during GET/ACK it invalidates this whole transaction.
     // Once a packet is queued, drain it (and ACK our GET) before reuse.
-    void cableChanged() {
+    void cableChanged(uint32_t stableDpEdge=0) {
         invalidate();
         if (!running()) return;
+        // Only one ordinary, registered status GET may be retired. An
+        // unrelated notification, second edge, combined ACK or follow-up
+        // GET makes this sequence ineligible. Keep draining the wire.
+        pendingPan=stableDpEdge && !changed && !eventSeen && !ackEvent && !portHint &&
+                   !followed && leg==Status && lockedVersion==0x110 && view.events.enabled &&
+                   bell!=Bell::Crossed && bell!=Bell::Recheck ? stableDpEdge : 0;
         if (step==Ack) ackEvent=false;
-        if (step == Check || step == Get) view.phase = View::Expired;
+        if (step == Check || step == Get) {
+            if (pendingPan && step==Check) view.version=lockedVersion;
+            expireEdge();
+        }
         else if (step == Verify && bell == Bell::Recheck) stop(Rejected);
         else changed = true;
     }
@@ -224,6 +251,7 @@ struct Query {
             if (notice) *notice = !valid ? Notice::Malformed : !ours ? Notice::External :
                                   portBell ? Notice::Connector : Notice::Command;
             if (ours && portBell) {
+                pendingPan=0;
                 // Only an ACK notification for the outstanding combined
                 // ACK can corroborate a simultaneous new change on port 1.
                 // A prior leg's bell, or a bare port hint, cannot do that.
@@ -262,6 +290,7 @@ struct Query {
         const bool indication = tracking() && (raw & 0xfe)==2 && !(raw & (1u<<28));
         const uint32_t cci = indication ? raw & ~2u : raw;
         if (indication) {
+            pendingPan=0;
             portHint=false;
             if (notice) *notice=Notice::Connector;
             // ACK_COMPLETE and CONNECTOR_CHANGE are independent (A17
@@ -284,7 +313,7 @@ struct Query {
         if (step == WaitCheck) {
             view.version = version;
             if (cci && cci != ack) stop(Occupied);
-            else if (changed) view.phase = View::Expired;
+            else if (changed) expireEdge();
             else { priorCci = cci; step = Get; }
         } else if (step != WaitRead && step != WaitVerify) stop(Protocol);
         else if (step == WaitVerify && bell == Bell::Recheck && cci != ack) stop(Rejected);
@@ -320,7 +349,7 @@ struct Query {
                 step = Ack;
             }
         } else if (cci != ack) stop(Rejected);
-        else if (changed || (leg==Status && portHint)) view.phase=View::Expired;
+        else if (changed || (leg==Status && portHint)) expireEdge();
         else if (leg==Capability) {
             // A single physical connector is wired on this board. Never
             // enable a wider notification mask on an unknown layout.
@@ -379,10 +408,19 @@ private:
     uint8_t candidate[16]{};
     enum Leg : uint8_t { Basic, Capability, Register, Status, Confirm };
     Leg leg=Status;
-    uint32_t lockedVersion=0;
+    uint32_t lockedVersion=0, pendingPan=0;
     bool changed=false, eventSeen=false, ackEvent=false, portHint=false;
     bool ackPortBell=false, followed=false;
     bool tracking() const { return leg==Register || view.events.enabled; }
+    void expireEdge() {
+        view.phase=View::Expired;
+        if (!pendingPan) return;
+        view.sampled=0;
+        view.drainedPan=pendingPan;
+        if (!view.drained(pendingPan) || (view.trace.getRx && word(candidate)!=0x406b0000u))
+            view.drainedPan=0;
+        pendingPan=0;
+    }
     bool configuring() const { return leg!=Status && leg!=Confirm; }
     unsigned length(unsigned version) const {
         return leg==Capability ? 16 : configuring() ? 0 : statusBytes(version);

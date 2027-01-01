@@ -411,10 +411,11 @@ static void stagedDomains(Integration &s,unsigned fault) {
 }
 
 static void registerConnector() {
-    for (unsigned scenario=0;scenario<104;++scenario) {
-        const bool desktop=scenario>=98;
-        const bool duplex=scenario>=102;
-        const bool usbMux=scenario>=94 && !desktop;
+    for (unsigned scenario=0;scenario<144;++scenario) {
+        const bool edge=scenario>=104;
+        const bool desktop=scenario>=98 && !edge;
+        const bool duplex=scenario>=102 && desktop;
+        const bool usbMux=scenario>=94 && scenario<98;
         const bool pinClient=scenario>=90 && !usbMux;
         const bool paired=scenario>=76 && !pinClient;
         const unsigned fault=usbMux?17:pinClient?31:paired?scenario-76+17:scenario;
@@ -553,7 +554,8 @@ static void registerConnector() {
             read(status,0x406b0000); command(0x20004); read(ack);
             uint8_t dp[32]={12,128,0,0,2,0,0,0,0x16,0,1,255,0,0,2,0,0,0,0,0,3};
             if (pinClient) dp[20]=67;
-            if (scenario>=92 && (!desktop || (scenario&1))) {dp[14]=3;dp[20]=68;}
+            if (scenario>=92 && (!desktop || (scenario&1)) && (!edge || scenario>=114)) {dp[14]=3;dp[20]=68;}
+            if (edge && scenario>=124 && scenario<134) dp[20]^=64;
             if (desktop && scenario>=100 && !duplex) dp[20]|=128;
             ++tick; send(dp,sizeof dp); send(response,sizeof response);
             const auto eventTime=tick;
@@ -561,6 +563,76 @@ static void registerConnector() {
             const unsigned cycles=pinClient || fault==72 || fault==73 ? 1u : 4u;
             for (unsigned i=0;i<cycles;++i) {
                 tick+=Sample::refreshMs; pump(s); s.complete(); pump(s);
+            }
+            if (edge) {
+                // One HPD transition on C or D during the next registered
+                // GET. Deliver the separate PAN receipt before or after
+                // the last UCSI packet, including both ACK directions.
+                const unsigned which=scenario-104, step=which%5;
+                const bool early=which&1, broken=which>=30;
+                const unsigned base=s.connectorPackets;
+                assert(!nx_ucsi_start(1)); pump(s);
+                auto hotplug=[&](unsigned n) {
+                    if (n!=step) return;
+                    ++tick;
+                    dp[20]^=64;
+                    if (which==30) dp[14]=0;
+                    if (which==31) dp[13]=1;
+                    if (which==32) dp[20]=0x84;
+                    if (which==33) dp[20]=0xc4;
+                    if (which==34) dp[20]=3;
+                    if (which==35) dp[20]^=64;
+                    if (which==36) dp[20]=6;
+                    if (which==37) dp[14]=1;
+                    send(dp,sizeof dp);
+                    if (early || which==38) send(response,sizeof response);
+                    if (which==38) {
+                        ++tick; dp[20]^=64;
+                        send(dp,sizeof dp); send(response,sizeof response);
+                    }
+                    assert(!nxPortView.fresh(tick) && !nx_screen_hid_input(4) && !nx_aux_input(4));
+                };
+                hotplug(0);
+                read(ack);
+                if (step) {
+                    hotplug(1);
+                    command(0x10012);
+                    hotplug(2);
+                    read(status,0x406b0000);
+                    hotplug(3);
+                    command(0x20004);
+                    hotplug(4);
+                    if (which==39) tick+=nx_ucsi::Query::budgetMs;
+                    read(ack);
+                }
+                if (which==33) {
+                    // An uninterrupted high-HPD IRQ is not an HPD edge.
+                    assert(!nxPortView.drainedPan && nxPortView.fresh(tick) &&
+                           nxAltReading.irqChain && nx_ucsi_start(0)==NxComplete);
+                    assert(!nx_screen_hid_input(4) && !nx_dpair_input(4));
+                    continue;
+                }
+                if (broken) {
+                    assert(!nxPortView.drainedPan && !nxPortView.fresh(tick) && !nxPortView.contract.rdo);
+                    assert(nx_ucsi_start(0)==NxFailed && nx_ucsi_start(1)<0);
+                    continue;
+                }
+                assert(nxPortView.generation==4 && nxPortView.drained(2) && !nxPortView.drained(1));
+                assert(!nxPortView.status && !nxPortView.contract.generation && !nxPortView.sampled);
+                if (!early) {
+                    assert(nx_ucsi_start(0)==NxWaiting && nx_ucsi_start(1)<0 && s.acks==2);
+                    send(response,sizeof response);
+                }
+                assert(nx_ucsi_start(0)==NxAvailable && s.connectorPackets==base+(step?5u:1u));
+                assert(nx_usb_input_submit()<0 && nx_power_sensor_submit(8)<0 && nx_pan_submit()<0);
+                assert(!nx_host_input(4) && !nx_screen_hid_input(4) && !nx_aux_input(4) && !nx_dpair_input(4));
+                for (unsigned i=0;i<3;++i) {tick+=10; pump(s);}
+                assert(s.connectorPackets==base+(step?5u:1u) && s.enables==1 && s.acks==2);
+                assert(!nx_ucsi_start(1)); pump(s); read(ack); command(0x10012);
+                read(status,0x406b0000); command(0x20004); read(ack);
+                assert(nx_ucsi_start(0)==NxComplete && nxPortView.generation==5 &&
+                       !nxPortView.drainedPan && nxPortView.fresh(tick) && !nx_screen_hid_input(5));
+                continue;
             }
             if (fault==73) {
                 // Reproduce a PAN invalidated by CCI at the first GET.

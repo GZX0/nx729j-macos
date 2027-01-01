@@ -16,6 +16,7 @@ fake_id() { echo "$user"; }
 fake_stat() { echo "$mode"; }
 fake_sleep() {
     case "$arg" in
+        listen-*) [ "$1" = 0.10 ] || exit 89 ;;
         *pipe*) [ "$1" = 0.10 ] || exit 89 ;;
         *desktop*|*dock*) [ "$1" = 0.20 ] || exit 89 ;;
         *) [ "$fault" = late ] && [ "$1" = 0.20 ] || exit 89 ;;
@@ -27,6 +28,27 @@ fake_sysctl() {
     case "$arg" in keep-usb2|test-usb2|keep-usb2-ports) token=3 ;; esac
     if [ -f one ]; then n=9; fi
     if [ -f two ]; then n=10; fi
+    case "$arg" in
+        listen-*)
+            case "$*" in
+                "-n kern.nxaux_check"|"-n kern.nxaux_probe"|"-n kern.nxdp_pipe_check"|"-n kern.nxdp_pipe_park"|"-n kern.nxdp_hid_check"|"-n kern.nxdp_hid_start")
+                    echo 0; return 0 ;;
+                "-n kern.nxhost")
+                    echo "host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0"
+                    return 0 ;;
+                "-n kern.nxhid_watch") echo watch=off; return 0 ;;
+                "-n kern.nxpan_refresh_info")
+                    if [ -f refreshed ]; then
+                        if [ "$fault" = extra ]; then echo "pan_refresh=notified gen=0 base=5 notices=7"
+                        else echo "pan_refresh=notified gen=0 base=5 notices=6"; fi
+                    elif [ -f previous ]; then
+                        if [ "$fault" = mid ]; then echo "pan_refresh=ready gen=8 base=0 notices=6"
+                        else echo "pan_refresh=ready gen=8 base=0 notices=5"; fi
+                    else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi
+                    return 0 ;;
+                "-w kern.nxpan_refresh=8") echo refresh >> calls; : > refreshed; return 0 ;;
+            esac ;;
+    esac
     case "$*" in
         "-n kern.nxhid_outlets") [ "$fault" != unavailable ] || return 1; echo 0 ;;
         "-w kern.nxhid_outlets=10") echo ports >> calls; : > started ;;
@@ -173,8 +195,13 @@ fake_sysctl() {
         "-n kern.nxdpair_check kern.nxdpair_start kern.nxpan kern.nxalt kern.nxpan kern.nxhost")
             x=5
             if [ "$fault" = changed ] && [ "$n" = 10 ]; then x=6; fi
+            case "$arg" in listen-*) if [ -f refreshed ]; then x=6; fi ;; esac
             pan="pan=listening wait=0 notices=$x confirmed=$x err=0"
             alt="alt=dp port=0 events=7 age_ms=410 orientation=normal svid=ff01 mux=2 pin=3 hpd=1 irq_event=0 dp_mux_lanes=4 aux_target=normal gate=hpd gen=$n qmp_plan=dp4 usb_data=host qmp_gen=$n applied=0"
+            case "$arg" in listen-*)
+                if [ "$fault" != new ]; then alt=$(printf '%s' "$alt" | sed "s/events=7/events=$x/"); fi
+                if [ "$fault" = low ]; then alt=$(printf '%s' "$alt" | sed 's/alt=dp/alt=dp-hpd-low/;s/hpd=1/hpd=0/'); fi ;;
+            esac
             if [ "$fault" = split ] || [ "$fault" = split-plan ] || { [ "$fault" = reassign ] && [ "$n" = 10 ]; }; then
                 alt=$(printf '%s' "$alt" | sed 's/mux=2 pin=3/mux=3 pin=4/;s/dp_mux_lanes=4/dp_mux_lanes=2/')
                 if [ "$fault" != split-plan ]; then alt=$(printf '%s' "$alt" | sed 's/qmp_plan=dp4/qmp_plan=usb3-dp2/'); fi
@@ -243,8 +270,44 @@ fake_sysctl() {
     esac
 }
 """
+WINDOW = r"""
+[ -z "$fault" ] && [ "$#" -eq 1 ] || exit 93
+read problem < mode
+echo "$1" >> calls
+pin=c
+case "$1" in track) ;; track-pin-d) pin=d ;; *) exit 93 ;; esac
+case "$problem" in
+    timeout) exit 1 ;;
+    short) echo "display_window=ready"; exit ;;
+    ok|split|new|swapped|generation|pulse)
+        cc=cc1; gen=8
+        if [ "$problem" = swapped ]; then cc=cc2; fi
+        if [ "$problem" = generation ]; then gen=7; fi
+        echo "display_window=ready gen=$gen events=5 notices=5 cc=$cc pin=$pin hpd=1 age_ms=602 port_ms=148" ;;
+    *)
+        : > reacquire
+        cc=cc1
+        if [ "$problem" = reverse-after ]; then cc=cc2; fi
+        echo "display_window=withdrawn gen=6 events=5 notices=5 cause=ucsi-read former=$cc" ;;
+esac
+"""
 SAMPLE = r"""
 [ -z "$fault" ] || exit 93
+if [ -f reacquire ] && [ ! -f refreshed ]; then
+    read problem < mode
+    if [ -f first ]; then
+        [ "$*" = "sample-follow 7 2" ] || exit 93
+        gen=8; p=3; : > previous
+    else
+        [ "$*" = sample-first ] || exit 93
+        gen=7; p=2; : > first
+    fi
+    echo measure >> calls
+    uv=4797000; if [ "$problem" = dip ]; then uv=4652000; fi
+    echo "sample gen=$gen input=$p status=406b0000 uv=$uv ua=766000 port_ms=290 input_ms=10 host_request=0"
+    echo "pd_cache=ready gen=$gen rdo=12340000 bc=2"
+    exit 0
+fi
 if [ -f one ]; then [ "$*" = "sample-follow 9 4" ] || exit 93
 else [ "$*" = sample-first ] || exit 93; fi
 read problem < mode
@@ -281,6 +344,7 @@ class DisplayHid(unittest.TestCase):
             (kit/"nx729j-hid-watch.inc").write_bytes(watch.replace("/usr/sbin/sysctl","fake_sysctl")
                 .replace("/bin/sleep","fake_sleep").encode("ascii"))
             (kit/"nx729j-host.sh").write_bytes(SAMPLE.encode("ascii"))
+            (kit/"nx729j-display-window.sh").write_bytes(WINDOW.encode("ascii"))
             (kit/"mode").write_bytes((fault+"\n").encode())
             (kit/"calls").write_bytes(b"")
             p=subprocess.run([SH, NAME, arg], text=True, capture_output=True, cwd=kit,
@@ -293,6 +357,7 @@ class DisplayHid(unittest.TestCase):
                 expects.update({"check-desktop":"desk=checked","start-desktop":"desk=presenting","stop-desktop":"desk=stopped"})
                 expects.update({"check-dock":"desk=checked","start-dock":"mode=7"})
                 expects.update({"check-pipe":"pipe=checked","park-pipe":"pipe=isolated"})
+                expects.update({"listen-pipe":"pipe=checked","listen-aux":"aux=checked","listen-dock":"desk=checked"})
                 if arg.startswith("start-dock"):
                     self.assertIn("desk=presenting",p.stdout)
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
@@ -374,6 +439,22 @@ class DisplayHid(unittest.TestCase):
         for fault in ("serial","extra","wrong","detached","bad_gen","allblank","retained"):
             with self.subTest(fault=fault):
                 self.simulate(fault,1,trace+" close",arg="start-dock")
+
+    def test_observe_then_inspect(self):
+        self.simulate("ok",0,"track measure pipe-check",arg="listen-pipe")
+        self.simulate("ok",0,"track measure dock-check",arg="listen-dock")
+        self.simulate("split",0,"track-pin-d measure aux-check",arg="listen-aux-pin-d")
+        for fault in ("timeout","short","swapped","new","pulse"):
+            self.simulate(fault,1,"track",arg="listen-pipe")
+        self.simulate("generation",1,"track measure",arg="listen-pipe")
+        self.simulate("dip",1,"track measure",arg="listen-pipe")
+        self.simulate("mid",1,"track measure measure",arg="listen-pipe")
+        trace="track measure measure refresh"
+        self.simulate("extra",1,trace,arg="listen-pipe")
+        self.simulate("reverse-after",1,trace,arg="listen-pipe")
+        self.simulate("low",1,trace,arg="listen-pipe")
+        self.simulate("repair",0,trace+" measure pipe-check",arg="listen-pipe")
+        self.simulate("repair",0,trace+" measure dock-check",arg="listen-dock")
 
     def test_park_pipe(self):
         self.simulate("ok",0,"measure pipe-check",arg="check-pipe")

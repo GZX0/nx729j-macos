@@ -81,6 +81,18 @@ struct Sample {
         return listening && events && now >= received && now - received < freshnessMs;
     }
     bool fresh(uint64_t now) const { return problem == None && recent(now); }
+    // A real HPD transition on the same C/D allocation. This distinction
+    // only helps retire UCSI traffic. It does not carry an old GET or the
+    // prior HPD across the transition. New observations must start over.
+    bool hpdEdge(const Sample &last) const {
+        return listening && last.listening && last.events && events!=UINT32_MAX &&
+               last.events<events && events==last.events+1 && received>last.received &&
+               problem==None && last.problem==None && last.svid==0xff01 && svid==last.svid &&
+               orientation<=1 && orientation==last.orientation && pin==last.pin && mux==last.mux &&
+               ((mux==2 && pin==3) || (mux==3 && pin==4)) &&
+               hpd<=1 && last.hpd<=1 && hpd!=last.hpd && !irq && !last.irq &&
+               !irqChain && !last.irqChain && !irqSince && !last.irqSince;
+    }
     // The GLINK owner calls this once, after accepting the new PAN and
     // verifying that its predecessor was already acknowledged. HPD IRQ
     // pulses (including a return to IRQ=0) are DP service requests. Keep

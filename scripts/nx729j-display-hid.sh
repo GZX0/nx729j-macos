@@ -4,6 +4,8 @@
 # Pin C uses four DP lanes. The explicit -pin-d display actions use two.
 # park-pipe is a separate request on an otherwise unused USB-only PHY.
 # It leaves the controller halted on UTMI. Only a new check can start DP.
+# listen-* waits for a new DP event. Only a proven same-GET withdrawal
+# may request one new subscription. Success only runs the chosen check.
 # train-link reports synchronization only.
 # Only test-pattern may request the built-in P0 video generator.
 # test-scanout uses a separate two-sample grant and private DPU memory.
@@ -23,7 +25,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|listen-aux[-pin-d]|listen-pipe[-pin-d]|listen-dock[-pin-d]|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]|check-desktop[-pin-d]|start-desktop[-pin-d]|check-dock[-pin-d]|start-dock[-pin-d]|check-pipe[-pin-d]|park-pipe[-pin-d]|stop-desktop' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
@@ -34,13 +36,20 @@ desktop=0
 duplex=0
 pipe=0
 refresh=0
+listen=0
+listen_gen=0
 pin_d=0
 case "$1" in
     test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
-    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d|check-dock-pin-d|start-dock-pin-d|check-pipe-pin-d|park-pipe-pin-d)
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d|check-desktop-pin-d|start-desktop-pin-d|check-dock-pin-d|start-dock-pin-d|check-pipe-pin-d|park-pipe-pin-d|listen-aux-pin-d|listen-pipe-pin-d|listen-dock-pin-d)
         pin_d=1; set -- "${1%-pin-d}" ;;
 esac
-case "$1" in keep-*) keep=1 ;; esac
+case "$1" in
+    keep-*) keep=1 ;;
+    listen-aux) listen=1; set -- check-aux ;;
+    listen-pipe) listen=1; set -- check-pipe ;;
+    listen-dock) listen=1; set -- check-dock ;;
+esac
 case "$1" in
     refresh-pan) refresh=1 ;;
     stop-desktop) desktop=2 ;;
@@ -241,6 +250,43 @@ fi
 
 # Re-request the existing port-0 subscription only. Never send a second
 # enable on failure. A successful receipt is distinct from a new notice.
+if [ "$listen" = 1 ]; then
+    [ -f ./nx729j-display-window.sh ] && trusted ./nx729j-display-window.sh ||
+        stop 'Need the matching trusted window observer.'
+    [ "$(read_one kern.nxhid_watch)" = watch=off ] &&
+        [ "$(read_one "kern.$preflight")" = 0 ] && [ "$(read_one "kern.$start")" = 0 ] ||
+        stop 'Check unavailable or input already in progress.'
+    case "$(read_one kern.nxhost)" in
+        "host=idle gen=0 step=none input=0 rail=0 page=000 dma=0 pinned=0 phy=0 err=0 reg=00000000 value=00000000 writes=0 repeater=0 xhc=0 result=0 completions=0 halted=0 mbps=0 config=0") ;;
+        *) stop 'Host was already used.' ;;
+    esac
+    observer=track
+    if [ "$pin_d" = 1 ]; then observer=track-pin-d; fi
+    receipt=$(/usr/bin/env -i PATH="$PATH" LC_ALL=C /bin/sh ./nx729j-display-window.sh "$observer" &&
+        printf '#') || stop 'No coherent signal window.'
+    match=$(printf '%s\n' "$receipt" | /usr/bin/awk -v d="$pin_d" '
+        NR==2 && $0=="#" {done=1; next}
+        NR!=1 || length($0)>256 || $0~/^ |  | $/ || $0!~/^[a-z0-9=_ -]+$/ ||
+        $2!~/^gen=[1-9][0-9]*$/ || $3!~/^events=[1-9][0-9]*$/ || $4!~/^notices=[1-9][0-9]*$/ {exit 1}
+        {
+            g=substr($2,5)+0; e=substr($3,8)+0; n=substr($4,9)+0
+            if (g<3 || g>=2147483647 || n>=4294967295 || e!=n) exit 1
+            if (NF==6 && $1=="display_window=withdrawn" && $5=="cause=ucsi-read" && $6~/^former=cc[12]$/) {
+                side=substr($6,8); revoked=1
+            }
+            else if (NF==9 && $1=="display_window=ready" && $5~/^cc=cc[12]$/ && $6==(d?"pin=d":"pin=c") &&
+                $7=="hpd=1" && $8~/^age_ms=[1-9][0-9]*$/ && $9~/^port_ms=[0-9]+$/ &&
+                substr($8,8)+0<27000 && substr($9,9)+0<substr($8,8)+0 && substr($9,9)+0<2000)
+                side=substr($5,4)
+            else exit 1
+        }
+        END {if (!done || !side || NR!=2) exit 1; printf "%.0f %.0f %s %d\n",g,n,side,revoked+0}') ||
+        stop 'Invalid display observation.'
+    set -- $match
+    listen_gen=$1; listen_event=$2; listen_cc=$3
+    refresh=$4
+fi
+
 if [ "$refresh" = 1 ]; then
     state=$(read_one kern.nxpan_refresh_info) || stop 'Refresh provider unavailable.'
     case "$state" in
@@ -250,6 +296,9 @@ if [ "$refresh" = 1 ]; then
     first=$(measure sample-first) || stop 'First display pair rejected.'
     set -- $first
     g=$1; p=$2; pd=$3
+    if [ "$listen" = 1 ]; then
+        [ "$g" -eq "$((listen_gen+1))" ] || stop 'Unexpected GET after withdrawal.'
+    fi
     second=$(measure sample-follow "$g" "$p") || stop 'Second display pair rejected.'
     set -- $second
     [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] ||
@@ -260,6 +309,10 @@ if [ "$refresh" = 1 ]; then
         *) stop 'Display not qualified for refresh.' ;;
     esac
     case "$base" in ''|0*|*[!0-9]*) stop 'Invalid notice serial.' ;; esac
+    if [ "$listen" = 1 ]; then
+        [ "$base" = "$listen_event" ] && [ "$(read_one kern.nxhid_watch)" = watch=off ] ||
+            stop 'Display changed before resubscription.'
+    fi
     /usr/sbin/sysctl -w "kern.nxpan_refresh=$1" >/dev/null || stop 'Refresh rejected. No retry.'
     left=64
     while :; do
@@ -270,6 +323,13 @@ if [ "$refresh" = 1 ]; then
                 case "$serial" in ''|0*|*[!0-9]*) stop 'Invalid serial.' ;; esac
                 [ "$serial" -gt "$base" ] || stop 'No new notification.'
                 printf '%s\n' "$state"
+                if [ "$listen" = 1 ]; then
+                    [ "$serial" -eq "$((base+1))" ] || stop 'More than one display edge.'
+                    listen_event=$serial
+                    listen_gen=$1
+                    /bin/sleep 0.10
+                    break
+                fi
                 # This can be a detach or a low HPD as well. Observe it,
                 # never start another command, PHY, or controller here.
                 read_one kern.nxalt || stop 'New notification unavailable.'
@@ -380,9 +440,21 @@ if [ "$pipe" = 1 ]; then
     esac
 fi
 side=${tag%% *}
+if [ "$listen" = 1 ]; then
+    [ "$side" = cc1 ] || [ "$side" = cc2 ] || stop 'Display polarity unavailable.'
+    # Historical CC may veto a changed cable. Only the current, fully
+    # confirmed sample can actually select polarity or lane assignment.
+    [ "$listen_cc" = "$side" ] || stop 'Display orientation changed.'
+    [ "$tag" = "$side events=$listen_event irq_event=0 pan=listening wait=0 notices=$listen_event confirmed=$listen_event err=0" ] &&
+        [ "$(read_one kern.nxhid_watch)" = watch=off ] ||
+        stop 'New event does not match the selected display.'
+fi
 first=$(measure sample-first) || stop 'First PD and USB input pair rejected.'
 set -- $first
 g=$1; p=$2; pd=$3
+if [ "$listen" = 1 ]; then
+    [ "$g" -eq "$((listen_gen+1))" ] || stop 'Unexpected GET before display inspection.'
+fi
 if [ "$pipe" = 1 ]; then
     case "$pd" in rdo=[1-7][2367abef]??????-bc=[0-3]) ;; *) stop 'PD contract does not allow USB data.' ;; esac
 fi

@@ -153,6 +153,27 @@ static bool nxHidService(uint64_t now) {
     nxHidQueued=true;
     return true;
 }
+// A monitor can raise HPD between GET and ACK. A fully drained ordinary
+// transaction on the same lanes can return to the GET-only gate. It
+// cannot become a usable result. Wait for the independent PAN ACK, and
+// never retry the command on behalf of the caller.
+static bool nxRetiredHotplug(uint64_t now) {
+    const auto &pan=nxPanView;
+    const auto &a=nxAltReading;
+    return !nxPortUnsent && !nxPortDiagnostic && nxPortView.generation==nxExpectedPort &&
+        !nxHidQueued && nxHidWatch.phase==nx_hid_watch::Off &&
+        now>=nxPortRequestedAt && now-nxPortRequestedAt<1000+nx_ucsi::Query::budgetMs &&
+        a.fresh(now) && a.received>=nxPortRequestedAt && a.svid==0xff01 &&
+        !a.irq && !a.irqSince && !a.irqChain && a.orientation<2 && a.hpd<=1 &&
+        ((a.pin==3 && a.mux==2) || (a.pin==4 && a.mux==3)) &&
+        pan.state==NxPan::Listening && !pan.error && pan.notices==a.events &&
+        (pan.confirmed==pan.notices || (pan.notices && pan.confirmed==pan.notices-1)) &&
+        nxPortView.drained(a.events) && nxBatteryReading.publishable() &&
+        nxBatteryReading.phase==nx_battery::Sample::Complete && nxBatteryReading.usb==1 &&
+        nxLinkRead(nxGlinkState)==NxComplete && gGlink.version_agreed && !gGlink.broken &&
+        native_adsp_stats[0]>=StReady && nxLinkLive() && !nxSmp2pPaused &&
+        (gSlave & (kReady|kFatal))==kReady;
+}
 static void nxStagedProgress(uint64_t now) {
     auto *lock = __atomic_load_n(&nxBatteryLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
@@ -172,8 +193,9 @@ static void nxStagedProgress(uint64_t now) {
                 nxLinkRead(nxGlinkState)==NxComplete && gGlink.version_agreed && !gGlink.broken &&
                 nxLinkLive() && !nxSmp2pPaused && (gSlave & (kReady | kFatal)) == kReady &&
                 nxCanReadPort(now);
-            nxLinkSet(nxUcsiState, nxPortUnsent ? (unsent ? NxAvailable : NxFailed)
-                                                : (valid ? NxComplete : NxFailed));
+            const bool retired=!valid && nxRetiredHotplug(now);
+            nxLinkSet(nxUcsiState, nxPortUnsent ? (unsent ? NxAvailable : NxFailed) :
+                      valid ? NxComplete : retired ? (nxCanReadPort(now) ? NxAvailable : NxWaiting) : NxFailed);
             nxPortUnsent = false;
         }
     } else if (state == NxWaiting || state == NxAvailable) {
