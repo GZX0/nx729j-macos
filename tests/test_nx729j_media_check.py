@@ -39,6 +39,9 @@ class MediaCheck(unittest.TestCase):
             subprocess.run([*compiler, *flags, ROOT / "tests/nx729j_media_check.cpp", "-o", exe],
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True, timeout=100)
             subprocess.run([exe, marker], cwd=folder, check=True, timeout=30)
+            subprocess.run([*compiler, *flags, ROOT / "tests/nx729j_bulk_only.cpp", "-o", exe],
+                           cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True, timeout=100)
+            subprocess.run([exe], cwd=folder, check=True, timeout=30)
 
 
 if __name__ == "__main__":
