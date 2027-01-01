@@ -4,6 +4,7 @@
 # Pin C uses four DP lanes. The explicit -pin-d display actions use two.
 # train-link reports synchronization only.
 # Only test-pattern may request the built-in P0 video generator.
+# test-scanout uses a separate two-sample grant and private DPU memory.
 # The AUX path uses neither xHC nor HID. It never starts automatically.
 # The independent-pair test never derives a direction or lane assignment
 # from expired display notifications. Both paths require two live pairs.
@@ -16,22 +17,24 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 IFS=' '
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-display-hid.sh test-pin-c|test-pin-d|test-usb2|keep-pin-c|keep-pin-d|keep-usb2|keep-usb2-ports|keep-pin-c-ports|keep-pin-d-ports|refresh-pan|check-aux[-pin-d]|probe-aux[-pin-d]|train-link[-pin-d]|test-pattern[-pin-d]|check-scanout[-pin-d]|test-scanout[-pin-d]' >&2; exit 2; }
 [ "$#" = 1 ] || usage
 keep=0
 outlets=0
 case "$1" in keep-*-ports) outlets=1 ;; esac
 aux=0
+scan=0
 refresh=0
 pin_d=0
 case "$1" in
     test-pin-d|keep-pin-d|keep-pin-d-ports) pin_d=1 ;;
-    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d)
+    check-aux-pin-d|probe-aux-pin-d|train-link-pin-d|test-pattern-pin-d|check-scanout-pin-d|test-scanout-pin-d)
         pin_d=1; set -- "${1%-pin-d}" ;;
 esac
 case "$1" in keep-*) keep=1 ;; esac
 case "$1" in
     refresh-pan) refresh=1 ;;
+    check-scanout|test-scanout) aux=$1; scan=1; independent=0; preflight=nxdp_scan_check; start=nxdp_scan ;;
     test-pattern) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_pattern ;;
     train-link) aux=$1; independent=0; preflight=nxaux_check; start=nxdp_train ;;
     check-aux|probe-aux) aux=$1; independent=0; preflight=nxaux_check; start=nxaux_probe ;;
@@ -191,21 +194,21 @@ aux_result() {
         case "$row" in
             aux=busy|"aux=running gen=$1") ;;
             *)
-                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" '
+                printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v side="$side" -v stage="$3" -v scan="$scan" '
                 NF!=28 || $1!="aux=" stage || $2!="gen=" g || $3!="input=" i ||
                 $6!="rail=2" || $7!="page=000" || $8!="reg=00000000" || $9!="value=00000000" ||
                 $10!~/^cold=[01]$/ || $11!~/^parked=[01]$/ ||
                 $12!="reverse=" (side=="cc2"?1:0) || $13!~/^hw=1[0-9a-f]+$/ || length($13)!=11 ||
                 $20!="err=0" {exit 1}
                 stage=="checked" {
-                    if ($4!="step=dp-check" || $5!="stage=5" || $14!="writes=0" ||
+                    if ($4!=(scan?"step=dp-inspect":"step=dp-check") || $5!="stage=5" || $14!="writes=0" ||
                         $15!="restored=0" || $16!="frames=0" || $17!="ok=0" || $18!="defer=0" ||
                         $19!="stat=00000000" || $21!="edid=0" || $22!="lanes=0" ||
                         $23!="rate=0" || $24!="modes=0" || $25!="width=0" || $26!="height=0" ||
                         $27!="hz=0" || $28!="converter=0") exit 1
                     print; next
                 }
-                $4!=(stage=="pattern"?"step=dp-chart":stage=="trained"?"step=dp-rbr":"step=dp-aux") || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
+                $4!=(stage=="scanout"?"step=dp-scan":stage=="pattern"?"step=dp-chart":stage=="trained"?"step=dp-rbr":"step=dp-aux") || $5!="stage=12" || $14!~/^writes=[1-9][0-9]*$/ ||
                 $15!="restored=1" || $16!~/^frames=[1-9][0-9]*$/ || $17!~/^ok=[1-9][0-9]*$/ ||
                 $18!~/^defer=[0-9]+$/ || substr($16,8)+0!=substr($17,4)+substr($18,7) ||
                 $19!="stat=00000008" || $21!~/^edid=(128|256|384|512)$/ ||
@@ -221,6 +224,34 @@ aux_result() {
     done
 }
 
+plane_result() {
+    row=$(read_one kern.nxdp_plane) || return 1
+    printf '%s\n' "$row" | /usr/bin/awk -v g="$1" -v i="$2" -v stage="$3" -v before="$4" -v link="$5" '
+    NR!=1 || NF!=19 || $1!="plane=" stage || $2!="gen=" g || $3!="input=" i ||
+    length($5)!=12 || $5!~/^mdp=900[0-9a-f]+$/ || $6!~/^provider=800000[0-9a-f][0-9a-f]$/ ||
+    $7!~/^internal=[0-9a-f]+$/ || length($7)!=17 || $7=="internal=00000000" ||
+    $8!~/^mux=(00000000|0000000f|000f000f)$/ || $9!="reg=00000000" || $10!="value=00000000" ||
+    $17!="active=0" || $19!="retained=0" {exit 1}
+    stage=="checked" {
+        if ($4!="phase=2" || $11!="pages=0" || $12!="stores=0" || $13!="first=0" || $14!="last=0" ||
+            $15!="frames=0" || $16!="ticks=0" || $18!="released=0") exit 1
+        print; next
+    }
+    {
+        split(before,b," ");split(link,l," ")
+        for (j=5;j<=8;j++) if ($j!=b[j]) exit 1
+        if ($4!="phase=7" || $12!~/^stores=[1-9][0-9]*$/ || $13!~/^first=[0-9]+$/ ||
+            $14!~/^last=[0-9]+$/ || $15!~/^frames=[1-9][0-9]*$/ || $16!="ticks=120" || $18!="released=1") exit 1
+        if (l[8]=="width=1920" && l[9]=="height=1080" && l[26]=="tx_lanes=4") pages=2028
+        else if (l[8]=="width=1280" && l[9]=="height=720") pages=900
+        else exit 1
+        a=substr($13,7)+0; z=substr($14,6)+0; frames=substr($15,8)+0
+        if ($11!="pages=" pages || l[10]!~/^hz=(50|60)$/ || a>=4294967296 || z>=4294967296 ||
+            frames<48 || frames>110 || z-a+(z<a?4294967296:0)!=frames) exit 1
+        print
+    }
+    END {if (NR!=1) exit 1}'
+}
 tag=$(signal 0) || stop 'Need an idle controller and the matching display state.'
 side=${tag%% *}
 first=$(measure sample-first) || stop 'First PD and USB input pair rejected.'
@@ -231,18 +262,28 @@ g=$1; p=$2; pd=$3
 if [ "$aux" != 0 ]; then
     checked=$(aux_result "$g" "$p" checked) || stop 'DPTX0 preflight did not pass.'
     printf '%s\n' "$checked"
+    if [ "$scan" = 1 ]; then
+        plane=$(plane_result "$g" "$p" checked '' '') || stop 'DPU preflight did not pass.'
+        printf '%s\n' "$plane"
+        [ "$aux" != check-scanout ] || exit 0
+    fi
     [ "$aux" != check-aux ] || exit 0
     second=$(measure sample-follow "$g" "$p") || stop 'Second display pair rejected.'
     set -- $second
     [ "$1" = "$((g+1))" ] && [ "$2" = "$((p+1))" ] && [ "$3" = "$pd" ] &&
         [ "$(signal "$1")" = "$tag" ] && [ "$(read_one kern.nxaux)" = "$checked" ] ||
         stop 'Display changed after preflight.'
+    if [ "$scan" = 1 ]; then
+        [ "$(read_one kern.nxdp_plane)" = "$plane" ] || stop 'DPU owner changed after preflight.'
+    fi
     /usr/sbin/sysctl -w "kern.$start=$1" >/dev/null || stop 'Display request rejected.'
-    if [ "$aux" = train-link ] || [ "$aux" = test-pattern ]; then
+    if [ "$aux" = train-link ] || [ "$aux" = test-pattern ] || [ "$scan" = 1 ]; then
         wanted=trained
+        if [ "$scan" = 1 ]; then wanted=scanout; fi
         if [ "$aux" = test-pattern ]; then wanted=pattern; fi
         aux_result "$1" "$2" "$wanted" || {
-            if [ "$aux" = test-pattern ]; then read_one kern.nxdp_video >&2 || :; fi
+            if [ "$aux" = test-pattern ] || [ "$scan" = 1 ]; then read_one kern.nxdp_video >&2 || :; fi
+            if [ "$scan" = 1 ]; then read_one kern.nxdp_plane >&2 || :; fi
             read_one kern.nxdp_link >&2 || :
             stop 'Training or release incomplete. Do not repeat.'
         }
@@ -261,17 +302,20 @@ if [ "$aux" != 0 ]; then
         $24!="source_idle=1" || $25!="branches=4" {exit 1}
         {print}
         END {if (NR!=1) exit 1}' || stop 'Inconsistent training status.'
-        if [ "$aux" = test-pattern ]; then
+        if [ "$aux" = test-pattern ] || [ "$scan" = 1 ]; then
             video=$(read_one kern.nxdp_video) || stop 'No final video result.'
-            printf '%s\n' "$video" | /usr/bin/awk -v g="$1" -v i="$2" -v link="$row" '
+            printf '%s\n' "$video" | /usr/bin/awk -v g="$1" -v i="$2" -v link="$row" -v scan="$scan" '
             BEGIN {split(link,l," ")}
-            NR!=1 || NF!=13 || $1!="chart=sent" || $2!="gen=" g || $3!="input=" i ||
+            NR!=1 || NF!=13 || $1!=(scan?"chart=scanout":"chart=sent") || $2!="gen=" g || $3!="input=" i ||
             $4!="stage=7" || $5!=l[8] || $6!=l[9] || $7!=l[10] ||
             $8!~/^frames=[1-9][0-9]*$/ || substr($8,8)+0<12 || $9!="ticks=120" ||
             $10!~/^ready=[0-9a-f]+[13579bdf]$/ || $11!="events=00000049" ||
             $12!="idle=1" || $13!="restored=1" {exit 1}
             {print}
             END {if (NR!=1) exit 1}' || stop 'Incomplete or inconsistent video completion.'
+            if [ "$scan" = 1 ]; then
+                plane_result "$1" "$2" scanned "$plane" "$row" || stop 'Missing DPU frames or incomplete release.'
+            fi
         fi
     else
         aux_result "$1" "$2" read || stop 'AUX read did not complete. Do not repeat.'

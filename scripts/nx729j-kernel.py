@@ -57,6 +57,8 @@ def stage(ctx, kernel, payload):
             b'_nx_aux_check_submit\0', b'_nx_aux_submit\0', b'_nx_aux_text\0',
             b'nxdp_train\0', b'nxdp_link\0', b'_nx_rbr_submit\0', b'_nx_rbr_text\0',
             b'nxdp_pattern\0', b'nxdp_video\0', b'_nx_chart_submit\0', b'_nx_chart_text\0',
+            b'nxdp_scan_check\0', b'nxdp_scan\0', b'nxdp_plane\0',
+            b'_nx_scan_check_submit\0', b'_nx_scan_submit\0', b'_nx_scan_text\0',
             b'nxpan_refresh\0', b'nxpan_refresh_info\0', b'_nx_pan_refresh_submit\0', b'_nx_pan_refresh_text\0',
             b'nxdpair_check\0', b'nxdpair_start\0', b'_nx_dpair_input\0',
             b'_nx_dpair_submit\0', b'_nx_dpair_check_submit\0',

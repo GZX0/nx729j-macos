@@ -274,7 +274,7 @@ class Plane {
             !match(dma+0x14,UINT32_MAX,address) || !read(intf+0xac,r.last)) return false;
         if (!(tick%10)) {
             const unsigned delta=r.last-anchor;
-            if (!delta || delta>16) return bad(intf+0xac,r.last);
+            if (delta<3 || delta>16) return bad(intf+0xac,r.last);
             anchor=r.last;
         }
         r.frames=r.last-r.first;
@@ -302,7 +302,7 @@ class Plane {
         finished=true;
         r.released=stop();
         r.retained=!r.released;
-        if (r.released && r.ticks==120 && r.frames>=12) r.phase=Report::Done;
+        if (r.released && r.ticks==120 && r.frames>=48 && r.frames<=110) r.phase=Report::Done;
         return r.released;
     }
 public:

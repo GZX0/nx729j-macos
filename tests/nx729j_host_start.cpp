@@ -103,18 +103,28 @@ struct IOMemoryMap {
     void release() { assert(owned && !M::locked && !M::writes); owned=false; ++closed; }
 };
 #include "nx729j_aux_board.h"
+#include "nx729j_dpu_wire.h"
 static model::Board *displayModel;
-static void IODelay(unsigned us) { elapsed+=us; if (displayModel) displayModel->delayUs(us); }
+static bool scanHeating=false;
+static void IODelay(unsigned us) {
+    elapsed+=us;
+    if (scanModel) {
+        scanModel->delayUs(us);
+        if (scanHeating && scanModel->fetching) thermalResult=1;
+    } else if (displayModel) displayModel->delayUs(us);
+}
 static bool displayWriting;
 static bool coldFixture,coldBusy,coldVeto,coldDp,coldClk,coldBrownout,coldGateFault,coldPan;
 static unsigned coldSeen,coldAt,coldScratch=13;
-static uint32_t regions[17][0x8000/4];
+static uint32_t regions[26][0x8000/4];
 static constexpr uint32_t bases[]={0xc400000,0xc42c000,0xc440000,0xf108000,0xc500000,
-    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000,0xf158000,0xaf08000,0xae90000};
+    0x138000,0x150000,0x110000,0x1fd4000,0xa600000,0xa60c000,0xa6f8000,0x88e0000,0x88e8000,0xf158000,0xaf08000,0xae90000,
+    0xae00000,0xae14000,0xae18000,0xae2c000,0xae34000,0xae38000,0xae48000,0xae50000,0xae6c000};
 static constexpr unsigned sizes[]={0x4000,0x8000,0x8000,0x4000,0x4000,0x4000,0x4000,
-                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000};
+                                  0x4000,0x4000,0x8000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,
+                                  0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000,0x4000};
 static uint32_t &word(unsigned pa) {
-    for (unsigned i=0;i<17;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
+    for (unsigned i=0;i<26;++i) if (pa-bases[i]<sizes[i]) return regions[i][(pa-bases[i])/4];
     assert(false); return regions[0][0];
 }
 struct IODeviceMemory {
@@ -129,15 +139,17 @@ struct IODeviceMemory {
             assert(nx_host_submit(generation)==(highVoltage?-EAGAIN:-EBUSY) &&
                    reports(passive?"host=busy":"host=running"));
         }
-        for (unsigned i=0;i<17;++i) if (base==bases[i]) {
+        for (unsigned i=0;i<26;++i) if (base==bases[i]) {
             assert(n==sizes[i]); dev.index=i; return &dev;
         }
         assert(false); return nullptr;
     }
     IOMemoryMap *map(unsigned mode) {
-        static IOMemoryMap pages[17];
+        static IOMemoryMap pages[26];
         assert(!passive || (index!=4 && index!=9 && index!=12));
-        const bool ro=passive ? index!=2 && !(displayWriting && index>=13) : index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
+        if (index>=17) assert(scanModel && passive);
+        const bool scanWrite=index==18 || index==20 || index==21 || index==23 || index==25;
+        const bool ro=passive ? index!=2 && !(displayWriting && ((index>=13 && index<17) || scanWrite)) : index==0 || index==1 || index==3 || index==6 || index==8 || index==15 || (!coldFixture && (index==5 || index==13));
         assert(index<13 || (index==13 && superFixture) || (index==15 && coldFixture) || displayModel);
         assert(mode==unsigned(ro?7:3) && !pages[index].owned);
         if (++calls==failMap) return nullptr;
@@ -660,6 +672,84 @@ static void superSpeed(const char *mode) {
     if (!loss) assert(!memcmp(saved,regions[13],sizeof saved));
     assert(revoked==unsigned(paired) && !pending);
 }
+static void scanProbe(const char *arg,model::Screen &hw) {
+    scanModel=&hw;
+    displayModel=&hw;
+    auto plane=[](const char *what) {
+        assert(nx_scan_text(line,sizeof line)>0 && strstr(line,what));
+    };
+    const auto next=[](){ ++generation; ++pairId; epoch+=100; };
+    plane("plane=idle");
+    assert(nx_scan_submit(generation)==-EAGAIN && !pending && !hw.writes);
+    assert(!nx_aux_check_submit(generation));
+    run(); next();
+    assert(nx_scan_submit(generation)==-EAGAIN && !fences && !pending);
+    if (strstr(arg,"-advance")) {
+        hw.externalPlane=false;
+        displayWriting=true;
+        assert(!nx_chart_submit(generation));
+        run(); next();
+        assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"chart=sent"));
+        assert(nx_aux_check_submit(generation)<0 && !pending);
+        hw.externalPlane=true;
+        displayWriting=false;
+    }
+    if (strstr(arg,"-conflict")) hw.reg(0x180fc)=16;
+    if (strstr(arg,"-no-provider")) native_ufs_dpu_state=0xdead0001;
+    if (strstr(arg,"-missing")) native_ufs_dpu_map=nullptr;
+    if (strstr(arg,"-heat")) thermalResult=1;
+    const auto prior=fences;
+    assert(!nx_scan_check_submit(generation) && pending && nx_scan_submit(generation)==-EBUSY);
+    plane("plane=running");
+    run(); next();
+    assert(!hw.stores && !hw.mem && fences==prior && mapped==closed && !M::writes);
+    if (thermalResult || hw.reg(0x180fc) || !native_ufs_dpu_map || !word(0xaf0800c) ||
+        native_ufs_dpu_state==0xdead0001) {
+        plane("plane=blocked");
+        assert(nx_scan_submit(generation)<0 && !pending);
+        return;
+    }
+    plane("plane=checked"); plane("phase=2"); plane("stores=0");
+    assert(nx_chart_submit(generation)<0 && nx_aux_submit(generation)<0 && !pending);
+    if (strstr(arg,"-stale")) {
+        ++pairId;
+        assert(nx_scan_submit(generation)<0 && !pending && !fences);
+        return;
+    }
+    if (strstr(arg,"-handoff")) hw.reg(0x160f4)=4;
+    if (strstr(arg,"-pin")) hw.fault=11;
+    if (strstr(arg,"-drop-frame")) hw.fault=15;
+    if (strstr(arg,"-underrun")) hw.fault=17;
+    if (strstr(arg,"-midheat")) scanHeating=true;
+    if (auto *f=strstr(arg,"-fault")) descriptorFault=unsigned(f[6]-'0');
+    displayWriting=true;
+    assert(!nx_scan_submit(generation) && pending);
+    run(); next();
+    assert(!writes && !M::writes && !M::locks && !pending && !hw.fetching);
+    if (hw.fault==11 || descriptorFault==8) {
+        plane("plane=retained"); plane("retained=1");
+        assert(acquired && wired && mapped>closed && !hw.shutdowns && reports("host=retained"));
+    } else {
+        assert(!wired && !acquired && !hw.mapped && !hw.mem && !cleanTo);
+        if (scanHeating) {
+            assert(trips>=3 && hw.stores && hw.release && hw.unmaps && thermalResult);
+            plane("released=1");
+        } else if (hw.fault || descriptorFault || strstr(arg,"-handoff")) {
+            plane("plane=blocked");
+            if (!hw.fault) assert(!hw.maps && !hw.stores);
+        } else {
+            plane("plane=scanned");plane("phase=7");plane("ticks=120 active=0 released=1 retained=0");
+            assert(mapped==closed && hw.maps==1 && hw.unmaps==1 && hw.release==1 && hw.stores==82);
+            assert(fences==hw.writes+hw.stores && !hw.running);
+            assert(nx_aux_text(line,sizeof line)>0 && strstr(line,"aux=scanout") && strstr(line,"step=dp-scan"));
+            assert(nx_chart_text(line,sizeof line)>0 && strstr(line,"chart=scanout") &&
+                   strstr(line,splitLanes?"width=1280 height=720":"width=1920 height=1080"));
+        }
+    }
+    assert(!nx_scan_text(line,16) && !line[0]);
+    assert(nx_scan_check_submit(generation)<0 && nx_aux_check_submit(generation)<0 &&
+           nx_scan_submit(generation)<0 && !pending);
+}
 static void monitorProbe(const char *arg) {
     const bool chart=!strncmp(arg,"aux-chart",9);
     attention=strstr(arg,"-irq")!=nullptr;
@@ -677,7 +767,10 @@ static void monitorProbe(const char *arg) {
     negotiated=0x406b0000;
     bytes[1][0xa]=0x19;
     if (reverse) {word(0xf10b004)=1; bytes[1][0xb]=0xab;}
-    model::Board b(reverse,!warm);
+    model::Screen hw(reverse,!warm,splitLanes);
+    model::Board plain(reverse,!warm);
+    const bool scan=!strncmp(arg,"aux-scan",8);
+    model::Board &b=scan?static_cast<model::Board &>(hw):plain;
     if (splitLanes) b.split();
     if (!strcmp(arg,"aux-rbr-irq-first")) b.wire.serviceAt=1;
     if (!strcmp(arg,"aux-rbr-irq-second")) b.wire.serviceAt=2;
@@ -699,6 +792,11 @@ static void monitorProbe(const char *arg) {
     }
     displayModel=&b;
     for (unsigned i=0;i<b.size;++i) word(b.regs[i].addr)=b.regs[i].value;
+    if (scan) {
+        word(0xaf0800c)=strstr(arg,"-no-clock")?0:1;
+        scanProbe(arg,hw);
+        return;
+    }
     if (!strcmp(arg,"aux-rail")) bytes[8][0x40]=bytes[8][0x42]=128;
     if (!strcmp(arg,"aux-nack")) b.wire.fault=AuxWire::Nack;
     if (!strcmp(arg,"aux-missing")) b.word(0xf15a004)=0;

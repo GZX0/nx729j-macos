@@ -33,6 +33,16 @@ class HostStart(unittest.TestCase):
              "if (auto *p=displayRegister(pa)) { if (displayModel) return displayModel->fetch(pa,v);")
         self.assertEqual(source.count("*p=value;"),1)
         source=source.replace("*p=value;", "*p=value; if (displayModel && !displayModel->put(pa,value)) return false;")
+        self.assertEqual(source.count("*cell=v;"),1)
+        self.assertEqual(source.count("v=*cell;"),1)
+        source=source.replace("*cell=v;", "*cell=v; if (!scanModel->dpuWrite(off,v)) return false;")
+        source=source.replace("v=*cell;", "v=*cell; if (!scanModel->dpuRead(off,v)) return false;")
+        mem=(kit / "NxDpuMemory.h").read_text(encoding="utf-8")
+        mem="\n".join(s for s in mem.splitlines() if not s.startswith('extern "C"'))
+        mem=mem.replace("!&native_ufs_dpu_map || !&native_ufs_dpu_state", "!native_ufs_dpu_map")
+        mem=mem.replace('__asm__ volatile ("dc cvac, %0" :: "r"(ptr+i) : "memory");', "scanClean(ptr+i);")
+        mem=mem.replace('__asm__ volatile ("dsb ish" ::: "memory");', "scanSync();")
+        self.assertNotIn("__asm__",mem)
         hub = (ROOT / "tests/nx729j_usb_hub.cpp").read_text(encoding="utf-8")
         bus_end = hub.index("\n};", hub.index("struct Bus : WireIo {")) + 3
         controller = hub[hub.index("enum Fault {"):bus_end] + "\n"
@@ -51,6 +61,7 @@ class HostStart(unittest.TestCase):
             (folder / "entry.cpp").write_text(source, encoding="utf-8")
             (folder / "xhc.inc").write_text(controller, encoding="utf-8")
             (folder / "NxHostDma.h").write_text(domain, encoding="utf-8")
+            (folder / "NxDpuMemory.h").write_text(mem, encoding="utf-8")
             exe = folder / ("worker.exe" if os.name == "nt" else "worker")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder,
@@ -79,6 +90,12 @@ class HostStart(unittest.TestCase):
                          "ss-hid-other", "ss-refuse", "ss-5", "ss-10", "ss-reverse", "ss-drop", "ss-mismatch",
                          "ss-descriptor", "ss-speed", "ss-cap", "ss-bos-prefix", "ss-bos-rate", "ss-bos-short", "ss-bos-change",
                          "aux-chart", "aux-chart-no-frame", "aux-chart-irq", "aux-irq", "aux-irq-lost",
+                         "aux-scan", "aux-scan-utmi", "aux-scan-irq", "aux-scan-reverse", "aux-scan-split",
+                         "aux-scan-split-utmi-warm-xo-reverse", "aux-scan-reverse-split-irq",
+                         "aux-scan-no-clock", "aux-scan-conflict", "aux-scan-no-provider", "aux-scan-stale",
+                         "aux-scan-missing", "aux-scan-handoff", "aux-scan-heat", "aux-scan-midheat",
+                         "aux-scan-pin", "aux-scan-drop-frame", "aux-scan-underrun", "aux-scan-advance",
+                         *(f"aux-scan-fault{i}" for i in range(1,9)),
                          "aux-chain", "aux-rbr-irq-first", "aux-rbr-irq-second",
                          "aux-rbr", "aux-rbr-busy", "aux-rbr-noeq", "aux-rbr-reverse",
                          "aux-cold", "aux-warm", "aux-reverse", "aux-drop", "aux-nack",

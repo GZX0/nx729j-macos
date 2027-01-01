@@ -28,13 +28,34 @@ fake_sysctl() {
         "-w kern.nxaux_probe=10") echo aux-read >> calls; : > started ;;
         "-w kern.nxdp_train=10") echo train >> calls; : > started; : > training ;;
         "-w kern.nxdp_pattern=10") echo chart >> calls; : > started; : > chart ;;
+        "-w kern.nxdp_scan_check=9") echo inspect >> calls; : > inspect ;;
+        "-w kern.nxdp_scan=10") echo scan >> calls; : > started; : > scan ;;
+        "-n kern.nxdp_plane")
+            provider=80000003
+            if [ "$fault" = dead ]; then provider=dead0002; fi
+            if [ "$fault" = handoff ] && [ -f two ]; then provider=80000004; fi
+            if [ "$fault" = switched ] && [ -f started ]; then provider=80000005; fi
+            common="mdp=90000000 provider=$provider internal=00000002 mux=000f000f reg=00000000 value=00000000"
+            if [ -f started ]; then
+                a=97; z=168; pages=2028; pinned=0
+                if [ "$fault" = wrap ]; then a=4294967290; z=65; fi
+                if [ "$fault" = split ]; then pages=900; fi
+                if [ "$fault" = wrongmem ]; then pages=2024; fi
+                if [ "$fault" = missingframe ]; then z=160; fi
+                if [ "$fault" = pinned ]; then pinned=1; fi
+                echo "plane=scanned gen=10 input=5 phase=7 $common pages=$pages stores=82 first=$a last=$z frames=71 ticks=120 active=0 released=1 retained=$pinned"
+            else
+                echo "plane=checked gen=9 input=4 phase=2 $common pages=0 stores=0 first=0 last=0 frames=0 ticks=0 active=0 released=0 retained=0"
+            fi ;;
         "-n kern.nxdp_video")
             count=61; width=1920; height=1080; idle=1
             if [ "$fault" = split ]; then width=1280; height=720; fi
             if [ "$fault" = badframes ]; then count=2; fi
             if [ "$fault" = baddim ]; then width=1280; fi
             if [ "$fault" = noidle ]; then idle=0; fi
-            echo "chart=sent gen=10 input=5 stage=7 width=$width height=$height hz=60 frames=$count ticks=120 ready=00000001 events=00000049 idle=$idle restored=1" ;;
+            source=sent
+            if [ -f scan ] && [ "$fault" != wrongsource ]; then source=scanout; fi
+            echo "chart=$source gen=10 input=5 stage=7 width=$width height=$height hz=60 frames=$count ticks=120 ready=00000001 events=00000049 idle=$idle restored=1" ;;
         "-n kern.nxdp_link")
             stable=1; remote=1; width=1920; height=1080; lanes=4; status=017777
             if [ "$fault" = split ]; then width=1280; height=720; lanes=2; status=010077; fi
@@ -51,10 +72,13 @@ fake_sysctl() {
                 label=read; step=dp-aux
                 if [ -f training ] && [ "$fault" != oldread ]; then label=trained; step=dp-rbr; fi
                 if [ -f chart ]; then label=pattern; step=dp-chart; fi
+                if [ -f scan ]; then label=scanout; step=dp-scan; fi
                 echo "aux=$label gen=10 input=5 step=$step stage=12 $common writes=1518 restored=$restore frames=66 ok=66 defer=0 stat=00000008 err=0 edid=256 lanes=4 rate=810000 modes=2 width=1920 height=1080 hz=60 converter=0"
             elif [ "$fault" = blocked ]; then echo "aux=blocked gen=9 input=4"
             else
-                echo "aux=checked gen=9 input=4 step=dp-check stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
+                step=dp-check
+                if [ -f inspect ]; then step=dp-inspect; fi
+                echo "aux=checked gen=9 input=4 step=$step stage=5 $common writes=0 restored=0 frames=0 ok=0 defer=0 stat=00000000 err=0 edid=0 lanes=0 rate=0 modes=0 width=0 height=0 hz=0 converter=0"
             fi ;;
         "-n kern.nxpan_refresh_info")
             if [ -f refreshed ]; then
@@ -69,6 +93,7 @@ fake_sysctl() {
             else echo "pan_refresh=idle gen=0 base=0 notices=5"; fi ;;
         "-w kern.nxpan_refresh=10") echo refresh >> calls; : > refreshed ;;
         "-n kern.nxalt") echo "alt=dp-hpd-low port=0 events=6" ;;
+        "-n kern.nxdp_scan_check kern.nxdp_scan kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_pattern kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxdp_train kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
         "-n kern.nxaux_check kern.nxaux_probe kern.nxpan kern.nxalt kern.nxpan kern.nxhost"|\
@@ -170,6 +195,7 @@ class DisplayHid(unittest.TestCase):
                              f"{fault} {p.stderr} {p.stdout}")
             if not want:
                 expects={"refresh-pan":"alt=dp-hpd-low","check-aux":"aux=checked","probe-aux":"width=1920","train-link":"rbr=trained","test-pattern":"chart=sent"}
+                expects.update({"check-scanout":"plane=checked","test-scanout":"plane=scanned"})
                 self.assertIn(expects.get(arg.removesuffix("-pin-d"),"inputs=2"),p.stdout)
 
     def test_aux(self):
@@ -204,6 +230,21 @@ class DisplayHid(unittest.TestCase):
         for fault in ("voltage","contract","stale","changed"):
             self.simulate(fault,1,"measure aux-check measure",arg="train-link")
         self.simulate("expired",1,"",arg="train-link")
+
+    def test_scanout(self):
+        self.simulate("ok",0,"measure inspect",arg="check-scanout")
+        self.simulate("split",0,"measure inspect",arg="check-scanout-pin-d")
+        self.simulate("ok",1,"",arg="test-scanout-pin-d")
+        self.simulate("dead",1,"measure inspect",arg="test-scanout")
+        self.simulate("handoff",1,"measure inspect measure",arg="test-scanout")
+        trace="measure inspect measure scan"
+        self.simulate("ok",0,trace,arg="test-scanout")
+        self.simulate("wrap",0,trace,arg="test-scanout")
+        self.simulate("pulse",0,trace,arg="test-scanout")
+        self.simulate("split",0,trace,arg="test-scanout-pin-d")
+        for fault in ("pinned","missingframe","wrongsource","wrongmem","switched","baddim","badlanes","dirty"):
+            with self.subTest(fault=fault):
+                self.simulate(fault,1,trace,arg="test-scanout")
 
     def test_pattern(self):
         self.simulate("ok",0,"measure aux-check measure chart",arg="test-pattern")

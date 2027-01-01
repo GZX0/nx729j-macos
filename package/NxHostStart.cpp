@@ -20,6 +20,7 @@
 #include "NxUsbHid.h"
 #include "NxHidWatch.h"
 #include "NxDpProbe.h"
+#include "NxDpuMemory.h"
 extern "C" bool nx_hid_watch_begin(unsigned,unsigned,unsigned);
 extern "C" int nx_hid_watch_live(unsigned);
 extern "C" void nx_hid_watch_end(unsigned,bool,unsigned);
@@ -79,6 +80,8 @@ struct DisplayResult {
     unsigned page=0;
     const char *step=nullptr;
     bool ready=false;
+    bool scan=false;
+    nx_dpu::Report plane{};
 };
 DisplayResult displayHistory{};
 unsigned displayBusy;
@@ -92,16 +95,18 @@ struct DisplaySteps {
     nx_dp_aux::Snapshot before{};
     nx_dp_aux::Sink sink{};
     bool permits(unsigned op,const nx_display_usb::Link &next,unsigned notices,unsigned reverse) const {
-        return !level || (level<7 && (op==4 || op>level) && reverse==before.direction &&
+        return !level || (level<10 && ((level<7 && op==4) || op>level) && reverse==before.direction &&
                notices==indications && next.sampled>link.sampled && next.sameAttachment(link));
     }
     void complete(bool pass,unsigned op,const Summary &p,const nx_dp_aux::Report &d) {
-        level=7;
-        if (!pass || op>=7 || d.dirty || !d.restored || d.link.pending ||
+        level=11;
+        if (!pass || op>=10 || d.dirty || !d.restored || d.link.pending ||
             d.stage!=nx_dp_aux::Report::Complete || !d.writes ||
             d.sink.error || !d.sink.edid || !d.sink.modes) return;
-        if (op==6 && (d.link.stage!=nx_dp_aux::LinkResult::Done || !d.link.stable ||
+        if (op>=6 && (d.link.stage!=nx_dp_aux::LinkResult::Done || !d.link.stable ||
                      !d.link.sourceRestored || !d.link.receiverRestored)) return;
+        if (op==7 && (d.video.stage!=nx_dp_aux::Video::Stopped || !d.video.sent ||
+                      !d.video.idle || !d.video.restored)) return;
         link=p.link;
         indications=p.indications;
         before=d.before;
@@ -133,9 +138,16 @@ struct Region {
     }
 };
 
-class Machine final {
+class Machine final : public nx_dpu::Memory {
     enum Index { Arb, Config, Obs, Pin, Gcc, Power, Reset, Ref, Core, Global, Scratch, Phy, Tx, Combo, AuxSwitch, DispClock, Dptx, Count };
     Region pages[Count]{};
+    // DPU-relative windows only. Keep MDP, peer CTLs, merge and INTF3
+    // read-only even in the DPU stage. Actual access is register-scoped.
+    static constexpr unsigned aperture[]={0x00000,0x14000,0x18000,0x2c000,0x34000,0x38000,0x48000,0x50000,0x6c000};
+    Region dpu[sizeof(aperture)/sizeof(*aperture)]{};
+    static constexpr bool canWrite(unsigned off) {
+        return off==0x14000 || off==0x2c000 || off==0x34000 || off==0x48000 || off==0x6c000;
+    }
     br_arbiter arb{};
     sense_detail::Channel rep{}, cc{};
     dma::HostDma domain{};
@@ -144,8 +156,9 @@ class Machine final {
     unsigned gen=0, pair=0, op=0;
     bool mapped=false, owner=false, invalid=false, powered=false, host=false;
     Summary report{};
-    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, outlets;
+    const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, outlets;
     nx_dp_aux::Report auxReport{};
+    nx_dpu::Report scanReport{};
     bool parked=false;
     bool monitoring=false;
     unsigned maxMbps=0;
@@ -210,6 +223,8 @@ class Machine final {
                 pages[AuxSwitch].open(0xf158000,0x4000,auxDrive) &&
                 pages[DispClock].open(0xaf08000,0x4000,auxDrive) &&
                 pages[Dptx].open(nx_dp_aux::dp,0x4000,auxDrive);
+            for (unsigned j=0;mapped && scan && j<sizeof(dpu)/sizeof(*dpu);++j)
+                mapped=dpu[j].open(nx_dpu::base+aperture[j],0x4000,auxDrive && canWrite(aperture[j]));
         }
         return mapped;
     }
@@ -587,7 +602,9 @@ public:
         :gen(generation),pair(inputGen),auditOnly(passive),sourcePort((passive || hid) && source),
          hidTrial(hid && !passive),screen(display==1 || display==2 || display>=4),
          assigned((display==1 && hid) || display>=4),dataOnly(display==2 && hid),super(display==3),cold(coldStart),
-         auxOnly(display>=4),auxDrive(display>=5),training(display==6 || display==7),chart(display==7),outlets(allowOutlets),previous(prior) {}
+         auxOnly(display>=4),auxDrive((display>=5 && display<=7) || display==10),
+         training(display==6 || display==7 || display==10),chart(display==7 || display==10),
+         scan(display==9 || display==10),outlets(allowOutlets),previous(prior) {}
     // Board-side AUX transport. The address ranges below are deliberately
     // disjoint from DPU, DSI, content protection registers and all PHY TX
     // lanes. No writable USB aperture exists during either display pass.
@@ -622,9 +639,35 @@ public:
         const auto at=nowMs();
         if (at<verified) return false;
         if (!verified || at-verified>=4) {
+            if (scan && temperature()!=nx_hid_watch::Ok) return false;
             if (!line() || (!parked && !halted(this)) || !owned()) return false;
             verified=at;
         }
+        return true;
+    }
+    bool dpuOwned() {
+        return scan && owned() && (pages[DispClock].va[0xc/4]&0x80000001u)==1;
+    }
+    volatile uint32_t *dpuRegister(unsigned off) {
+        if (!nx_dpu::readable(off) || !dpuOwned()) return nullptr;
+        for (unsigned j=0;j<sizeof(dpu)/sizeof(*dpu);++j) {
+            if (off-aperture[j]<0x4000 && dpu[j].va)
+                return dpu[j].va+(off-aperture[j])/4;
+        }
+        return nullptr;
+    }
+    bool dpuRead(unsigned off,unsigned &v) {
+        auto *cell=dpuRegister(off);
+        if (!cell) return false;
+        v=*cell;
+        return true;
+    }
+    bool dpuWrite(unsigned off,unsigned v) {
+        if (!auxDrive || !nx_dpu::writable(off) || !canWrite(off&~0x3fffu)) return false;
+        auto *cell=dpuRegister(off);
+        if (!cell) return false;
+        *cell=v;
+        fence();
         return true;
     }
     bool fetch(unsigned pa,unsigned &v) {
@@ -649,6 +692,7 @@ public:
             case 0xae90020: case 0xae90230: case 0xae90234: case 0xae90238:
             case 0xae9023c: case 0xae90240: case 0xae9024c: break;
             case 0xae90024: if (!chart || (value&~(nx_dp_aux::chart::events<<1))) return false; break;
+            case nx_dp_aux::chart::p0+0x88: if (!scan) return false; break;
             default: if ((pa<0x88eaa20 || pa>0x88eaa44) && (!training || !nx_dp_aux::rbr::allowed(pa)) &&
                          (!chart || !nx_dp_aux::chart::allowed(pa))) return false;
         }
@@ -686,7 +730,11 @@ public:
         }
         if (target.generation!=gen || target.event!=report.link.event ||
             target.path!=(pin11()?nx_dp_switch::Path::Reverse:nx_dp_switch::Path::Normal)) return false;
-        report.step=chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        report.step=scan?(auxDrive?"dp-scan":"dp-inspect"):chart?"dp-chart":training?"dp-rbr":auxDrive?"dp-aux":"dp-check";
+        static nx_dpu::Storage scratch{};
+        nx_dpu::Plane<Machine> plane(*this,scratch,scanReport);
+        if (scan && !plane.inspect(auxDrive ? &displayHistory.plane.info : nullptr)) return false;
+        auto feed=plane.feed();
         static nx_dp_aux::VideoBank fields{};
         static nx_dp_aux::TxBank bank{};
         static nx_dp_aux::Scratch storage{};
@@ -694,10 +742,13 @@ public:
         const auto &usb=report.displayClock;
         const bool ok=probe.run(target,pair,!auxDrive,displayHistory.result.before,storage,training?&bank:nullptr,
                                 chart?&fields:nullptr,usb.independent()?usb.choice:0,
-                                auxDrive && displaySteps.level?&displaySteps.sink:nullptr);
-        report.writes=auxReport.writes;
+                                auxDrive && displaySteps.level?&displaySteps.sink:nullptr,
+                                scan && auxDrive ? &feed : nullptr);
+        if (scanReport.retained) auxReport.dirty=true;
+        report.writes=auxReport.writes+scanReport.stores;
         report.reg=auxReport.reg; report.last=auxReport.value;
-        if (!ok || !line() || !owned() ||
+        if (!ok || !line() || !owned() || (scan && (!dpuOwned() || scanReport.retained ||
+            (auxDrive && (scanReport.phase!=nx_dpu::Report::Done || !scanReport.released)))) ||
             (displaySteps.level && !displaySteps.before.same(auxReport.before))) {
             auxReport.sink.clearResult(); return false;
         }
@@ -718,7 +769,7 @@ public:
         report.step="maps";
         if (!open()) return false;
         owner=true;
-        if (!auditOnly || auxDrive) {
+        if (!auditOnly || auxDrive || scan) {
             const auto heat=temperature();
             if (heat!=nx_hid_watch::Ok) {
                 report.step=heat==nx_hid_watch::Heat?"heat":"tsens";
@@ -871,6 +922,7 @@ public:
         if ((s.auditOnly && !s.auxReport.dirty) || done==Retryable) {
             s.owner=false;
             for (auto &w:s.pages) w.close();
+            for (auto &w:s.dpu) w.close();
         }
         while (!take()) IOSleep(1);
         if (s.auditOnly) {
@@ -880,13 +932,13 @@ public:
             if (s.auxOnly) {
                 s.auxReport.generation=s.gen;
                 s.auxReport.input=s.pair;
-                displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass};
+                displayHistory={s.auxReport,s.report.rails,s.report.page,s.report.step,pass,s.scan,s.scanReport};
                 displayBusy=0;
-                if (s.auxDrive) displaySteps.complete(pass,s.chart?7:s.training?6:5,s.report,s.auxReport);
+                if (s.auxDrive) displaySteps.complete(pass,s.scan?10:s.chart?7:s.training?6:5,s.report,s.auxReport);
                 if (s.auxReport.dirty) {
                     history=s.report;
                     history.step="dp-retained";
-                    history.writes=s.auxReport.writes;
+                    history.writes=s.auxReport.writes+s.scanReport.stores;
                 }
             }
             auditHistory=s.report;
@@ -939,6 +991,7 @@ extern "C" int nx_host_rearm(unsigned gen) {
 // mux. Mode 6 trains an assigned 2/4-lane RBR link. Only mode 7 may additionally
 // run the P0 checkerboard. Neither has DMA or a desktop framebuffer.
 // Mode 8 is a separate cold USB-only PHY request, never a fallback.
+// 9 audits an idle DPU path. Only 10 can pair with 9 and wire memory.
 // Bit 4 is a distinct HID launch on a powered hub, never on OTG. It
 // authorizes per-port class requests, not a phone supply or PHY vote.
 static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0) {
@@ -947,9 +1000,10 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (cold) display=3;
     display&=~16u;
     if (outlets && (audit || !hid || display>2)) return -EINVAL;
-    const bool auxOnly=display>=4 && display<=7,auxDrive=display>=5 && display<=7;
+    const bool scan=display==9 || display==10;
+    const bool auxOnly=(display>=4 && display<=7) || scan,auxDrive=(display>=5 && display<=7) || display==10;
     const bool screen=display==1 || display==2 || auxOnly,dataOnly=display==2,super=display==3;
-    if (display>7 || (dataOnly && !hid) || (auxOnly && (!audit || hid))) return -EINVAL;
+    if ((display>7 && !scan) || (dataOnly && !hid) || (auxOnly && (!audit || hid))) return -EINVAL;
     using namespace nx_usb::powered;
     if (gen<2 || !nx_online::allowed()) return -EINVAL;
     // screen+audit is telemetry only. screen+hid+audit is a separate
@@ -1006,7 +1060,8 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
     if (auxOnly && (requested || !displaySteps.permits(display,link,indications,reverse))) {
         drop();return -EALREADY;
     }
-    if (auxDrive && (!displayHistory.ready || !auditHistory.display ||
+    if (auxDrive && (!displayHistory.ready || !auditHistory.display || scan!=displayHistory.scan ||
+        (scan && displayHistory.plane.phase!=nx_dpu::Report::Idle) ||
         displayHistory.result.stage!=nx_dp_aux::Report::Qualified ||
         displayHistory.result.generation!=auditHistory.generation ||
         gen-1!=auditHistory.generation || token-1!=auditHistory.pair ||
@@ -1101,6 +1156,30 @@ extern "C" int nx_ss_cold_hid_submit(unsigned gen) {return nxHostQueue(gen,false
 extern "C" int nx_aux_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,4);}
 extern "C" int nx_aux_submit(unsigned gen) {return nxHostQueue(gen,true,false,5);}
 extern "C" int nx_chart_submit(unsigned gen) {return nxHostQueue(gen,true,false,7);}
+extern "C" int nx_scan_check_submit(unsigned gen) {return nxHostQueue(gen,true,false,9);}
+extern "C" int nx_scan_submit(unsigned gen) {return nxHostQueue(gen,true,false,10);}
+extern "C" int nx_scan_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"plane=busy");
+    const auto pending=displayBusy;
+    const auto snapshot=displayHistory;
+    drop();
+    if (pending) return snprintf(out,n,"plane=running gen=%u",pending);
+    if (!snapshot.scan) return snprintf(out,n,"plane=idle");
+    const auto &d=snapshot.result;
+    const auto &r=snapshot.plane;
+    const char *tag=d.dirty || r.retained ? "retained" : !snapshot.ready ? "blocked" :
+                    r.phase==nx_dpu::Report::Idle ? "checked" :
+                    r.phase==nx_dpu::Report::Done && r.released && !r.active ? "scanned" : "blocked";
+    const int k=snprintf(out,n,
+        "plane=%s gen=%u input=%u phase=%u mdp=%08x provider=%08x internal=%08x mux=%08x "
+        "reg=%08x value=%08x pages=%u stores=%u first=%u last=%u frames=%u ticks=%u active=%u released=%u retained=%u",
+        tag,d.generation,d.input,unsigned(r.phase),r.info.revision,r.info.provider,r.info.internal,r.info.mux,
+        r.reg,r.value,r.mapped,r.stores,r.first,r.last,r.frames,r.ticks,unsigned(r.active),unsigned(r.released),unsigned(r.retained));
+    if (k<=0 || size_t(k)>=n) {out[0]=0;return 0;}
+    return k;
+}
 extern "C" int nx_chart_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;
@@ -1112,7 +1191,8 @@ extern "C" int nx_chart_text(char *out,size_t n) {
     const auto &d=snapshot.result;
     const auto &v=d.video;
     if (!d.generation || !v.stage) return snprintf(out,n,"chart=idle");
-    const char *outcome=d.dirty?"retained":snapshot.ready && v.stage==nx_dp_aux::Video::Stopped?"sent":"blocked";
+    const char *outcome=d.dirty?"retained":snapshot.ready && v.stage==nx_dp_aux::Video::Stopped?
+                        (snapshot.scan?"scanout":"sent"):"blocked";
     const int k=snprintf(out,n,
         "chart=%s gen=%u input=%u stage=%u width=%u height=%u hz=%u frames=%u ticks=%u "
         "ready=%08x events=%08x idle=%u restored=%u",
@@ -1158,6 +1238,7 @@ extern "C" int nx_aux_text(char *out,size_t n) {
     const auto &s=d.sink;
     const char *label=d.dirty ? "retained" : !r.ready ? "blocked" :
                       d.stage==nx_dp_aux::Report::Qualified ? "checked":
+                      r.scan && r.plane.phase==nx_dpu::Report::Done ? "scanout":
                       d.video.stage==nx_dp_aux::Video::Stopped ? "pattern":
                       d.link.stage==nx_dp_aux::LinkResult::Done ? "trained":"read";
     const int size=snprintf(out,n,
