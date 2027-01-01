@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// One opt-in CDC ACM on the already clocked and stopped device route.
+// One opt-in CDC ACM or CDC NCM on the already clocked, halted route.
 // IO is the narrow NxUsbPort adapter. No access to a host aperture,
 // power source, PHY tuning, role switch or an early-boot SMMU mapping.
 #pragma once
@@ -7,13 +7,13 @@
 #include "NxUsbSerial.h"
 
 namespace nx_usb::pc {
-template<class IO> class Peripheral final {
+template<class IO,class Pipe=Acm> class Peripheral final {
     Backend bus{};
     IO io{};
     Activity status{};
-    Serial<Peripheral,true> serial{};
+    Serial<Peripheral,true,Pipe> serial{};
     DualSession<Peripheral> dual{*this};
-    friend class Serial<Peripheral,true>;
+    friend class Serial<Peripheral,true,Pipe>;
     friend class DualSession<Peripheral>;
     bool attempted=false,blocked=false,closing=false;
     uint64_t started=0,client=0,last=0;
@@ -113,7 +113,7 @@ public:
     Peripheral(const Peripheral &)=delete;
     Peripheral &operator=(const Peripheral &)=delete;
     Phase phase() const {return serial.phase();}
-    Acm &pipe() {return serial.pipe();}
+    Pipe &pipe() {return serial.pipe();}
     const Activity &activity() const {return status;}
     static void registered(void *ctx) {
         auto &self=*static_cast<Peripheral *>(ctx);
@@ -123,11 +123,13 @@ public:
     bool start(const Backend &ops) {
         if (attempted) return false;
         attempted=true;
-        if (!ops.valid()) return fail(Owner);
+        if (!ops.valid() || ops.network!=Pipe::network) return fail(Owner);
+        if constexpr (Pipe::network) if (!pipe().prepared()) return fail(Node);
         bus=ops;
         note(Mappings);
         if (!bus.monitor(bus.context) || !bus.local(bus.context,bus.window,bus.config) ||
             !io.prepare() || !io.bindComputer(bus.misc)) return fail(Port);
+        if constexpr (Pipe::network) if (!io.networkOnly()) return fail(Port);
         note(Handoff);
         if (!handoff(true) || !serial.start(*this,bus.window,bus.config) ||
             !dual.active() || !local()) return fail(Gadget);
@@ -145,11 +147,16 @@ public:
         ++status.polls;
         const auto previous=status;
         serial.activity(status);
+        if constexpr (Pipe::network) {
+            if (status.net.ended || status.net.reason) return fail(Node);
+            if (status.badBlocks>=8) return fail(Gadget);
+        }
         if (!status.configured && now-started>=30000000) return fail(WaitHost);
         if (status.open) client=now;
         if (now-client>=90000000) return fail(WaitClient);
         if (!(status.polls%128) || status.dtr!=previous.dtr || status.open!=previous.open ||
-            status.connects!=previous.connects || status.configured!=previous.configured)
+            status.connects!=previous.connects || status.configured!=previous.configured ||
+            status.node!=previous.node || status.net.links!=previous.net.links)
             note(Ready);
         return true;
     }

@@ -43,11 +43,96 @@ def prepare(source, output):
            b'"NX729J USB serial", "NX729JACM", "NX729J ACM"')
     change(desc, b"kStringCountAcm = 7", b"kStringCountAcm = 5")
     core = "Dwc3Gadget.h"
+    # NCM is a second, explicitly requested personality, never a combined
+    # function. Use precisely the endpoint numbers audited for ACM. No
+    # additional FIFO, endpoint register aperture or DMA window.
+    change(desc, b'"erhai user pipe",\n                                    "erhai input", "erhai network", "025049414E03"',
+           b'"024E58729A02"')
+    change(desc, b"kStrNet = 7, kStrNetMac = 8", b"kStrNet = 4, kStrNetMac = 5")
+    change(desc, b"const char *s = kStrings[index];", b"""\
+const char *s = kStrings[index];
+  if (count == kStringCount) {
+    if (index == 2) s = "NX729J USB Ethernet";
+    if (index == 3) s = "NX729JNCM";
+    if (index == 4) s = "NX729J NCM";
+  }""")
+    change(desc, b"0x50, 0x49, 0x41, 0x4e, 0x02", b"0x4e, 0x58, 0x72, 0x9a, 0x01")
+    change(desc, b"0x50, 0x49, 0x41, 0x4e, 0x03", b"0x4e, 0x58, 0x72, 0x9a, 0x02")
+    change(desc, b"kNetNotifyEp = notifyEp(kNetSlot), kNetBulkEp = bulkEp(kNetSlot)",
+           b"kNetNotifyEp = notifyEp(0), kNetBulkEp = bulkEp(0)")
+    change(desc, b"  const uint16_t mps = highSpeed ? 512 : 64;",
+           b"  if (ports != (net ? 0u : 1u)) return 0;\n  const uint16_t mps = highSpeed ? 512 : 64;")
     change(core, b"    portCount = ports < 1 ? 1 : ports > kPorts ? kPorts : ports;",
-           b"    (void)ports; portCount = 1;")
-    change(core, b"    netOn = net;", b"    (void)net; netOn = false;")
+           b"    portCount = (net && ports == 0) ? 0 : 1;")
+    change(core, b"    netOn = net;", b"    netOn = (net && portCount == 0);")
+    change(core, b"if (phys >= kNetNotifyPhys) endXfer(phys);",
+           b"if (netOn && phys >= kNetNotifyPhys) endXfer(phys);")
+    change(core, b"if (phys >= kNetNotifyPhys) {", b"if (netOn && phys >= kNetNotifyPhys) {")
+    change(core, b"deviceDescriptor(data, cap, productId); break;",
+           b"deviceDescriptor(data, cap, productId); if (n && netOn) data[12] = 1; break;")
     change(core, b"      if (index >= 2 * portCount) return stall;",
-           b"      if (!configured() || index != 0) return stall;")
+           b"      if (netOn || !configured() || index != 0) return stall;")
+    change(core, b"if (in || length || index >= interfaces() || !stats.configuration) return stall;",
+           b"if (in || length || recipient != 1 || index >= interfaces() || !stats.configuration) return stall;")
+    change(core, b"if (in || length || value > 1 || !stats.address) return stall;",
+           b"if (in || length || recipient || index || value > 1 || !stats.address) return stall;")
+    change(core, b"  uint16_t netSeq;", b"""\
+  unsigned nxNetLimit = ncm::kMaxDatagrams, nxNetOut = 0;
+  uint16_t netSeq;""")
+    change(core, b"    switch (request) {\n    case GET_NTB_PARAMETERS:", b"""\
+    if (!configured() || (in && (!length || value))) return stall;
+    switch (request) {
+    case GET_NTB_PARAMETERS:""")
+    change(core, b"      if (in || length) return stall;\n      netStats.filter = value;",
+           b"      if (in || length || value > 31) return stall;\n      netStats.filter = value;")
+    change(core, b"""\
+    case SET_NTB_INPUT_SIZE:
+    case SET_MAX_DATAGRAM_SIZE:
+    case SET_NET_ADDRESS:
+    case SET_ETHERNET_MULTICAST_FILTERS:
+      if (in || length > Layout::kEp0Bytes || (request == SET_NTB_INPUT_SIZE && length != 4 && length != 8)) return stall;
+      if (!length) return none;""", b"""\
+    case SET_NTB_INPUT_SIZE:
+      if (in || value || (length != 4 && length != 8) || netAlt != 0) return stall;
+      nxNetOut = length;""")
+    change(core, b"        if (phys == 0 && outPort >= 0) dataOut(residual <= ep[0].posted ? ep[0].posted - residual : 0);", b"""\
+        if (phys == 0 && outPort >= 0) {
+          const auto bytes = residual <= ep[0].posted ? ep[0].posted - residual : 0;
+          if (outPort == int(kNetSlot)) {
+            const auto *p = h->dma() + Layout::kEp0;
+            if (!netOn || bytes != nxNetOut || ncm::rd32(p) < ncm::kNtbMinIn ||
+                (bytes == 8 && ncm::rd16(p + 6))) { stallRestart(); return; }
+            const unsigned frames = bytes == 8 ? ncm::rd16(p + 4) : 0;
+            nxNetLimit = frames && frames < ncm::kMaxDatagrams ? frames : ncm::kMaxDatagrams;
+          }
+          dataOut(bytes);
+        }""")
+    change(core, b"    while (const uint32_t room = w.room()) {",
+           b"    while (const uint32_t room = w.room()) {\n      if (w.count() >= nxNetLimit) break;")
+    change(core, b"    endXfer(kNetInPhys);\n    ep[kNetOutPhys].configured", b"""\
+    endXfer(kNetInPhys);
+    endXfer(kNetNotifyPhys);
+    if (wedged_) return false;
+    if (netAlt == 1) h->netLink(false, 0);
+    netAlt = 0;
+    netStats.alt = 0;
+    ep[kNetOutPhys].configured""")
+    change(core, b'      endXfer(kNetNotifyPhys);   // a "connected" the host has not read yet is not true any more',
+           b"      nxNetLimit = ncm::kMaxDatagrams;")
+    change(core, b"    netAlt = netAltNew;", b"    netAlt = netAltNew;\n    pendNetAlt = false;")
+    change(core, b"    netStats.ntbInSize = ncm::kNtbMax;\n    if (was)",
+           b"    netStats.ntbInSize = ncm::kNtbMax;\n    nxNetLimit = ncm::kMaxDatagrams;\n    if (was)")
+    change(core, b"        netReceived(residual <= e.posted ? e.posted - residual : 0);", b"""\
+        if (netAlt != 1 || e.posted != ncm::kNtbMax || residual > e.posted) {
+          markWedged("NX729J invalid NCM completion", phys); return;
+        }
+        netReceived(e.posted - residual);""")
+    change("Ncm.h", b"#include <stdint.h>", b'#include <stdint.h>\n#include "NxNcmBlock.h"')
+    change("Ncm.h", b"  wr16(o + 26, 0);       // wNtbOutMaxDatagrams: no limit",
+           b"  wr16(o + 26, kMaxDatagrams);   // wNtbOutMaxDatagrams")
+    change("Ncm.h", b"  NtbResult r;", b"""\
+  NtbResult r;
+  if (!nx_usb::ncm::valid(b, got)) { r.error = "invalid NX729J NTB16"; return r; }""")
     # A new DTR session must never inherit TRBs from a preceding connection.
     # SET_CONFIGURATION(0) also closes the port, even without a DTR change.
     change(core, b"      lineState[pendLinePort] = pendLineValue;", b"""\

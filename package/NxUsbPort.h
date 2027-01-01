@@ -26,7 +26,7 @@ class Port final {
     };
     Mapping windows[Count]{};
     SenseChannels channels{};
-    bool attempted = false, ready = false;
+    bool attempted = false, ready = false, network = false;
     unsigned dualStep = 0;
     uint32_t computerMisc = 0;
     Vbus previous = Vbus::Unknown;
@@ -149,7 +149,7 @@ class Port final {
                    load(Dwc, 0x408) == 0x80001000u && load(Dwc, 0x720) == 3;
         }
         case 0xc708: return v == 0x20f;
-        case 0xc720: return v == 3 || v == 0x3b;
+        case 0xc720: return v == 3 || v == 0x3b || (network && v==0x0b);
         default:
             return off >= 0xc800 && off < 0xc860 && endpoint(off, v);
         }
@@ -166,6 +166,13 @@ public:
     bool bindComputer(uint32_t misc) {
         if (!ready || dualStep || computerMisc || (misc!=0xa9 && misc!=0xab)) return false;
         computerMisc=misc;
+        return true;
+    }
+    // NCM alternate 0 has only EP0 and the notification endpoint.
+    // No FIFO resizing or expansion of the endpoint register aperture.
+    bool networkOnly() {
+        if (!computerMisc || network || dualStep || !dualPeripheralReady() || !stopped()) return false;
+        network=true;
         return true;
     }
     bool prepare() {

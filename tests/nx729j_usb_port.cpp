@@ -229,6 +229,7 @@ struct OnlineIo {
     bool prepare() {return port.prepare();}
     bool healthy() {return port.healthy();}
     bool bindComputer(unsigned m) {return port.bindComputer(m);}
+    bool networkOnly() {return port.networkOnly();}
     bool dualPeripheralReady() {return port.dualPeripheralReady();}
     bool readPhysical(uint64_t a,uint32_t &v) {return port.readPhysical(a,v);}
     bool writeDualScratch(uint64_t a,uint32_t v) {return port.writeDualScratch(a,v);}
@@ -239,6 +240,7 @@ struct OnlineIo {
     void udelay(unsigned us) {port.udelay(us);}
     uint64_t nowUs() {return port.nowUs();}
 };
+#include "nx729j_ncm_wire.h"
 static void online() {
     using namespace sm8750usb::dwc3;
     using Dev=pc::Peripheral<OnlineIo>;
@@ -445,6 +447,7 @@ int main() {
 #if WITH_GADGET
     gadget();
     online();
+    networkCases();
 #endif
     observer(); // leaves channels permanently retired after timeout
     return 0;

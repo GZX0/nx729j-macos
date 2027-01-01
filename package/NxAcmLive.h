@@ -3,6 +3,7 @@
 // worker, SID and boot-lifetime retention rules as the host controller.
 // This contract cannot vote on a rail, write a register or switch roles.
 #pragma once
+#include "NxNcm.h"
 #include "NxUsbDualSession.h"
 
 namespace nx_usb::pc {
@@ -42,6 +43,9 @@ struct Activity {
     unsigned connects=0,resets=0,events=0,setups=0,speed=255;
     unsigned writes=0,scratch=0,polls=0;
     bool configured=false,dtr=false,open=false,node=false,halted=false;
+    bool network=false;
+    ncm::View net{};
+    unsigned inBlocks=0,outBlocks=0,badBlocks=0,notifications=0;
 };
 struct Backend {
     void *context;
@@ -56,6 +60,7 @@ struct Backend {
     bool (*verify)(void *,dma::Window,const dma::Config &,bool streaming);
     bool (*monitor)(void *);
     void (*update)(void *,const Activity &);
+    bool network=false;
     bool valid() const {
         return context && (misc==0xa9 || misc==0xab) && witness.valid &&
             window.data && window.tables && window.bytes==dma::kBytes && window.tableBytes==dma::kTableBytes &&
