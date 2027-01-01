@@ -33,6 +33,7 @@ class Manifest(unittest.TestCase):
         self.assertTrue({"NxHub.h", "NxXhci.h", "NxHubConfig.h", "NxHostStart.cpp",
                          "NxHostDma.h", "NxHostPhy.h", "NxHostRails.h", "NxPipe.h",
                          "NxDisplayUsb.h", "NxHidWatch.h", "NxDpUsbEvidence.h", "NxDesktop.h",
+                         "NxAcmLive.h", "NxAcmPeripheral.h",
                          "NxDpPresenter.h", "NxDesktopClient.inc"} <= sources)
         self.assertIn("'NxUsbNode', 'NxHostStart'", SCRIPT.read_text(encoding="utf-8"))
         self.assertIn("input_objects.append(usb_obj)", SCRIPT.read_text(encoding="utf-8"))
@@ -61,6 +62,9 @@ class Manifest(unittest.TestCase):
                        "_nx_dock_check_submit", "_nx_dock_submit",
                        "nxdp_pipe_check", "nxdp_pipe_park", "nxdp_pipe",
                        "_nx_park_check_submit", "_nx_park_submit", "_nx_park_text",
+                       "nxacm_check", "nxacm_start", "nxacm_stop", "nxacm",
+                       "_nx_pc_check_submit", "_nx_pc_submit", "_nx_pc_stop", "_nx_pc_text",
+                       "_nx_pc_input", "_nx_pc_begin", "_nx_pc_run",
                        "_nx_desktop_begin", "_nx_desktop_attention", "_nx_desktop_proof", "_nx_desktop_portal",
                        "_nx_external_prepare", "_nx_external_signal",
                        "nxpan_refresh", "nxpan_refresh_info", "_nx_pan_refresh_submit", "_nx_pan_refresh_text",

@@ -11,6 +11,7 @@
 #include <sys/errno.h>
 #include "NxAdspOnline.h"
 #include "NxHostDma.h"
+#include "NxAcmLive.h"
 #include "NxHostPhy.h"
 #include "NxPipeCold.h"
 #include "QcomQmpUsb3.h"
@@ -24,6 +25,8 @@
 #include "NxDpuMemory.h"
 #include "NxDpPresenter.h"
 extern "C" bool nx_desktop_begin(unsigned,unsigned);
+extern "C" unsigned nx_pc_input(unsigned);
+extern "C" bool nx_pc_begin(unsigned,unsigned);
 extern "C" bool nx_desktop_hid_begin(unsigned,unsigned);
 extern "C" int nx_desktop_attention(unsigned,unsigned *);
 extern "C" bool nx_desktop_proof(unsigned,unsigned);
@@ -82,6 +85,29 @@ Summary history{};
 Summary auditHistory{};
 unsigned auditing;
 bool auditPassed;
+struct PcRecord {
+    pc::Frame frame{};
+    pc::Activity io{};
+    unsigned gen=0,pair=0,misc=0,indications=0,lastGen=0,change=0,cap=0;
+    uint64_t sampled=0;
+    nx_eusb2::Tune tune{};
+    const char *step=nullptr;
+    int rail=0,dma=0;
+    unsigned page=0;
+    bool qualified=false,pinned=false;
+
+    bool next(unsigned g,unsigned i) const {
+        return qualified && gen>=3 && pair && g>gen && g-gen==1 && i>pair && i-pair==1;
+    }
+    bool matches(const PcRecord &before,bool repeat=false) const {
+        return (repeat ? gen==before.gen && pair==before.pair && sampled==before.sampled :
+            before.next(gen,pair) && sampled>before.sampled && sampled-before.sampled<30000) &&
+            misc==before.misc && indications==before.indications && lastGen==before.lastGen &&
+            change==before.change && cap==before.cap && tune==before.tune && frame.same(before.frame);
+    }
+};
+PcRecord pcRecord{};
+unsigned pcBusy;
 struct DisplayResult {
     nx_dp_aux::Report result{};
     int rail=0;
@@ -180,6 +206,8 @@ class Machine final : public nx_dpu::Memory {
     Summary report{};
     const bool auditOnly, sourcePort, hidTrial, screen, assigned, dataOnly, super, cold, auxOnly, auxDrive, training, chart, scan, desktop, duplex, outlets;
     const bool busCheck,busPark;
+    bool computer=false,pcLaunch=false;
+    PcRecord peripheral{};
     nx_pipe::park::Result busReport{};
     nx_dp_aux::Report auxReport{};
     nx_dpu::Report scanReport{};
@@ -268,7 +296,7 @@ class Machine final : public nx_dpu::Memory {
             (sheng_dp_is_active && sheng_dp_is_active()) ||
             ((duplex || busCheck) && !watching && nx_screen_hid_input(gen)!=pair) ||
             (watching ? !nx_hid_watch_live(gen) :
-            (super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
+            (computer ? nx_pc_input(gen) : super ? (hidTrial?nx_ss_hid_input(gen):nx_ss_input(gen)) : dataOnly ? nx_dpair_input(gen) :
              auxOnly ? nx_aux_input(gen) : assigned ? nx_screen_hid_input(gen) :
              screen ? nx_screen_audit_input(gen) : auditOnly ? nx_host_audit_input(gen) :
              hidTrial ? nx_hid_input(gen) : nx_host_input(gen))!=pair))
@@ -362,7 +390,20 @@ class Machine final : public nx_dpu::Memory {
         nx_port_live::Status port{};
         uint64_t t=0,u=0;
         if (!evidence(a,t) || !contact(port) || !evidence(b,u) || u<t || u-t>=500) return false;
-        if (super) {
+        if (computer) {
+            const auto &e=b.port.events;
+            if (!auditOnly || !nx_host_path::assess(a,port,b,u).usb2 ||
+                a.port.events.indications!=e.indications || a.port.events.lastGen!=e.lastGen ||
+                a.port.events.lastStatus!=e.lastStatus || a.port.events.capGen!=e.capGen ||
+                port.raw.sink!=8 || port.raw.sm!=0x19 || port.contact().src ||
+                (port.raw.misc!=0xa9 && port.raw.misc!=0xab) ||
+                port.repeater.force || port.repeater.value || port.repeater.ok!=0x80) return false;
+            peripheral.gen=gen; peripheral.pair=pair;
+            peripheral.sampled=b.port.sampled;
+            peripheral.indications=e.indications; peripheral.lastGen=e.lastGen;
+            peripheral.change=e.lastStatus; peripheral.cap=e.capGen;
+            peripheral.misc=port.raw.misc; peripheral.tune=port.repeater.tune;
+        } else if (super) {
             if (!nx_pipe::contact(a,port,b,u)) return false;
             const auto sig=nx_pipe::Signature::from(b);
             if ((connector.valid && (!sig.same(report.ss) || sig.sampled!=report.ss.sampled)) ||
@@ -489,6 +530,7 @@ public:
     bool evidence(nx_host_path::Evidence &v,uint64_t &now) {
         if (!active() || !nx_port_evidence(&v.alt,&v.pan,&v.port,&now) ||
             v.port.generation!=gen) return false;
+        if (computer) return nx_hid_watch::computer(v.alt,v.pan,v.port,now);
         if (super) return nx_pipe::port(v.alt,v.pan,v.port,now);
         if (dataOnly) return nx_display_usb::quietData(v.alt,v.pan,v.port,now);
         if (assigned) return nx_display_usb::assigned(v.alt,v.pan,v.port,now,auxOnly && !duplex && !busCheck);
@@ -963,7 +1005,7 @@ public:
         report.step="maps";
         if (!open()) return false;
         owner=true;
-        if (!auditOnly || auxDrive || scan || busCheck) {
+        if (!auditOnly || auxDrive || scan || busCheck || computer) {
             const auto heat=temperature();
             if (heat!=nx_hid_watch::Ok) {
                 report.step=heat==nx_hid_watch::Heat?"heat":"tsens";
@@ -975,6 +1017,14 @@ public:
         powered=true;
         report.step="dock";
         if (!dock()) return false;
+        if (computer) {
+            report.step="fifo";
+            if (!pcHandoff()) return false;
+            report.step="confirm";
+            const auto before=peripheral;
+            return dock() && pcHandoff() && peripheral.matches(before,true) &&
+                (!pcLaunch || peripheral.matches(pcRecord));
+        }
         if (auxOnly) return displayProbe();
         report.step="handoff";
         hostphy::Transition<Machine> transition(*this,gen);
@@ -1113,6 +1163,124 @@ public:
         }
         return done;
     }
+    // Never map a writable xHC, repeater channel, reset controller or
+    // PHY for this path. A separately checked Port adapter is the only
+    // writer of the device and session registers after the DMA grant.
+    bool pcHandoff() {
+        auto get=[&](uint64_t pa,uint32_t &v) {return readPhysical(pa,v);};
+        return computer && auditOnly && !host && halted(this) && line() &&
+            peripheral.frame.capture(get) && halted(this) && line();
+    }
+    static bool pcLocal(void *p,dma::Window w,const dma::Config &c) {
+        auto &s=*static_cast<Machine *>(p);
+        return s.computer && s.pcLaunch && s.auditOnly && s.watching && !s.host &&
+            s.powered && held(p) && s.domain.owns(w,c,s.domain.reservation()) && s.gen==c.generation &&
+            nx_ac_awake() && nx_touch_supply_ready() && !(sheng_dp_is_active && sheng_dp_is_active()) &&
+            s.clocks();
+    }
+    static bool pcVerify(void *p,dma::Window w,const dma::Config &c,bool streaming) {
+        auto &s=*static_cast<Machine *>(p);
+        if (!pcLocal(p,w,c)) return false;
+        if (streaming) return s.domain.checkActive() && pcLocal(p,w,c);
+        if (!s.domain.lockStream()) return false;
+        const bool ok=s.domain.verifyMapped(s.domain,s.domain.reservation(),w,c);
+        s.domain.unlockStream();
+        return ok && pcLocal(p,w,c);
+    }
+    static bool pcMonitor(void *p) {
+        auto &s=*static_cast<Machine *>(p);
+        if (!s.watching || !s.pcLaunch || !s.computer || s.cancelled || s.invalid || !held(p)) return false;
+        const auto now=s.nowMs();
+        if (now<s.verified || (s.verified && now-s.verified>=500)) return false;
+        const int rc=nx_hid_watch_live(s.gen);
+        if (!rc) return false;
+        const auto heat=s.temperature();
+        if (rc!=1 || heat!=nx_hid_watch::Ok) {
+            s.cancelled=true;
+            s.stopReason=heat==nx_hid_watch::Ok ? nx_hid_watch::Cancel : heat;
+            return false;
+        }
+        if (!s.line() || !s.clocks()) return false;
+        if (!s.verified || now-s.verified>=200) {
+            if (!pcVerify(p,s.domain.window(),s.domain.config(),true) ||
+                !s.line() || !s.clocks()) return false;
+            s.verified=now;
+        }
+        return nx_hid_watch_live(s.gen)==1;
+    }
+    static void pcUpdate(void *p,const pc::Activity &a) {
+        auto &s=*static_cast<Machine *>(p);
+        // Called from the serial thread, sometimes under its node mutex.
+        // Do not block or call back into the node, GLINK or the SMMU.
+        if (!take()) return;
+        if (pcBusy==s.gen) {
+            pcRecord=s.peripheral;
+            pcRecord.step=s.report.step;
+            pcRecord.rail=s.report.rails;
+            pcRecord.page=s.report.page;
+            pcRecord.pinned=s.domain.retained();
+            pcRecord.dma=s.domain.status();
+            pcRecord.io=a;
+        }
+        drop();
+    }
+    unsigned pcStart() {
+        report.step="watch";
+        if (!pcLaunch || !line() || !halted(this) || temperature()!=nx_hid_watch::Ok ||
+            !nx_pc_begin(gen,pair)) return Idle;
+        watching=true;
+        report.step="dma";
+        report.attemptedDma=true;
+        if (!domain.prepare(gen,this,held,halted) || !pcMonitor(this) || !halted(this)) return Retained;
+        report.step="serial";
+        const pc::Backend ops{this,peripheral.misc,peripheral.frame,domain.window(),domain.config(),
+                              pcLocal,pcVerify,pcMonitor,pcUpdate};
+        const bool stopped=pc::nx_pc_run(&ops,&peripheral.io);
+        report.halted=peripheral.io.halted;
+        report.writes=peripheral.io.writes+peripheral.io.scratch;
+        return stopped && report.halted && peripheral.io.stage==pc::Restored && halted(this)
+            ? Stopped : Retained;
+    }
+    static void pcWorker(void *p,wait_result_t) {
+        thread_set_thread_name(current_thread(),"nx_host");
+        __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
+        auto &s=*static_cast<Machine *>(p);
+        const bool pass=s.inspect();
+        const unsigned done=pass && s.pcLaunch ? s.pcStart() : unsigned(Idle);
+        if (s.watching)
+            nx_hid_watch_end(s.gen,s.cancelled && done==Stopped,s.stopReason);
+        if (done==Idle) {
+            s.owner=false;
+            for (auto &w:s.pages) w.close();
+        }
+        auto &r=s.peripheral;
+        r.gen=s.gen; r.pair=s.pair;
+        r.rail=s.report.rails; r.page=s.report.page;
+        r.pinned=s.report.pinned=s.domain.retained();
+        r.dma=s.report.dma=s.domain.status();
+        r.qualified=pass && !s.pcLaunch;
+        r.step=r.qualified?"checked":s.report.step;
+        while (!take()) IOSleep(1);
+        pcRecord=r;
+        retiredPort=s.gen; retiredInput=s.pair;
+        pcBusy=0;
+        auditPassed=false;
+        auditHistory={};
+        displayHistory.ready=false; busRecord.ready=false;
+        if (done!=Idle) {
+            requested=s.gen;
+            history=s.report;
+            history.step=done==Stopped?"acm-stopped":"acm-retained";
+        }
+        __atomic_store_n(&state,done,__ATOMIC_RELEASE);
+        drop();
+        thread_terminate(current_thread());
+    }
+    static Machine *pcMachine(void *where,unsigned g,unsigned i,bool start) {
+        auto *s=new(where) Machine(g,i,true,false,Idle,false,0);
+        s->computer=true; s->pcLaunch=start;
+        return s;
+    }
     static void worker(void *p,wait_result_t) {
         thread_set_thread_name(current_thread(),"nx_host");
         __atomic_store_n(&state,Running,__ATOMIC_RELEASE);
@@ -1163,6 +1331,60 @@ public:
 };
 } // namespace
 } // namespace nx_usb::powered
+
+static int nxPcQueue(unsigned gen,bool start) {
+    using namespace nx_usb::powered;
+    if (gen<3 || !nx_online::allowed()) return -EINVAL;
+    const auto token=nx_pc_input(gen);
+    if (!token) return -EAGAIN;
+    if (!take()) return -EBUSY;
+    const unsigned current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    if (current!=Idle || pcBusy || auditing || busBusy || displayBusy || desktopBusy ||
+        requested || displaySteps.level || busRecord.result.writes ||
+        desktopPort.state()!=nx_desk::Absent || desktopPort.broken() ||
+        gen<=retiredPort || token<=retiredInput || gen<=auditHistory.generation || token<=auditHistory.pair) {
+        drop();
+        return current==Queued || current==Running ? -EBUSY : -EALREADY;
+    }
+    if (start && (!pcRecord.next(gen,token) || pcRecord.gen!=retiredPort || pcRecord.pair!=retiredInput)) {
+        drop(); return -EAGAIN;
+    }
+    alignas(Machine) static uint8_t storage[sizeof(Machine)];
+    pcBusy=gen;
+    __atomic_store_n(&state,Queued,__ATOMIC_RELEASE);
+    thread_t thread=nullptr;
+    if (kernel_thread_start(Machine::pcWorker,Machine::pcMachine(storage,gen,token,start),&thread)!=KERN_SUCCESS) {
+        pcBusy=0;
+        __atomic_store_n(&state,Idle,__ATOMIC_RELEASE);
+        drop();
+        return -ENOMEM;
+    }
+    drop();
+    thread_deallocate(thread);
+    return 0;
+}
+extern "C" int nx_pc_check_submit(unsigned gen) {return nxPcQueue(gen,false);}
+extern "C" int nx_pc_submit(unsigned gen) {return nxPcQueue(gen,true);}
+extern "C" int nx_pc_text(char *out,size_t n) {
+    using namespace nx_usb::powered;
+    if (!out || !n) return 0;
+    if (!take()) return snprintf(out,n,"acm=busy");
+    const unsigned pending=pcBusy;
+    const auto r=pcRecord;
+    const auto current=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
+    drop();
+    if (pending && r.gen!=pending) return snprintf(out,n,"acm=checking gen=%u",pending);
+    const auto &a=r.io;
+    const char *status=!r.gen?"idle":pending?(a.stage==nx_usb::pc::Ready?"running":"starting"):
+        r.qualified?"checked":!r.dma?"rejected":current==Stopped?"stopped":"retained";
+    return snprintf(out,n,"acm=%s gen=%u input=%u step=%s rail=%d page=%03x fifo=%d misc=%02x "
+        "dma=%d pinned=%u stage=%u err=%u writes=%u scratch=%u halted=%u node=%u "
+        "connects=%u resets=%u speed=%u config=%u dtr=%u open=%u events=%u setups=%u polls=%u",
+        status,r.gen,r.pair,r.step?r.step:"none",r.rail,r.page,int(r.frame.fifo),r.misc,
+        r.dma,unsigned(r.pinned),unsigned(a.stage),unsigned(a.error),a.writes,a.scratch,unsigned(a.halted),
+        unsigned(a.node),a.connects,a.resets,a.speed,unsigned(a.configured),unsigned(a.dtr),unsigned(a.open),
+        a.events,a.setups,a.polls);
+}
 
 // A rejected preflight is not a used controller. Permit the operator to
 // retire precisely that failed attempt and obtain a new pair in this boot.
@@ -1337,6 +1559,7 @@ static int nxHostQueue(unsigned gen,bool audit,bool hid=false,unsigned display=0
         drop();
         return -ENOMEM;
     }
+    pcRecord.qualified=false;
     drop();
     thread_deallocate(thread);
     return 0;
@@ -1568,7 +1791,7 @@ extern "C" int nx_host_text(char *out,size_t n) {
     using namespace nx_usb::powered;
     if (!out || !n) return 0;
     if (!take()) return snprintf(out,n,"host=busy");
-    if (auditing) { drop(); return snprintf(out,n,"host=busy"); }
+    if (auditing || pcBusy) { drop(); return snprintf(out,n,"host=busy"); }
     const unsigned s=__atomic_load_n(&state,__ATOMIC_ACQUIRE);
     const bool pending=s==Queued || s==Running;
     const auto r=pending ? Summary{}:history;

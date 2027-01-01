@@ -316,7 +316,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
+  int (*snapshot)(char *, size_t) = arg2 == 22 ? nx_pc_text :
+                                     arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
                                      arg2 == 19 ? nx_scan_text : arg2 == 18 ? nx_chart_text :
                                      arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
                                      arg2 == 15 ? nx_pan_refresh_text :
@@ -714,6 +715,48 @@ SYSCTL_PROC(_kern, OID_AUTO, nxdp_pipe_park, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
             nx_park_action, "I", d_nx_park);
 SYSCTL_PROC(_kern, OID_AUTO, nxdp_pipe, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 21,
             nx_connector_snapshot, "A", d_nx_park_result);
+// Direct PC cable on the active desktop. A read never registers a
+// character node, runs a peripheral, or stops a different owner.
+static inline __attribute__((always_inline)) int nx_pc_request SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if ((unsigned)arg2>2u || value<(arg2==0?3:4)) return EINVAL;
+  if (!nx_pc_stop) return ENOTSUP;
+  if (arg2!=2 && (!nx_pc_check_submit || !nx_pc_submit || !nx_pc_text ||
+                  !nx_host_text || !nx_hid_watch_text)) return ENOTSUP;
+  const int rc=arg2==2 ? nx_pc_stop((unsigned)value) :
+               arg2==1 ? nx_pc_submit((unsigned)value) : nx_pc_check_submit((unsigned)value);
+  return rc<0 ? -rc : rc;
+}
+static int nx_pc_check_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_pc_request(oidp,arg1,0,req);
+}
+static int nx_pc_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_pc_request(oidp,arg1,1,req);
+}
+static int nx_pc_stop_action SYSCTL_HANDLER_ARGS {
+#pragma unused(arg2)
+  return nx_pc_request(oidp,arg1,2,req);
+}
+static const char d_nx_pc_check[] BDE_DC = "NX729J inspect a USB-A computer and stopped peripheral";
+static const char d_nx_pc[] BDE_DC = "NX729J start foreground CDC ACM on a new computer sample";
+static const char d_nx_pc_stop[] BDE_DC = "NX729J stop the active CDC ACM generation";
+static const char d_nx_pc_result[] BDE_DC = "NX729J peripheral controller and channel state";
+SYSCTL_PROC(_kern, OID_AUTO, nxacm_check, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_pc_check_action, "I", d_nx_pc_check);
+SYSCTL_PROC(_kern, OID_AUTO, nxacm_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
+            nx_pc_action, "I", d_nx_pc);
+SYSCTL_PROC(_kern, OID_AUTO, nxacm_stop, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 2,
+            nx_pc_stop_action, "I", d_nx_pc_stop);
+SYSCTL_PROC(_kern, OID_AUTO, nxacm, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 22,
+            nx_connector_snapshot, "A", d_nx_pc_result);
 // Distinct SuperSpeed admissions, no implicit switch or fallback.
 static inline __attribute__((always_inline)) int nx_ss_request SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1)

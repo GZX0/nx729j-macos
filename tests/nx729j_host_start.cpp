@@ -27,6 +27,9 @@ static bool screenFixture, withdrawn, screenMode, changeContract, changePan;
 static bool splitLanes;
 extern "C" int nx_host_audit_text(char *,size_t);
 static bool passive, highVoltage, superFixture, losePipe;
+static const char *pcCase;
+static bool pcQuit,pcLost,pcEvent;
+static bool pcIs(const char *tag) {return pcCase && !strcmp(pcCase,tag);}
 static unsigned flipAfter;
 static bool attention,irqChain;
 static bool auditResult(const char *s) {
@@ -332,6 +335,7 @@ extern "C" bool nx_desktop_proof(unsigned gen,unsigned serial) {
 }
 extern "C" int nx_hid_watch_live(unsigned gen) {
     assert(watch && watch==gen && !M::locked && !ended);
+    if (pcCase) return pcLost?0:pcQuit?2:1;
     if (deskCase("-loss") && beats>=8) return 0;
     return stopCompositor() && submitted==accepted ? 2 : 1;
 }
@@ -483,6 +487,13 @@ extern "C" bool nx_port_evidence(nx_alt::Sample *a,nx_alt::Subscription::View *p
         pan->notices=a->events; pan->confirmed=pan->notices-unsigned(missingAck);
     }
     *port={nx_ucsi::View::Ready,generation,negotiated,0x110,0,epoch-5};
+    if (pcCase) {
+        port->trace.cci=0x20000000;
+        port->events={true,true,1,5,5,0x202a0800,6};
+        if (pcEvent) ++port->events.indications,++port->events.confirmed;
+        port->events.capGen=2;
+        port->contract={generation,0,0};
+    }
     if (screenFixture) {
         a->mux=splitLanes?3:2; a->pin=splitLanes?4:3; a->orientation=unsigned(word(0xf10b004)&1);
         if (screenMode) {
@@ -608,6 +619,7 @@ static void run() {
     const auto f=pending; pending=nullptr; f(context,0);
     assert(!reenter && !M::locked && exits==created);
 }
+#include "nx729j_pc_wire.h"
 static void retry(const char *step) {
     queue(); run();
     assert(reports("host=retry") && reports(step) && reports("pinned=0"));
@@ -1449,6 +1461,7 @@ int main(int argc,char **argv) {
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
+    if (!strncmp(argv[1],"pc-",3)) {testComputer(argv[1]);return 0;}
     if (!strncmp(argv[1],"aux-",4)) {monitorProbe(argv[1]);return 0;}
     if (!strncmp(argv[1],"ss-",3)) { superSpeed(argv[1]);return 0; }
     const bool utmi=strstr(argv[1],"-utmi")!=nullptr;

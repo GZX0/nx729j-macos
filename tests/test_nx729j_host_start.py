@@ -1,5 +1,6 @@
 """Exercise the actual XNU powered-hub worker using a deterministic fake kernel."""
 import os
+import runpy
 from pathlib import Path
 import shutil
 import subprocess
@@ -64,10 +65,14 @@ class HostStart(unittest.TestCase):
             (folder / "xhc.inc").write_text(controller, encoding="utf-8")
             (folder / "NxHostDma.h").write_text(domain, encoding="utf-8")
             (folder / "NxDpuMemory.h").write_text(mem, encoding="utf-8")
+            acm = os.environ.get("NX729J_ACM_SOURCE")
+            if acm:
+                runpy.run_path(str(ROOT / "scripts/nx729j-acm.py"))["prepare"](Path(acm), folder / "acm")
             exe = folder / ("worker.exe" if os.name == "nt" else "worker")
             subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-UNDEBUG",
                             "-fno-exceptions", "-fno-rtti", "-nostdinc++", "-I", folder,
-                            "-I", kit, "-I", QMP.parent, ROOT / "tests/nx729j_host_start.cpp", "-o", exe],
+                            "-I", kit, "-I", QMP.parent, "-I", folder / "acm", f"-DWITH_PC={int(bool(acm))}",
+                            ROOT / "tests/nx729j_host_start.cpp", "-o", exe],
                            cwd=folder, env=dict(os.environ, TMP=tmp, TEMP=tmp), check=True)
             # A successful SMMU handoff consumes one boot, including all
             # subsequent failure paths. Use a fresh process for each.
@@ -79,6 +84,10 @@ class HostStart(unittest.TestCase):
                     with self.subTest(mode=mode):
                         subprocess.run([exe, mode], cwd=folder, check=True, timeout=10)
             for mode in ("retry", "store", "unplug", "phy", "geometry", "dp-idle", "audit", "screen",
+                         "pc-ok", "pc-reverse", "pc-fifo", "pc-busy", "pc-flip", "pc-unplug", "pc-unknown",
+                         "pc-force", "pc-sm", "pc-tune", "pc-event", "pc-expire", "pc-change", "pc-fault",
+                         "pc-lease", "pc-sid", "pc-corrupt", "pc-dma", "pc-cancel", "pc-thermal", "pc-td",
+                         "pc-heat", "pc-share", "pc-interleave", "pc-rail", "pc-dead", "pc-claim",
                          "hid-outlets", "dpair-outlets", "pin-c-outlets",
                          "hid-heat", "hid-sensor",
                          "hid-pd-utmi", "hid-pd-utmi-xo", "hid-pd-utmi-running-xo", "hid-pd-utmi-change",
