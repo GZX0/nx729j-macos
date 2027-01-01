@@ -79,6 +79,31 @@ HARDWARE_QUERIES = {
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
+    # The only device-tree records returned by this command are counts
+    # below our own provider. Bracket the registry walk with kernel counters.
+    "usb-hid": r"""/bin/sh -c '
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
+sample() {
+    sysctl -n kern.nxnative kern.nxhid_watch
+}
+sample
+tree=$(ioreg -p IOService -r -n nx729j-physical-usb2 -w 0)
+printf "%s\n" "$tree" | awk "
+    /<class NxNativeController,/ { controllers++ }
+    /<class NxNativePort,/ { ports++ }
+    /<class IOUSBHostDevice,/ { devices++ }
+    /<class IOUSBHostInterface,/ { interfaces++ }
+    /<class (IOUSBHostHIDDevice|AppleUSBHostHIDDevice|IOUSBHIDDriver|AppleUserUSBHostHIDDevice),/ { hid++ }
+    /[^[:space:]]/ { content=1 }
+    /<class / { objects++ }
+    END {
+        if (content && !objects) exit 1
+        print controllers+0, ports+0, devices+0, interfaces+0, hid+0
+    }"
+sleep 1
+sample
+'""",
     # Two read-only bookends around one PMIC cache and four registry
     # counts. The remote command never returns device names or serials.
     "usb-link": r"""/bin/sh -c '
@@ -1188,6 +1213,124 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+_NATIVE_FIELDS = ("native gen phase err port claims devices active pipes pending requests completed "
+                  "aborted denied route_err route speed unsupported setup ports addressed isolated "
+                  "selected input lost controls bitmap blocked stale keys mouse").split()
+_WATCH_FIELDS = ("watch root input mode port pair rounds stop reason inputs kbd_reports mouse_reports").split()
+_WATCH_CAUSE = ("ok", "cancel", "expired", "link", "event", "supply", "change", "pair", "clock",
+                "idle", "host", "thermal", "sensor")
+_NATIVE_PHASE = ("idle", "reserved", "root", "family", "classes", "power", "controller", "port",
+                 "reset", "serving", "retired")
+_NATIVE_ERROR = {
+    1: "root-not-established", 2: "attach-worker", 3: "usb-family-abi", 4: "class-prepare",
+    5: "class-register", 6: "platform", 7: "provider", 8: "provider-start", 9: "provider-power",
+    10: "controller-properties", 11: "controller-attach", 12: "completion-worker",
+    13: "controller-start", 14: "controller-power", 15: "root-port-power", 16: "root-port-reset",
+    21: "root-released", 22: "completion-gate", 23: "root-port-gone", 24: "retire", 25: "object-count",
+}
+
+
+def _usb_hid(data):
+    """Correlate kernel transfers with the OS subtree. Never infer what was typed."""
+    error = "Inconsistent USB HID counters. Raw output withheld."
+
+    def check(ok):
+        if not ok:
+            raise ValueError(error)
+
+    def number(v):
+        check(re.fullmatch(rb"0|[1-9][0-9]{0,9}", v) and int(v) <= 0xffffffff)
+        return int(v)
+
+    def row(text, fields, states):
+        parts = text.split(b" ")
+        check(len(parts) == len(fields))
+        values = {}
+        for name, part in zip(fields, parts):
+            k, sep, v = part.partition(b"=")
+            check(k == name.encode() and sep)
+            if name == fields[0]:
+                check(v in states)
+                values[name] = v.decode("ascii")
+            elif name in ("route", "setup"):
+                check(len(v) == (8 if name == "route" else 4) and re.fullmatch(rb"[0-9a-f]+", v))
+                # Never echo a routing word or a control transfer.
+                values[name] = int(v, 16)
+            else:
+                values[name] = number(v)
+        return values
+
+    def snapshot(head, tail):
+        n = row(head, _NATIVE_FIELDS, (b"idle", b"running", b"closed", b"failed"))
+        check(n["phase"] < len(_NATIVE_PHASE) and n["port"] <= 1 and n["pending"] <= 32 and
+              n["claims"] >= n["devices"] >= n["active"] and n["active"] <= 5 and
+              n["requests"] == n["completed"] + n["pending"] and
+              n["ports"] <= 30 and n["selected"] <= n["addressed"] and n["input"] <= 8)
+        if n["native"] == "idle":
+            check(not any(n[k] for k in _NATIVE_FIELDS[1:]))
+        else:
+            check(n["gen"] >= 2 and n["phase"] and (n["native"] == "failed") == bool(n["err"]))
+        if tail == b"watch=off":
+            return n, dict(watch="off", root=0, input=0, mode=0, rounds=0, inputs=0, stop=0, reason=0)
+        w = row(tail, _WATCH_FIELDS, (b"armed", b"live", b"port", b"input", b"closed", b"lost", b"expired"))
+        check(w["root"] >= 2 and w["input"] and 1 <= w["mode"] <= 8 and
+              w["port"] == w["root"] + w["rounds"] and w["pair"] == w["input"] + w["rounds"] and
+              w["stop"] <= 1 and w["reason"] < len(_WATCH_CAUSE) and w["inputs"] <= 8)
+        if w["watch"] == "armed":
+            check(not any(w[key] for key in ("rounds", "inputs", "kbd_reports", "mouse_reports")))
+        return n, w
+
+    check(data and len(data) <= 2200)
+    rows = data.removesuffix(b"\n").split(b"\n")
+    check(len(rows) == 5)
+    first, before = snapshot(rows[0], rows[1])
+    last, after = snapshot(rows[3], rows[4])
+    values = [number(v) for v in rows[2].split(b" ")]
+    check(len(values) == 5 and max(values) <= 65535)
+    controllers, ports, devices, interfaces, hid = values
+    check(first["gen"] == last["gen"] and
+          all(before[k] == after[k] for k in ("root", "input", "mode")) and
+          before["rounds"] <= after["rounds"] and
+          all(first[k] <= last[k] for k in ("requests", "completed", "devices", "addressed", "isolated",
+                                             "selected", "lost", "keys", "mouse")))
+    live = ("live", "port", "input")
+    paired = all(n["native"] == "running" and n["phase"] == 9 and n["gen"] == w["root"] and
+                 w["watch"] in live and w["mode"] in (1, 3, 4, 7) and not (w["stop"] or w["reason"])
+                 for n, w in ((first, before), (last, after)))
+    stable = (paired and before["rounds"] >= 2 and
+              all(first[k] == last[k] for k in ("devices", "active", "addressed", "selected", "input", "lost"))
+              and first["input"] == before["inputs"] == after["inputs"])
+    matched = (stable and controllers == ports == last["port"] == 1 and 2 <= devices == last["active"] <= 5
+               and interfaces >= 2 and hid > 0 and last["selected"] > 0 and last["input"] > 0)
+    if last["err"]:
+        status = _NATIVE_ERROR.get(last["err"], "controller-error")
+    elif last["native"] != "running":
+        status = last["native"]
+    elif not paired:
+        status = "awaiting-live-session"
+    elif not stable:
+        status = "changing"
+    elif not last["input"]:
+        status = "no-input-interface"
+    elif not matched:
+        status = "check-hid-binding"
+    else:
+        status = "hid-bound"
+    keys = last["keys"] - first["keys"] if matched else "na"
+    mouse = last["mouse"] - first["mouse"] if matched else "na"
+    return "\n".join((
+        f"native={last['native']} gen={last['gen']} phase={_NATIVE_PHASE[last['phase']]} "
+        f"err={last['err']} result={status}",
+        f"watch={after['watch']} mode={after['mode']} rounds={after['rounds']} stop={after['stop']} "
+        f"reason={_WATCH_CAUSE[after['reason']]}",
+        f"registry controllers={controllers} ports={ports} devices={devices} interfaces={interfaces} hid={hid}",
+        f"usb active={last['active']} input={last['input']} isolated={last['isolated']} "
+        f"blocked={last['blocked']} lost={last['lost']} route_errors={last['route_err']} "
+        f"pending={last['pending']} rejected={last['denied']} unsupported={last['unsupported']}",
+        f"reports keyboard={last['keys']} mouse={last['mouse']} keyboard_delta={keys} mouse_delta={mouse}",
+    ))
+
+
 def _usb_contact_agrees(fields, status):
     """Mirror nx_qmp::Contact::matches for a cached connection, not a grant."""
     raw = [fields.get(key, b"") for key in (b"misc", b"sm", b"sink", b"src")]
@@ -1518,6 +1661,8 @@ def hardware_report(data, mode):
         return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "usb-hid":
+        return _usb_hid(data)
     if mode == "adsp-load":
         return _load_report(data)
     if mode == "ipcc":
