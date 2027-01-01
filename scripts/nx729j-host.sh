@@ -15,20 +15,22 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH LC_ALL=C
 
 stop() { printf '%s\n' "$1" >&2; exit 1; }
-usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-first|sample-follow GEN INPUT|sample-pc-input|sample-pc-first|sample-pc-follow GEN INPUT|staged-hub|staged-dp-idle]' >&2; exit 2; }
+usage() { echo 'Usage: sh nx729j-host.sh [status|sample-input|sample-first|sample-follow GEN INPUT|sample-pc-input|sample-pc-first|sample-pc-follow GEN INPUT|sample-replug-first|sample-replug-follow GEN INPUT|sample-source-first|sample-source-follow GEN INPUT|staged-hub|staged-dp-idle]' >&2; exit 2; }
 prior_g=0; prior_i=0; reserve=1500
-if [ "${1-}" = sample-follow ] || [ "${1-}" = sample-pc-follow ]; then
+case "${1-}" in
+  sample-follow|sample-pc-follow|sample-replug-follow|sample-source-follow)
     [ "$#" = 3 ] || usage
     for n in "$2" "$3"; do
         case "$n" in ''|0*|*[!0-9]*) usage ;; esac
         [ "${#n}" -le 10 ] || usage
     done
     prior_g=$2; prior_i=$3
-else
-    [ "$#" -le 1 ] || usage
-fi
+    ;;
+  *) [ "$#" -le 1 ] || usage ;;
+esac
 measure=0
 pc=0
+reuse=0
 case "${1-status}" in
     status) /usr/sbin/sysctl -n kern.nxhost kern.nxucsi_events kern.nxucsi kern.nxusbinput kern.nxpan
         exit 0 ;;
@@ -38,6 +40,10 @@ case "${1-status}" in
     sample-pc-input) dp=0; alt_key= ; measure=1; pc=1 ;;
     sample-pc-first) dp=0; alt_key= ; measure=1; pc=2; reserve=3600 ;;
     sample-pc-follow) dp=0; alt_key= ; measure=1; pc=2 ;;
+    sample-replug-first) dp=0; alt_key= ; measure=1; reuse=1; reserve=3600 ;;
+    sample-replug-follow) dp=0; alt_key= ; measure=1; reuse=1 ;;
+    sample-source-first) dp=0; alt_key= ; measure=1; reuse=2; reserve=3600 ;;
+    sample-source-follow) dp=0; alt_key= ; measure=1; reuse=2 ;;
     staged-hub) dp=0; alt_key= ;;
     staged-dp-idle) dp=1; alt_key=kern.nxalt ;;
     *) usage ;;
@@ -53,7 +59,7 @@ snapshot() {
         kern.nxucsi_events kern.nxucsi_start kern.nxpan $alt_key kern.nxbat kern.nxucsi \
         kern.nxusbinput $alt_key kern.nxpan kern.nxucsi_start kern.nxucsi_events 2>/dev/null && printf '#') || return 1
     printf '%s\n' "$rows" | awk -v dp="$dp" -v sample="$measure" -v pc="$pc" -v phase="$1" -v prior="${2-}" \
-        -v previous="$prior_g" -v previous_input="$prior_i" -v reserve="$reserve" '
+        -v previous="$prior_g" -v previous_input="$prior_i" -v reserve="$reserve" -v reuse="$reuse" '
     function val(i,k) {
         if (index($i,k "=")!=1) exit 1
         return substr($i,length(k)+2)
@@ -102,6 +108,16 @@ snapshot() {
     }
     {row++}
     row==1 {
+        if (reuse) {
+            if (!sample || pc || dp || NF!=26 || $1!~/^host=(stopped|direct|hub)$/ ||
+                $3!~/^step=(hub|direct)$/ || $5!="rail=2" || $6!="page=000" ||
+                $7!="dma=2" || $8!="pinned=1" || $10!="err=0" ||
+                $18!="halted=1" || $21!="hid=1" ||
+                ($1!="host=stopped" && ($23!="input_err=0" || $24!="unresolved=0"))) exit 1
+            host=uint(2,"gen",2147483647)
+            if (host<3 || !uint(4,"input",max) || (reuse==1 && $1=="host=direct")) exit 1
+            next
+        }
         if (NF!=20 || $1!~/^host=(idle|retry)$/ || $8!="pinned=0" || $13!="writes=0") exit 1
         split("host gen step input rail page dma pinned phy err reg value writes repeater xhc result completions halted mbps config",keys," ")
         for (j=1;j<=20;++j) if (val(j,keys[j])!~/^-?[a-z0-9]+$/) exit 1
@@ -129,7 +145,7 @@ snapshot() {
         events=$0; next
     }
     row==6 || row==10 {
-        if (pc || (!dp && !sample)) {
+        if (pc || reuse==2 || (!dp && !sample)) {
             if ($0!="pan=listening wait=0 notices=0 confirmed=0 err=0") exit 1
         } else {
             if (NF!=5 || $1!="pan=listening" || $2!="wait=0" || $5!="err=0") exit 1
@@ -141,27 +157,31 @@ snapshot() {
         next
     }
     row==7 {
-        if (NF!=8 || $1!="phase=6" || $3!="usb=1" || $4!="details=1") exit 1
+        if (NF!=8 || $1!="phase=6" || $3!=(reuse==2?"usb=0":"usb=1") || $4!="details=1") exit 1
         uint(2,"percent",100); state=uint(5,"status",4); uv=sint(6,"uv")
         ua=sint(7,"ua"); sint(8,"decic")
+        if (reuse && (uint(2,"percent",100)<20 || sint(8,"decic")<50 || sint(8,"decic")>420 ||
+            (reuse==2 && (state!=2 || ua>0)))) exit 1
         if (!state || uv<1000 || (state==1 && ua<=-1000) || (state==2 && ua>=1000)) exit 1
         next
     }
     row==8 {
         if (uint(2,"gen",max)!=gen || $3!~/^version=(0110|0120)$/) exit 1
         version=val(3,"version"); window=uint(NF,"window_ms",5000)
-        if (pc==2 && version!="0110") exit 1
+        if ((pc==2 || reuse) && version!="0110") exit 1
         if ($1=="ucsi=ready") {
             if (NF!=6) exit 1
             status=word(4,"status",8); age=uint(5,"age_ms",3999)
             if (pc && (status!~/^(002a|202a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
         if (phase=="before" && previous && (gen!=previous || $1!="ucsi=ready" ||
-            age>=2500 || (pc==2 ? status!="202a0000" : status!~/^([48]02b|406b)0000$/))) exit 1
+            age>=2500 || (pc==2 ? status!="202a0000" :
+              reuse==2 ? status!="403d0000" : status!~/^([48]02b|406b)0000$/))) exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
-            (!pc && (sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/)))) exit 1
+            (!pc && (reuse==2 ? status!="403d0000" :
+              sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/)))) exit 1
         if (phase=="handoff" && (status!=b[9] || age<b[10] || seen!=b[6])) exit 1
         next
     }
@@ -175,6 +195,7 @@ snapshot() {
             ms>=age || v<4750000 || v>5250000 || a<0)) exit 1
         if (phase=="handoff") {
             if ($1!="usb_input=ready" || pair!=b[3]+1 || ms>=age || v<=0) exit 1
+            if (reuse && (v<4750000 || v>5250000 || a<0 || age>=1500)) exit 1
             if (!sample && (v<4500000 || v>5500000 || a<0)) exit 1
         } else if (pair==max || (phase=="get" && (pair!=b[3] || win<500 || window<500))) exit 1
         next

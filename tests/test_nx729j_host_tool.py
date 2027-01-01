@@ -150,6 +150,27 @@ class HostTool(unittest.TestCase):
         for args in (("",), ("start",), ("staged-hub", "2")):
             self.check(2, [], *args)
 
+    def test_resume_measurements(self):
+        host=HUB+" hid=1 inputs=2 input_err=0 unresolved=0 kbd_reports=1 mouse_reports=1"
+        for source in (False, True):
+            key="sample-source-" if source else "sample-replug-"
+            bat=BAT.replace("usb=1","usb=0").replace("status=1","status=2") if source else BAT
+            events=EVENTS.replace("gen=2","gen=4")
+            status="403d0000" if source else "402b0000"
+            get=GET.replace("gen=3","gen=5").replace("402b0000",status)
+            before=GET.replace("gen=3","gen=4").replace("402b0000",status).replace("2800","3900")
+            base=dict(host=host,pre=events,after=events.replace("gen=4","gen=5"),prev=before,
+                      in0=PAIR.replace("gen=1","gen=2").replace("2400","3900"),get=get,bat=bat,
+                      check=get.replace("age_ms=100","age_ms=300"),pair=PAIR.replace("gen=1","gen=3"))
+            proc=self.check(0,WRITES[:2],key+"first",**base)
+            self.assertIn("sample gen=5 input=3 status="+status,proc.stdout)
+            self.check(0,WRITES[:2],key+"follow","4","2",**base)
+            self.check(1,[],key+"first",**{**base,"host":host.replace("halted=1","halted=0")})
+            self.check(1,[],key+"first",**{**base,"bat":bat.replace("320","421")})
+            self.check(1,WRITES[:2],key+"first",**{**base,"pair":base["pair"].replace("5010000","4749999")})
+            self.check(1,[],key+"first",**{**base,"host":IDLE})
+            self.check(1,[],"sample-first",**base)
+
     def test_adjacent_measurements(self):
         wide = dict(prev=PREV.replace("3000","3940"), in0=INPUT.replace("2900","3930"))
         self.check(0,WRITES[:2],"sample-first",**wide)
