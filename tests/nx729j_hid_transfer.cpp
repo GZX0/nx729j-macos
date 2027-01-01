@@ -52,6 +52,20 @@ struct Model {
     unsigned bridge=0,downPorts=0,downSelected=0,downSupply=1,downFlags=0,downMa=30;
     unsigned downGood=5,downTt=24,parkedHubs=0,markedDown=0,bridgeSlot=0;
     bool shortHub=false,badChildAddress=false,badTranslator=false;
+    bool native=false,stopLate=false,noStop=false;
+    Ring statusIn{};
+    unsigned statusPending=0,indications=0,acks=0;
+    void nativeMode() {
+        native=true;
+        statusIn.init(parked,parkedSize);
+        for (unsigned j=1;j<=nports;++j) inserted[j]=0x100;
+    }
+    void statusEvent(unsigned mask,unsigned bytes=1) {
+        assert(native && statusPending && bytes && bytes<=2);
+        mem.put(buffer+0x800,mask);
+        event(statusPending,1,3,bytes==2?1:13,2-bytes);
+        statusPending=0;
+    }
     unsigned torn[6]{},ntorn=0;
     uint32_t enabledOutlets=0,restoredOutlets=0;
     unsigned latchFault=0;
@@ -157,8 +171,14 @@ struct Model {
             assert(id && id<=5 && slot[id].enabled);
             auto &s=slot[id];
             const unsigned dst=map(id),in=inCtx+stride;
-            if (type==10) {
-                assert(id>1 && !mem.get(off));
+            if (type==15) {
+                assert(native && id==1 && ((ctrl>>16)&31)==3 && !mem.get(off));
+                if (stopLate && statusPending) statusEvent(2);
+                if (statusPending) event(statusPending,1,3,26,2);
+                statusPending=0;
+                if (!noStop) mem.put(outCtx+3*stride,3);
+            } else if (type==10) {
+                assert((id>1 || (native && !selection && !statusPending)) && !mem.get(off));
                 if (failDisable==id) { transaction(id);failDisable=0; }
                 if (s.port==bridge && bridge) {
                     for (unsigned j=2;j<=5;++j) assert(!slot[j].enabled || slot[j].port<=8);
@@ -255,6 +275,24 @@ struct Model {
         event(off,id,0);
     }
     void portCommand(unsigned type,unsigned req,unsigned feature,unsigned id,unsigned len,unsigned out,bool below=false) {
+        if (native && !below && type==0x80 && req==6) {
+            constexpr uint8_t dev[]={18,1,0,2,9,0,1,64,0xd1,0x18,0x22,0x11,1,0,0,0,0,1};
+            constexpr uint8_t cfg[]={9,2,25,0,1,1,0,0xc0,10,9,4,0,0,1,9,0,1,0,7,5,0x81,3,2,0,12};
+            assert(!id && ((feature==0x100 && len==18) || (feature==0x200 && (len==9 || len==25))));
+            memcpy(data+out,feature==0x100?dev:cfg,len);
+            return;
+        }
+        if (native && !below && type==0xa0 && req==6) {
+            const uint8_t h[]={9,0x29,uint8_t(nports),9,0,50,0,0,255};
+            assert(nports<=7 && len==9 && !id && feature==0x2900);
+            memcpy(data+out,h,len);
+            return;
+        }
+        if (native && !below && !type && req==9) {
+            assert(!id && !feature && !len && selection==1);
+            selection=0;
+            return;
+        }
         if (type==0x80) {
             assert(!id && !feature && ((!req && len==2) || (req==8 && len==1)));
             mem.put(out,req?selection:deviceStatus);return;
@@ -331,7 +369,17 @@ struct Model {
             } else portCommand(type,req,value,index,len,out,true);
         } else if (type==0x81) {
             assert(req==6 && value==0x2200 && d.features);
-            d.descriptor(index,len,data+out);
+            if (native && index!=d.mouseInterface()) {
+                assert(!index && len==63 && d.endpoints[0]==0x81);
+                // Standard boot keyboard, no report IDs.
+                constexpr uint8_t desc[]={
+                  5,1,9,6,0xa1,1,5,7,0x19,0xe0,0x29,0xe7,0x15,0,0x25,1,
+                  0x75,1,0x95,8,0x81,2,0x95,1,0x75,8,0x81,1,0x95,5,0x75,1,
+                  5,8,0x19,1,0x29,5,0x91,2,0x95,1,0x75,3,0x91,1,0x95,6,0x75,
+                  8,0x15,0,0x25,0x65,5,7,0x19,0,0x29,0x65,0x81,0,0xc0};
+                static_assert(sizeof desc==63);
+                memcpy(data+out,desc,len); ++d.reportReads;
+            } else d.descriptor(index,len,data+out);
         } else if (type==0 && req==9) {
             assert(!index && value==1 && !len && configs);
             ++d.features;
@@ -339,6 +387,11 @@ struct Model {
             assert(req==8 && !index && !value && len==1 && d.features==1);data[out]=1;
         } else {
             assert(type==0x21 && req==11 && !len && index<d.cfg[4]);
+            if (native) {
+                assert(value<=1 && d.features && d.reportReads);
+                ++d.reportProtocols;
+                return;
+            }
             assert(value==unsigned(d.enhanced && index==d.mouseInterface()));
             if (value) { assert(d.reportReads); ++d.reportProtocols; }
             assert(d.features && d.features<=d.bootCount && d.interfaceIds[d.features-1]==index);
@@ -382,6 +435,16 @@ struct Model {
         assert(id);complete(id,0);complete(id,1);
     }
     void intr(unsigned id,unsigned dci) {
+        if (id==1 && native) {
+            assert(!statusPending && dci==3 && markedHub && selection);
+            const auto a=statusIn.take(mem);
+            assert(mem.get(a)==iova(buffer+0x800) && !mem.get(a+4) && mem.get(a+8)==2 &&
+                   (mem.get(a+12)&~1u)==((1u<<10)|36u));
+            mem.put(outCtx+3*caps.stride+8,iova(parked+16*statusIn.position)|unsigned(statusIn.cycle));
+            statusPending=a;
+            ++indications;
+            return;
+        }
         auto &s=slot[id];
         unsigned which=s.dci[0]==dci?0:1;
         assert(dci && s.dci[which]==dci && !s.pending[which].trb);

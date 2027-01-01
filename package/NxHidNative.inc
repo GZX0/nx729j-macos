@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Member functions of xhci::hid::Transport. Only the independent 480
+// Mbit/s host on a powered hub may opt into the native control grammar.
+// The existing limited probes do not ring the hub interrupt doorbell.
+    bool handoff(const HubConfig &cfg) {
+        if (hostNative || outlets || directSpeed || releasing || !epoch || total || perPort!=500 ||
+            !cfg.number || !cfg.selfPowered || (cfg.protocol!=1 && cfg.protocol!=2) ||
+            cfg.endpoint<0x81 || cfg.endpoint>0x8f || !cfg.interval || cfg.interval>16 ||
+            cfg.packet<(ports+8)/8 || cfg.packet>1024 || cfg.packet!=cfg.payload ||
+            !healthy() || !ctx.hubConfigured(root,ports,tt)) return false;
+        const unsigned ep=Area::dci(cfg), base=outCtx+ep*caps.stride;
+        if ((mem.get(outCtx)>>27)!=ep || mem.get(base+16)!=((cfg.packet<<16)|cfg.packet) ||
+            (mem.get(base+4)>>16)!=cfg.packet || ((mem.get(base)>>16)&255)!=cfg.interval-1 ||
+            mem.get(base+8)!=(iova(parked)|1u) || mem.get(base+12)) return false;
+        statusPipe.ep={0,0,cfg.endpoint,cfg.packet,cfg.interval,0};
+        statusPipe.ring={parked,parkedSize,0,1};
+        hostNative=true;
+        return healthy();
+    }
+    unsigned assigned(unsigned slot) {
+        if (!hostNative || directSpeed || releasing || !slot ||
+            (slot!=1 && !find(slot)) || !healthy()) return 0;
+        bus.fence();
+        const unsigned pos=(slot==1?outCtx:slotBase(slot))+12;
+        const auto v=mem.get(pos);
+        const unsigned state=v>>27, addr=v&255;
+        if (!addr || addr>127 || (state!=3 && (slot==1 || state!=2))) return 0;
+        for (unsigned j=1;j<=5;++j)
+            if (j!=slot && (j==1 || find(j)) &&
+                (mem.get((j==1?outCtx:slotBase(j))+12)&255)==addr) return 0;
+        bus.fence();
+        return healthy() && mem.get(pos)==v?addr:0;
+    }
+    bool hubDescriptor(unsigned kind,uint8_t *data,unsigned bytes) {
+        // There is no arbitrary setup-packet entry. Symbols, serials
+        // and string indices never pass through this EP0 path.
+        if (!hostNative || releasing || !data || !healthy()) return false;
+        if (kind==0x100 && bytes==18)
+            return ep0Transfer(1,0x80,6,kind,0,data,bytes);
+        if (kind==0x200 && (bytes==9 || bytes==25 || bytes==41))
+            return ep0Transfer(1,0x80,6,kind,0,data,bytes);
+        if (kind==0x2900 && bytes==7+2*((ports+8)/8))
+            return ep0Transfer(1,0xa0,6,kind,0,data,bytes);
+        return false;
+    }
+    // The caller must have selected the validated configuration. Only
+    // the two already allocated IN pipes can supply a report descriptor.
+    bool reportDescriptor(unsigned slot,const Endpoint &ep,uint8_t *data,unsigned bytes) {
+        auto *d=find(slot);
+        if (!hostNative || releasing || !d || d->fault || !data || !bytes || bytes>Device::maxBytes ||
+            bytes!=ep.reportBytes || !healthy()) return false;
+        for (unsigned i=0;i<d->n;++i) {
+            auto &pipe=d->pipes[i];
+            if (!same(ep,pipe.ep) || pipe.descriptor || pipe.waiting || pipe.completed) continue;
+            if (!ep0Transfer(slot,0x81,6,0x2200,ep.interface,data,bytes)) return false;
+            pipe.descriptor=true;
+            // HID 1.11 section 7.2.6: the reset default is report mode.
+            // Permit disconnect accounting, without sending SET_PROTOCOL.
+            pipe.protocol=true;
+            return true;
+        }
+        return false;
+    }
+    bool nativeProtocol(unsigned slot,const Endpoint &ep,unsigned value) {
+        auto *d=find(slot);
+        if (!hostNative || releasing || !d || d->fault || value>1 || !healthy()) return false;
+        for (unsigned i=0;i<d->n;++i) {
+            auto &pipe=d->pipes[i];
+            if (!same(ep,pipe.ep) || !pipe.descriptor || !pipe.protocol ||
+                pipe.waiting || pipe.completed) continue;
+            return ep0Transfer(slot,0x21,11,value,ep.interface,nullptr,0);
+        }
+        return false;
+    }
+    int bitmap(uint8_t *data,unsigned capacity) {
+        if (!hostNative || !data || !capacity || releasing || stoppingHub || !healthy()) return -1;
+        auto &p=statusPipe;
+        for (unsigned n=0;n<16;++n) {
+            Event event{};
+            const int rc=pop(event);
+            if (rc<0 || (rc && !other(event))) return -1;
+            if (!rc) break;
+        }
+        if (p.waiting) return 0;
+        if (p.completed) {
+            if (!p.bytes || p.bytes>2 || p.bytes>capacity) { fail(); return -1; }
+            bus.fence();
+            unsigned mask=0;
+            for (unsigned i=0;i<p.bytes;++i) mask|=unsigned(mem.p[statusBuffer+i])<<(8*i);
+            if (!mask || (mask>>(1+ports)) || !healthy()) { fail(); return -1; }
+            for (unsigned i=0;i<p.bytes;++i) data[i]=uint8_t(mask>>(8*i));
+            p.completed=false;
+            return int(p.bytes);
+        }
+        clear(statusBuffer,p.ep.packet);
+        if (!ctx.statusQueued(p.ring.at(),p.ring.cycle)) { fail(); return -1; }
+        p.ptr=push(p.ring,iova(statusBuffer),0,p.ep.packet,(1u<<10)|36,true);
+        p.waiting=true;
+        return door(p.ptr,1,dci(p.ep))?0:-1;
+    }
+private:
+    bool retireBitmap() {
+        if (!hostNative || releasing || stoppingHub || total || !healthy()) return false;
+        auto &p=statusPipe;
+        if (p.waiting) {
+            stoppingHub=true;
+            const auto at=push(cmd,0,0,0,(15u<<10)|(dci(p.ep)<<16)|(1u<<24),true);
+            if (!door(at,0,0) || !wait(at,1)) return false;
+            bus.fence();
+            const unsigned base=outCtx+caps.stride*dci(p.ep);
+            if ((mem.get(base)&7)!=3 || !healthy()) return false; // Stopped
+            p.waiting=false;
+        }
+        clear(statusBuffer,p.ep.packet);
+        bus.fence();
+        return healthy();
+    }
+public:

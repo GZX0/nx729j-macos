@@ -16,7 +16,7 @@ constexpr unsigned dcbaa=0, scratchList=0x800, erst=0x900, inCtx=0x1000,
                    buffer=0x6000, scratch=0x7000, ringSize=256;
 constexpr unsigned maxScratch=(dma::kBytes-scratch)/dma::kPage;
 // A parked interrupt ring, separate from both the EP0 buffer and the
-// scratchpads. It never receives a transfer or an endpoint doorbell.
+// scratchpads. Only an explicitly handed-off native USB2 hub may use it.
 constexpr unsigned parked=buffer+0x400, parkedSize=32;
 static_assert(buffer+HubConfig::maxBytes<=parked && buffer+HubBos::maxBytes<=parked &&
               parked+16*parkedSize<=scratch &&

@@ -37,6 +37,12 @@ class Transport {
     Contexts ctx;
     Cursor cmd{},ep0{};
     Child devices[4]{};
+    // Only the native hub path owns this ring. It has no mapping to a
+    // request's IOMemoryDescriptor. The hub bitmap is at most two bytes.
+    static constexpr unsigned statusBuffer=buffer+0x800;
+    static_assert(statusBuffer>=parked+16*parkedSize && statusBuffer+1024<=scratch);
+    Pipe statusPipe{};
+    bool hostNative=false, stoppingHub=false;
     uint64_t epoch=0;
     unsigned root=0,tt=0,ports=0,dequeue=0,phase=1,total=0;
     unsigned perPort, directSpeed=0;
@@ -130,6 +136,16 @@ class Transport {
             uint32_t v=0;
             return (id && id!=root && id<=caps.ports && !(e.ptr&0xffffff) && e.code==1 &&
                     read(caps.port(id),v) && !(v&0x100008)) || fail();
+        }
+        if (hostNative && e.slot==1 && e.kind==32 && e.id==dci(statusPipe.ep)) {
+            auto &p=statusPipe;
+            if (!p.waiting || p.completed || iova(p.ptr)!=e.ptr || e.residual>p.ep.packet) return fail();
+            if (stoppingHub && (e.code==26 || e.code==27)) { p.waiting=false; return true; }
+            if ((e.code!=1 && e.code!=13) || ((e.code==1)!=(e.residual==0)) ||
+                p.ep.packet-e.residual<(ports+8)/8 || p.ep.packet-e.residual>2) return fail();
+            p.bytes=p.ep.packet-e.residual;
+            p.waiting=false; p.completed=true;
+            return true;
         }
         Child *ch=find(e.slot);
         if (!ch || e.kind!=32 || (e.code!=1 && e.code!=13 && e.code!=4)) return fail();
@@ -286,6 +302,12 @@ public:
     bool live(uint64_t generation) { return (generation==epoch && healthy()) || fail(); }
     bool control(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned index,uint8_t *data,unsigned bytes) {
         if (!healthy() || !allowed(slot,type,req,val,index,bytes) || (bytes && !data)) return fail();
+        return ep0Transfer(slot,type,req,val,index,data,bytes);
+    }
+private:
+    bool ep0Transfer(unsigned slot,unsigned type,unsigned req,unsigned val,unsigned index,uint8_t *data,unsigned bytes) {
+        if (bytes>Device::maxBytes || (bytes && (!data || !(type&128))) || !slot ||
+            (slot!=1 && !find(slot))) return fail();
         Cursor &ring=slot==1?ep0:find(slot)->ep0;
         unsigned addr=slot==1?buffer:slotBase(slot)+0x1600;
         if (bytes) clear(addr,bytes);
@@ -299,6 +321,8 @@ public:
         for(unsigned j=0;j<bytes;++j)data[j]=mem.p[addr+j];
         return healthy();
     }
+public:
+#include "NxHidNative.inc"
     // Only the HID class worker can open the request grammar, for one
     // port on a confirmed external hub. No root PORTSC or TCPC changes.
     bool outlet(unsigned slot,unsigned port,bool enable) {
@@ -428,6 +452,7 @@ public:
         bus.fence();
     }
     bool finish() {
+        if (hostNative && !retireBitmap()) return fail();
         if (switched || !healthy() || releasing || (directSpeed ? (!selected || total!=100) : total!=0))
             return fail();
         for(unsigned id=2;id<=5;++id) if(find(id) || !freeSlot(id)) return fail();

@@ -20,6 +20,10 @@ class Contexts {
     // the nearest HS hub's slot and port, never the root socket number.
     unsigned forkSlot=0,forkPort=0,forkPorts=0,forkBits=0,forkAddress=0;
     HubConfig forkCfg{};
+    // Normally the hub status pipe stays parked. During a native handoff
+    // the controller may report either side of the single outstanding TD,
+    // or its closing Link TRB. No pointer outside this ring is accepted.
+    unsigned statusBefore=iova(parked)|1u,statusAfter=iova(parked)|1u,statusLink=0;
     unsigned translator(unsigned route,unsigned speed) const {
         if (speed==High) return 0;
         return route>15 ? forkSlot|((route>>4)<<8) : 1u|(route<<8);
@@ -80,8 +84,10 @@ class Contexts {
             a.get(outCtx+8)!=(enabled?(bits/8-1)<<16:0u) ||
             (a.get(outCtx+c.stride)&7)!=1) return false;
         const unsigned ep=outCtx+c.stride*id;
+        const unsigned cursor=a.get(ep+8);
         return (a.get(ep)&7)==1 && (a.get(ep+4)&0x38)==(7u<<3) &&
-               a.get(ep+8)==(iova(parked)|1u) && !a.get(ep+12);
+               (cursor==statusBefore || cursor==statusAfter || (statusLink && cursor==statusLink)) &&
+               !a.get(ep+12);
     }
     bool branchState(bool marked) const {
         if (!valid(forkSlot) || !layout(c.usb2) || !a.get(dcbaa+8*forkSlot) ||
@@ -151,6 +157,15 @@ public:
         a.put(ctx,a.get(outCtx)|hubBit);
         a.put(ctx+4,(root<<16)|(ports<<24));
         a.put(ctx+8,(bits/8-1)<<16);
+        return true;
+    }
+    bool statusQueued(unsigned ptr,unsigned cycle) {
+        if (cycle>1 || (ptr&15) || ptr<parked || ptr>=parked+16*(parkedSize-1) ||
+            (iova(ptr)|cycle)!=statusAfter) return false;
+        statusBefore=statusAfter;
+        const bool wrap=ptr==parked+16*(parkedSize-2);
+        statusLink=wrap?(iova(ptr+16)|cycle):0;
+        statusAfter=wrap?(iova(parked)|(cycle^1u)):(iova(ptr+16)|cycle);
         return true;
     }
     bool hubConfigured(unsigned root,unsigned ports,unsigned bits) const {

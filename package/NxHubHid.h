@@ -70,7 +70,7 @@ struct Device {
                 const auto *h=p+pos;
                 if (h[1]!=0x21 || h[0]>n-pos || h[0]!=6+3*h[5] || !h[5] ||
                     h[6]!=0x22 || !HubConfig::le16(h+7)) return false;
-                if (i[6] && i[7]==Mouse) reportBytes=HubConfig::le16(h+7);
+                if (i[6]) reportBytes=HubConfig::le16(h+7);
                 pos+=h[0];
             }
             Endpoint input{};
