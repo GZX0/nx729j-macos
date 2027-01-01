@@ -35,7 +35,27 @@ def peripheral(src):
     kPhy = 0x088e3000;
 constexpr uint32_t kIrq = 133 + 32;
 """)
-    section("Region gGcc,", "void stage(", "Region gGcc, gScratch, gPhy, gTcsrMap, gQmpPhy;\n")
+    # The USB-only transform drops the old retimer implementation, but the
+    # display builder still compiles the DP coordination entry points from
+    # this translation unit. Keep their state and provide conservative
+    # compatibility helpers below. The helpers never claim hardware or touch
+    # the PHY before the explicit USB grant has been accepted.
+    section("Region gGcc,", "void stage(", """\
+Region gGcc, gScratch, gPhy, gTcsrMap, gQmpPhy;
+IOLock *gPhyMuxLock;
+bool gSuperSpeed, gDpModeActive, gDpFourLane, gDpReverse;
+uint16_t gRetimerId;
+void barrier();
+void selectUtmiClock() {
+    if (!gScratch.va) return;
+    volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
+    *cfg = *cfg | 1u << 8; barrier(); IOSleep(1);
+    *cfg = *cfg | 1u | 1u << 3; barrier(); IOSleep(1);
+    *cfg = *cfg & ~(1u << 8); barrier();
+}
+bool superSpeedInit() { return false; }
+bool retimerApplyModeLocked(uint8_t, bool) { return false; }
+""")
     section("// Rails of the eUSB2", "bool gdsc(")
     section("Region gSmmu;", "}  // namespace")
     section("// with usb=2,", "volatile uint32_t native_usb_stats", """\
@@ -216,12 +236,13 @@ bool qmpInit(const nx_qmp::Grant &grant) {
             '    if (!boardReverse(reverse)) return false;\n'
             '    g.route = {nx_qmp::Mode::Usb3, data, reverse, source, gen, gen, s};\n'
             '    const uint8_t sink = power == 5 ? 2 : power == 4 ? 4 : 8;\n'
-            '    g.cc = {gen, s, uint8_t(0x29 | (reverse ? 2u : 0u)), source ? 0 : sink, source ? uint8_t(8) : uint8_t(0), 0x39, true};\n'
+            '    g.cc = {gen, s, uint8_t(0x29 | (reverse ? 2u : 0u)), uint8_t(source ? 0u : sink), source ? uint8_t(8) : uint8_t(0), 0x39, true};\n'
             '    g.current = boardGrantCurrent;\n'
             '    return g.valid();\n'
             '}\n'
             'extern "C" bool qcom_dwc3_claim_resources(nx_qmp::Grant &g) {return boardGrant(g);}\n'
             '// The DWC3 global')
+
     # Remove the old signature shim and call-site replacement.  The provider
     # is now mandatory and is supplied by UsbProbe at the deferred start.
     replace('extern "C" bool qcom_dwc3_bring_up(void) {return bringUp();}',
