@@ -33,9 +33,16 @@ class Dwc3(unittest.TestCase):
                      "!sm8550_gcc_update32(gGcc.va + 0x39068",
                      "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))",
                      "bool gUsbStarted = false;",
-                     "if (!gGcc.va || mode > 3u)",
-                     "if (!gGcc.va) return -19;"):
+                     "Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;",
+                     "GeniI2c gRetimerBus;",
+                     "if (!gUsbGrant.valid()) return false;",
+                     "gUsbGrant = grant;",
+                     "gSuperSpeed = true;",
+                     "if (!gGcc.va || mode > 3u || !gUsbGrant.valid())",
+                     "if (!gGcc.va || !gUsbGrant.valid()) return -19;"):
             self.assertTrue(word in src, word)
+        self.assertNotIn("bool superSpeedInit() { return false; }", src)
+        self.assertNotIn("bool retimerApplyModeLocked(uint8_t, bool) { return false; }", src)
 
     @unittest.skipUnless(DWC3.is_file() and DWC3.with_name("QcomQmpUsb3.h").is_file() and CXX,
                          "requires QcomDwc3 with its QMP table and a C++17 compiler")

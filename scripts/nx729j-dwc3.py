@@ -35,34 +35,23 @@ def peripheral(src):
     kPhy = 0x088e3000;
 constexpr uint32_t kIrq = 133 + 32;
 """)
-    # The USB-only transform drops the old retimer implementation, but the
-    # display builder still compiles the DP coordination entry points from
-    # this translation unit. Keep their state and provide conservative
-    # compatibility helpers below. The helpers never claim hardware or touch
-    # the PHY before the explicit USB grant has been accepted.
+    # Keep the board retimer implementation from the reviewed QcomDwc3 source.
+    # It is used for both USB3 and DP lane selection. The implementation is
+    # still inert until the explicit UCSI grant below is installed.
     section("Region gGcc,", "void stage(", """\
-Region gGcc, gScratch, gPhy, gTcsrMap, gQmpPhy;
+Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;
 IOLock *gPhyMuxLock;
+GeniI2c gRetimerBus;
 // DisplayPort coordination is linked into the board image before USB is
 // explicitly admitted. Keep those entry points inert during desktop startup
 // so a display probe cannot touch QMP or retimer registers while the Type-C
-// lease is unsettled. bringUp enables this only after the full handoff.
+// lease is unsettled. bringUp installs gUsbGrant only after the full handoff.
 bool gUsbStarted = false;
-bool gSuperSpeed, gDpModeActive, gDpFourLane, gDpReverse;
+bool gSuperSpeed, gRetimerReady, gDpModeActive, gDpFourLane, gDpReverse;
 uint16_t gRetimerId;
-void barrier();
-void selectUtmiClock() {
-    if (!gScratch.va) return;
-    volatile uint32_t *cfg = gScratch.va + 0x8 / 4;
-    *cfg = *cfg | 1u << 8; barrier(); IOSleep(1);
-    *cfg = *cfg | 1u | 1u << 3; barrier(); IOSleep(1);
-    *cfg = *cfg & ~(1u << 8); barrier();
-}
-bool superSpeedInit() { return false; }
-bool retimerApplyModeLocked(uint8_t, bool) { return false; }
+nx_qmp::Grant gUsbGrant{};
 """)
     section("// Rails of the eUSB2", "bool gdsc(")
-    section("Region gSmmu;", "}  // namespace")
     section("// with usb=2,", "volatile uint32_t native_usb_stats", """\
 // NX729J: [0] = -18 means no USB lease. [5:6] CFG_GDSCR, [33] QMP,
 // [35] cable events and [44:45] role. No tablet SMMU diagnostic loop.
@@ -127,14 +116,22 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     return state.result==nx_qmp::Result::Ready;
 }
 """)
-    # No PS5169, no I2C on GPIO28/29, no GPIO7 reset or GPIO11 direction.
-    section("// dwc3_qcom_select_utmi_clk", "void vbusOverride(")
-    section("// PS5169 retimer on", "// QMP USB3/DP combo PHY")
-    section("// The USB 3 path,", "}  // namespace")
+    # The reviewed source's PS5169 implementation is retained. It is only
+    # called after gUsbGrant has been installed, so the I2C/QUP writes cannot
+    # occur on the ordinary usb=0 desktop boot.
+    # Keep the reviewed SuperSpeed orientation helper, but continue to remove
+    # the old SMMU diagnostic block below it.
+    section("Region gSmmu;", "}  // namespace")
+    replace("    const bool ok = gDpModeActive ? false : (retimerInit(reverse) && qmpInit(reverse));",
+            "    const bool ok = gUsbGrant.valid() && !gDpModeActive && retimerInit(reverse) && qmpInit(gUsbGrant);")
+    replace("bool retimerApplyModeLocked(uint8_t mode, bool reverse) {",
+            "bool retimerApplyModeLocked(uint8_t mode, bool reverse) {\n    if (!gUsbGrant.valid()) return false;")
     section("    gSuperSpeed = superSpeedInit();", "    stage(8);",
             "    if (!grant.valid()) {stage(-7); return false;}\n"
+            "    gUsbGrant = grant;\n"
             "    if (grant.route.status & (1u << 22)) {\n"
-            "        if (!qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n"
+            "        if (!retimerInit(grant.route.reverse) || !qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n"
+            "        gSuperSpeed = true;\n"
             "    } else {\n"
             "        gSuperSpeed = false; // USB 2 HS-only dock, no QMP/SS writes.\n"
             "    }\n")
@@ -149,9 +146,9 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     # deferred. USB ownership is still admitted only by the grant callback.
     replace("    stage(9);\n    return true;", "    stage(9);\n    gUsbStarted = true;\n    return true;")
     replace('extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;',
-            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;')
+            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u || !gUsbGrant.valid()) return -19;')
     replace('extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;',
-            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;')
+            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va || !gUsbGrant.valid()) return -19;')
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;
