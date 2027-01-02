@@ -34,7 +34,8 @@ struct Report {
     enum Step : unsigned { New, Guard, Interrupt, Pads, Source, Core, Branch, Wrapper, Engine, Local, Restore,
                            Done, Supply, Reset, Wiring, Timing, Sample, Recheck };
     enum Error : unsigned { Ok, Denied, Busy, Mapping, Mux, Config, Conflict, Halt, Unstable, Unsupported,
-                            Active, Dma, Rejected, Expired, Bytes, Revoked, Quarantine };
+                            Active, Dma, Rejected, Expired, Bytes, Revoked, Quarantine,
+                            RootRead, RootUpdate, RootDfs, HardwareControl };
     unsigned request=0;
     Step step=New;
     Error error=Ok;
@@ -98,26 +99,39 @@ template <class IO> class Clock {
         return true;
     }
     bool source(bool first) {
+        // Later ownership checks report the failing operation instead.
+        const auto reject=[&](R::Error why) { if (first) r.fail(why); return false; };
         unsigned cmd=0, dfs=0;
-        if (!sample(p.root,cmd) || (cmd&1u) ||
-            (!p.hub() && (!sample(p.root+0x14,dfs) || (dfs&1u)))) return false;
+        if (!sample(p.root,cmd)) return reject(R::RootRead);
+        if (cmd&1u) return reject(R::RootUpdate);
+        if (!p.hub()) {
+            if (!sample(p.root+0x14,dfs)) return reject(R::RootRead);
+            if (dfs&1u) return reject(R::RootDfs);
+        }
         const unsigned n=p.uart()?4u:1u;
         for (unsigned i=0;i<n;++i) {
             unsigned v=0;
-            if (!sample(p.root+4+i*4,v) || (!first && src[i]!=v)) return false;
+            if (!sample(p.root+4+i*4,v)) return reject(R::RootRead);
+            if (!first && src[i]!=v) return false;
             src[i]=v;
         }
-        // The Linux RCG2 calculation bypasses the divider at HID=0.
-        // Both reset bypass and HID=1 select TCXO. No claim about baud.
+        // An inherited hardware-controlled TCXO permits only a read-only
+        // engine survey. Keep checking all source words across GCC votes.
         r.cfg=src[0]&U::cfgMask;
-        if (r.cfg==0 || r.cfg==1) r.hz=19200000;
+        if (U::crystal(r.cfg)) {
+            r.hz=19200000;
+            if ((r.cfg&U::hwControl) && (!r.request || r.request>count || &ports[r.request-1]!=&p))
+                return r.fail(R::HardwareControl);
+        }
         else if (p.uart() && r.cfg==0x2601 && (src[1]&65535)==384 &&
                  (src[2]&65535)==((~(15625u-384))&65535) && (src[3]&65535)==((~15625u)&65535)) {
             unsigned pll=0;
             if (!sample(U::Pll,pll) || !(pll&1)) return false;
             r.hz=7372800;
         } else return false;
-        return sample(p.root,cmd) && !(cmd&1);
+        if (!sample(p.root,cmd)) return reject(R::RootRead);
+        if (cmd&1u) return reject(R::RootUpdate);
+        return true;
     }
     bool common() {
         const unsigned cc[]={U::Core,U::Slave,U::Master,U::Double};
@@ -133,7 +147,10 @@ template <class IO> class Clock {
     }
     bool branch(bool on) {
         unsigned value;
-        return sample(p.halt,value) && bool(value&off)!=on;
+        if (!sample(p.halt,value) || bool(value&off)==on) return false;
+        // For an automatically gated root require CMD_ROOT_OFF and
+        // CMD_UPDATE clear as well as a running branch before SE access.
+        return !on || !(r.cfg&U::hwControl) || (sample(p.root,value) && !(value&(off|1u)));
     }
     bool stable() {
         return live() && votes() && source(false) && pads(false) && live();

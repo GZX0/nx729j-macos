@@ -482,6 +482,11 @@ static void checkAudit() {
     reboot(0);
     assert(strstr(out,"gcc=stable votes=40f off=010 pll=1 dfs=0 update=0 source=7372800 cfg=002601 hwcg=0"));
     assert(nxAudit.clocks.matchesInitial() && !clockActive);
+    se[0x764/4]=0x102601;
+    reboot(0);
+    assert(strstr(out,"source=0 cfg=102601") && !nxAudit.clocks.matchesInitial());
+    se[0x764/4]=0x2601;
+    reboot(0);
     const auto readsBefore=clockRanges;
     assert(nx_bt_audit_snapshot(out,sizeof out)>0 && readsBefore==clockRanges);
     assert(nx_bt_audit_snapshot(out,256)==-EOVERFLOW && !out[0]);
@@ -519,7 +524,7 @@ static void checkAudit() {
     reboot(0);
     assert(strstr(out,"pins=stable cfg76=00000001 cfg77=00000001 cfg78=00000003 cfg79=00000001"
                       " cfg81=00000001 egpio=00 claimed=00 unknown=00 irq493=60"
-                      " gcc=stable votes=000 off=412 pll=1 dfs=0 update=0 source=0 cfg=000000 hwcg=0"));
+                      " gcc=stable votes=000 off=412 pll=1 dfs=0 update=0 source=19200000 cfg=000000 hwcg=0"));
     assert(!nxAudit.clocks.matchesInitial());
     se[0x764/4]=1; // TCXO bypass, stale M/N/D must not select 51.2 MHz
     for (unsigned bits=0;bits<4;++bits) {
@@ -543,7 +548,13 @@ static void checkAudit() {
     }
     se[0x764/4]=0x100001;
     reboot(0);
-    assert(strstr(out,"source=0 cfg=100001 hwcg=3"));
+    assert(strstr(out,"source=19200000 cfg=100001 hwcg=3") && !nxAudit.clocks.matchesInitial());
+    // Captured on d0eb069. A nominal crystal frequency is not a UART grant.
+    se[0x764/4]=0x100000;
+    wrapper[0x3cc/4]=0;
+    reboot(0);
+    assert(strstr(out,"votes=000 off=412 pll=1 dfs=0 update=0 source=19200000 cfg=100000 hwcg=1"));
+    assert(!nxAudit.clocks.matchesInitial());
     for (unsigned offset:offsets) {
         pinGlitch=1+offset/4;
         reboot(0);

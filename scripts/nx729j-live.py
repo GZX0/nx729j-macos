@@ -1127,8 +1127,12 @@ def _bt_report(data):
         # Neither that frequency nor the control bits imply UART ownership.
         if m[21]:
             cfg = int(m[21], 16)
-            crystal = cfg == 1 and m[18] == m[19] == b"0"
-            if (cfg & ~0x10371f or (m[20] == b"19200000") != crystal or
+            # Old kernels decoded only CFG=1. Retain their unknown reads
+            # for HID=0 or hardware gating, never upgrade raw evidence.
+            settled = m[18] == m[19] == b"0"
+            crystal = cfg in (0, 1, 0x100000, 0x100001) and settled
+            if (cfg & ~0x10371f or (m[20] == b"19200000" and not crystal) or
+                    (cfg == 1 and settled and m[20] != b"19200000") or
                     (m[20] in (b"7372800", b"51200000") and cfg != 0x2601)):
                 raise ValueError(error)
         elif m[20] == b"19200000":

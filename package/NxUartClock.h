@@ -15,6 +15,11 @@ struct UartClock {
     // Bits 0..3 are shared core, slave AHB, master AHB and core 2x.
     // Bit 4 is SE0 (left shoulder). Bit 10 is SE6 (UART14).
     static constexpr unsigned relevant=0x41f, cfgMask=0x10371f;
+    // SM8550 parent maps 0 and 8 both use mux 0 for BI_TCXO.
+    // clk-rcg2.c: CFG_HW_CLK_CTRL controls gating, not the mux or HID.
+    // HID=0 bypasses division and HID=1 divides by one. Takes masked CFG.
+    static constexpr unsigned hwControl=1u<<20;
+    static constexpr bool crystal(unsigned cfg) { return !(cfg&~(hwControl|1u)); }
     static constexpr unsigned halted=1u<<31, autoGate=1u<<1;
     enum : unsigned { Se0=0x1e004, Se6=0x1e754, Cmd=0x1e760, Dfs=0x1e774,
                       Double=0x23004, Master=0x233cc, Slave=0x233d0, Core=0x233d4,
@@ -60,9 +65,9 @@ struct UartClock {
         updating=data[9]!=0;
         cfg=data[10];
         if (dfs || updating) return;
-        // SM8550 parent map 8 mux 0, HID=1, bypass. In this mode M/N/D
-        // can retain the previous fractional settings and are ignored.
-        if (cfg==1) { source=19200000; return; }
+        // Bypass ignores retained fractional M/N/D settings. Keep the
+        // hardware control bit in the snapshot and in the stability check.
+        if (crystal(cfg)) { source=19200000; return; }
         // GPLL0 even output, divide by one, dual edge M/N. The actual
         // oscillator rate, post-divider and PLL lock remain unmeasured.
         if (cfg!=0x2601) return;

@@ -180,6 +180,17 @@ int main() {
         }
     }
     assert(terminations==1+1+5+2*(10+4*7));
+    for (unsigned q=loop;q<=lastRead;++q) {
+        const auto n=prerequisite(q);
+        selected=ports+n-1;
+        boot();
+        gccWords[selected->root/4+1]=0x100000;
+        assert(!nx_qup_submit(n)); dispatch();
+        assert(latest.ok() && commands==4 && !irqId && opened==releaseCount && !surveyed);
+        assert(nx_qup_snapshot(out,sizeof out)>0 && strstr(out,"cfg=100000 hz=19200000 "));
+        gccWords[selected->root/4+1]=1;
+        assert(nx_qup_submit(q)==-EINVAL && !task && !packReads && !railReads);
+    }
     assert(nx_qup_submit(12)==-EINVAL);
     for (unsigned q=firstRead;q<=lastRead;++q) {
         const auto prior=prerequisite(q);

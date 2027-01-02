@@ -82,6 +82,11 @@ fake_sysctl() {
                    f"tx=16 rx=16 dma=00 irq=0 active=0000 writes={42 if n==6 else 4} echo={8 if n==6 else 0}")
             r = run(row, label)
             self.assertEqual((r.returncode, r.stdout.strip(), r.stderr.strip()), (0, row, f"kern.nxqup_start={n}"))
+            hw = row.replace("cfg=000000", "cfg=100000")
+            self.assertEqual(run(hw, label).returncode, int(n == 6))
+            self.assertNotEqual(run(hw.replace("19200000","0"), label).returncode, 0)
+            frac = row.replace("cfg=000000 hz=19200000", "cfg=002601 hz=7372800")
+            self.assertEqual(run(frac, label).returncode, int(n not in (1, 6)))
         for invalid in (row+"\\nprivate", row.replace("retained=0","retained=1"), row[:-1]+"7",
                         row.replace("request=6","request=1"), row.replace("proto=2","proto=3"),
                         row.replace("active=0000","active=0001"), "qup=running request=6"):
@@ -106,7 +111,8 @@ fake_sysctl() {
                   f" touched=1 retired=1 chip={chip} state={0 if n==11 else 2}")
             good=run(row,label)
             self.assertEqual((good.returncode,good.stdout.strip(),good.stderr.strip()),(0,row,f"kern.nxqup_start={n}"))
-            for invalid in (row.replace("lines=3","lines=2"),row.replace("retired=1","retired=0"),
+            for invalid in (row.replace("cfg=000000","cfg=100001"),
+                            row.replace("lines=3","lines=2"),row.replace("retired=1","retired=0"),
                             row.replace(chip,"00000000"),row.replace("supply=12","supply=9") if n<=8
                             else row.replace(f"level={level}","level=f" if n==11 else "level=0")):
                 self.assertNotEqual(run(invalid,label).returncode,0)

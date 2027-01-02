@@ -154,7 +154,10 @@ void runOne(void *,wait_result_t) {
         result=readsDevice(request)?readDevice(hw,request):execute(hw,request);
     }
     latest=result;
-    if (request<=count && result.ok()) surveyed|=1u<<request;
+    // A hardware-controlled survey never authorizes a writable mapping,
+    // even if a different client changes the source after we release it.
+    if (request<=count && result.ok() && !(result.cfg&nx_bt::UartClock::hwControl))
+        surveyed|=1u<<request;
     if (result.changed || result.retained || result.ok()) attempted|=1u<<request;
     __atomic_store_n(&running,0u,__ATOMIC_RELEASE);
     thread_terminate(current_thread());

@@ -14,6 +14,7 @@ struct Model {
     uint64_t time=100, nonce=0;
     unsigned revocation=0, step=0, writes=0, failWrite=0, reads=0, failRead=0;
     unsigned gccVotes=0x80000000u, root=0, off=1u<<31, initialPads=0;
+    unsigned cmd=0, dfs=0, cfgReads=0, flipAt=0;
     unsigned words[0x2008/4]{}, data[2]{},sent=0,received=0;
     bool prepared=false,connected=false,local=false,changed=false;
     bool denied=false,late=false,holdBranch=false,peer=false,wrongPad=false,stuck=false;
@@ -58,8 +59,12 @@ struct Model {
         assert(prepared && nonce && !revoked);
         if (a==port.vote()) return gccVotes;
         if (a==port.halt) return off;
-        if (a==port.root+4) return root;
-        if (a==port.root || (!port.hub() && a==port.root+20)) return 0;
+        if (a==port.root+4) {
+            if (++cfgReads==flipAt) root^=1u<<20;
+            return root;
+        }
+        if (a==port.root) return cmd;
+        if (!port.hub() && a==port.root+20) return dfs;
         if (port.uart() && a==0x52018) return 1;
         if (port.uart() && a==port.root+8) return 384;
         if (port.uart() && a==port.root+12) return ~(15625u-384);
@@ -194,7 +199,7 @@ static void checks() {
                 case 0:f.denied=true;break;
                 case 1:f.wrongPad=true;break;
                 case 2:f.gccVotes|=f.port.bit;break;
-                case 3:f.root=0x100001;break;
+                case 3:f.root=0x100002;break;
                 case 4:f.holdBranch=true;break;
                 case 5:f.late=true;break;
                 case 6:f.peer=true;break;
@@ -227,6 +232,44 @@ static void checks() {
     Model fractional(loop);
     fractional.root=0x2601;
     assert(execute(fractional,loop).ok());
+    // d0eb069 reported 0x100000 on SE6 and Hub 3/4. Exercise both
+    // bypass encodings, the vote lifecycle and late loss of gating.
+    for (unsigned n=1;n<=loop;++n) {
+        for (unsigned cfg=0x100000;cfg<=0x100001;++cfg) {
+            Model automatic(n); automatic.root=cfg;
+            const auto a=execute(automatic,n);
+            assert(a.cfg==cfg && a.hz==19200000 && !automatic.nonce && !automatic.changed);
+            if (n==loop) {
+                assert(!a.ok() && a.error==R::HardwareControl && !automatic.connected && !a.writes);
+                continue;
+            }
+            assert(a.ok() && a.writes==4 && automatic.connected && !automatic.local && !a.echoed);
+            assert(automatic.gccVotes==0x80000000 && automatic.off && automatic.reads);
+            for (unsigned i=2;i<=automatic.cfgReads;++i) {
+                Model f(n); f.root=cfg; f.flipAt=i;
+                const auto b=execute(f,n);
+                assert(!b.ok() && !f.changed && bool(f.nonce)==b.retained);
+                if (i==2) assert(!b.changed && !f.connected && !b.retained);
+            }
+        }
+        for (unsigned fault=0;fault<7;++fault) {
+            Model f(n); f.root=0x100000;
+            auto error=R::Config;
+            switch (fault) {
+                case 0: f.root=0x102601; break;
+                case 1: f.root=0x100100; break;
+                case 2: f.root=UINT32_MAX; error=R::RootRead; break;
+                case 3: f.cmd=1; error=R::RootUpdate; break;
+                case 4: if (f.port.hub()) continue; f.dfs=1; error=R::RootDfs; break;
+                case 5: if (n==loop) continue; f.gccVotes|=f.port.bit; error=R::Conflict; break;
+                case 6: if (n==loop) continue; f.cmd=1u<<31; error=R::Halt; break;
+            }
+            const auto b=execute(f,n);
+            assert(!b.ok() && b.error==error && !f.connected && !f.reads && !f.changed);
+            if (fault==6) assert(b.retained && b.writes==2);
+            else assert(!b.retained && !b.writes);
+        }
+    }
     for (unsigned i=0;i<7;++i) {
         Model f(loop);
         switch (i) {

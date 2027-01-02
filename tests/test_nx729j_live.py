@@ -1586,12 +1586,21 @@ class HardwareReports(unittest.TestCase):
         self.check_cache("bt", "/usr/sbin/sysctl -n kern.nxbt", row)
         active = row + b" cfg=002601 hwcg=3"
         parked = prefix + pins + b"gcc=stable votes=000 off=412 pll=1 dfs=0 update=0 source=19200000 cfg=000001 hwcg=0"
+        for cfg in (b"000000", b"100000", b"100001"):
+            nominal = parked.replace(b"cfg=000001", b"cfg=" + cfg).replace(b"hwcg=0", b"hwcg=1")
+            for data in (nominal, nominal.replace(b"19200000", b"0")):
+                self.assertEqual(live["hardware_report"](data, "bt"), data.decode())
+            for bad in (nominal.replace(b"dfs=0", b"dfs=1"), nominal.replace(b"update=0", b"update=1"),
+                        nominal.replace(b"19200000", b"7372800"), nominal.replace(b"19200000", b"51200000")):
+                with self.assertRaisesRegex(ValueError, "Unexpected UART14"):
+                    live["hardware_report"](bad, "bt")
         for data in (active, active.replace(b"7372800", b"51200000"), parked,
                      parked.replace(b"19200000", b"0").replace(b"dfs=0", b"dfs=1"),
                      active.replace(b"7372800", b"0")):
             self.assertEqual(live["hardware_report"](data, "bt"), data.decode())
         for bad in (active.replace(b"002601", b"000001"), active.replace(b" hwcg=3", b""),
-                    parked.replace(b"19200000", b"0"), parked.replace(b"000001", b"100001"),
+                    parked.replace(b"19200000", b"0"), parked.replace(b"000001", b"100002"),
+                    active.replace(b"002601", b"102601"), parked.replace(b"000001", b"100100"),
                     parked.replace(b"dfs=0", b"dfs=1"), parked.replace(b"hwcg=0", b"hwcg=4"),
                     active.replace(b"7372800", b"0").replace(b"002601", b"400001")):
             with self.assertRaisesRegex(ValueError, "Unexpected UART14"):

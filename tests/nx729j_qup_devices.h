@@ -86,6 +86,12 @@ static void devices() {
     for (unsigned q=7;q<=11;++q) {
         auto t=whichTarget(q);
         const bool sar=q<9;
+        for (unsigned cfg=0x100000;cfg<=0x100001;++cfg) {
+            Peripheral parked(q); parked.root=cfg;
+            const auto report=parked.run();
+            assert(report.error==R::HardwareControl && !report.ok() && !report.writes);
+            assert(!parked.packCount && !parked.resetCalls && !parked.ioCount && !parked.bus.requests);
+        }
         Peripheral first(q);
         const auto ok=first.run();
         assert(ok.ok() && !ok.retained && ok.device.transfers==(sar?8u:4u));
