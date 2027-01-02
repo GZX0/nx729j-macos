@@ -39,3 +39,13 @@ USB/DP 控制架构应按它拆分
 3. 恢复桌面供电检查及 nxhost_rails 回读。只有特定 S6G 档位且双轮检查一致才接受相邻档，未调整电压或 USBIN 限制。保留原先启动期的 QUP 和共享供电行为。
 4. 四条 DP 通道的显示器可先检查独立 D+/D−。只有新鲜的模式分配可以授权高速线。USB 3 需要专用 SuperSpeed 通道或可用的两通道 DP 分配。不得据旧 HPD 或 USB 能力位切换复用器。
 5. 外屏先检查当前方向和 HPD，再核实 AUX、DPCD、链路训练和实际画面。显示器内置 Hub 需分别验证供电、真实系统设备树、输入报告和拔线回收。观察到 PD 或 HPD 不能代替这些结果。
+
+## 后续源码中的主机就绪检查
+
+这部分在 70e0d69 构建完成后修改。现有镜像中不含这项改动。真机上一轮停在 USBIN 与供电轨检查，还未到达控制器就绪检查。
+
+[Celebrative/NX729J 的 8e704f0](https://github.com/Celebrative/NX729J/tree/8e704f0bbdd6fc0a205db150528c7271f668ee86) 和本项目的 `package/UsbProbe.cpp` 内容相同。它固定的 [UniXNU/QcomDwc3](https://github.com/UniXNU/QcomDwc3/blob/7a21e1b48442ff8db3d055eef04764955649837f/QcomDwc3.cpp) 相比本项目的 7c13943 多 9 个提交，含合并提交。参考实现的 `waitXhciCnrClear` 在切到主机后先等 20 ms，再每 5 ms 读取一次 USBSTS，最多 200 次。
+
+- 在 [NxHostPhy](../package/NxHostPhy.h) 中，旧逻辑先查 USBCMD，再要求状态已为 HCHalted。CNR 仍为 1 时可能过早退出。新版待 20 ms，再确认连接和时钟。首次接手在 200 ms 内最多读 20 次 USBSTS，每轮间隔 10 ms，沿用原先的 1 秒交接和 1.8 秒启动限制。只在 CNR 清除并确认 HCHalted 后读取 USBCMD，要求其为零。再次核对状态、连接与能力寄存器。复查过程中 CNR 再次置位会停止交接。
+- 出现供电、接线、时钟、控制器错误，或者发生保存和恢复操作时立即停止。未添加硬件写入，未改变 PD、电压范围、USB3 复用、DMA 或系统电源策略。保留 macOS 独立的 IOUSBHostFamily 路径。参考驱动给 AppleUSBXHCI 的补偿定时器和强制端口电源操作没有移植。
+- [寄存器模拟](../tests/nx729j_host_phy.cpp) 覆盖延迟就绪、CNR 期间 HCHalted 两种状态、过期、二次置位、命令非零、能力偏移变化、错误位和撤销。主机、PHY、板级和 DWC3 的 14 项测试通过，含 Hub、DP、双向插头、拔线及冷启动失败模拟。还需要真机验证。

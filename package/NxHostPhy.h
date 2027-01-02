@@ -42,7 +42,7 @@ class Transition {
     Report out{};
     nx_ucsi::View insertion{};
     nx_qmp::Contact pins{};
-    uint32_t master=0, mock=0, version=0;
+    uint32_t master=0, mock=0, version=0, xhciCap=0;
 
     bool fail(Error e) {
         if (!out.error) out.error=e;
@@ -241,7 +241,10 @@ class Transition {
         if (!contact() || !clocks(false) || !expect(dwc+0x110,0x3800,0x2000) ||
             !write(dwc+0x200,0x140,0) ||
             !write(dwc+0x110,0x3000,0x1000)) return false;
-        // From here on, never touch device mode registers.
+        // Let the host block settle after PRTCAP, as in NX729J's
+        // QcomDwc3 handoff. From here on, never read device registers.
+        hw.delayUs(20000);
+        if (!contact() || !clocks(false)) return false;
         for (unsigned i=0;;++i) {
             uint32_t v;
             if (!read(dwc+0x118,v)) return false;
@@ -251,23 +254,43 @@ class Transition {
         }
         return expect(dwc+0x200,0x140,0);
     }
-    bool halted() {
+    bool hostPath() {
         if (!clocks(false) || !expect(qs+8,UINT32_MAX,inheritedPipe?4:13) ||
             (inheritedPipe && !expect(dwc+0x2c0,0x80020000,0)) ||
             !expect(qs+0x10,UINT32_MAX,0) || !expect(qs+0x30,UINT32_MAX,0) ||
             !expect(dwc+0x110,0x3800,0x1000) || !expect(dwc+0x118,0x33,1) ||
             !expect(dwc+0x200,0x80020150,0)) return false;
+        return true;
+    }
+    bool halted() {
+        if (!hostPath()) return false;
         uint32_t cap;
         if (!read(base,cap)) return false;
         const unsigned op=cap&255, v=cap>>16;
-        if ((v!=0x100 && v!=0x110 && v!=0x120) || op<32 || op>248 || (op&3))
+        if ((v!=0x100 && v!=0x110 && v!=0x120) || op<32 || op>248 || (op&3) ||
+            (xhciCap && cap!=xhciCap))
             return fail(Verify);
+        // During first ownership transfer HCHalted may lag CNR. Only
+        // poll USBSTS in the operational window until CNR clears. Bound
+        // the wait by both clocks and iterations inside the original
+        // lease. Any new CNR after the first clear is a lost handoff.
+        const auto begin=last;
         for (unsigned i=0;;++i) {
             uint32_t st;
-            if (!expect(base+op,UINT32_MAX,0) || !read(base+op+4,st)) return false;
-            if ((st&0x1f05)==1) return true;
-            if ((st&0x1705)!=1 || i==100) return fail(Busy);
-            hw.delayUs(100);
+            if (!read(base+op+4,st)) return false;
+            if (st&0x1704) return fail(Busy); // HSE, save/restore or HCE
+            if (last-begin>=200) return fail(Timeout);
+            if (!(st&0x800)) {
+                if (!(st&1)) return fail(Busy);
+                xhciCap=cap;
+                return expect(base,UINT32_MAX,cap) && expect(base+op,UINT32_MAX,0) &&
+                       expect(base+op+4,0x1f05,1);
+            }
+            if (xhciCap) return fail(Busy);
+            if (i>=19) return fail(Timeout);
+            hw.delayUs(10000);
+            if (!contact() || !hostPath()) return false;
+            if (last-begin>=200) return fail(Timeout);
         }
     }
 public:

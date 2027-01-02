@@ -37,6 +37,10 @@ struct Bus {
     unsigned writes=0, reads=0, fault=0, drop=0, failedRead=0, guards=0, lose=0;
     unsigned elapsed=0, slow=0, controls=0, gcc=0, resets=0;
     unsigned postReads=0, changePostAt=0;
+    unsigned settle=0, polls=0, cmds=0, notReady=0, busyStatus=0x800, cnrAgain=0, capReads=0;
+    unsigned cnrSleep=0, extraDelay=0, capChanges=0;
+    enum Interrupt { None, DropPower, NewCable, ClockLost, Cancel, NewRole } interrupt=None;
+    bool cnr=false;
     uint32_t portGeneration=17;
     bool pending=false, foreign=false;
     explicit Bus(bool vendor=false) {
@@ -54,6 +58,17 @@ struct Bus {
         assert(!revoked);
         if (t==100000) { assert((reg(dwc+0x110)&0x3800)==0x2800); ++resets; }
         if (t==150) assert(reg(bcr)==1);
+        if (t==20000) {assert(host && !settle && !polls); ++settle;}
+        if (t==10000 && host) {
+            assert(cnr && !cmds && polls && settle==1);
+            ++cnrSleep;
+            elapsed+=extraDelay;
+            if (interrupt==DropPower) noPower=true;
+            if (interrupt==NewCable) ++portGeneration;
+            if (interrupt==ClockLost) reg(postdiv)=1;
+            if (interrupt==Cancel) lose=guards+1;
+            if (interrupt==NewRole) reg(dwc+0x118)=0;
+        }
         elapsed+=t+slow;
     }
     bool evidence(nx_host_path::Evidence &e,uint64_t &time) {
@@ -82,9 +97,16 @@ struct Bus {
     bool readPhysical(uint64_t pa,uint32_t &v) {
         assert(!revoked && !(pa&3));
         if (host) assert(pa!=dwc+0x704 && pa!=dwc+0x70c);
-        if (pa>=core && pa<dwc) assert(host && !skipRole);
+        if (pa>=core && pa<dwc) assert(host && !skipRole && settle==1);
         if (++reads==failedRead) return false;
         v=reg(pa);
+        if (pa==core && ++capReads==capChanges) v=0x01100060;
+        if (pa==core+0x44) {
+            ++polls;
+            if (polls<=notReady || polls==cnrAgain) v=busyStatus;
+            cnr=(v&0x800)!=0;
+        }
+        if (pa==core+0x40) {assert(!cnr && polls); ++cmds;}
         if (pa==postdiv && ++postReads==changePostAt) v|=1;
         return true;
     }
@@ -262,6 +284,65 @@ void blocked() {
     Bus i; i.reg(core+0x44)=0; assert(i.run().error==Busy);
     Bus j; j.reg(phy+0x64)=1; assert(j.run().error==Verify && !j.host);
 }
+void controllerReady() {
+    Bus ref;
+    assert(ref.run().ready() && ref.settle==1 && !ref.cnrSleep && ref.cmds==2 && ref.polls==4);
+    for (unsigned polls=1;polls<=19;++polls) {
+        for (unsigned halted=0;halted<=1;++halted) {
+            Bus b;
+            b.notReady=polls;
+            b.busyStatus=0x818|halted; // event and port bits are not faults
+            auto r=b.run();
+            assert(r.ready() && b.cmds==2 && b.polls==polls+4 && b.cnrSleep==polls);
+            assert(b.writes==ref.writes && b.elapsed==ref.elapsed+polls*10000);
+        }
+    }
+    Bus never;
+    never.notReady=20;
+    const auto timeout=never.run();
+    assert(timeout.stage==Controller && timeout.error==Timeout && timeout.pa==core+0x44);
+    assert(!never.cmds && never.polls==20 && never.cnrSleep==19 && never.writes==ref.writes);
+    Bus late;
+    late.notReady=1; late.extraDelay=190000;
+    assert(late.run().error==Timeout && late.polls==1 && !late.cmds);
+    Bus expired;
+    expired.notReady=1; expired.extraDelay=1000000;
+    assert(expired.run().error==Stale && expired.polls==1 && !expired.cmds);
+    constexpr unsigned errors[]={4,0x100,0x200,0x400,0x1000};
+    for (unsigned bits:errors) {
+        Bus b;
+        b.notReady=1; b.busyStatus=0x801|bits;
+        assert(b.run().error==Busy && !b.cmds && !b.cnrSleep);
+    }
+    constexpr Bus::Interrupt cases[]={Bus::DropPower,Bus::NewCable,Bus::ClockLost,Bus::Cancel,Bus::NewRole};
+    for (auto stop:cases) {
+        Bus b;
+        b.notReady=1; b.interrupt=stop;
+        auto r=b.run();
+        assert(r.stage==Controller && r.error && r.touched && b.polls==1 && !b.cmds);
+        assert(b.cnrSleep==1 && b.writes==ref.writes);
+    }
+    for (unsigned poll=2;poll<=4;++poll) {
+        Bus b;
+        b.cnrAgain=poll;
+        const auto r=b.run();
+        assert(!r.ready() && r.stage==Controller && !b.cnrSleep && b.polls==poll);
+    }
+    for (unsigned read=2;read<=4;++read) {
+        Bus b;
+        b.capChanges=read;
+        assert(b.run().error==Verify && b.capReads==read && !b.cnrSleep);
+    }
+    Bus moving;
+    moving.notReady=1; moving.reg(core+0x44)=0;
+    assert(moving.run().error==Busy && !moving.cmds);
+    Bus active;
+    active.notReady=1; active.reg(core+0x40)=2;
+    assert(active.run().error==Verify && active.cmds==1);
+    Bus gone;
+    gone.reg(core+0x44)=UINT32_MAX;
+    assert(gone.run().error==Access && !gone.cmds && !gone.cnrSleep);
+}
 void revoke() {
     Bus ref(true);
     assert(ref.run().ready());
@@ -286,4 +367,4 @@ void revoke() {
     Bus y; y.drop=3; assert(y.run().error==Verify && y.writes==3);
 }
 }
-int main() { inheritedUtmi(); valid(); divider(); blocked(); revoke(); }
+int main() { inheritedUtmi(); valid(); divider(); blocked(); controllerReady(); revoke(); }
