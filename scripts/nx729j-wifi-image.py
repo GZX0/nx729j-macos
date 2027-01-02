@@ -696,7 +696,7 @@ def prepare_kernel(raw, old, kernel, test_only, *, from_r5=False):
     if zap not in kernel:
         kernel = ufs["with_nx729j_zap"](kernel, zap)
     # A copy in an unrelated section would mask a still-active tablet MBN.
-    ufs["nx729j_zap_slot"](kernel, zap, installed=True)
+    ufs["nx729j_zap_slot"](kernel, zap, installed=True, desktop=from_r5)
     return kernel
 
 

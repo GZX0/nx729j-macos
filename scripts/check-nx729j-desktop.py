@@ -97,11 +97,12 @@ def verify(image, base, stage, worker, kernel_sha256, worker_sha256):
     _, tree = read(wifi["ADT"])
     require(sha(tree) == wifi["WLAN_ADT_SHA"], "wrong NX729J device tree")
     _, stored = read(wifi["KERNEL"])
-    zap_offset = ufs["nx729j_zap_slot"](stored, zap, installed=True)
+    zap_offset = ufs["nx729j_zap_slot"](stored, zap, installed=True, desktop=True)
     require(sha(stored) == expected_kernel, "embedded kernel differs from board-adjusted Actions stage")
     wifi["check_daily_defaults"](stored, menu, online=True)
     return dict(image_sha256=digest, stage_sha256=kernel_sha256, embedded_sha256=expected_kernel,
                 board_zap_sha256=sha(zap), board_zap_offset=hex(zap_offset),
+                gpu_inputs={k: sha256 for k, _, sha256 in ufs["A740_DESKTOP"]},
                 worker_sha256=worker_sha256, menu_sha256=sha(menu),
                 data_bound=True, fat_free_clusters=links[2:].count(0), hardware_verified=False)
 

@@ -17,6 +17,12 @@ SOURCE = "1b2ac2eb6a2ebdcfbb0269a9674bd78829917d3dd30fe6f0788de691b91d1bc4"
 SHENG_ZAP = "4fd56fefa82c82a677b6ce09f24368cba47ed1b110d38860196787fb85cc17b4"
 NX729J_ZAP = "3d6ed072b0887c0dae621f662564948932536e62c12d6feca2466c191b18b125"
 ZAP_BYTES = 12088
+# GMU and SQE in the verified d0eb069 desktop. These agree with the
+# UniXNU 0531d414 pins, not every vendor's A740 firmware combination.
+A740_DESKTOP = (
+    ("GMU", 66844, "1a2a419c39046d3141fc5fed5aa7f971de2db40cc7a1d89693c3e26fad64dd98"),
+    ("SQE", 75380, "6d38046654333a6a5a4ee77ab67abc24e3c0c5c68237513afe98e94da8fc9fcc"),
+)
 ADDON_SHA = "da363f950c6a6dd1dcc8d34d2c80985200b9a666b1b1e59e574ededb1c31fe90"
 ADDON_DIR_SHA = "58359e6a8ac91554cbac18c59206887eb1458641a09efb627ebc9efde94dd5e8"
 RM8_SHA = "5554ea05aac7d1a4ae8c8ec6707006cf7dbb6983f73534f62807fae5da7fe12b"
@@ -199,7 +205,7 @@ def seed_identity(seed):
     return str(ids.pop()).upper()
 
 
-def nx729j_zap_slot(kernel, firmware, *, installed):
+def nx729j_zap_slot(kernel, firmware, *, installed, desktop=False):
     """Validate the only A740 slot in either the staged or installed collection."""
     require(len(firmware) == ZAP_BYTES and hashlib.sha256(firmware).hexdigest() == NX729J_ZAP,
             "expected the pinned NX729J vendor/firmware/a740_zap.mbn")
@@ -212,6 +218,20 @@ def nx729j_zap_slot(kernel, firmware, *, installed):
             and kernel[end:end+8] == struct.pack("<Q", ZAP_BYTES)
             and hashlib.sha256(kernel[pos:end]).hexdigest() == (NX729J_ZAP if installed else SHENG_ZAP),
             "missing or ambiguous Adreno firmware")
+    first = pos
+    if desktop:
+        # build-adreno740-kits.py puts all three images in a single
+        # assembly object. Work backwards from ZAP so different link
+        # addresses do not change the checks. Each blob is page aligned,
+        # then padded to 8 bytes and followed by a little-endian .quad.
+        for label, size, digest in reversed(A740_DESKTOP):
+            aligned = (size + 7) & ~7
+            first -= (aligned + 8 + 4095) & ~4095
+            require(first > 0 and kernel[first+aligned:first+aligned+8] == struct.pack("<Q", size)
+                    and hashlib.sha256(kernel[first:first+size]).hexdigest() == digest,
+                    f"unexpected desktop A740 {label} object")
+            require(kernel.count(kernel[first:first+size]) == 1,
+                    f"ambiguous desktop A740 {label} object")
     count, length = struct.unpack_from("<II", kernel, 16)
     offset = 32
     found = 0
@@ -223,8 +243,8 @@ def nx729j_zap_slot(kernel, firmware, *, installed):
         if cmd == 0x19:  # LC_SEGMENT_64
             require(size >= 72, "short kernel segment")
             name, start, n = struct.unpack_from("<16s16xQQ", kernel, offset + 8)
-            if start < end and start + n > pos:
-                require(name.rstrip(b"\0") == b"__DATA_CONST" and start <= pos
+            if start < end + 8 and start + n > first:
+                require(name.rstrip(b"\0") == b"__DATA_CONST" and start <= first
                         and end + 8 <= start + n <= len(kernel), "firmware outside constant data")
                 found += 1
         offset += size
