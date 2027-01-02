@@ -33,6 +33,7 @@ def stage(ctx, kernel, payload):
             b'_source_corecrypto14_bootstrap\0', b'NX729J UFS route changed before handoff',
             b'NXWDT t=', b'NXMON t=', b'NXRUN ms=', b'NXLOG ms=', b'NXFRAME valid=', b'NXDISP kext=',
             b'NXWAIT step=', b'after_x2=', b'NXPANEL AppleDisplay', b'AppleDisplay\0',
+            b'NXGPU stopped at ZAP stage=', b'NXGPU stopped before Metal',
             b'nxhost_start\0', b'nxhost\0', b'nxucsi_events\0', b'nxpan_rx\0',
             b'nxdomains_query\0', b'nxdomains\0', b'_nx_domain_submit\0', b'_nx_domains_text\0',
             b'nxsensors_query\0', b'nxsensors\0', b'_nx_sensors_submit\0', b'_nx_sensors_text\0',

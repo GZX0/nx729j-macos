@@ -1772,11 +1772,11 @@ void openCpAperture() {
     const ScmRes r = scmCall(0x42000c1bu, 4, 0xffff0000u | (0u << 8) | 0u, 0xffffffffu, 0xffffffffu, 0xffffffffu);
     native_adreno_cp_aperture[1] = uint32_t(r.a0);
 }
-void publishAndWrapperTest(bool rounds) {
+IOService *publishAndWrapperTest(bool rounds) {
     char row[64];
-    if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {setRow(5, "P nolink"); return;}
+    if (!native_adreno_publish || !native_adreno_published_service || !native_adreno_publish_stats) {setRow(5, "P nolink"); return nullptr;}
     NativeAdrenoSubmit *submit = ensureSubmit();
-    if (!submit) {setRow(5, "P nomem"); return;}
+    if (!submit) {setRow(5, "P nomem"); return nullptr;}
     NativeAdrenoVm *vm = NativeAdrenoGpuContextVm ? NativeAdrenoGpuContextVm() : nullptr;
     const NativeAdrenoRingClock clock{nullptr, ringNow, ringIdle};
     // userClientTest attaches the submit object; with the self-tests skipped it still has to be attached before a client opens.
@@ -1822,7 +1822,8 @@ void publishAndWrapperTest(bool rounds) {
     static const char kPubSkip[] GP_RO_CONST = "P published (rounds skipped)";
     snprintf(row, sizeof row, kFmtP, unsigned(published), ok, n, unsigned(err), errAt, v1, v2,
              memStatus, opened, closed, gpuFsr());
-    setRow(5, rounds ? row : kPubSkip);
+    setRow(5, rounds || !svc ? row : kPubSkip);
+    return svc;
 }
 // gpu-metal=1 publishes the Adreno accelerator for the original Metal discovery (the plugin bundle itself arrives through the
 // boot-time addon mount, gpu-addon=1, and the trust cache). gpu-selftest=1 runs the kernel-driven user-client tests that
@@ -1835,7 +1836,7 @@ unsigned bootArg(const char *name, unsigned fallback) {
 volatile uint32_t gMetalStage = 0, gMetalRegistered = 0;
 volatile int gMetalKext = -99, gMetalStatus = 0;
 // Stages: 1 kext load attempted, 2 parent metaclass found, 3 own class registered, 4 object created and initialised, 5 published.
-void publishMetal() {
+void publishMetal(IOService *verifiedParent) {
     gMetalStage = 1;
     if (!native_adreno_accelerator_static_init || !native_adreno_accelerator_allocate || !native_adreno_accelerator_instance_size) {
         gMetalStatus = kIOReturnUnsupported;
@@ -1875,7 +1876,8 @@ void publishMetal() {
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
     gMetalStage = 4;
-    IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
+    IOService *attachParent = verifiedParent ? verifiedParent :
+        (native_adreno_published_service ? native_adreno_published_service() : nullptr);
     if (!attachParent) attachParent = IOService::getPlatform();
     if (!accelerator->attach(attachParent)) {accelerator->release(); gMetalStatus = kIOReturnNotAttached; return;}
     accelerator->registerService();
@@ -2351,7 +2353,7 @@ IOReturn gpuRestart(void *, NativeAdrenoRing *ring, uint32_t completed) {
     flushBootLogNow();
     return kIOReturnSuccess;
 }
-void gpuStart() {
+void gpuStart(bool &stopProbe) {
     char row[64];
     uint32_t *c = native_gpu_cp;
     if (!NativeAdrenoGpuContextBringup || !NativeAdrenoGpuContextBuffers || !gSmmuMap) {setRow(6, "Q nolink"); return;}
@@ -2471,6 +2473,26 @@ void gpuStart() {
         setRow(6, "S zap");
         if (zapLimit()) zapAndSecure();
         else setRow(2, "Z off");
+        // The scratch write above predates ZAP. It cannot qualify user
+        // submissions. The NX729J macOS desktop requires both PAS success
+        // and completion of the secure-mode exit fence on this boot. The
+        // pinned 3d6ed072 image is relocatable and requires mem_setup.
+#if defined(NX729J_DESKTOP) && NX729J_DESKTOP
+        const bool desktop = bootArg("nx-panel", 0) == 4 && bootArg("gpu-metal", 0) == 1;
+#else
+        constexpr bool desktop = false;
+#endif
+        if (desktop && (native_gpu_zap[0] != 9 || native_gpu_zap[1] || native_gpu_zap[3] ||
+                        native_gpu_zap[5] || native_gpu_zap[7])) {
+            // Preserve the original result and all mappings. No firmware
+            // retry, new MMIO poll, IRQ setup, reset or user client.
+            stopProbe = true;
+            gMetalStatus = kIOReturnNotReady;
+            setRow(5, "P stopped at ZAP");
+            IOLog("NXGPU stopped at ZAP stage=%d init=%d mem=%d auth=%d fence=%d\n",
+                  native_gpu_zap[0], native_gpu_zap[1], native_gpu_zap[3], native_gpu_zap[5], native_gpu_zap[7]);
+            return;
+        }
         startHeartbeatThread();
         setRow(6, "S irq");
         irqAndTimer();
@@ -2478,9 +2500,14 @@ void gpuStart() {
         if (selftest) userClientTest();
         setRow(5, "P start");
         if (native_adreno_set_restart) native_adreno_set_restart(gpuRestart, nullptr);
-        publishAndWrapperTest(selftest);
+        IOService *provider = publishAndWrapperTest(selftest);
+        if (desktop && !provider) {
+            gMetalStatus = kIOReturnNotAttached;
+            IOLog("NXGPU stopped before Metal: no published Adreno service\n");
+            return;
+        }
         __atomic_store_n(&gGpuUserPublished, 1u, __ATOMIC_RELEASE);
-        if (bootArg("gpu-metal", 0) == 1) publishMetal();
+        if (bootArg("gpu-metal", 0) == 1) publishMetal(desktop ? provider : nullptr);
         if (ifpcFlag(kIfpcFlagWanted) && gPreemptWanted && bootArg("gpu-perf", 0) != 1) {
             static const char kArgIfpcKeepalive[] GP_RO_CONST = "gpu-ifpc-load-keepalive";
             ifpcSetFlag(kIfpcFlagLoadKeepalive, bootArg(kArgIfpcKeepalive, 1) != 0);
@@ -3076,7 +3103,9 @@ void gpuOn() {
                    native_gpu_perf_vote[0], native_gpu_perf_vote[1]);
     setRow(5, row);
     native_gpu_power_stage = gx ? 0x87 : 0x8f;
-    if (gx && mode() >= 9) gpuStart();
+    bool stopProbe = false;
+    if (gx && mode() >= 9) gpuStart(stopProbe);
+    if (stopProbe) return;
     if (gHeartbeatThread) for (;;) IOSleep(60000);
     heartbeat();
 }
