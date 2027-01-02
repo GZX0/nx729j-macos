@@ -60,7 +60,7 @@ static void release(Window &w) {
     if (w.map) {assert(maps && w.map==&regions[maps-1]); --maps;}
     w={};
 }
-static bool fan;
+static bool fan, railChange;
 static unsigned timeOut=0;
 static int fanRead(int id,uint8_t reg,uint8_t *out) {
     // LPG3, PMGPIO9 and L16B in order, with independent identities.
@@ -79,6 +79,13 @@ static int fanRead(int id,uint8_t reg,uint8_t *out) {
 }
 static int mockRead(volatile uint32_t *va,const br_arbiter *arb,int id,uint8_t reg,uint8_t *out) {
     assert(va==obs && arb->core==bus.core && arb->cnfg==bus.cfg && !arb->ee && maps==3);
+    if (railChange) {
+        constexpr uint8_t offsets[]={4,5,8,0x46,0x40,0x41,0x42,0x43,8};
+        constexpr uint8_t values[]={0x1c,0x11,0x87,0x80,0x44,7,0x40,7,0x8f};
+        assert(id==30 && bus.calls<sizeof offsets && offsets[bus.calls]==reg);
+        *out=values[bus.calls++];
+        return 0;
+    }
     if (fan) return fanRead(id,reg,out);
     assert(awake && bus.calls<total);
     const auto &r=pass[bus.calls++%count];
@@ -111,6 +118,21 @@ int main() {
     grant=true;
     assert(nx_usb_rails_status(line,sizeof line)>0 && !maps && !bus.calls);
     assert(strstr(line,"rails=preclaim st=-") && strstr(line," applied=0") && nxInputCache.value==4001);
+    railChange=true;
+    bus.core[BR_APID_MAP/4+30]=0x6aa00;
+    bus.core[BR_APID_MAP/4+31]=0x1cf00;
+    const char expected[]="rails=preclaim st=-7 page=6aa l15b=0000/00/00/0/0 s6g=1c11/8f/80/0/0 "
+                          "applied=0 change=status previous=87";
+    for (unsigned capacity=sizeof expected-1;capacity<=sizeof expected;++capacity) {
+        opened=bus.calls=0;
+        const int rc=nx_usb_rails_status(line,capacity);
+        if (capacity==sizeof expected) assert(rc==int(strlen(expected)) && !strcmp(line,expected));
+        else assert(rc==-EOVERFLOW && !line[0]);
+        assert(bus.calls==9 && !maps && nxInputCache.value==4001);
+    }
+    railChange=false;
+    bus.calls=0;
+    bus.core[BR_APID_MAP/4+30]=bus.core[BR_APID_MAP/4+31]=0;
     opened=0;
     assert(nx_usb_rails_status(line,8)==-EOVERFLOW && !line[0] && !maps);
     profile=0;

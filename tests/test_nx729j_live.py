@@ -1083,6 +1083,28 @@ class HardwareReports(unittest.TestCase):
             with self.assertRaises(ValueError):
                 report(bad)
 
+    def test_unstable_preclaim_preserves_the_first_failure_without_authority(self):
+        old = b"rails=preclaim st=-7 page=6aa l15b=04ae/87/80/0/0 s6g=1c11/87/80/0/0 applied=0"
+        report = lambda data: live["hardware_report"](data, "usb-rails")
+        for page in (b"6aa", b"1cf"):
+            before = old.replace(b"6aa", page)
+            variants = [before, before+b" change=status previous=8f"]
+            variants.extend(before+b" change="+k+b" previous=00"
+                            for k in (b"layout", b"route", b"vset", b"valid", b"both"))
+            for sample in variants:
+                self.assertEqual(report(sample), sample.decode()+"\nselectors=unverified ownership=unknown")
+        change = old + b" change=status previous=8f"
+        for src, dst in ((b"8f",b"87"),(b"8f",b"00"),(b"8f",b"af"),(b"8f",b"fe"),
+                         (b"1c11",b"0000"),(b"1c11/87",b"1c11/20"),(b"1c11/87/80",b"1c11/87/00"),
+                         (b"status",b"route"),(b"status",b"private"),(b"-7",b"-4"),(b"0/0 ",b"0/1800 ")):
+            with self.assertRaises(ValueError):
+                report(change.replace(src, dst))
+        for malformed in (b" change=vset", b" change=both previous=01", b" previous=8f"):
+            with self.assertRaises(ValueError):
+                report(old+malformed)
+        with self.assertRaises(ValueError):
+            report(old.replace(b"04ae/87", b"0000/00")+b" change=valid previous=00")
+
     def test_preclaim_usb_selectors_are_not_a_power_grant(self):
         valid=b"rails=preclaim st=2 page=000 l15b=04ae/80/80/1800/1800 s6g=1c11/80/80/1864/1864 applied=0"
         self.check_cache("usb-rails","/usr/sbin/sysctl -n kern.nxusbrails",valid,

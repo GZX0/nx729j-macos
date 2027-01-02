@@ -100,11 +100,17 @@ static int nx_shared_rails_observe(char *text,unsigned size,bool (*awake)(void))
     });
     if (rc) return rc;
     const auto &l=rails.l15b, &s=rails.s6g;
-    const int n=snprintf(text,size,
+    int n=snprintf(text,size,
         "rails=preclaim st=%d page=%03x l15b=%04x/%02x/%02x/%u/%u s6g=%04x/%02x/%02x/%u/%u applied=0",
         int(rails.state),rails.page,l.kind,l.status,l.enable,l.requested,l.applied,
         s.kind,s.status,s.enable,s.requested,s.applied);
     if (n<=0 || unsigned(n)>=size) {text[0]=0; return -EOVERFLOW;}
+    if (rails.state==Rails::Unstable && rails.change) {
+        const int extra=snprintf(text+n,size-unsigned(n)," change=%s previous=%02x",
+                                 rails.change,rails.previousStatus);
+        if (extra<=0 || unsigned(extra)>=size-unsigned(n)) {text[0]=0; return -EOVERFLOW;}
+        n+=extra;
+    }
     return n;
 }
 

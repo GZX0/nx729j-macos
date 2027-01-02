@@ -1832,12 +1832,30 @@ def _usb_rails(data):
     error = "Invalid pre-claim USB rail snapshot. Raw output withheld."
     rail = rb"([0-9a-f]{4})/([0-9a-f]{2})/([0-9a-f]{2})/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})"
     m = re.fullmatch(rb"rails=preclaim st=(2|-[1-9]) page=(000|1cf|6aa) l15b=" + rail +
-                     rb" s6g=" + rail + rb" applied=0\n?", data)
+                     rb" s6g=" + rail + rb" applied=0"
+                     rb"(?: change=(layout|route|status|vset|valid|both) previous=([0-9a-f]{2}))?\n?", data)
     if not m:
         raise ValueError(error)
     state, page = int(m[1]), int(m[2], 16)
     if (page == 0) != (state in (2, -1)):
         raise ValueError(error)
+    if m[13]:
+        if state != -7:
+            raise ValueError(error)
+        previous = int(m[14], 16)
+        if m[13] == b"status":
+            kind = 8 if page == 0x6aa else 3
+            expected = 0x1c11 if page == 0x6aa else 0x04ae
+            current = int(m[kind+1], 16)
+            if (int(m[kind], 16) != expected or int(m[kind+2], 16) != 0x80 or previous == current or
+                    previous & 0xe0 != 0x80 or current & 0xe0 != 0x80):
+                raise ValueError(error)
+        elif previous:
+            raise ValueError(error)
+        if m[13] in (b"vset", b"valid", b"both"):
+            for i, expected in ((8, 0x1c11), (3, 0x04ae)):
+                if int(m[i], 16) != expected or int(m[i+1], 16) & 0xe0 != 0x80 or int(m[i+2], 16) != 0x80:
+                    raise ValueError(error)
     # The driver copies both selector pairs only after the second
     # stable pass, then checks the parent before checking the child.
     failure = None

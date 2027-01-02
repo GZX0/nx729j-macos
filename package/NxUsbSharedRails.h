@@ -13,6 +13,8 @@ struct SharedRails {
     };
     int32_t state;
     uint32_t page; // Failed PPID, zero for success or invalid arbiter layout.
+    const char *change; // Reason for Unstable only. No new observer transactions.
+    uint32_t previousStatus; // Nonzero only on a STATUS transition.
     struct Rail {
         uint32_t kind, status, enable; // Last observed TYPE:SUBTYPE, STATUS and EN_CTL.
         uint32_t mv; // Only populated for a stable, matching pair. Not an ADC measurement.
@@ -53,11 +55,12 @@ template<class Read>
     }
     out.state=S::Unstable;
     const auto same = [&] {
-        if (!layout()) return false;
+        if (!layout()) { out.change="layout"; return false; }
         for (unsigned i=0;i<2;++i) {
             const auto &r=route[i];
             if (a.core[BR_APID_MAP/4+r.id]!=r.map || a.cnfg[BR_CNFG_OWNER/4+r.id]!=r.owner) {
                 out.page=pages[i];
+                out.change="route";
                 return false;
             }
         }
@@ -87,10 +90,15 @@ template<class Read>
         const auto ready = [&] {
             uint8_t status, enable;
             if (!byte(8,status)) return false;
-            const bool changed=rail.status && rail.status!=status;
+            const uint32_t previous=rail.status;
             rail.status=status;
             if ((status&0xe0)!=0x80) { out.state=S::NotReady; return false; }
-            if (changed || !byte(0x46,enable)) return false;
+            if (previous && previous!=status) {
+                out.change="status";
+                out.previousStatus=previous;
+                return false;
+            }
+            if (!byte(0x46,enable)) return false;
             rail.enable=enable;
             if (enable!=0x80) out.state=S::NotReady;
             return enable==0x80;
@@ -102,13 +110,22 @@ template<class Read>
             if (!byte(0x40+j,value)) return out;
             pair|=uint32_t(value)<<(8*j);
         }
-        if (!ready() || !identity() || (pass>=2 && pair!=selectors[i])) return out;
+        if (!ready() || !identity()) return out;
+        if (pass>=2 && pair!=selectors[i]) {
+            const uint32_t delta=pair^selectors[i];
+            out.change=(delta>>16)==0 ? "vset" : (delta&0xffff)==0 ? "valid" : "both";
+            return out;
+        }
         selectors[i]=pair;
     }
     for (unsigned i=0;i<2;++i) {
         out.page=pages[i];
         bool local;
-        if (nx_wcn::observerId(a,count,pages[i],local)!=route[i].id || !same()) return out;
+        if (nx_wcn::observerId(a,count,pages[i],local)!=route[i].id) {
+            out.change="route";
+            return out;
+        }
+        if (!same()) return out;
     }
     for (unsigned i=0;i<2;++i) {
         auto &rail=i ? out.l15b : out.s6g;
