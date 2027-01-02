@@ -371,6 +371,38 @@ class SlotParser(unittest.TestCase):
             for word in (b"private", b"deadbeef", b"999", b"e00002bd"):
                 self.assertNotIn(word, text)
 
+            battery = (b"[adsp nxbat] boot=0000000000001234 seq=0 t=4 st=10 err=-22 qrtr=3 phase=6 "
+                       b"percent=83 usb=1 details=1 status=2 uv=7829200 ua=-300500 decic=293\n")
+            empty = battery.split(b"percent=")[0]+b"percent=-1 usb=-1 details=0\n"
+            desk = (b"[nx desk] boot=0000000000001234 seq=0 t=4 off=1 swap=94/93 waits=80 "
+                    b"gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=2\n")
+
+            def prefixed(lines):
+                return blob.replace(b"[timebase]", lines+b"[timebase]", 1)[:len(blob)]
+
+            for args in ((), ("touch",), ("wcn",)):
+                original = run(blob, *args)
+                for lines in (empty, battery, empty+desk, battery+desk):
+                    current = run(prefixed(lines), *args)
+                    self.assertEqual((current.returncode, current.stdout), (0, original.stdout))
+                for bad in (desk, battery+battery, battery+desk+desk, battery+b"private\n",
+                            battery.replace(b"1234", b"1235"), empty.replace(b"seq=0", b"seq=01"),
+                            battery.replace(b"percent=83", b"percent=-1"), battery.replace(b"usb=1", b"usb=-1"),
+                            battery+desk.replace(b"host=2", b"host=7"), empty+desk.replace(b"t=4", b"t=5"),
+                            empty+desk.replace(b"94/93", b"4294967296/1")):
+                    invalid = run(prefixed(bad), *args)
+                    self.assertEqual((invalid.returncode, invalid.stdout), (1, b""))
+
+            cached = (b"[gpu zap] stage=9 init=0 setup=0 auth=0 secure=0 irq=2 last=800000 seen=800000 "
+                      b"hangs=4 restarts=3 failed=1 board=3 step=0")
+            def with_zap(zap):
+                return prefixed(empty+desk).replace(b"[mem]", zap+b"\n[mem]", 1)[:len(blob)]
+            current = reader["decode_slots"](run(with_zap(cached)).stdout, data)
+            self.assertIn(b"[zap] stage=9 init=0 setup=0 auth=0 secure=0", current)
+            for invalid in (cached[:-1], cached+b" private", cached.replace(b"auth=0", b"auth=-13"),
+                            cached.replace(b"irq=2", b"irq=4294967296"), cached.replace(b"stage=9", b"stage=10")):
+                self.assertEqual(run(with_zap(invalid)).stdout, result.stdout)
+
             def touch_blob(line):
                 return blob.replace(b"\ntime=", b"\n" + line + b"\ntime=", 1)[:len(blob)]
 

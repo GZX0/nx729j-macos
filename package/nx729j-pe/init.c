@@ -140,6 +140,77 @@ static int touch_counters(struct touch_sample *s, char *timebase) {
     return 0;
 }
 
+// The NX729J battery profile puts one or two private, numeric rows between
+// the slot header and the timebase. Consume only those adjacent rows, in
+// order, from the same boot. Do not scan ahead for a plausible timebase.
+static int field(char **cursor, const char *key, int64_t min, int64_t max) {
+    const size_t n = strlen(key);
+    if (strncmp(*cursor, key, n)) return 0;
+    char *p = *cursor + n;
+    int negative = *p == '-';
+    if (negative) ++p;
+    if (*p < '0' || *p > '9' || (*p == '0' && (negative || (p[1] >= '0' && p[1] <= '9')))) return 0;
+    int64_t value = 0;
+    do {
+        value = 10 * value + *p++ - '0';
+        if (value > UINT32_MAX) return 0;
+    } while (*p >= '0' && *p <= '9');
+    if (negative) value = -value;
+    if (value < min || value > max) return 0;
+    *cursor = p;
+    return 1;
+}
+static char *timebase_row(char *line, uint64_t boot, uint32_t seq, uint32_t t) {
+    if (strncmp(line, "[adsp nxbat]", 12)) return line;
+    for (int desk = 0; desk < 2; ++desk) {
+        if (desk && strncmp(line, "[nx desk]", 9)) break;
+        char head[80], *p = line;
+        const int n = snprintf(head, sizeof head, "%s boot=%016llx seq=%u t=%u",
+                               desk ? "[nx desk]" : "[adsp nxbat]", (unsigned long long)boot, seq, t);
+        if (n <= 0 || (size_t)n >= sizeof head || strncmp(p, head, n)) return NULL;
+        p += n;
+        if (!desk) {
+            if (!field(&p, " st=", INT32_MIN, INT32_MAX) || !field(&p, " err=", INT32_MIN, INT32_MAX) ||
+                !field(&p, " qrtr=", INT32_MIN, INT32_MAX) || !field(&p, " phase=", 0, 11)) return NULL;
+            char *summary = p;
+            if (field(&summary, " percent=", -1, 100) && field(&summary, " usb=", -1, 1) &&
+                field(&summary, " details=", 0, 0)) p = summary;
+            else if (!field(&p, " percent=", 0, 100) || !field(&p, " usb=", 0, 1) ||
+                     !field(&p, " details=", 1, 1) || !field(&p, " status=", 0, 4) ||
+                     !field(&p, " uv=", 1, INT32_MAX) || !field(&p, " ua=", INT32_MIN+1, INT32_MAX) ||
+                     !field(&p, " decic=", INT32_MIN+1, INT32_MAX)) return NULL;
+        } else {
+            const char *keys[] = {" swap=", "/", " waits=", " gpu=", "/", " cpu=", " fail=", " touch=", "/", " keys="};
+            if (!field(&p, " off=", 0, 1)) return NULL;
+            for (unsigned i = 0; i < sizeof keys / sizeof *keys; ++i)
+                if (!field(&p, keys[i], 0, UINT32_MAX)) return NULL;
+            if (!field(&p, " host=", 0, 6)) return NULL;
+        }
+        if (*p != '\n' || p - line >= 256) return NULL;
+        line = p + 1;
+    }
+    return line;
+}
+
+static int zap_result(const char *line, long long *stage, long long *init, long long *setup,
+                      long long *auth, long long *secure) {
+    unsigned slot;
+    if (sscanf(line, "GB%2u 2 Z%11lld/%*9u i%11lld.%*9u.%*9u m%11lld.%*9u.%*9u a%11lld.%*9u.%*9u s%11lld",
+               &slot, stage, init, setup, auth, secure) == 6 && slot < 40) return 1;
+    unsigned last, seen;
+    unsigned long long irq, hangs, restarts, failed, board, step;
+    if (sscanf(line, "[gpu zap] stage=%11lld init=%11lld setup=%11lld auth=%11lld secure=%11lld "
+               "irq=%10llu last=%8x seen=%8x hangs=%10llu restarts=%10llu failed=%10llu board=%10llu step=%10llu",
+               stage, init, setup, auth, secure, &irq, &last, &seen, &hangs, &restarts, &failed, &board, &step) != 13 ||
+        (irq | hangs | restarts | failed | board | step) > UINT32_MAX) return 0;
+    char expected[256];
+    const int n = snprintf(expected, sizeof expected,
+                           "[gpu zap] stage=%lld init=%lld setup=%lld auth=%lld secure=%lld "
+                           "irq=%llu last=%x seen=%x hangs=%llu restarts=%llu failed=%llu board=%llu step=%llu",
+                           *stage, *init, *setup, *auth, *secure, irq, last, seen, hangs, restarts, failed, board, step);
+    return n > 0 && (size_t)n < sizeof expected && !strcmp(line, expected);
+}
+
 // Extract only counters from known BootLog.c rows. A missing group is
 // different from a measured zero. Keep the last complete ZAP stage.
 static void counters(struct sample *s, const char *line) {
@@ -157,8 +228,10 @@ static void counters(struct sample *s, const char *line) {
         s->present |= 8; s->irqs = a; s->last = b; s->seen = c;
     } else if (sscanf(line, "[gpu bring-up] stage %8x", &a) == 1) {
         s->present |= 16; s->stage = a;
-    } else if (sscanf(line, "GB%2u 2 Z%11lld/%*9u i%11lld.%*9u.%*9u m%11lld.%*9u.%*9u a%11lld.%*9u.%*9u s%11lld",
-                      &a, &z, &init, &setup, &auth, &secure) == 6 && a < 40) {
+    } else if (zap_result(line, &z, &init, &setup, &auth, &secure) &&
+               z >= -11 && z <= 9 && init >= INT32_MIN && init <= INT32_MAX &&
+               setup >= INT32_MIN && setup <= INT32_MAX && auth >= INT32_MIN && auth <= INT32_MAX &&
+               secure >= INT32_MIN && secure <= INT32_MAX && (z != 9 || !(init || setup || auth || secure))) {
         s->present |= 32; s->zap = z; s->init = init; s->setup = setup; s->auth = auth; s->secure = secure;
     } else if (sscanf(line, "[mem] max=%*9uMiB actual=%*9uMiB sane=%*9uMiB | wire=%9u(%*9uMiB) active=%9u(%*9uMiB) inactive=%9u(%*9uMiB) free=%9u",
                       &a, &b, &c, &d) == 4) {
@@ -212,7 +285,8 @@ static int samples(int fd, enum sample_kind kind) {
         *line++ = 0;
         char expected[96];
         snprintf(expected, sizeof expected, "#slot %u t=%us tag=%.31s", i, t, tag);
-        if (strcmp(buf, expected) ||
+        line = timebase_row(line, boot, i, t);
+        if (strcmp(buf, expected) || !line ||
             sscanf(line, "[timebase] frequency=%9u physical=%18llu", &hz, &ticks) != 2 ||
             !hz || ticks < boot || (ticks - boot) / hz < t || (ticks - boot) / hz > t + 1u) return -1;
         if (kind == WCN) {
