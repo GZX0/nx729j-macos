@@ -82,6 +82,16 @@ HARDWARE_QUERIES = {
     "host-rails": "/usr/sbin/sysctl -n kern.nxhost_rails",
     "epss": "/usr/sbin/sysctl -n kern.nxepss",
     "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
+    # Only the four status rows below. No root prompt, wake request, raw
+    # kernel messages, device identifiers, contact or key reports.
+    "desktop": r"""export LC_ALL=C
+sample() {
+    /usr/sbin/sysctl -n kern.nxrot kern.nxinput kern.unixnu_disp_diag |
+    /usr/bin/sed -nE '/^nxrot v=1 /p; /^display off=/p; s/^\[disp clock\] uptime_us=([0-9]+) mach_abs=[0-9]+$/uptime_us=\1/p; s/^\[gpu llcc\] en=([01]) gpu=[0-9]+ htw=[0-9]+ rep=([0-9]+) .*/llcc=\1 rep=\2/p'
+}
+sample
+/bin/sleep 2
+sample""",
     # The only device-tree records returned by this command are counts
     # below our own provider. Bracket the registry walk with kernel counters.
     "usb-hid": r"""/bin/sh -c '
@@ -1216,6 +1226,60 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+def _desktop(data):
+    """Report activity separately from old latency and LLCC recovery history."""
+    error = "Unexpected desktop counters. Raw output withheld."
+    if not data or len(data) > 2048:
+        raise ValueError(error)
+    row = re.compile(
+        rb"nxrot v=1 service=(?P<service>[01]) open=(?P<opened>[01]) ready=(?P<ready>[01]) "
+        rb"active=(?P<active>[0-2]) pitch=(?P<pitch>\d+) format=(?P<format>\d+) "
+        rb"offer=(?P<offer>\d+) submit=(?P<submit>\d+) gpu=(?P<gpu>\d+) cpu=(?P<cpu>\d+) "
+        rb"fail=(?P<fail>\d+) close=(?P<close>\d+) expired=(?P<expired>\d+) "
+        rb"last=0x(?P<last>[a-f0-9]{1,8}) us=(?P<us>\d+) max_us=(?P<max_us>\d+)\n"
+        rb"display off=(?P<off>[01]) validated=(?P<validated>\d+) copy=(?P<copy>\d+) "
+        rb"blank=(?P<blank>\d+) retired=(?P<retired>\d+) transfers=(?P<transfers>\d+) err=(?P<err>-?\d+)\n"
+        rb"uptime_us=(?P<uptime>\d+)\nllcc=(?P<llcc>[01]) rep=(?P<rep>\d+)")
+    wide = {"offer", "submit", "gpu", "cpu", "fail", "close", "expired", "us", "max_us", "uptime"}
+    lines = data.removesuffix(b"\n").split(b"\n")
+    if len(lines) != 8:
+        raise ValueError(error)
+
+    def decode(part):
+        m = row.fullmatch(b"\n".join(part))
+        if not m:
+            raise ValueError(error)
+        out = {}
+        for name, field in m.groupdict().items():
+            if name == "last":
+                out[name] = int(field, 16)
+                continue
+            x = int(field)
+            bits = 64 if name in wide else 32
+            valid = -(1 << 31) <= x < (1 << 31) if name == "err" else 0 <= x < (1 << bits)
+            if not valid or str(x).encode() != field:
+                raise ValueError(error)
+            out[name] = x
+        return out
+
+    a, b = decode(lines[:4]), decode(lines[4:])
+    delta = {k: b[k]-a[k] for k in ("offer", "submit", "gpu", "cpu", "fail", "expired", "close",
+                                     "validated", "retired", "transfers", "blank", "rep")}
+    elapsed = b["uptime"]-a["uptime"]
+    # The three sysctls are sampled independently. Never equate GPU offers
+    # with completed frames or a successful transfer with visible pixels.
+    if elapsed <= 0 or a["llcc"] != b["llcc"] or min(delta.values()) < 0:
+        raise ValueError(error)
+    mode = "transition" if a["off"] != b["off"] else ("off" if b["off"] else "on")
+    timings = "updated" if delta["gpu"] else "historical" if b["gpu"] else "unobserved"
+    return (f"desktop window_us={elapsed} panel={mode} service={b['service']} open={b['opened']} "
+            f"ready={b['ready']} active={b['active']} transfer_status={b['err']} visible=unknown\n"
+            f"totals gpu={b['gpu']} cpu={b['cpu']} failed={b['fail']} expired={b['expired']} "
+            f"last_status=0x{b['last']:x} last_us={b['us']} max_us={b['max_us']} latency={timings} "
+            f"llcc={b['llcc']} reprograms={b['rep']}\n"
+            "delta " + " ".join(f"{k}={v}" for k, v in delta.items()))
+
+
 def _prev_desktop(data):
     """Summarize validated slot positions without exposing the kernel log."""
     message = "Unexpected previous desktop counters. Raw output withheld."
@@ -1835,6 +1899,8 @@ def hardware_report(data, mode):
         return _usb_link(data)
     if mode == "previous-desktop":
         return _prev_desktop(data)
+    if mode == "desktop":
+        return _desktop(data)
     if mode == "epss":
         return _epss_report(data)
     if mode == "usb-hid":

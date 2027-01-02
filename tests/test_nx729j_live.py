@@ -1780,6 +1780,61 @@ class HardwareReports(unittest.TestCase):
                 live["hardware_report"](row, "adsp")
 
 
+class DesktopWindow(unittest.TestCase):
+    sample = (
+        b"nxrot v=1 service=1 open=1 ready=1 active=0 pitch=4464 format=1 offer=17 submit=17 "
+        b"gpu=17 cpu=204 fail=0 close=0 expired=0 last=0x0 us=1004743 max_us=1031529\n"
+        b"display off=1 validated=225 copy=221 blank=4 retired=225 transfers=225 err=0\n"
+        b"uptime_us=6873311481\nllcc=1 rep=1266")
+    later = sample.replace(b"6873311481", b"6875341612")
+
+    def parse(self, second):
+        return live["hardware_report"](self.sample+b"\n"+second, "desktop")
+
+    def test_idle_is_not_a_fresh_gpu_completion(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = self.sample+b"\n"+self.later+b"\n"
+            out = live["collect"](TARGET, hardware="desktop")
+            command = run.call_args.kwargs["input"].decode()
+        self.assertEqual(command.strip(), live["HARDWARE_QUERIES"]["desktop"])
+        self.assertNotRegex(command, r"sudo|dmesg|caffeinate|sysctl -w|nxprobe|ioreg|screencapture")
+        self.assertIn("window_us=2030131 panel=off", out)
+        self.assertIn("latency=historical", out)
+        self.assertIn("delta offer=0 submit=0 gpu=0 cpu=0", out)
+        self.assertIn("visible=unknown", out)
+
+    def test_transition_and_reprograms_are_separate(self):
+        out = self.parse(self.later.replace(b"off=1", b"off=0").replace(b"gpu=17", b"gpu=18")
+                         .replace(b"rep=1266", b"rep=1269").replace(b"us=1004743", b"us=2111"))
+        self.assertIn("panel=transition", out)
+        self.assertIn("last_us=2111 max_us=1031529 latency=updated", out)
+        self.assertIn("reprograms=1269", out)
+        self.assertIn("gpu=1 cpu=0", out)
+        self.assertTrue(out.endswith("rep=3"))
+
+    def test_malformed_or_nonmonotonic_read_is_withheld(self):
+        for bad in (self.sample, self.later+b"\nprivate", self.later.replace(b"cpu=204", b"cpu=1"),
+                    self.later.replace(b"close=0", b"close=00"), self.later.replace(b"llcc=1", b"llcc=0"),
+                    self.later.replace(b"us=1004743", b"us=18446744073709551616"),
+                    self.later.replace(b"off=1", b"off=2"), self.later.replace(b"err=0", b"err=-2147483649"),
+                    self.later.replace(b"validated=225", b"validated=4294967296")):
+            with self.assertRaisesRegex(ValueError, "^Unexpected desktop counters. Raw output withheld.$"):
+                self.parse(bad)
+
+    @unittest.skipUnless(SHELL, "shell required")
+    def test_remote_filter_excludes_device_and_touch_details(self):
+        import shlex
+        fixture = self.sample.replace(b"display off", b"private contacts\nkeys private\ndisplay off")
+        fixture = fixture.replace(b"uptime_us=6873311481", b"[disp clock] uptime_us=6873311481 mach_abs=12")
+        fixture = fixture.replace(b"llcc=1 rep=1266", b"[gpu llcc] en=1 gpu=4 htw=3 rep=1266 private")
+        query = live["HARDWARE_QUERIES"]["desktop"]
+        cmd = query.replace("/usr/sbin/sysctl -n kern.nxrot kern.nxinput kern.unixnu_disp_diag",
+                            "printf '%s\\n' " + shlex.quote(fixture.decode()))
+        cmd = cmd.replace("/bin/sleep 2", ":").replace("/usr/bin/sed", "sed")
+        actual = subprocess.check_output([SHELL, "-c", cmd])
+        self.assertEqual(actual, (self.sample+b"\n")*2)
+
+
 class PreviousDesktop(unittest.TestCase):
     first = b"seq=8 t=16 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=0"
     second = b"seq=9 t=18 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=11/6 keys=17 host=2"
