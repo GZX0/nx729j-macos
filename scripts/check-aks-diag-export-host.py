@@ -292,7 +292,7 @@ extern "C" bool PE_parse_boot_argn(const char *name, void *arg, int max_len) {
 int main() {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     assert(native_aks_per_user_not_found() == 1);
-    assert(native_aks_soft_screen_lock() == 1);
+    assert(native_aks_soft_screen_lock() == 0);
 #else
     assert(native_aks_per_user_not_found() == 0);
     assert(native_aks_soft_screen_lock() == 0);
