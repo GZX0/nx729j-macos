@@ -30,6 +30,9 @@ static volatile uint32_t native_legacy_swapstat[16] = {[0] = 94, [6] = 80, [11] 
 volatile uint32_t nx_touch_stats[8] = {[5] = 9, [6] = 4}, native_legacy_panel_off;
 volatile uint64_t native_gop_gpu_offers = 78, native_gop_gpu_completions = 77;
 volatile uint64_t native_gop_gpu_failures, nx_rotation_cpu_frames = 0x10000000aULL;
+int32_t native_gpu_zap[8];
+volatile uint32_t native_gpu_fault_irq[8], native_adreno_recovery[8];
+uint32_t native_gpu_restart[4];
 static unsigned worker, reads;
 unsigned nx_host_worker_state(void) {++reads; return worker;}
 #include "BatteryLog.inc"
@@ -57,6 +60,34 @@ static const char full[] = "phase=6 percent=83 usb=1 details=1 status=2 uv=78292
 static const char empty[] = "phase=9 percent=-1 usb=-1 details=0";
 static char out[16384];
 
+static void gpu_status(void) {
+  char row[256];
+  native_gpu_zap[0] = 6;
+  native_gpu_zap[5] = -13;
+  native_gpu_fault_irq[0] = 5;
+  native_gpu_fault_irq[1] = native_gpu_fault_irq[2] = 0x800000;
+  native_adreno_recovery[0] = 4;
+  native_adreno_recovery[1] = 3;
+  native_adreno_recovery[2] = 1;
+  native_gpu_restart[0] = 3;
+  native_gpu_restart[1] = 7;
+  const char expected[] = "[gpu zap] stage=6 init=0 setup=0 auth=-13 secure=0 irq=5 last=800000 seen=800000 hangs=4 restarts=3 failed=1 board=3 step=7";
+  assert(nx_gpu_state_text(row, sizeof row) == (int)sizeof expected-1 && !strcmp(row, expected));
+  assert(!nx_gpu_state_text(NULL, sizeof row) && !nx_gpu_state_text(row, 0));
+  assert(!nx_gpu_state_text(row, sizeof expected-1) && !*row);
+  assert(nx_gpu_state_text(row, sizeof expected) == (int)sizeof expected-1 && !strcmp(row, expected));
+  native_gpu_zap[0] = 9;
+  native_gpu_zap[5] = 0;
+  native_gpu_restart[1] = 0;
+  assert(nx_gpu_state_text(row, sizeof row) > 0 && strstr(row, "stage=9 init=0 setup=0 auth=0 secure=0"));
+  for (unsigned i=0; i<8; ++i) {
+    native_gpu_zap[i] = INT32_MIN;
+    native_gpu_fault_irq[i] = native_adreno_recovery[i] = UINT32_MAX;
+  }
+  native_gpu_restart[0] = native_gpu_restart[1] = UINT32_MAX;
+  assert(nx_gpu_state_text(row, sizeof row) > 0 && strstr(row, "step=4294967295"));
+}
+
 static void record(uint32_t seq) {
   struct boot_log_header *h = boot_log_live;
   char *slot = (char *)medium + (LogSlotFirst + seq % h->slot_count * LogSlotBlocks) * LogBlock;
@@ -70,6 +101,7 @@ static void record(uint32_t seq) {
 }
 
 int main(void) {
+  gpu_status();
   medium = calloc(Blocks, LogBlock);
   assert(medium);
   boot_log_live = (struct boot_log_header *)medium;

@@ -82,12 +82,12 @@ HARDWARE_QUERIES = {
     "host-rails": "/usr/sbin/sysctl -n kern.nxhost_rails",
     "epss": "/usr/sbin/sysctl -n kern.nxepss",
     "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
-    # Only the four status rows below. No root prompt, wake request, raw
+    # Four status rows and the optional cached GPU result. No root prompt, wake request, raw
     # kernel messages, device identifiers, contact or key reports.
     "desktop": r"""export LC_ALL=C
 sample() {
     /usr/sbin/sysctl -n kern.nxrot kern.nxinput kern.unixnu_disp_diag |
-    /usr/bin/sed -nE '/^nxrot v=1 /p; /^display off=/p; s/^\[disp clock\] uptime_us=([0-9]+) mach_abs=[0-9]+$/uptime_us=\1/p; s/^\[gpu llcc\] en=([01]) gpu=[0-9]+ htw=[0-9]+ rep=([0-9]+) .*/llcc=\1 rep=\2/p'
+    /usr/bin/sed -nE '/^nxrot v=1 /p; /^display off=/p; s/^\[disp clock\] uptime_us=([0-9]+) mach_abs=[0-9]+$/uptime_us=\1/p; s/^\[gpu llcc\] en=([01]) gpu=[0-9]+ htw=[0-9]+ rep=([0-9]+) .*/llcc=\1 rep=\2/p; /^\[gpu zap\] stage=/p'
 }
 sample
 /bin/sleep 2
@@ -1239,10 +1239,15 @@ def _desktop(data):
         rb"last=0x(?P<last>[a-f0-9]{1,8}) us=(?P<us>\d+) max_us=(?P<max_us>\d+)\n"
         rb"display off=(?P<off>[01]) validated=(?P<validated>\d+) copy=(?P<copy>\d+) "
         rb"blank=(?P<blank>\d+) retired=(?P<retired>\d+) transfers=(?P<transfers>\d+) err=(?P<err>-?\d+)\n"
-        rb"uptime_us=(?P<uptime>\d+)\nllcc=(?P<llcc>[01]) rep=(?P<rep>\d+)")
+        rb"uptime_us=(?P<uptime>\d+)\nllcc=(?P<llcc>[01]) rep=(?P<rep>\d+)"
+        rb"(?:\n\[gpu zap\] stage=(?P<zap>-?\d+) init=(?P<init>-?\d+) setup=(?P<setup>-?\d+) "
+        rb"auth=(?P<auth>-?\d+) secure=(?P<secure>-?\d+) irq=(?P<irq>\d+) last=(?P<irq_last>[a-f0-9]{1,8}) "
+        rb"seen=(?P<seen>[a-f0-9]{1,8}) hangs=(?P<hangs>\d+) restarts=(?P<restarts>\d+) "
+        rb"failed=(?P<restart_fail>\d+) board=(?P<board>\d+) step=(?P<step>\d+))?")
     wide = {"offer", "submit", "gpu", "cpu", "fail", "close", "expired", "us", "max_us", "uptime"}
+    signed = {"err", "zap", "init", "setup", "auth", "secure"}
     lines = data.removesuffix(b"\n").split(b"\n")
-    if len(lines) != 8:
+    if len(lines) not in (8, 10):
         raise ValueError(error)
 
     def decode(part):
@@ -1251,20 +1256,34 @@ def _desktop(data):
             raise ValueError(error)
         out = {}
         for name, field in m.groupdict().items():
-            if name == "last":
+            if field is None:
+                continue
+            if name in ("last", "irq_last", "seen"):
                 out[name] = int(field, 16)
                 continue
             x = int(field)
             bits = 64 if name in wide else 32
-            valid = -(1 << 31) <= x < (1 << 31) if name == "err" else 0 <= x < (1 << bits)
+            valid = -(1 << 31) <= x < (1 << 31) if name in signed else 0 <= x < (1 << bits)
             if not valid or str(x).encode() != field:
                 raise ValueError(error)
             out[name] = x
+        if "zap" in out and (not -11 <= out["zap"] <= 9 or
+                             out["zap"] == 9 and any(out[k] for k in ("init", "setup", "auth", "secure"))):
+            raise ValueError(error)
         return out
 
-    a, b = decode(lines[:4]), decode(lines[4:])
-    delta = {k: b[k]-a[k] for k in ("offer", "submit", "gpu", "cpu", "fail", "expired", "close",
-                                     "validated", "retired", "transfers", "blank", "rep")}
+    half = len(lines) // 2
+    a, b = decode(lines[:half]), decode(lines[half:])
+    counts = ("offer", "submit", "gpu", "cpu", "fail", "expired", "close", "validated",
+              "retired", "transfers", "blank", "rep")
+    recovery = ""
+    if "zap" in b:
+        counts += ("irq", "hangs", "restarts", "restart_fail", "board")
+        recovery = (f"gpu zap={b['zap']} init={b['init']} setup={b['setup']} auth={b['auth']} "
+                    f"secure={b['secure']} irq={b['irq']} last=0x{b['irq_last']:x} seen=0x{b['seen']:x} "
+                    f"hangs={b['hangs']} restarts={b['restarts']} restart_fail={b['restart_fail']} "
+                    f"board={b['board']} step={b['step']}\n")
+    delta = {k: b[k]-a[k] for k in counts}
     elapsed = b["uptime"]-a["uptime"]
     # The three sysctls are sampled independently. Never equate GPU offers
     # with completed frames or a successful transfer with visible pixels.
@@ -1276,7 +1295,7 @@ def _desktop(data):
             f"ready={b['ready']} active={b['active']} transfer_status={b['err']} visible=unknown\n"
             f"totals gpu={b['gpu']} cpu={b['cpu']} failed={b['fail']} expired={b['expired']} "
             f"last_status=0x{b['last']:x} last_us={b['us']} max_us={b['max_us']} latency={timings} "
-            f"llcc={b['llcc']} reprograms={b['rep']}\n"
+            f"llcc={b['llcc']} reprograms={b['rep']}\n{recovery}"
             "delta " + " ".join(f"{k}={v}" for k, v in delta.items()))
 
 

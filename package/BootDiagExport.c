@@ -2002,6 +2002,9 @@ extern volatile uint32_t native_adreno_impw_seed_skip __attribute__((weak_import
 extern volatile uint32_t native_gpu_dcvs[15] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_dcvs_extra[5] __attribute__((weak_import));
 extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak_import));
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+extern int nx_gpu_state_text(char *, size_t) __attribute__((weak_import));
+#endif
 extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_import));
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
@@ -2234,6 +2237,13 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     DD_PUT(f_llcc, lc[0], lc[1], lc[2], lc[3], lc[4], lc[5], lc[10], lc[11],
            lc[6], lc[7], lc[8], lc[9], lc[12], lc[13], lc[14]);
   }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (nx_gpu_state_text) {
+    static const char f_gpu_state[] BL_DC_STR = "%s\n";
+    char cached[256];
+    if (nx_gpu_state_text(cached, sizeof cached) > 0) DD_PUT(f_gpu_state, cached);
+  }
+#endif
   if (&native_gpu_ifpc) {
     static const char f_ifpc[] BL_DC_STR =
       "[gpu ifpc] en=%u active=%u gx=0x%x off=%u on=%u fw=%u fr=%u ffail=%u irqto=%u list=%u pauses=%u resumes=%u\n";

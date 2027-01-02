@@ -1787,6 +1787,8 @@ class DesktopWindow(unittest.TestCase):
         b"display off=1 validated=225 copy=221 blank=4 retired=225 transfers=225 err=0\n"
         b"uptime_us=6873311481\nllcc=1 rep=1266")
     later = sample.replace(b"6873311481", b"6875341612")
+    cached = (b"\n[gpu zap] stage=6 init=0 setup=0 auth=-13 secure=0 irq=5 last=800000 seen=800000 "
+              b"hangs=4 restarts=3 failed=1 board=3 step=7")
 
     def parse(self, second):
         return live["hardware_report"](self.sample+b"\n"+second, "desktop")
@@ -1821,6 +1823,24 @@ class DesktopWindow(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "^Unexpected desktop counters. Raw output withheld.$"):
                 self.parse(bad)
 
+    def test_direct_gpu_counts_are_independent_of_llcc_and_rotation(self):
+        def stats(second):
+            return live["hardware_report"](self.sample+self.cached+b"\n"+self.later+second, "desktop")
+        out = stats(self.cached.replace(b"irq=5", b"irq=7").replace(b"board=3", b"board=4"))
+        self.assertIn("visible=unknown", out)
+        self.assertIn("gpu zap=6 init=0 setup=0 auth=-13 secure=0 irq=7 last=0x800000", out)
+        self.assertIn("rep=0 irq=2 hangs=0 restarts=0 restart_fail=0 board=1", out)
+        good = self.cached.replace(b"stage=6", b"stage=9").replace(b"auth=-13", b"auth=0")
+        self.assertIn("zap=9", stats(good))
+        self.assertNotIn("zap=", self.parse(self.later))
+        for bad in (b"", self.cached+b" private", good.replace(b"stage=9", b"stage=10"),
+                    self.cached.replace(b"stage=6", b"stage=9"), good.replace(b"secure=0", b"secure=1"),
+                    self.cached.replace(b"auth=-13", b"auth=-2147483649"), self.cached.replace(b"irq=5", b"irq=3"),
+                    self.cached.replace(b"last=800000", b"last=100000000"),
+                    self.cached.replace(b"hangs=4", b"hangs=4294967296")):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                stats(bad)
+
     @unittest.skipUnless(SHELL, "shell required")
     def test_remote_filter_excludes_device_and_touch_details(self):
         import shlex
@@ -1833,6 +1853,8 @@ class DesktopWindow(unittest.TestCase):
         cmd = cmd.replace("/bin/sleep 2", ":").replace("/usr/bin/sed", "sed")
         actual = subprocess.check_output([SHELL, "-c", cmd])
         self.assertEqual(actual, (self.sample+b"\n")*2)
+        cmd = cmd.replace(shlex.quote(fixture.decode()), shlex.quote((fixture+self.cached).decode()))
+        self.assertEqual(subprocess.check_output([SHELL, "-c", cmd]), (self.sample+self.cached+b"\n")*2)
 
 
 class PreviousDesktop(unittest.TestCase):

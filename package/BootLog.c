@@ -806,6 +806,32 @@ extern volatile uint64_t native_gop_gpu_completions __attribute__((weak_import))
 extern volatile uint64_t native_gop_gpu_failures __attribute__((weak_import));
 extern volatile uint64_t nx_rotation_cpu_frames __attribute__((weak_import));
 extern unsigned nx_host_worker_state(void) __attribute__((weak_import));
+// GPU row 39 can be emitted before PAS authentication returns. Keep the
+// current board result independent of the bounded early trace. Both the
+// live reader and the slot writer use counters only, including while the
+// GPU is off. An absent producer is different from a report of zero.
+extern int32_t native_gpu_zap[8] __attribute__((weak_import));
+int nx_gpu_state_text(char *out, size_t bytes);
+int nx_gpu_state_text(char *out, size_t bytes) {
+  if (!out || !bytes || !&native_gpu_zap || !&native_gpu_fault_irq ||
+      !&native_gpu_restart || !&native_adreno_recovery) return 0;
+  static const char fmt[] __attribute__((section("__DATA_CONST,__const"))) =
+      "[gpu zap] stage=%d init=%d setup=%d auth=%d secure=%d irq=%u last=%x seen=%x hangs=%u restarts=%u failed=%u board=%u step=%u";
+#define NX_GPU_READ(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+  const int32_t stage = NX_GPU_READ(native_gpu_zap[0]);
+  const int n = snprintf(out, bytes, fmt, stage, NX_GPU_READ(native_gpu_zap[1]), NX_GPU_READ(native_gpu_zap[3]),
+                         NX_GPU_READ(native_gpu_zap[5]), NX_GPU_READ(native_gpu_zap[7]),
+                         NX_GPU_READ(native_gpu_fault_irq[0]), NX_GPU_READ(native_gpu_fault_irq[1]),
+                         NX_GPU_READ(native_gpu_fault_irq[2]), NX_GPU_READ(native_adreno_recovery[0]),
+                         NX_GPU_READ(native_adreno_recovery[1]), NX_GPU_READ(native_adreno_recovery[2]),
+                         NX_GPU_READ(native_gpu_restart[0]), NX_GPU_READ(native_gpu_restart[1]));
+  if (n <= 0 || (size_t)n >= bytes || NX_GPU_READ(native_gpu_zap[0]) != stage) {
+    out[0] = 0;
+    return 0;
+  }
+#undef NX_GPU_READ
+  return n;
+}
 static const char nx_desk_fmt[] __attribute__((section("__DATA_CONST,__const"))) =
     "[nx desk] boot=%016llx seq=%u t=%u off=%u swap=%u/%u waits=%u gpu=%u/%u cpu=%u fail=%u touch=%u/%u keys=%u host=%u";
 static size_t nx_desk_append(char *out, size_t at, size_t cap, uint32_t slot, unsigned now) {
@@ -2856,6 +2882,13 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       at = put(out, at, cap, row, sizeof row);
     }
   }
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+  if (log_gpu_on) {
+    char cached[256];
+    const int n = nx_gpu_state_text(cached, sizeof cached);
+    if (n > 0 && at + (size_t)n + 1 < cap) at = put(out, at, cap, cached, sizeof cached);
+  }
+#endif
   // DRAM outside the kernel's window that became VM memory: pages adopted, and pages left alone after a refused load.
   if (&ml_outside_memory_pages && &ml_outside_memory_refused) {
     char row[100];
