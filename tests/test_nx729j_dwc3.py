@@ -38,8 +38,8 @@ class Dwc3(unittest.TestCase):
                      "if (!gUsbGrant.valid()) return false;",
                      "gUsbGrant = grant;",
                      "gSuperSpeed = true;",
-                     "if (!gGcc.va || mode > 3u || !gUsbGrant.valid())",
-                     "if (!gGcc.va || !gUsbGrant.valid()) return -19;"):
+                     "if (!gGcc.va || !gUsbStarted || mode > 3u || !gUsbGrant.valid())",
+                     "if (!gGcc.va || !gUsbStarted || !gUsbGrant.valid()) return -19;"):
             self.assertTrue(word in src, word)
         self.assertNotIn("bool superSpeedInit() { return false; }", src)
         self.assertNotIn("bool retimerApplyModeLocked(uint8_t, bool) { return false; }", src)

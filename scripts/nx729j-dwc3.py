@@ -129,8 +129,9 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     section("    gSuperSpeed = superSpeedInit();", "    stage(8);",
             "    if (!grant.valid()) {stage(-7); return false;}\n"
             "    gUsbGrant = grant;\n"
+            "    auto usbAbort = [&](int code) { gUsbGrant = {}; gUsbStarted = false; stage(code); return false; };\n"
             "    if (grant.route.status & (1u << 22)) {\n"
-            "        if (!retimerInit(grant.route.reverse) || !qmpInit(grant) || !grant.valid()) {stage(-7); return false;}\n"
+            "        if (!retimerInit(grant.route.reverse) || !qmpInit(grant) || !grant.valid()) return usbAbort(-7);\n"
             "        gSuperSpeed = true;\n"
             "    } else {\n"
             "        gSuperSpeed = false; // USB 2 HS-only dock, no QMP/SS writes.\n"
@@ -145,10 +146,14 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     # The display provider must be able to finish its probe while USB remains
     # deferred. USB ownership is still admitted only by the grant callback.
     replace("    stage(9);\n    return true;", "    stage(9);\n    gUsbStarted = true;\n    return true;")
+    replace("    if (!mapRegion(window, kAppleWindow, 0x1000)) {stage(-8); return false;}",
+            "    if (!mapRegion(window, kAppleWindow, 0x1000)) return usbAbort(-8);")
+    replace("    if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) {stage(-9); return false;}",
+            "    if ((id & 0xffff0000u) != 0x55330000u && (id & 0xffff0000u) != 0x33310000u && (id & 0xffff0000u) != 0x33320000u) return usbAbort(-9);")
     replace('extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;',
-            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u || !gUsbGrant.valid()) return -19;')
+            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || !gUsbStarted || mode > 3u || !gUsbGrant.valid()) return -19;')
     replace('extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;',
-            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va || !gUsbGrant.valid()) return -19;')
+            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va || !gUsbStarted || !gUsbGrant.valid()) return -19;')
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;
