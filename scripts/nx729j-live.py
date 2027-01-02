@@ -80,6 +80,10 @@ HARDWARE_QUERIES = {
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
     "host-rails": "/usr/sbin/sysctl -n kern.nxhost_rails",
+    # Read the existing caches only. Bracket the rail report with both
+    # serials and the display result, even when that attempt was blocked.
+    "dock": ("/usr/sbin/sysctl -n kern.nxhost_audit kern.nxpd_contract kern.nxusbinput "
+             "kern.nxhost_rails kern.nxusbinput kern.nxpd_contract kern.nxhost_audit"),
     "epss": "/usr/sbin/sysctl -n kern.nxepss",
     "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
     # Four status rows and the optional cached GPU result. No root prompt, wake request, raw
@@ -1763,6 +1767,66 @@ def _host_rails(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _dock_report(data):
+    """Pair one passive display audit with the measurements it actually used."""
+    error = "No consistent, fresh display audit and USB supply pair. Raw output withheld."
+    if not data or len(data) > 2200:
+        raise ValueError(error)
+    rows = data.removesuffix(b"\n").split(b"\n")
+    if len(rows) != 7 or rows[0] != rows[6]:
+        raise ValueError(error)
+    audit = re.fullmatch(
+        rb"audit=(observed|blocked) gen=([1-9][0-9]{0,9}) input=([1-9][0-9]{0,9})"
+        rb" step=(rails|dock|handoff) rail=(2|-[1-9]) page=([0-9a-f]{3})"
+        rb" phy=(0|[1-9][0-9]{0,9}) err=(0|[1-9][0-9]{0,9})"
+        rb" reg=[0-9a-f]{8} value=[0-9a-f]{8} writes=0 dma=0 display=(unknown|cc1|cc2)", rows[0])
+    if not audit or any(int(audit[k]) >= 1 << 32 for k in (7, 8)):
+        raise ValueError(error)
+    if audit[1] == b"observed" and (
+            (audit[4], audit[5], audit[7], audit[8]) != (b"handoff", b"2", b"3", b"0") or
+            audit[9] == b"unknown"):
+        raise ValueError(error)
+    if audit[5] != b"2" and (audit[4] != b"rails" or audit[1] != b"blocked"):
+        raise ValueError(error)
+    gen, pair = int(audit[2]), int(audit[3])
+    supply = _host_rails(rows[3])
+    prefix = f"supplies=cached gen={gen} input={pair} rail={int(audit[5])} page={audit[6].decode()} "
+    if gen < 3 or not supply.startswith(prefix):
+        raise ValueError(error)
+
+    def read(pd, usb):
+        # nxpd_contract requires a fresh port, matching contract generation,
+        # no pending PAN ACK and a non-diagnostic UCSI reading. Never infer
+        # the measured voltage or negotiated current from the RDO.
+        port = re.fullmatch(
+            rb"pd_cache=ready gen=([1-9][0-9]{0,9}) version=01[12]0 status=406b0000"
+            rb" age_ms=([1-9][0-9]{0,3}) rdo=([a-f0-9]{8}) bc=[0-3]"
+            rb" cap_gen=([1-9][0-9]{0,9}) attributes=[0-9a-f]{8} ports=1 features=[0-9a-f]{4}"
+            rb" am_count=(0|[1-9][0-9]{0,2}) bc_ver=[0-9a-f]{4} pd_ver=[0-9a-f]{4} typec_ver=[0-9a-f]{4}", pd)
+        if (not port or int(port[1]) != gen or int(port[3], 16) == 0 or int(port[4]) > gen or
+                int(port[5]) > 255 or int(port[2]) >= 4000):
+            raise ValueError(error)
+        line = battery_report(usb, "input")
+        if not line.startswith(f"usb_input=ready gen={pair} "):
+            raise ValueError(error)
+        reading = dict(item.split("=") for item in line.split())
+        uv, ua, age = (int(reading[k]) for k in ("uv", "ua", "age_ms"))
+        if not 4500000 <= uv <= 9500000 or ua < 0 or age >= int(port[2]):
+            raise ValueError(error)
+        return re.sub(rb" age_ms=[0-9]+", b"", pd), uv, ua, int(port[2]), age
+
+    first, last = read(rows[1], rows[2]), read(rows[5], rows[4])
+    # PD read precedes USBIN in the first half, and follows it in the
+    # second. The outer elapsed interval must cover the inner interval.
+    if first[:3] != last[:3] or not 0 <= last[4] - first[4] <= last[3] - first[3]:
+        raise ValueError(error)
+    uv, ua = last[1:3]
+    band = "low" if uv < 4750000 else "high" if uv > 5250000 else "in-range"
+    return (rows[0].decode("ascii") + "\n" + supply + "\n" +
+            f"pair=matched uv={uv} ua={ua} port_ms={last[3]} input_ms={last[4]} "
+            f"hid_voltage={band} authority=none")
+
+
 def _usb_rails(data):
     """Cached regulator selectors only. No claim about present voltage or ownership."""
     error = "Invalid pre-claim USB rail snapshot. Raw output withheld."
@@ -2000,6 +2064,8 @@ def hardware_report(data, mode):
         return _io_preview(data)
     if mode == "host-rails":
         return _host_rails(data)
+    if mode == "dock":
+        return _dock_report(data)
     if mode == "usb-rails":
         return _usb_rails(data)
     if mode == "usb-link":

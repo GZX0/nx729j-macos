@@ -998,6 +998,69 @@ class HardwareReports(unittest.TestCase):
         with self.assertRaises(ValueError):
             fault(failure+trace,failure+trace.replace(b"4002",b"4003"))
 
+    def dock_fixture(self):
+        audit = (b"audit=blocked gen=7 input=4 step=rails rail=-9 page=6aa phy=0 err=0 "
+                 b"reg=00000000 value=00000000 writes=0 dma=0 display=unknown")
+        # Test selectors are synthetic. Older device logs have no per-rail rows.
+        rails = (b"supplies=cached gen=7 input=4 rail=-9 page=6aa verified_step=0"
+                 b" s6g=1c11/878f8787/80/1860/1872 l15b=04ae/87878787/80/1800/1800"
+                 b" l1e=04ad/80808080/80/896/896 l3e=04ad/80808080/80/1200/1200"
+                 b" l5b=04b3/80808080/80/3104/3104 l3f=0000/00000000/00/0/0")
+        pd = (b"pd_cache=ready gen=7 version=0110 status=406b0000 age_ms=659 rdo=1304b12c bc=2"
+              b" cap_gen=2 attributes=00004046 ports=1 features=0000 am_count=2 bc_ver=0120"
+              b" pd_ver=0300 typec_ver=0130")
+        usb = b"usb_input=ready gen=4 uv=4570000 ua=1444000 age_ms=559 window_ms=1737"
+        return [audit, pd, usb, rails, usb.replace(b"559", b"561").replace(b"1737", b"1735"),
+                pd.replace(b"659", b"662"), audit]
+
+    def test_dock_pairs_blocked_audit_with_live_caches_without_a_get(self):
+        query = ("/usr/sbin/sysctl -n kern.nxhost_audit kern.nxpd_contract kern.nxusbinput "
+                 "kern.nxhost_rails kern.nxusbinput kern.nxpd_contract kern.nxhost_audit")
+        rows = self.dock_fixture()
+        sample = b"\n".join(rows)
+        expected = (rows[0] + b"\n" + rows[3]).decode() + (
+            "\npair=matched uv=4570000 ua=1444000 port_ms=662 input_ms=561 hid_voltage=low authority=none")
+        self.check_cache("dock", query, sample, expected)
+        for uv, band in ((4500000, "low"), (4749999, "low"), (4750000, "in-range"),
+                         (5250000, "in-range"), (5250001, "high"), (9500000, "high")):
+            data = sample.replace(b"4570000", str(uv).encode())
+            self.assertTrue(live["hardware_report"](data, "dock").endswith(
+                f"hid_voltage={band} authority=none"))
+        observed = (sample.replace(b"rail=-9 page=6aa", b"rail=2 page=000")
+                    .replace(b"verified_step=0", b"verified_step=1").replace(b"1872", b"1856")
+                    .replace(b"blocked", b"observed").replace(b"step=rails", b"step=handoff")
+                    .replace(b"phy=0", b"phy=3").replace(b"unknown", b"cc1"))
+        self.assertIn("hid_voltage=low authority=none", live["hardware_report"](observed, "dock"))
+        for old, new in ((b"cc1", b"unknown"), (b"phy=3", b"phy=0"), (b"err=0", b"err=3")):
+            with self.assertRaises(ValueError):
+                live["hardware_report"](observed.replace(old, new), "dock")
+
+    def test_dock_rejects_cross_generation_expired_and_ambiguous_samples(self):
+        rows = self.dock_fixture()
+        data = b"\n".join(rows)
+        bad = [b"", data+b"\nprivate", data+b"\n\n", b"\n".join(rows[1:]), b"x"*2201]
+        for i, old, new in (
+                (0, b"blocked", b"observed"), (6, b"gen=7", b"gen=8"), (3, b"input=4", b"input=3"),
+                (3, b"gen=7", b"gen=8"), (3, b"1872", b"1856"), (1, b"659", b"663"),
+                (4, b"561", b"563"), (4, b"561", b"558"), (4, b"1444000", b"1444001"),
+                (5, b"1304b12c", b"1304b12d"), (5, b"662", b"4000"), (1, b"659", b"559"),
+                (5, b"0110", b"0120"), (4, b"4570000", b"4576000")):
+            item = rows.copy()
+            item[i] = item[i].replace(old, new)
+            bad.append(b"\n".join(item))
+        for old, new in (
+                (b"writes=0", b"writes=1"), (b"dma=0", b"dma=1"), (b"phy=0", b"phy=4294967296"),
+                (b"blocked", b"observed"), (b"step=rails", b"step=dock"), (b"406b0000", b"406b0800"),
+                (b"cap_gen=2", b"cap_gen=8"), (b"1304b12c", b"00000000"), (b"4570000", b"4499999"),
+                (b"4570000", b"9500001"), (b"1444000", b"-1"), (b"usb_input=ready", b"usb_input=expired"),
+                (b"pd_cache=ready", b"pd_cache=diagnostic"), (b"pd_cache=ready gen=7", b"pd_cache=ready gen=8"),
+                (b"usb_input=ready gen=4", b"usb_input=ready gen=5"), (b"gen=7", b"gen=2")):
+            bad.append(data.replace(old, new))
+        for item in bad:
+            with self.subTest(item=item), self.assertRaises(ValueError) as err:
+                live["hardware_report"](item, "dock")
+            self.assertNotIn("private", str(err.exception))
+
     def test_host_rails_are_read_only_and_bound_to_a_sample(self):
         mode="host-rails"
         sample=(b"supplies=cached gen=7 input=4 rail=2 page=000 verified_step=1"
