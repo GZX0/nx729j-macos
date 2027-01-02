@@ -304,6 +304,18 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         print ""
         exit 0
     }
+    # A first notification request on an unplugged NX729J returned a
+    # complete UCSI GET but c3/c2 in the two PMIC samples. Preserve the
+    # cross-check failure. Neither word establishes VBUS or attachment.
+    NR==1 && staged && timed && expected=="00000000" && $1=="typec" && $2=="st=-7" {
+        prefix="typec st=-7 attached=unknown cc=unknown power=unknown vbus=unknown data=unknown dp=inactive ucsi=1/00000000"
+        prefix=prefix " model=5147 kind=02ae sink=00 sm=00 misc=00 peer=unknown src=00 eusb=unknown rep=0000/00/00/00/00"
+        prefix=prefix " ccmode=unknown term=unknown mismatch=sm untrusted="
+        if (index($0,prefix)==1) {
+            tail=substr($0,length(prefix)+1)
+            transient=(tail~/^(c2\/c3|c3\/c2|c5\/c6|c6\/c5) sm_e0_xor=00 sm_low_only=1 untrusted_misc=(00\/00|40\/40|82\/82 cc_open_hint=1)$/)
+        }
+    }
     NR==1 && $1=="typec" && $2=="st=2" {
         for(i=3;i<=NF;i++) {
             if ($i~/^st=/ || $i~/^vconn_oc(=|$)/ || $i=="ucsi_gen") bad=1
@@ -316,6 +328,7 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         }
     }
     END {
+        if (NR==1 && transient) exit 44
         if (NR!=1 || bad || tolower(field["ucsi"])!=("1/" expected) || nibble(5)>=8) exit 1
         # A new plug can produce the identical status word. On kernels
         # which export it, require the generation captured around SPMI.
@@ -360,6 +373,7 @@ printf '%s\n' "$port" | awk -v expected="$status_word" -v staged="$staged" -v ge
         41) fail 'Cannot cross-check. UCSI reports a DFP partner. Connector status change flags are still set.' ;;
         42) fail 'Cannot cross-check. UCSI reports a UFP partner. Connector status change flags are still set.' ;;
         43) fail 'BC input detected. UCSI partner type 0 leaves USB data role unresolved. No route selected.' ;;
+        44) fail 'UCSI GET completed with no reported partner. PMIC state changed between reads. VBUS and physical attachment remain unverified. No route selected or retry sent.' ;;
         *) fail 'Cannot cross-check. Type-C and UCSI disagree or the USB data role is unresolved.' ;;
     esac
 }

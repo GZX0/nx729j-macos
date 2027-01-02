@@ -224,6 +224,28 @@ fake_sysctl() {
         p, writes = self.run_tool("sample", deny="kern.nxucsi_start")
         self.assertEqual((p.returncode, writes), (0, [QUERY, PROBE]), p.stderr)
 
+    def test_open_port_notification_distinguishes_pmic_from_ucsi_failure(self):
+        port = ("typec st=-7 attached=unknown cc=unknown power=unknown vbus=unknown data=unknown dp=inactive "
+                "ucsi=1/00000000 model=5147 kind=02ae sink=00 sm=00 misc=00 peer=unknown src=00 eusb=unknown "
+                "rep=0000/00/00/00/00 ccmode=unknown term=unknown mismatch=sm untrusted=c3/c2 sm_e0_xor=00 "
+                "sm_low_only=1 untrusted_misc=00/00")
+        word = FRESH.replace("402b004d", "00000000").replace("version=0120", "version=0110")
+        for value in (port, port.replace("misc=00/00", "misc=40/40"),
+                      port.replace("c3/c2", "c6/c5").replace("misc=00/00", "misc=82/82 cc_open_hint=1")):
+            p, writes = self.notify(first=word, after=word, port=value)
+            self.assertEqual((p.returncode, writes), (1, [NOTIFY, PROBE]))
+            self.assertIn("UCSI GET completed with no reported partner", p.stderr)
+            self.assertNotIn("Snapshots agree", p.stdout)
+        for value in (port+" private", port+"\n"+port, port.replace("c3/c2", "c3/42"),
+                      port.replace("misc=00/00", "misc=00/40"), port.replace("low_only=1", "low_only=0")):
+            p, writes = self.notify(first=word, after=word, port=value)
+            self.assertEqual((p.returncode, writes), (1, [NOTIFY, PROBE]))
+            self.assertNotIn("GET completed", p.stderr)
+            self.assertNotIn("private", p.stdout+p.stderr)
+        p, writes = self.notify(port=port)
+        self.assertEqual((p.returncode, writes), (1, [NOTIFY, PROBE]))
+        self.assertNotIn("GET completed", p.stderr)
+
     def test_staged_pc_then_powered_hub(self):
         # A PC and a PD hub can both supply the phone with opposite data roles.
         # Each explicit request must consume a different connector generation.
