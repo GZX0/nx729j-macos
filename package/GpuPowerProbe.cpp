@@ -2477,7 +2477,7 @@ void gpuStart(bool &stopProbe) {
         // submissions. The NX729J macOS desktop requires both PAS success
         // and completion of the secure-mode exit fence on this boot. The
         // pinned 3d6ed072 image is relocatable and requires mem_setup.
-#if defined(NX729J_DESKTOP) && NX729J_DESKTOP
+#if defined(NX729J_GPU) && NX729J_GPU
         const bool desktop = bootArg("nx-panel", 0) == 4 && bootArg("gpu-metal", 0) == 1;
 #else
         constexpr bool desktop = false;

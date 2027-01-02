@@ -646,7 +646,7 @@ for stem, extra in [('CpuFreqProbe', ()), ('ThermalProbe', ()), ('BoardClock', (
     if MACOS and stem in ('BacklightProbe', 'ShengDp'):
         extra += ('-DNX729J_PANEL=1',)
     if MACOS and stem == 'GpuPowerProbe':
-        extra += ('-DNX729J_DESKTOP=1',)
+        extra += ('-DNX729J_GPU=1',)
     if MACOS and stem == 'AudioProbe':
         extra += ('-DNX729J_AUDIO=1',)
     if MACOS and stem == 'ShengPowerPolicy':

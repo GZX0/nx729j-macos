@@ -14,7 +14,7 @@ CXX = os.environ.get("CXX") or shutil.which("clang++") or shutil.which("g++") or
 class GpuPublication(unittest.TestCase):
     def test_board_defines_and_kernel_stage(self):
         script = (ROOT / "scripts/build-gop-legacy-display-27.py").read_text(encoding="utf-8")
-        self.assertIn("if MACOS and stem == 'GpuPowerProbe':\n        extra += ('-DNX729J_DESKTOP=1',)", script)
+        self.assertIn("if MACOS and stem == 'GpuPowerProbe':\n        extra += ('-DNX729J_GPU=1',)", script)
         stage = (ROOT / "scripts/nx729j-kernel.py").read_text(encoding="utf-8")
         for marker in ("NXGPU stopped at ZAP stage=", "NXGPU stopped before Metal"):
             self.assertIn(marker, stage)
@@ -95,7 +95,7 @@ void expected(const char *codes) {
 }
 int main() {
     reset(9); gpuOn(); expected("123456789"); assert(!gMetalStatus && gGpuUserPublished);
-#if defined(NX729J_DESKTOP) && NX729J_DESKTOP
+#if defined(NX729J_GPU) && NX729J_GPU
     assert(parent == &gpu);
     for (int stage = -11; stage <= 10; ++stage) {
         if (stage == 9) continue;
@@ -129,7 +129,7 @@ int main() {
             path.write_text(source, encoding="utf-8")
             exe = path.with_suffix(".exe" if os.name == "nt" else "")
             env = dict(os.environ, TMP=folder, TEMP=folder)
-            for flags in (["-DNX729J_DESKTOP=1"], []):
+            for flags in (["-DNX729J_GPU=1"], []):
                 with self.subTest(flags=flags):
                     subprocess.run([*compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror", "-O2",
                                     "-UNDEBUG", "-fno-exceptions", "-fno-rtti", "-nostdinc++",
