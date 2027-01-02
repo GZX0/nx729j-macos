@@ -1094,6 +1094,7 @@ extern int nx_host_audit_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_audit_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
+extern int sheng_usb_start(void) __attribute__((weak_import));
 extern int nx_power_sensor_submit(unsigned) __attribute__((weak_import));
 extern int nx_power_sensor_text(char *, size_t) __attribute__((weak_import));
 extern int nx_domain_submit(unsigned) __attribute__((weak_import));

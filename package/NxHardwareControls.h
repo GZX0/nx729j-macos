@@ -386,6 +386,24 @@ static int nx_host_action SYSCTL_HANDLER_ARGS {
   const int rc=submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
+// Start the deferred DWC3 worker only after the desktop has settled. The
+// normal boot profile keeps usb=0, so the UFS/WCN path never touches DWC3.
+static int nx_usb_start_action SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  int value=0;
+  const int auth=unixnu_require_root(req);
+  if (auth) return auth;
+  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
+  const int err=sysctl_handle_int(oidp,&value,0,req);
+  if (err || !req->newptr) return err;
+  if (value!=1) return EINVAL;
+  if (!sheng_usb_start) return ENOTSUP;
+  const int rc=sheng_usb_start();
+  return rc<0 ? -rc : rc;
+}
+static const char d_nx_usb_start[] BDE_DC = "NX729J deferred DWC3 start after desktop and fresh UCSI grant";
+SYSCTL_PROC(_kern, OID_AUTO, nxusb_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_usb_start_action, "I", d_nx_usb_start);
 static int nx_host_rearm_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value=0;

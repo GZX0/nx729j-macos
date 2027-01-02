@@ -22,16 +22,19 @@ class Dwc3(unittest.TestCase):
     @unittest.skipUnless(DWC3.is_file(), "requires the pinned QcomDwc3 submodule")
     def test_board_isolation(self):
         src = generate(DWC3.read_text(encoding="utf-8"))
-        for word in ("nx_usb_claim_resources", "0xf100000", "0xa80000", "retimerWrite", "selectUtmiClock",
-                     "superSpeedInit", "forceHostThread", "usb-host", "gSmmu", "gXhciRegs", "enterHost(", "powerRails",
-                     "qcom_rpmh_active_request", "smmuIdentity", "followOrientation", "qmpInit(false)"):
-            self.assertTrue(word not in src, word)
-        for word in ("return bringUp(nullptr);", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
+        for word in ("selectUtmiClock", "superSpeedInit", "gXhciRegs", "enterHost(", "followOrientation",
+                     "qcom_dwc3_claim_resources", "forceHostThread", "qcom_ucsi_data_host"):
+            self.assertTrue(word in src, word)
+        for word in ("extern \"C\" bool qcom_dwc3_bring_up(bool (*claimResources)(nx_qmp::Grant &))",
+                     "boardGrantCurrent", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
                      "OSDefineMetaClassAndStructors(QcomDwc3Xhci",
                      "if (read(0x700) & 7u) return kIOReturnError;", "nx_qmp::start(bus,grant,kQmpUsb3Init)",
                      "if (!sm8550_gcc_update32(gGcc.va + 0x3906c",
                      "!sm8550_gcc_update32(gGcc.va + 0x39068",
-                     "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))"):
+                     "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))",
+                     "bool gUsbStarted = false;",
+                     "if (!gGcc.va || mode > 3u)",
+                     "if (!gGcc.va) return -19;"):
             self.assertTrue(word in src, word)
 
     @unittest.skipUnless(DWC3.is_file() and DWC3.with_name("QcomQmpUsb3.h").is_file() and CXX,
