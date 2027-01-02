@@ -695,7 +695,8 @@ def prepare_kernel(raw, old, kernel, test_only, *, from_r5=False):
     require(sha(zap) == ufs["NX729J_ZAP"], "wrong source GPU firmware")
     if zap not in kernel:
         kernel = ufs["with_nx729j_zap"](kernel, zap)
-    require(kernel.count(zap) == 1, "missing or ambiguous NX729J GPU firmware")
+    # A copy in an unrelated section would mask a still-active tablet MBN.
+    ufs["nx729j_zap_slot"](kernel, zap, installed=True)
     return kernel
 
 

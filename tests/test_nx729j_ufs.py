@@ -935,7 +935,14 @@ args = "''' + UFS_ARGS + '"').encode().ljust(2552)
             replace(original, new)
         with patch.dict(replace.__globals__, SHENG_ZAP=hashlib.sha256(old).hexdigest(),
                         NX729J_ZAP=hashlib.sha256(new).hexdigest()):
-            self.assertEqual(replace(original, new), bytes(header) + new + record[size:])
+            installed = bytes(header) + new + record[size:]
+            self.assertEqual(replace(original, new), installed)
+            slot = self.tools["nx729j_zap_slot"]
+            self.assertEqual(slot(installed, new, installed=True), 4096)
+            for invalid in (original, original + new, installed + old, installed[:-1],
+                            installed.replace(b"__DATA_CONST", b"__TEXT_EXEC_")):
+                with self.assertRaises(ValueError):
+                    slot(invalid, new, installed=True)
             for bad in (new[:-1], new[:-1] + b"Z", old):
                 with self.assertRaises(ValueError):
                     replace(original, bad)

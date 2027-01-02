@@ -1,6 +1,28 @@
 # NX729J 构建与诊断
 
-本轮进度见[同次开机的 SSH 优化与实测](nx729j-online-e495789.md)。手机继续运行 e495789。按键助手已在线更新，后续内核改动仅在本地验证。
+## 2027-01-02 已安装系统的桌面镜像
+
+[70e0d69 内核与签名客户端](https://github.com/GZX0/nx729j-macos/actions/runs/53290720776) 已在 macOS 26 构建。以 [d0eb069 实测](nx729j-online-d0eb069.md) 为对照，修正了 [74ffd84 黑屏包](black-screen-live-2027-01-02.md) 漏掉的板级固件和启动容器。136 个模块共 735 项测试通过。镜像校验和真机结果分开记录。
+
+| 校验项 | SHA-256 |
+| --- | --- |
+| 原始内核 | `43dba0eea56ea10622e445ad7411257a72ffeaa21ac75a8d993b57e020453909` |
+| 镜像内核 | `cc229989f2dd21a2a22e0f5d12e690ba824d98570393d92b4a8fcd9a9fb80e15` |
+| 最终 boot_a 镜像，71,872,512 字节 | `c4f68f19a71315bd17fc41bb4c7765cb24754f17e1e1f051ebe1bedfd98a9e1d` |
+| 稳定回退 d0eb069 | `09d60737264aa59a45e561bb90b8fb4acb0f0a04b9f412eb88aaf9f9157bc382` |
+
+### 本地配对与回读
+
+已有 192 GiB Data 的安装使用 `target=kernel`、`os=macos-27`、`screen_settings=true` 和原安装身份。先核对 Actions 的提交、运行号、两份归档摘要、解密出的内核摘要与签名程序摘要。下载的 Mach-O 只作为本地封装输入。下例在本机已验证的 R5 原件所在目录执行，使用同一次构建的两份输入及其摘要。仅第一条命令生成一份新镜像。复核已有文件时只执行第二条。
+
+```sh
+python3 "$repo/scripts/nx729j-rotation-image.py" "$r5" "$worker" "$image" \
+  --kernel "$stage" --kernel-sha256 "$stage_sha" --worker-sha256 "$worker_sha"
+python3 "$repo/scripts/check-nx729j-desktop.py" "$image" "$r5" "$stage" "$worker" \
+  --kernel-sha256 "$stage_sha" --worker-sha256 "$worker_sha"
+```
+
+两份通过校验的镜像均在 `__DATA_CONST` 的 `0xed6000` 处包含唯一红魔 A740 固件，FAT 空闲簇 39,600，启动项为 macOS 和 Power off。复核工具根据实际内核段和对象长度定位固件，后续版本允许地址变化。旧的外层清单修补包不可作为回退件。保留启动时 `usb=0`，先核对显示，再执行[一线通检查](nx729j-reference-plan-2027-01-02.md)。
 
 ## 2026-12-30 e495789 启动前中断检查
 

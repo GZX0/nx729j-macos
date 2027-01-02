@@ -1,37 +1,47 @@
-# NX729J integrity-fixed live black-screen check
+# NX729J 黑屏排查记录 · 2027-01-02
 
-## Observation
+## 结论
 
-- Kernel `Darwin 25.5.0`, boot time reported by the live session at 10:09 UTC.
-- `IOConsoleLocked=Yes` and `CGSessionScreenIsLocked=Yes`.
-- The lock timestamp is the boot time, so this was an immediate post-boot lock state rather than an idle timeout.
-- `AppleARMBacklight` is active. `brightness=1804`, `NXPanelDBV=1920`, and `backlight-control=Yes`.
-- `NativeAdrenoGpu` and `AGXAccelerator` are registered.
-- `WindowServer`, `loginwindow`, and `corebrightnessd` are running.
-- `NativeGOPFramebuffer` is `!registered, !matched`.
-- `NativeLegacyDisplay` is active and has a valid internal-panel EDID, but its `NativeDisplay` child is not registered.
-- `NativeGOPPresenter` is active.
-- `kern.unixnu_disp_diag` reports active DSI counters, but `mfb e1 ... fb=0`, `direct scanout ... total=0`, and `swap stats ... copy=82 blank=1 flips=0`.
-- `kern.nxucsi` is offline and `usb=0` remains in the boot arguments. No USB hardware was started.
+手机运行 74ffd84 的 integrity-fixed 镜像时可以通过 SSH 登录。屏幕唤醒后内核继续送帧，Adreno 反复报错并重置。已确认本地封装漏装了红魔 8 的 A740 ZAP 固件，且没有使用原来的 R5 容器。它们是本次优先修正的差异。需要真机回归才能确认修复效果，单独一次换包无法区分各差异的影响。
 
-## Interpretation
+## 通过 SSH 观测到的行为
 
-The panel and backlight rails are alive. The blank screen is caused by the display publication / locked-console path. The lock state was created at boot and the framebuffer provider never became registered, so a remote brightness write or USB change cannot restore visible pixels.
+| 项目 | 读数与解释 |
+| --- | --- |
+| 系统启动 | kern.boottime 为 1798884521，窗口服务、Aqua 用户会话、Finder、Dock 和 SSH 均在运行 |
+| 会话锁定 | 系统记录锁定时间 1798884565，晚于启动 44 秒。aks-sls=3 是启动配置。没有证据表明锁屏策略决定了面板是否出图 |
+| 普通唤醒 | 短时用户活动请求令 kern.nxinput 的 off 从 1 变成 0。validated、retired 和 DSI 同步由 113 增至 144，传输错误为 0。此计数无法证明 OLED 已显示正确的像素 |
+| 亮度 | 面板缓存显示 target=1921、observed=1921、verified=1921，写入 5 次。没有通过 SSH 强写亮度 |
+| 旋转 | 运行中的签名客户端与 d0eb069 一致。唤醒前 GPU 9 帧、CPU 102 帧，最近一次耗时 1,005,072 微秒。随后 GPU 14 帧、CPU 157 帧，最近一次 1,003,471 微秒。稳定版一次采样为 2,111 微秒 |
+| GPU 故障 | NXFENCE 在第 139 帧累计回退 128 次，最长等待 50,286 微秒。内核多次记录 adreno fault-irq st=800000 和 gpuRestart。恢复计数从 854 增至 990。客户端的 fail=0 只表示交接接口的结果 |
+| 输入与 USB | 后续观察到电源按下和松开各一次、触控接触帧 121。USB 主机保持 idle，硬件写入为 0，UCSI offline。本轮没有启动 USB 或操作 PHY |
 
-## Root cause refinement
+NativeGOPFramebuffer 可以只提供内部服务。NativeLegacyDisplay 承载 EDID 的子对象没有单独注册属于已知实现。当前 dpu-scanout=0，零直接翻页符合这个配置。平板 KTZ8866 的 bl_en 计数不能代替红魔 DSI 亮度读数。
 
-The live session reports `CGSessionScreenIsLocked=Yes` at the same second as
-boot, while `/dev/console` is already `unixnu`, the Aqua session is present,
-and `IOPMrootDomain` reports the user active. `kern.unixnu_aks_diag` shows
-`lock_state=3`. The macOS soft-lock hook was using its default enabled value
-because the boot arguments did not contain `aks-screen-lock=0`. The display
-path is alive, but no frame is allowed to open the backlight gate while that
-console lock is held.
+## 稳定镜像与故障镜像的磁盘回读
 
-The source now defaults the macOS soft-lock hook to disabled for this
-automatic-login phone. An explicit `aks-screen-lock=1` remains available for
-a test image, and manual Lock Screen authentication is unchanged.
+| 检查项 | 稳定 d0eb069 | 黑屏 74ffd84 integrity-fixed |
+| --- | --- | --- |
+| 镜像 SHA-256 前缀 | 09d60737 | b757f71b |
+| Actions 内核 → 盘内内核 SHA-256 前缀 | 0f1aeb51 → df2c381c | c3b6284f → c3b6284f |
+| A740 ZAP | 红魔 3d6ed072 | 平板 4fd56fef |
+| 屏幕策略持久化符号 | 存在 | 缺失 |
+| FAT FSInfo / 实际空闲簇 | 39600 / 39600 | 39592 / 39552 |
+| 菜单与引导用 Data 种子链 | 与大小一致 | 两处长度异常 |
+| v4 尾部 | 完整 4096 字节预留区及对齐填充 | 总共只剩 99 字节 |
+| 引导、DTB、ADT 与附加包 | 与 R5 核对通过 | 和稳定镜像不同 |
 
-## Safe next action
+内核中的两个 ZAP 都是 12088 字节。稳定镜像的同一偏移为 0xed6000。将原始 53115771540 产物按项目现有逻辑配对红魔固件后，整份内核的 SHA-256 恰好与 d0eb069 实刷镜像一致。原始 53259481640 产物未经这一步直接进入故障镜像。此前仅修正外层清单未恢复显示。上述 FAT 异常仅涉及 boot 容器内部，不能据此推断手机 Data 分区损坏。
 
-Do not start USB or touch QMP/retimer resources on this boot. A physical unlock attempt is useful only if the panel becomes visible. If the screen stays black, use fastboot to return to the known-good `d0eb069` image. The next development image must keep the corrected container metadata and isolate the display provider from all deferred USB code.
+## 验证与操作边界
+
+- 恢复 d0eb069 的 AppleKeyStore 和手动锁定行为。只在已有安装上使用 target=kernel、screen_settings=true 的构建。
+- 使用已校验 R5、同一任务的签名旋转客户端和内核，经 [日常镜像打包器](../scripts/nx729j-rotation-image.py) 生成一份镜像。保留 UEFI、Data 种子、信任文件、两项菜单及 usb=0。
+- [桌面镜像复核](../scripts/check-nx729j-desktop.py) 额外核对固件、现有 Data 身份、启动参数、分区容量和镜像内容。该工具已接受 d0eb069 原件并拒绝错误的 v4 容器和缺少偏好写入接口的内核。
+- 刷写仅限已确认的 boot_a。先看内屏，随后复测触控、GPU 完成时间、唤醒与手动锁定，最后再绑定电量并检查 USB。
+
+## 重新封装后的对照
+
+[70e0d69 的本地读回](nx729j-build.md)与 d0eb069 的红魔固件摘要、位置、签名旋转程序、菜单和空闲簇数一致。另对固件位置增加反例检查，拒绝保留平板对象又在其他位置追加红魔文件的内核。
+
+电量服务记录为 `stopped-publish-timeout`。保护目录建立于 1798818755，超时写入于 1798818840，均早于这一次系统启动。服务仍绑定 d0eb069，旧记录不能作为这次黑屏的启动错误。需保留旧记录，核对新内核和当次启动的空闲状态，再单独检查电量发布。

@@ -199,8 +199,8 @@ def seed_identity(seed):
     return str(ids.pop()).upper()
 
 
-def with_nx729j_zap(kernel, firmware):
-    """Select the complete vendor-signed A740 MBN in the kit's constant data."""
+def nx729j_zap_slot(kernel, firmware, *, installed):
+    """Validate the only A740 slot in either the staged or installed collection."""
     require(len(firmware) == ZAP_BYTES and hashlib.sha256(firmware).hexdigest() == NX729J_ZAP,
             "expected the pinned NX729J vendor/firmware/a740_zap.mbn")
     # Both vendor files have the same ELF header, loadable segment and padding.
@@ -210,8 +210,8 @@ def with_nx729j_zap(kernel, firmware):
     end = pos + ZAP_BYTES
     require(pos > 0 and pos % 4096 == 0 and kernel.find(prefix, pos + 1) == -1
             and kernel[end:end+8] == struct.pack("<Q", ZAP_BYTES)
-            and hashlib.sha256(kernel[pos:end]).hexdigest() == SHENG_ZAP,
-            "missing or ambiguous original Adreno firmware")
+            and hashlib.sha256(kernel[pos:end]).hexdigest() == (NX729J_ZAP if installed else SHENG_ZAP),
+            "missing or ambiguous Adreno firmware")
     count, length = struct.unpack_from("<II", kernel, 16)
     offset = 32
     found = 0
@@ -229,7 +229,13 @@ def with_nx729j_zap(kernel, firmware):
                 found += 1
         offset += size
     require(offset == 32 + length and found == 1, "expected one firmware segment")
-    return kernel[:pos] + firmware + kernel[end:]
+    return pos
+
+
+def with_nx729j_zap(kernel, firmware):
+    """Select the complete vendor-signed A740 MBN in the kit's constant data."""
+    pos = nx729j_zap_slot(kernel, firmware, installed=False)
+    return kernel[:pos] + firmware + kernel[pos + ZAP_BYTES:]
 
 
 def replace_kernel(fat, kernel, digest, *, zap=None):
