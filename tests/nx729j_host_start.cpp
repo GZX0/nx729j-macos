@@ -18,6 +18,7 @@ static unsigned trips;
 extern "C" int nx_usb_thermals() { assert(!M::locked); ++trips; return thermalResult; }
 extern "C" { volatile int32_t nx_wifi_dma_status=2, nx_acm_status[7]; }
 extern "C" int nx_host_submit(unsigned);
+extern "C" unsigned nx_host_worker_state(void);
 extern "C" int nx_host_rearm(unsigned);
 extern "C" int nx_host_text(char *,size_t);
 extern "C" int nx_host_audit_submit(unsigned);
@@ -35,6 +36,12 @@ static bool pcQuit,pcLost,pcEvent;
 static bool pcIs(const char *tag) {return pcCase && !strcmp(pcCase,tag);}
 static unsigned flipAfter;
 static bool attention,irqChain;
+extern "C" int nx_host_rails_text(char *,size_t);
+static bool railResult(const char *s) {
+    char out[512];
+    const int n=nx_host_rails_text(out,sizeof out);
+    return n>0 && unsigned(n)==strlen(out) && strstr(out,s);
+}
 static bool auditResult(const char *s) {
     char out[256];
     const int n=nx_host_audit_text(out,sizeof out);
@@ -181,7 +188,7 @@ static void railCmd(volatile uint32_t *channel,uint32_t cmd) {
     const unsigned width=(cmd&7)+1;
     assert(apid>=3 && apid<((superFixture || displayModel)?9:8) && cmd==br_cmd(BR_OP_EXT_READL,reg,width-1));
     assert((reg==4 && width==2) || (reg==0x40 && width==4) ||
-           ((reg==8 || reg==0x46) && width==1));
+           ((reg==8 || reg==0x46 || (apid==3 && reg>=0x40 && reg<=0x43)) && width==1));
     uint32_t value=0;
     for (unsigned j=0;j<width;++j) value|=uint32_t(bytes[apid][reg+j])<<(8*j);
     channel[BR_RDATA0/4]=value;
@@ -680,6 +687,7 @@ static void setup() {
 static void queue() {
     reenter=true;
     assert(nx_host_submit(generation)==0 && reports("host=running"));
+    assert(nx_host_worker_state()==1);
     assert(pending && nx_host_submit(generation)==-EBUSY && created==released);
     assert(nx_host_rearm(generation)==-EBUSY);
 }
@@ -1675,6 +1683,7 @@ int main(int argc,char **argv) {
     assert(argc==2);
     setup();
     assert(nx_host_text(nullptr,8)==0 && !nx_host_text(line,0) && reports("host=idle gen=0"));
+    assert(nx_host_worker_state()==0);
     assert(nx_host_submit(0)==-EINVAL && nx_host_submit(1)==-EINVAL);
     assert(nx_native_submit(2)==-EINVAL && nx_native_submit(3)==-EAGAIN);
     assert(nxHostQueue(3,true,true,35)==-EINVAL && nxHostQueue(3,false,false,36)==-EINVAL);
@@ -1687,6 +1696,7 @@ int main(int argc,char **argv) {
     bootOk=false; assert(nx_host_submit(2)==-EINVAL); bootOk=true;
     assert(nx_host_submit(8)==-EAGAIN);
     createFails=true; assert(nx_host_submit(2)==-ENOMEM && reports("host=idle gen=0"));
+    assert(nx_host_worker_state()==0);
     createFails=false; assert(!created && !mapped && !pending);
     assert(nx_hid_submit(generation)==-EAGAIN && !pending);
     if (!strncmp(argv[1],"rp-",3)) {testReplug(argv[1]);return 0;}
@@ -1766,6 +1776,8 @@ int main(int argc,char **argv) {
         return 0;
     }
     if (!strncmp(argv[1],"dpair",5)) {
+        const bool stepped=!strncmp(argv[1],"dpair-s6g",9);
+        if (stepped) { bytes[3][0x40]=uint8_t(1860); bytes[3][0x42]=uint8_t(1864); }
         generation=10; epoch=4150000;
         passive=idleDock=screenFixture=screenMode=true;
         bytes[1][0xa]=0x19; negotiated=0x406b0000;
@@ -1798,13 +1810,22 @@ int main(int argc,char **argv) {
         if (!strcmp(argv[1],"dpair-direction")) smCase=4;
         if (!strcmp(argv[1],"dpair-flip")) { bytes[1][0xb]=0xab; word(0xf10b004)=1; }
         if (!strcmp(argv[1],"dpair-after")) changePan=true;
+        const bool railChanged=!strcmp(argv[1],"dpair-s6g-changed");
+        if (railChanged) bytes[3][0x42]=uint8_t(1856);
         reenter=true;
         run();
         if (smCase>1) assert(smReads==(smCase==4?2u:4u));
         if (smCase==1) assert(smReads>10);
-        assert(railTransfers>=70*3 && !(railTransfers%70));
+        const auto per=stepped?74u:70u;
+        assert(railTransfers>=per*3 && !(railTransfers%per));
+        if (railChanged) {
+            assert(!writes && !M::writes && !revoked && reports("step=rails"));
+            assert(railResult("rail=-7 page=6aa") && railResult("/1860/1856"));
+            return 0;
+        }
+        if (stepped) assert(railResult("verified_step=1") && railResult("/1860/1864"));
         if (utmi) assert(word(0xa6f8808)==13);
-        if (outlets || !strcmp(argv[1],"dpair") || smCase==1 || (utmi && !changeRoute)) {
+        if (stepped || outlets || !strcmp(argv[1],"dpair") || smCase==1 || (utmi && !changeRoute)) {
             assert(writes==2 && M::writes==16 && revoked==1 && reports("step=hub"));
         } else assert(!writes && !M::writes && !revoked && reports("host=retry"));
         return 0;
@@ -1910,6 +1931,7 @@ int main(int argc,char **argv) {
     if (!strcmp(argv[1],"audit")) {
         passive=highVoltage=idleDock=true;
         negotiated=0x406b0000;
+        assert(railResult("supplies=none"));
         assert(auditResult("audit=idle") && nx_host_audit_submit(generation-1)==-EINVAL);
         assert(nx_host_audit_submit(generation+1)==-EAGAIN && nx_host_submit(generation)==-EAGAIN);
         createFails=true; assert(nx_host_audit_submit(generation)==-ENOMEM && auditResult("audit=idle"));
@@ -1918,6 +1940,7 @@ int main(int argc,char **argv) {
             reenter=true;
             const unsigned start=mapped;
             assert(!nx_host_audit_submit(generation) && auditResult("audit=running") && reports("host=busy"));
+            assert(railResult("supplies=busy"));
             assert(nx_host_audit_submit(generation)==-EBUSY);
             if (changed) ++pairId;
             run();
@@ -1934,6 +1957,11 @@ int main(int argc,char **argv) {
         observe("audit=blocked",true);
         hpd=true; observe("step=dock"); hpd=false;
         missingAck=true; observe("audit=blocked"); missingAck=false;
+        bytes[3][0x40]=uint8_t(1900); observe("rail=-9 page=6aa");
+        assert(railResult("s6g=1c11/87878787/80/1900/1856") && railResult("l5b=04b3/80808080/80/3104/3104"));
+        char tiny[10]{};
+        assert(!nx_host_rails_text(tiny,sizeof tiny) && !tiny[0] && !nx_host_rails_text(nullptr,9));
+        bytes[3][0x40]=uint8_t(1856);
         bytes[4][0x46]=0; observe("page=1cf"); bytes[4][0x46]=0x80;
         word(0x13905c)=2; observe("reg=0013905c value=00000002"); word(0x13905c)=0;
         word(0xa60c40c)=4; observe("reg=0a60c40c"); word(0xa60c40c)=0;

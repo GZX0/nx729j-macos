@@ -22,27 +22,17 @@ class Dwc3(unittest.TestCase):
     @unittest.skipUnless(DWC3.is_file(), "requires the pinned QcomDwc3 submodule")
     def test_board_isolation(self):
         src = generate(DWC3.read_text(encoding="utf-8"))
-        for word in ("selectUtmiClock", "superSpeedInit", "gXhciRegs", "enterHost(", "followOrientation",
-                     "qcom_dwc3_claim_resources", "forceHostThread", "qcom_ucsi_data_host"):
-            self.assertTrue(word in src, word)
-        for word in ("extern \"C\" bool qcom_dwc3_bring_up(bool (*claimResources)(nx_qmp::Grant &))",
-                     "boardGrantCurrent", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
+        for word in ("nx_usb_claim_resources", "0xf100000", "0xa80000", "retimerWrite", "selectUtmiClock",
+                     "superSpeedInit", "forceHostThread", "usb-host", "gSmmu", "gXhciRegs", "enterHost(", "powerRails",
+                     "qcom_rpmh_active_request", "smmuIdentity", "followOrientation", "qmpInit(false)"):
+            self.assertTrue(word not in src, word)
+        for word in ("return bringUp(nullptr);", "standardMuxOnly", "OSDefineMetaClassAndStructors(QcomDwc3Xdci",
                      "OSDefineMetaClassAndStructors(QcomDwc3Xhci",
                      "if (read(0x700) & 7u) return kIOReturnError;", "nx_qmp::start(bus,grant,kQmpUsb3Init)",
                      "if (!sm8550_gcc_update32(gGcc.va + 0x3906c",
                      "!sm8550_gcc_update32(gGcc.va + 0x39068",
-                     "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))",
-                     "bool gUsbStarted = false;",
-                     "Region gGcc, gScratch, gPhy, gTcsrMap, gRetimerSe, gQmpPhy;",
-                     "GeniI2c gRetimerBus;",
-                     "if (!gUsbGrant.valid()) return false;",
-                     "gUsbGrant = grant;",
-                     "gSuperSpeed = true;",
-                     "if (!gGcc.va || !gUsbStarted || mode > 3u || !gUsbGrant.valid())",
-                     "if (!gGcc.va || !gUsbStarted || !gUsbGrant.valid()) return -19;"):
+                     "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))"):
             self.assertTrue(word in src, word)
-        self.assertNotIn("bool superSpeedInit() { return false; }", src)
-        self.assertNotIn("bool retimerApplyModeLocked(uint8_t, bool) { return false; }", src)
 
     @unittest.skipUnless(DWC3.is_file() and DWC3.with_name("QcomQmpUsb3.h").is_file() and CXX,
                          "requires QcomDwc3 with its QMP table and a C++17 compiler")

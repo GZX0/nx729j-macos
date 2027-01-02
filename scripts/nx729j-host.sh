@@ -175,13 +175,11 @@ snapshot() {
             if (pc && (status!~/^(002a|202a|202b)0000$/ || substr(status,1,4)!=substr(raw,1,4))) exit 1
         } else if (phase!="before" || NF!=5 || $1!="ucsi=expired" || $4!="err=0") exit 1
         if (phase=="before" && previous && (gen!=previous || $1!="ucsi=ready" ||
-            age>=2500 || (pc==2 ? status!="202a0000" :
-              reuse==2 ? status!="403d0000" : status!~/^([48]02b|406b)0000$/))) exit 1
+            age>=2500 || (pc==2 ? status!="202a0000" : reuse==2 ? status!="403d0000" : status!~/^([48]02b|406b)0000$/))) exit 1
         # Leave enough of the four-second connector lifetime for the
         # 1800 ms kernel worker. Never mask sticky change bits (e.g. 5a44).
         if (phase!="before" && (version!=b[4] || age>=2000 ||
-            (!pc && (reuse==2 ? status!="403d0000" :
-              sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/)))) exit 1
+            (!pc && (reuse==2 ? status!="403d0000" : sample ? status!~/^([48]02b|406b)0000$/ : dp ? status!="406b0000" : status!~/^[48]02b0000$/)))) exit 1
         if (phase=="handoff" && (status!=b[9] || age<b[10] || seen!=b[6])) exit 1
         next
     }

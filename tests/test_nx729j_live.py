@@ -146,6 +146,105 @@ class CachedSnapshot(unittest.TestCase):
         self.assertEqual(process.stdout,self.frame(nxcharge=self.charge))
 
 
+class NativeUsbInput(unittest.TestCase):
+    first = (b"native=running gen=9 phase=9 err=0 port=1 claims=3 devices=3 active=3 pipes=8 "
+             b"pending=2 requests=40 completed=38 aborted=0 denied=0 route_err=0 route=00000000 speed=0 "
+             b"unsupported=0 setup=0000 ports=6 addressed=2 isolated=0 selected=2 input=2 lost=0 "
+             b"controls=28 bitmap=2 blocked=0 stale=0 keys=10 mouse=23")
+    watch = (b"watch=live root=9 input=4 mode=4 port=11 pair=6 rounds=2 stop=0 reason=0 "
+             b"inputs=2 kbd_reports=10 mouse_reports=23")
+    last = first.replace(b"keys=10 mouse=23", b"keys=11 mouse=45").replace(
+        b"requests=40 completed=38", b"requests=63 completed=61")
+    end = watch.replace(b"port=11 pair=6 rounds=2", b"port=12 pair=7 rounds=3").replace(
+        b"kbd_reports=10 mouse_reports=23", b"kbd_reports=11 mouse_reports=45")
+
+    def sample(self, a=None, b=None, w=None, z=None, counts=b"1 1 3 4 2"):
+        return b"\n".join((a or self.first, w or self.watch, counts, b or self.last, z or self.end, b""))
+
+    def report(self, data):
+        return live["hardware_report"](data, "usb-hid")
+
+    def test_stable_and_quiet(self):
+        text = self.report(self.sample())
+        self.assertIn("result=hid-bound", text)
+        self.assertIn("keyboard_delta=1 mouse_delta=22", text)
+        self.assertNotIn("route=", text)
+        self.assertNotIn("setup=", text)
+        for mode in (1, 3, 4, 7):
+            sample = self.sample(b=self.first,z=self.watch).replace(b"mode=4", b"mode=%d" % mode)
+            self.assertIn("keyboard_delta=0 mouse_delta=0", self.report(sample))
+
+    def test_no_false_input(self):
+        for sample in (
+            self.sample(counts=b"1 1 2 4 2"), self.sample(counts=b"1 1 3 4 0"),
+            self.sample(counts=b"0 0 0 0 0"), self.sample(counts=b"2 2 3 4 2"),
+            self.sample().replace(b"port=1 claims=",b"port=0 claims="),
+            self.sample(b=self.last.replace(b"active=3",b"active=2")),
+            self.sample(b=self.last.replace(b"lost=0",b"lost=1")),
+            self.sample(z=self.end.replace(b"watch=live",b"watch=expired")),
+            self.sample().replace(b"mode=4",b"mode=8"),
+            self.sample().replace(b"root=9",b"root=8").replace(b"port=11",b"port=10").replace(b"port=12",b"port=11"),
+            self.sample().replace(b"rounds=2",b"rounds=1").replace(b"port=11 pair=6",b"port=10 pair=5"),
+            self.sample().replace(b"stop=0",b"stop=1"),
+        ):
+            text=self.report(sample)
+            self.assertNotIn("hid-bound",text)
+            self.assertIn("keyboard_delta=na mouse_delta=na",text)
+
+    def test_closed_or_rejected(self):
+        failed = self.last.replace(b"running",b"failed").replace(b"phase=9 err=0",b"phase=3 err=3")
+        lost = self.end.replace(b"live",b"lost").replace(b"reason=0",b"reason=11")
+        text = self.report(self.sample(b=failed,z=lost))
+        self.assertIn("result=usb-family-abi",text)
+        self.assertIn("reason=thermal",text)
+        self.assertIn("keyboard_delta=na",text)
+        closed = self.last.replace(b"running",b"closed").replace(b"phase=9",b"phase=10")
+        self.assertIn("result=closed",self.report(self.sample(b=closed,z=self.end.replace(b"live",b"closed"))))
+        import re
+        idle=re.sub(rb"=[0-9]+(?= |$)",b"=0",self.first.replace(b"running",b"idle"))
+        idle=idle.replace(b"route=0 ",b"route=00000000 ").replace(b"setup=0 ",b"setup=0000 ")
+        text=self.report(self.sample(a=idle,b=idle,w=b"watch=off",z=b"watch=off",counts=b"0 0 0 0 0"))
+        self.assertIn("native=idle",text)
+        self.assertIn("watch=off",text)
+
+    def test_reject_incoherent_or_private(self):
+        raw=self.sample()
+        for bad in (
+            b"",raw+b"private",raw.replace(b"keys=10",b"keys=42"),
+            raw.replace(b"keys=10",b"keys=-1"),raw.replace(b"keys=10",b"mouse=10"),
+            raw.replace(b"=0 ",b"=01 "),raw.replace(b"=running",b"=private"),
+            raw.replace(b"gen=9",b"gen=8",1),raw.replace(b"pair=7",b"pair=6"),
+            raw.replace(b"claims=3",b"claims=1"),raw.replace(b"err=0",b"err=2"),
+            raw.replace(b"phase=9",b"phase=11"),raw.replace(b"input=2",b"input=9"),
+            raw.replace(b"requests=40",b"requests=38"),raw.replace(b"mouse=45",b"mouse=4294967296"),
+            raw.replace(b"route=00000000",b"route=secret"),raw.replace(b"setup=0000",b"setup=fffff"),
+            raw.replace(b"1 1 3 4 2",b"\x1b[00m"),raw.replace(b"1 1 3 4 2",b"1 1 3 4 2 1"),
+            raw.replace(b"reason=0",b"reason=13"),raw.replace(b"watch=live",b"watch=armed"),
+        ):
+            with self.assertRaisesRegex(ValueError, r"^Inconsistent USB HID counters\. Raw output withheld\.$"):
+                self.report(bad)
+
+    @unittest.skipUnless(SHELL, "needs POSIX shell")
+    def test_local_mock_registry(self):
+        query=live["HARDWARE_QUERIES"]["usb-hid"]
+        self.assertNotIn("sysctl -w",query)
+        self.assertNotIn("sudo",query)
+        self.assertNotIn("nxprobe",query)
+        self.assertIn("-r -n nx729j-physical-usb2",query)
+        body=query.removeprefix("/bin/sh -c '").removesuffix("'")
+        lines=["sysctl() {", ' [ "$*" = "-n kern.nxnative kern.nxhid_watch" ] || exit 3',
+               " printf '%s\\n' '"+self.first.decode()+"' '"+self.watch.decode()+"'", "}",
+               "sleep() { :; }", "ioreg() {", "cat <<'TREE'"]
+        tree=["  +-o private <class "+name+", id 0x111, active>" for name in
+              ["NxNativeController","NxNativePort"]+["IOUSBHostDevice"]*3+["IOUSBHostInterface"]*4+
+              ["IOUSBHostHIDDevice","AppleUSBHostHIDDevice","IOHIDSystem"]]
+        cmd="\n".join(lines+tree+["TREE","}",body])
+        p=subprocess.run([SHELL],input=cmd.encode(),capture_output=True,check=True,timeout=10)
+        self.assertEqual(p.stdout,self.sample(b=self.first,z=self.watch))
+        self.assertNotIn(b"private",p.stdout)
+        self.assertIn("hid-bound",self.report(p.stdout))
+
+
 class WifiProbe(unittest.TestCase):
     def test_only_fixed_status_fields(self):
         self.assertEqual(live["wifi_report"](WIFI), WIFI.decode().rstrip())
@@ -898,6 +997,28 @@ class HardwareReports(unittest.TestCase):
                 fault(bad)
         with self.assertRaises(ValueError):
             fault(failure+trace,failure+trace.replace(b"4002",b"4003"))
+
+    def test_host_rails_are_read_only_and_bound_to_a_sample(self):
+        mode="host-rails"
+        sample=(b"supplies=cached gen=7 input=4 rail=2 page=000 verified_step=1"
+                b" s6g=1c11/878f8787/80/1860/1856 l15b=04ae/87878787/80/1800/1800"
+                b" l1e=04ad/80808080/80/896/896 l3e=04ad/80808080/80/1200/1200"
+                b" l5b=04b3/80808080/80/3104/3104 l3f=0000/00000000/00/0/0")
+        self.check_cache(mode,"/usr/sbin/sysctl -n kern.nxhost_rails",sample)
+        report=lambda x:live["hardware_report"](x,mode)
+        fail=sample.replace(b"2 page=000",b"-9 page=6aa").replace(b"step=1",b"step=0").replace(b"1856",b"1872")
+        for data in (fail,b"supplies=none",b"supplies=busy",sample.replace(b"1856",b"1864"),
+                     sample.replace(b"2 page=000",b"-7 page=6aa"),
+                     sample.replace(b"2 page=000",b"-8 page=5c3").replace(
+                         b"0000/00000000/00/0/0",b"04ad/80808080/80/896/896")):
+            self.assertEqual(report(data),data.decode())
+        for bad in (sample+b" extra",sample[:-3],sample.replace(b"gen=7",b"gen=2147483648"),
+                    sample.replace(b"step=1",b"step=0"),sample.replace(b"1856",b"1872"),
+                    sample.replace(b"1c11",b"1c12"),sample.replace(b"878f",b"87a7"),
+                    sample.replace(b"1800/1800",b"1800/1808"),sample.replace(b"1200/1200",b"1208/1208"),
+                    fail.replace(b"6aa",b"1cf"),sample.replace(b"3104/3104",b"99999/99999")):
+            with self.assertRaises(ValueError):
+                report(bad)
 
     def test_preclaim_usb_selectors_are_not_a_power_grant(self):
         valid=b"rails=preclaim st=2 page=000 l15b=04ae/80/80/1800/1800 s6g=1c11/80/80/1864/1864 applied=0"
@@ -1657,6 +1778,108 @@ class HardwareReports(unittest.TestCase):
         for row in bad:
             with self.subTest(row=row), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row, "adsp")
+
+
+class PreviousDesktop(unittest.TestCase):
+    first = b"seq=8 t=16 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=9/4 keys=17 host=0"
+    second = b"seq=9 t=18 off=0 swap=94/93 waits=80 gpu=78/77 cpu=10 fail=0 touch=11/6 keys=17 host=2"
+    last = b"seq=10 t=20 off=0 swap=98/98 waits=82 gpu=80/80 cpu=11 fail=0 touch=11/6 keys=20 host=5"
+
+    def parse(self, *rows):
+        return live["hardware_report"](b"\n".join(rows), "previous-desktop")
+
+    def test_numeric_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = b"\n".join((self.first, self.second, self.last)) + b"\n"
+            out = live["collect"](TARGET, hardware="previous-desktop")
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxprevdesk\n")
+            self.assertEqual(run.call_count, 1)
+        self.assertIn("slots=3 seq=8..10 seconds=16..20 missing=0 worker_seen=idle,running,enumerated", out)
+        self.assertIn("retired=98 waits=82 offers=80 gpu=80 cpu=11 gpu_failed=0 contacts=11 sent=6 keys=20", out)
+        self.assertIn("awake_intervals=2 input_intervals=2 input_without_retire=1", out)
+
+    def test_gaps_sleep_and_rollover(self):
+        self.assertIn("missing=1", self.parse(self.first, self.last))
+        for b in (self.last, self.second.replace(b"off=0", b"off=1"),
+                  self.second.replace(b"18", b"25"), self.second.replace(b"17", b"0")):
+            self.assertIn("awake_intervals=0 input_intervals=0", self.parse(self.first, b))
+        self.assertIn("awake_intervals=0", self.parse(self.first))
+        all_rows = [self.first.replace(b"seq=8 t=16", f"seq={i} t={2*i}".encode()) for i in range(65)]
+        self.assertIn("awake_intervals=63", self.parse(*all_rows[:64]))
+        with self.assertRaises(ValueError):
+            self.parse(*all_rows)
+
+    def test_rejects_corrupt_or_reused_slots(self):
+        for bad in (self.first, self.second.replace(b"seq=9", b"seq=72"), self.second.replace(b"t=18", b"t=15"),
+                    self.second.replace(b"t=18", b"t=018"), self.second.replace(b"host=2", b"host=7"),
+                    self.second.replace(b"keys=17", b"keys=4294967296"), self.second.replace(b"fail=0", b"fail=-1"),
+                    self.second + b"\x00PRIVATE", b"[panic] PRIVATE", self.second + b"\n\n", b"PRIVATE"*3000):
+            with self.assertRaisesRegex(ValueError, r"^Unexpected previous desktop counters\. Raw output withheld\.$"):
+                self.parse(self.first, bad)
+
+
+class EpssReports(unittest.TestCase):
+    # Same layout as nx729j_tsens_host.cpp. A feedback value can differ
+    # from every requested level, including after a change of voter.
+    header = b"gen=4 age_ms=230 epss=complete cpu_dc=403/312/315 alarm=0/0/0 writes=0"
+    d0 = b"d0=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=960000/960000"
+    d1 = b"d1=ok levels=4 top_khz=1152000 voters=4 req_khz=300000/1152000 lmh_khz=979200/979200"
+    d2 = b"d2=ok levels=4 top_khz=1152000 voters=1 req_khz=768000/768000 lmh_khz=998400/998400"
+    empty = b" levels=0 top_khz=0 voters=0 req_khz=0/0 lmh_khz=0/0"
+    full = b" ".join((header, d0, d1, d2))
+
+    def parse(self, data):
+        return live["hardware_report"](data, "epss")
+
+    def test_cached_only(self):
+        with patch("subprocess.run") as run:
+            run.return_value.stdout = self.full + b"\n"
+            report = live["collect"](TARGET, hardware="epss")
+            self.assertEqual(run.call_args.kwargs["input"], b"/usr/sbin/sysctl -n kern.nxepss\n")
+            self.assertEqual(run.call_count, 1)
+        self.assertEqual(report, self.parse(self.full))
+        self.assertIn("epss=complete gen=4 cached_ms=230 alarm_zones=0 writes=0", report)
+        self.assertIn("cpu=0-2 state=ok hottest=40.3C", report)
+        self.assertIn("cpu=3-6 state=ok hottest=31.2C", report)
+        self.assertIn("cpu=7 state=ok hottest=31.5C", report)
+        self.assertIn("voters=4 req_khz=300000/1152000 lmh_khz=979200/979200", report)
+
+    def test_partial_and_moving(self):
+        moving = b"d2=moving levels=40 top_khz=3187200 voters=1 req_khz=0/0 lmh_khz=0/2956800"
+        hdr = self.header.replace(b"complete", b"partial").replace(
+            b"403/312/315 alarm=0/0/0", b"-400/1500/0 alarm=ffff/ffff/1ff")
+        data = b" ".join((hdr, b"d0=off"+self.empty, b"d1=na"+self.empty, moving))
+        out = self.parse(data)
+        self.assertIn("alarm_zones=41", out)
+        self.assertIn("state=off hottest=-40.0C levels=0 top_khz=na", out)
+        self.assertIn("state=na hottest=150.0C", out)
+        self.assertIn("state=moving hottest=0.0C", out)
+        self.assertIn("req_khz=na/na lmh_khz=na/2956800", out)
+        for bad in [data.replace(b"partial", b"complete"), data.replace(b"moving", b"ok"),
+                    data.replace(moving, b"d2=na"+self.empty).replace(b"off", b"na"),
+                    data.replace(b"req_khz=0/0", b"req_khz=0/300000"),
+                    data.replace(b"d0=off levels=0", b"d0=off levels=1")]:
+            with self.assertRaises(ValueError):
+                self.parse(bad)
+
+    def test_corrupt_reports_do_not_echo(self):
+        for old, new in ((b"gen=4", b"gen=0"), (b"gen=4", b"gen=18446744073709551616"),
+                         (b"age_ms=230", b"age_ms=18446744073709551616"), (b"403", b"1501"),
+                         (b"403", b"-401"), (b"403", b"-0"), (b"complete", b"partial"),
+                         (b"0/0/0", b"0/0/200"), (b"0/0/0", b"00/0/0"), (b"writes=0", b"writes=1"),
+                         (b"d1=ok", b"d0=ok"), (b"d0=ok", b"d0=moving"), (b"levels=4", b"levels=41"),
+                         (b"levels=4", b"levels=1"), (b"top_khz=1152000", b"top_khz=4032000"),
+                         (b"voters=4", b"voters=3"), (b"voters=1", b"voters=2"),
+                         (b"300000/1152000", b"1152000/300000"), (b"300000/1152000", b"300000/1160000"),
+                         (b"768000/768000", b"768000/960000"), (b"300000/", b"299999/"),
+                         (b"960000/960000", b"4032000/0"), (b"979200/979200", b"300000/0"),
+                         (b"998400/998400", b"0/01"), (b"gen=4", b"gen=4 PRIVATE")):
+            self.assertIn(old, self.full)
+            with self.subTest(old=old, new=new), self.assertRaisesRegex(ValueError, "output withheld"):
+                self.parse(self.full.replace(old, new, 1))
+        for row in (b"", self.full + b"\n\n", self.full + b"\x00PRIVATE", self.full*3):
+            with self.assertRaisesRegex(ValueError, r"^Unexpected EPSS snapshot\. Raw output withheld\.$"):
+                self.parse(row)
 
 
 class Temperatures(unittest.TestCase):

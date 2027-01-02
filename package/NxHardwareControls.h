@@ -347,7 +347,8 @@ static int nx_connector_query SYSCTL_HANDLER_ARGS {
 static int nx_connector_snapshot SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1)
   if (req->newptr) return EPERM;
-  int (*snapshot)(char *, size_t) = arg2 == 23 ? nx_replug_text : arg2 == 22 ? nx_pc_text :
+  int (*snapshot)(char *, size_t) = arg2 == 24 ? nx_host_rails_text :
+                                     arg2 == 23 ? nx_replug_text : arg2 == 22 ? nx_pc_text :
                                      arg2 == 21 ? nx_park_text : arg2 == 20 ? nx_desk_text :
                                      arg2 == 19 ? nx_scan_text : arg2 == 18 ? nx_chart_text :
                                      arg2 == 17 ? nx_rbr_text : arg2 == 16 ? nx_aux_text :
@@ -386,24 +387,6 @@ static int nx_host_action SYSCTL_HANDLER_ARGS {
   const int rc=submit((unsigned)value);
   return rc<0 ? -rc : rc;
 }
-// Start the deferred DWC3 worker only after the desktop has settled. The
-// normal boot profile keeps usb=0, so the UFS/WCN path never touches DWC3.
-static int nx_usb_start_action SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  int value=0;
-  const int auth=unixnu_require_root(req);
-  if (auth) return auth;
-  if (req->newptr && req->newlen!=sizeof value) return EINVAL;
-  const int err=sysctl_handle_int(oidp,&value,0,req);
-  if (err || !req->newptr) return err;
-  if (value!=1) return EINVAL;
-  if (!sheng_usb_start) return ENOTSUP;
-  const int rc=sheng_usb_start();
-  return rc<0 ? -rc : rc;
-}
-static const char d_nx_usb_start[] BDE_DC = "NX729J deferred DWC3 start after desktop and fresh UCSI grant";
-SYSCTL_PROC(_kern, OID_AUTO, nxusb_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
-            nx_usb_start_action, "I", d_nx_usb_start);
 static int nx_host_rearm_action SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   int value=0;
@@ -496,6 +479,11 @@ static const char d_nx_native_start[] BDE_DC="NX729J physical USB2 hub and HID o
 static const char d_nx_native[] BDE_DC="NX729J cached host family requests without HID payloads";
 SYSCTL_PROC(_kern, OID_AUTO, nxnative_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             nx_native_action, "I", d_nx_native_start);
+// Both spellings use the same board worker. A boolean must never start a
+// second xHC owner or manufacture a Type-C/PHY grant from tablet defaults.
+static const char d_nx_usb_start[] BDE_DC="NX729J native USB2 host, audited UCSI generation required (same as nxnative_start)";
+SYSCTL_PROC(_kern, OID_AUTO, nxusb_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            nx_native_action, "I", d_nx_usb_start);
 static const char d_nx_native_outlets[] BDE_DC="NX729J native USB2 HID with explicit protected external port power";
 SYSCTL_PROC(_kern, OID_AUTO, nxnative_outlets, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 1,
             nx_native_outlet_action, "I", d_nx_native_outlets);
@@ -1019,6 +1007,9 @@ SYSCTL_PROC(_kern, OID_AUTO, nxss_cold, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKE
             nx_ss_cold_action, "I", d_nx_ss_cold);
 SYSCTL_PROC(_kern, OID_AUTO, nxss_cold_hid, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 5,
             nx_ss_cold_hid_action, "I", d_nx_ss_cold_hid);
+static const char d_nx_host_rails[] BDE_DC = "Last completed USB supply checks incl. VSET and VSET_VALID in mV";
+SYSCTL_PROC(_kern, OID_AUTO, nxhost_rails, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 24,
+            nx_connector_snapshot, "A", d_nx_host_rails);
 static const char d_nx_host_audit_start[] BDE_DC = "NX729J read-only USB2 host audit by fresh UCSI generation";
 static const char d_nx_host_audit[] BDE_DC = "NX729J cached USB2 host audit, no controller start";
 SYSCTL_PROC(_kern, OID_AUTO, nxhost_audit_start, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,

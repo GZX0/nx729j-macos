@@ -79,6 +79,34 @@ HARDWARE_QUERIES = {
     "ucsi-start": "/usr/sbin/sysctl -n kern.nxucsi_start",
     "io-plan": "/usr/sbin/sysctl -n kern.nxio_plan",
     "usb-rails": "/usr/sbin/sysctl -n kern.nxusbrails",
+    "host-rails": "/usr/sbin/sysctl -n kern.nxhost_rails",
+    "epss": "/usr/sbin/sysctl -n kern.nxepss",
+    "previous-desktop": "/usr/sbin/sysctl -n kern.nxprevdesk",
+    # The only device-tree records returned by this command are counts
+    # below our own provider. Bracket the registry walk with kernel counters.
+    "usb-hid": r"""/bin/sh -c '
+set -eu
+export LC_ALL=C PATH=/usr/bin:/bin:/usr/sbin:/sbin
+sample() {
+    sysctl -n kern.nxnative kern.nxhid_watch
+}
+sample
+tree=$(ioreg -p IOService -r -n nx729j-physical-usb2 -w 0)
+printf "%s\n" "$tree" | awk "
+    /<class NxNativeController,/ { controllers++ }
+    /<class NxNativePort,/ { ports++ }
+    /<class IOUSBHostDevice,/ { devices++ }
+    /<class IOUSBHostInterface,/ { interfaces++ }
+    /<class (IOUSBHostHIDDevice|AppleUSBHostHIDDevice|IOUSBHIDDriver|AppleUserUSBHostHIDDevice),/ { hid++ }
+    /[^[:space:]]/ { content=1 }
+    /<class / { objects++ }
+    END {
+        if (content && !objects) exit 1
+        print controllers+0, ports+0, devices+0, interfaces+0, hid+0
+    }"
+sleep 1
+sample
+'""",
     # Two read-only bookends around one PMIC cache and four registry
     # counts. The remote command never returns device names or serials.
     "usb-link": r"""/bin/sh -c '
@@ -1188,6 +1216,227 @@ def _cache_report(data):
     return "\n".join([summary, *rows])
 
 
+def _prev_desktop(data):
+    """Summarize validated slot positions without exposing the kernel log."""
+    message = "Unexpected previous desktop counters. Raw output withheld."
+    if not data or len(data) > 16384:
+        raise ValueError(message)
+    rows = data.removesuffix(b"\n").split(b"\n")
+    if not 1 <= len(rows) <= 64:
+        raise ValueError(message)
+
+    fmt = re.compile(
+        rb"seq=(\d{1,10}) t=(\d{1,10}) off=([01]) swap=(\d{1,10})/(\d{1,10}) waits=(\d{1,10}) "
+        rb"gpu=(\d{1,10})/(\d{1,10}) cpu=(\d{1,10}) fail=(\d{1,10}) "
+        rb"touch=(\d{1,10})/(\d{1,10}) keys=(\d{1,10}) host=([0-6])")
+    samples = []
+    for line in rows:
+        m = fmt.fullmatch(line)
+        if not m:
+            raise ValueError(message)
+        v = tuple(map(int, m.groups()))
+        if any(i > 0xffffffff or str(i).encode() != field for i, field in zip(v, m.groups())):
+            raise ValueError(message)
+        if samples and (v[0] <= samples[-1][0] or v[0]-samples[0][0] >= 64 or v[1] < samples[-1][1]):
+            raise ValueError(message)
+        samples.append(v)
+
+    first, last = samples[0], samples[-1]
+    host = ("idle", "queued", "running", "retryable", "stopped", "enumerated", "retained")
+    states = list(dict.fromkeys(host[s[-1]] for s in samples))
+    missing = last[0]-first[0]+1-len(samples)
+    # No interpolation across invalid slots, sleep or a counter rollover.
+    # Report inactivity only as an observation. A still picture is valid.
+    active = paused = intervals = 0
+    for a, b in zip(samples, samples[1:]):
+        if (b[0] != a[0]+1 or b[1] <= a[1] or b[1]-a[1] > 4 or a[2] or b[2] or
+                any(x > y for x, y in zip(a[3:-1], b[3:-1]))):
+            continue
+        intervals += 1
+        if b[11] > a[11] or b[12] > a[12]:
+            active += 1
+            paused += int(b[4] == a[4])
+    return (f"previous slots={len(samples)} seq={first[0]}..{last[0]} seconds={first[1]}..{last[1]} "
+            f"missing={missing} worker_seen={','.join(states)}\n"
+            f"last panel_off={last[2]} validated={last[3]} retired={last[4]} waits={last[5]} "
+            f"offers={last[6]} gpu={last[7]} cpu={last[8]} gpu_failed={last[9]} "
+            f"contacts={last[10]} sent={last[11]} keys={last[12]} worker={host[last[13]]}\n"
+            f"awake_intervals={intervals} input_intervals={active} input_without_retire={paused}")
+
+
+def _epss_report(data):
+    """Only the kernel's last EPSS request and LMh samples, never a speed test."""
+    message = "Unexpected EPSS snapshot. Raw output withheld."
+
+    def check(ok):
+        if not ok:
+            raise ValueError(message)
+
+    def rate(khz):
+        return 0 < khz <= 4000000 and (khz == 300000 or not khz % 19200)
+
+    def observed(khz):
+        return str(khz) if khz else "na"
+
+    check(data and len(data) < 512)
+    parts = data.removesuffix(b"\n").split(b" ")
+    check(len(parts) == 24)
+    header = re.fullmatch(
+        rb"gen=([1-9][0-9]{0,19}) age_ms=(0|[1-9][0-9]{0,19}) epss=(complete|partial) "
+        rb"cpu_dc=(-?[0-9]{1,4})/(-?[0-9]{1,4})/(-?[0-9]{1,4}) "
+        rb"alarm=([0-9a-f]{1,4})/([0-9a-f]{1,4})/([0-9a-f]{1,3}) writes=0", b" ".join(parts[:6]))
+    check(header and int(header[1]) < 1 << 64 and int(header[2]) < 1 << 64 and int(header[9], 16) < 512)
+    temps = [int(header[i]) for i in (4, 5, 6)]
+    check(all(-400 <= t <= 1500 and str(t).encode() == header[i+4] for i, t in enumerate(temps)))
+    alarms = [int(header[i], 16) for i in (7, 8, 9)]
+    check(all(format(mask, "x").encode() == header[i+7] for i, mask in enumerate(alarms)))
+    summary = [f"epss={header[3].decode()} gen={int(header[1])} cached_ms={int(header[2])} "
+               f"alarm_zones={sum(m.bit_count() for m in alarms)} writes=0"]
+    received = 0
+    for i, (group, cores) in enumerate((("0-2", 3), ("3-6", 4), ("7", 1))):
+        start = 6 + 6*i
+        row = re.fullmatch(
+            rb"d" + str(i).encode() + rb"=(ok|moving|off|na) levels=([0-9]{1,2}) top_khz=([0-9]{1,7}) "
+            rb"voters=([0-9]) req_khz=([0-9]{1,7})/([0-9]{1,7}) lmh_khz=([0-9]{1,7})/([0-9]{1,7})",
+            b" ".join(parts[start:start+6]))
+        check(row and all(n == b"0" or not n.startswith(b"0") for n in row.groups()[1:]))
+        status = row[1].decode()
+        levels, top, voters, low, high, a, b = map(int, row.groups()[1:])
+        received += status != "na"
+        if status in ("off", "na"):
+            check(not any((levels, top, voters, low, high, a, b)))
+        else:
+            check(2 <= levels <= 40 and rate(top) and voters in (1, cores) and
+                  all(r <= 4000000 and not r % 19200 for r in (a, b)))
+            if status == "moving":
+                check(not low and not high)
+            else:
+                check(rate(low) and rate(high) and low <= high <= top and (voters > 1 or low == high))
+        summary.append(f"cpu={group} state={status} hottest={temps[i]/10:.1f}C levels={levels} "
+                       f"top_khz={observed(top)} voters={voters} req_khz={observed(low)}/{observed(high)} "
+                       f"lmh_khz={observed(a)}/{observed(b)}")
+    check(received and (received == 3) == (header[3] == b"complete"))
+    return "\n".join(summary)
+
+
+_NATIVE_FIELDS = ("native gen phase err port claims devices active pipes pending requests completed "
+                  "aborted denied route_err route speed unsupported setup ports addressed isolated "
+                  "selected input lost controls bitmap blocked stale keys mouse").split()
+_WATCH_FIELDS = ("watch root input mode port pair rounds stop reason inputs kbd_reports mouse_reports").split()
+_WATCH_CAUSE = ("ok", "cancel", "expired", "link", "event", "supply", "change", "pair", "clock",
+                "idle", "host", "thermal", "sensor")
+_NATIVE_PHASE = ("idle", "reserved", "root", "family", "classes", "power", "controller", "port",
+                 "reset", "serving", "retired")
+_NATIVE_ERROR = {
+    1: "root-not-established", 2: "attach-worker", 3: "usb-family-abi", 4: "class-prepare",
+    5: "class-register", 6: "platform", 7: "provider", 8: "provider-start", 9: "provider-power",
+    10: "controller-properties", 11: "controller-attach", 12: "completion-worker",
+    13: "controller-start", 14: "controller-power", 15: "root-port-power", 16: "root-port-reset",
+    21: "root-released", 22: "completion-gate", 23: "root-port-gone", 24: "retire", 25: "object-count",
+}
+
+
+def _usb_hid(data):
+    """Correlate kernel transfers with the OS subtree. Never infer what was typed."""
+    error = "Inconsistent USB HID counters. Raw output withheld."
+
+    def check(ok):
+        if not ok:
+            raise ValueError(error)
+
+    def number(v):
+        check(re.fullmatch(rb"0|[1-9][0-9]{0,9}", v) and int(v) <= 0xffffffff)
+        return int(v)
+
+    def row(text, fields, states):
+        parts = text.split(b" ")
+        check(len(parts) == len(fields))
+        values = {}
+        for name, part in zip(fields, parts):
+            k, sep, v = part.partition(b"=")
+            check(k == name.encode() and sep)
+            if name == fields[0]:
+                check(v in states)
+                values[name] = v.decode("ascii")
+            elif name in ("route", "setup"):
+                check(len(v) == (8 if name == "route" else 4) and re.fullmatch(rb"[0-9a-f]+", v))
+                # Never echo a routing word or a control transfer.
+                values[name] = int(v, 16)
+            else:
+                values[name] = number(v)
+        return values
+
+    def snapshot(head, tail):
+        n = row(head, _NATIVE_FIELDS, (b"idle", b"running", b"closed", b"failed"))
+        check(n["phase"] < len(_NATIVE_PHASE) and n["port"] <= 1 and n["pending"] <= 32 and
+              n["claims"] >= n["devices"] >= n["active"] and n["active"] <= 5 and
+              n["requests"] == n["completed"] + n["pending"] and
+              n["ports"] <= 30 and n["selected"] <= n["addressed"] and n["input"] <= 8)
+        if n["native"] == "idle":
+            check(not any(n[k] for k in _NATIVE_FIELDS[1:]))
+        else:
+            check(n["gen"] >= 2 and n["phase"] and (n["native"] == "failed") == bool(n["err"]))
+        if tail == b"watch=off":
+            return n, dict(watch="off", root=0, input=0, mode=0, rounds=0, inputs=0, stop=0, reason=0)
+        w = row(tail, _WATCH_FIELDS, (b"armed", b"live", b"port", b"input", b"closed", b"lost", b"expired"))
+        check(w["root"] >= 2 and w["input"] and 1 <= w["mode"] <= 8 and
+              w["port"] == w["root"] + w["rounds"] and w["pair"] == w["input"] + w["rounds"] and
+              w["stop"] <= 1 and w["reason"] < len(_WATCH_CAUSE) and w["inputs"] <= 8)
+        if w["watch"] == "armed":
+            check(not any(w[key] for key in ("rounds", "inputs", "kbd_reports", "mouse_reports")))
+        return n, w
+
+    check(data and len(data) <= 2200)
+    rows = data.removesuffix(b"\n").split(b"\n")
+    check(len(rows) == 5)
+    first, before = snapshot(rows[0], rows[1])
+    last, after = snapshot(rows[3], rows[4])
+    values = [number(v) for v in rows[2].split(b" ")]
+    check(len(values) == 5 and max(values) <= 65535)
+    controllers, ports, devices, interfaces, hid = values
+    check(first["gen"] == last["gen"] and
+          all(before[k] == after[k] for k in ("root", "input", "mode")) and
+          before["rounds"] <= after["rounds"] and
+          all(first[k] <= last[k] for k in ("requests", "completed", "devices", "addressed", "isolated",
+                                             "selected", "lost", "keys", "mouse")))
+    live = ("live", "port", "input")
+    paired = all(n["native"] == "running" and n["phase"] == 9 and n["gen"] == w["root"] and
+                 w["watch"] in live and w["mode"] in (1, 3, 4, 7) and not (w["stop"] or w["reason"])
+                 for n, w in ((first, before), (last, after)))
+    stable = (paired and before["rounds"] >= 2 and
+              all(first[k] == last[k] for k in ("devices", "active", "addressed", "selected", "input", "lost"))
+              and first["input"] == before["inputs"] == after["inputs"])
+    matched = (stable and controllers == ports == last["port"] == 1 and 2 <= devices == last["active"] <= 5
+               and interfaces >= 2 and hid > 0 and last["selected"] > 0 and last["input"] > 0)
+    if last["err"]:
+        status = _NATIVE_ERROR.get(last["err"], "controller-error")
+    elif last["native"] != "running":
+        status = last["native"]
+    elif not paired:
+        status = "awaiting-live-session"
+    elif not stable:
+        status = "changing"
+    elif not last["input"]:
+        status = "no-input-interface"
+    elif not matched:
+        status = "check-hid-binding"
+    else:
+        status = "hid-bound"
+    keys = last["keys"] - first["keys"] if matched else "na"
+    mouse = last["mouse"] - first["mouse"] if matched else "na"
+    return "\n".join((
+        f"native={last['native']} gen={last['gen']} phase={_NATIVE_PHASE[last['phase']]} "
+        f"err={last['err']} result={status}",
+        f"watch={after['watch']} mode={after['mode']} rounds={after['rounds']} stop={after['stop']} "
+        f"reason={_WATCH_CAUSE[after['reason']]}",
+        f"registry controllers={controllers} ports={ports} devices={devices} interfaces={interfaces} hid={hid}",
+        f"usb active={last['active']} input={last['input']} isolated={last['isolated']} "
+        f"blocked={last['blocked']} lost={last['lost']} route_errors={last['route_err']} "
+        f"pending={last['pending']} rejected={last['denied']} unsupported={last['unsupported']}",
+        f"reports keyboard={last['keys']} mouse={last['mouse']} keyboard_delta={keys} mouse_delta={mouse}",
+    ))
+
+
 def _usb_contact_agrees(fields, status):
     """Mirror nx_qmp::Contact::matches for a cached connection, not a grant."""
     raw = [fields.get(key, b"") for key in (b"misc", b"sm", b"sink", b"src")]
@@ -1352,6 +1601,70 @@ def _usb_link(data):
     return "\n".join(result)
 
 
+def _host_rails(data):
+    """Last completed host audit. No sampling, enabling or admission decision."""
+    error = "Invalid cached USB supply report. Raw output withheld."
+    if re.fullmatch(rb"supplies=(none|busy)\n?", data):
+        return data.removesuffix(b"\n").decode("ascii")
+    tags = (b"s6g", b"l15b", b"l1e", b"l3e", b"l5b", b"l3f")
+    pages = (0x6aa, 0x1cf, 0x4c1, 0x4c3, 0x1c5, 0x5c3)
+    unit = rb"=([0-9a-f]{4})/([0-9a-f]{8})/([0-9a-f]{2})/(0|[1-9][0-9]{0,4})/(0|[1-9][0-9]{0,4})"
+    m = re.fullmatch(rb"supplies=cached gen=([1-9][0-9]{0,9}) input=([1-9][0-9]{0,9})"
+                     rb" rail=(2|-[1-9]) page=([0-9a-f]{3}) verified_step=([01])" +
+                     b"".join(b" " + tag + unit for tag in tags) + rb"\n?", data)
+    if not m or max(int(m[1]), int(m[2])) >= 1 << 31:
+        raise ValueError(error)
+    state, page, verified = int(m[3]), int(m[4], 16), int(m[5])
+    if page not in (0, *pages) or (not page) != (state in (2, -1)):
+        raise ValueError(error)
+    rows = []
+    for j in range(6, 36, 5):
+        kind, flags, enabled = (int(m[k], 16) for k in range(j, j+3))
+        req, valid = int(m[j+3]), int(m[j+4])
+        if max(req, valid) > 65535:
+            raise ValueError(error)
+        rows.append((kind, flags, enabled, req, valid))
+    full = state in (2, -8, -9) or any(v[3] or v[4] for v in rows)
+    if not full and verified:
+        raise ValueError(error)
+    if full:
+        failure = None
+        for i, (kind, flags, enabled, req, valid) in enumerate(rows):
+            if i == 5 and not any(rows[i]):
+                if page == pages[i]:
+                    raise ValueError(error)
+                continue
+            code = kind & 255
+            if i == 4:
+                kind_ok = kind >> 8 == 4 and (99 <= code <= 102 or 122 <= code <= 125 or
+                                               144 <= code <= 147 or code == 179)
+            else:
+                kind_ok = kind == (0x1c11, 0x04ae, 0x04ad, 0x04ad, 0, 0x04ad)[i]
+            status = flags.to_bytes(4, "little")
+            buck = i == 0 and set(status) <= {0x87, 0x8f}
+            if (not kind_ok or enabled != 0x80 or any(x & 0xe0 != 0x80 for x in status)
+                    or (not buck and len(set(status)) != 1)):
+                raise ValueError(error)
+            step = buck and req == 1860 and valid in (1856, 1864)
+            if i == 0 and verified != int(step):
+                raise ValueError(error)
+            in_range = not (valid & 7) and (1800 <= valid <= 2000, valid == 1800,
+                       880 <= valid <= 912, valid == 1200, valid == 3104, 880 <= valid <= 912)[i]
+            if failure is None:
+                if req != valid and not step:
+                    failure = (-9, pages[i])
+                elif not in_range:
+                    failure = (-8, pages[i])
+        # A previous handoff step changed, or DP specifically requires 912 mV.
+        if state == -7 and page == pages[0] and failure is None:
+            pass
+        elif state == -8 and page == pages[5] and failure is None and rows[5][4] != 912:
+            pass
+        elif (failure or (2, 0)) != (state, page):
+            raise ValueError(error)
+    return data.removesuffix(b"\n").decode("ascii")
+
+
 def _usb_rails(data):
     """Cached regulator selectors only. No claim about present voltage or ownership."""
     error = "Invalid pre-claim USB rail snapshot. Raw output withheld."
@@ -1514,10 +1827,18 @@ def hardware_report(data, mode):
         return _cache_report(data)
     if mode == "io-plan":
         return _io_preview(data)
+    if mode == "host-rails":
+        return _host_rails(data)
     if mode == "usb-rails":
         return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "previous-desktop":
+        return _prev_desktop(data)
+    if mode == "epss":
+        return _epss_report(data)
+    if mode == "usb-hid":
+        return _usb_hid(data)
     if mode == "adsp-load":
         return _load_report(data)
     if mode == "ipcc":

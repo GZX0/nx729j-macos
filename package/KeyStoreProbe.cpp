@@ -84,19 +84,13 @@ int native_aks_per_user_not_found(void) {
     }
     return cached;
 }
-// On macOS, aks_lock_device (sel 8/32) can latch a soft screen-lock flag so
-// loginwindow's null-passcode check on wake presents the Lock Screen login UI.
-// NX729J has no physical lid and uses automatic login. Leaving this enabled
-// by default locks the console during the first login before the GOP display
-// is published, which also keeps the panel backlight gate closed. Manual
-// Lock Screen requests still go through loginwindow and continue to require
-// authentication. An explicit aks-screen-lock=1 remains available for an
-// image that wants the soft wake-lock behavior.
+// On macOS, aks_lock_device (sel 8/32) latches a soft screen-lock flag so loginwindow's null-passcode check on wake
+// presents the Lock Screen login UI instead of dropping straight to the desktop; aks-screen-lock=0 disables it.
 int native_aks_soft_screen_lock(void) {
     static int cached = -2;
     if (cached == -2) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        int mode = 0;
+        int mode = 1;
 #else
         int mode = 0;
 #endif

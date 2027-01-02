@@ -91,7 +91,9 @@ class Manifest(unittest.TestCase):
                        "nxscreen_hid_check", "nxscreen_hid_start", "_nx_screen_hid_input",
                        "_nx_screen_check_submit", "_nx_screen_hid_submit",
                        "nxscreen_audit_start", "_nx_screen_audit_input", "_nx_screen_audit_submit",
-                       "nxhost_audit_start", "nxhost_audit", "_nx_host_audit_submit", "_nx_host_audit_input", "_nx_host_audit_text",
+                       "nxhost_audit_start", "nxhost_audit", "nxhost_rails", "_nx_host_rails_text",
+                       "nxprevdesk", "nxusb_start", "_nx_desk_prev_text",
+                       "_nx_host_audit_submit", "_nx_host_audit_input", "_nx_host_audit_text",
                        "nxpan_cause", "_nx_pan_cause_text", "nxpd_contract", "_nx_pd_contract_text",
                        "nxwcn_ready", "_nx_wifi_adsp_ready"):
             self.assertIn("b'" + symbol + "\\0'", stage)

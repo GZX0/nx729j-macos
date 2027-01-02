@@ -277,6 +277,7 @@ static int (*nx_ss_cold_submit)(unsigned);
 static int (*nx_ss_cold_hid_submit)(unsigned);
 static int (*nx_dpair_check_submit)(unsigned);
 static int (*nx_host_audit_text)(char *, size_t);
+static int (*nx_host_rails_text)(char *, size_t);
 static unsigned auditCalls, auditReads, auditGen;
 static int submitAudit(unsigned gen) {
     assert(!uid && gen>=2);
@@ -338,6 +339,12 @@ static int run(struct registration reg, struct sysctl_req *req) {
 static void checkHostAudit(void) {
     int value=3;
     struct sysctl_req read={0}, write={&value,sizeof value,0};
+    assert(nxhost_rails.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
+    assert(run(nxhost_rails,&read)==ENOTSUP && run(nxhost_rails,&write)==EPERM);
+    nx_host_rails_text=auditText;
+    assert(!run(nxhost_rails,&read) && !strcmp(output,"audit=idle") && auditReads==1);
+    assert(run(nxhost_rails,&write)==EPERM && auditReads==1);
+    nx_host_rails_text=NULL; auditReads=0;
     assert(nxhost_audit.flags==(CTLTYPE_STRING|CTLFLAG_RD|CTLFLAG_LOCKED));
     assert(nxhost_audit_start.flags==(CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED));
     assert(!run(nxhost_audit_start,&read) && run(nxhost_audit,&read)==ENOTSUP);
@@ -516,6 +523,10 @@ int main(void) {
     uid=0;write.newlen=3;assert(run(nxnative_start,&write)==EINVAL);
     write.newlen=sizeof value;write.copy_error=EFAULT;assert(run(nxnative_start,&write)==EFAULT);
     write.copy_error=0;assert(run(nxnative_start,&write)==EBUSY && trial==3);
+    trial=0; value=1;
+    assert(!run(nxusb_start,&read) && run(nxusb_start,&write)==EINVAL && trial==0);
+    value=3; uid=501; assert(run(nxusb_start,&write)==EPERM && trial==0);
+    uid=0; assert(run(nxusb_start,&write)==EBUSY && trial==3);
     trial=0;
     assert(!run(nxnative_outlets,&read) && run(nxnative_outlets,&write)==ENOTSUP && !trial);
     nx_native_outlet_submit=try_one;

@@ -227,6 +227,50 @@ void limits() {
         else f.reject(Report::Type, ppid[4], 50);
     }
 }
+void nonIntegral() {
+    // All selectors are simulations, including the two nearest 8 mV steps.
+    Fixture f;
+    f.set(0,1860,1856);
+    auto r=f.run();
+    assert(r.ready() && r.verifiedStep && r.rail[0].requested==1860 && r.rail[0].applied==1856);
+    f.regs[0][8]=0x80;
+    f.reject(Report::Mismatch,ppid[0],120);
+    f.regs[0][8]=0x8f;
+    for (unsigned v=1792; v<=2008; ++v) {
+        f.set(0,1860,v);
+        r=f.run();
+        assert(r.ready()==(v==1856 || v==1864) && r.verifiedStep==r.ready());
+        assert(r.rail[4].requested==3104 && r.rail[4].applied==3104);
+    }
+    f.set(0,1860,1864);
+    f.set(1,1800,1808);
+    f.reject(Report::Mismatch,ppid[1],120);
+    f.set(1,1800,1800);
+    const auto packed=[&](unsigned fault,unsigned code) {
+        f.calls=0;
+        return nx_usb::hostrails::inspect<true>(f.arb,[&](int id,uint8_t reg,unsigned width,uint32_t *v) {
+            unsigned i=0;
+            while (i<5 && f.apid[i]!=id) ++i;
+            assert(i<5);
+            *v=0;
+            const auto n=f.calls++;
+            if (n>=67 && n<71) assert(i==0 && width==1 && reg==0x40+n-67);
+            for (unsigned k=0;k<width;++k) *v|=uint32_t(f.regs[i][reg+k])<<(8*k);
+            if (fault==n) { *v^=1; return int(code); }
+            return 0;
+        });
+    };
+    assert(packed(74,0).ready() && f.calls==74);
+    for (unsigned n=67;n<71;++n) for (unsigned code=0;code<3;++code) {
+        r=packed(n,code);
+        assert(!r.ready() && r.page==ppid[0] && f.calls==n+1 && !r.rail[0].requested);
+        assert(r.state==(code==1 ? Report::TimedOut : code==2 ? Report::ReadError : Report::Unstable));
+    }
+    f.set(0,1864,1860);
+    f.reject(Report::Mismatch,ppid[0],120);
+    f.set(0,1900,1904);
+    f.reject(Report::Mismatch,ppid[0],120);
+}
 void comboRails() {
     using namespace nx_usb::hostrails;
     static_assert(pages[L3F]==0x5c3 && ComboCount==6 && Count==5);
@@ -277,4 +321,4 @@ void comboRails() {
 }
 } // namespace
 
-int main() { routing(); integrity(); grouped(); limits(); comboRails(); }
+int main() { routing(); integrity(); grouped(); limits(); nonIntegral(); comboRails(); }

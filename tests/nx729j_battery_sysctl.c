@@ -81,6 +81,7 @@ static int (*nx_glink_start)(int);
 static int (*nx_ucsi_start)(int);
 static int (*nx_battery_publish)(int);
 static int (*nx_battery_prev_text)(char *, size_t);
+static int (*nx_desk_prev_text)(char *, size_t);
 #define SYSCTL_HANDLER_ARGS (void *oidp, void *arg1, int arg2, struct sysctl_req *req)
 #define SYSCTL_OUT capture
 #define BDE_DC
@@ -362,6 +363,17 @@ static void test_previous(void) {
     assert(!strcmp(nxprevbat.format, "A"));
     nx_battery_request = NULL;
     struct sysctl_req read = {0};
+    assert(run(&nxprevbat, &read) == ENOTSUP);
+    assert(nxprevdesk.flags == (CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED));
+    assert(!strcmp(nxprevdesk.format, "A"));
+    assert(run(&nxprevdesk, &read) == ENOTSUP);
+    nx_desk_prev_text = previous_text;
+    assert(run(&nxprevdesk, &(struct sysctl_req){.newptr = "1", .newlen = 2}) == EPERM);
+    prev = (struct previous){.length = 30};
+    assert(!run(&nxprevdesk, &read) && prev.outputs == 1 && prev.frees == 1);
+    prev = (struct previous){0};
+    assert(run(&nxprevdesk, &read) == ENOENT && prev.reads == 1 && prev.frees == 1);
+    prev = (struct previous){0};
     assert(run(&nxprevbat, &read) == ENOTSUP);
     nx_battery_prev_text = previous_text;
     struct sysctl_req write = {.newptr = "1", .newlen = 2};

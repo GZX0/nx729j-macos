@@ -1092,9 +1092,9 @@ extern int nx_dpair_check_submit(unsigned) __attribute__((weak_import));
 extern int nx_dpair_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_audit_submit(unsigned) __attribute__((weak_import));
 extern int nx_host_audit_text(char *, size_t) __attribute__((weak_import));
+extern int nx_host_rails_text(char *, size_t) __attribute__((weak_import));
 extern int nx_usb_input_submit(void) __attribute__((weak_import));
 extern int nx_usb_input_text(char *, size_t) __attribute__((weak_import));
-extern int sheng_usb_start(void) __attribute__((weak_import));
 extern int nx_power_sensor_submit(unsigned) __attribute__((weak_import));
 extern int nx_power_sensor_text(char *, size_t) __attribute__((weak_import));
 extern int nx_domain_submit(unsigned) __attribute__((weak_import));
@@ -1151,6 +1151,7 @@ extern int nx_glink_start(int) __attribute__((weak_import));
 extern int nx_ucsi_start(int) __attribute__((weak_import));
 extern int nx_battery_publish(int) __attribute__((weak_import));
 extern int nx_battery_prev_text(char *, size_t) __attribute__((weak_import));
+extern int nx_desk_prev_text(char *, size_t) __attribute__((weak_import));
 static int nx_battery_start SYSCTL_HANDLER_ARGS {
 #pragma unused(arg1, arg2)
   if (!nx_battery_request) return ENOTSUP;
@@ -1279,14 +1280,13 @@ SYSCTL_PROC(_kern, OID_AUTO, nxbat_publish, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_L
             nx_battery_source, "I", d_nx_bat_publish);
 
 // Never export an unfiltered log or allocate a large buffer on the kernel stack.
-static int nx_battery_prev SYSCTL_HANDLER_ARGS {
-#pragma unused(oidp, arg1, arg2)
-  if (!nx_battery_prev_text) return ENOTSUP;
+static int nx_prev_export(struct sysctl_req *req, int (*read_rows)(char *,size_t)) {
+  if (!read_rows) return ENOTSUP;
   if (req->newptr) return EPERM;
   const size_t cap = 16384;
   char *text = IOMallocData(cap);
   if (!text) return ENOMEM;
-  const int n = nx_battery_prev_text(text, cap);
+  const int n = read_rows(text, cap);
   int result = ENOENT;
   if (n < 0 || (size_t)n >= cap) result = EOVERFLOW;
   else if (n) {
@@ -1296,6 +1296,17 @@ static int nx_battery_prev SYSCTL_HANDLER_ARGS {
   IOFreeData(text, cap);
   return result;
 }
+static int nx_battery_prev SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return nx_prev_export(req, nx_battery_prev_text);
+}
+static int nx_desk_prev SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  return nx_prev_export(req, nx_desk_prev_text);
+}
+static const char d_nx_prev_desk[] BDE_DC = "Previous NX729J display, input and USB worker counters only";
+SYSCTL_PROC(_kern, OID_AUTO, nxprevdesk, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            nx_desk_prev, "A", d_nx_prev_desk);
 static const char d_nx_prev_bat[] BDE_DC = "Previous NX729J battery test, numeric records only";
 SYSCTL_PROC(_kern, OID_AUTO, nxprevbat, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             nx_battery_prev, "A", d_nx_prev_bat);
