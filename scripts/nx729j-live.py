@@ -152,6 +152,17 @@ snapshot
     "bt-runtime": BT_RUNTIME_QUERY,
     "bt": "/usr/sbin/sysctl -n kern.nxbt",
     "fan": "/usr/sbin/sysctl -n kern.nxfan",
+    # Stable QRTR service lists around the PDR and SSC caches. None of
+    # these reads starts ADSP, opens a listener or issues a lookup.
+    "sensor-link": r"""set -eu
+export LC_ALL=C
+services() {
+    qrtr=$(/usr/sbin/sysctl -n kern.unixnu_als_diag)
+    printf '%s\n' "$qrtr"
+}
+services
+/usr/sbin/sysctl -n kern.nxdomains kern.nxsensors
+services""",
     "sensor-routes": "/usr/sbin/sysctl -n kern.nxrpc",
     "sensors": "/usr/sbin/sysctl -n kern.nxsensors",
     "sample": "/usr/sbin/sysctl -n kern.nxsample",
@@ -1908,6 +1919,79 @@ def _load_report(data):
     return data.removesuffix(b"\n").decode("ascii")
 
 
+def _sensor_link(data):
+    """Distinguish domain state from advertised services and the gated SSC client."""
+    error = "Inconsistent ADSP service snapshot. Raw output withheld."
+    lines = data.removesuffix(b"\n").split(b"\n")
+    if len(data) > 1400 or len(lines) not in (4, 6):
+        raise ValueError(error)
+    count = (len(lines) - 2) // 2
+    first, second = lines[:count], lines[-count:]
+    # BootDiagExport copies a 95-byte service list without an atomic
+    # router lock. Do not infer absence from truncation or changed links.
+    def router(rows):
+        match = re.fullmatch(
+            rb"qrtr: st=(-1|[0-3]) rx=([0-9]+) data=([0-9]+) bad=([0-9]+) tx=([0-9]+) ref=([0-9]+)"
+            rb" req=([0-9]+) ans=([0-9]+) node=(-1|[0-9]+) svc=([0-9]+) up=([0-9]+) dn=([0-9]+)"
+            rb" unrt=([0-9]+) last=[0-9a-f]{1,8}", rows[0])
+        if not match or any(len(v) > 10 or int(v) > 2147483647 for v in match.groups()):
+            raise ValueError(error)
+        nums = tuple(map(int, match.groups()))
+        state, rx, received, bad, tx, refused, requests, answers, node, n, up, down, _ = nums
+        if n > 32 or bool(n) != (len(rows) == 2) or (state == 3 and node <= 0):
+            raise ValueError(error)
+        items = []
+        complete = n < 32
+        if n:
+            line = rows[1]
+            raw = line.removeprefix(b"qrtr-svc: ")
+            if raw == line or len(raw) > 95 or not re.fullmatch(rb"[0-9a-f: ]+", raw):
+                raise ValueError(error)
+            tokens = raw.split(b" ")
+            if len(tokens) > n:
+                raise ValueError(error)
+            complete = complete and len(raw) < 95 and len(tokens) == n
+            for i, token in enumerate(tokens):
+                if not re.fullmatch(rb"[0-9a-f]{1,8}:[0-9a-f]{1,8}", token):
+                    if len(raw) == 95 and i == len(tokens)-1:
+                        break
+                    raise ValueError(error)
+                items.append(tuple(int(v, 16) for v in token.split(b":")))
+        key = state, node, n, up, down, tuple(items), complete
+        return key, (rx, received, bad, tx, refused, requests, answers, nums[-1])
+    left, counters = router(first)
+    right, later = router(second)
+    if left != right or first[1:] != second[1:] or any(b < a for a, b in zip(counters, later)):
+        raise ValueError(error)
+    state, _, n, _, _, items, complete = left
+    slot = rb"(idle|pending|waiting|up|down|early-down|uninitialized|failed|expired)"
+    d = re.fullmatch(rb"pdr=1 sensor=" + slot + rb" audio=" + slot +
+                     rb" error=([0-5])/([0-5]) closed=([01])/([01]) window_ms=([0-9]{1,4})", lines[count])
+    if not d or int(d[7]) > 5000:
+        raise ValueError(error)
+    for k in (1, 2):
+        if ((d[k] == b"failed") != bool(int(d[k+2])) or
+                (d[k] != b"failed" and bool(int(d[k+4])) !=
+                 (d[k] in (b"up", b"down", b"early-down", b"uninitialized", b"expired")))):
+            raise ValueError(error)
+    sensor = _sensor_report(lines[count+1]).split()[0]
+    versions = [inst & 255 for service, inst in items if service == 400]
+    # No remote port, client collision or ownership information is
+    # exported. Even one entry with version 1 is only an advertisement.
+    if state != 3:
+        ad = "offline"
+    elif not complete:
+        ad = "incomplete"
+    elif not versions:
+        ad = "not-listed"
+    elif len(versions) != 1:
+        ad = "ambiguous"
+    else:
+        ad = "advertised-v1" if versions == [1] else "other-version"
+    return (f"qrtr={state} services={n} ssc400={ad} "
+            f"sensor_pd={d[1].decode()} audio_pd={d[2].decode()} {sensor}")
+
+
 def hardware_report(data, mode):
     """Validate the requested observation before showing any output."""
     if mode == "snapshot":
@@ -1920,6 +2004,8 @@ def hardware_report(data, mode):
         return _usb_rails(data)
     if mode == "usb-link":
         return _usb_link(data)
+    if mode == "sensor-link":
+        return _sensor_link(data)
     if mode == "previous-desktop":
         return _prev_desktop(data)
     if mode == "desktop":

@@ -44,6 +44,9 @@ read_status() {
         trial) wire=$(sysctl -n kern.nxsample) || stop "No sample interface." ;;
         *) exit 2 ;;
     esac
+    if [ "$1" = metadata ] && [ "$wire" = 'sensors=offline sent=0 err=0 window_ms=0' ]; then
+        stop "SSC client offline. Check the ADSP link and QRTR service 400 separately from sensor_pd. No retry."
+    fi
     checked=$(printf '%s\n' "$wire" | awk -v action="$1" '
     function field(i,key,   v) {
         v=$i

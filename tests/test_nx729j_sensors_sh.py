@@ -60,6 +60,9 @@ class ManualSensors(unittest.TestCase):
         self.assertNotIn("unexpected", p.stderr)
         self.assertNotIn("exhausted", p.stderr)
         self.assertNotIn("private", p.stderr+p.stdout)
+        if rows and rows[0] == "sensors=offline sent=0 err=0 window_ms=0":
+            self.assertIn("SSC client offline", p.stderr)
+            self.assertIn("QRTR service 400", p.stderr)
         self.assertEqual([l for l in p.stderr.splitlines() if l.startswith("kern.")],
                          ["kern.nxsensors_query=1" if n==0 else f"kern.nxsample_query={n}" for n in issued], p.stderr)
         return p.stdout.splitlines()

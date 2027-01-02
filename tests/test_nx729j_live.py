@@ -1620,6 +1620,46 @@ class HardwareReports(unittest.TestCase):
             with self.subTest(old=old), self.assertRaisesRegex(ValueError, "Raw output withheld"):
                 live["hardware_report"](row.replace(old,new), "bt")
 
+    def test_sensor_link_separates_domain_and_qrtr_advertisement(self):
+        # d0eb069, after the domain listeners closed. No service 0x190.
+        status = (b"qrtr: st=3 rx=22 data=10 bad=0 tx=11 ref=0 req=7 ans=7 "
+                  b"node=5 svc=11 up=1 dn=0 unrt=0 last=740f")
+        entries = b"301:1 42:4a01 2b:1402 f:2001 f:2101 f:2201 f:2301 33:501 33:901 33:c01 18:101"
+        board = b"pdr=1 sensor=expired audio=expired error=0/0 closed=1/1 window_ms=0"
+        meta = b"sensors=offline sent=0 err=0 window_ms=0"
+        def snapshot(items=entries, header=status, domain=board, client=meta):
+            group = header + (b"\nqrtr-svc: " + items if items else b"")
+            return b"\n".join((group, domain, client, group))
+        report = lambda data: live["hardware_report"](data, "sensor-link")
+        query = live["HARDWARE_QUERIES"]["sensor-link"]
+        self.assertNotIn("-w", query)
+        self.assertNotIn("_query", query)
+        self.check_cache("sensor-link", query, snapshot(), "qrtr=3 services=11 ssc400=not-listed "
+                         "sensor_pd=expired audio_pd=expired sensors=offline")
+        up = board.replace(b"expired", b"up")
+        self.assertIn("ssc400=not-listed sensor_pd=up audio_pd=up", report(snapshot(domain=up)))
+        idle = b"sensors=idle sent=0 err=0 window_ms=4120"
+        ssc = entries.replace(b"301:1", b"190:201")
+        self.assertIn("ssc400=advertised-v1", report(snapshot(ssc, client=idle)))
+        self.assertIn("ssc400=other-version", report(snapshot(ssc.replace(b"190:201", b"190:2"))))
+        self.assertIn("ssc400=ambiguous", report(snapshot(ssc.replace(b"18:101", b"190:1"))))
+        self.assertIn("ssc400=incomplete", report(snapshot(header=status.replace(b"svc=11", b"svc=12"))))
+        clipped = (entries + b" 12345678:12345678")[:95]
+        self.assertEqual(len(clipped), 95)
+        self.assertIn("ssc400=incomplete", report(snapshot(clipped, status.replace(b"svc=11", b"svc=12"))))
+        off = status.replace(b"st=3", b"st=1").replace(b"svc=11", b"svc=0").replace(b"node=5", b"node=-1")
+        self.assertIn("ssc400=offline", report(snapshot(b"", off)))
+        self.assertIn("ssc400=not-listed", report(snapshot().replace(b"rx=22", b"rx=21", 1)))
+        for bad in (snapshot().replace(entries, ssc, 1), snapshot().replace(b"rx=22", b"rx=23", 1),
+                    snapshot().replace(b"dn=0", b"dn=1", 1), snapshot().replace(b"node=5", b"node=4", 1),
+                    snapshot(entries + b" private"), snapshot(entries.replace(b"f:2001", b"f:")),
+                    snapshot(header=status.replace(b"svc=11", b"svc=10")),
+                    snapshot(domain=up.replace(b"closed=1", b"closed=0")),
+                    snapshot(client=meta.replace(b"sent=0", b"sent=1")), snapshot()+b"\nprivate",
+                    snapshot().replace(b"st=3", b"st=4"), snapshot()[:15]):
+            with self.assertRaisesRegex(ValueError, "Raw output withheld"):
+                report(bad)
+
     def test_sensor_inherited_routes(self):
         row = (b"rpc=early passes=4 active=0007 inactive=0038 bypass=01c0 fault=0e00 multiple=7000 "
                b"staged=0001 wide=0040 peer=0008 same_cb=01 partial=1 applied=0")
