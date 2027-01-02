@@ -143,14 +143,15 @@ bool qmpInit(const nx_qmp::Grant &grant) {
     replace("    if (!repeater(true, false))", "    if (!grant.valid() || !repeater(true, false))")
     replace("    phyInit();", "    if (!grant.valid()) {stage(-18); return false;}\n    phyInit();")
     # DisplayPort calls can arrive before the deferred USB worker has
-    # completed bring-up. Gate both exported coordination hooks until the
-    # controller owns its rails and PHY. This avoids touching QMP during the
-    # normal desktop boot path and leaves an explicit usb start fully usable.
+    # completed bring-up. Keep the exported coordination hooks available to
+    # the display path, but retain the existing register-map and mode guards.
+    # The display provider must be able to finish its probe while USB remains
+    # deferred. USB ownership is still admitted only by the grant callback.
     replace("    stage(9);\n    return true;", "    stage(9);\n    gUsbStarted = true;\n    return true;")
     replace('extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;',
-            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gUsbStarted || !gGcc.va || mode > 3u) return -19;')
+            'extern "C" int qcom_ps5169_set_mode(uint8_t mode, bool reverse, uint16_t *outId) {\n    if (!gGcc.va || mode > 3u) return -19;')
     replace('extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;',
-            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gUsbStarted || !gGcc.va) return -19;')
+            'extern "C" int qcom_qmp_set_dp_mode(bool dpActive, bool fourLane, bool reverse) {\n    if (!gGcc.va) return -19;')
     section("        if (!gSuperSpeed ||", "        native_usb_stats[16]", """\
         write(0x700, read(0x700) & ~7u); // DCFG.DevSpd = USB2 high speed
         if (read(0x700) & 7u) return kIOReturnError;

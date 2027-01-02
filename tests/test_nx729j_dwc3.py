@@ -33,8 +33,8 @@ class Dwc3(unittest.TestCase):
                      "!sm8550_gcc_update32(gGcc.va + 0x39068",
                      "if (!waitBits(gGcc.va + 0x39068 / 4, 1u << 31, 0, 100))",
                      "bool gUsbStarted = false;",
-                     "if (!gUsbStarted || !gGcc.va || mode > 3u)",
-                     "if (!gUsbStarted || !gGcc.va) return -19;"):
+                     "if (!gGcc.va || mode > 3u)",
+                     "if (!gGcc.va) return -19;"):
             self.assertTrue(word in src, word)
 
     @unittest.skipUnless(DWC3.is_file() and DWC3.with_name("QcomQmpUsb3.h").is_file() and CXX,
