@@ -2,13 +2,13 @@
 
 **红魔 8 Pro（NX729J，12 GB / 256 GB）已经登录 macOS 27.3（26C5035r）横屏桌面。** 当前[两项菜单](reports/nx729j-build.md#日常镜像的两项菜单)第 1 项为 macOS，第 2 项为关机。实测原生 2480×1116 像素，2× 缩放后桌面为 1240×558 点。内屏可直接点按，桌面上双音量键调出辅助功能面板。配合登录助手已验证短按电源键熄屏和唤醒。
 
-[51915412836 实机记录](reports/nx729j-build.md#固件与账户联合检查)已确认横屏桌面顶部的黑色胶囊消失，OLED 和圆角设置保留。两份 ADSP 固件布局与供电档位预检通过。尚未启动 DSP，电量和充电状态没有显示。USB 主机、蓝牙和相机保持关闭。
+**当前回退版本为 d0eb069。** [70e0d69 的本地配对和回读](reports/nx729j-build.md#本地配对与回读)已完成，尚待真机确认。后续几份黑屏包仍带平板 A740 固件，详见[12 份文件的核对](reports/black-screen-live-2027-01-02.md#12-份本地文件的交叉核对)。能登录 SSH 或取得面板亮度值都不足以确认出图。
 
-原账户已经通过[单账户兼容修复](reports/nx729j-build.md#账户与-data)完成改密，使用新密码重新登录 SSH 成功。重启后已自动登录。启用 AppleKeyStore 后[锁屏设置页](reports/nx729j-build.md#锁屏设置读写)已恢复，选择「永不」仍回到「立即」。实测熄屏再唤醒需要密码。仓库不含个人账户和设备专用镜像。
+原账户已通过[单账户兼容修复](reports/nx729j-build.md#账户与-data)改密并重新登录 SSH。AppleKeyStore 启动后锁屏设置页恢复，后续版本已实测自动登录、闲置 10 分钟熄屏、普通唤醒直接回桌面、手动锁定仍需密码。仓库不含个人账户和设备专用镜像。
 
 **两项菜单的 macOS 已实测自动连接 2.4 GHz 热点并启动 SSH。** [无线复测](reports/nx729j-build.md#无线链路复测)仍有间歇性丢包，5 GHz 和 AWDL 未验证。文档中的其他菜单序号仅适用于相应的旧镜像。
 
-电脑可通过 [SSH 工具](scripts/nx729j-live.py)查看已有接口。新增的[电池资源与竞技拨键查询](reports/nx729j-build.md#下一版按需硬件查询)还需更新内核。保持 DSP 关闭即可收集这些信息。Wi-Fi 与 DSP 同时工作尚未验证。参见[与小米 Pad 6S Pro 和红魔主线 Linux 的对照](reports/nx729j-comparison.md)。
+电脑可通过 [SSH 工具](scripts/nx729j-live.py)查看内屏、GPU、供电和 USB 状态。[d0eb069 一线通实测](reports/nx729j-online-d0eb069.md)时 ADSP、GLINK、Wi-Fi、UCSI 和电量上报能同时工作。显示器可供电，方向、数据角色和 DP 四通道通知均有记录。主机检查停在供电阶段，尚未枚举 Hub 或键鼠，也未验证 USB 3 和外屏画面。后续一次电量服务启动超时，仍需验证开机自启。参见[红魔与其他 UniXNU 项目的对照](reports/nx729j-reference-plan-2027-01-02.md)。
 
 本次使用配套的 UFS 安装、原有 Data、单 GPU 队列及机主本地提供的红魔 A740 签名固件。见[复现图形启动](reports/nx729j-build.md#红魔图形启动)和[对照记录](reports/nx729j-pe.md#红魔图形启动实测)。普通 Actions 菜单和早期诊断镜像不包含这套组合。请勿混用其他设备或安装的镜像。
 
@@ -16,7 +16,7 @@
 - [Linux PE 与 USB 日志读取](reports/nx729j-pe.md) 用于在下一次启动时读取 XNU 已保存的内核消息。
 - [GitHub Actions](.github/workflows/package.yml) 默认运行 Linux 菜单测试。仅含关机和重启两个选项，无需 Apple 系统文件。
 - 选择 `install` 构建加密的 UFS 启动包和系统卷。可用 `macos` 或 `root` 单独构建其中一项。详见上方构建说明。请勿将 payload.img 写入 userdata。
-- 已有安装可用 [kernel 目标](reports/nx729j-build.md#已有安装的内核更新) 只编译内核，保留原有 Data 种子。当前本地重打包脚本限定原始构建 51297977621。
+- 已有 192 GiB Data 的日常系统使用 `target=kernel` 和 `screen_settings=true`。[配对步骤](reports/nx729j-build.md#本地配对与回读)要求同一次构建的内核及旋转程序、原有 R5 容器和红魔 GPU 固件。只生成一份镜像并从磁盘回读核对。早期 51297977621 测试流程使用不同的底包。
 
 ## 上游参考资料
 
